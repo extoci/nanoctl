@@ -6,27 +6,28 @@ struct GamepadStatusList: View {
 
     var body: some View {
         if statuses.isEmpty {
-            HStack(spacing: 14) {
-                NanoIconBadge(systemImage: "gamecontroller", tint: .secondary, size: 40)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("No controller paired")
-                        .font(.subheadline.weight(.semibold))
-                    Text(emptyMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No controller paired")
+                    .font(.subheadline.weight(.medium))
+                Text(emptyMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 13)
-            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
         } else {
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 ForEach(statuses) { status in
                     GamepadStatusRow(status: status)
+                    if status.id != statuses.last?.id {
+                        Divider()
+                            .overlay(.white.opacity(0.06))
+                            .padding(.leading, 14)
+                    }
                 }
             }
+            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
         }
     }
 }
@@ -35,48 +36,33 @@ struct GamepadStatusRow: View {
     let status: GamepadStatus
 
     var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(NanoTheme.accent.opacity(0.16))
-                Text("\(status.slot)")
-                    .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(NanoTheme.accent)
-            }
-            .frame(width: 40, height: 40)
-
+        HStack {
             VStack(alignment: .leading, spacing: 3) {
                 Text(status.recognition)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text("Maps to \(status.hostDevice)")
+                Text("Player \(status.slot) · Maps to \(status.hostDevice)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            HStack(spacing: 5) {
-                Image(systemName: batteryIcon)
+            if let shortBatteryLabel {
+                Label(shortBatteryLabel, systemImage: batteryIcon)
                     .font(.caption)
                     .foregroundStyle(batteryColor)
-                Text(shortBatteryLabel)
-                    .font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.white.opacity(0.06), in: Capsule())
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .frame(minHeight: 54)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(status.recognition), player \(status.slot), maps to \(status.hostDevice), \(status.batteryLabel)")
     }
 
-    private var shortBatteryLabel: String {
-        let label = status.batteryLabel.replacingOccurrences(of: "Battery ", with: "")
-        return label == "unknown" ? "Unknown" : label
+    private var shortBatteryLabel: String? {
+        guard status.batteryPercent != nil || status.batteryState == "charging" else { return nil }
+        return status.batteryLabel.replacingOccurrences(of: "Battery ", with: "")
     }
 
     private var batteryIcon: String {
@@ -104,14 +90,8 @@ struct GamepadSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Controllers keep stable player slots, so the host sees the same virtual devices even when another controller joins or leaves.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-                    GamepadStatusList(statuses: statuses)
-                }
-                .padding(20)
+                GamepadStatusList(statuses: statuses)
+                    .padding(20)
             }
             .navigationTitle("Controllers")
             .navigationBarTitleDisplayMode(.inline)

@@ -37,6 +37,10 @@ struct ConnectView: View {
         return url.port.map { "\(name):\($0)" } ?? name
     }
 
+    private static func dedupeKey(_ host: String) -> String {
+        host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
     let desktop: Desktop
     @State private var address = UserDefaults.standard.string(forKey: "host") ?? ""
     @State private var showLogs = false
@@ -44,101 +48,61 @@ struct ConnectView: View {
 
     var body: some View {
         let model = desktop.model
+        let discoveredURLs = Set(model.discoveredHosts.map { Self.dedupeKey($0.url) })
+        let visibleRecents = model.recents.filter { !discoveredURLs.contains(Self.dedupeKey($0)) }
         ZStack {
             ConnectBackdrop()
             ScrollView {
-                VStack(spacing: 28) {
-                    VStack(spacing: 14) {
-                        NanoBrandMark()
-                        VStack(spacing: 6) {
-                            Text("nanoctl")
-                                .font(.system(size: 42, weight: .bold, design: .rounded))
-                                .tracking(-1.2)
-                            Text("Your computers, instantly at hand.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.top, 62)
+                VStack(spacing: 24) {
+                    Text("nanoctl")
+                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                        .tracking(-0.8)
+                        .padding(.top, 84)
 
-                    GlassGroup(spacing: 12) {
-                        VStack(spacing: 12) {
-                            HStack(spacing: 10) {
-                                HStack(spacing: 11) {
-                                    Image(systemName: "link")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                    TextField("host.tailnet.ts.net", text: $address)
-                                        .textContentType(.URL)
-                                        .keyboardType(.URL)
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                        .submitLabel(.go)
-                                        .focused($focused)
-                                        .onSubmit(connect)
-                                    if !address.isEmpty {
-                                        Button {
-                                            address = ""
-                                            NanoHaptics.selection()
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.system(size: 17, weight: .medium))
-                                                .foregroundStyle(.tertiary)
-                                                .frame(width: 30, height: 30)
-                                                .contentShape(Circle())
-                                        }
-                                        .buttonStyle(NanoPressButtonStyle(scale: 0.9))
-                                        .accessibilityLabel("Clear host address")
-                                    }
-                                }
-                                .padding(.horizontal, 18)
-                                .frame(minHeight: 56)
-                                .glass(in: Capsule())
+                    VStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            TextField("host.tailnet.ts.net", text: $address)
+                                .textContentType(.URL)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.go)
+                                .focused($focused)
+                                .onSubmit(connect)
+                            if focused, !address.isEmpty {
                                 Button {
-                                    focused = false
+                                    address = ""
                                     NanoHaptics.selection()
-                                    desktop.refreshHosts(extraSeed: address)
                                 } label: {
-                                    Image(systemName: model.discoveringHosts ? "antenna.radiowaves.left.and.right" : "magnifyingglass")
-                                        .font(.system(size: 17, weight: .semibold))
-                                        .frame(width: 56, height: 56)
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 17, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 30, height: 30)
                                         .contentShape(Circle())
-                                        .contentTransition(.symbolEffect(.replace))
                                 }
-                                .buttonStyle(NanoPressButtonStyle(scale: 0.92))
-                                .glass(in: Circle())
-                                .accessibilityLabel("Find hosts")
+                                .buttonStyle(NanoPressButtonStyle(scale: 0.9))
+                                .accessibilityLabel("Clear host address")
                             }
-                            Button(action: connect) {
-                                HStack(spacing: 8) {
-                                    Text("Connect")
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 15, weight: .bold))
-                                }
+                        }
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 56)
+                        .glass(in: Capsule())
+
+                        Button(action: connect) {
+                            Text("Connect")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .frame(minHeight: 40)
-                            }
-                            .glassButton(prominent: true)
-                            .controlSize(.large)
-                            .tint(NanoTheme.accent)
-                            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
-                            .opacity(address.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
                         }
+                        .glassButton(prominent: true)
+                        .controlSize(.large)
+                        .tint(NanoTheme.accent)
+                        .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .opacity(address.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
                     }
                     .frame(maxWidth: 420)
 
-                    if model.status != "Disconnected" {
-                        Text(model.status)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.white.opacity(0.06), in: Capsule())
-                    }
-
-                    if model.discoveringHosts || !model.discoveredHosts.isEmpty || model.discoveryNotice != nil {
+                    if model.discoveringHosts || !model.discoveredHosts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 NanoSectionHeader("On your tailnet")
@@ -147,156 +111,106 @@ struct ConnectView: View {
                                     ProgressView()
                                         .controlSize(.small)
                                         .padding(.trailing, 10)
-                                } else if let notice = model.discoveryNotice {
-                                    Text(notice)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.tertiary)
-                                        .padding(.trailing, 10)
+                                } else {
+                                    Button("Refresh") {
+                                        focused = false
+                                        NanoHaptics.selection()
+                                        desktop.refreshHosts(extraSeed: address)
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .buttonStyle(NanoPressButtonStyle(scale: 0.96))
+                                    .padding(.trailing, 10)
                                 }
                             }
-                            if model.discoveredHosts.isEmpty, model.discoveringHosts {
-                                HStack(spacing: 12) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(width: 34, height: 34)
-                                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Looking for nanoctl hosts")
-                                            .font(.subheadline.weight(.medium))
-                                        Text("Tailnet machines appear automatically")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 64)
-                                .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
-                            } else if model.discoveredHosts.isEmpty {
-                                HStack(spacing: 12) {
-                                    NanoIconBadge(systemImage: "antenna.radiowaves.left.and.right", tint: .secondary, size: 38)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("No hosts visible yet")
-                                            .font(.subheadline.weight(.medium))
-                                        Text("Enter an address or use a recent host")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 64)
-                                .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
-                            } else {
-                                GlassGroup(spacing: 8) {
-                                    VStack(spacing: 8) {
-                                        ForEach(model.discoveredHosts) { host in
-                                            Button {
-                                                address = host.url
-                                                connect()
-                                            } label: {
-                                                HStack(spacing: 13) {
-                                                    NanoIconBadge(systemImage: hostIcon(host.os),
-                                                                  tint: host.online ? NanoTheme.accent : Color.secondary,
-                                                                  size: 40)
-                                                    VStack(alignment: .leading, spacing: 3) {
-                                                        Text(host.displayName)
-                                                            .font(.subheadline.weight(.semibold))
-                                                            .lineLimit(1)
-                                                        Text(host.endpointLabel)
-                                                            .font(.caption)
-                                                            .foregroundStyle(.secondary)
-                                                            .lineLimit(1)
-                                                    }
-                                                    Spacer(minLength: 8)
-                                                    NanoStatusPill(title: host.online ? "Ready" : "Offline",
-                                                                   color: host.online ? NanoTheme.success : .secondary)
-                                                    Image(systemName: "chevron.right")
-                                                        .font(.caption.weight(.semibold))
+                            if !model.discoveredHosts.isEmpty {
+                                VStack(spacing: 0) {
+                                    ForEach(model.discoveredHosts) { host in
+                                        Button {
+                                            address = host.url
+                                            connect()
+                                        } label: {
+                                            HStack {
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(host.displayName)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .lineLimit(1)
+                                                    Text(host.endpointLabel)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                Spacer(minLength: 8)
+                                                if !host.online {
+                                                    Text("Offline")
+                                                        .font(.caption2.weight(.medium))
                                                         .foregroundStyle(.tertiary)
                                                 }
-                                                .padding(.horizontal, 14)
-                                                .frame(minHeight: 66)
-                                                .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                                            }
-                                            .buttonStyle(NanoPressButtonStyle())
-                                            .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                                            .disabled(!host.online)
-                                            .opacity(host.online ? 1 : 0.55)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: 420)
-                    }
-
-                    if !model.recents.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            NanoSectionHeader("Recent")
-                            GlassGroup(spacing: 8) {
-                                VStack(spacing: 8) {
-                                    ForEach(model.recents, id: \.self) { host in
-                                        Button { address = host; connect() } label: {
-                                            HStack(spacing: 12) {
-                                                NanoIconBadge(systemImage: "clock.arrow.circlepath", tint: .secondary, size: 34)
-                                                Text(Self.label(host))
-                                                    .font(.subheadline.weight(.medium))
-                                                    .lineLimit(1)
-                                                Spacer()
-                                                if URL(string: host)?.scheme == "http" {
-                                                    Text("HTTP")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(.secondary)
-                                                        .padding(.horizontal, 7)
-                                                        .padding(.vertical, 3)
-                                                        .background(.white.opacity(0.08), in: Capsule())
-                                                }
-                                                Image(systemName: "arrow.right")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(.tertiary)
                                             }
                                             .padding(.horizontal, 14)
                                             .frame(minHeight: 56)
-                                            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                                            .contentShape(Rectangle())
                                         }
-                                        .buttonStyle(NanoPressButtonStyle())
-                                        .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                                        .contextMenu {
-                                            Button("Forget", systemImage: "trash", role: .destructive) {
-                                                desktop.forget(host)
-                                            }
+                                        .buttonStyle(NanoPressButtonStyle(scale: 0.985))
+                                        .disabled(!host.online)
+                                        .opacity(host.online ? 1 : 0.5)
+                                        if host.id != model.discoveredHosts.last?.id {
+                                            Divider()
+                                                .overlay(.white.opacity(0.06))
+                                                .padding(.leading, 14)
                                         }
                                     }
                                 }
+                                .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
                             }
                         }
                         .frame(maxWidth: 420)
                     }
-                    VStack(alignment: .leading, spacing: 10) {
-                        NanoSectionHeader("Controllers")
-                        GamepadStatusList(statuses: model.gamepads)
-                    }
-                    .frame(maxWidth: 420)
 
-                    HStack(spacing: 12) {
-                        Text(BuildInfo.versionLine)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                    if !visibleRecents.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            NanoSectionHeader("Recent")
+                            VStack(spacing: 0) {
+                                ForEach(visibleRecents, id: \.self) { host in
+                                    Button { address = host; connect() } label: {
+                                        HStack {
+                                            Text(Self.label(host))
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 48)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(NanoPressButtonStyle(scale: 0.985))
+                                    .contextMenu {
+                                        Button("Forget", systemImage: "trash", role: .destructive) {
+                                            desktop.forget(host)
+                                        }
+                                    }
+                                    if host != visibleRecents.last {
+                                        Divider()
+                                            .overlay(.white.opacity(0.06))
+                                            .padding(.leading, 14)
+                                    }
+                                }
+                            }
+                            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
+                        }
+                        .frame(maxWidth: 420)
+                    }
+
+                    HStack {
                         Spacer()
                         Button {
                             NanoHaptics.selection()
                             showLogs = true
                         } label: {
-                            Label("Logs", systemImage: "doc.text.magnifyingglass")
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
-                                .contentShape(Capsule())
+                            Text("Logs")
+                                .font(.caption.weight(.medium))
                         }
                         .buttonStyle(NanoPressButtonStyle(scale: 0.94))
-                        .background(.white.opacity(0.07), in: Capsule())
                         .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: 420)
@@ -306,6 +220,10 @@ struct ConnectView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                focused = false
+                desktop.refreshHosts(extraSeed: address)
+            }
         }
         .sheet(isPresented: $showLogs) {
             DebugLogView()
@@ -320,15 +238,6 @@ struct ConnectView: View {
         focused = false
         NanoHaptics.impact(.medium)
         desktop.connect(address)
-    }
-
-    private func hostIcon(_ os: String?) -> String {
-        switch os?.lowercased() {
-        case .some(let value) where value.contains("windows"): return "pc"
-        case .some(let value) where value.contains("mac"): return "desktopcomputer"
-        case .some(let value) where value.contains("linux"): return "server.rack"
-        default: return "display"
-        }
     }
 }
 
@@ -429,8 +338,7 @@ struct SessionView: View {
                 .ignoresSafeArea()
 
             if model.external {
-                VStack(spacing: 12) {
-                    NanoIconBadge(systemImage: "tv", tint: NanoTheme.accentSecondary, size: 58)
+                VStack(spacing: 8) {
                     Text("Showing on your TV")
                         .font(.headline)
                     Text("Use this screen as a trackpad.")
@@ -443,21 +351,17 @@ struct SessionView: View {
                 .allowsHitTesting(false)
             } else if model.connectProgress.stage != .live {
                 VStack(spacing: 18) {
-                    HStack(spacing: 10) {
-                        NanoIconBadge(systemImage: "desktopcomputer", size: 42)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(model.hostName ?? "nanoctl")
-                                .font(.headline)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text(model.connectProgress.failure == nil ? "Preparing your desktop" : "Retrying connection")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.hostName ?? "nanoctl")
+                            .font(.headline)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(model.connectProgress.failure == nil ? "Preparing your desktop" : "Retrying connection")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
                         }
-                        Spacer(minLength: 0)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     ConnectProgressView(progress: model.connectProgress)
@@ -541,8 +445,7 @@ struct SessionView: View {
                     .opacity(model.keyboardVisible ? 1 : 0.92)
                     .glassID("keyboard", in: glass)
 
-                    ChromeButton("Controllers", systemImage: "gamecontroller.fill",
-                                 active: !model.gamepads.isEmpty) {
+                    ChromeButton("Controllers", systemImage: "gamecontroller.fill") {
                         showControllers = true
                         poke()
                     }
