@@ -4,6 +4,7 @@
     "target/**",
     "playwright-report/**",
     "test-results/**",
+    "crates/nanoctl-agent/vendor/**",
     "bun.lock"
   ],
   "sortPackageJson": true
