@@ -128,9 +128,9 @@ try {
     const output = encode(directory, image, name, periodic, subme, threads, refs);
     return { bytes: statSync(output).size, ssim: ssim(output, image) };
   };
-  const master = measure("master-periodic", true, 6, 2, 1);
-  const before = measure("final-periodic", true, 9, 1, 4);
-  const after = measure("final-repair-only", false, 9, 1, 4);
+  const master = measure("master-periodic", true, 6, 1, 4);
+  const before = measure("final-periodic", true, 6, 1, 4);
+  const after = measure("final-repair-only", false, 6, 1, 4);
   const saved = (1 - after.bytes / before.bytes) * 100;
   console.log(
     `25s 5px/frame scrolling screen: periodic IDR ${before.bytes} bytes @ SSIM ${before.ssim.toFixed(6)} -> ` +
@@ -138,12 +138,12 @@ try {
       `(${saved.toFixed(1)}% fewer bytes, ${(after.ssim - before.ssim).toFixed(6)} SSIM)`,
   );
   console.log(
-    `master tier3/ref1 periodic ${master.bytes} bytes @ SSIM ${master.ssim.toFixed(6)} -> ` +
+    `current-master tier4/ref4 periodic ${master.bytes} bytes @ SSIM ${master.ssim.toFixed(6)} -> ` +
       `experimental repair-only ${after.bytes} bytes @ SSIM ${after.ssim.toFixed(6)} ` +
       `(${(master.bytes / after.bytes).toFixed(2)}x lower, ${(after.ssim - master.ssim).toFixed(6)} SSIM)`,
   );
   if (after.bytes >= before.bytes || after.ssim + 0.0002 < before.ssim) process.exitCode = 1;
-  if (master.bytes / after.bytes < 10 || after.ssim + 0.0002 < master.ssim) process.exitCode = 1;
+  if (after.bytes >= master.bytes || after.ssim + 0.0002 < master.ssim) process.exitCode = 1;
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }

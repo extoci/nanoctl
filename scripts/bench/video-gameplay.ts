@@ -149,27 +149,27 @@ try {
     reference,
   ]);
 
-  const master = encode(directory, reference, "master-tier3-ref1", 18, 6, 2, 1);
-  const finalTier3 = encode(directory, reference, "experimental-tier3-ref4", 18, 6, 2, 4);
-  const finalTier4 = encode(directory, reference, "experimental-tier4-ref4", 18, 9, 1, 4);
-  const collapse = encode(directory, reference, "master-tier3-crf36", 36, 6, 2, 1);
+  const master = encode(directory, reference, "reference-free-tier3-ref1", 18, 6, 2, 1);
+  const ref4Control = encode(directory, reference, "reference-tier3-ref4", 18, 6, 2, 4);
+  const finalTier4 = encode(directory, reference, "reference-tier4-ref4", 18, 6, 1, 4);
+  const collapse = encode(directory, reference, "reference-free-crf36", 36, 6, 2, 1);
   const ratio = master.bytes / finalTier4.bytes;
   const targetBytes = master.bytes / 10;
 
   console.log(
-    `5s moving 3D gameplay ${WIDTH}x${HEIGHT}@${FPS}: master tier3/ref1 ${master.bytes} bytes ` +
+    `5s moving 3D gameplay ${WIDTH}x${HEIGHT}@${FPS}: reference-free tier3/ref1 ${master.bytes} bytes ` +
       `(${fmtQuality(master)}, encode wall ${master.seconds.toFixed(2)}s)`,
   );
   console.log(
-    `experimental tier3/ref4: ${finalTier3.bytes} bytes (${fmtQuality(finalTier3)}, encode wall ` +
-      `${finalTier3.seconds.toFixed(2)}s); bytes ${(finalTier3.bytes / master.bytes).toFixed(3)}x master`,
+    `reference tier3/ref4 control: ${ref4Control.bytes} bytes (${fmtQuality(ref4Control)}, encode wall ` +
+      `${ref4Control.seconds.toFixed(2)}s); bytes ${(ref4Control.bytes / master.bytes).toFixed(3)}x reference-free`,
   );
   console.log(
-    `experimental tier4/ref4: ${finalTier4.bytes} bytes (${fmtQuality(finalTier4)}, encode wall ` +
-      `${finalTier4.seconds.toFixed(2)}s); master/tier4 ratio ${ratio.toFixed(2)}x`,
+    `reference tier4/ref4: ${finalTier4.bytes} bytes (${fmtQuality(finalTier4)}, encode wall ` +
+      `${finalTier4.seconds.toFixed(2)}s); reference-free/tier4 ratio ${ratio.toFixed(2)}x`,
   );
   console.log(
-    `10x-equivalent target is <= ${Math.round(targetBytes)} bytes at master quality; ` +
+    `10x-equivalent target is <= ${Math.round(targetBytes)} bytes at reference-free quality; ` +
       `CRF36 collapse point ${collapse.bytes} bytes (${(master.bytes / collapse.bytes).toFixed(2)}x lower) ` +
       `but quality falls to ${fmtQuality(collapse)}`,
   );

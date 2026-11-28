@@ -148,9 +148,8 @@ impl Drop for Active {
 
 /// Content-driven encoder parameter negotiation. Tier 0 (baseline/hex/subme2)
 /// is the measured worst-case-safe configuration; tiers 1-4 spend encode
-/// headroom on CABAC/8x8, UMH, a slower preset, and finally fewer slice
-/// boundaries, a longer reference window and deeper subpixel refinement
-/// for fewer bits.
+/// headroom on CABAC/8x8, UMH, a slower preset/reference window, and
+/// finally fewer slice boundaries for fewer bits.
 /// The policy only promotes after a sustained easy window and demotes fast
 /// under stress — defaults must never regress the hard scene.
 struct AdaptPolicy {
@@ -178,6 +177,12 @@ impl AdaptPolicy {
     /// Minimum frames between any two tier switches.
     const SWITCH_COOLDOWN: u32 = 60;
     const EWMA_ALPHA: f64 = 0.1;
+    /// Measured 5px/frame testsrc scrolling stays below 0.09 bits/pixel at
+    /// 640x360 and above, while the same codec path stays above 0.20
+    /// bits/pixel on continuous 3D gameplay. Only the sparse case benefits
+    /// from reference-using tiers; dense gameplay pays their re-open and
+    /// encode cost without producing fewer bytes.
+    const TRIVIAL_BITS_PER_PIXEL: f64 = 0.10;
 
     /// Returns `Some(tier)` when a switch is warranted; the caller applies it
     /// and reports back through `committed` (success) or `failed`.
@@ -187,6 +192,7 @@ impl AdaptPolicy {
         au_bytes: usize,
         budget_ns: f64,
         cap_bytes: f64,
+        pixel_count: f64,
         keyframe: bool,
     ) -> Option<u8> {
         let encode = encode_ns as f64;
@@ -205,6 +211,12 @@ impl AdaptPolicy {
         } else {
             self.encode_ewma_ns += (encode - self.encode_ewma_ns) * Self::EWMA_ALPHA;
             self.bytes_ewma += (bytes - self.bytes_ewma) * Self::EWMA_ALPHA;
+        }
+        let trivial_content = self.bytes_ewma * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL;
+        // Leave reference-using tiers as soon as dense natural motion proves
+        // they cannot pay back their encode cost; don't wait for CPU overload.
+        if self.tier >= 3 && !trivial_content {
+            return Some(self.tier - 1);
         }
         // Hard overload: drop straight to the safe tier.
         if self.tier > 0 && self.encode_ewma_ns > 0.85 * budget_ns {
@@ -237,6 +249,7 @@ impl AdaptPolicy {
             && self.ease_frames >= Self::INITIAL_TRIVIAL_EASE_FRAMES
             && self.encode_ewma_ns < 0.12 * budget_ns
             && (self.bytes_ewma < 0.20 * cap_bytes || self.network_constrained)
+            && trivial_content
         {
             return Some(Self::MAX_TIER);
         }
@@ -248,10 +261,17 @@ impl AdaptPolicy {
         {
             // Trivially easy content jumps straight to the most efficient tier —
             // one re-open/IDR, and no seconds spent with short references.
-            if self.encode_ewma_ns < 0.12 * budget_ns && self.bytes_ewma < 0.20 * cap_bytes {
+            if self.encode_ewma_ns < 0.12 * budget_ns
+                && self.bytes_ewma < 0.20 * cap_bytes
+                && trivial_content
+            {
                 return Some(Self::MAX_TIER);
             }
-            return Some(self.tier + 1);
+            let next = self.tier + 1;
+            if next >= 3 && !trivial_content {
+                return None;
+            }
+            return Some(next);
         }
         None
     }
@@ -429,10 +449,14 @@ impl X264Encoder {
             let fps = f64::from(self.max_fps.max(1));
             let budget_ns = 1_000_000_000.0 / fps;
             let cap_bytes = f64::from(self.bitrate_kbps) * 125.0 / fps;
-            if let Some(target) =
-                self.adapt
-                    .observe(encode_ns, bytes.len(), budget_ns, cap_bytes, keyframe)
-            {
+            if let Some(target) = self.adapt.observe(
+                encode_ns,
+                bytes.len(),
+                budget_ns,
+                cap_bytes,
+                f64::from(dimensions.0) * f64::from(dimensions.1),
+                keyframe,
+            ) {
                 match self.active.adapt(target) {
                     // 0 = re-opened with new params; 1 = already at the masked target.
                     0 => {
@@ -613,6 +637,8 @@ struct Parameters {
 
 #[cfg(test)]
 mod tests {
+    const PIXELS: f64 = 1280.0 * 720.0;
+
     use super::*;
 
     fn image(width: u32, height: u32) -> xcap::image::RgbaImage {
@@ -771,7 +797,7 @@ mod tests {
         let p = encoder.active.parameters();
         assert_eq!(
             (p.cabac, p.me, p.subme, p.threads, p.refs, p.trellis),
-            (1, ME_UMH, 9, 1, 4, 0)
+            (1, ME_UMH, 6, 1, 4, 0)
         );
         assert_eq!(encoder.active.adapt(0), 0);
         let p = encoder.active.parameters();
@@ -801,10 +827,13 @@ mod tests {
         let cap = 4_000.0 * 125.0 / 60.0;
         // Moderately easy frames climb one rung at a time.
         for _ in 0..AdaptPolicy::EASE_FRAMES[0] - 1 {
-            assert_eq!(policy.observe(4_500_000, 2_500, budget, cap, false), None);
+            assert_eq!(
+                policy.observe(4_500_000, 2_500, budget, cap, PIXELS, false),
+                None
+            );
         }
         assert_eq!(
-            policy.observe(4_500_000, 2_500, budget, cap, false),
+            policy.observe(4_500_000, 2_500, budget, cap, PIXELS, false),
             Some(1)
         );
         policy.committed(1);
@@ -821,28 +850,37 @@ mod tests {
             network_constrained: false,
         };
         for _ in 0..AdaptPolicy::INITIAL_TRIVIAL_EASE_FRAMES - 1 {
-            assert_eq!(startup.observe(1_000_000, 500, budget, cap, false), None);
+            assert_eq!(
+                startup.observe(1_000_000, 500, budget, cap, PIXELS, false),
+                None
+            );
         }
         assert_eq!(
-            startup.observe(1_000_000, 500, budget, cap, false),
+            startup.observe(1_000_000, 500, budget, cap, PIXELS, false),
             Some(AdaptPolicy::MAX_TIER)
         );
         // Trivially easy frames jump straight to the most efficient tier.
         for _ in 0..AdaptPolicy::EASE_FRAMES[1] + AdaptPolicy::SWITCH_COOLDOWN {
-            policy.observe(1_000_000, 500, budget, cap, false);
+            policy.observe(1_000_000, 500, budget, cap, PIXELS, false);
         }
         assert_eq!(
-            policy.observe(1_000_000, 500, budget, cap, false),
+            policy.observe(1_000_000, 500, budget, cap, PIXELS, false),
             Some(AdaptPolicy::MAX_TIER)
         );
         policy.committed(AdaptPolicy::MAX_TIER);
         // Expensive keyframes do not count as content cost; sustained slow
         // deltas still drop straight to tier 0 through the hard-overload EWMA.
-        assert_eq!(policy.observe(15_000_000, 500, budget, cap, true), None);
+        assert_eq!(
+            policy.observe(15_000_000, 500, budget, cap, PIXELS, true),
+            None
+        );
         for _ in 0..40 {
-            policy.observe(15_000_000, 500, budget, cap, false);
+            policy.observe(15_000_000, 500, budget, cap, PIXELS, false);
         }
-        assert_eq!(policy.observe(15_000_000, 500, budget, cap, false), Some(0));
+        assert_eq!(
+            policy.observe(15_000_000, 500, budget, cap, PIXELS, false),
+            Some(0)
+        );
         policy.committed(0);
 
         // Large, slow keyframes are repair events and must not poison either
@@ -859,7 +897,7 @@ mod tests {
         };
         for _ in 0..20 {
             assert_eq!(
-                repair.observe(15_000_000, (cap * 2.0) as usize, budget, cap, true),
+                repair.observe(15_000_000, (cap * 2.0) as usize, budget, cap, PIXELS, true),
                 None
             );
         }
@@ -870,11 +908,50 @@ mod tests {
         // needs ~30 frames to cross the cap, then 20 stressed frames).
         policy.tier = 2;
         for _ in 0..80 {
-            policy.observe(1_000_000, (cap * 0.9) as usize, budget, cap, false);
+            policy.observe(1_000_000, (cap * 0.9) as usize, budget, cap, PIXELS, false);
         }
         assert_eq!(
-            policy.observe(1_000_000, (cap * 0.9) as usize, budget, cap, false),
+            policy.observe(1_000_000, (cap * 0.9) as usize, budget, cap, PIXELS, false),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn adapt_policy_keeps_dense_gameplay_below_reference_tiers() {
+        let mut policy = AdaptPolicy {
+            tier: 0,
+            encode_ewma_ns: 0.0,
+            bytes_ewma: 0.0,
+            ease_frames: 0,
+            stress_frames: 0,
+            cooldown: 0,
+            switches: 0,
+            network_constrained: false,
+        };
+        let budget = 1_000_000_000.0 / 60.0;
+        let cap = 100_000.0 * 125.0 / 60.0;
+        // 20KB/frame at 720p is the measured continuous-gameplay regime: low
+        // enough to pass the huge default network cap, but ten times denser
+        // per pixel than the scrolling case that tier4 exists for.
+        for _ in 0..AdaptPolicy::INITIAL_TRIVIAL_EASE_FRAMES {
+            assert_ne!(
+                policy.observe(1_500_000, 20_000, budget, cap, PIXELS, false),
+                Some(AdaptPolicy::MAX_TIER)
+            );
+        }
+        for _ in 0..1_000 {
+            if let Some(tier) = policy.observe(1_500_000, 20_000, budget, cap, PIXELS, false) {
+                assert!(tier < 3);
+                policy.committed(tier);
+            }
+        }
+        assert!(policy.tier < 3);
+
+        policy.tier = 3;
+        policy.bytes_ewma = 20_000.0;
+        assert_eq!(
+            policy.observe(1_500_000, 20_000, budget, cap, PIXELS, false),
+            Some(2)
         );
     }
 
@@ -896,12 +973,12 @@ mod tests {
         // nor block promotion when the CPU has headroom.
         for _ in 0..AdaptPolicy::EASE_FRAMES[0] + AdaptPolicy::SWITCH_COOLDOWN - 1 {
             assert_ne!(
-                policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, false),
+                policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, PIXELS, false),
                 Some(0)
             );
         }
         assert_eq!(
-            policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, false),
+            policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, PIXELS, false),
             Some(2)
         );
 
@@ -911,7 +988,8 @@ mod tests {
         policy.network_constrained = false;
         let mut demoted = None;
         for _ in 0..120 {
-            if let Some(tier) = policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, false)
+            if let Some(tier) =
+                policy.observe(4_500_000, (cap * 0.9) as usize, budget, cap, PIXELS, false)
             {
                 demoted = Some(tier);
                 break;
