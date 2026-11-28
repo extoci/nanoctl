@@ -234,6 +234,7 @@ pub struct HostPeer {
     video_codec: VideoCodec,
     #[cfg(feature = "media")]
     h264_high: bool,
+    h264_cabac: bool,
 }
 
 /// Viewer-created unreliable data channel carrying raw compressed access units
@@ -1519,6 +1520,7 @@ impl HostPeer {
             video_codec: negotiated.codec,
             #[cfg(feature = "media")]
             h264_high: negotiated.h264_high,
+            h264_cabac: negotiated.h264_cabac,
         })
     }
 
@@ -1726,6 +1728,11 @@ impl HostPeer {
     #[cfg(feature = "media")]
     pub fn h264_high(&self) -> bool {
         self.h264_high
+    }
+
+    #[cfg(feature = "media")]
+    pub fn h264_cabac(&self) -> bool {
+        self.h264_cabac
     }
 
     #[cfg(feature = "media")]

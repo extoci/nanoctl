@@ -1124,6 +1124,7 @@ pub(crate) trait FrameEncoder {
 struct EncoderSettings {
     codec: VideoCodec,
     h264_high: bool,
+    h264_cabac: bool,
     bitrate_kbps: u32,
     max_fps: u16,
     latency_mode: LatencyMode,
@@ -1308,7 +1309,7 @@ struct SoftwareEncoder {
     bitrate_kbps: u32,
     max_fps: u16,
     latency_mode: LatencyMode,
-    h264_high: bool,
+    h264_cabac: bool,
     cabac_policy: OpenH264CabacPolicy,
     expect_keyframe: bool,
     dimensions: Option<(u32, u32)>,
@@ -1638,6 +1639,7 @@ impl CaptureEncoder {
         encoder_preference: EncoderPreference,
         codec: VideoCodec,
         h264_high: bool,
+        h264_cabac: bool,
         stats: Arc<PipelineStats>,
     ) -> Result<Self> {
         let monitors = Monitor::all().context("screen capture is unavailable")?;
@@ -1660,6 +1662,7 @@ impl CaptureEncoder {
         let encoder = EncoderBackend::new_for_codec(
             codec,
             h264_high,
+            h264_cabac,
             encoder_preference,
             max_bitrate_kbps,
             max_fps,
@@ -1696,12 +1699,14 @@ impl CaptureEncoder {
         encoder_preference: EncoderPreference,
         codec: VideoCodec,
         h264_high: bool,
+        h264_cabac: bool,
     ) -> Result<Self> {
         let (initial_width, initial_height) =
             fit_dimensions(source_width, source_height, max_width, max_height);
         let encoder = EncoderBackend::new_for_codec(
             codec,
             h264_high,
+            h264_cabac,
             encoder_preference,
             max_bitrate_kbps,
             max_fps,
@@ -1982,6 +1987,7 @@ impl EncoderBackend {
         Self::new_for_codec(
             VideoCodec::H264,
             false,
+            false,
             preference,
             bitrate_kbps,
             max_fps,
@@ -1993,6 +1999,7 @@ impl EncoderBackend {
     fn new_for_codec(
         codec: VideoCodec,
         h264_high: bool,
+        h264_cabac: bool,
         preference: EncoderPreference,
         bitrate_kbps: u32,
         max_fps: u16,
@@ -2004,6 +2011,7 @@ impl EncoderBackend {
             EncoderSettings {
                 codec,
                 h264_high,
+                h264_cabac,
                 bitrate_kbps,
                 max_fps,
                 latency_mode,
@@ -2129,7 +2137,7 @@ impl EncoderBackend {
             settings.bitrate_kbps,
             settings.max_fps,
             settings.latency_mode,
-            settings.h264_high,
+            settings.h264_cabac,
         )?))
     }
 
@@ -2144,6 +2152,7 @@ impl EncoderBackend {
         let settings = EncoderSettings {
             codec: VideoCodec::H264,
             h264_high: false,
+            h264_cabac: false,
             bitrate_kbps,
             max_fps,
             latency_mode,
@@ -2349,14 +2358,14 @@ impl SoftwareEncoder {
         bitrate_kbps: u32,
         max_fps: u16,
         latency_mode: LatencyMode,
-        h264_high: bool,
+        h264_cabac: bool,
     ) -> Result<Self> {
         Ok(Self {
             encoder: create_encoder(bitrate_kbps, max_fps, latency_mode, false)?,
             bitrate_kbps,
             max_fps,
             latency_mode,
-            h264_high,
+            h264_cabac,
             cabac_policy: OpenH264CabacPolicy::default(),
             expect_keyframe: true,
             dimensions: None,
@@ -2473,7 +2482,7 @@ impl FrameEncoder for SoftwareEncoder {
             .context("H.264 encode failed")?
             .to_vec();
         let encode_ns = encode_started.elapsed().as_nanos() as u64;
-        if self.h264_high {
+        if self.h264_cabac {
             let keyframe = self.expect_keyframe;
             self.expect_keyframe = false;
             let budget_ns = 1_000_000_000.0 / f64::from(self.max_fps.max(1));
@@ -2698,6 +2707,11 @@ fn create_encoder(
         // keyframes into hundreds of slices, which VideoToolbox rejects.
         .max_slice_len(openh264_slice_len(bitrate_kbps, max_fps, encode_threads()))
         .num_threads(encode_threads());
+    let config = if h264_high {
+        config.profile(openh264::encoder::Profile::Main)
+    } else {
+        config
+    };
     Encoder::with_api_config(OpenH264API::from_source(), config)
         .context("H.264 encoder is unavailable")
 }
@@ -2726,6 +2740,7 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             match EncoderBackend::new_for_codec(
                 codec,
+                false,
                 false,
                 EncoderPreference::Hardware,
                 1_000,
@@ -3305,6 +3320,7 @@ pub fn run_smoke(
         quality.encoder,
         VideoCodec::H264,
         std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
+        std::env::var_os("NANOCTL_SMOKE_H264_HIGH").is_some(),
         Arc::default(),
     )?;
     if measure_psnr {
@@ -3497,6 +3513,7 @@ pub struct VideoQuality {
     pub encoder_preference: EncoderPreference,
     pub codec: VideoCodec,
     pub h264_high: bool,
+    pub h264_cabac: bool,
 }
 
 /// Owns both halves of the capture pipeline so shutdown can wait for the blocking worker to
@@ -3648,6 +3665,7 @@ pub fn prime_replay(
     // the negotiated codec), so the warm keyframe is always baseline H.264.
     let mut backend = EncoderBackend::new_for_codec(
         VideoCodec::H264,
+        false,
         false,
         encoder_preference,
         max_bitrate_kbps,
@@ -3856,6 +3874,7 @@ fn spawn_video_inner(
                             quality.encoder_preference,
                             quality.codec,
                             quality.h264_high,
+                            quality.h264_cabac,
                         )?
                     }
                     None => CaptureEncoder::primary(
@@ -3867,6 +3886,7 @@ fn spawn_video_inner(
                         quality.encoder_preference,
                         quality.codec,
                         quality.h264_high,
+                        quality.h264_cabac,
                         producer_stats.clone(),
                     )?,
                 };
@@ -5832,6 +5852,7 @@ mod tests {
     const TEST_SETTINGS: EncoderSettings = EncoderSettings {
         codec: crate::codec::VideoCodec::H264,
         h264_high: false,
+        h264_cabac: false,
         bitrate_kbps: 4_000,
         max_fps: 30,
         latency_mode: LatencyMode::Balanced,
@@ -6364,10 +6385,10 @@ mod tests {
     }
 
     #[test]
-    fn software_encoder_uses_cabac_only_after_high_profile_negotiation() {
+    fn software_encoder_uses_main_profile_for_cabac_negotiation() {
         for (h264_high, entropy, profile) in [
             (false, 0, openh264_sys2::PRO_BASELINE),
-            (true, 1, openh264_sys2::PRO_HIGH),
+            (true, 1, openh264_sys2::PRO_MAIN),
         ] {
             let mut encoder =
                 super::create_encoder(4_000, 60, LatencyMode::Balanced, h264_high).unwrap();

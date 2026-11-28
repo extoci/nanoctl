@@ -362,6 +362,7 @@ pub async fn run(seconds: u64) -> Result<Value> {
             // emulate that negotiation explicitly without making low-profile smoke
             // results incomparable.
             h264_high: std::env::var_os("NANOCTL_BENCH_H264_HIGH").is_some(),
+            h264_cabac: std::env::var_os("NANOCTL_BENCH_H264_HIGH").is_some(),
         },
     );
     tokio::time::sleep(Duration::from_secs(5)).await;
