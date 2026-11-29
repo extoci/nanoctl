@@ -4952,16 +4952,18 @@ fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (
 mod tests {
     use super::{
         EncodedFrame, EncodedFrameSlot, EncoderBackend, EncoderSettings, FrameEncoder,
-        HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat, SoftwareEncoder,
-        TimingSample, TimingSamples, VIDEO_DC_CHUNK, VIDEO_DC_KEYFRAME_CHUNK,
+        HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat, ReferenceRecovery,
+        SoftwareEncoder, TimingSample, TimingSamples, VIDEO_DC_CHUNK, VIDEO_DC_KEYFRAME_CHUNK,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
         bitrate_target, delivery_failure_grace_elapsed, direct_recovery_request_covered,
         fit_dimensions, reliable_idr_inflight_window, video_data_messages,
         video_delta_queue_budget, video_heartbeat_message, video_keyframe_queue_budget,
         viewport_scaled_rate,
     };
+    use crate::codec::VideoCodec;
     use crate::config::{EncoderPreference, LatencyMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSource};
+    use proptest::prelude::*;
 
     #[test]
     fn video_wire_messages_use_compact_optional_headers() {
@@ -6854,5 +6856,70 @@ mod tests {
         assert_eq!(types, [7, 8, 5]);
         assert!(annex_b_nal_types(&[0, 0, 0, 2, 0x65]).is_err());
         assert!(annex_b_nal_types(&[0, 0, 0, 1]).is_err());
+    }
+
+    fn encoded_test_frame(keyframe: bool, tag: u8) -> EncodedFrame {
+        let bytes = if keyframe {
+            vec![
+                0, 0, 0, 1, 0x67, tag, 0, 0, 0, 1, 0x68, tag, 0, 0, 0, 1, 0x65, tag,
+            ]
+        } else {
+            vec![0, 0, 0, 1, 0x41, tag]
+        };
+        EncodedFrame {
+            bytes,
+            width: 16,
+            height: 16,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn encoded_slot_never_lets_a_delta_evict_an_unsent_recovery_keyframe(
+            operations in proptest::collection::vec(any::<bool>(), 0..64),
+        ) {
+            let slot = EncodedFrameSlot::with_codec(VideoCodec::H264);
+            for (index, keyframe) in operations.iter().enumerate() {
+                prop_assert!(slot.replace(encoded_test_frame(*keyframe, index as u8)));
+            }
+            let current = slot.frame.lock().unwrap().take();
+            prop_assert_eq!(current.is_some(), !operations.is_empty());
+            if let Some(frame) = current {
+                prop_assert_eq!(
+                    crate::codec::is_keyframe(VideoCodec::H264, &frame.bytes),
+                    operations.iter().any(|keyframe| *keyframe)
+                );
+            }
+        }
+
+        #[test]
+        fn reference_recovery_suppresses_deltas_until_a_clean_keyframe(
+            operations in proptest::collection::vec((any::<bool>(), 0_u16..4), 1..64),
+        ) {
+            let (requests, generation) = tokio::sync::watch::channel(0_u64);
+            let mut recovery = ReferenceRecovery {
+                codec: VideoCodec::H264,
+                pending: false,
+            };
+            for (index, (keyframe, dropped)) in operations.iter().enumerate() {
+                let frame = encoded_test_frame(*keyframe, index as u8);
+                let was_pending = recovery.pending;
+                let before_generation = *generation.borrow();
+                let admitted = recovery.admit(&frame.bytes, *dropped, &requests);
+                let expected_generation = if *dropped > 0 {
+                    before_generation + 1
+                } else {
+                    before_generation
+                };
+                prop_assert_eq!(*generation.borrow(), expected_generation);
+                prop_assert_eq!(admitted, *keyframe || (!was_pending && *dropped == 0));
+                let expected_pending = if was_pending {
+                    if *keyframe { *dropped > 0 } else { true }
+                } else {
+                    *dropped > 0
+                };
+                prop_assert_eq!(recovery.pending, expected_pending);
+            }
+        }
     }
 }
