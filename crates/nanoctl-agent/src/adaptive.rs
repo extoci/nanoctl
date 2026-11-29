@@ -550,7 +550,7 @@ impl RateController {
         let changed = decision.fps != self.reported.fps
             || (decision.bitrate_kbps == self.ceiling
                 && self.reported.bitrate_kbps != self.ceiling)
-            || delta >= (self.reported.bitrate_kbps as f64 * 0.05).max(1.0);
+            || delta >= (self.reported.bitrate_kbps as f64 * 0.1).max(1.0);
         if changed || loss_cut || delay_cut || remb_cut {
             let reason = if remb_cut {
                 "remb"
@@ -843,10 +843,7 @@ mod tests {
         assert_eq!(controller.observe(sample(now, 0.0)), None);
         assert_eq!(
             controller.observe(sample(now + Duration::from_secs(1), 0.0)),
-            Some(RateDecision {
-                bitrate_kbps: 2_160,
-                fps: 60,
-            })
+            None
         );
         let decision = controller
             .observe(sample(now + Duration::from_secs(2), 0.0))
