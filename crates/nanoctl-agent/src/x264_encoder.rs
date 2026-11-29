@@ -183,8 +183,9 @@ impl AdaptPolicy {
     /// Frames a stress demotion blocks ladder re-promotion (~10s at 60fps).
     /// Without this hysteresis, capped dense content ping-pongs across the
     /// byte-ratio thresholds every second — each switch costs a re-open IDR.
-    /// The direct trivial jump stays exempt: genuinely easy content produces
-    /// far below the cap, which stress never does.
+    /// Only the first-session trivial jump (no prior switch) is exempt; once
+    /// stress has demoted, every later promotion, including the in-ladder
+    /// trivial jump, waits out this window.
     const STRESS_REPROMOTE_FRAMES: u32 = 600;
     const EWMA_ALPHA: f64 = 0.1;
     /// Measured 5px/frame testsrc scrolling stays below 0.09 bits/pixel at
@@ -895,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn adapt_policy_tier1_survives_byte_pressure_and_stress_blocks_repromise() {
+    fn adapt_policy_tier1_survives_byte_pressure_and_stress_blocks_repromotion() {
         let budget = 1_000_000_000.0 / 60.0;
         let cap = 4_000.0 * 125.0 / 60.0;
         // Dense capped gameplay: bytes ride the VBV cap, encode is fast.
@@ -945,21 +946,21 @@ mod tests {
         assert_eq!(demoted, Some(1));
         policy.committed(1);
         assert!(policy.stress_wait > 0);
-        for _ in 0..AdaptPolicy::STRESS_REPROMOTE_FRAMES - 61 {
+        // Every other promotion gate is satisfied long before the window
+        // ends, so the window alone must hold the tier until its last frame.
+        for observation in 1..AdaptPolicy::STRESS_REPROMOTE_FRAMES {
             assert_eq!(
                 policy.observe(1_000_000, 500, budget, cap, PIXELS, false),
-                None
+                None,
+                "re-promoted at observation {observation}"
             );
         }
-        // After the hysteresis window, genuine trivial evidence re-promotes.
-        let mut promoted = None;
-        for _ in 0..120 {
-            if let Some(tier) = policy.observe(1_000_000, 500, budget, cap, PIXELS, false) {
-                promoted = Some(tier);
-                break;
-            }
-        }
-        assert!(promoted.is_some());
+        // The window's final observation re-promotes on genuine trivial
+        // evidence, straight to the top tier.
+        assert_eq!(
+            policy.observe(1_000_000, 500, budget, cap, PIXELS, false),
+            Some(AdaptPolicy::MAX_TIER)
+        );
     }
 
     #[test]
