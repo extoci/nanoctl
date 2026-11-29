@@ -211,39 +211,88 @@ fn offer_with_only_negotiated_video_payload(
 #[derive(Clone)]
 enum InputSender {
     Reliable(tokio::sync::mpsc::Sender<Bytes>),
-    Motion(MotionSlots<tokio::sync::watch::Sender<LatestReport>>),
+    Motion(Box<MotionSenders>),
 }
 
 #[cfg(any(feature = "media", test))]
 enum InputReceiver {
     Reliable(tokio::sync::mpsc::Receiver<Bytes>),
-    Motion(MotionSlots<tokio::sync::watch::Receiver<LatestReport>>),
+    Motion(Box<MotionReceivers>),
 }
 
 #[cfg(any(feature = "media", test))]
 type LatestReport = Option<Bytes>;
 
-/// The pointer lane keeps the latest report per kind: one shared slot would let a per-frame
-/// gamepad snapshot overwrite the pointer move sent in the same frame, and vice versa.
 #[cfg(any(feature = "media", test))]
-#[derive(Clone)]
-struct MotionSlots<T> {
-    pointer: T,
-    gamepad: T,
+const GAMEPAD_QUEUE_CAPACITY: usize = 32;
+
+#[cfg(any(feature = "media", test))]
+#[derive(Clone, Default)]
+struct GamepadFeedbackState {
+    revision: u64,
+    messages: std::collections::BTreeMap<(u8, u8, u8), (u64, Bytes)>,
 }
 
 #[cfg(any(feature = "media", test))]
-fn motion_channel() -> (
-    MotionSlots<tokio::sync::watch::Sender<LatestReport>>,
-    MotionSlots<tokio::sync::watch::Receiver<LatestReport>>,
-) {
+impl GamepadFeedbackState {
+    fn publish(&mut self, messages: Vec<Vec<u8>>) {
+        for message in messages {
+            // These packets come from the validated host encoder, not the network.
+            let tag = message[1];
+            let slot = message[2];
+            let sensor = if tag == 4 { message[4] } else { 0 };
+            self.revision = self.revision.wrapping_add(1);
+            self.messages
+                .insert((slot, tag, sensor), (self.revision, message.into()));
+        }
+    }
+}
+
+/// The pointer lane keeps the latest report per kind. Gamepads cannot use one
+/// coalescing slot because button press/release transitions are events, not
+/// steady state; they use a small bounded queue instead. Touch contacts and
+/// motion sensors each get their own coalescing watch lane so independent
+/// reports cannot overwrite one another.
+#[cfg(any(feature = "media", test))]
+#[derive(Clone)]
+struct MotionSenders {
+    pointer: tokio::sync::watch::Sender<LatestReport>,
+    gamepad: tokio::sync::mpsc::Sender<Bytes>,
+    extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
+}
+
+#[cfg(any(feature = "media", test))]
+struct MotionReceivers {
+    pointer: tokio::sync::watch::Receiver<LatestReport>,
+    gamepad: tokio::sync::mpsc::Receiver<Bytes>,
+    extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
+}
+
+#[cfg(any(feature = "media", test))]
+fn extended_lane(slot: usize, sublane: usize) -> usize {
+    slot * 4 + sublane
+}
+
+#[cfg(any(feature = "media", test))]
+fn motion_channel() -> (MotionSenders, MotionReceivers) {
     let (pointer, pointer_receiver) = tokio::sync::watch::channel(None);
-    let (gamepad, gamepad_receiver) = tokio::sync::watch::channel(None);
+    let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
+    let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
+    let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
     (
-        MotionSlots { pointer, gamepad },
-        MotionSlots {
+        MotionSenders {
+            pointer,
+            gamepad,
+            extended_gamepads: extended_senders
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        },
+        MotionReceivers {
             pointer: pointer_receiver,
             gamepad: gamepad_receiver,
+            extended_gamepads: extended_receivers
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
         },
     )
 }
@@ -257,22 +306,80 @@ fn is_gamepad_report(bytes: &[u8]) -> bool {
 }
 
 #[cfg(any(feature = "media", test))]
+fn extended_gamepad_lane_index(bytes: &[u8]) -> Option<usize> {
+    let slot = usize::from(*bytes.get(1)?);
+    if slot >= 4 {
+        return None;
+    }
+    match bytes.first().copied() {
+        Some(16) => {
+            (bytes.get(2).copied()? < 2).then(|| extended_lane(slot, usize::from(bytes[2])))
+        }
+        Some(17) => match bytes.get(2).copied()? {
+            0 => Some(extended_lane(slot, 2)),
+            1 => Some(extended_lane(slot, 3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "media", test))]
 impl InputReceiver {
     async fn recv(&mut self) -> Option<Bytes> {
         match self {
             Self::Reliable(receiver) => receiver.recv().await,
             Self::Motion(slots) => {
-                let gamepad = tokio::select! {
-                    changed = slots.pointer.changed() => changed.map(|()| false),
-                    changed = slots.gamepad.changed() => changed.map(|()| true),
+                enum Lane {
+                    Pointer,
+                    Gamepad(Bytes),
+                    Extended(usize),
                 }
-                .ok()?;
-                let slot = if gamepad {
-                    &mut slots.gamepad
-                } else {
-                    &mut slots.pointer
-                };
-                slot.borrow_and_update().clone()
+                let [
+                    e0,
+                    e1,
+                    e2,
+                    e3,
+                    e4,
+                    e5,
+                    e6,
+                    e7,
+                    e8,
+                    e9,
+                    e10,
+                    e11,
+                    e12,
+                    e13,
+                    e14,
+                    e15,
+                ] = &mut slots.extended_gamepads;
+                let lane = tokio::select! {
+                    changed = slots.pointer.changed() => changed.ok().map(|()| Lane::Pointer),
+                    report = slots.gamepad.recv() => report.map(Lane::Gamepad),
+                    changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
+                    changed = e1.changed() => changed.ok().map(|()| Lane::Extended(1)),
+                    changed = e2.changed() => changed.ok().map(|()| Lane::Extended(2)),
+                    changed = e3.changed() => changed.ok().map(|()| Lane::Extended(3)),
+                    changed = e4.changed() => changed.ok().map(|()| Lane::Extended(4)),
+                    changed = e5.changed() => changed.ok().map(|()| Lane::Extended(5)),
+                    changed = e6.changed() => changed.ok().map(|()| Lane::Extended(6)),
+                    changed = e7.changed() => changed.ok().map(|()| Lane::Extended(7)),
+                    changed = e8.changed() => changed.ok().map(|()| Lane::Extended(8)),
+                    changed = e9.changed() => changed.ok().map(|()| Lane::Extended(9)),
+                    changed = e10.changed() => changed.ok().map(|()| Lane::Extended(10)),
+                    changed = e11.changed() => changed.ok().map(|()| Lane::Extended(11)),
+                    changed = e12.changed() => changed.ok().map(|()| Lane::Extended(12)),
+                    changed = e13.changed() => changed.ok().map(|()| Lane::Extended(13)),
+                    changed = e14.changed() => changed.ok().map(|()| Lane::Extended(14)),
+                    changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
+                }?;
+                match lane {
+                    Lane::Gamepad(report) => Some(report),
+                    Lane::Pointer => slots.pointer.borrow_and_update().clone(),
+                    Lane::Extended(index) => {
+                        slots.extended_gamepads[index].borrow_and_update().clone()
+                    }
+                }
             }
         }
     }
@@ -299,17 +406,13 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
     let accepted = match sender {
         InputSender::Reliable(sender) => sender.send(bytes).await.is_ok(),
         InputSender::Motion(slots) => {
-            let slot = if is_gamepad_report(&bytes) {
-                &slots.gamepad
+            if let Some(index) = extended_gamepad_lane_index(&bytes) {
+                slots.extended_gamepads[index].send(Some(bytes)).is_ok()
+            } else if is_gamepad_report(&bytes) {
+                slots.gamepad.send(bytes).await.is_ok()
             } else {
-                &slots.pointer
-            };
-            // A heartbeat carries no state, so it must never evict a pending
-            // full snapshot from the lossy lane's single coalescing slot.
-            if bytes.len() == 1 && bytes[0] == 11 && slot.borrow().is_some() {
-                return InputAdmission::Accepted;
+                slots.pointer.send(Some(bytes)).is_ok()
             }
-            slot.send(Some(bytes)).is_ok()
         }
     };
     if accepted {
@@ -1002,6 +1105,10 @@ impl HostPeer {
         });
         #[cfg(feature = "media")]
         {
+            let (gamepad_feedback_sender, gamepad_feedback_receiver) =
+                tokio::sync::watch::channel(GamepadFeedbackState::default());
+            let gamepad_feedback_receiver =
+                Arc::new(std::sync::Mutex::new(Some(gamepad_feedback_receiver)));
             let input = if allow_remote_input {
                 match crate::input::InputController::new() {
                     Ok(input) => Some(Arc::new(std::sync::Mutex::new(input))),
@@ -1016,6 +1123,7 @@ impl HostPeer {
             if let Some(input) = &input {
                 let input = Arc::downgrade(input);
                 let mut shutdown = input_shutdown.subscribe();
+                let feedback_sender = gamepad_feedback_sender.clone();
                 input_tasks.push(tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_millis(10));
                     let mut tick = 0_u8;
@@ -1026,7 +1134,7 @@ impl HostPeer {
                                 let Some(input) = input.upgrade() else {
                                     break;
                                 };
-                                if let Ok(mut input) = input.lock() {
+                                let feedback = if let Ok(mut input) = input.lock() {
                                     input.pump_key_repeats(Instant::now());
                                     tick = tick.wrapping_add(1);
                                     if tick.is_multiple_of(5) {
@@ -1038,6 +1146,12 @@ impl HostPeer {
                                             Duration::from_millis(750),
                                         );
                                     }
+                                    input.take_gamepad_feedback()
+                                } else {
+                                    Vec::new()
+                                };
+                                if !feedback.is_empty() {
+                                    feedback_sender.send_modify(|state| state.publish(feedback));
                                 }
                             }
                         }
@@ -1063,7 +1177,7 @@ impl HostPeer {
                     blocked_notices.clone(),
                 ));
                 input_tasks.push(spawn_input_worker(
-                    InputReceiver::Motion(pointer_receiver),
+                    InputReceiver::Motion(Box::new(pointer_receiver)),
                     input.clone(),
                     crate::input::InputLane::PointerMotion,
                     None,
@@ -1074,7 +1188,6 @@ impl HostPeer {
                 ));
             }
             let input_revoked_for_channel = input_revoked.clone();
-            #[cfg(target_os = "windows")]
             let input_shutdown_for_channel = input_shutdown.clone();
             let clipboard = if allow_clipboard {
                 crate::clipboard::backend()
@@ -1086,6 +1199,7 @@ impl HostPeer {
             let viewer_limits_for_channel = viewer_limits.clone();
             let audio_enabled_for_channel = audio_enabled.clone();
             let link_feedback_for_channel = link_feedback.clone();
+            let gamepad_feedback_receiver_for_channel = gamepad_feedback_receiver.clone();
             // The data-channel video path carries the encoder's exact
             // temporal units: H.264/HEVC Annex-B or AV1 low-overhead OBUs.
             // A viewer in "auto" may open the channels before negotiation
@@ -1223,10 +1337,50 @@ impl HostPeer {
                         ));
                     }
                 }
+                if channel.label() == "nanoctl.control.v1"
+                    && let Some(mut feedback) = gamepad_feedback_receiver_for_channel
+                        .lock()
+                        .ok()
+                        .and_then(|mut receiver| receiver.take())
+                {
+                    let feedback_channel = channel.clone();
+                    let mut shutdown = input_shutdown_for_channel.subscribe();
+                    tokio::spawn(async move {
+                        let mut delivered = std::collections::BTreeMap::new();
+                        let mut retry = tokio::time::interval(Duration::from_millis(20));
+                        loop {
+                            tokio::select! {
+                                _ = shutdown.changed() => break,
+                                changed = feedback.changed() => {
+                                    if changed.is_err() { break; }
+                                }
+                                _ = retry.tick() => {}
+                            }
+                            if feedback_channel.ready_state()
+                                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                                || feedback_channel.buffered_amount().await > 4096
+                            {
+                                continue;
+                            }
+                            let latest = feedback.borrow_and_update().clone();
+                            for (key, (revision, bytes)) in latest.messages {
+                                if delivered.get(&key) == Some(&revision) { continue; }
+                                // Retry the latest value after congestion. Intermediate amplitudes
+                                // can be replaced, while sensor requests and stops remain pending.
+                                match tokio::time::timeout(
+                                    Duration::from_millis(100), feedback_channel.send(&bytes)
+                                ).await {
+                                    Ok(Ok(_)) => { delivered.insert(key, revision); }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    });
+                }
                 let sender = match channel.label() {
                     "nanoctl.control.v1" => InputSender::Reliable(control_sender.clone()),
                     "nanoctl.pointer.v1" | "nanoctl.gamepad.v1" => {
-                        InputSender::Motion(pointer_sender.clone())
+                        InputSender::Motion(Box::new(pointer_sender.clone()))
                     }
                     _ => return Box::pin(async {}),
                 };
@@ -2629,10 +2783,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_gamepad_queue_delivers_the_final_release() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for _ in 0..GAMEPAD_QUEUE_CAPACITY {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from_static(&[12, 1])).await,
+                InputAdmission::Accepted
+            );
+        }
+        let (admission, reports) = tokio::join!(
+            admit_input_message(&sender, Bytes::from_static(&[12, 0])),
+            async {
+                let mut reports = Vec::new();
+                for _ in 0..=GAMEPAD_QUEUE_CAPACITY {
+                    reports.push(receiver.recv().await.unwrap());
+                }
+                reports
+            }
+        );
+        assert_eq!(admission, InputAdmission::Accepted);
+        assert_eq!(reports.last().unwrap().as_ref(), &[12, 0]);
+    }
+
+    #[test]
+    fn feedback_mailbox_retains_negotiation_and_latest_stop_under_congestion() {
+        let mut state = GamepadFeedbackState::default();
+        state.publish(vec![
+            vec![19, 4, 0, 3, 0, 120, 0],
+            vec![19, 4, 0, 3, 1, 120, 0],
+        ]);
+        for amplitude in 0..100_u8 {
+            state.publish(vec![vec![19, 1, 0, 6, amplitude, 0, 0, 0, 0, 0]]);
+        }
+        let stop = vec![19, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+        state.publish(vec![stop.clone()]);
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages[&(0, 1, 0)].1.as_ref(), stop.as_slice());
+        assert_eq!(state.messages[&(0, 4, 0)].1[5], 120);
+        assert_eq!(state.messages[&(0, 4, 1)].1[5], 120);
+        let revision = state.messages[&(0, 1, 0)].0;
+        state.publish(vec![stop]);
+        assert_ne!(state.messages[&(0, 1, 0)].0, revision);
+    }
+
+    #[tokio::test]
     async fn pointer_motion_is_coalesced_to_the_latest_event() {
         let (sender, receiver) = motion_channel();
-        let sender = InputSender::Motion(sender);
-        let mut receiver = InputReceiver::Motion(receiver);
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
         for index in 0_u32..500 {
             assert_eq!(
                 admit_input_message(&sender, Bytes::from(index.to_be_bytes().to_vec())).await,
@@ -2642,6 +2842,29 @@ mod tests {
         assert_eq!(
             receiver.recv().await.unwrap().as_ref(),
             499_u32.to_be_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn extended_gamepad_motion_coalesces_per_controller_slot() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch = |slot: u8, x: u8| Bytes::from(vec![16, slot, 0, 1, x, 0, 0, 0]);
+        for message in [touch(0, 1), touch(1, 2), touch(0, 3)] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = [
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [vec![16, 0, 0, 1, 3, 0, 0, 0], vec![16, 1, 0, 1, 2, 0, 0, 0]]
         );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
@@ -2653,8 +2876,8 @@ mod tests {
     #[tokio::test]
     async fn gamepad_snapshots_and_pointer_motion_coalesce_in_separate_slots() {
         let (sender, receiver) = motion_channel();
-        let sender = InputSender::Motion(sender);
-        let mut receiver = InputReceiver::Motion(receiver);
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
         let pointer = |x: u32| {
             let x = x.min(65535) as u16;
             vec![1, x as u8, (x >> 8) as u8, 0, 0]
@@ -2681,7 +2904,7 @@ mod tests {
             ]
         };
         // Each viewer frame sends its pointer move just before the frame's gamepad poll.
-        for frame in 1_u32..=100 {
+        for frame in 1_u32..=GAMEPAD_QUEUE_CAPACITY as u32 {
             for message in [pointer(frame), gamepad(frame)] {
                 assert_eq!(
                     admit_input_message(&sender, Bytes::from(message)).await,
@@ -2694,12 +2917,37 @@ mod tests {
             receiver.recv().await.unwrap().to_vec(),
         ];
         delivered.sort();
-        assert_eq!(delivered, [pointer(100), gamepad(100)]);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
-                .await
-                .is_err()
+        assert_eq!(
+            delivered,
+            [pointer(GAMEPAD_QUEUE_CAPACITY as u32), gamepad(1)]
         );
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(2));
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(3));
+    }
+
+    #[tokio::test]
+    async fn extended_touch_and_motion_use_independent_coalescing_lanes() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch0 = Bytes::from_static(&[16, 0, 0, 1, 0, 2, 0]);
+        let touch1 = Bytes::from_static(&[16, 0, 1, 3, 0, 4, 0]);
+        let gyro = Bytes::from_static(&[17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let accel = Bytes::from_static(&[17, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for message in [touch0.clone(), touch1.clone(), gyro.clone(), accel.clone()] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = Vec::new();
+        for _ in 0..4 {
+            delivered.push(receiver.recv().await.unwrap());
+        }
+        delivered.sort();
+        let mut expected = vec![touch0, touch1, gyro, accel];
+        expected.sort();
+        assert_eq!(delivered, expected);
     }
 
     proptest! {

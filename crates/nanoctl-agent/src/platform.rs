@@ -32,6 +32,7 @@ pub struct Capabilities {
     remote_input: bool,
     binary_input: bool,
     gamepad: bool,
+    gamepad_extended: bool,
     clipboard: bool,
     system_audio: bool,
     #[cfg(all(feature = "media", target_os = "windows"))]
@@ -134,6 +135,7 @@ pub fn capabilities(
         remote_input: remote_input_enabled && input,
         binary_input: cfg!(feature = "media"),
         gamepad: gamepad_available(remote_input_enabled && input),
+        gamepad_extended: cfg!(feature = "media"),
         clipboard: clipboard_available(clipboard_enabled && remote_input_enabled && input),
         #[cfg(all(feature = "media", target_os = "windows"))]
         system_audio: audio_outputs

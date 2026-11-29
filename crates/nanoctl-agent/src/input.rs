@@ -706,7 +706,12 @@ impl InputController {
                 }
                 Ok(None)
             }
-            ControlMessage::GamepadExtended(_) => Ok(None),
+            ControlMessage::GamepadExtended(message) => {
+                if !self.gamepads_revoked {
+                    self.gamepads.update_extended(message)?;
+                }
+                Ok(None)
+            }
             ControlMessage::Display { display_id } => {
                 self.select_display(&display_id)?;
                 Ok(Some(display_id))
@@ -892,6 +897,17 @@ impl InputController {
     /// detaches the virtual controllers for good.
     pub fn neutralize_gamepads(&mut self) {
         self.gamepads.neutralize();
+    }
+
+    pub fn take_gamepad_feedback(&mut self) -> Vec<Vec<u8>> {
+        if self.gamepads_revoked {
+            return Vec::new();
+        }
+        self.gamepads
+            .take_feedback()
+            .iter()
+            .filter_map(|feedback| crate::gamepad_wire::encode_feedback(feedback).ok())
+            .collect()
     }
 
     pub fn revoke_gamepads(&mut self) {
