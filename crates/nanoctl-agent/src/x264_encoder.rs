@@ -161,6 +161,7 @@ struct AdaptPolicy {
     cooldown: u32,
     switches: u32,
     network_constrained: bool,
+    stress_wait: u32,
 }
 
 impl AdaptPolicy {
@@ -179,6 +180,13 @@ impl AdaptPolicy {
     const STRESS_FRAMES: u32 = 20;
     /// Minimum frames between any two tier switches.
     const SWITCH_COOLDOWN: u32 = 60;
+    /// Frames a stress demotion blocks ladder re-promotion (~10s at 60fps).
+    /// Without this hysteresis, capped dense content ping-pongs across the
+    /// byte-ratio thresholds every second — each switch costs a re-open IDR.
+    /// Only the first-session trivial jump (no prior switch) is exempt; once
+    /// stress has demoted, every later promotion, including the in-ladder
+    /// trivial jump, waits out this window.
+    const STRESS_REPROMOTE_FRAMES: u32 = 600;
     const EWMA_ALPHA: f64 = 0.1;
     /// Measured 5px/frame testsrc scrolling stays below 0.09 bits/pixel at
     /// 640x360 and above, while the same codec path stays above 0.20
@@ -221,6 +229,7 @@ impl AdaptPolicy {
         let encode = encode_ns as f64;
         let bytes = au_bytes as f64;
         self.cooldown = self.cooldown.saturating_add(1);
+        self.stress_wait = self.stress_wait.saturating_sub(1);
         if keyframe {
             // Intra frames are one-off repair/re-open events, not evidence of
             // delta cost. Counting their bytes or encode time in either EWMA
@@ -245,6 +254,7 @@ impl AdaptPolicy {
         }
         // Hard overload: drop straight to the safe tier.
         if self.tier > 0 && self.encode_ewma_ns > 0.85 * budget_ns {
+            self.stress_wait = Self::STRESS_REPROMOTE_FRAMES;
             return Some(0);
         }
         let byte_stress = self.bytes_ewma > 0.85 * cap_bytes;
@@ -254,10 +264,18 @@ impl AdaptPolicy {
         // the bucket is expected to be full; falling back would spend the
         // scarce bytes less efficiently for no latency benefit. CPU overload
         // remains a hard stress signal in both cases.
-        if self.encode_ewma_ns > 0.55 * budget_ns || (byte_stress && !self.network_constrained) {
+        // Byte pressure only demotes tiers whose extra analysis actually
+        // costs meaningful CPU on dense content. Tier 1 (CABAC/8x8) is cheap
+        // by design and never hurts fps while encode time fits the budget —
+        // dropping it on byte pressure alone caused the measured tier0<->tier1
+        // ping-pong (10+ re-open IDRs in 30s of gameplay on master).
+        let encode_stress = self.encode_ewma_ns > 0.55 * budget_ns;
+        if encode_stress || (byte_stress && !self.network_constrained) {
             self.ease_frames = 0;
             self.stress_frames = self.stress_frames.saturating_add(1);
-            if self.tier > 0 && self.stress_frames >= Self::STRESS_FRAMES {
+            let demotable = encode_stress || self.tier >= 2;
+            if self.tier > 0 && demotable && self.stress_frames >= Self::STRESS_FRAMES {
+                self.stress_wait = Self::STRESS_REPROMOTE_FRAMES;
                 return Some(self.tier - 1);
             }
             return None;
@@ -281,6 +299,7 @@ impl AdaptPolicy {
         if self.tier < max_tier
             && self.ease_frames >= Self::EASE_FRAMES[self.tier as usize]
             && self.cooldown >= Self::SWITCH_COOLDOWN
+            && self.stress_wait == 0
             && self.encode_ewma_ns < 0.30 * budget_ns
             && (self.bytes_ewma < 0.50 * cap_bytes || self.network_constrained)
         {
@@ -357,6 +376,7 @@ impl X264Encoder {
                 cooldown: 0,
                 switches: 0,
                 network_constrained: false,
+                stress_wait: 0,
             },
             adapt_enabled: !matches!(
                 std::env::var("NANOCTL_X264_ADAPT").as_deref(),
@@ -859,6 +879,7 @@ mod tests {
             cooldown: 0,
             switches: 0,
             network_constrained: false,
+            stress_wait: 0,
         };
         let budget = 1_000_000_000.0 / 60.0;
         let cap = 100_000.0 * 125.0 / 60.0;
@@ -875,6 +896,74 @@ mod tests {
     }
 
     #[test]
+    fn adapt_policy_tier1_survives_byte_pressure_and_stress_blocks_repromotion() {
+        let budget = 1_000_000_000.0 / 60.0;
+        let cap = 4_000.0 * 125.0 / 60.0;
+        // Dense capped gameplay: bytes ride the VBV cap, encode is fast.
+        // Tier 1 must never demote on byte pressure alone — that was the
+        // tier0<->tier1 ping-pong measured on master gameplay.
+        let mut policy = AdaptPolicy {
+            tier: 1,
+            encode_ewma_ns: 0.0,
+            bytes_ewma: 0.0,
+            ease_frames: 0,
+            stress_frames: 0,
+            cooldown: 0,
+            switches: 1,
+            network_constrained: false,
+            stress_wait: 0,
+        };
+        for _ in 0..300 {
+            assert_eq!(
+                policy.observe(4_000_000, (cap * 0.95) as usize, budget, cap, PIXELS, false),
+                None
+            );
+        }
+        assert_eq!(policy.tier, 1);
+
+        // A stress demotion from tier 2 arms re-promotion hysteresis: even
+        // perfect ease evidence cannot re-promote for STRESS_REPROMOTE_FRAMES.
+        let mut policy = AdaptPolicy {
+            tier: 2,
+            encode_ewma_ns: 0.0,
+            bytes_ewma: 0.0,
+            ease_frames: 0,
+            stress_frames: 0,
+            cooldown: 0,
+            switches: 1,
+            network_constrained: false,
+            stress_wait: 0,
+        };
+        let mut demoted = None;
+        for _ in 0..120 {
+            if let Some(tier) =
+                policy.observe(4_000_000, (cap * 0.95) as usize, budget, cap, PIXELS, false)
+            {
+                demoted = Some(tier);
+                break;
+            }
+        }
+        assert_eq!(demoted, Some(1));
+        policy.committed(1);
+        assert!(policy.stress_wait > 0);
+        // Every other promotion gate is satisfied long before the window
+        // ends, so the window alone must hold the tier until its last frame.
+        for observation in 1..AdaptPolicy::STRESS_REPROMOTE_FRAMES {
+            assert_eq!(
+                policy.observe(1_000_000, 500, budget, cap, PIXELS, false),
+                None,
+                "re-promoted at observation {observation}"
+            );
+        }
+        // The window's final observation re-promotes on genuine trivial
+        // evidence, straight to the top tier.
+        assert_eq!(
+            policy.observe(1_000_000, 500, budget, cap, PIXELS, false),
+            Some(AdaptPolicy::MAX_TIER)
+        );
+    }
+
+    #[test]
     fn adapt_policy_promotes_on_ease_demotes_on_stress() {
         let mut policy = AdaptPolicy {
             tier: 0,
@@ -885,6 +974,7 @@ mod tests {
             cooldown: 0,
             switches: 0,
             network_constrained: false,
+            stress_wait: 0,
         };
         let budget = 1_000_000_000.0 / 60.0;
         let cap = 4_000.0 * 125.0 / 60.0;
@@ -911,6 +1001,7 @@ mod tests {
             cooldown: 0,
             switches: 0,
             network_constrained: false,
+            stress_wait: 0,
         };
         for _ in 0..AdaptPolicy::INITIAL_TRIVIAL_EASE_FRAMES - 1 {
             assert_eq!(
@@ -957,6 +1048,7 @@ mod tests {
             cooldown: 0,
             switches: 1,
             network_constrained: false,
+            stress_wait: 0,
         };
         for _ in 0..20 {
             assert_eq!(
@@ -990,6 +1082,7 @@ mod tests {
             cooldown: 0,
             switches: 0,
             network_constrained: false,
+            stress_wait: 0,
         };
         let budget = 1_000_000_000.0 / 60.0;
         let cap = 100_000.0 * 125.0 / 60.0;
@@ -1029,6 +1122,7 @@ mod tests {
             cooldown: 0,
             switches: 0,
             network_constrained: true,
+            stress_wait: 0,
         };
         let budget = 1_000_000_000.0 / 60.0;
         let cap = 4_000.0 * 125.0 / 60.0;
