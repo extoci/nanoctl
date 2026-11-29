@@ -821,3 +821,62 @@ kbd {
   right: 16px;
   border-radius: 10px;
 }
+.bench-pill,
+.bench-panel {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 30;
+  background: rgba(15, 20, 28, 0.92);
+  color: #f0f4f8;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  backdrop-filter: blur(8px);
+  font-size: 13px;
+}
+.bench-pill {
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.bench-panel {
+  padding: 12px;
+  width: min(360px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bench-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.bench-controls {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bench-controls select {
+  flex: 1 1 auto;
+  min-width: 80px;
+}
+.bench-error {
+  color: #ff8a8a;
+  font-size: 12px;
+}
+.bench-result {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bench-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+.bench-actions {
+  display: flex;
+  gap: 6px;
+}

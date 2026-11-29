@@ -19,6 +19,7 @@ import {
   type CodecChoice,
 } from "./lib/video-codec";
 import "./style.css";
+import { BenchHostPanel } from "./lib/bench-panel";
 import { HostPicker } from "./lib/host-picker";
 import {
   buildDebugReport,
@@ -603,6 +604,14 @@ function Viewer() {
           <button className="notice" onClick={() => setNotice("")}>
             {notice} ×
           </button>
+        )}
+        {info?.benchMode?.enabled && (
+          <BenchHostPanel
+            benchMode={info.benchMode}
+            hostName={hostName}
+            metrics={snapshot.metrics}
+            live={live}
+          />
         )}
       </section>
       {soundPrompt && (

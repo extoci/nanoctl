@@ -17,6 +17,32 @@ pub async fn run(
     .await
 }
 
+/// Runs the real nanoctl server in benchmark mode (injected synthetic/clip video
+/// instead of desktop capture) without touching the background service lock.
+pub async fn run_bench_host(
+    config: AgentConfig,
+    bench: std::sync::Arc<crate::bench_host::BenchHostState>,
+) -> Result<()> {
+    #[cfg(all(feature = "media", windows))]
+    let _timer_resolution = TimerResolutionGuard::acquire();
+    let state = crate::server::ServerState::new_bench_host(
+        config.clone(),
+        crate::tailnet::real(&config.tailnet),
+        bench,
+    );
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
+    let reason = tokio::signal::ctrl_c()
+        .await
+        .context("cannot listen for Ctrl+C")
+        .map(|()| "Ctrl+C")?;
+    tracing::info!(target: "nanoctl::status", reason, "Bench host shutting down");
+    shutdown.send_replace(true);
+    state.stop().await;
+    server.await??;
+    Ok(())
+}
+
 pub(crate) async fn wait_for_stop_request(control: &ServiceControl) -> Result<&'static str> {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     loop {
