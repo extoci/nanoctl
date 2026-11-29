@@ -4437,6 +4437,17 @@ fn spawn_video_inner(
                         video_data_channel.needs_keyframe.load(Ordering::Acquire) && !is_idr;
                     if let Some(channel) = target {
                         if !skip_live_delta {
+                            if is_idr {
+                                // Advise the viewer before the first byte arrives.
+                                // Even an unfragmented IDR can spend hundreds of
+                                // milliseconds behind SCTP congestion on a WAN;
+                                // this tiny ordered reliable message lets the
+                                // receiver stop duplicate KF retries during that
+                                // flight time without changing the frame format.
+                                if let Err(error) = channel.send_text(format!("KI{seq}")).await {
+                                    tracing::debug!(%error, "video keyframe in-flight signal failed");
+                                }
+                            }
                             let dc_send_started = Instant::now();
                             let wire_len = messages.iter().map(|msg| msg.len()).sum::<usize>();
                             if is_idr {
