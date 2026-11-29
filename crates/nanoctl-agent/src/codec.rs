@@ -250,7 +250,8 @@ fn offers_h264_cabac(parameters: &str) -> bool {
 }
 
 fn h264_profile_iop(parameters: &str) -> Option<(u8, u8)> {
-    let value = fmtp_value(parameters, "profile-level-id").filter(|value| value.len() == 6)?;
+    let value = fmtp_value(parameters, "profile-level-id")
+        .filter(|value| value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
     let profile = u8::from_str_radix(&value[..2], 16).ok()?;
     let iop = u8::from_str_radix(&value[2..4], 16).ok()?;
     Some((profile, iop))
@@ -477,6 +478,19 @@ a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n";
             NegotiatedCodec::default_h264().h264_profile_level_id(),
             "42e034"
         );
+    }
+
+    #[test]
+    fn malformed_h264_profiles_do_not_enable_cabac() {
+        for profile in ["4d0éx", "4d00zz", "6400zz", "4d001", "4d001ff"] {
+            let offer = format!(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id={profile}\r\n"
+            );
+            let chosen = negotiate(&offer, &[VideoCodec::H264], CodecPreference::Auto);
+            assert!(!chosen.h264_cabac, "{profile}");
+            assert!(!chosen.h264_high, "{profile}");
+            assert_eq!(chosen.h264_profile_level_id(), "42e034", "{profile}");
+        }
     }
 
     const CHROME_OFFER: &str = "v=0\r\n\

@@ -2670,9 +2670,9 @@ fn openh264_slice_len(bitrate_kbps: u32, max_fps: u16, threads: u16) -> u32 {
     (frame_bytes / u64::from(threads.max(1))).clamp(2_048, 16_384) as u32
 }
 
-/// Toggle OpenH264 entropy coding in place after the encoder has initialized. Recreating
-/// the encoder leaves a window where bitrate updates can reach an uninitialized native object;
-/// SVC param adjustment avoids that and the following IDR carries the new SPS in-band.
+/// Prepare an initialized native context before committing an entropy/profile change.
+/// OpenH264's SVC parameter update can destroy its context before reinitialization fails,
+/// so the active context must stay untouched until the replacement is ready.
 fn set_openh264_cabac(encoder: &mut Encoder, enabled: bool) -> Result<()> {
     let mut params = openh264_sys2::SEncParamExt::default();
     // SAFETY: GetOption synchronously writes this matching parameter structure for an initialized encoder.
@@ -2685,21 +2685,52 @@ fn set_openh264_cabac(encoder: &mut Encoder, enabled: bool) -> Result<()> {
     if result != 0 {
         bail!("OpenH264 parameter read failed before CABAC switch: {result}");
     }
+    // GetOption returns the validated slice payload limit, with native header allowances
+    // already removed. Feed the configured NAL limit back into validation on every switch.
+    params.sSpatialLayers[0]
+        .sSliceArgument
+        .uiSliceSizeConstraint = params.uiMaxNalSize;
     params.iEntropyCodingModeFlag = if enabled { 1 } else { 0 };
     params.sSpatialLayers[0].uiProfileIdc = if enabled {
         openh264_sys2::PRO_MAIN
     } else {
         openh264_sys2::PRO_BASELINE
     };
-    // SAFETY: SetOption synchronously consumes this matching parameter structure without taking ownership.
+    replace_openh264_params(encoder, params)
+}
+
+fn replace_openh264_params(
+    encoder: &mut Encoder,
+    mut params: openh264_sys2::SEncParamExt,
+) -> Result<()> {
+    // The Rust wrapper exposes SetOption only for initialized encoders. Initialize a
+    // small temporary context, then apply the active encoder's complete parameters.
+    let mut replacement = Encoder::with_api_config(
+        OpenH264API::from_source(),
+        EncoderConfig::new().num_threads(1),
+    )
+    .context("OpenH264 CABAC replacement is unavailable")?;
+    replacement
+        .encode(&I420Frame::new(16, 16)?)
+        .context("OpenH264 CABAC replacement initialization failed")?;
+    // SAFETY: SetOption synchronously consumes the matching parameter structure. Only
+    // the replacement can lose its native context on failure; the active encoder is intact.
     let result = unsafe {
-        encoder.raw_api().set_option(
+        replacement.raw_api().set_option(
             openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
             std::ptr::from_mut(&mut params).cast(),
         )
     };
     if result != 0 {
         bail!("OpenH264 CABAC parameter update failed: {result}");
+    }
+    // SAFETY: The replacement now has the active encoder's dimensions and I420 format.
+    // Keep the active wrapper's cached dimensions/configuration so its next encode does
+    // not overwrite these parameters with the temporary 16x16 initialization settings.
+    // No encoded bitstream can be borrowed across this exclusive access. The next encode
+    // overwrites its bitstream info, and dropping replacement releases the old context.
+    unsafe {
+        std::mem::swap(encoder.raw_api(), replacement.raw_api());
     }
     encoder.force_intra_frame();
     Ok(())
@@ -6570,7 +6601,7 @@ mod tests {
     }
 
     #[test]
-    fn software_encoder_switches_cabac_in_place_with_main_profile() {
+    fn software_encoder_switches_cabac_with_main_profile() {
         let mut encoder = super::create_encoder(4_000, 60, LatencyMode::Balanced).unwrap();
         let mut frame = super::I420Frame::new(16, 16).unwrap();
         frame.read_rgba(&[128; 16 * 16 * 4]).unwrap();
@@ -6623,6 +6654,75 @@ mod tests {
             params.sSpatialLayers[0].uiProfileIdc,
             openh264_sys2::PRO_BASELINE
         );
+    }
+
+    #[test]
+    fn software_encoder_preserves_slice_limit_across_repeated_cabac_switches() {
+        let mut encoder = super::create_encoder(1_000, 60, LatencyMode::Balanced).unwrap();
+        let mut frame = super::I420Frame::new(64, 64).unwrap();
+        frame.read_rgba(&[128; 64 * 64 * 4]).unwrap();
+        encoder.encode(&frame).unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let mut initial_slice_limit = None;
+        for switch in 0..128 {
+            let enabled = switch % 2 == 0;
+            super::set_openh264_cabac(&mut encoder, enabled).unwrap();
+            let access_unit = encoder.encode(&frame).unwrap().to_vec();
+            assert_eq!(h264_pps_entropy_coding_enabled(&access_unit), Some(enabled));
+            assert!(decoder.decode(&access_unit).unwrap().is_some());
+            let mut params = openh264_sys2::SEncParamExt::default();
+            // SAFETY: GetOption synchronously writes the matching initialized parameter structure.
+            let result = unsafe {
+                encoder.raw_api().get_option(
+                    openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+                    std::ptr::from_mut(&mut params).cast(),
+                )
+            };
+            assert_eq!(result, 0);
+            let slice_limit = params.sSpatialLayers[0]
+                .sSliceArgument
+                .uiSliceSizeConstraint;
+            assert_eq!(*initial_slice_limit.get_or_insert(slice_limit), slice_limit);
+            assert_eq!(params.uiMaxNalSize, 2_048);
+        }
+    }
+
+    #[test]
+    fn software_encoder_keeps_working_after_cabac_reinitialization_fails() {
+        let mut encoder = SoftwareEncoder::new(1_000, 60, LatencyMode::Balanced, true).unwrap();
+        let image =
+            xcap::image::RgbaImage::from_pixel(64, 64, xcap::image::Rgba([64, 128, 192, 255]));
+        let view = super::RgbaFrame::from_raw(64, 64, image.as_raw().as_slice()).unwrap();
+        encoder.encode(&view).unwrap();
+        let mut params = openh264_sys2::SEncParamExt::default();
+        // SAFETY: GetOption synchronously writes the matching initialized parameter structure.
+        let result = unsafe {
+            encoder.encoder.raw_api().get_option(
+                openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+                std::ptr::from_mut(&mut params).cast(),
+            )
+        };
+        assert_eq!(result, 0);
+        params.iEntropyCodingModeFlag = 1;
+        params.sSpatialLayers[0].uiProfileIdc = openh264_sys2::PRO_MAIN;
+        // Native validation accepts 410, subtracts 20, then destroys the context to
+        // reinitialize it. The second validation rejects the remaining 390 bytes.
+        params.sSpatialLayers[0]
+            .sSliceArgument
+            .uiSliceSizeConstraint = 410;
+        assert!(super::replace_openh264_params(&mut encoder.encoder, params).is_err());
+        encoder.set_bitrate(1_500).unwrap();
+        encoder.force_keyframe();
+        let access_unit = encoder.encode(&view).unwrap().bytes;
+        assert_eq!(h264_sps_profile(&access_unit), Some(66));
+        assert_eq!(h264_pps_entropy_coding_enabled(&access_unit), Some(false));
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        assert!(decoder.decode(&access_unit).unwrap().is_some());
+        assert!(super::encoder_statistics(&mut encoder.encoder).is_ok());
+        super::set_openh264_cabac(&mut encoder.encoder, true).unwrap();
+        let access_unit = encoder.encode(&view).unwrap().bytes;
+        assert_eq!(h264_pps_entropy_coding_enabled(&access_unit), Some(true));
+        assert!(decoder.decode(&access_unit).unwrap().is_some());
     }
 
     #[test]

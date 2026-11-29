@@ -1348,21 +1348,40 @@ describe("webcodecs video gating and teardown", () => {
     }
   });
 
-  test("clean H.264 profile switches reconfigure without resetting queued frames", () => {
-    installBrowserGlobals(() => 0);
-    const decoded: string[] = [];
+  test("clean H.264 profile switches reconfigure without resetting queued frames", async () => {
+    let now = 0;
+    installBrowserGlobals(() => now);
+    const queued: { type: string; timestamp: number }[] = [];
+    const presented: number[] = [];
+    const decoders: FakeVideoDecoderForProfileSwitch[] = [];
     const configuredCodecs: string[] = [];
     let resets = 0;
     class FakeVideoDecoderForProfileSwitch {
-      decodeQueueSize = 0;
+      constructor(private readonly init: { output: (frame: unknown) => void }) {
+        decoders.push(this);
+      }
+      get decodeQueueSize() {
+        return queued.length;
+      }
       configure(config: { codec: string }) {
         configuredCodecs.push(config.codec);
       }
       reset() {
         resets += 1;
+        queued.length = 0;
       }
-      decode(chunk: { init: { type: string } }) {
-        decoded.push(chunk.init.type);
+      decode(chunk: { init: { type: string; timestamp: number } }) {
+        queued.push(chunk.init);
+      }
+      drain() {
+        for (const chunk of queued.splice(0)) {
+          this.init.output({
+            timestamp: chunk.timestamp,
+            displayWidth: 64,
+            displayHeight: 64,
+            close() {},
+          });
+        }
       }
       close() {}
     }
@@ -1371,7 +1390,11 @@ describe("webcodecs video gating and teardown", () => {
     }
     class FakeTrackGenerator {
       track = { stop() {} };
-      writable = new WritableStream();
+      writable = new WritableStream({
+        write(frame: { timestamp: number }) {
+          presented.push(frame.timestamp);
+        },
+      });
     }
     defineGlobal("VideoDecoder", FakeVideoDecoderForProfileSwitch);
     defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
@@ -1380,7 +1403,7 @@ describe("webcodecs video gating and teardown", () => {
       ownerDocument: { createElement: () => ({}) },
     });
     const channel = new FakeDataChannel();
-    attachDataChannelVideo(
+    const attached = attachDataChannelVideo(
       channel as unknown as RTCDataChannel,
       null,
       video as unknown as HTMLVideoElement,
@@ -1419,10 +1442,22 @@ describe("webcodecs video gating and teardown", () => {
       return bytes.buffer;
     };
     channel.onmessage?.({ data: keyframe(0, 0x42) } as MessageEvent);
+    expect(decoders[0]!.decodeQueueSize).toBe(1);
+    const firstTimestamp = queued[0]!.timestamp;
+    now = 16;
     channel.onmessage?.({ data: keyframe(1, 0x4d) } as MessageEvent);
-    expect(decoded).toEqual(["key", "key"]);
+    expect(decoders[0]!.decodeQueueSize).toBe(2);
+    expect(queued.map((chunk) => chunk.type)).toEqual(["key", "key"]);
+    const expectedTimestamps = queued.map((chunk) => chunk.timestamp);
+    expect(expectedTimestamps[0]).toBe(firstTimestamp);
+    expect(expectedTimestamps[1]).toBeGreaterThan(firstTimestamp);
+    decoders[0]!.drain();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(presented).toEqual(expectedTimestamps);
+    expect(decoders[0]!.decodeQueueSize).toBe(0);
     expect(configuredCodecs).toEqual(["avc1.42001f", "avc1.4d001f"]);
     expect(resets).toBe(0);
+    attached?.drop();
   });
 
   test("data-channel stats expose wire bytes, decode shape, and loss counters", () => {
