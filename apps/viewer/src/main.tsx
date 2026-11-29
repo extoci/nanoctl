@@ -15,6 +15,7 @@ import type {
 import { SocketSession, type SocketStatus } from "./lib/socket-session";
 import { TouchGestures, attachTouchInput, videoGeometry, type TouchMode } from "./lib/touch-input";
 import { SoftKeyboard } from "./soft-keyboard";
+import { sonyHidAvailable } from "./lib/webhid-sony";
 import { SoundPlayback, type SoundState } from "./lib/sound";
 import {
   CODEC_CHOICES,
@@ -820,6 +821,22 @@ function Viewer() {
                 {!info.capabilities.gamepad
                   ? "Gamepad unavailable"
                   : `Gamepad ${snapshot.gamepadEnabled ? "on" : "off"}`}
+              </button>
+            )}
+            {showGamepad && sonyHidAvailable() && (
+              <button
+                disabled={terminal}
+                title="Use event-driven Sony HID input, touch, motion, battery, rumble, and light bar in Chromium"
+                onClick={() => {
+                  transport.current?.controller?.setGamepadEnabled(true);
+                  void transport.current?.controller?.connectEnhancedGamepad();
+                }}
+              >
+                {snapshot.enhancedGamepadStatus === "matching"
+                  ? "Press a face button on the selected controller"
+                  : snapshot.enhancedGamepadStatus === "connected"
+                    ? "Enhanced PlayStation controller connected"
+                    : "Enhanced PlayStation Controller (WebHID)"}
               </button>
             )}
             {showGamepad && snapshot.gamepadEnabled && (

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { encodeGamepadFeedback } from "@nanoctl/protocol";
+import { encodeGamepadFeedback, decodeGamepadExtendedInput } from "@nanoctl/protocol";
 import { RemoteSessionController, wheelPixels, type HostSignalRow } from "./remote-session";
 import { attachDataChannelVideo, attachWebCodecsVideo } from "./webcodecs-video";
 
@@ -429,6 +429,122 @@ describe("remote session lifecycle", () => {
     expect(channel.sent).toEqual([]);
     await controller.stop();
     expect(resets).toBeGreaterThan(0);
+  });
+
+  test("enhanced Sony input reuses its browser slot, retries releases, and updates emulation", async () => {
+    const polls: (() => void)[] = [];
+    installBrowserGlobals((callback) => {
+      polls.push(callback);
+      return polls.length;
+    });
+    const pads = [0, 1].map((index) => ({
+      index,
+      id: "DualSense Wireless Controller",
+      connected: true,
+      mapping: "standard",
+      axes: [0, 0, 0, 0],
+      buttons: Array.from({ length: 18 }, () => ({ pressed: false, value: 0 })),
+    }));
+    let input: ((event: { device: unknown; reportId: number; data: DataView }) => void) | undefined;
+    const device = {
+      vendorId: 0x054c,
+      productId: 0x0ce6,
+      opened: false,
+      open: async function () {
+        this.opened = true;
+      },
+      close: async function () {
+        this.opened = false;
+      },
+      sendReport: async () => {},
+      addEventListener: (_type: "inputreport", listener: NonNullable<typeof input>) => {
+        input = listener;
+      },
+      removeEventListener: () => {
+        input = undefined;
+      },
+    };
+    defineGlobal("navigator", {
+      getGamepads: () => pads,
+      hid: { requestDevice: async () => [device] },
+    });
+    const peer = new FakePeer();
+    const controller = new RemoteSessionController({
+      sessionId: "session",
+      controllerEpoch: "controller",
+      displays: [],
+      iceServers: [],
+      video: new FakeVideo() as unknown as HTMLVideoElement,
+      gamepadAvailable: true,
+      gamepadExtended: true,
+      preferences: { inputEnabled: true },
+      operations: { sendSignal: async () => null, endSession: async () => null },
+      peerFactory: () => peer as unknown as RTCPeerConnection,
+      onSnapshot: () => {},
+    });
+    await controller.start();
+    peer.connectionState = "connected";
+    peer.onconnectionstatechange?.();
+    controller.setGamepadEnabled(true);
+    for (const poll of polls) poll();
+    expect(await controller.connectEnhancedGamepad()).toBe(true);
+    expect(controller.snapshot.enhancedGamepadStatus).toBe("matching");
+    const full = new Uint8Array(64);
+    full.fill(128, 1, 5);
+    full[0] = 1;
+    full[8] = 8;
+    full[33] = 128;
+    full[37] = 128;
+    const emit = () => input!({ device, reportId: 1, data: new DataView(full.buffer, 1) });
+    emit();
+    expect(controller.snapshot.enhancedGamepadStatus).toBe("matching");
+    pads[1]!.buttons[0] = { pressed: true, value: 1 };
+    full[8] = 0x28;
+    emit();
+    expect(controller.snapshot.enhancedGamepadStatus).toBe("connected");
+    const control = peer.channels.get("nanoctl.control.v1")!;
+    const extended = () =>
+      (control.sent as unknown[])
+        .filter((item): item is ArrayBuffer => item instanceof ArrayBuffer)
+        .map((item) => decodeGamepadExtendedInput(item));
+    expect(
+      extended().find((item) => item?.type === "gamepad-arrival" && item.slot === 1),
+    ).toMatchObject({ emulation: "dualShock4" });
+    const fullSnapshot = control.sent
+      .filter((item) => typeof item === "string")
+      .map((item) => JSON.parse(item))
+      .filter((item) => item.type === "gamepad")
+      .at(-1);
+    expect(fullSnapshot.pads.map((entry: number[]) => entry[0])).toEqual([0, 1]);
+    full[33] = 0;
+    emit();
+    control.bufferedAmount = 5000;
+    full[33] = 128;
+    emit();
+    control.bufferedAmount = 0;
+    for (const poll of polls) poll();
+    expect(
+      extended()
+        .filter((item) => item?.type === "gamepad-touch")
+        .map((item) => item?.type === "gamepad-touch" && item.event),
+    ).toEqual(["down", "up"]);
+    controller.setGamepadLayoutOptions({ emulation: "xbox360" });
+    for (const poll of polls) poll();
+    expect(
+      extended()
+        .filter((item) => item?.type === "gamepad-arrival" && item.slot === 1)
+        .at(-1),
+    ).toMatchObject({ emulation: "xbox360" });
+    controller.setGamepadEnabled(false);
+    await flushSignals();
+    expect(device.opened).toBe(false);
+    controller.setGamepadEnabled(true);
+    expect(await controller.connectEnhancedGamepad()).toBe(true);
+    emit();
+    expect(controller.snapshot.enhancedGamepadStatus).toBe("connected");
+    await controller.stop();
+    expect(device.opened).toBe(false);
+    expect(input).toBeUndefined();
   });
 
   test("requests zero receiver buffering only through supported browser APIs", async () => {

@@ -12,6 +12,7 @@ import {
   encodeGamepadExtendedInput,
   type GamepadEmulation,
   type GamepadExtendedInput,
+  GAMEPAD_CAPABILITY,
 } from "@nanoctl/protocol";
 import { recordDebugEvent } from "./debug-report";
 import { codecLabel, orderVideoCodecs, type CodecChoice } from "./video-codec";
@@ -19,6 +20,7 @@ import { encodeBinaryInput, encodeGamepadHeartbeat, type GamepadStateInput } fro
 import { reliableControlBufferIsSaturated } from "./control-backpressure";
 import { ClipboardSync } from "./clipboard-sync";
 import { GamepadForwarder, gamepadRumbleEffect, type GamepadStatus } from "./gamepad";
+import { SonyWebHidController, matchSonyGamepad, type SonyHidState } from "./webhid-sony";
 import { videoRates, type VideoSample } from "./video-rates";
 import {
   attachDataChannelVideo,
@@ -63,6 +65,7 @@ export type RemoteSessionSnapshot = {
   mouseLocked: boolean;
   gamepadEnabled: boolean;
   gamepadStatus: GamepadStatus;
+  enhancedGamepadStatus?: "off" | "matching" | "connected";
   firstFrameReceived: boolean;
   metrics: RemoteSessionMetrics | null;
   /** Increments each time the host reports that its OS refused injected input. */
@@ -186,6 +189,22 @@ export class RemoteSessionController {
   private gamepadFrame: number | null = null;
   private gamepadStatus: GamepadStatus = "waiting";
   private readonly gamepadRumbleDeadlines = new Map<number, number>();
+  private readonly webHidGamepad = new SonyWebHidController();
+  private webHidSlot: number | null = null;
+  private webHidStandardIndex: number | null = null;
+  private webHidConnecting: Promise<boolean> | null = null;
+  private webHidConnected = false;
+  private gamepadEmulation: GamepadEmulation = "auto";
+  private webHidArrivalSent = false;
+  private webHidLastKey = "";
+  private webHidLastState: SonyHidState | null = null;
+  private webHidBatteryKey = "";
+  private webHidMotionRates = new Map<"gyro" | "accel", number>([
+    ["gyro", 0],
+    ["accel", 0],
+  ]);
+  private webHidMotionSentAt = new Map<"gyro" | "accel", number>();
+  private webHidTouches = new Map<number, { down: boolean; x: number; y: number }>();
   private lastInputLivenessAt = -Infinity;
   private readonly gamepad = new GamepadForwarder(
     (message) =>
@@ -265,6 +284,7 @@ export class RemoteSessionController {
   private readonly onWindowBlur = () => {
     this.gamepad.release();
     this.stopGamepadRumble();
+    void this.disconnectEnhancedGamepad();
     this.releaseInput();
   };
   private readonly onVisibilityChange = () => {
@@ -355,6 +375,8 @@ export class RemoteSessionController {
       mouseLocked: document.pointerLockElement === this.options.video,
       gamepadEnabled: this.gamepadFrame !== null,
       gamepadStatus: this.gamepadStatus,
+      enhancedGamepadStatus:
+        this.webHidSlot !== null ? "connected" : this.webHidConnected ? "matching" : "off",
       firstFrameReceived: this.firstFrameReceived,
       metrics: this.metrics,
       inputBlocked: this.inputBlocked,
@@ -447,13 +469,195 @@ export class RemoteSessionController {
     if (enabled) {
       this.startGamepadPolling();
     } else {
+      void this.disconnectEnhancedGamepad();
       this.stopGamepads();
       this.gamepad.detach();
     }
     this.publishSnapshot();
   }
 
+  async connectEnhancedGamepad(): Promise<boolean> {
+    if (this.webHidConnecting) return this.webHidConnecting;
+    if (this.webHidConnected) return true;
+    const hid = (navigator as Navigator & { hid?: Parameters<SonyWebHidController["connect"]>[0] })
+      .hid;
+    if (!hid || this.options.gamepadExtended !== true) return false;
+    this.resetWebHidState();
+    this.webHidGamepad.onState = (state) => this.forwardWebHidState(state);
+    this.webHidGamepad.onDisconnect = () => {
+      if (this.webHidSlot !== null) this.gamepad.releaseExternalSlot(this.webHidSlot);
+      this.webHidSlot = null;
+      this.webHidStandardIndex = null;
+      this.webHidConnected = false;
+      this.webHidLastState = null;
+      this.gamepad.setSonyExcludedIndexes([]);
+      this.publishSnapshot();
+    };
+    const pending = this.webHidGamepad.connect(hid).then((connected) => {
+      this.webHidConnected = connected;
+      this.publishSnapshot();
+      return connected;
+    });
+    this.webHidConnecting = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.webHidConnecting === pending) this.webHidConnecting = null;
+    }
+  }
+
+  private resetWebHidState(): void {
+    this.webHidArrivalSent = false;
+    this.webHidLastKey = "";
+    this.webHidBatteryKey = "";
+    this.webHidMotionSentAt.clear();
+    this.webHidMotionRates.set("gyro", 0);
+    this.webHidMotionRates.set("accel", 0);
+    this.webHidTouches.clear();
+  }
+
+  async disconnectEnhancedGamepad(): Promise<void> {
+    const slot = this.webHidSlot;
+    if (slot !== null) {
+      this.gamepad.publishExternalState(slot, [slot, 0, 0, 0, 0, 0, 0, 0]);
+      this.gamepad.releaseExternalSlot(slot);
+    }
+    this.webHidSlot = null;
+    this.webHidStandardIndex = null;
+    this.webHidConnected = false;
+    this.webHidLastState = null;
+    this.gamepad.setSonyExcludedIndexes([]);
+    await this.webHidGamepad.disconnect();
+    this.publishSnapshot();
+  }
+
+  private forwardWebHidState(state: SonyHidState, sendMotion = true): void {
+    this.webHidLastState = state;
+    if (
+      !this.inputEnabled ||
+      !this.remoteInputAllowed ||
+      !this.preferences.gamepadEnabled ||
+      this.phase !== "connected" ||
+      document.visibilityState !== "visible" ||
+      !document.hasFocus()
+    )
+      return;
+    if (this.webHidSlot === null) {
+      const productId = this.webHidGamepad.productId;
+      if (productId === null) return;
+      const index = matchSonyGamepad(state, navigator.getGamepads(), productId);
+      if (index === null) return;
+      const slot = this.gamepad.claimExternalSlot("sony-webhid", index);
+      if (slot === null) return;
+      this.webHidSlot = slot;
+      this.webHidStandardIndex = index;
+      this.gamepad.setSonyExcludedIndexes([index]);
+      this.publishSnapshot();
+    }
+    const slot = this.webHidSlot;
+    if (!this.webHidArrivalSent) {
+      const capabilities =
+        GAMEPAD_CAPABILITY.rumble |
+        GAMEPAD_CAPABILITY.touchpad |
+        GAMEPAD_CAPABILITY.gyro |
+        GAMEPAD_CAPABILITY.accel |
+        GAMEPAD_CAPABILITY.rgbLed |
+        GAMEPAD_CAPABILITY.battery;
+      this.webHidArrivalSent = this.sendGamepadExtended({
+        type: "gamepad-arrival",
+        slot,
+        controllerKind: state.model,
+        emulation: this.gamepadEmulation === "auto" ? "dualShock4" : this.gamepadEmulation,
+        capabilities,
+      });
+    }
+    if (!this.webHidArrivalSent) return;
+    const key = [
+      state.buttons,
+      state.leftTrigger,
+      state.rightTrigger,
+      ...state.axes,
+      state.touchpadPressed,
+    ].join(":");
+    if (key !== this.webHidLastKey) {
+      this.webHidLastKey = key;
+      this.gamepad.publishExternalState(
+        slot,
+        [slot, state.buttons, state.leftTrigger, state.rightTrigger, ...state.axes],
+        {
+          slot,
+          leftTriggerPressed: state.leftTrigger > 0,
+          rightTriggerPressed: state.rightTrigger > 0,
+          touchpadPressed: state.touchpadPressed,
+        },
+      );
+    }
+    for (const touch of state.touches) {
+      const x = Math.round(touch.x);
+      const y = Math.round(touch.y);
+      const previous = this.webHidTouches.get(touch.pointer);
+      const event = touch.down
+        ? previous?.down !== true
+          ? "down"
+          : previous.x !== x || previous.y !== y
+            ? "move"
+            : null
+        : previous?.down === true
+          ? "up"
+          : null;
+      if (
+        event &&
+        this.sendGamepadExtended({
+          type: "gamepad-touch",
+          slot,
+          pointer: touch.pointer,
+          event,
+          x,
+          y,
+        })
+      )
+        this.webHidTouches.set(touch.pointer, { down: touch.down, x, y });
+    }
+    const now = performance.now();
+    const timestamp = Math.floor(now * 1000) >>> 0;
+    const motionDue = (sensor: "gyro" | "accel") => {
+      const rate = this.webHidMotionRates.get(sensor) ?? 0;
+      const sentAt = this.webHidMotionSentAt.get(sensor);
+      return rate > 0 && (sentAt === undefined || now - sentAt >= 1000 / rate);
+    };
+    const scaledMotion = this.webHidGamepad.scaledMotion(state);
+    for (const sensor of ["gyro", "accel"] as const) {
+      if (!sendMotion || !motionDue(sensor)) continue;
+      const [x, y, z] = scaledMotion[sensor];
+      if (
+        this.sendGamepadExtended({
+          type: "gamepad-motion",
+          slot,
+          sensor,
+          x,
+          y,
+          z,
+          timestampUs: timestamp,
+        })
+      )
+        this.webHidMotionSentAt.set(sensor, now);
+    }
+    const batteryKey = `${state.battery}:${state.charging}`;
+    if (
+      batteryKey !== this.webHidBatteryKey &&
+      this.sendGamepadExtended({
+        type: "gamepad-battery",
+        slot,
+        percent: state.battery,
+        state: state.charging ? "charging" : "discharging",
+      })
+    )
+      this.webHidBatteryKey = batteryKey;
+  }
+
   setGamepadLayoutOptions(options: { emulation?: GamepadEmulation; nintendoSwap?: boolean }): void {
+    this.gamepadEmulation = options.emulation ?? "auto";
+    this.webHidArrivalSent = false;
     this.gamepad.setExtendedOptions({
       enabled: this.options.gamepadExtended === true,
       emulation: options.emulation,
@@ -472,6 +676,10 @@ export class RemoteSessionController {
     )
       return;
     this.gamepad.resume();
+    if (this.webHidSlot !== null && this.webHidLastState) {
+      this.resetWebHidState();
+      this.forwardWebHidState(this.webHidLastState);
+    }
     this.gamepadFrame = window.setInterval(this.pollGamepads, 4);
   }
 
@@ -485,7 +693,14 @@ export class RemoteSessionController {
       document.hasFocus()
     ) {
       try {
-        const status = this.gamepad.sample(navigator.getGamepads(), now);
+        const pads = navigator.getGamepads();
+        if (this.webHidStandardIndex !== null && !pads[this.webHidStandardIndex]?.connected) {
+          void this.disconnectEnhancedGamepad();
+        } else if (this.webHidLastState) {
+          // Retry matching and reliable touch/battery messages after congestion.
+          this.forwardWebHidState(this.webHidLastState, false);
+        }
+        const status = this.gamepad.sample(pads, now);
         if (status !== this.gamepadStatus) {
           this.gamepadStatus = status;
           this.publishSnapshot();
@@ -532,6 +747,8 @@ export class RemoteSessionController {
 
   private stopGamepadRumble(): void {
     this.gamepadRumbleDeadlines.clear();
+    if (this.webHidSlot !== null)
+      void this.webHidGamepad.feedback({ lowFrequency: 0, highFrequency: 0 }).catch(() => {});
     for (let slot = 0; slot < 4; slot++)
       void this.gamepad
         .actuatorForSlot(slot)
@@ -564,6 +781,27 @@ export class RemoteSessionController {
       !document.hasFocus()
     )
       return;
+    if (feedback.slot === this.webHidSlot) {
+      if (feedback.type === "gamepad-rumble")
+        void this.webHidGamepad
+          .feedback({
+            lowFrequency: feedback.lowFrequency,
+            highFrequency: feedback.highFrequency,
+            durationMs: feedback.durationMs,
+          })
+          .catch(() => {});
+      else if (feedback.type === "gamepad-trigger-rumble")
+        void this.webHidGamepad
+          .feedback({ lowFrequency: feedback.left, highFrequency: feedback.right })
+          .catch(() => {});
+      else if (feedback.type === "gamepad-led")
+        void this.webHidGamepad
+          .feedback({ red: feedback.red, green: feedback.green, blue: feedback.blue })
+          .catch(() => {});
+      else if (feedback.type === "gamepad-sensor-rate")
+        this.webHidMotionRates.set(feedback.sensor, feedback.rateHz);
+      return;
+    }
     const actuator = this.gamepad.actuatorForSlot(feedback.slot);
     if (!actuator?.playEffect) return;
     const effect =
@@ -705,6 +943,7 @@ export class RemoteSessionController {
       this.lifecycleGeneration += 1;
       this.clearTimers();
       this.stopGamepads();
+      await this.disconnectEnhancedGamepad();
       this.releaseInput();
       this.detachInput();
       if (peer) {
