@@ -207,6 +207,9 @@ test("host cursor metadata renders the real Windows cursor", async ({ page }) =>
       }),
     } as MessageEvent);
     const receivePointer = pointer.onmessage?.bind(pointer);
+    (window as unknown as { emitCursor: (message: unknown) => void }).emitCursor = (message) => {
+      receivePointer?.({ data: JSON.stringify(message) } as MessageEvent);
+    };
     // The VM's real host cursor is invisible and keeps publishing hidden
     // positions. After verifying that transport above, isolate the renderer
     // assertion from those environment-dependent updates.
@@ -218,6 +221,17 @@ test("host cursor metadata renders the real Windows cursor", async ({ page }) =>
   const rendered = page.locator(".touch-cursor.remote-cursor");
   await expect(rendered).toBeVisible();
   await expect(rendered).toHaveCSS("background-image", /data:image\/png/);
+  const video = page.locator("video");
+  await expect(video).toHaveCSS("cursor", "none");
+  await page.evaluate((target) => {
+    (window as unknown as { emitCursor?: (message: unknown) => void }).emitCursor?.({
+      type: "cursor",
+      x: target.x,
+      y: target.y,
+      visible: false,
+    });
+  }, target);
+  await expect(video).toHaveCSS("cursor", "auto");
 });
 
 test("mouse-lock toggle makes browser pointer motion relative", async ({ page }) => {

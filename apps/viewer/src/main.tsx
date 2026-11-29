@@ -225,6 +225,7 @@ function Viewer() {
       /* Storage may be unavailable. */
     }
     let cursor = { x: 0.5, y: 0.5 };
+    let remoteCursorExpiry: number | undefined;
     const paintCursor = () => {
       const geometry = inputGeometry();
       const stage = video.parentElement?.getBoundingClientRect();
@@ -232,10 +233,8 @@ function Viewer() {
       if (!geometry || !stage || !element) return;
       const remotePosition = remoteCursorPositionRef.current;
       const remoteShape = remoteCursorShapeRef.current;
-      const remoteActive =
-        remotePosition !== null &&
-        performance.now() - remotePosition.at < 750 &&
-        remoteShape !== null;
+      const remoteAge = remotePosition ? performance.now() - remotePosition.at : Infinity;
+      const remoteActive = remotePosition !== null && remoteAge < 750 && remoteShape !== null;
       const remoteFresh = remoteActive && remotePosition.visible;
       const position = remoteActive && remotePosition ? remotePosition : cursor;
       const show = remoteActive ? remotePosition.visible : touchCursorVisibleRef.current;
@@ -243,6 +242,11 @@ function Viewer() {
       element.style.left = `${geometry.left - stage.left + position.x * geometry.width}px`;
       element.style.top = `${geometry.top - stage.top + position.y * geometry.height}px`;
       element.classList.toggle("remote-cursor", remoteFresh);
+      window.clearTimeout(remoteCursorExpiry);
+      remoteCursorExpiry = undefined;
+      if (remoteFresh && remotePosition) {
+        remoteCursorExpiry = window.setTimeout(paintCursor, 750 - remoteAge + 25);
+      }
       if (remoteFresh && remoteShape) {
         const rect = inputElement.getBoundingClientRect();
         const canvas =
@@ -298,6 +302,7 @@ function Viewer() {
       resize.disconnect();
       video.removeEventListener("loadeddata", paintCursor);
       window.removeEventListener("resize", paintCursor);
+      window.clearTimeout(remoteCursorExpiry);
       video.style.transform = "";
     };
   }, [touchMode, snapshot.inputEnabled]);
