@@ -218,6 +218,11 @@ export class GamepadForwarder {
   private nintendoSwap = false;
   private arrivals = new Map<number, string>();
   private touches = new Map<number, ({ id: number; x: number; y: number } | undefined)[]>();
+  private excludedSonyIndexes = new Set<number>();
+  private externalPads = new Map<number, { report: GamepadReport; dualShock4?: DualShock4Pad }>();
+  private currentPads = new Map<number, { report: GamepadReport; dualShock4?: DualShock4Pad }>();
+  private externalBaseline = new Set<number>();
+  private sampled = false;
 
   constructor(
     private readonly send: (message: GamepadWireMessage) => boolean,
@@ -253,6 +258,70 @@ export class GamepadForwarder {
     this.emulation = emulation;
     this.nintendoSwap = nintendoSwap;
     this.arrivals.clear();
+  }
+
+  setSonyExcludedIndexes(indexes: readonly number[]): void {
+    this.excludedSonyIndexes = new Set(indexes);
+  }
+
+  claimExternalSlot(id: string, standardIndex?: number): number | null {
+    const existing =
+      standardIndex === undefined
+        ? -1
+        : this.slots.findIndex((tracked) => tracked?.index === standardIndex);
+    const slot =
+      existing >= 0
+        ? existing
+        : this.slots.findIndex(
+            (tracked, index) => tracked === undefined && !this.sentSlots.has(index),
+          );
+    if (slot === -1) return null;
+    this.slots[slot] = { index: -1000 - slot, id };
+    this.arrivals.delete(slot);
+    this.touches.delete(slot);
+    this.currentPads.delete(slot);
+    return slot;
+  }
+
+  setExternalState(slot: number, report: GamepadReport, dualShock4?: DualShock4Pad): void {
+    if (this.slots[slot]?.index !== -1000 - slot) return;
+    this.externalPads.set(slot, { report, ...(dualShock4 ? { dualShock4 } : {}) });
+  }
+
+  publishExternalState(slot: number, report: GamepadReport, dualShock4?: DualShock4Pad): void {
+    if (this.slots[slot]?.index !== -1000 - slot) return;
+    const entry = { report, ...(dualShock4 ? { dualShock4 } : {}) };
+    this.externalPads.set(slot, entry);
+    this.currentPads.set(slot, entry);
+    if (!this.sampled) return;
+    if (!this.externalBaseline.has(slot) || this.lastSent === null) {
+      const pads = [...this.currentPads.values()].map((item) => item.report);
+      const ds4 = [...this.currentPads.values()]
+        .map((item) => item.dualShock4)
+        .filter((item): item is DualShock4Pad => !!item);
+      if (this.sendState({ type: "gamepad", pads, ...(ds4.length && { dualShock4: ds4 }) }, false))
+        this.externalBaseline.add(slot);
+      return;
+    }
+    this.sendState(
+      {
+        type: "gamepad",
+        pads: [report],
+        ...(dualShock4 && { dualShock4: [dualShock4] }),
+      },
+      true,
+    );
+  }
+
+  releaseExternalSlot(slot: number): void {
+    if (this.slots[slot]?.index !== -1000 - slot) return;
+    this.slots[slot] = undefined;
+    this.sentSlots.delete(slot);
+    this.arrivals.delete(slot);
+    this.touches.delete(slot);
+    this.externalPads.delete(slot);
+    this.currentPads.delete(slot);
+    this.externalBaseline.delete(slot);
   }
 
   actuatorForSlot(slot: number): GamepadHapticActuator | undefined {
@@ -361,6 +430,7 @@ export class GamepadForwarder {
     let unsupported = false;
     for (const pad of Array.from(pads)) {
       if (!pad?.connected) continue;
+      if (this.excludedSonyIndexes.has(pad.index)) continue;
       // Non-standard browser layouts still use the common positional fallback;
       // this covers most Xbox/PlayStation/Nintendo pads instead of rejecting them.
       available.set(pad.index, pad);
@@ -370,6 +440,7 @@ export class GamepadForwarder {
     for (let slot = 0; slot < this.slots.length; slot++) {
       const tracked = this.slots[slot];
       if (!tracked) continue;
+      if (tracked.index < 0) continue;
       const current = unclaimed.get(tracked.index);
       if (current?.id === tracked.id) {
         unclaimed.delete(tracked.index);
@@ -394,19 +465,34 @@ export class GamepadForwarder {
     }
     const reports: GamepadReport[] = [];
     const dualShock4: DualShock4Pad[] = [];
+    this.currentPads.clear();
     this.slots.forEach((tracked, slot) => {
       const pad = tracked === undefined ? undefined : available.get(tracked.index);
-      if (!pad || !tracked) return;
+      if (!tracked) return;
+      if (tracked.index < 0) {
+        const external = this.externalPads.get(slot);
+        if (external) {
+          this.currentPads.set(slot, external);
+          reports.push(external.report);
+          if (external.dualShock4) dualShock4.push(external.dualShock4);
+        }
+        return;
+      }
+      if (!pad) return;
       this.sendArrival(slot, pad);
       this.sendTouches(slot, pad);
-      reports.push(report(pad, slot, this.nintendoSwap));
+      const standardReport = report(pad, slot, this.nintendoSwap);
+      reports.push(standardReport);
+      this.currentPads.set(slot, { report: standardReport });
       if (isPlayStation(tracked.id)) {
-        dualShock4.push({
+        const ds4 = {
           slot,
           leftTriggerPressed: pad.buttons[6]?.pressed ?? false,
           rightTriggerPressed: pad.buttons[7]?.pressed ?? false,
           touchpadPressed: pad.buttons[17]?.pressed ?? false,
-        });
+        };
+        dualShock4.push(ds4);
+        this.currentPads.set(slot, { report: standardReport, dualShock4: ds4 });
       }
     });
     this.flush(
@@ -417,7 +503,12 @@ export class GamepadForwarder {
       },
       now,
     );
-    return available.size ? "connected" : unsupported ? "unsupported" : "waiting";
+    this.sampled = true;
+    return available.size || this.externalPads.size
+      ? "connected"
+      : unsupported
+        ? "unsupported"
+        : "waiting";
   }
 
   /** Force the next sample to publish full state after a transport or input restart. */
@@ -429,6 +520,7 @@ export class GamepadForwarder {
     this.fullAt = -Infinity;
     this.arrivals.clear();
     this.touches.clear();
+    this.externalBaseline.clear();
   }
 
   /** Zero every occupied slot without detaching it: the host keeps an idle controller. */
@@ -460,6 +552,9 @@ export class GamepadForwarder {
     this.sentSlots.clear();
     this.arrivals.clear();
     this.touches.clear();
+    this.currentPads.clear();
+    this.externalPads.clear();
+    this.externalBaseline.clear();
   }
 
   private sendState(message: GamepadMessage, sparse: boolean): boolean {
@@ -524,7 +619,10 @@ export class GamepadForwarder {
     if (this.sendState(outgoing, !full)) {
       this.lastSentEmpty = !pads.length;
       this.lastSent = pads.length ? structuredClone(message) : null;
-      if (full) this.baseline = structuredClone(message);
+      if (full) {
+        this.baseline = structuredClone(message);
+        for (const slot of this.externalPads.keys()) this.externalBaseline.add(slot);
+      }
       this.sentAt = now;
       this.fullAt = full ? now : this.fullAt;
       this.sentSlots = new Set(pads.map(([slot]) => slot));

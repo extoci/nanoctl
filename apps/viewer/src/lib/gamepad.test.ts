@@ -199,6 +199,42 @@ test("creates bounded standard rumble effects with a continuous-effect watchdog"
   expect(gamepadRumbleEffect(0, 0, 0).watchdogMs).toBe(750);
 });
 
+test("WebHID Sony controllers reserve a slot and suppress duplicate standard Sony pads", () => {
+  const messages: any[] = [];
+  const gamepad = new GamepadForwarder((message) => Boolean(messages.push(message)));
+  expect(gamepad.claimExternalSlot("sony-webhid")).toBe(0);
+  gamepad.setSonyExcludedIndexes([1]);
+  gamepad.sample(
+    [
+      { ...pad(1), id: "DualSense Wireless Controller" },
+      { ...pad(2), id: "Xbox Controller" },
+    ],
+    0,
+  );
+  const full = messages.find((message) => message.type === "gamepad");
+  expect(full?.pads.map((entry: number[]) => entry[0])).toEqual([1]);
+  gamepad.releaseExternalSlot(0);
+  gamepad.setSonyExcludedIndexes([]);
+  expect(gamepad.claimExternalSlot("sony-webhid")).toBe(0);
+});
+
+test("publishes WebHID slot state immediately without sequence ordering conflicts", () => {
+  const messages: any[] = [];
+  const gamepad = new GamepadForwarder((message) => Boolean(messages.push(message)));
+  const slot = gamepad.claimExternalSlot("sony-webhid")!;
+  gamepad.publishExternalState(slot, [slot, 0, 0, 0, 0, 0, 0, 0]);
+  expect(messages).toEqual([]);
+  gamepad.sample([], 0);
+  gamepad.publishExternalState(slot, [slot, 1, 0, 0, 0, 0, 0, 0]);
+  gamepad.publishExternalState(slot, [slot, 2, 0, 0, 0, 0, 0, 0]);
+  expect(messages.map((message) => [message.type, message.sequence])).toEqual([
+    ["gamepad", 0],
+    ["gamepad-sparse", 1],
+    ["gamepad-sparse", 2],
+  ]);
+  expect(messages.at(-1).pads).toEqual([[slot, 2, 0, 0, 0, 0, 0, 0]]);
+});
+
 test("retries touch release and preserves the second finger when touches are reordered", () => {
   const messages: any[] = [];
   let writable = true;
@@ -225,6 +261,19 @@ test("retries touch release and preserves the second finger when touches are reo
     pointer: 1,
     event: "up",
   });
+});
+
+test("claiming an already sampled Sony pad reuses its slot and keeps the other player", () => {
+  const messages: any[] = [];
+  const forwarder = new GamepadForwarder((message) => Boolean(messages.push(message)));
+  const pads = [0, 1].map((index) => ({ ...pad(index), id: "DualSense Wireless Controller" }));
+  forwarder.sample(pads, 0);
+  const slot = forwarder.claimExternalSlot("sony-webhid", 1)!;
+  expect(slot).toBe(1);
+  forwarder.setSonyExcludedIndexes([1]);
+  forwarder.publishExternalState(slot, [slot, 0x1000, 0, 0, 0, 0, 0, 0]);
+  forwarder.sample(pads, 2001);
+  expect(messages.at(-1).pads.map((entry: number[]) => entry[0])).toEqual([0, 1]);
 });
 
 test("forwards Chromium typed-array touch movement", () => {
