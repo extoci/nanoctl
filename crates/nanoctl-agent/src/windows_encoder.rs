@@ -13,7 +13,7 @@ use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::VARIANT_TRUE;
+use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -84,6 +84,7 @@ struct ActiveEncoder {
     output_buffer_size: u32,
     provides_output_samples: bool,
     needs_input: bool,
+    peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
 }
@@ -262,16 +263,22 @@ impl FrameEncoder for WindowsEncoder {
             let mean = ui4_variant(target_kbps.saturating_mul(1_000));
             let peak = ui4_variant(target_kbps.saturating_mul(2_000));
             // SAFETY: the live encoder and scalar VARIANTs are valid for these calls.
-            // MaxBitRate is optional on vendor MFTs: only MeanBitRate decides
-            // whether the change applied in place.
             unsafe {
-                let applied = codec
-                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean)
-                    .is_ok();
-                if applied {
-                    let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak);
-                }
-                applied
+                let mean_applied = codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) == S_OK
+                    && codec
+                        .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean)
+                        .is_ok();
+                // A peak accepted at startup remains enforced even when the
+                // driver cannot change it while streaming. Treat that update
+                // as requiring encoder replacement; ignoring it leaves the
+                // opening peak (often only 2x the 2Mbps probe rate) as a
+                // permanent ceiling while the mean keeps increasing.
+                let peak_applied = !active.peak_bitrate_configured
+                    || (codec.IsModifiable(&CODECAPI_AVEncCommonMaxBitRate) == S_OK
+                        && codec
+                            .SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak)
+                            .is_ok());
+                mean_applied && peak_applied
             }
         });
         Ok(())
@@ -506,6 +513,7 @@ impl WindowsEncoder {
             // encoder still uses no frame reordering and a bounded output wait below.
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
         }
+        let mut peak_bitrate_configured = false;
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
             let low_latency = VARIANT {
                 Anonymous: VARIANT_0 {
@@ -537,13 +545,23 @@ impl WindowsEncoder {
                     &CODECAPI_AVEncCommonRateControlMode,
                     &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
                 );
+                // MF_MT_AVG_BITRATE is enough for Microsoft's H.264 MFT, but
+                // vendor AV1 MFTs also consume the codec property during
+                // initialization. Set both forms of the opening mean.
+                let _ = codec.SetValue(
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    &ui4_variant(self.bitrate_kbps.saturating_mul(1_000)),
+                );
                 // Microsoft's encoder applies MaxBitRate to peak-constrained
                 // VBR. Keep a best-effort 2x request for vendor MFTs that honor
-                // it; unconstrained VBR has no portable peak cap.
-                let _ = codec.SetValue(
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
-                );
+                // it; unconstrained VBR has no portable peak cap. Track whether
+                // it was accepted so runtime updates cannot leave a stale cap.
+                peak_bitrate_configured = codec
+                    .SetValue(
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
+                    )
+                    .is_ok();
                 // Microsoft's quality-vs-speed scale is ascending: 0 is
                 // lower quality/faster and 100 is higher quality/slower.
                 let _ = codec.SetValue(
@@ -627,6 +645,7 @@ impl WindowsEncoder {
             output_buffer_size,
             provides_output_samples,
             needs_input: false,
+            peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
         };
