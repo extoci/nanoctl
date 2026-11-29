@@ -64,6 +64,8 @@ fn reception_report_sample(
         remb_kbps,
         at,
         receiver_report_at: Some(at),
+        unrecovered_video_loss: false,
+        loss_evidence: None,
     })
 }
 
@@ -1057,14 +1059,19 @@ impl HostPeer {
                                 return Box::pin(async {});
                             }
                             if message.is_string
-                                && let Some(loss) = crate::adaptive::parse_link_stats(&message.data)
+                                && let Some(stats) = crate::adaptive::parse_link_stats(&message.data)
                             {
                                 link_feedback.send_replace(Some(crate::adaptive::LinkSample {
-                                    fraction_lost: loss,
-                                    rtt: None,
+                                    fraction_lost: stats.loss,
+                                    rtt: stats.rtt,
                                     remb_kbps: None,
                                     at: std::time::Instant::now(),
                                     receiver_report_at: Some(std::time::Instant::now()),
+                                    unrecovered_video_loss: true,
+                                    loss_evidence: stats
+                                        .lost
+                                        .zip(stats.received)
+                                        .map(|(lost, received)| lost + received),
                                 }));
                                 return Box::pin(async {});
                             }
@@ -1112,14 +1119,19 @@ impl HostPeer {
                             return Box::pin(async {});
                         }
                         if message.is_string
-                            && let Some(loss) = crate::adaptive::parse_link_stats(&message.data)
+                            && let Some(stats) = crate::adaptive::parse_link_stats(&message.data)
                         {
                             link_feedback.send_replace(Some(crate::adaptive::LinkSample {
-                                fraction_lost: loss,
-                                rtt: None,
+                                fraction_lost: stats.loss,
+                                rtt: stats.rtt,
                                 remb_kbps: None,
                                 at: std::time::Instant::now(),
                                 receiver_report_at: Some(std::time::Instant::now()),
+                                unrecovered_video_loss: true,
+                                loss_evidence: stats
+                                    .lost
+                                    .zip(stats.received)
+                                    .map(|(lost, received)| lost + received),
                             }));
                             return Box::pin(async {});
                         }
@@ -1358,6 +1370,8 @@ impl HostPeer {
                         remb_kbps,
                         at,
                         receiver_report_at: None,
+                        unrecovered_video_loss: false,
+                        loss_evidence: None,
                     });
                     sample.at = at;
                     sample.remb_kbps = remb_kbps;

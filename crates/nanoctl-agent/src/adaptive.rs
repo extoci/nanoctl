@@ -16,6 +16,11 @@ pub struct LinkSample {
     pub remb_kbps: Option<u32>,
     pub at: Instant,
     pub receiver_report_at: Option<Instant>,
+    /// True when the receiver counted video frames that stayed missing after
+    /// transport repair, rather than RTP loss that may still be retransmitted.
+    pub unrecovered_video_loss: bool,
+    /// Number of viewer-observed arrivals behind `fraction_lost`, when known.
+    pub loss_evidence: Option<u64>,
 }
 
 /// The video rate controller's current view of network pressure, shared with
@@ -103,18 +108,43 @@ impl ViewerLimits {
 /// control channel. RTP feedback is blind while video rides the data channel,
 /// so this is the signal that lets the rate controller adapt to congestion.
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
-pub fn parse_link_stats(data: &[u8]) -> Option<f64> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewerLinkStats {
+    pub loss: f64,
+    pub rtt: Option<Duration>,
+    pub lost: Option<u64>,
+    pub received: Option<u64>,
+}
+
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub fn parse_link_stats(data: &[u8]) -> Option<ViewerLinkStats> {
     #[derive(serde::Deserialize)]
     struct Envelope {
         #[serde(rename = "type")]
         kind: String,
         loss: Option<f64>,
+        #[serde(rename = "rttMs")]
+        rtt_ms: Option<f64>,
+        lost: Option<u64>,
+        received: Option<u64>,
     }
     if !data.windows(12).any(|window| window == b"\"link-stats\"") {
         return None;
     }
     let envelope: Envelope = serde_json::from_slice(data).ok()?;
-    (envelope.kind == "link-stats").then_some(envelope.loss?)
+    if envelope.kind != "link-stats" {
+        return None;
+    }
+    let rtt = envelope
+        .rtt_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| Duration::from_secs_f64(ms / 1_000.0));
+    Some(ViewerLinkStats {
+        loss: envelope.loss?,
+        rtt,
+        lost: envelope.lost,
+        received: envelope.received,
+    })
 }
 
 pub struct RateController {
@@ -133,6 +163,7 @@ pub struct RateController {
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
     send_kbps: Option<f64>,
+    direct_video_feedback: bool,
     app_limited: bool,
     active_since: Option<Instant>,
     last_remb: Option<u32>,
@@ -168,6 +199,7 @@ impl RateController {
             low_fps_since: None,
             last_local_backpressure_cut: None,
             send_kbps: None,
+            direct_video_feedback: false,
             app_limited: false,
             active_since: None,
             last_remb: None,
@@ -375,6 +407,9 @@ impl RateController {
             .last_sample
             .map_or(0.0, |last| sample.at.duration_since(last).as_secs_f64());
         self.last_sample = Some(sample.at);
+        if sample.unrecovered_video_loss {
+            self.direct_video_feedback = true;
+        }
         let new_remb = sample
             .remb_kbps
             .filter(|remb| Some(*remb) != self.last_remb);
@@ -384,16 +419,33 @@ impl RateController {
         let fresh_report = sample
             .receiver_report_at
             .is_some_and(|at| previous_report.is_none_or(|last| at > last));
+        // RTP loss is often repairable and noisy at low rates. Direct-video loss
+        // is different: the viewer counts it only after bounded retransmission
+        // failed, and one missing reference frame already forces an IDR. Treat
+        // persistent low single-digit loss as congestion and severe loss as an
+        // immediate cut rather than waiting a full extra feedback round.
+        let loss_threshold = if sample.unrecovered_video_loss {
+            0.02
+        } else {
+            0.1
+        };
         if fresh_report {
             self.last_loss_report = sample.receiver_report_at;
-            self.high_loss_reports = if loss > 0.1 && !self.app_limited {
+            self.high_loss_reports = if loss > loss_threshold && !self.app_limited {
                 self.high_loss_reports.saturating_add(1)
             } else {
                 0
             };
         }
         let sustained_loss = self.high_loss_reports >= 2;
-        let loss_cut = loss > 0.1 && sustained_loss && fresh_report;
+        // A fraction derived from one or two arrivals is too noisy to trigger
+        // an immediate severe cut; persistent loss still accumulates normally.
+        let enough_video_evidence =
+            !sample.unrecovered_video_loss || sample.loss_evidence.is_none_or(|total| total >= 10);
+        let severe_unrecovered =
+            sample.unrecovered_video_loss && loss >= 0.1 && enough_video_evidence;
+        let loss_cut =
+            fresh_report && loss > loss_threshold && (sustained_loss || severe_unrecovered);
         let previous_rate = self.rate;
         let delay = self.delay_signal(sample, fresh_report);
         let delay_congested = delay.congested;
@@ -431,7 +483,11 @@ impl RateController {
             self.congestion_rate = Some(self.rate);
         }
         if loss_cut {
-            self.rate *= 1.0 - 0.5 * loss;
+            self.rate *= if sample.unrecovered_video_loss {
+                (0.82 - 0.35 * loss).clamp(0.55, 0.85)
+            } else {
+                1.0 - 0.5 * loss
+            };
         } else if loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
@@ -476,6 +532,18 @@ impl RateController {
         }
         if delay_cut {
             self.rate *= 0.85;
+        }
+        // Never probe into a target the encoder is not even approaching. Content
+        // that cannot use the current budget proves nothing about spare network
+        // capacity; without this guard a low-bitrate desktop can still walk the
+        // target into tens of Mbps and the first complex burst congests the link.
+        if self.rate > previous_rate
+            && self.direct_video_feedback
+            && self
+                .send_kbps
+                .is_some_and(|sent| sent < previous_rate * 0.5)
+        {
+            self.rate = previous_rate;
         }
         let floor_probe = self.rate <= f64::from(MIN_BITRATE_KBPS * 2) && loss == 0.0;
         let remb_corroborated =
@@ -676,8 +744,22 @@ mod tests {
     #[test]
     fn link_stats_parse_loss_reports() {
         assert_eq!(
+            parse_link_stats(br#"{"type":"link-stats","loss":0.25,"rttMs":47}"#),
+            Some(ViewerLinkStats {
+                loss: 0.25,
+                rtt: Some(Duration::from_millis(47)),
+                lost: None,
+                received: None,
+            })
+        );
+        assert_eq!(
             parse_link_stats(br#"{"type":"link-stats","loss":0.25}"#),
-            Some(0.25)
+            Some(ViewerLinkStats {
+                loss: 0.25,
+                rtt: None,
+                lost: None,
+                received: None,
+            })
         );
         assert_eq!(parse_link_stats(br#"{"type":"link-stats"}"#), None);
         assert_eq!(parse_link_stats(br#"{"type":"quality","loss":0.5}"#), None);
@@ -709,6 +791,51 @@ mod tests {
     }
 
     #[test]
+    fn severe_unrecovered_video_loss_cuts_on_the_first_report() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        let mut input = sample(now, 0.12);
+        input.unrecovered_video_loss = true;
+        let decision = controller.observe(input).unwrap();
+        assert!(decision.bitrate_kbps < 1_650, "{decision:?}");
+    }
+
+    #[test]
+    fn persistent_low_unrecovered_video_loss_cuts_without_waiting_for_ten_percent() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        for offset in [0, 1] {
+            let mut input = sample(now + Duration::from_secs(offset), 0.03);
+            input.unrecovered_video_loss = true;
+            controller.observe(input);
+        }
+        assert!(controller.decision().bitrate_kbps < 1_800);
+    }
+
+    #[test]
+    fn sender_shortfall_prevents_blind_probe_growth() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        for second in 0..6 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(500.0, false, at);
+            let mut input = sample(at, 0.0);
+            input.unrecovered_video_loss = true;
+            input.loss_evidence = Some(60);
+            controller.observe(input);
+        }
+        assert_eq!(controller.decision().bitrate_kbps, 2_000);
+        for second in 6..10 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(1_900.0, false, at);
+            let mut input = sample(at, 0.0);
+            input.unrecovered_video_loss = true;
+            input.loss_evidence = Some(60);
+            controller.observe(input);
+        }
+        assert!(controller.decision().bitrate_kbps > 2_000);
+    }
+
     fn dc_loss_feedback_drives_the_rate_controller_down() {
         let mut controller = RateController::new(24_000, 60);
         let start = controller.decision().bitrate_kbps;
@@ -722,6 +849,8 @@ mod tests {
                 remb_kbps: None,
                 at,
                 receiver_report_at: Some(at),
+                unrecovered_video_loss: false,
+                loss_evidence: None,
             }) {
                 last = decision.bitrate_kbps;
             }
@@ -819,6 +948,8 @@ mod tests {
             remb_kbps: None,
             at,
             receiver_report_at: Some(at),
+            unrecovered_video_loss: false,
+            loss_evidence: None,
         }
     }
 

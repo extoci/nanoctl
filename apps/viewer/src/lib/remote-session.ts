@@ -248,6 +248,7 @@ export class RemoteSessionController {
   private codecPreferencesApplied = false;
   private previousDecode: { id: string; time: number; frames: number } | null = null;
   private previousLoss: { id: string; lost: number; received: number } | null = null;
+  private lastIceRttMs: number | null = null;
 
   private readonly onWindowBlur = () => {
     this.gamepad.release();
@@ -1761,10 +1762,20 @@ export class RemoteSessionController {
     // Receiver-measured data-channel loss is the host's only congestion
     // signal while video rides the data channel — RTP feedback describes the
     // thin keepalive leg — so report it every second before any early return.
-    const dcLoss = this.webCodecsVideo?.takeLinkLoss?.();
-    if (dcLoss !== undefined) this.sendControl({ type: "link-stats", loss: dcLoss });
+    const dcStats = this.webCodecsVideo?.takeLinkLoss?.();
+    const reportDcStats = () => {
+      if (dcStats === undefined) return;
+      this.sendControl({
+        type: "link-stats",
+        ...dcStats,
+        ...(this.lastIceRttMs !== null ? { rttMs: this.lastIceRttMs } : {}),
+      });
+    };
     const peer = this.peer;
-    if (!peer || !this.isCurrent(lifecycle, peer) || this.statsInFlight) return;
+    if (!peer || !this.isCurrent(lifecycle, peer) || this.statsInFlight) {
+      reportDcStats();
+      return;
+    }
     this.statsInFlight = true;
     try {
       const report = await peer.getStats();
@@ -1821,11 +1832,13 @@ export class RemoteSessionController {
             : "unknown";
       const rtt = statNumber(candidatePair, "currentRoundTripTime");
       const rttMs = rtt !== undefined && rtt > 0 ? Math.round(rtt * 1_000) : null;
+      if (rttMs !== null) this.lastIceRttMs = rttMs;
+      reportDcStats();
       if (!inbound) {
         // Safari and direct-DC sessions can omit inbound RTP stats while the
         // thin RTP keepalive leg is suppressed. Direct data-channel video has
         // its own byte/frame counters and must not depend on RTP stats existing.
-        this.applyDirectVideoStats(dcLoss, rttMs, route);
+        this.applyDirectVideoStats(dcStats?.loss ?? 0, rttMs, route);
         this.publishSnapshot();
         return;
       }
@@ -1889,10 +1902,11 @@ export class RemoteSessionController {
         decoder: statString(inbound, "decoderImplementation") ?? null,
         decodeMs: decodeMs !== null && decodeMs >= 0 ? Math.round(decodeMs * 10) / 10 : null,
       };
-      this.applyDirectVideoStats(dcLoss, rttMs, route);
+      this.applyDirectVideoStats(dcStats?.loss ?? 0, rttMs, route);
       this.publishSnapshot();
     } catch {
       // Stats are advisory. A browser can reject the query while the media path is healthy.
+      reportDcStats();
     } finally {
       this.statsInFlight = false;
     }

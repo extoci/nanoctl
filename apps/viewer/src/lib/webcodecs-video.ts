@@ -30,7 +30,7 @@ export interface WebCodecsVideoHandle {
   directDataChannel?: boolean;
   /** Rolling data-channel loss fraction since the previous call, when the
    * handle tracks sequence numbers (data-channel video). */
-  takeLinkLoss?(): number;
+  takeLinkLoss?(): { loss: number; lost: number; received: number };
 }
 
 interface EncodedVideoFrameLike {
@@ -1218,7 +1218,7 @@ export function attachDataChannelVideo(
       dcLost = 0;
       dcReceived = 0;
       const total = lost + received;
-      return total > 0 ? lost / total : 0;
+      return { loss: total > 0 ? lost / total : 0, lost, received };
     },
   };
 }
