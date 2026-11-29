@@ -262,15 +262,19 @@ int nano_x264_adapt(NanoX264 *context, int tier) {
     case 2: preset = "veryfast"; high = 1; me = X264_ME_UMH; subme = 2; threads = 2; refs = 1; break;
     case 3:
         preset = realtime_high ? "veryfast" : "fast";
-        high = 1; me = X264_ME_UMH; subme = 6;
+        high = 1;
+        me = realtime_high ? X264_ME_HEX : X264_ME_UMH;
+        subme = 6;
         threads = realtime_high ? realtime_high_tier_threads() : 2;
-        refs = 4;
+        refs = realtime_high ? 2 : 4;
         break;
     case 4:
         preset = realtime_high ? "veryfast" : "fast";
-        high = 1; me = X264_ME_UMH; subme = 6;
+        high = 1;
+        me = realtime_high ? X264_ME_HEX : X264_ME_UMH;
+        subme = 6;
         threads = realtime_high ? realtime_high_tier_threads() : 1;
-        refs = 4;
+        refs = realtime_high ? 2 : 4;
         break;
     default: return -1;
     }
