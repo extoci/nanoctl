@@ -98,9 +98,45 @@ pub fn withdraw_host_codec(codec: VideoCodec) {
     }
 }
 
+/// H.264 profile constraints that matter to the encoder. `Main` and `High` both
+/// permit CABAC; constraint_set0 in profile-iop means the bitstream is constrained
+/// to Baseline even when profile_idc is Main (RFC 6184 §8.1 / H.264 §A.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum H264Profile {
+    #[default]
+    Baseline = 1,
+    Main = 2,
+    High = 3,
+}
+
+impl H264Profile {
+    pub fn allows_cabac(self) -> bool {
+        self != Self::Baseline
+    }
+
+    pub fn is_high(self) -> bool {
+        self == Self::High
+    }
+}
+
+pub fn h264_profile_from_fmtp(parameters: &str) -> H264Profile {
+    let Some((profile_idc, profile_iop)) = h264_profile_iop(parameters) else {
+        return H264Profile::Baseline;
+    };
+    match profile_idc {
+        // constraint_set0_flag is bit 7 of profile-iop. Any Main/High payload
+        // with that bit constrained is Constrained Baseline, so CABAC is forbidden.
+        100 if profile_iop & 0x80 == 0 => H264Profile::High,
+        77 if profile_iop & 0x80 == 0 => H264Profile::Main,
+        _ => H264Profile::Baseline,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NegotiatedCodec {
     pub codec: VideoCodec,
+    /// The selected payload type in the remote description.
+    pub payload_type: u8,
     /// The browser's fmtp parameters for the selected payload type, when it sent any.
     pub offered_fmtp: String,
     /// The browser accepts H.264 High (profile_idc 100) for this payload, so hardware encoders
@@ -108,6 +144,7 @@ pub struct NegotiatedCodec {
     pub h264_high: bool,
     /// The selected payload permits CABAC: H.264 Main (77) or High (100).
     pub h264_cabac: bool,
+    pub h264_profile: H264Profile,
 }
 
 /// Selects the sender codec from a browser offer. The browser lists payload types in its
@@ -136,6 +173,24 @@ pub fn negotiate(
 }
 
 fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
+    let mut offered = Vec::<NegotiatedCodec>::new();
+    for payload in video_payloads(sdp) {
+        if let Some(existing) = offered
+            .iter_mut()
+            .find(|offer| offer.codec == payload.codec)
+        {
+            // Prefer Main over Baseline and High over Main, retaining browser order on ties.
+            if payload.codec == VideoCodec::H264 && payload.h264_profile > existing.h264_profile {
+                *existing = payload;
+            }
+        } else {
+            offered.push(payload);
+        }
+    }
+    offered
+}
+
+fn video_payloads(sdp: &str) -> Vec<NegotiatedCodec> {
     let mut order = Vec::<&str>::new();
     let mut names = Vec::<(&str, VideoCodec)>::new();
     let mut fmtp = Vec::<(&str, &str)>::new();
@@ -147,6 +202,9 @@ fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
             }
             in_video = media.starts_with("video ");
             if in_video {
+                if media.split_whitespace().nth(1) == Some("0") {
+                    break;
+                }
                 order = media.split_whitespace().skip(3).collect();
             }
             continue;
@@ -173,6 +231,9 @@ fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
     }
     let mut offered = Vec::new();
     for pt in order {
+        let Ok(payload_type) = pt.parse::<u8>() else {
+            continue;
+        };
         let Some(&(_, codec)) = names.iter().find(|(candidate, _)| *candidate == pt) else {
             continue;
         };
@@ -190,22 +251,13 @@ fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
         {
             continue;
         }
-        let h264_high = codec == VideoCodec::H264 && offers_h264_high(parameters);
-        let h264_cabac = codec == VideoCodec::H264 && offers_h264_cabac(parameters);
-        if let Some(existing) = offered
-            .iter_mut()
-            .find(|existing: &&mut NegotiatedCodec| existing.codec == codec)
-        {
-            // Prefer the browser's High payload over its Baseline ones for the same codec.
-            if (h264_cabac && !existing.h264_cabac) || (h264_high && !existing.h264_high) {
-                existing.offered_fmtp = parameters.to_owned();
-                existing.h264_high = h264_high;
-                existing.h264_cabac = h264_cabac;
-            }
-            continue;
-        }
+        let h264_profile = h264_profile_from_fmtp(parameters);
+        let h264_high = codec == VideoCodec::H264 && h264_profile.is_high();
+        let h264_cabac = codec == VideoCodec::H264 && h264_profile.allows_cabac();
         offered.push(NegotiatedCodec {
             codec,
+            payload_type,
+            h264_profile,
             offered_fmtp: parameters.to_owned(),
             h264_high,
             h264_cabac,
@@ -218,6 +270,8 @@ impl NegotiatedCodec {
     fn default_h264() -> Self {
         Self {
             codec: VideoCodec::H264,
+            payload_type: 102,
+            h264_profile: H264Profile::Baseline,
             offered_fmtp: String::new(),
             h264_high: false,
             h264_cabac: false,
@@ -240,13 +294,25 @@ fn fmtp_value<'a>(parameters: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn offers_h264_high(parameters: &str) -> bool {
-    h264_profile_iop(parameters).is_some_and(|(profile, iop)| profile == 0x64 && iop & 0x80 == 0)
-}
-
-fn offers_h264_cabac(parameters: &str) -> bool {
-    h264_profile_iop(parameters)
-        .is_some_and(|(profile, iop)| matches!(profile, 0x4d | 0x64) && iop & 0x80 == 0)
+/// Reads the accepted payload without applying the offer's profile preference again.
+/// A rejected or missing video section cannot establish an encoder configuration.
+pub fn accepted_negotiation(
+    answer_sdp: &str,
+    intended: &NegotiatedCodec,
+) -> Result<NegotiatedCodec> {
+    let accepted = video_payloads(answer_sdp);
+    accepted
+        .iter()
+        .find(|payload| {
+            payload.codec == intended.codec && payload.payload_type == intended.payload_type
+        })
+        .or_else(|| {
+            accepted
+                .iter()
+                .find(|payload| payload.codec == intended.codec)
+        })
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("WebRTC answer did not accept the selected video codec"))
 }
 
 fn h264_profile_iop(parameters: &str) -> Option<(u8, u8)> {
@@ -439,6 +505,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn h264_profile_iop_constraints_follow_rfc6184() {
+        for (profile_level_id, expected) in [
+            ("42e01f", H264Profile::Baseline),
+            ("4d001f", H264Profile::Main),
+            ("4d801f", H264Profile::Baseline),
+            ("4de01f", H264Profile::Baseline),
+            ("64801f", H264Profile::Baseline),
+            ("640c1f", H264Profile::High),
+            ("64001f", H264Profile::High),
+        ] {
+            let fmtp = format!(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile_level_id}"
+            );
+            assert_eq!(
+                h264_profile_from_fmtp(&fmtp),
+                expected,
+                "{profile_level_id}"
+            );
+        }
+        assert!(
+            !h264_profile_from_fmtp("packetization-mode=1;profile-level-id=4de01f").allows_cabac()
+        );
+        assert!(
+            h264_profile_from_fmtp("packetization-mode=1;profile-level-id=4d001f").allows_cabac()
+        );
+        assert!(
+            h264_profile_from_fmtp("packetization-mode=1;profile-level-id=640c1f").allows_cabac()
+        );
+    }
+
+    #[test]
     fn prefers_the_offered_h264_high_payload() {
         let offer = "m=video 9 UDP/TLS/RTP/SAVPF 102 103 104\r\n\
 a=rtpmap:102 H264/90000\r\n\
@@ -490,6 +587,26 @@ a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n";
             assert!(!chosen.h264_cabac, "{profile}");
             assert!(!chosen.h264_high, "{profile}");
             assert_eq!(chosen.h264_profile_level_id(), "42e034", "{profile}");
+        }
+    }
+
+    #[test]
+    fn answer_payload_controls_the_encoder_profile_and_cabac_flags() {
+        let intended = negotiate(
+            "m=video 9 RTP 98\r\na=rtpmap:98 H264/90000\r\na=fmtp:98 packetization-mode=1;profile-level-id=640c1f\r\n",
+            &[VideoCodec::H264],
+            CodecPreference::Auto,
+        );
+        // The same PT must be read before a different, higher-profile answer payload.
+        let answer = "m=video 9 RTP 97 98\r\na=rtpmap:97 H264/90000\r\na=fmtp:97 packetization-mode=1;profile-level-id=640c1f\r\na=rtpmap:98 H264/90000\r\na=fmtp:98 packetization-mode=1;profile-level-id=4de01f\r\n";
+        let accepted = accepted_negotiation(answer, &intended).unwrap();
+        assert_eq!(accepted.payload_type, 98);
+        assert_eq!(accepted.h264_profile, H264Profile::Baseline);
+        assert!(!accepted.h264_high);
+        assert!(!accepted.h264_cabac);
+        assert_eq!(accepted.h264_profile_level_id(), "4de034");
+        for rejected in ["v=0\r\n", &answer.replace("m=video 9", "m=video 0")] {
+            assert!(accepted_negotiation(rejected, &intended).is_err());
         }
     }
 

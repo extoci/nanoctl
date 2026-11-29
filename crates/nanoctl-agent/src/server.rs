@@ -1107,7 +1107,10 @@ mod tests {
             peer_connection::{
                 configuration::RTCConfiguration, sdp::session_description::RTCSessionDescription,
             },
-            rtp_transceiver::rtp_codec::RTPCodecType,
+            rtp_transceiver::{
+                RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
+                rtp_transceiver_direction::RTCRtpTransceiverDirection,
+            },
         };
         let node = Node {
             ips: vec!["100.64.1.2".parse().unwrap()],
@@ -1200,7 +1203,13 @@ mod tests {
             .await
             .unwrap();
         controller
-            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .add_transceiver_from_kind(
+                RTPCodecType::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
             .await
             .unwrap();
         let offer = controller.create_offer(None).await.unwrap();
