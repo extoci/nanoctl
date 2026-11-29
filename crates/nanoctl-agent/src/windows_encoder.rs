@@ -541,10 +541,12 @@ impl WindowsEncoder {
                 // indefinitely. This spends the adaptive controller's budget on
                 // fidelity during motion while still allowing frame-to-frame
                 // variation. Vendor MFTs without the property keep their default.
-                let _ = codec.SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
-                );
+                let unconstrained_vbr = codec
+                    .SetValue(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                    )
+                    .is_ok();
                 // MF_MT_AVG_BITRATE is enough for Microsoft's H.264 MFT, but
                 // vendor AV1 MFTs also consume the codec property during
                 // initialization. Set both forms of the opening mean.
@@ -553,15 +555,18 @@ impl WindowsEncoder {
                     &ui4_variant(self.bitrate_kbps.saturating_mul(1_000)),
                 );
                 // Microsoft's encoder applies MaxBitRate to peak-constrained
-                // VBR. Keep a best-effort 2x request for vendor MFTs that honor
-                // it; unconstrained VBR has no portable peak cap. Track whether
-                // it was accepted so runtime updates cannot leave a stale cap.
-                peak_bitrate_configured = codec
-                    .SetValue(
-                        &CODECAPI_AVEncCommonMaxBitRate,
-                        &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
-                    )
-                    .is_ok();
+                // VBR, but unconstrained VBR has no portable peak cap. Only
+                // request the fallback 2x peak when the rate-control mode was
+                // not accepted, and track it so runtime updates cannot leave a
+                // stale cap behind.
+                if !unconstrained_vbr {
+                    peak_bitrate_configured = codec
+                        .SetValue(
+                            &CODECAPI_AVEncCommonMaxBitRate,
+                            &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
+                        )
+                        .is_ok();
+                }
                 // Microsoft's quality-vs-speed scale is ascending: 0 is
                 // lower quality/faster and 100 is higher quality/slower.
                 let _ = codec.SetValue(
