@@ -503,6 +503,7 @@ pub fn validate_initial_access_unit(codec: VideoCodec, bytes: &[u8]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn h264_profile_iop_constraints_follow_rfc6184() {
@@ -713,5 +714,145 @@ a=rtpmap:53 H265/90000\r\na=fmtp:53 level-id=156;profile-id=1;tier-flag=0\r\n";
         assert!(!is_keyframe(VideoCodec::Av1, &av1_inter));
         assert!(validate_initial_access_unit(VideoCodec::Av1, &av1_inter).is_err());
         assert!(!is_keyframe(VideoCodec::Av1, &[0x32, 0x09, 0x10]));
+    }
+
+    fn generated_codec(index: usize) -> VideoCodec {
+        match index % 3 {
+            0 => VideoCodec::H264,
+            1 => VideoCodec::Hevc,
+            _ => VideoCodec::Av1,
+        }
+    }
+
+    fn generated_preference(index: usize) -> CodecPreference {
+        match index % 4 {
+            0 => CodecPreference::Auto,
+            1 => CodecPreference::H264,
+            2 => CodecPreference::Hevc,
+            _ => CodecPreference::Av1,
+        }
+    }
+
+    fn generated_fmtp(codec: VideoCodec, variant: usize) -> String {
+        match codec {
+            VideoCodec::H264 => {
+                let profile = ["42e01f", "4d001f", "640c1f", "4d801f", "4d00zz"][variant % 5];
+                let packetization = if variant % 2 == 0 { 1 } else { 0 };
+                format!("packetization-mode={packetization};profile-level-id={profile}")
+            }
+            VideoCodec::Hevc => match variant % 3 {
+                0 => "profile-id=1;level-id=156".to_owned(),
+                1 => "profile-id=2;level-id=156".to_owned(),
+                _ => String::new(),
+            },
+            VideoCodec::Av1 => match variant % 3 {
+                0 => "profile=0;level-idx=5".to_owned(),
+                1 => "profile=1;level-idx=5".to_owned(),
+                _ => String::new(),
+            },
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn negotiation_respects_offer_order_host_capability_and_explicit_preference(
+            offers in proptest::collection::vec((0_usize..3, 0_usize..6), 1..5),
+            host_mask in 0_usize..8,
+            preference_index in 0_usize..4,
+        ) {
+            let mut sdp = String::from("m=video 9 UDP/TLS/RTP/SAVPF");
+            for (index, _) in offers.iter().enumerate() {
+                sdp.push_str(&format!(" {}", 96 + index));
+            }
+            sdp.push_str("\r\n");
+            let mut logical = Vec::<(VideoCodec, usize)>::new();
+            for (index, (codec_index, variant)) in offers.iter().enumerate() {
+                let codec = generated_codec(*codec_index);
+                let payload_type = 96 + index;
+                let name = match codec {
+                    VideoCodec::H264 => "H264",
+                    VideoCodec::Hevc => "H265",
+                    VideoCodec::Av1 => "AV1",
+                };
+                let fmtp = generated_fmtp(codec, *variant);
+                sdp.push_str(&format!("a=rtpmap:{payload_type} {name}/90000\r\n"));
+                if !fmtp.is_empty() {
+                    sdp.push_str(&format!("a=fmtp:{payload_type} {fmtp}\r\n"));
+                }
+                let valid = match codec {
+                    VideoCodec::H264 => fmtp_has(&fmtp, "packetization-mode", "1"),
+                    VideoCodec::Hevc => fmtp_allows(&fmtp, "profile-id", "1"),
+                    VideoCodec::Av1 => fmtp_allows(&fmtp, "profile", "0"),
+                };
+                if valid
+                    && !logical
+                        .iter()
+                        .any(|(existing, _)| *existing == codec)
+                {
+                    logical.push((codec, payload_type));
+                }
+            }
+            let host = [
+                (1, VideoCodec::H264),
+                (2, VideoCodec::Hevc),
+                (4, VideoCodec::Av1),
+            ]
+            .into_iter()
+            .filter_map(|(bit, codec)| (host_mask & bit != 0).then_some(codec))
+            .collect::<Vec<_>>();
+            let preference = generated_preference(preference_index);
+            let usable = |codec: VideoCodec| codec == VideoCodec::H264 || host.contains(&codec);
+            let wanted = match preference {
+                CodecPreference::H264 => Some(VideoCodec::H264),
+                CodecPreference::Hevc => Some(VideoCodec::Hevc),
+                CodecPreference::Av1 => Some(VideoCodec::Av1),
+                CodecPreference::Auto | CodecPreference::Vp9 => None,
+            };
+            let expected = wanted
+                .filter(|wanted| {
+                    logical
+                        .iter()
+                        .any(|(codec, _)| *codec == *wanted && usable(*codec))
+                })
+                .or_else(|| {
+                    logical
+                        .iter()
+                        .map(|(codec, _)| *codec)
+                        .find(|codec| usable(*codec))
+                })
+                .unwrap_or(VideoCodec::H264);
+            let chosen = negotiate(&sdp, &host, preference);
+            prop_assert_eq!(chosen.codec, expected);
+            prop_assert!(chosen.codec == VideoCodec::H264 || host.contains(&chosen.codec));
+            if chosen.codec == VideoCodec::H264 {
+                prop_assert_eq!(chosen.h264_high, chosen.h264_profile.is_high());
+                prop_assert_eq!(chosen.h264_cabac, chosen.h264_profile.allows_cabac());
+                prop_assert!(chosen.h264_profile_level_id().len() == 6);
+            }
+        }
+
+        #[test]
+        fn valid_initial_access_units_are_independently_decodable_for_every_codec(
+            codec_index in 0_usize..3,
+            bytes in proptest::collection::vec(any::<u8>(), 0..1024),
+        ) {
+            let codec = generated_codec(codec_index);
+            if validate_initial_access_unit(codec, &bytes).is_ok() {
+                prop_assert!(is_keyframe(codec, &bytes));
+                prop_assert!(has_parameter_sets(codec, &bytes));
+            }
+        }
+
+        #[test]
+        fn bitstream_parsers_are_total_over_arbitrary_bytes(
+            codec_index in 0_usize..3,
+            bytes in proptest::collection::vec(any::<u8>(), 0..2048),
+        ) {
+            let codec = generated_codec(codec_index);
+            let _ = annex_b_nal_headers(&bytes);
+            let _ = is_keyframe(codec, &bytes);
+            let _ = has_parameter_sets(codec, &bytes);
+            let _ = validate_initial_access_unit(codec, &bytes);
+        }
     }
 }
