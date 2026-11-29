@@ -90,6 +90,7 @@ const DC_PRUNED_PARTIAL_LOSS_AGE_MS = 120;
 // link. Keep a much longer bound only as memory/stall protection.
 const DC_KEYFRAME_REORDER_AGE_MS = 10_000;
 const DC_KEYFRAME_RETRY_MS = 400;
+const DC_KEYFRAME_INFLIGHT_RETRY_MS = 1_200;
 
 /**
  * True when an Annex-B access unit starts a random-access picture. Every
@@ -881,6 +882,8 @@ export function attachDataChannelVideo(
   let expectedSeq: number | null = null;
   let waitingForKey = true;
   let kfRequestedAt = 0;
+  const keyframeSeqsInFlight = new Set<number>();
+  let keyframeInFlightAt = 0;
   let dcLost = 0;
   let dcLostTotal = 0;
   let dcReceived = 0;
@@ -912,11 +915,17 @@ export function attachDataChannelVideo(
   }
   // Video loss often happens immediately before the desktop goes idle, so no
   // further frame or heartbeat may arrive to trigger another request. Keep
-  // retrying while frozen; the 400ms cadence outlives the host's 300ms
-  // forced-IDR cooldown without creating a keyframe storm.
+  // retrying while frozen, but stop once any fragment of a newer keyframe is
+  // arriving: large IDRs can legitimately take hundreds of milliseconds on a
+  // constrained WAN, and duplicate requests during that flight time only make
+  // the host encode another large IDR behind it.
   let recoveryStopped = false;
   const keyframeRetry = window.setInterval(() => {
-    if (!recoveryStopped && waitingForKey) requestKeyframe();
+    if (recoveryStopped || !waitingForKey) return;
+    const inFlight =
+      keyframeSeqsInFlight.size > 0 &&
+      Date.now() - keyframeInFlightAt < DC_KEYFRAME_INFLIGHT_RETRY_MS;
+    if (!inFlight) requestKeyframe();
   }, DC_KEYFRAME_RETRY_MS);
   const pending = new Map<
     number,
@@ -978,6 +987,7 @@ export function attachDataChannelVideo(
       const distance = newestSeq === null ? 0 : (newestSeq - seq) | 0;
       if (distance > DC_PARTIAL_REORDER_WINDOW || now - entry.firstSeen >= DC_REORDER_AGE_MS) {
         pending.delete(seq);
+        if (entry.isKey) keyframeSeqsInFlight.delete(seq);
         // A partial delta that survives this long is real network loss. Count
         // it directly when repair is already active; otherwise the reference
         // chain observer below counts the resulting sequence hole once.
@@ -1002,6 +1012,15 @@ export function attachDataChannelVideo(
   const reorderExpiry = window.setInterval(expireReorderState, 100);
   const onFrame = (event: MessageEvent) => {
     try {
+      if (typeof event.data === "string" && event.data.startsWith("KI")) {
+        const seq = Number(event.data.slice(2));
+        if (Number.isFinite(seq)) {
+          keyframeSeqsInFlight.add(seq >>> 0);
+          keyframeInFlightAt = Date.now();
+          dbg.kfSignals = ((dbg.kfSignals as number) || 0) + 1;
+        }
+        return;
+      }
       const data = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
       if (!data || data.length < 5) {
         dbg.nonArrayBuffer = (dbg.nonArrayBuffer as number) + 1;
@@ -1057,6 +1076,10 @@ export function attachDataChannelVideo(
         dbg.late = ((dbg.late as number) || 0) + 1;
         return;
       }
+      if (isKey && parts > 1) {
+        keyframeSeqsInFlight.add(seq);
+        keyframeInFlightAt = Date.now();
+      }
       const chunk = data.subarray(offset);
       let au: Uint8Array | null = chunk;
       if (parts > 1) {
@@ -1082,7 +1105,11 @@ export function attachDataChannelVideo(
         au = joined;
       }
       if (!au) return;
-      if (isKey) dbg.keys = ((dbg.keys as number) || 0) + 1;
+      if (isKey) {
+        keyframeSeqsInFlight.delete(seq);
+        keyframeInFlightAt = Date.now();
+        dbg.keys = ((dbg.keys as number) || 0) + 1;
+      }
       if (expectedSeq === null) {
         expectedSeq = seq;
       }
