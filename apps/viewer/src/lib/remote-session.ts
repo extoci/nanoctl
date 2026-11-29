@@ -8,13 +8,17 @@ import {
   type NormalizedSignal,
   type SignalPayload,
   type VideoCodec,
+  decodeGamepadFeedback,
+  encodeGamepadExtendedInput,
+  type GamepadEmulation,
+  type GamepadExtendedInput,
 } from "@nanoctl/protocol";
 import { recordDebugEvent } from "./debug-report";
 import { codecLabel, orderVideoCodecs, type CodecChoice } from "./video-codec";
 import { encodeBinaryInput, encodeGamepadHeartbeat, type GamepadStateInput } from "./binary-input";
 import { reliableControlBufferIsSaturated } from "./control-backpressure";
 import { ClipboardSync } from "./clipboard-sync";
-import { GamepadForwarder, type GamepadStatus } from "./gamepad";
+import { GamepadForwarder, gamepadRumbleEffect, type GamepadStatus } from "./gamepad";
 import { videoRates, type VideoSample } from "./video-rates";
 import {
   attachDataChannelVideo,
@@ -114,6 +118,7 @@ export type RemoteSessionOptions = {
   gamepadAvailable?: boolean;
   /** Host understands compact binary motion reports. */
   binaryInput?: boolean;
+  gamepadExtended?: boolean;
   /** An immutable browser-side policy can further restrict host capabilities. */
   remoteInputPolicy?: boolean;
   preferences?: { inputEnabled: boolean; displayId?: string; gamepadEnabled?: boolean };
@@ -180,12 +185,15 @@ export class RemoteSessionController {
   private clipboard: ClipboardSync | null = null;
   private gamepadFrame: number | null = null;
   private gamepadStatus: GamepadStatus = "waiting";
+  private readonly gamepadRumbleDeadlines = new Map<number, number>();
   private lastInputLivenessAt = -Infinity;
   private readonly gamepad = new GamepadForwarder(
     (message) =>
       message.type === "gamepad" || message.type === "gamepad-sparse"
         ? this.sendControl(message)
-        : this.sendGamepadHeartbeat(),
+        : message.type === "gamepad-heartbeat"
+          ? this.sendGamepadHeartbeat()
+          : this.sendGamepadExtended(message),
     undefined,
     () => this.lastInputLivenessAt,
   );
@@ -256,6 +264,7 @@ export class RemoteSessionController {
 
   private readonly onWindowBlur = () => {
     this.gamepad.release();
+    this.stopGamepadRumble();
     this.releaseInput();
   };
   private readonly onVisibilityChange = () => {
@@ -324,6 +333,7 @@ export class RemoteSessionController {
     this.remoteInputPolicy = options.remoteInputPolicy !== false;
     this.displays = options.displays;
     this.remoteInputAllowed = this.remoteInputPolicy && options.remoteInputEnabled !== false;
+    this.gamepad.setExtendedOptions({ enabled: options.gamepadExtended === true });
     this.audioEnabled = options.initialAudioEnabled !== false;
     // Keep sequence numbers fresh and exactly representable by JavaScript clients.
     this.nextSequence = safeSequenceSeed();
@@ -443,6 +453,14 @@ export class RemoteSessionController {
     this.publishSnapshot();
   }
 
+  setGamepadLayoutOptions(options: { emulation?: GamepadEmulation; nintendoSwap?: boolean }): void {
+    this.gamepad.setExtendedOptions({
+      enabled: this.options.gamepadExtended === true,
+      emulation: options.emulation,
+      nintendoSwap: options.nintendoSwap,
+    });
+  }
+
   private startGamepadPolling(): void {
     if (
       this.gamepadFrame !== null ||
@@ -454,11 +472,12 @@ export class RemoteSessionController {
     )
       return;
     this.gamepad.resume();
-    this.gamepadFrame = window.requestAnimationFrame(this.pollGamepads);
+    this.gamepadFrame = window.setInterval(this.pollGamepads, 4);
   }
 
-  private readonly pollGamepads = (now: number): void => {
-    this.gamepadFrame = window.requestAnimationFrame(this.pollGamepads);
+  private readonly pollGamepads = (): void => {
+    const now = performance.now();
+    this.enforceGamepadRumbleDeadlines(now);
     if (
       this.inputEnabled &&
       this.phase === "connected" &&
@@ -481,10 +500,81 @@ export class RemoteSessionController {
 
   private stopGamepads(): void {
     if (this.gamepadFrame === null) return;
-    window.cancelAnimationFrame(this.gamepadFrame);
+    window.clearInterval(this.gamepadFrame);
     this.gamepadFrame = null;
     this.gamepadStatus = "waiting";
     this.gamepad.release();
+    this.stopGamepadRumble();
+  }
+
+  private sendGamepadExtended(message: GamepadExtendedInput): boolean {
+    // Touch down/move/up share the reliable lane so a delayed move can never
+    // overtake its release. High-rate motion remains on the lossy lane.
+    const lossy = message.type === "gamepad-motion";
+    const channel = lossy ? this.gamepadChannel : this.controlChannel;
+    if (
+      !channel ||
+      channel.readyState !== "open" ||
+      channel.bufferedAmount > 4 * 1024 ||
+      !this.inputEnabled ||
+      !this.remoteInputAllowed
+    )
+      return false;
+    const binary = encodeGamepadExtendedInput(message);
+    if (!binary) return false;
+    try {
+      channel.send(binary);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private stopGamepadRumble(): void {
+    this.gamepadRumbleDeadlines.clear();
+    for (let slot = 0; slot < 4; slot++)
+      void this.gamepad
+        .actuatorForSlot(slot)
+        ?.reset?.()
+        .catch(() => {});
+  }
+
+  private enforceGamepadRumbleDeadlines(now: number): void {
+    for (const [slot, deadline] of this.gamepadRumbleDeadlines) {
+      if (now < deadline) continue;
+      this.gamepadRumbleDeadlines.delete(slot);
+      void this.gamepad
+        .actuatorForSlot(slot)
+        ?.reset?.()
+        .catch(() => {});
+    }
+  }
+
+  private handleGamepadFeedback(data: unknown): void {
+    if (!(data instanceof ArrayBuffer) && !(data instanceof Uint8Array)) return;
+    const feedback = decodeGamepadFeedback(
+      data instanceof ArrayBuffer ? new Uint8Array(data) : data,
+    );
+    if (
+      !feedback ||
+      !this.inputEnabled ||
+      !this.remoteInputAllowed ||
+      !this.preferences.gamepadEnabled ||
+      document.visibilityState !== "visible" ||
+      !document.hasFocus()
+    )
+      return;
+    const actuator = this.gamepad.actuatorForSlot(feedback.slot);
+    if (!actuator?.playEffect) return;
+    const effect =
+      feedback.type === "gamepad-rumble"
+        ? gamepadRumbleEffect(feedback.lowFrequency, feedback.highFrequency, feedback.durationMs)
+        : feedback.type === "gamepad-trigger-rumble"
+          ? gamepadRumbleEffect(feedback.left, feedback.right, 0)
+          : null;
+    if (!effect) return;
+    void actuator.playEffect("dual-rumble", effect).catch(() => {});
+    this.gamepadRumbleDeadlines.set(feedback.slot, performance.now() + effect.watchdogMs);
   }
 
   private sendGamepadHeartbeat(): boolean {
@@ -755,7 +845,11 @@ export class RemoteSessionController {
       } catch {}
     };
     this.controlChannel.onmessage = (event) => {
-      if (!this.isCurrent(lifecycle, peer) || typeof event.data !== "string") return;
+      if (!this.isCurrent(lifecycle, peer)) return;
+      if (typeof event.data !== "string") {
+        this.handleGamepadFeedback(event.data);
+        return;
+      }
       let message: { type?: unknown };
       try {
         message = JSON.parse(event.data) as { type?: unknown };

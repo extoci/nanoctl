@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { AudioOutputState, ControlMessage, HostInfo } from "@nanoctl/protocol";
+import type {
+  AudioOutputState,
+  ControlMessage,
+  GamepadEmulation,
+  HostInfo,
+} from "@nanoctl/protocol";
 import type {
   QualityLimits,
   RemoteCursorPosition,
@@ -160,6 +165,8 @@ function Viewer() {
       return "trackpad";
     }
   });
+  const [gamepadEmulation, setGamepadEmulation] = useState<GamepadEmulation>("auto");
+  const [nintendoSwap, setNintendoSwap] = useState(false);
   const [touchCursorVisible, setTouchCursorVisible] = useState(() => {
     try {
       return localStorage.getItem("touch-cursor") !== "hidden";
@@ -492,6 +499,13 @@ function Viewer() {
     matchMedia("(display-mode: standalone)").matches ||
     (navigator as Navigator & { standalone?: boolean }).standalone;
   const gamepadAvailable = typeof navigator.getGamepads === "function";
+  const emulationLabels: Record<GamepadEmulation, string> = {
+    auto: "Auto",
+    dualShock4: "DualShock 4",
+    xbox360: "Xbox 360",
+  };
+  const applyGamepadLayout = (emulation = gamepadEmulation, swap = nintendoSwap) =>
+    transport.current?.controller?.setGamepadLayoutOptions({ emulation, nintendoSwap: swap });
   const showGamepad =
     info?.remoteInput && (info.platform === "windows" || info.capabilities.gamepad);
   const soundOff = sound === "muted" || sound === "blocked";
@@ -808,6 +822,33 @@ function Viewer() {
                   : `Gamepad ${snapshot.gamepadEnabled ? "on" : "off"}`}
               </button>
             )}
+            {showGamepad && snapshot.gamepadEnabled && (
+              <button
+                title="Choose the virtual controller kind presented to Windows"
+                onClick={() => {
+                  const order: GamepadEmulation[] = ["auto", "dualShock4", "xbox360"];
+                  const next =
+                    order[(order.indexOf(gamepadEmulation) + 1) % order.length] ?? "auto";
+                  setGamepadEmulation(next);
+                  applyGamepadLayout(next);
+                }}
+              >
+                Emulation: {emulationLabels[gamepadEmulation]}
+              </button>
+            )}
+            {showGamepad && snapshot.gamepadEnabled && (
+              <button
+                aria-pressed={nintendoSwap}
+                title="Swap Nintendo-style A/B and X/Y face buttons"
+                onClick={() => {
+                  const next = !nintendoSwap;
+                  setNintendoSwap(next);
+                  applyGamepadLayout(gamepadEmulation, next);
+                }}
+              >
+                Nintendo swap
+              </button>
+            )}
             {coarse && (
               <button
                 onClick={() => setTouchMode(touchMode === "trackpad" ? "direct" : "trackpad")}
@@ -850,7 +891,7 @@ function Viewer() {
                   : snapshot.gamepadStatus === "connected"
                     ? "Controller detected. Windows sees recognized PlayStation controllers as DualShock 4 and other controllers as Xbox 360."
                     : snapshot.gamepadStatus === "unsupported"
-                      ? "Controller detected, but this browser doesn’t support its standard mapping."
+                      ? "Controller detected with a non-standard mapping; using positional fallback controls."
                       : snapshot.gamepadEnabled
                         ? "Waiting for a controller. Pair it in Bluetooth settings, then press a controller button here."
                         : "Pair your controller in Bluetooth settings, turn on Gamepad, then press a controller button."}

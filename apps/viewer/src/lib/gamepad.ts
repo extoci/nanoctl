@@ -1,4 +1,11 @@
-import type { ControlMessage, GamepadReport } from "@nanoctl/protocol";
+import {
+  GAMEPAD_CAPABILITY,
+  type ControlMessage,
+  type GamepadControllerKind,
+  type GamepadEmulation,
+  type GamepadExtendedInput,
+  type GamepadReport,
+} from "@nanoctl/protocol";
 import type { GamepadStateInput } from "./binary-input";
 
 const XINPUT_BUTTONS = [
@@ -23,10 +30,28 @@ const KEEPALIVE_MS = 250;
  * constant loss repair.
  */
 const FULL_REFRESH_MS = 2_000;
-type InputPad = Pick<Gamepad, "axes" | "buttons" | "connected" | "id" | "index" | "mapping">;
+type InputTouch = {
+  position?: ArrayLike<number> | { x?: number; y?: number };
+  x?: number;
+  y?: number;
+  pressed?: boolean;
+  touchId?: number;
+};
+export type GamepadHapticActuator = {
+  type?: string;
+  playEffect?: (
+    type: any,
+    params?: { duration?: number; strongMagnitude?: number; weakMagnitude?: number },
+  ) => Promise<unknown>;
+  reset?: () => Promise<unknown>;
+};
+type InputPad = Pick<Gamepad, "axes" | "buttons" | "connected" | "id" | "index" | "mapping"> & {
+  touches?: ArrayLike<InputTouch>;
+  vibrationActuator?: GamepadHapticActuator;
+};
 type GamepadMessage = Extract<ControlMessage, { type: "gamepad" }>;
 type GamepadHeartbeat = { type: "gamepad-heartbeat" };
-type GamepadWireMessage = GamepadStateInput | GamepadHeartbeat;
+type GamepadWireMessage = GamepadStateInput | GamepadHeartbeat | GamepadExtendedInput;
 type DualShock4Pad = NonNullable<GamepadMessage["dualShock4"]>[number];
 export type GamepadStatus = "waiting" | "connected" | "unsupported";
 
@@ -35,6 +60,31 @@ function isPlayStation(id: string): boolean {
     /\b(?:dualsense|dualshock\s*4?|playstation)\b|\bvendor:\s*054c\b/i.test(id) ||
     /^wireless controller(?: extended gamepad| gamepad)?$/i.test(id.trim())
   );
+}
+
+export function gamepadRumbleEffect(
+  lowFrequency: number,
+  highFrequency: number,
+  durationMs: number,
+) {
+  return {
+    duration: durationMs || 750,
+    strongMagnitude: Math.min(1, Math.max(0, lowFrequency / 65535)),
+    weakMagnitude: Math.min(1, Math.max(0, highFrequency / 65535)),
+    watchdogMs: durationMs ? durationMs + 100 : 750,
+  };
+}
+
+export function gamepadControllerKind(id: string): GamepadControllerKind {
+  if (/dualsense|0ce6|0df2/i.test(id)) return "dualSense";
+  if (isPlayStation(id)) return "dualShock4";
+  if (/xbox/i.test(id)) return "xbox360";
+  if (/nintendo|joy-con|switch pro/i.test(id)) return "nintendo";
+  return "generic";
+}
+
+function touchCoordinate(value: number | undefined): number {
+  return Math.round(((clamp(value, -1, 1) + 1) / 2) * 65535);
 }
 
 function clamp(value: number | undefined, min: number, max: number): number {
@@ -48,12 +98,13 @@ function axis(value: number | undefined, invert = false): number {
   return Math.round(normalized * (normalized < 0 ? 32768 : 32767)) || 0;
 }
 
-function report(pad: InputPad, slot: number): GamepadReport {
+function report(pad: InputPad, slot: number, nintendoSwap = false): GamepadReport {
   const trigger = (index: number) => Math.round(clamp(pad.buttons[index]?.value, 0, 1) * 255);
-  const buttons = XINPUT_BUTTONS.reduce(
-    (mask, flag, index) => mask | (pad.buttons[index]?.pressed ? flag : 0),
-    0,
-  );
+  const faceSwap = [1, 0, 3, 2];
+  const buttons = XINPUT_BUTTONS.reduce((mask, flag, index) => {
+    const source = nintendoSwap && index < 4 ? (faceSwap[index] ?? index) : index;
+    return mask | (pad.buttons[source]?.pressed ? flag : 0);
+  }, 0);
   return [
     slot,
     buttons,
@@ -162,6 +213,11 @@ export class GamepadForwarder {
   private changedAt = -Infinity;
   private sentAt = -Infinity;
   private fullAt = -Infinity;
+  private extended = false;
+  private emulation: GamepadEmulation = "auto";
+  private nintendoSwap = false;
+  private arrivals = new Map<number, string>();
+  private touches = new Map<number, ({ id: number; x: number; y: number } | undefined)[]>();
 
   constructor(
     private readonly send: (message: GamepadWireMessage) => boolean,
@@ -180,13 +236,135 @@ export class GamepadForwarder {
     private readonly inputLivenessAt?: () => number,
   ) {}
 
+  setExtendedOptions(options: {
+    enabled: boolean;
+    emulation?: GamepadEmulation;
+    nintendoSwap?: boolean;
+  }): void {
+    const emulation = options.emulation ?? "auto";
+    const nintendoSwap = options.nintendoSwap ?? false;
+    if (
+      this.extended === options.enabled &&
+      this.emulation === emulation &&
+      this.nintendoSwap === nintendoSwap
+    )
+      return;
+    this.extended = options.enabled;
+    this.emulation = emulation;
+    this.nintendoSwap = nintendoSwap;
+    this.arrivals.clear();
+  }
+
+  actuatorForSlot(slot: number): GamepadHapticActuator | undefined {
+    const tracked = this.slots[slot];
+    if (!tracked) return undefined;
+    const pads = navigator.getGamepads?.();
+    return pads ? (pads[tracked.index] as InputPad | null)?.vibrationActuator : undefined;
+  }
+
+  private capabilities(pad: InputPad): number {
+    return (
+      (pad.vibrationActuator?.playEffect ? GAMEPAD_CAPABILITY.rumble : 0) |
+      (pad.touches && pad.touches.length > 0 ? GAMEPAD_CAPABILITY.touchpad : 0)
+    );
+  }
+
+  private sendArrival(slot: number, pad: InputPad): void {
+    if (!this.extended) return;
+    const kind = gamepadControllerKind(pad.id);
+    const emulation =
+      this.emulation !== "auto"
+        ? this.emulation
+        : kind === "dualSense" || kind === "dualShock4"
+          ? "dualShock4"
+          : "xbox360";
+    const capabilities = this.capabilities(pad);
+    const signature = `${kind}:${emulation}:${capabilities}`;
+    if (this.arrivals.get(slot) === signature) return;
+    if (this.send({ type: "gamepad-arrival", slot, controllerKind: kind, emulation, capabilities }))
+      this.arrivals.set(slot, signature);
+  }
+
+  private sendTouches(slot: number, pad: InputPad): void {
+    if (!this.extended || !pad.touches) return;
+    const previous = this.touches.get(slot) ?? [];
+    const contacts = Array.from(pad.touches)
+      .filter((touch) => touch.pressed !== false)
+      .slice(0, 2)
+      .map((touch, index) => ({
+        id: touch.touchId ?? index,
+        x: touchCoordinate(
+          touch.position && "length" in touch.position
+            ? touch.position[0]
+            : (touch.position?.x ?? touch.x),
+        ),
+        y: touchCoordinate(
+          touch.position && "length" in touch.position
+            ? touch.position[1]
+            : (touch.position?.y ?? touch.y),
+        ),
+      }));
+    const pending = new Map(contacts.map((touch) => [touch.id, touch]));
+    const next = [...previous];
+    // Retain pointer ownership by touchId when the browser compacts its array.
+    // Only change cached state after the reliable channel accepts the event.
+    for (let pointer = 0; pointer < 2; pointer++) {
+      const prior = previous[pointer];
+      if (!prior) continue;
+      const contact = pending.get(prior.id);
+      if (contact) {
+        pending.delete(prior.id);
+        if (
+          (prior.x !== contact.x || prior.y !== contact.y) &&
+          this.send({
+            type: "gamepad-touch",
+            slot,
+            pointer,
+            event: "move",
+            x: contact.x,
+            y: contact.y,
+          })
+        )
+          next[pointer] = contact;
+      } else if (
+        this.send({
+          type: "gamepad-touch",
+          slot,
+          pointer,
+          event: "up",
+          x: prior.x,
+          y: prior.y,
+        })
+      )
+        next[pointer] = undefined;
+    }
+    for (const contact of pending.values()) {
+      const pointer = [0, 1].find((index) => !next[index]);
+      if (pointer === undefined) break;
+      if (
+        this.send({
+          type: "gamepad-touch",
+          slot,
+          pointer,
+          event: "down",
+          x: contact.x,
+          y: contact.y,
+        })
+      )
+        next[pointer] = contact;
+    }
+    this.touches.set(slot, next);
+  }
+
   sample(pads: ArrayLike<InputPad | null>, now: number): GamepadStatus {
     const available = new Map<number, InputPad>();
     let unsupported = false;
     for (const pad of Array.from(pads)) {
       if (!pad?.connected) continue;
-      if (pad.mapping === "standard") available.set(pad.index, pad);
-      else unsupported = true;
+      // Non-standard browser layouts still use the common positional fallback;
+      // this covers most Xbox/PlayStation/Nintendo pads instead of rejecting them.
+      available.set(pad.index, pad);
+      unsupported = unsupported || pad.mapping !== "standard";
     }
     const unclaimed = new Map(available);
     for (let slot = 0; slot < this.slots.length; slot++) {
@@ -203,6 +381,8 @@ export class GamepadForwarder {
         unclaimed.delete(moved.index);
       } else {
         this.slots[slot] = undefined;
+        this.arrivals.delete(slot);
+        this.touches.delete(slot);
       }
     }
     for (const pad of unclaimed.values()) {
@@ -217,7 +397,9 @@ export class GamepadForwarder {
     this.slots.forEach((tracked, slot) => {
       const pad = tracked === undefined ? undefined : available.get(tracked.index);
       if (!pad || !tracked) return;
-      reports.push(report(pad, slot));
+      this.sendArrival(slot, pad);
+      this.sendTouches(slot, pad);
+      reports.push(report(pad, slot, this.nintendoSwap));
       if (isPlayStation(tracked.id)) {
         dualShock4.push({
           slot,
@@ -245,10 +427,15 @@ export class GamepadForwarder {
     this.changedAt = -Infinity;
     this.sentAt = -Infinity;
     this.fullAt = -Infinity;
+    this.arrivals.clear();
+    this.touches.clear();
   }
 
   /** Zero every occupied slot without detaching it: the host keeps an idle controller. */
   release(): void {
+    for (const slot of this.touches.keys()) {
+      this.sendTouches(slot, { touches: [] } as unknown as InputPad);
+    }
     const pads: GamepadReport[] = [];
     const dualShock4: DualShock4Pad[] = [];
     this.slots.forEach((tracked, slot) => {
@@ -271,6 +458,8 @@ export class GamepadForwarder {
     this.flush({ type: "gamepad", pads: [] }, 0);
     this.slots.fill(undefined);
     this.sentSlots.clear();
+    this.arrivals.clear();
+    this.touches.clear();
   }
 
   private sendState(message: GamepadMessage, sparse: boolean): boolean {
