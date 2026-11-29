@@ -723,6 +723,29 @@ impl HostPeer {
             allow_remote_input,
             allow_clipboard,
             audio_output,
+            false,
+        )
+        .await
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) async fn answer_loopback_bench(
+        sender: tokio::sync::mpsc::Sender<serde_json::Value>,
+        session_id: String,
+        serialized_offer: &str,
+        host_epoch: String,
+    ) -> Result<Self> {
+        Self::answer_with_publisher(
+            SignalPublisher::websocket(sender),
+            session_id,
+            serialized_offer,
+            Vec::new(),
+            RTCIceTransportPolicy::All,
+            host_epoch,
+            false,
+            false,
+            None,
+            true,
         )
         .await
     }
@@ -738,6 +761,7 @@ impl HostPeer {
         allow_remote_input: bool,
         allow_clipboard: bool,
         audio_output: Option<tokio::sync::watch::Receiver<Option<String>>>,
+        force_loopback_ice: bool,
     ) -> Result<Self> {
         let (offer, initial_generation, controller_epoch) =
             parse_offer(serialized_offer, &session_id)?;
@@ -765,12 +789,16 @@ impl HostPeer {
         )?;
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         let mut settings = SettingEngine::default();
-        let dev_loopback = crate::server::dev_user().is_some();
+        let dev_loopback = force_loopback_ice || crate::server::dev_user().is_some();
         if matches!(publisher.inner, SignalPublisherInner::WebSocket(_)) {
             settings.set_include_loopback_candidate(dev_loopback);
             settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
             settings.set_ip_filter(Box::new(move |ip| {
-                crate::tailnet::is_tailnet_ip(ip) || (dev_loopback && ip.is_loopback())
+                if force_loopback_ice {
+                    ip.is_loopback()
+                } else {
+                    crate::tailnet::is_tailnet_ip(ip) || (dev_loopback && ip.is_loopback())
+                }
             }));
         }
         let api = APIBuilder::new()
@@ -2540,6 +2568,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         )
         .await;
 
@@ -2608,6 +2637,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         )
         .await
         .unwrap();

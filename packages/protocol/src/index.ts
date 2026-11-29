@@ -231,6 +231,23 @@ export type AudioOutputState = {
 
 export type VideoCodec = "h264" | "hevc" | "vp9" | "av1";
 
+export type BenchModeSource = {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: string;
+  readonly bucket: string;
+};
+
+export type BenchModeInfo = {
+  readonly enabled: boolean;
+  readonly running: boolean;
+  readonly source: string;
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly sources: readonly BenchModeSource[];
+};
+
 export type HostInfo = {
   readonly hostName: string;
   readonly platform: string;
@@ -238,6 +255,7 @@ export type HostInfo = {
   readonly displays: readonly DisplayInfo[];
   readonly remoteInput: boolean;
   readonly capabilities: DeviceCapabilities & { readonly encoderBackends?: readonly string[] };
+  readonly benchMode?: BenchModeInfo;
   readonly viewer: {
     readonly identity: {
       readonly login: string;

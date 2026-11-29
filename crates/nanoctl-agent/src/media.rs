@@ -1515,6 +1515,43 @@ impl CaptureEncoder {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn from_injected(
+        source_width: u32,
+        source_height: u32,
+        latest_frame: Arc<LatestFrame>,
+        max_bitrate_kbps: u32,
+        max_fps: u16,
+        max_width: u32,
+        max_height: u32,
+        latency_mode: LatencyMode,
+        encoder_preference: EncoderPreference,
+        codec: VideoCodec,
+        h264_high: bool,
+    ) -> Result<Self> {
+        let (initial_width, initial_height) =
+            fit_dimensions(source_width, source_height, max_width, max_height);
+        let encoder = EncoderBackend::new_for_codec(
+            codec,
+            h264_high,
+            encoder_preference,
+            max_bitrate_kbps,
+            max_fps,
+            latency_mode,
+            (initial_width, initial_height),
+        )?;
+        Ok(Self {
+            recorder: None,
+            forwarder: None,
+            latest_frame,
+            display_id: "injected".to_owned(),
+            encoder,
+            psnr: None,
+            #[cfg(target_os = "windows")]
+            resizer: resize::RgbaResizer::default(),
+        })
+    }
+
     pub fn select_display(&mut self, display_id: &str) -> Result<()> {
         if display_id == self.display_id {
             return Ok(());
@@ -3415,6 +3452,27 @@ pub fn prime_replay(
     Ok(())
 }
 
+/// Pushes synthetic or replayed RGBA frames into the production video pipeline
+/// without touching OS display capture. Used by `replay-bench`.
+pub(crate) struct FrameFeeder {
+    latest_frame: Arc<LatestFrame>,
+}
+
+impl FrameFeeder {
+    pub(crate) fn push_rgba(&self, width: u32, height: u32, raw: Vec<u8>) -> bool {
+        if self.latest_frame.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.latest_frame
+            .replace(xcap::Frame::new(width, height, raw))
+    }
+
+    pub(crate) fn finish(&self) {
+        self.latest_frame.finished.store(true, Ordering::Release);
+        self.latest_frame.ready.notify_all();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video(
     track: Arc<TrackLocalStaticSample>,
@@ -3430,8 +3488,83 @@ pub fn spawn_video(
     >,
     quality: VideoQuality,
 ) -> VideoPipeline {
-    let stopped = Arc::new(AtomicBool::new(false));
+    spawn_video_inner(
+        track,
+        video_data_channel,
+        keyframe_requests,
+        link_feedback,
+        video_network,
+        viewer_limits,
+        display_selection,
+        display_selection_feedback,
+        connection_state,
+        quality,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_video_injected(
+    track: Arc<TrackLocalStaticSample>,
+    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    keyframe_requests: tokio::sync::watch::Receiver<u64>,
+    link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
+    video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
+    viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
+    display_selection: tokio::sync::watch::Receiver<String>,
+    display_selection_feedback: tokio::sync::watch::Sender<String>,
+    connection_state: tokio::sync::watch::Receiver<
+        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
+    >,
+    quality: VideoQuality,
+    source_width: u32,
+    source_height: u32,
+) -> (VideoPipeline, FrameFeeder) {
     let stats = Arc::new(PipelineStats::default());
+    let latest_frame = Arc::new(LatestFrame {
+        stats: stats.clone(),
+        ..Default::default()
+    });
+    let feeder = FrameFeeder {
+        latest_frame: latest_frame.clone(),
+    };
+    let pipeline = spawn_video_inner(
+        track,
+        video_data_channel,
+        keyframe_requests,
+        link_feedback,
+        video_network,
+        viewer_limits,
+        display_selection,
+        display_selection_feedback,
+        connection_state,
+        quality,
+        Some((source_width, source_height, latest_frame, stats)),
+    );
+    (pipeline, feeder)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_video_inner(
+    track: Arc<TrackLocalStaticSample>,
+    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    keyframe_requests: tokio::sync::watch::Receiver<u64>,
+    link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
+    video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
+    viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
+    display_selection: tokio::sync::watch::Receiver<String>,
+    display_selection_feedback: tokio::sync::watch::Sender<String>,
+    connection_state: tokio::sync::watch::Receiver<
+        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
+    >,
+    quality: VideoQuality,
+    injected: Option<(u32, u32, Arc<LatestFrame>, Arc<PipelineStats>)>,
+) -> VideoPipeline {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (injected_source, stats) = match injected {
+        Some((width, height, latest_frame, stats)) => (Some((width, height, latest_frame)), stats),
+        None => (None, Arc::new(PipelineStats::default())),
+    };
     let controller = RateController::new(quality.max_bitrate_kbps, quality.max_fps);
     let initial = controller.decision();
     stats
@@ -3492,17 +3625,34 @@ pub fn spawn_video(
                         fixture,
                     );
                 }
-                let mut encoder = CaptureEncoder::primary(
-                    startup.bitrate_kbps,
-                    startup_fps_limit,
-                    startup_dimensions.0,
-                    startup_dimensions.1,
-                    quality.latency_mode,
-                    quality.encoder_preference,
-                    quality.codec,
-                    quality.h264_high,
-                    producer_stats.clone(),
-                )?;
+                let mut encoder = match injected_source {
+                    Some((source_width, source_height, latest_frame)) => {
+                        CaptureEncoder::from_injected(
+                            source_width,
+                            source_height,
+                            latest_frame,
+                            startup.bitrate_kbps,
+                            startup_fps_limit,
+                            startup_dimensions.0,
+                            startup_dimensions.1,
+                            quality.latency_mode,
+                            quality.encoder_preference,
+                            quality.codec,
+                            quality.h264_high,
+                        )?
+                    }
+                    None => CaptureEncoder::primary(
+                        startup.bitrate_kbps,
+                        startup_fps_limit,
+                        startup_dimensions.0,
+                        startup_dimensions.1,
+                        quality.latency_mode,
+                        quality.encoder_preference,
+                        quality.codec,
+                        quality.h264_high,
+                        producer_stats.clone(),
+                    )?,
+                };
                 let mut bitrate_ceiling = startup_ceiling;
                 let mut display_selection = display_selection;
                 let display_selection_feedback = display_selection_feedback;

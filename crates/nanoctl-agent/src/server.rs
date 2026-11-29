@@ -47,10 +47,27 @@ pub struct ServerState {
     node: RwLock<Node>,
     active: Mutex<Option<ActiveSession>>,
     stopping: std::sync::atomic::AtomicBool,
+    pub bench_host: Option<Arc<crate::bench_host::BenchHostState>>,
 }
 
 impl ServerState {
     pub fn new(config: AgentConfig, tailnet: Arc<dyn Tailnet>) -> Arc<Self> {
+        Self::new_with_bench_host(config, tailnet, None)
+    }
+
+    pub fn new_bench_host(
+        config: AgentConfig,
+        tailnet: Arc<dyn Tailnet>,
+        bench_host: Arc<crate::bench_host::BenchHostState>,
+    ) -> Arc<Self> {
+        Self::new_with_bench_host(config, tailnet, Some(bench_host))
+    }
+
+    fn new_with_bench_host(
+        config: AgentConfig,
+        tailnet: Arc<dyn Tailnet>,
+        bench_host: Option<Arc<crate::bench_host::BenchHostState>>,
+    ) -> Arc<Self> {
         if dev_user().is_some() {
             tracing::warn!(target: "nanoctl::status",
                 "DANGER: NANOCTL_DEV_LOOPBACK_USER enabled: loopback authentication and loopback ICE are trusted. DEVELOPMENT ONLY."
@@ -70,6 +87,7 @@ impl ServerState {
             node: RwLock::new(Node::default()),
             active: Mutex::new(None),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            bench_host,
         })
     }
 
@@ -90,12 +108,16 @@ impl ServerState {
             self.config.quality.encoder,
         ))
         .unwrap();
-        json!({
+        let mut payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
             "version":env!("CARGO_PKG_VERSION"), "displays":capabilities["displays"],
             "remoteInput": capabilities["remoteInput"], "capabilities":capabilities,
             "viewer":{"identity":identity,"mayControl":control}
-        })
+        });
+        if let Some(bench) = &self.bench_host {
+            payload["benchMode"] = bench.info_json();
+        }
+        payload
     }
 
     async fn authenticate(
@@ -209,6 +231,9 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/debug", get(debug_report))
+        .route("/v1/bench/status", get(bench_status))
+        .route("/v1/bench/start", axum::routing::post(bench_start))
+        .route("/v1/bench/stop", axum::routing::post(bench_stop))
         .route("/v1/hosts", get(hosts))
         .route("/v1/connect", get(connect))
         .fallback(get(asset))
@@ -376,6 +401,67 @@ async fn debug_report(
             .into_response(),
         Ok((identity, false)) => forbidden(anyhow::anyhow!(
             "identity={}: the debug report requires control permission",
+            identity.login
+        )),
+        Err(error) => forbidden(error),
+    }
+}
+
+async fn bench_status(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(bench) = &state.bench_host else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.authenticate(peer, &headers, false, tls).await {
+        Ok((_, true)) => axum::Json(bench.status_json()).into_response(),
+        Ok((identity, false)) => forbidden(anyhow::anyhow!(
+            "identity={}: benchmark mode requires control permission",
+            identity.login
+        )),
+        Err(error) => forbidden(error),
+    }
+}
+
+async fn bench_start(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<crate::bench_host::StartBenchRequest>,
+) -> Response {
+    let Some(bench) = &state.bench_host else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.authenticate(peer, &headers, false, tls).await {
+        Ok((_, true)) => match bench.start(request) {
+            Ok(payload) => axum::Json(payload).into_response(),
+            Err(error) => (StatusCode::BAD_REQUEST, format!("{error}\n")).into_response(),
+        },
+        Ok((identity, false)) => forbidden(anyhow::anyhow!(
+            "identity={}: benchmark mode requires control permission",
+            identity.login
+        )),
+        Err(error) => forbidden(error),
+    }
+}
+
+async fn bench_stop(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(bench) = &state.bench_host else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.authenticate(peer, &headers, false, tls).await {
+        Ok((_, true)) => axum::Json(bench.stop()).into_response(),
+        Ok((identity, false)) => forbidden(anyhow::anyhow!(
+            "identity={}: benchmark mode requires control permission",
             identity.login
         )),
         Err(error) => forbidden(error),
@@ -607,7 +693,17 @@ async fn session(
                             state.config.features.system_audio.then(|| audio_output.subscribe())).await {
                             Ok(new_peer) => {
                                 #[cfg(feature = "media")]
-                                { media = Some(crate::service::spawn_media(&new_peer, &state.config)); }
+                                {
+                                    media = Some(if let Some(bench) = &state.bench_host {
+                                        crate::bench_host::spawn_host_media(
+                                            &new_peer,
+                                            &state.config,
+                                            bench.clone(),
+                                        )
+                                    } else {
+                                        crate::service::spawn_media(&new_peer, &state.config)
+                                    });
+                                }
                                 peer = Some(new_peer);
                                 Ok(true)
                             }

@@ -10,6 +10,7 @@
   ],
   "type": "module",
   "scripts": {
+    "benchmark": "bun scripts/bench-suite/cli.ts",
     "build": "bun run build:agent",
     "build:viewer": "bun --filter @nanoctl/viewer build",
     "build:agent": "bun run build:viewer && bun run scripts/cargo.ts build --release --features media",
