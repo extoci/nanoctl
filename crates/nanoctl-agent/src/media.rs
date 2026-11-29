@@ -1930,17 +1930,13 @@ impl CaptureEncoder {
             .encode_attempts
             .fetch_add(1, Ordering::Relaxed);
         let color_before = self.encoder.color_convert_ns();
-        let constant_mb = (target_width == source_width && target_height == source_height)
-            .then(|| {
-                constant_mb_map(
-                    dirty_rects,
-                    source_width,
-                    source_height,
-                    target_width,
-                    target_height,
-                )
-            })
-            .flatten();
+        let constant_mb = constant_mb_map(
+            dirty_rects,
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        );
         let encoded =
             self.encoder
                 .encode_format_with_constant_mb(&image, *format, constant_mb.as_deref())?;
@@ -4890,11 +4886,11 @@ fn spawn_video_inner(
     }
 }
 
-/// Converts clipped source-space dirty rectangles into x264's row-major
-/// 16x16 macroblock hints for the resized encode dimensions. The four-pixel
-/// source margin covers scaler/chroma phase bleed; overlap outside a reported
-/// dirty region stays marked constant. 1 means provably constant, 0 means
-/// x264 must run normal analysis.
+/// Converts clipped source-space dirty rectangles into row-major 16x16
+/// macroblock hints for the resized encode dimensions. The per-axis source
+/// margin covers the Triangle scaler's input support plus one boundary pixel;
+/// overlap outside a reported dirty region stays marked constant. 1 means
+/// provably constant, 0 means the encoder must run normal analysis.
 fn constant_mb_map(
     dirty_rects: Option<&[DirtyRect]>,
     source_width: u32,
@@ -4909,11 +4905,16 @@ fn constant_mb_map(
     let mb_width = target_width.div_ceil(16);
     let mb_height = target_height.div_ceil(16);
     let mut map = vec![1_u8; (mb_width * mb_height) as usize];
+    // The bilinear/triangle convolution kernel used by platform scalers has
+    // support `max(1, source/target)` source pixels. Integer ceiling plus one
+    // boundary pixel conservatively covers rounding at the edge of that support.
+    let x_margin = source_width.div_ceil(target_width).max(1) + 1;
+    let y_margin = source_height.div_ceil(target_height).max(1) + 1;
     for rect in dirty_rects {
-        let left = rect.left.saturating_sub(4).min(source_width) as u64;
-        let right = (rect.right as u64 + 4).min(u64::from(source_width));
-        let top = rect.top.saturating_sub(4).min(source_height) as u64;
-        let bottom = (rect.bottom as u64 + 4).min(u64::from(source_height));
+        let left = rect.left.saturating_sub(x_margin).min(source_width) as u64;
+        let right = (rect.right as u64 + u64::from(x_margin)).min(u64::from(source_width));
+        let top = rect.top.saturating_sub(y_margin).min(source_height) as u64;
+        let bottom = (rect.bottom as u64 + u64::from(y_margin)).min(u64::from(source_height));
         if right <= left || bottom <= top {
             continue;
         }
@@ -5614,6 +5615,70 @@ mod tests {
         let empty = super::constant_mb_map(Some(&[]), 64, 64, 64, 64).unwrap();
         assert!(empty.iter().all(|value| *value == 1));
         assert!(super::constant_mb_map(None, 64, 64, 64, 64).is_none());
+    }
+
+    #[test]
+    fn scaled_constant_map_covers_actual_triangle_resample_damage() {
+        for (sw, sh, tw, th, left, top, width, height) in [
+            (
+                128_u32, 96_u32, 64_u32, 48_u32, 90_u32, 20_u32, 10_u32, 10_u32,
+            ),
+            (160, 120, 128, 72, 70, 45, 18, 14),
+        ] {
+            let mut before = vec![0_u8; (sw * sh * 4) as usize];
+            for (index, byte) in before.iter_mut().enumerate() {
+                *byte = (index.wrapping_mul(17) % 251) as u8;
+            }
+            let mut after = before.clone();
+            for y in top..top + height {
+                for x in left..left + width {
+                    let offset = ((y * sw + x) * 4) as usize;
+                    for channel in &mut after[offset..offset + 4] {
+                        *channel = channel.wrapping_add(53);
+                    }
+                }
+            }
+            let resize = |pixels: &[u8]| {
+                let image = xcap::image::RgbaImage::from_raw(sw, sh, pixels.to_vec()).unwrap();
+                xcap::image::imageops::resize(
+                    &image,
+                    tw,
+                    th,
+                    xcap::image::imageops::FilterType::Triangle,
+                )
+            };
+            let before = resize(&before);
+            let after = resize(&after);
+            let map = super::constant_mb_map(
+                Some(&[super::DirtyRect {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                }]),
+                sw,
+                sh,
+                tw,
+                th,
+            )
+            .unwrap();
+            let mb_width = tw.div_ceil(16) as usize;
+            let mut changed = 0_usize;
+            for y in 0..th as usize {
+                for x in 0..tw as usize {
+                    let offset = (y * tw as usize + x) * 4;
+                    if before.as_raw()[offset..offset + 4] != after.as_raw()[offset..offset + 4] {
+                        changed += 1;
+                        assert_eq!(
+                            map[(y / 16) * mb_width + x / 16],
+                            0,
+                            "scaled damage at target pixel ({x}, {y}) is marked constant"
+                        );
+                    }
+                }
+            }
+            assert!(changed > 0);
+        }
     }
 
     #[test]
