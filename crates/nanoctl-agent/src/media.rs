@@ -74,11 +74,30 @@ const VIDEO_DC_CHUNK: usize = 1200;
 // incomplete longer than the viewer's bounded partial-frame window even on a
 // healthy link. Keep keyframe application messages large enough to reassemble
 // quickly; SCTP still fragments them on the wire as needed.
-const VIDEO_DC_KEYFRAME_CHUNK: usize = 48 * 1024;
+const VIDEO_DC_KEYFRAME_CHUNK: usize = 24 * 1024;
 const VIDEO_FLAG_KEYFRAME: u8 = 1;
 const VIDEO_FLAG_FRAGMENTED: u8 = 2;
 const VIDEO_FLAG_TIMESTAMP: u8 = 4;
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
+
+/// Bounded-retransmit deltas expire after 160ms at the receiver. Keep the local
+/// SCTP queue well below that lifetime at the current target rate so frames are
+/// not discarded before they ever reach the wire. The floor keeps one or two
+/// low-bitrate frames admissible; the cap preserves the previous LAN behavior.
+fn video_delta_queue_budget(target_kbps: u32) -> usize {
+    // kbps * 1000/8 bytes/s * 0.064s == kbps * 8 bytes.
+    (target_kbps as usize * 8).clamp(4 * 1024, 64 * 1024)
+}
+
+/// Reliable keyframes must finish once started, but their local queue still
+/// needs a bounded shape: a 150KB recovery burst otherwise monopolizes the
+/// association long enough to expire every sibling delta. Keep roughly two
+/// delta budgets of reliable keyframe data in flight.
+fn video_keyframe_queue_budget(target_kbps: u32) -> usize {
+    video_delta_queue_budget(target_kbps)
+        .saturating_mul(2)
+        .clamp(16 * 1024, 96 * 1024)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VideoImpairmentPlan {
@@ -4350,20 +4369,34 @@ fn spawn_video_inner(
                             // Local backpressure is access-unit atomic. Sending only the
                             // parts that fit before the queue fills wastes constrained
                             // bandwidth on a frame the decoder can never complete.
+                            let buffered_amount = channel.buffered_amount().await;
+                            let queue_budget =
+                                video_delta_queue_budget(writer_stats.target_kbps.load(Ordering::Relaxed));
+                            // Always admit one delta to an empty queue; otherwise
+                            // a scene-change delta larger than the budget would
+                            // be skipped forever and replaced by an even larger IDR.
                             let delta_has_budget = is_idr
-                                || channel.buffered_amount().await + wire_len <= 64 * 1024;
+                                || buffered_amount == 0
+                                || buffered_amount + wire_len <= queue_budget;
                             let mut sent_wire_len = 0_u64;
                             for msg in &messages {
                                 if is_idr {
                                     // Pace IDR parts: bursting ~150KB into the
                                     // association starves the congestion window
                                     // and drops deltas on the sibling channel,
-                                    // which re-triggers keyframe requests.
-                                    for _ in 0..30 {
-                                        if channel.buffered_amount().await <= 128 * 1024 {
+                                    // which re-triggers keyframe requests. The
+                                    // 250ms bound prevents a dead-but-open peer
+                                    // from pinning the encoder writer forever;
+                                    // normal WAN drain times stay far below it.
+                                    let keyframe_budget = video_keyframe_queue_budget(
+                                        writer_stats.target_kbps.load(Ordering::Relaxed),
+                                    );
+                                    for _ in 0..125 {
+                                        let buffered = channel.buffered_amount().await;
+                                        if buffered == 0 || buffered + msg.len() <= keyframe_budget {
                                             break;
                                         }
-                                        tokio::time::sleep(Duration::from_millis(1)).await;
+                                        tokio::time::sleep(Duration::from_millis(2)).await;
                                     }
                                     match send_video_data_message(channel, msg, true, &mut dc_impairment).await {
                                         Ok(sent) => {
@@ -4596,7 +4629,8 @@ mod tests {
         TimingSample, TimingSamples, VIDEO_DC_CHUNK, VIDEO_DC_KEYFRAME_CHUNK,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
         bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        video_delta_queue_budget, video_heartbeat_message, video_keyframe_queue_budget,
+        viewport_scaled_rate,
     };
     use crate::config::{EncoderPreference, LatencyMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSource};
@@ -4635,6 +4669,16 @@ mod tests {
 
         let heartbeat = video_heartbeat_message(0x0102_0304);
         assert_eq!(&heartbeat[..], &[4, 3, 2, 1, 8]);
+    }
+
+    #[test]
+    fn video_delta_queue_budget_scales_with_target_rate() {
+        assert_eq!(video_delta_queue_budget(250), 4 * 1024);
+        assert_eq!(video_delta_queue_budget(2_000), 16_000);
+        assert_eq!(video_delta_queue_budget(50_000), 64 * 1024);
+        assert_eq!(video_keyframe_queue_budget(250), 16 * 1024);
+        assert_eq!(video_keyframe_queue_budget(2_000), 32_000);
+        assert_eq!(video_keyframe_queue_budget(50_000), 96 * 1024);
     }
 
     #[test]
