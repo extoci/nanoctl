@@ -8,7 +8,7 @@ const RTT_FILTER_WINDOW: Duration = Duration::from_millis(1_500);
 const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
-const SLOW_PROBE_GAIN: f64 = 1.09;
+const SLOW_PROBE_GAIN: f64 = 1.08;
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -541,7 +541,7 @@ impl RateController {
         let changed = decision.fps != self.reported.fps
             || (decision.bitrate_kbps == self.ceiling
                 && self.reported.bitrate_kbps != self.ceiling)
-            || delta >= (self.reported.bitrate_kbps as f64 * 0.1).max(1.0);
+            || delta >= (self.reported.bitrate_kbps as f64 * 0.05).max(1.0);
         if changed || loss_cut || delay_cut || remb_cut {
             let reason = if remb_cut {
                 "remb"
@@ -834,12 +834,15 @@ mod tests {
         assert_eq!(controller.observe(sample(now, 0.0)), None);
         assert_eq!(
             controller.observe(sample(now + Duration::from_secs(1), 0.0)),
-            None
+            Some(RateDecision {
+                bitrate_kbps: 2_160,
+                fps: 60,
+            })
         );
         let decision = controller
             .observe(sample(now + Duration::from_secs(2), 0.0))
             .unwrap();
-        assert_eq!(decision.bitrate_kbps, 2_376);
+        assert_eq!(decision.bitrate_kbps, 2_332);
         let mut single = RateController::new(8_000, 60);
         single.observe(sample(now, 0.0));
         single.observe(sample(now + Duration::from_secs(2), 0.0));
@@ -969,7 +972,7 @@ mod tests {
             input.rtt = Some(Duration::from_millis(1));
             controller.observe(input);
         }
-        assert_eq!(controller.decision().bitrate_kbps, 11_628);
+        assert_eq!(controller.decision().bitrate_kbps, 11_696);
     }
 
     #[test]
