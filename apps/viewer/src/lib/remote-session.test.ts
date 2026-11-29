@@ -1261,6 +1261,93 @@ describe("webcodecs video gating and teardown", () => {
     expect(resets).toBeGreaterThan(0);
   });
 
+  const decodeH264KeyframeAs = (nav: Record<string, unknown>) => {
+    installBrowserGlobals(() => 0);
+    defineGlobal("navigator", nav);
+    const configs: { codec: string; description?: Uint8Array }[] = [];
+    const chunks: { type: string; data: Uint8Array }[] = [];
+    class FakeVideoDecoder {
+      decodeQueueSize = 0;
+      configure(config: { codec: string; description?: Uint8Array }) {
+        configs.push(config);
+      }
+      reset() {}
+      decode(chunk: { init: { type: string; data: Uint8Array } }) {
+        chunks.push(chunk.init);
+      }
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream();
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoder);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    const handle = attachDataChannelVideo(
+      channel as unknown as RTCDataChannel,
+      null,
+      video as unknown as HTMLVideoElement,
+    );
+    const sps = [0x67, 0x42, 0xc0, 0x1f, 0xda];
+    const pps = [0x68, 0xce, 0x3c, 0x80];
+    const idr = [0x65, 0x88, 0x84, 0x00, 0x33];
+    const au = new Uint8Array([0, 0, 0, 1, ...sps, 0, 0, 0, 1, ...pps, 0, 0, 1, ...idr]);
+    const message = new Uint8Array(5 + au.length);
+    message[4] = 1;
+    message.set(au, 5);
+    channel.onmessage?.({ data: message.buffer } as MessageEvent);
+    handle.drop();
+    return { configs, chunks, au, sps, pps, idr };
+  };
+
+  test("Chromium decodes H264 Annex-B directly without an avcC description", () => {
+    const { configs, chunks, au } = decodeH264KeyframeAs({
+      vendor: "Google Inc.",
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0 Safari/537.36",
+      platform: "Linux x86_64",
+      maxTouchPoints: 0,
+    });
+    expect(configs).toHaveLength(1);
+    expect(configs[0]!.codec).toBe("avc1.42c01f");
+    expect(configs[0]!.description).toBeUndefined();
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]!.type).toBe("key");
+    expect(Array.from(chunks[0]!.data)).toEqual(Array.from(au));
+  });
+
+  test("Apple WebKit decodes H264 as AVCC with an avcC description", () => {
+    const { configs, chunks, sps, pps, idr } = decodeH264KeyframeAs({
+      vendor: "Apple Computer, Inc.",
+      userAgent:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    });
+    expect(configs).toHaveLength(1);
+    expect(configs[0]!.codec).toBe("avc1.42c01f");
+    const description = configs[0]!.description;
+    expect(description).toBeDefined();
+    // avcC: version 1, profile/compat/level copied from the SPS.
+    expect(Array.from(description!.subarray(0, 4))).toEqual([1, 0x42, 0xc0, 0x1f]);
+    expect(chunks).toHaveLength(1);
+    const lengthPrefixed = (nal: number[]) => [0, 0, 0, nal.length, ...nal];
+    const data = Array.from(chunks[0]!.data);
+    expect(data.slice(-lengthPrefixed(idr).length)).toEqual(lengthPrefixed(idr));
+    // No Annex-B start codes may reach WebKit's decoder.
+    for (const nal of [sps, pps, idr]) {
+      const start = data.indexOf(nal[0]!);
+      if (start >= 4) expect(data.slice(start - 4, start)).not.toEqual([0, 0, 0, 1]);
+    }
+  });
+
   test("data-channel stats expose wire bytes, decode shape, and loss counters", () => {
     installBrowserGlobals(() => 0);
     let output: ((frame: unknown) => void) | null = null;
