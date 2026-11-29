@@ -35,6 +35,7 @@ final class PlayoutOnlyAudioDevice: NSObject {
         if audioEngine.isRunning {
             audioEngine.stop()
         }
+        delegate?.notifyAudioOutputInterrupted()
         audioEngine.detach(sourceNode)
         self.sourceNode = nil
         outputFormat = nil
@@ -81,7 +82,10 @@ final class PlayoutOnlyAudioDevice: NSObject {
             audioEngine.attach(source)
             audioEngine.connect(source, to: audioEngine.mainMixerNode, format: engineFormat)
             if !outputGraphConnected {
-                audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: engineFormat)
+                // Output-only chains can rate-convert into the output node. Leaving
+                // this connection's format unset lets AVAudioEngine follow route
+                // sample-rate and channel-count changes.
+                audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: nil)
                 outputGraphConnected = true
             }
             sourceNode = source
@@ -153,6 +157,19 @@ final class PlayoutOnlyAudioDevice: NSObject {
                 self.updateAudioEngine()
             }
         })
+        if let audioEngine {
+            observers.append(center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: audioEngine,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.delegate?.dispatchAsync {
+                    self.resetSourceNode()
+                    self.updateAudioEngine()
+                }
+            })
+        }
     }
 }
 
