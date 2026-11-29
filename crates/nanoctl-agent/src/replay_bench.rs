@@ -1029,9 +1029,13 @@ impl DcVideoReceiver {
     fn expire(&mut self, now: Instant) -> bool {
         let mut expired = false;
         let newest = self.newest_seq;
+        let expected = self.expected_seq;
         let waiting = self.waiting_for_key;
         let mut lost_in_wait = 0u64;
         self.pending.retain(|&seq, entry| {
+            if expected.is_some_and(|exp| (seq.wrapping_sub(exp) as i32) < 0) {
+                return false;
+            }
             let age = now.saturating_duration_since(entry.first_seen).as_millis();
             if entry.is_key && age < DC_KEYFRAME_REORDER_AGE_MS {
                 return true;
@@ -1048,7 +1052,10 @@ impl DcVideoReceiver {
             }
         });
         self.dc_lost_window += lost_in_wait;
-        self.reordered.retain(|_, entry| {
+        self.reordered.retain(|&seq, entry| {
+            if expected.is_some_and(|exp| (seq.wrapping_sub(exp) as i32) < 0) {
+                return false;
+            }
             let keep =
                 now.saturating_duration_since(entry.first_seen).as_millis() < DC_REORDER_AGE_MS;
             if !keep {
@@ -1128,6 +1135,15 @@ impl DcVideoReceiver {
         }
 
         let mut need_kf = self.expire(now);
+        if self
+            .expected_seq
+            .is_some_and(|exp| (seq.wrapping_sub(exp) as i32) < 0)
+        {
+            if self.measure_start.is_some() {
+                self.late_frames += 1;
+            }
+            return need_kf;
+        }
         let chunk = &data[offset..];
         let au = if parts > 1 {
             let entry = self.pending.entry(seq).or_insert_with(|| PartialAu {
@@ -1180,6 +1196,8 @@ impl DcVideoReceiver {
         if diff > 0 && is_key {
             deliver_now = true;
             self.reordered
+                .retain(|&buffered, _| (buffered.wrapping_sub(seq) as i32) >= 0);
+            self.pending
                 .retain(|&buffered, _| (buffered.wrapping_sub(seq) as i32) >= 0);
         } else if diff > 0 {
             self.reordered.insert(
