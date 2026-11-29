@@ -1123,7 +1123,10 @@ mod tests {
         }
 
         fn bench_file(path: &std::path::Path, label: &str) {
-            const FRAMES: usize = 180;
+            let frames_wanted = std::env::var("NANOCTL_BENCH_FRAMES")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(180);
             let mut file = std::fs::File::open(path).unwrap();
             let mut header_reader = BufReader::new(&file);
             let mut header = String::new();
@@ -1147,13 +1150,24 @@ mod tests {
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(100_000);
+            let fps = std::env::var("NANOCTL_BENCH_FPS")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(60);
             let mut encoder = X264Encoder::new(
                 bitrate_kbps,
-                60,
+                fps,
                 LatencyMode::Balanced,
                 (width as u32, height as u32),
             )
             .unwrap();
+            if std::env::var("NANOCTL_BENCH_NETWORK_CONSTRAINED")
+                .ok()
+                .as_deref()
+                == Some("1")
+            {
+                encoder.set_network_constrained(true);
+            }
             let mut decoder = openh264::decoder::Decoder::new().unwrap();
             let frame_len = width * height * 3 / 2;
             let mut bytes = 0usize;
@@ -1165,7 +1179,7 @@ mod tests {
             let mut switch_frames = Vec::new();
             let mut last_switches = 0;
             let started = Instant::now();
-            for frame_index in 0..FRAMES {
+            for frame_index in 0..frames_wanted {
                 let mut frame_header = [0u8; 6];
                 input.read_exact(&mut frame_header).unwrap();
                 assert_eq!(&frame_header[..5], b"FRAME");
