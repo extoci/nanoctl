@@ -5,7 +5,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::gamepad_wire::{
+    BatteryState, CAPABILITY_ACCEL, CAPABILITY_BATTERY, CAPABILITY_GYRO, CAPABILITY_TOUCHPAD,
+    ControllerKind, EmulationMode, FeedbackMessage, InputMessage,
+};
+
 const MAX_PADS: usize = 4;
+const MOTION_RATE_HZ: u16 = 100;
+const FEEDBACK_RENEWAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Report(u16, u8, u8, i16, i16, i16, i16);
@@ -241,21 +248,62 @@ enum UpdateStatus {
 }
 
 #[cfg(feature = "media")]
-trait VirtualPad: Send {
+trait GamepadBackend: Send {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus>;
+    fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<()> {
+        Ok(())
+    }
+    fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        Vec::new()
+    }
 }
 
 #[cfg(feature = "media")]
 struct Pad {
     kind: PadKind,
-    target: Box<dyn VirtualPad>,
+    target: Box<dyn GamepadBackend>,
     last: Option<PadReport>,
+}
+
+#[cfg(feature = "media")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExtendedPadState {
+    pub(crate) arrival: Option<(ControllerKind, EmulationMode, u16)>,
+    pub(crate) touches: [Option<(u16, u16)>; 2],
+    pub(crate) gyro: Option<(u32, f32, f32, f32)>,
+    pub(crate) accel: Option<(u32, f32, f32, f32)>,
+    pub(crate) battery: Option<(BatteryState, u8)>,
+}
+
+#[cfg(feature = "media")]
+impl ExtendedPadState {
+    fn capabilities(&self) -> u16 {
+        self.arrival.map_or(0, |(_, _, capabilities)| capabilities)
+    }
+
+    fn effective_kind(&self, fallback: PadKind) -> PadKind {
+        let Some((controller, emulation, _)) = self.arrival else {
+            return fallback;
+        };
+        match emulation {
+            EmulationMode::Xbox360 => PadKind::Xbox360,
+            EmulationMode::DualShock4 => PadKind::DualShock4,
+            EmulationMode::Auto => match controller {
+                ControllerKind::DualShock4 | ControllerKind::DualSense => PadKind::DualShock4,
+                ControllerKind::Xbox360 => PadKind::Xbox360,
+                ControllerKind::Generic | ControllerKind::Nintendo => fallback,
+            },
+        }
+    }
 }
 
 #[cfg(feature = "media")]
 #[derive(Default)]
 pub struct Gamepads {
     pads: [Option<Pad>; MAX_PADS],
+    extended: [ExtendedPadState; MAX_PADS],
+    pending_feedback: Vec<FeedbackMessage>,
+    feedback_renewals: [[Option<(FeedbackMessage, Instant)>; 2]; MAX_PADS],
     last_snapshot: Option<Instant>,
     sequence: Option<u8>,
     waiting_for_full: bool,
@@ -285,29 +333,203 @@ impl Gamepads {
         if !sparse {
             self.waiting_for_full = false;
         }
+        self.last_snapshot = Some(Instant::now());
+        let kinds = std::array::from_fn::<_, MAX_PADS, _>(|slot| {
+            snapshot.0[slot].map(|report| self.extended[slot].effective_kind(report.kind()))
+        });
+        for (slot, report) in snapshot.0.iter().enumerate() {
+            if !sparse && report.is_none() {
+                if self.pads[slot].is_some() || self.extended[slot].arrival.is_some() {
+                    self.pads[slot] = None;
+                    self.extended[slot] = ExtendedPadState::default();
+                    self.stop_feedback(slot);
+                }
+            } else if report.is_some()
+                && self.pads[slot].as_ref().map(|pad| pad.kind) != kinds[slot]
+            {
+                self.pads[slot] = None;
+                self.stop_feedback(slot);
+            }
+        }
         if !available() {
             return Ok(());
         }
-        self.last_snapshot = Some(Instant::now());
-        for (current, report) in self.pads.iter_mut().zip(snapshot.0) {
-            let detach = !sparse && report.is_none();
-            if (detach || report.is_some())
-                && current.as_ref().map(|pad| pad.kind) != report.map(PadReport::kind)
-            {
-                *current = None;
-            }
-        }
         let mut error = None;
         for (slot, (current, report)) in self.pads.iter_mut().zip(snapshot.0).enumerate() {
-            let Some(report) = report else {
+            let (Some(report), Some(kind)) = (report, kinds[slot]) else {
                 continue;
             };
-            if let Err(err) = apply(current, slot, report) {
+            if let Err(err) = apply(current, slot, kind, report, &self.extended[slot]) {
                 *current = None;
                 error = Some(err);
             }
         }
         error.map_or(Ok(()), Err)
+    }
+
+    pub fn update_extended(&mut self, message: InputMessage) -> Result<()> {
+        let slot = match &message {
+            InputMessage::Arrival { slot, .. }
+            | InputMessage::Touch { slot, .. }
+            | InputMessage::Motion { slot, .. }
+            | InputMessage::Battery { slot, .. } => usize::from(*slot),
+        };
+        let state = &mut self.extended[slot];
+        match message {
+            InputMessage::Arrival {
+                controller_kind,
+                emulation,
+                capabilities,
+                ..
+            } => {
+                let arrival = (controller_kind, emulation, capabilities);
+                state.arrival = Some(arrival);
+                let ds4_motion_target = emulation == EmulationMode::DualShock4
+                    || (emulation == EmulationMode::Auto
+                        && matches!(
+                            controller_kind,
+                            ControllerKind::DualShock4 | ControllerKind::DualSense
+                        ));
+                for (sensor, capability) in [
+                    (crate::gamepad_wire::SensorKind::Gyro, CAPABILITY_GYRO),
+                    (crate::gamepad_wire::SensorKind::Accel, CAPABILITY_ACCEL),
+                ] {
+                    self.pending_feedback.push(FeedbackMessage::SensorRate {
+                        slot: slot as u8,
+                        sensor,
+                        rate_hz: if ds4_motion_target && capabilities & capability != 0 {
+                            MOTION_RATE_HZ
+                        } else {
+                            0
+                        },
+                    });
+                }
+                if capabilities & CAPABILITY_TOUCHPAD == 0 {
+                    state.touches = [None, None];
+                }
+                if capabilities & CAPABILITY_GYRO == 0 {
+                    state.gyro = None;
+                }
+                if capabilities & CAPABILITY_ACCEL == 0 {
+                    state.accel = None;
+                }
+                if capabilities & CAPABILITY_BATTERY == 0 {
+                    state.battery = None;
+                }
+            }
+            InputMessage::Touch {
+                pointer,
+                event,
+                x,
+                y,
+                ..
+            } => {
+                if state.capabilities() & CAPABILITY_TOUCHPAD != 0 {
+                    state.touches[usize::from(pointer)] = match event {
+                        crate::gamepad_wire::TouchEvent::Up => None,
+                        _ => Some((x, y)),
+                    };
+                }
+            }
+            InputMessage::Motion {
+                sensor,
+                timestamp_us,
+                x,
+                y,
+                z,
+                ..
+            } => match sensor {
+                crate::gamepad_wire::SensorKind::Gyro
+                    if state.capabilities() & CAPABILITY_GYRO != 0
+                        && state.gyro.is_none_or(|(previous, ..)| {
+                            timestamp_us != previous
+                                && timestamp_us.wrapping_sub(previous) < (1 << 31)
+                        }) =>
+                {
+                    state.gyro = Some((timestamp_us, x, y, z));
+                }
+                crate::gamepad_wire::SensorKind::Accel
+                    if state.capabilities() & CAPABILITY_ACCEL != 0
+                        && state.accel.is_none_or(|(previous, ..)| {
+                            timestamp_us != previous
+                                && timestamp_us.wrapping_sub(previous) < (1 << 31)
+                        }) =>
+                {
+                    state.accel = Some((timestamp_us, x, y, z));
+                }
+                _ => {}
+            },
+            InputMessage::Battery {
+                state: battery_state,
+                percent,
+                ..
+            } => {
+                if state.capabilities() & CAPABILITY_BATTERY != 0 {
+                    state.battery = Some((battery_state, percent));
+                }
+            }
+        }
+        if let Some(pad) = &mut self.pads[slot] {
+            pad.target.update_extended(state)?;
+        }
+        Ok(())
+    }
+
+    pub fn take_feedback(&mut self) -> Vec<FeedbackMessage> {
+        let mut feedback = std::mem::take(&mut self.pending_feedback);
+        for pad in self.pads.iter_mut().flatten() {
+            feedback.extend(pad.target.poll_feedback());
+        }
+        let now = Instant::now();
+        for message in &feedback {
+            let (slot, family, continuous) = match message {
+                FeedbackMessage::Rumble {
+                    slot,
+                    low_frequency,
+                    high_frequency,
+                    duration_ms,
+                } => (
+                    usize::from(*slot),
+                    0,
+                    *duration_ms == 0 && (*low_frequency != 0 || *high_frequency != 0),
+                ),
+                FeedbackMessage::TriggerRumble { slot, left, right } => {
+                    (usize::from(*slot), 1, *left != 0 || *right != 0)
+                }
+                _ => continue,
+            };
+            if slot < MAX_PADS {
+                self.feedback_renewals[slot][family] = continuous.then(|| (message.clone(), now));
+            }
+        }
+        for renewal in self.feedback_renewals.iter_mut().flatten() {
+            let should_renew = renewal
+                .as_ref()
+                .is_some_and(|(_, since)| now.duration_since(*since) >= FEEDBACK_RENEWAL);
+            if should_renew {
+                let (message, since) = renewal.as_mut().expect("checked above");
+                feedback.push(message.clone());
+                *since = now;
+            }
+        }
+        feedback
+    }
+
+    fn stop_feedback(&mut self, slot: usize) {
+        self.feedback_renewals[slot] = [None, None];
+        self.pending_feedback.extend([
+            FeedbackMessage::Rumble {
+                slot: slot as u8,
+                low_frequency: 0,
+                high_frequency: 0,
+                duration_ms: 0,
+            },
+            FeedbackMessage::TriggerRumble {
+                slot: slot as u8,
+                left: 0,
+                right: 0,
+            },
+        ]);
     }
 
     /// A heartbeat proves the viewer is alive but carries no replacement
@@ -322,8 +544,26 @@ impl Gamepads {
     /// loss does not look like the controller was removed.
     pub fn neutralize(&mut self) {
         self.last_snapshot = None;
-        for current in &mut self.pads {
+        self.feedback_renewals = Default::default();
+        for (slot, current) in self.pads.iter_mut().enumerate() {
             if let Some(pad) = current {
+                self.pending_feedback.extend([
+                    FeedbackMessage::Rumble {
+                        slot: slot as u8,
+                        low_frequency: 0,
+                        high_frequency: 0,
+                        duration_ms: 0,
+                    },
+                    FeedbackMessage::TriggerRumble {
+                        slot: slot as u8,
+                        left: 0,
+                        right: 0,
+                    },
+                ]);
+                self.extended[slot].touches = [None, None];
+                self.extended[slot].gyro = None;
+                self.extended[slot].accel = None;
+                let _ = pad.target.update_extended(&self.extended[slot]);
                 let neutral = PadReport::neutral(pad.kind);
                 match pad.target.update(neutral) {
                     Ok(UpdateStatus::Applied) => pad.last = Some(neutral),
@@ -345,19 +585,27 @@ impl Gamepads {
 }
 
 #[cfg(feature = "media")]
-fn apply(current: &mut Option<Pad>, slot: usize, report: PadReport) -> Result<()> {
+fn apply(
+    current: &mut Option<Pad>,
+    slot: usize,
+    kind: PadKind,
+    report: PadReport,
+    extended: &ExtendedPadState,
+) -> Result<()> {
     if current.is_none() {
         *current = Some(Pad {
-            kind: report.kind(),
-            target: attach(slot, report.kind())?,
+            kind,
+            target: attach(slot, kind)?,
             last: None,
         });
     }
-    if let Some(pad) = current
-        && pad.last != Some(report)
-        && pad.target.update(report)? == UpdateStatus::Applied
-    {
-        pad.last = Some(report);
+    if let Some(pad) = current {
+        if pad.last.is_none() {
+            pad.target.update_extended(extended)?;
+        }
+        if pad.last != Some(report) && pad.target.update(report)? == UpdateStatus::Applied {
+            pad.last = Some(report);
+        }
     }
     Ok(())
 }
@@ -384,7 +632,7 @@ pub fn available() -> bool {
 }
 
 #[cfg(feature = "media")]
-fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn VirtualPad>> {
+fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
     #[cfg(debug_assertions)]
     if let Some(path) = mock_path() {
         use std::io::Write;
@@ -397,7 +645,11 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn VirtualPad>> {
             PadKind::DualShock4 => "dualShock4",
         };
         writeln!(out, "{_slot} attached {kind}")?;
-        return Ok(Box::new(MockPad(_slot, out)));
+        return Ok(Box::new(MockPad {
+            slot: _slot,
+            out,
+            feedback: Vec::new(),
+        }));
     }
     #[cfg(target_os = "windows")]
     {
@@ -449,7 +701,7 @@ fn map_vigem_update(result: Result<(), vigem_client::Error>) -> Result<UpdateSta
 }
 
 #[cfg(all(feature = "media", target_os = "windows"))]
-impl VirtualPad for vigem_client::Xbox360Wired<vigem_client::Client> {
+impl GamepadBackend for vigem_client::Xbox360Wired<vigem_client::Client> {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         let Report(buttons, lt, rt, lx, ly, rx, ry) = report.state;
         map_vigem_update(self.update(&vigem_client::XGamepad {
@@ -465,12 +717,12 @@ impl VirtualPad for vigem_client::Xbox360Wired<vigem_client::Client> {
 }
 
 #[cfg(any(test, target_os = "windows", debug_assertions))]
-#[derive(Debug, PartialEq, Eq)]
-struct Ds4Report {
-    sticks: [u8; 4],
-    buttons: u16,
-    special: u8,
-    triggers: [u8; 2],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ds4Report {
+    pub(crate) sticks: [u8; 4],
+    pub(crate) buttons: u16,
+    pub(crate) special: u8,
+    pub(crate) triggers: [u8; 2],
 }
 
 #[cfg(any(test, target_os = "windows", debug_assertions))]
@@ -520,7 +772,7 @@ fn encode_ds4(Report(buttons, lt, rt, lx, ly, rx, ry): Report, ds4: Ds4Buttons) 
 }
 
 #[cfg(all(feature = "media", target_os = "windows"))]
-impl VirtualPad for vigem_client::DualShock4Wired<vigem_client::Client> {
+impl GamepadBackend for vigem_client::DualShock4Wired<vigem_client::Client> {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         let encoded = encode_ds4(report.state, report.ds4.unwrap_or_default());
         let [thumb_lx, thumb_ly, thumb_rx, thumb_ry] = encoded.sticks;
@@ -545,10 +797,22 @@ fn mock_path() -> Option<std::ffi::OsString> {
 }
 
 #[cfg(all(feature = "media", debug_assertions))]
-struct MockPad(usize, std::fs::File);
+struct MockPad {
+    slot: usize,
+    out: std::fs::File,
+    feedback: Vec<FeedbackMessage>,
+}
 
 #[cfg(all(feature = "media", debug_assertions))]
-impl VirtualPad for MockPad {
+impl MockPad {
+    #[cfg(test)]
+    fn queue_feedback(&mut self, feedback: FeedbackMessage) {
+        self.feedback.push(feedback);
+    }
+}
+
+#[cfg(all(feature = "media", debug_assertions))]
+impl GamepadBackend for MockPad {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         use std::io::Write;
         if let Some(ds4) = report.ds4 {
@@ -556,15 +820,29 @@ impl VirtualPad for MockPad {
             let [lx, ly, rx, ry] = encoded.sticks;
             let [lt, rt] = encoded.triggers;
             writeln!(
-                self.1,
+                self.out,
                 "{} dualShock4 {} {} {lt} {rt} {lx} {ly} {rx} {ry}",
-                self.0, encoded.buttons, encoded.special
+                self.slot, encoded.buttons, encoded.special
             )?;
         } else {
             let Report(buttons, lt, rt, lx, ly, rx, ry) = report.state;
-            writeln!(self.1, "{} {buttons} {lt} {rt} {lx} {ly} {rx} {ry}", self.0)?;
+            writeln!(
+                self.out,
+                "{} {buttons} {lt} {rt} {lx} {ly} {rx} {ry}",
+                self.slot
+            )?;
         }
         Ok(UpdateStatus::Applied)
+    }
+
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+        use std::io::Write;
+        writeln!(self.out, "{} extended {:?}", self.slot, state)?;
+        Ok(())
+    }
+
+    fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        std::mem::take(&mut self.feedback)
     }
 }
 
@@ -572,7 +850,7 @@ impl VirtualPad for MockPad {
 impl Drop for MockPad {
     fn drop(&mut self) {
         use std::io::Write;
-        let _ = writeln!(self.1, "{} detached", self.0);
+        let _ = writeln!(self.out, "{} detached", self.slot);
     }
 }
 
@@ -795,7 +1073,7 @@ mod tests {
             updates: Arc<Mutex<Vec<PadReport>>>,
         }
 
-        impl VirtualPad for ScriptedPad {
+        impl GamepadBackend for ScriptedPad {
             fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
                 self.updates.lock().unwrap().push(report);
                 self.outcomes
@@ -820,16 +1098,69 @@ mod tests {
                 ds4: Some(Ds4Buttons::default()),
             };
 
-            apply(&mut slot, 0, report).unwrap();
+            apply(
+                &mut slot,
+                0,
+                report.kind(),
+                report,
+                &ExtendedPadState::default(),
+            )
+            .unwrap();
             assert!(slot.is_some());
             assert_eq!(slot.as_ref().unwrap().last, None);
 
-            apply(&mut slot, 0, report).unwrap();
+            apply(
+                &mut slot,
+                0,
+                report.kind(),
+                report,
+                &ExtendedPadState::default(),
+            )
+            .unwrap();
             assert_eq!(slot.as_ref().unwrap().last, Some(report));
 
             // Subsequent identical snapshot is deduplicated once applied.
-            apply(&mut slot, 0, report).unwrap();
+            apply(
+                &mut slot,
+                0,
+                report.kind(),
+                report,
+                &ExtendedPadState::default(),
+            )
+            .unwrap();
             assert_eq!(updates.lock().unwrap().as_slice(), &[report, report]);
+        }
+
+        #[test]
+        fn mock_pad_delivers_queued_feedback_once() {
+            let path = std::env::temp_dir().join(format!(
+                "nanoctl-mock-pad-{}-{}.log",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let out = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let mut pad = MockPad {
+                slot: 2,
+                out,
+                feedback: Vec::new(),
+            };
+            let feedback = FeedbackMessage::Led {
+                slot: 2,
+                red: 1,
+                green: 2,
+                blue: 3,
+            };
+            pad.queue_feedback(feedback.clone());
+            assert_eq!(pad.poll_feedback(), vec![feedback]);
+            assert!(pad.poll_feedback().is_empty());
+            let _ = std::fs::remove_file(path);
         }
 
         #[test]
@@ -845,14 +1176,151 @@ mod tests {
                 last: None,
             });
             gamepads.last_snapshot = Some(Instant::now());
+            gamepads.extended[0].touches[0] = Some((1, 2));
+            gamepads.extended[0].gyro = Some((1, 1.0, 2.0, 3.0));
+            gamepads.extended[0].accel = Some((1, 0.0, 0.0, 1.0));
 
             gamepads.neutralize();
             assert!(gamepads.pads[0].is_some());
+            assert_eq!(gamepads.extended[0].touches, [None, None]);
+            assert_eq!(gamepads.extended[0].gyro, None);
+            assert_eq!(gamepads.extended[0].accel, None);
             assert_eq!(gamepads.last_snapshot, None);
             assert_eq!(
                 updates.lock().unwrap().as_slice(),
                 &[PadReport::neutral(PadKind::DualShock4)]
             );
+            assert_eq!(
+                gamepads.take_feedback(),
+                [
+                    FeedbackMessage::Rumble {
+                        slot: 0,
+                        low_frequency: 0,
+                        high_frequency: 0,
+                        duration_ms: 0,
+                    },
+                    FeedbackMessage::TriggerRumble {
+                        slot: 0,
+                        left: 0,
+                        right: 0,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn continuous_feedback_is_renewed_before_client_watchdogs_expire() {
+            let mut gamepads = Gamepads::default();
+            let rumble = FeedbackMessage::Rumble {
+                slot: 0,
+                low_frequency: 1,
+                high_frequency: 2,
+                duration_ms: 0,
+            };
+            gamepads.pending_feedback.push(rumble.clone());
+            assert_eq!(
+                gamepads.take_feedback().as_slice(),
+                std::slice::from_ref(&rumble)
+            );
+            assert!(gamepads.take_feedback().is_empty());
+            if let Some((_, since)) = &mut gamepads.feedback_renewals[0][0] {
+                *since = Instant::now() - FEEDBACK_RENEWAL;
+            }
+            assert_eq!(gamepads.take_feedback(), [rumble]);
+        }
+
+        #[test]
+        fn detach_clears_attachment_and_motor_leases_and_reconnect_requests_motion() {
+            let mut gamepads = Gamepads::default();
+            let arrival = || InputMessage::Arrival {
+                slot: 0,
+                controller_kind: ControllerKind::DualSense,
+                emulation: EmulationMode::Auto,
+                capabilities: CAPABILITY_GYRO | CAPABILITY_ACCEL,
+            };
+            gamepads.update_extended(arrival()).unwrap();
+            assert_eq!(gamepads.take_feedback().len(), 2);
+            gamepads.feedback_renewals[0][0] = Some((
+                FeedbackMessage::Rumble {
+                    slot: 0,
+                    low_frequency: 65535,
+                    high_frequency: 0,
+                    duration_ms: 0,
+                },
+                Instant::now() - FEEDBACK_RENEWAL,
+            ));
+            gamepads
+                .update(Snapshot([None; MAX_PADS], false, 1))
+                .unwrap();
+            assert_eq!(gamepads.extended[0].arrival, None);
+            assert!(gamepads.feedback_renewals[0].iter().all(Option::is_none));
+            let stops = gamepads.take_feedback();
+            assert!(stops.contains(&FeedbackMessage::Rumble {
+                slot: 0,
+                low_frequency: 0,
+                high_frequency: 0,
+                duration_ms: 0,
+            }));
+            gamepads.update_extended(arrival()).unwrap();
+            let requests = gamepads.take_feedback();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|message| matches!(
+                message,
+                FeedbackMessage::SensorRate {
+                    rate_hz: MOTION_RATE_HZ,
+                    ..
+                }
+            )));
+        }
+
+        #[test]
+        fn independent_motor_leases_stop_on_neutralize() {
+            let mut gamepads = Gamepads::default();
+            gamepads.pending_feedback.extend([
+                FeedbackMessage::Rumble {
+                    slot: 0,
+                    low_frequency: 1,
+                    high_frequency: 0,
+                    duration_ms: 0,
+                },
+                FeedbackMessage::TriggerRumble {
+                    slot: 0,
+                    left: 2,
+                    right: 0,
+                },
+            ]);
+            assert_eq!(gamepads.take_feedback().len(), 2);
+            for (_, since) in gamepads.feedback_renewals[0].iter_mut().flatten() {
+                *since = Instant::now() - FEEDBACK_RENEWAL;
+            }
+            assert_eq!(gamepads.take_feedback().len(), 2);
+            gamepads.neutralize();
+            assert!(gamepads.take_feedback().is_empty());
+        }
+
+        #[test]
+        fn motion_rejects_reordered_samples_and_accepts_timestamp_rollover() {
+            let mut gamepads = Gamepads::default();
+            gamepads
+                .update_extended(InputMessage::Arrival {
+                    slot: 0,
+                    controller_kind: ControllerKind::DualSense,
+                    emulation: EmulationMode::Auto,
+                    capabilities: CAPABILITY_GYRO,
+                })
+                .unwrap();
+            let sample = |timestamp_us, x| InputMessage::Motion {
+                slot: 0,
+                sensor: crate::gamepad_wire::SensorKind::Gyro,
+                timestamp_us,
+                x,
+                y: 0.0,
+                z: 0.0,
+            };
+            gamepads.update_extended(sample(u32::MAX - 2, 1.0)).unwrap();
+            gamepads.update_extended(sample(4, 2.0)).unwrap();
+            gamepads.update_extended(sample(u32::MAX, 3.0)).unwrap();
+            assert_eq!(gamepads.extended[0].gyro, Some((4, 2.0, 0.0, 0.0)));
         }
 
         #[test]
@@ -872,6 +1340,61 @@ mod tests {
             gamepads.update(Snapshot(slots, false, 4)).unwrap();
             assert_eq!(gamepads.sequence, Some(4));
             assert!(!gamepads.waiting_for_full);
+        }
+
+        #[test]
+        fn extended_state_is_gated_by_advertised_capabilities() {
+            let mut gamepads = Gamepads::default();
+            let touch = |slot| InputMessage::Touch {
+                slot,
+                pointer: 0,
+                event: crate::gamepad_wire::TouchEvent::Down,
+                x: 1,
+                y: 2,
+            };
+            gamepads.update_extended(touch(0)).unwrap();
+            assert_eq!(gamepads.extended[0].touches[0], None);
+
+            gamepads
+                .update_extended(InputMessage::Arrival {
+                    slot: 0,
+                    controller_kind: ControllerKind::DualShock4,
+                    emulation: EmulationMode::Auto,
+                    capabilities: CAPABILITY_TOUCHPAD | CAPABILITY_GYRO,
+                })
+                .unwrap();
+            assert!(
+                gamepads
+                    .take_feedback()
+                    .contains(&FeedbackMessage::SensorRate {
+                        slot: 0,
+                        sensor: crate::gamepad_wire::SensorKind::Gyro,
+                        rate_hz: MOTION_RATE_HZ,
+                    })
+            );
+            gamepads.update_extended(touch(0)).unwrap();
+            assert_eq!(gamepads.extended[0].touches[0], Some((1, 2)));
+            gamepads
+                .update_extended(InputMessage::Motion {
+                    slot: 0,
+                    sensor: crate::gamepad_wire::SensorKind::Accel,
+                    timestamp_us: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                })
+                .unwrap();
+            assert_eq!(gamepads.extended[0].accel, None);
+
+            gamepads
+                .update_extended(InputMessage::Arrival {
+                    slot: 0,
+                    controller_kind: ControllerKind::DualShock4,
+                    emulation: EmulationMode::Auto,
+                    capabilities: 0,
+                })
+                .unwrap();
+            assert_eq!(gamepads.extended[0].touches[0], None);
         }
 
         #[test]
