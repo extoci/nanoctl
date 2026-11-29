@@ -183,11 +183,11 @@ impl ReplayOptions {
         max_ref_frames: usize,
     ) -> Result<Self> {
         ensure!(
-            width >= TAG_WIDTH as u32 && width % 2 == 0,
+            width >= TAG_WIDTH as u32 && width.is_multiple_of(2),
             "width must be even and >= {TAG_WIDTH}"
         );
         ensure!(
-            height >= 64 && height % 2 == 0,
+            height >= 64 && height.is_multiple_of(2),
             "height must be even and >= 64"
         );
         ensure!(bitrate_kbps >= 100, "bitrate_kbps must be >= 100");
@@ -476,7 +476,10 @@ impl<R: Read> Y4mReader<R> {
             }
         }
         ensure!(
-            width >= TAG_WIDTH && width % 2 == 0 && height >= 64 && height % 2 == 0,
+            width >= TAG_WIDTH
+                && width.is_multiple_of(2)
+                && height >= 64
+                && height.is_multiple_of(2),
             "invalid Y4M dimensions {width}x{height} (must be even and >= {TAG_WIDTH}x64)"
         );
         Ok(Self {
@@ -714,11 +717,7 @@ pub(crate) fn render_synthetic(
         SyntheticScene::StaticBurst => {
             let cycle = (fps.max(1) as u32) * 4;
             let phase = frame % cycle;
-            let active_frame = if phase < cycle / 2 {
-                0
-            } else {
-                phase - cycle / 2
-            };
+            let active_frame = phase.saturating_sub(cycle / 2);
             return render_synthetic(
                 SyntheticScene::CodeScroll,
                 width,
@@ -1638,15 +1637,18 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                 let need_kf = {
                     let mut guard = rx.lock().unwrap();
                     let expired_kf = guard.expire(now);
-                    let retry_kf = (tick_count % 4 == 0) && guard.poll_keyframe_retry(now);
+                    let retry_kf = tick_count.is_multiple_of(4) && guard.poll_keyframe_retry(now);
                     expired_kf || retry_kf
                 };
                 if need_kf {
                     let _ = idr_dc.send_text("KF".to_owned()).await;
                 }
-                if tick_count % 10 == 0
-                    && let Some(loss) = rx.lock().unwrap().take_link_loss()
-                {
+                let loss = if tick_count.is_multiple_of(10) {
+                    rx.lock().unwrap().take_link_loss()
+                } else {
+                    None
+                };
+                if let Some(loss) = loss {
                     let msg = json!({ "type": "link-stats", "loss": loss }).to_string();
                     let _ = control.send_text(msg).await;
                 }
@@ -1698,7 +1700,9 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                     );
                     let measuring = in_measure_flag.load(Ordering::Acquire);
                     if measuring {
-                        if measure_quality && max_ref_frames > 0 && measured_index % ref_stride == 0
+                        if measure_quality
+                            && max_ref_frames > 0
+                            && measured_index.is_multiple_of(ref_stride)
                         {
                             let mut refs = source_refs.lock().unwrap();
                             if refs.len() < max_ref_frames
@@ -2052,7 +2056,7 @@ mod tests {
             stamp_tag_rgba(&mut rgba, w, h, id);
             let mut i420 = CompactI420::from_rgba(w, h, &rgba).unwrap();
             for (idx, px) in i420.y.iter_mut().enumerate() {
-                let delta: i16 = if idx % 2 == 0 { 25 } else { -25 };
+                let delta: i16 = if idx.is_multiple_of(2) { 25 } else { -25 };
                 *px = (i16::from(*px) + delta).clamp(0, 255) as u8;
             }
             assert_eq!(read_tag_luma(&i420.y, w, w, h), Some(id));
@@ -2103,7 +2107,7 @@ mod tests {
 
         let mut degraded = src.clone();
         for (idx, px) in degraded.y[TAG_HEIGHT * w..].iter_mut().enumerate() {
-            let delta: i16 = if idx % 2 == 0 { 24 } else { -24 };
+            let delta: i16 = if idx.is_multiple_of(2) { 24 } else { -24 };
             *px = (i16::from(*px) + delta).clamp(0, 255) as u8;
         }
         let psnr = i420_psnr_cropped(&src, &degraded, TAG_HEIGHT);

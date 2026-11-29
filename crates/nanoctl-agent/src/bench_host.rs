@@ -283,7 +283,7 @@ impl BenchHostState {
         fps: u16,
     ) -> Result<Arc<Self>> {
         ensure!(
-            width >= 160 && width % 2 == 0 && height >= 64 && height % 2 == 0,
+            width >= 160 && width.is_multiple_of(2) && height >= 64 && height.is_multiple_of(2),
             "dimensions must be even and >= 160x64"
         );
         let sources = build_sources(corpus_dir, input_file)?;
@@ -374,11 +374,17 @@ impl BenchHostState {
             active.source_id = resolved;
         }
         if let Some(w) = req.width {
-            ensure!(w >= 160 && w % 2 == 0, "width must be even and >= 160");
+            ensure!(
+                w >= 160 && w.is_multiple_of(2),
+                "width must be even and >= 160"
+            );
             active.width = w;
         }
         if let Some(h) = req.height {
-            ensure!(h >= 64 && h % 2 == 0, "height must be even and >= 64");
+            ensure!(
+                h >= 64 && h.is_multiple_of(2),
+                "height must be even and >= 64"
+            );
             active.height = h;
         }
         if let Some(fps) = req.fps {
