@@ -241,19 +241,19 @@ fn fmtp_value<'a>(parameters: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn offers_h264_high(parameters: &str) -> bool {
-    h264_profile_prefix(parameters).is_some_and(|prefix| prefix.eq_ignore_ascii_case("64"))
+    h264_profile_iop(parameters).is_some_and(|(profile, iop)| profile == 0x64 && iop & 0x80 == 0)
 }
 
 fn offers_h264_cabac(parameters: &str) -> bool {
-    h264_profile_prefix(parameters).is_some_and(|prefix| {
-        prefix.eq_ignore_ascii_case("64") || prefix.eq_ignore_ascii_case("4d")
-    })
+    h264_profile_iop(parameters)
+        .is_some_and(|(profile, iop)| matches!(profile, 0x4d | 0x64) && iop & 0x80 == 0)
 }
 
-fn h264_profile_prefix(parameters: &str) -> Option<&str> {
-    fmtp_value(parameters, "profile-level-id")
-        .filter(|value| value.len() == 6)
-        .map(|value| &value[..2])
+fn h264_profile_iop(parameters: &str) -> Option<(u8, u8)> {
+    let value = fmtp_value(parameters, "profile-level-id").filter(|value| value.len() == 6)?;
+    let profile = u8::from_str_radix(&value[..2], 16).ok()?;
+    let iop = u8::from_str_radix(&value[2..4], 16).ok()?;
+    Some((profile, iop))
 }
 
 /// A missing parameter means the codec's default, which is the value nanoctl emits.
@@ -468,6 +468,11 @@ a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n";
         assert!(main.h264_cabac);
         assert!(main.offered_fmtp.contains("4d001f"));
         assert_eq!(main.h264_profile_level_id(), "4d0034");
+
+        let constrained_main = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id=4d801f\r\n";
+        let constrained = negotiate(constrained_main, &[VideoCodec::H264], CodecPreference::Auto);
+        assert!(!constrained.h264_high);
+        assert!(!constrained.h264_cabac);
         assert_eq!(
             NegotiatedCodec::default_h264().h264_profile_level_id(),
             "42e034"
