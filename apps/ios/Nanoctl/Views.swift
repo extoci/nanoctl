@@ -320,6 +320,26 @@ struct ConnectProgressView: View {
     }
 }
 
+/// Isolated so the once-per-second statistics text invalidates only this
+/// label, not the session chrome or any open menu.
+private struct StatsOverlay: View {
+    let model: ViewerModel
+
+    var body: some View {
+        if model.showStats, !model.stats.isEmpty {
+            Text(model.stats)
+                .font(.caption.monospaced().weight(.medium))
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .glass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: false)
+                .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
+                .padding(14)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 /// The desktop fills the whole screen; controls live in one glass button
 /// that expands on tap and gets out of the way otherwise.
 struct SessionView: View {
@@ -383,17 +403,7 @@ struct SessionView: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if model.showStats, !model.stats.isEmpty {
-                Text(model.stats)
-                    .font(.caption.monospaced().weight(.medium))
-                    .multilineTextAlignment(.leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .glass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: false)
-                    .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
-                    .padding(14)
-                    .allowsHitTesting(false)
-            }
+            StatsOverlay(model: model)
         }
         .overlay(alignment: .topTrailing) {
             chrome(model)
@@ -486,13 +496,13 @@ struct SessionView: View {
 
     @ViewBuilder
     private func menu(_ model: ViewerModel) -> some View {
-        Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
-            Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
-            Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)
-        }
-        .disabled(model.external)
-
         Menu {
+            Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
+                Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
+                Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)
+            }
+            .pickerStyle(.menu)
+            .disabled(model.external)
             Picker("Trackpad speed", selection: Binding(get: { model.pointerSensitivity }, set: {
                 desktop.setPointerSensitivity($0)
             })) {
@@ -513,91 +523,93 @@ struct SessionView: View {
             Label("Input feel", systemImage: "hand.draw")
         }
 
-        Section {
-            if model.audioAvailable {
-                Toggle(isOn: Binding(get: { model.audioEnabled }, set: {
-                    desktop.session.audioEnabled = $0
-                    desktop.update()
-                })) {
-                    Label("Sound", systemImage: "speaker.wave.2")
-                }
-            }
-            if !model.audioOutputs.isEmpty {
-                Menu {
-                    Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
-                        if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
-                            desktop.show("Could not change the host audio output")
-                        }
+        if model.audioAvailable || !model.audioOutputs.isEmpty || model.clipboard || model.displays.count > 1 {
+            Menu {
+                if model.audioAvailable {
+                    Toggle(isOn: Binding(get: { model.audioEnabled }, set: {
+                        desktop.session.audioEnabled = $0
+                        desktop.update()
                     })) {
-                        Text("System default").tag("")
-                        ForEach(model.audioOutputs) { output in
-                            Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
-                                .tag(output.id)
-                        }
+                        Label("Sound", systemImage: "speaker.wave.2")
                     }
-                    .pickerStyle(.menu)
-                } label: {
-                    Label("Host output", systemImage: "hifispeaker")
                 }
-            }
-            if model.clipboard {
-                Button("Paste to host", systemImage: "doc.on.clipboard") {
-                    if !desktop.session.sendClipboard() { desktop.show("Clipboard is empty") }
-                }
-            }
-            if model.displays.count > 1 {
-                Menu {
-                    ForEach(model.displays) { display in
-                        Button("\(display.name)  \(display.width)×\(display.height)") {
-                            desktop.session.selectDisplay(display.id)
+                if !model.audioOutputs.isEmpty {
+                    Menu {
+                        Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
+                            if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
+                                desktop.show("Could not change the host audio output")
+                            }
+                        })) {
+                            Text("System default").tag("")
+                            ForEach(model.audioOutputs) { output in
+                                Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
+                                    .tag(output.id)
+                            }
                         }
+                        .pickerStyle(.menu)
+                    } label: {
+                        Label("Host output", systemImage: "hifispeaker")
                     }
-                } label: {
-                    Label("Display", systemImage: "rectangle.on.rectangle")
                 }
+                if model.clipboard {
+                    Button("Paste to host", systemImage: "doc.on.clipboard") {
+                        if !desktop.session.sendClipboard() { desktop.show("Clipboard is empty") }
+                    }
+                }
+                if model.displays.count > 1 {
+                    Menu {
+                        ForEach(model.displays) { display in
+                            Button("\(display.name)  \(display.width)×\(display.height)") {
+                                desktop.session.selectDisplay(display.id)
+                            }
+                        }
+                    } label: {
+                        Label("Display", systemImage: "rectangle.on.rectangle")
+                    }
+                }
+            } label: {
+                Label("Host", systemImage: "desktopcomputer")
             }
         }
 
-        Section {
-            Menu {
-                Picker("Preset", selection: Binding(
-                    get: { StreamPreset.infer(maxFps: model.maxFps, maxBitrateKbps: model.maxBitrateKbps) },
-                    set: { preset in
-                        guard let caps = preset.caps else { return }
-                        desktop.session.maxFps = caps.maxFps
-                        desktop.session.maxBitrateKbps = caps.maxBitrateKbps
-                        desktop.update()
-                    }
-                )) {
-                    ForEach(StreamPreset.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.menu)
-                Picker("Frame rate", selection: Binding(get: { model.maxFps }, set: {
-                    desktop.session.maxFps = $0
+        Menu {
+            Picker("Preset", selection: Binding(
+                get: { StreamPreset.infer(maxFps: model.maxFps, maxBitrateKbps: model.maxBitrateKbps) },
+                set: { preset in
+                    guard let caps = preset.caps else { return }
+                    desktop.session.maxFps = caps.maxFps
+                    desktop.session.maxBitrateKbps = caps.maxBitrateKbps
                     desktop.update()
-                })) {
-                    Text("Display maximum").tag(Int?.none)
-                    ForEach(streamFrameRateOptions(displayMaximum: model.displayMaxFps), id: \.self) {
-                        Text("\($0) fps").tag(Int?.some($0))
-                    }
                 }
-                .pickerStyle(.menu)
-                Picker("Bitrate", selection: Binding(get: { model.maxBitrateKbps }, set: {
-                    desktop.session.maxBitrateKbps = $0
-                    desktop.update()
-                })) {
-                    Text("Host maximum").tag(Int?.none)
-                    ForEach([20_000, 10_000, 5_000], id: \.self) { Text("\($0 / 1000) Mbps").tag(Int?.some($0)) }
-                }
-                .pickerStyle(.menu)
-                Picker("Codec", selection: Binding(get: { model.codec }, set: { desktop.setCodec($0) })) {
-                    ForEach(CodecPreference.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.menu)
-                Toggle("Show stats", isOn: Binding(get: { model.showStats }, set: { model.showStats = $0 }))
-            } label: {
-                Label("Stream", systemImage: "slider.horizontal.3")
+            )) {
+                ForEach(StreamPreset.allCases, id: \.self) { Text($0.label).tag($0) }
             }
+            .pickerStyle(.menu)
+            Picker("Frame rate", selection: Binding(get: { model.maxFps }, set: {
+                desktop.session.maxFps = $0
+                desktop.update()
+            })) {
+                Text("Display maximum").tag(Int?.none)
+                ForEach(streamFrameRateOptions(displayMaximum: model.displayMaxFps), id: \.self) {
+                    Text("\($0) fps").tag(Int?.some($0))
+                }
+            }
+            .pickerStyle(.menu)
+            Picker("Bitrate", selection: Binding(get: { model.maxBitrateKbps }, set: {
+                desktop.session.maxBitrateKbps = $0
+                desktop.update()
+            })) {
+                Text("Host maximum").tag(Int?.none)
+                ForEach([20_000, 10_000, 5_000], id: \.self) { Text("\($0 / 1000) Mbps").tag(Int?.some($0)) }
+            }
+            .pickerStyle(.menu)
+            Picker("Codec", selection: Binding(get: { model.codec }, set: { desktop.setCodec($0) })) {
+                ForEach(CodecPreference.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
+            Toggle("Show stats", isOn: Binding(get: { model.showStats }, set: { model.showStats = $0 }))
+        } label: {
+            Label("Stream", systemImage: "slider.horizontal.3")
         }
 
         Section {

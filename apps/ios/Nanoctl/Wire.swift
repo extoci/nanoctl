@@ -63,7 +63,7 @@ struct ViewerError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct DisplayInfo: Decodable, Identifiable {
+struct DisplayInfo: Decodable, Equatable, Identifiable {
     let id: String
     let name: String
     let width: Int
@@ -72,7 +72,7 @@ struct DisplayInfo: Decodable, Identifiable {
     let primary: Bool?
 }
 
-struct AudioOutput: Decodable, Identifiable {
+struct AudioOutput: Decodable, Equatable, Identifiable {
     let id: String
     let name: String
     let isDefault: Bool?
