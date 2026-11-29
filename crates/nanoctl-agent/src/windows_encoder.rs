@@ -46,10 +46,6 @@ fn quality_speed(mode: LatencyMode) -> u32 {
     }
 }
 
-fn rate_control_mode() -> u32 {
-    eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32
-}
-
 struct MediaFoundationRuntime;
 
 impl MediaFoundationRuntime {
@@ -539,12 +535,11 @@ impl WindowsEncoder {
                 // variation. Vendor MFTs without the property keep their default.
                 let _ = codec.SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
-                    &ui4_variant(rate_control_mode()),
+                    &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
                 );
-                // With no explicit peak, vendor MFTs typically clamp bursts
-                // near the mean, which starves hard frames (motion, scene
-                // cuts) and reads as blocking. 2x the mean lets VBR absorb
-                // them while the controller still owns the average.
+                // Microsoft's encoder applies MaxBitRate to peak-constrained
+                // VBR. Keep a best-effort 2x request for vendor MFTs that honor
+                // it; unconstrained VBR has no portable peak cap.
                 let _ = codec.SetValue(
                     &CODECAPI_AVEncCommonMaxBitRate,
                     &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
@@ -906,12 +901,8 @@ fn validate_annex_b(bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, rate_control_mode,
-        validate_annex_b,
-    };
+    use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, validate_annex_b};
     use crate::config::LatencyMode;
-    use windows::Win32::Media::MediaFoundation::eAVEncCommonRateControlMode_UnconstrainedVBR;
 
     #[test]
     fn validates_only_annex_b_access_units() {
@@ -934,13 +925,5 @@ mod tests {
         assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));
         assert!(quality_speed(LatencyMode::Balanced) > quality_speed(LatencyMode::Responsiveness));
         assert_eq!(quality_speed(LatencyMode::Quality), 85);
-    }
-
-    #[test]
-    fn rate_control_targets_the_average_bitrate_budget() {
-        assert_eq!(
-            rate_control_mode(),
-            eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32
-        );
     }
 }
