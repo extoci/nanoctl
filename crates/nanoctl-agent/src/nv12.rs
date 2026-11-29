@@ -94,17 +94,27 @@ pub fn pixels_to_nv12_slice(
 /// Converts one even-aligned rectangle inside a persistent full-frame NV12 image.
 /// `output` must already contain the previous conversion of the same packed-pixel
 /// dimensions; unchanged pixels outside the rectangle are preserved.
+struct Nv12Rect {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
 fn pixels_to_nv12_rect_slice(
     rgba: &[u8],
     width: u32,
     height: u32,
     format: PixelFormat,
-    left: usize,
-    top: usize,
-    right: usize,
-    bottom: usize,
+    rect: Nv12Rect,
     output: &mut [u8],
 ) -> Result<()> {
+    let Nv12Rect {
+        left,
+        top,
+        right,
+        bottom,
+    } = rect;
     let width = width as usize;
     let height = height as usize;
     let pixels = width
@@ -196,6 +206,9 @@ pub fn pixels_to_nv12_constant_mb_slice(
     constant_mb: &[u8],
     output: &mut [u8],
 ) -> Result<()> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        bail!("NV12 dimensions must be non-zero and even");
+    }
     let mb_width = (width as usize).div_ceil(16);
     let mb_height = (height as usize).div_ceil(16);
     if constant_mb.len() != mb_width * mb_height {
@@ -238,10 +251,12 @@ pub fn pixels_to_nv12_constant_mb_slice(
             width,
             height,
             format,
-            (x0 * 16).min(width_usize),
-            (y0 * 16).min(height_usize),
-            (x1 * 16).min(width_usize),
-            (y1 * 16).min(height_usize),
+            Nv12Rect {
+                left: (x0 * 16).min(width_usize),
+                top: (y0 * 16).min(height_usize),
+                right: (x1 * 16).min(width_usize),
+                bottom: (y1 * 16).min(height_usize),
+            },
             output,
         )?;
     }
@@ -671,6 +686,10 @@ mod tests {
         let mut output = Vec::new();
         assert!(rgba_to_nv12(&[0; 12], 3, 1, &mut output).is_err());
         assert!(rgba_to_nv12(&[0; 12], 2, 2, &mut output).is_err());
+        assert!(
+            pixels_to_nv12_constant_mb_slice(&[0; 12], 3, 1, PixelFormat::Rgba, &[1], &mut [0; 4],)
+                .is_err()
+        );
     }
 
     #[test]
