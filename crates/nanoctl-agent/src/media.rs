@@ -1661,13 +1661,15 @@ impl CaptureEncoder {
             max_height,
         );
         let encoder = EncoderBackend::new_for_codec(
-            codec,
-            h264_high,
-            h264_cabac,
+            EncoderSettings {
+                codec,
+                h264_high,
+                h264_cabac,
+                bitrate_kbps: max_bitrate_kbps,
+                max_fps,
+                latency_mode,
+            },
             encoder_preference,
-            max_bitrate_kbps,
-            max_fps,
-            latency_mode,
             (initial_width, initial_height),
         )?;
         let display_id = monitor
@@ -1986,40 +1988,25 @@ impl EncoderBackend {
         probe_dimensions: (u32, u32),
     ) -> Result<Self> {
         Self::new_for_codec(
-            VideoCodec::H264,
-            false,
-            false,
+            EncoderSettings {
+                codec: VideoCodec::H264,
+                h264_high: false,
+                h264_cabac: false,
+                bitrate_kbps,
+                max_fps,
+                latency_mode,
+            },
             preference,
-            bitrate_kbps,
-            max_fps,
-            latency_mode,
             probe_dimensions,
         )
     }
 
     fn new_for_codec(
-        codec: VideoCodec,
-        h264_high: bool,
-        h264_cabac: bool,
+        settings: EncoderSettings,
         preference: EncoderPreference,
-        bitrate_kbps: u32,
-        max_fps: u16,
-        latency_mode: LatencyMode,
         probe_dimensions: (u32, u32),
     ) -> Result<Self> {
-        Self::with_hardware(
-            preference,
-            EncoderSettings {
-                codec,
-                h264_high,
-                h264_cabac,
-                bitrate_kbps,
-                max_fps,
-                latency_mode,
-            },
-            probe_dimensions,
-            HARDWARE_BACKENDS,
-        )
+        Self::with_hardware(preference, settings, probe_dimensions, HARDWARE_BACKENDS)
     }
 
     fn with_hardware(
@@ -2759,13 +2746,15 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     if !matches!(preference, EncoderPreference::Software) {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
             match EncoderBackend::new_for_codec(
-                codec,
-                false,
-                false,
+                EncoderSettings {
+                    codec,
+                    h264_high: false,
+                    h264_cabac: false,
+                    bitrate_kbps: 1_000,
+                    max_fps: 30,
+                    latency_mode: LatencyMode::Balanced,
+                },
                 EncoderPreference::Hardware,
-                1_000,
-                30,
-                LatencyMode::Balanced,
                 (1_280, 720),
             ) {
                 Ok(encoder) => {
@@ -3684,13 +3673,15 @@ pub fn prime_replay(
     // The data-channel path only carries H.264 (rtc.rs gates the channels on
     // the negotiated codec), so the warm keyframe is always baseline H.264.
     let mut backend = EncoderBackend::new_for_codec(
-        VideoCodec::H264,
-        false,
-        false,
+        EncoderSettings {
+            codec: VideoCodec::H264,
+            h264_high: false,
+            h264_cabac: false,
+            bitrate_kbps: max_bitrate_kbps,
+            max_fps,
+            latency_mode,
+        },
         encoder_preference,
-        max_bitrate_kbps,
-        max_fps,
-        latency_mode,
         (width, height),
     )?;
     let frame = if let Some(resized) = &resized {
