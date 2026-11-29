@@ -388,6 +388,7 @@ pub struct PipelineStats {
     #[cfg(target_os = "linux")]
     damage_started: Mutex<Option<Instant>>,
     pub frames_captured: AtomicU64,
+    pub unchanged_capture_skips: AtomicU64,
     pub frames_encoded: AtomicU64,
     pub changed_encodes: AtomicU64,
     pub unchanged_encodes: AtomicU64,
@@ -422,6 +423,7 @@ impl PipelineStats {
     fn log(&self) {
         tracing::info!(
             frames_captured = self.frames_captured.load(Ordering::Relaxed),
+            unchanged_capture_skips = self.unchanged_capture_skips.load(Ordering::Relaxed),
             frames_encoded = self.frames_encoded.load(Ordering::Relaxed),
             skipped_unchanged = self.skipped_unchanged.load(Ordering::Relaxed),
             keepalives = self.keepalives.load(Ordering::Relaxed),
@@ -961,6 +963,16 @@ impl LatestFrame {
         self.stats.frames_captured.fetch_add(1, Ordering::Relaxed);
         self.ready.notify_one();
         true
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn last_frame_with_dimensions(&self, width: u32, height: u32) -> Option<Arc<CapturedFrame>> {
+        self.last
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|frame| frame.frame.width == width && frame.frame.height == height)
+            .cloned()
     }
 
     fn take(&self, timeout: Duration) -> Result<(Arc<CapturedFrame>, bool)> {
@@ -5308,6 +5320,16 @@ mod tests {
             );
             assert!(!types.contains(&5));
         }
+    }
+
+    #[test]
+    fn latest_frame_dimension_match_requires_a_prior_same_sized_frame() {
+        let latest = super::LatestFrame::default();
+        assert!(latest.last_frame_with_dimensions(2, 2).is_none());
+        latest.replace(xcap::Frame::new(2, 2, vec![0; 16]));
+        assert!(latest.last_frame_with_dimensions(2, 2).is_some());
+        assert!(latest.last_frame_with_dimensions(4, 2).is_none());
+        assert!(latest.last_frame_with_dimensions(2, 4).is_none());
     }
 
     #[test]
