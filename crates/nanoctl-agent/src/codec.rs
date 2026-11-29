@@ -503,6 +503,7 @@ pub fn validate_initial_access_unit(codec: VideoCodec, bytes: &[u8]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn h264_profile_iop_constraints_follow_rfc6184() {
@@ -713,5 +714,219 @@ a=rtpmap:53 H265/90000\r\na=fmtp:53 level-id=156;profile-id=1;tier-flag=0\r\n";
         assert!(!is_keyframe(VideoCodec::Av1, &av1_inter));
         assert!(validate_initial_access_unit(VideoCodec::Av1, &av1_inter).is_err());
         assert!(!is_keyframe(VideoCodec::Av1, &[0x32, 0x09, 0x10]));
+    }
+
+    fn generated_codec(index: usize) -> VideoCodec {
+        match index % 3 {
+            0 => VideoCodec::H264,
+            1 => VideoCodec::Hevc,
+            _ => VideoCodec::Av1,
+        }
+    }
+
+    fn generated_preference(index: usize) -> CodecPreference {
+        match index % 4 {
+            0 => CodecPreference::Auto,
+            1 => CodecPreference::H264,
+            2 => CodecPreference::Hevc,
+            _ => CodecPreference::Av1,
+        }
+    }
+
+    struct GeneratedOffer {
+        codec: VideoCodec,
+        payload_type: u8,
+        fmtp: String,
+        valid: bool,
+        h264_profile: H264Profile,
+        profile_level_id: &'static str,
+    }
+
+    fn generated_offer(
+        codec: VideoCodec,
+        variant: usize,
+        packetization_mode_one: bool,
+        payload_type: u8,
+    ) -> GeneratedOffer {
+        let mut offer = GeneratedOffer {
+            codec,
+            payload_type,
+            fmtp: String::new(),
+            valid: true,
+            h264_profile: H264Profile::Baseline,
+            profile_level_id: "42e034",
+        };
+        match codec {
+            VideoCodec::H264 => {
+                // Explicit expectations, independent of the production fmtp parser.
+                let (profile, expected_profile, expected_level_id) = [
+                    ("42e01f", H264Profile::Baseline, "42e034"),
+                    ("4d001f", H264Profile::Main, "4d0034"),
+                    ("640c1f", H264Profile::High, "640c34"),
+                    ("4d801f", H264Profile::Baseline, "4d8034"),
+                    ("4d00zz", H264Profile::Baseline, "42e034"),
+                    ("6e001f", H264Profile::Baseline, "6e0034"),
+                ][variant % 6];
+                let packetization = u8::from(packetization_mode_one);
+                offer.fmtp =
+                    format!("packetization-mode={packetization};profile-level-id={profile}");
+                offer.valid = packetization_mode_one;
+                offer.h264_profile = expected_profile;
+                offer.profile_level_id = expected_level_id;
+            }
+            VideoCodec::Hevc => {
+                offer.fmtp = match variant % 3 {
+                    0 => "profile-id=1;level-id=156".to_owned(),
+                    1 => "profile-id=2;level-id=156".to_owned(),
+                    _ => String::new(),
+                };
+                offer.valid = variant % 3 != 1;
+            }
+            VideoCodec::Av1 => {
+                offer.fmtp = match variant % 3 {
+                    0 => "profile=0;level-idx=5".to_owned(),
+                    1 => "profile=1;level-idx=5".to_owned(),
+                    _ => String::new(),
+                };
+                offer.valid = variant % 3 != 1;
+            }
+        }
+        offer
+    }
+
+    proptest! {
+        #[test]
+        fn negotiation_respects_offer_order_host_capability_and_explicit_preference(
+            offers in proptest::collection::vec((0_usize..3, 0_usize..6, any::<bool>()), 1..5),
+            host_mask in 0_usize..8,
+            preference_index in 0_usize..4,
+        ) {
+            let offers: Vec<_> = offers.into_iter().enumerate()
+                .map(|(index, (codec, variant, packetization))| {
+                    generated_offer(generated_codec(codec), variant, packetization, 96 + index as u8)
+                })
+                .collect();
+            let mut sdp = String::from("m=video 9 UDP/TLS/RTP/SAVPF");
+            for offer in &offers {
+                sdp.push_str(&format!(" {}", offer.payload_type));
+            }
+            sdp.push_str("\r\n");
+            for offer in &offers {
+                let name = match offer.codec {
+                    VideoCodec::H264 => "H264",
+                    VideoCodec::Hevc => "H265",
+                    VideoCodec::Av1 => "AV1",
+                };
+                sdp.push_str(&format!("a=rtpmap:{} {name}/90000\r\n", offer.payload_type));
+                if !offer.fmtp.is_empty() {
+                    sdp.push_str(&format!("a=fmtp:{} {}\r\n", offer.payload_type, offer.fmtp));
+                }
+            }
+            let host = [
+                (1, VideoCodec::H264),
+                (2, VideoCodec::Hevc),
+                (4, VideoCodec::Av1),
+            ]
+            .into_iter()
+            .filter_map(|(bit, codec)| (host_mask & bit != 0).then_some(codec))
+            .collect::<Vec<_>>();
+            let preference = generated_preference(preference_index);
+            let eligible: Vec<_> = offers.iter().filter(|offer| {
+                offer.valid && (offer.codec == VideoCodec::H264 || host.contains(&offer.codec))
+            }).collect();
+            let wanted = match preference {
+                CodecPreference::H264 => Some(VideoCodec::H264),
+                CodecPreference::Hevc => Some(VideoCodec::Hevc),
+                CodecPreference::Av1 => Some(VideoCodec::Av1),
+                CodecPreference::Auto | CodecPreference::Vp9 => None,
+            };
+            let expected_codec = wanted
+                .filter(|wanted| eligible.iter().any(|offer| offer.codec == *wanted))
+                .or_else(|| eligible.first().map(|offer| offer.codec))
+                .unwrap_or(VideoCodec::H264);
+            let mut candidates: Vec<_> = eligible.into_iter()
+                .filter(|offer| offer.codec == expected_codec).collect();
+            // H.264 prefers High, then Main, then Baseline. Stable sorting keeps
+            // the browser's first payload when multiple offers have equal profiles.
+            candidates.sort_by_key(|offer| std::cmp::Reverse(offer.h264_profile));
+            let expected = candidates.first();
+            let expected_profile = expected.map_or(H264Profile::Baseline, |offer| offer.h264_profile);
+            let chosen = negotiate(&sdp, &host, preference);
+            prop_assert_eq!(chosen.codec, expected_codec);
+            prop_assert_eq!(chosen.payload_type, expected.map_or(102, |offer| offer.payload_type));
+            prop_assert_eq!(chosen.offered_fmtp.as_str(), expected.map_or("", |offer| offer.fmtp.as_str()));
+            prop_assert_eq!(chosen.h264_profile, expected_profile);
+            prop_assert_eq!(chosen.h264_high, expected_profile == H264Profile::High);
+            prop_assert_eq!(chosen.h264_cabac, matches!(expected_profile, H264Profile::Main | H264Profile::High));
+            if chosen.codec == VideoCodec::H264 {
+                prop_assert_eq!(chosen.h264_profile_level_id(), expected.map_or("42e034", |offer| offer.profile_level_id));
+            }
+        }
+
+        #[test]
+        fn initial_access_units_require_each_parameter_set_and_a_keyframe(
+            payload in proptest::collection::vec(1_u8..=255, 1..32),
+            long_start_code in any::<bool>(),
+            reverse_parameters in any::<bool>(),
+        ) {
+            for (codec, parameters) in [
+                (VideoCodec::H264, &[0x67_u8, 0x68][..]),
+                (VideoCodec::Hevc, &[0x40_u8, 0x42, 0x44][..]),
+                (VideoCodec::Av1, &[0x0a_u8][..]),
+            ] {
+                // Every generated payload exercises a valid opening unit, each
+                // missing parameter set, and inter frames with complete headers.
+                for omitted in 0..=parameters.len() {
+                    for keyframe in [false, true] {
+                        let mut units = Vec::new();
+                        for (index, header) in parameters.iter().enumerate() {
+                            if index == omitted {
+                                continue;
+                            }
+                            let mut unit = match codec {
+                                VideoCodec::H264 => vec![*header],
+                                VideoCodec::Hevc => vec![*header, 1],
+                                VideoCodec::Av1 => vec![*header, payload.len() as u8],
+                            };
+                            unit.extend_from_slice(&payload);
+                            units.push(unit);
+                        }
+                        if reverse_parameters {
+                            units.reverse();
+                        }
+                        let mut frame = match codec {
+                            VideoCodec::H264 => vec![if keyframe { 0x65 } else { 0x41 }],
+                            VideoCodec::Hevc => vec![if keyframe { 0x26 } else { 0x02 }, 1],
+                            VideoCodec::Av1 => vec![0x32, (payload.len() + 1) as u8, if keyframe { 0x10 } else { 0x30 }],
+                        };
+                        frame.extend_from_slice(&payload);
+                        units.push(frame);
+                        let mut bytes = Vec::new();
+                        for unit in units {
+                            if codec != VideoCodec::Av1 {
+                                bytes.extend_from_slice(if long_start_code { &[0, 0, 0, 1] } else { &[0, 0, 1] });
+                            }
+                            bytes.extend_from_slice(&unit);
+                        }
+                        let complete_parameters = omitted == parameters.len();
+                        prop_assert_eq!(validate_initial_access_unit(codec, &bytes).is_ok(), complete_parameters && keyframe);
+                        prop_assert_eq!(has_parameter_sets(codec, &bytes), complete_parameters);
+                        prop_assert_eq!(is_keyframe(codec, &bytes), keyframe && (codec != VideoCodec::Av1 || complete_parameters));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn bitstream_parsers_are_total_over_arbitrary_bytes(
+            codec_index in 0_usize..3,
+            bytes in proptest::collection::vec(any::<u8>(), 0..2048),
+        ) {
+            let codec = generated_codec(codec_index);
+            let _ = annex_b_nal_headers(&bytes);
+            let _ = is_keyframe(codec, &bytes);
+            let _ = has_parameter_sets(codec, &bytes);
+            let _ = validate_initial_access_unit(codec, &bytes);
+        }
     }
 }
