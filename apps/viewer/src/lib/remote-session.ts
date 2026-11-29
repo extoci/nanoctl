@@ -138,7 +138,11 @@ const NEGOTIATION_TIMEOUT_MS = 20_000;
 const FIRST_FRAME_TIMEOUT_MS = 15_000;
 const DISCONNECTED_GRACE_MS = 1_500;
 const MAX_RECONNECT_ATTEMPTS = 3;
-const STATS_INTERVAL_MS = 1_000;
+// Direct-video loss is already receiver-consumed evidence. A one-second
+// feedback loop lets dozens of reference frames die before the host reacts;
+// 250ms keeps the tiny control report/getStats cost negligible for an active
+// real-time stream while bounding congestion response to a few WAN RTTs.
+const STATS_INTERVAL_MS = 250;
 const MAX_PENDING_CANDIDATES = 128;
 
 /**
