@@ -151,6 +151,8 @@ enum Command {
         #[arg(long)]
         wait: bool,
     },
+    /// Launch the native nanoctl desktop app.
+    Desktop,
     /// Verify a signed update manifest and print the artifact for this executable.
     VerifyUpdate {
         manifest: PathBuf,
@@ -314,6 +316,36 @@ async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<
     Ok(())
 }
 
+fn launch_desktop_app() -> Result<()> {
+    let mut apps = vec![PathBuf::from("/Applications/Nanoctl.app")];
+    if let Some(home) = std::env::var_os("HOME") {
+        apps.push(PathBuf::from(home).join("Library/Application Support/nanoctl/Nanoctl.app"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            apps.push(dir.join("../Nanoctl.app"));
+            apps.push(dir.join("Nanoctl.app"));
+        }
+    }
+    if let Some(app) = apps.into_iter().find(|path| path.join("Contents/MacOS/nanoctl-desktop").exists()) {
+        let status = std::process::Command::new("/usr/bin/open").arg(&app).status()?;
+        if status.success() { return Ok(()); }
+        anyhow::bail!("could not launch {}", app.display());
+    }
+    let mut executables = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        executables.push(PathBuf::from(home).join("Library/Application Support/nanoctl/bin/nanoctl-desktop"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() { executables.push(dir.join("nanoctl-desktop")); }
+    }
+    if let Some(binary) = executables.into_iter().find(|path| path.exists()) {
+        std::process::Command::new(binary).spawn()?;
+        return Ok(());
+    }
+    anyhow::bail!("The nanoctl desktop app is not installed. Build it with packaging/macos/build-desktop-app.sh, then install Nanoctl.app in /Applications or ~/Library/Application Support/nanoctl.")
+}
+
 async fn run(cli: Cli) -> Result<()> {
     if matches!(
         &cli.command,
@@ -439,6 +471,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Url { wait } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             print_viewer_url(&config.tailnet, wait).await?;
+        }
+        Command::Desktop => {
+            launch_desktop_app()?;
         }
         Command::VerifyUpdate {
             manifest,

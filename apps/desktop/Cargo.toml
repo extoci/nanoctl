@@ -1,0 +1,35 @@
+[package]
+name = "nanoctl-desktop"
+version = "3.0.0-alpha.34"
+edition = "2024"
+license = "MIT"
+description = "Native nanoctl desktop app"
+
+[dependencies]
+anyhow = "1.0"
+async-channel = "2.5"
+base64 = "0.22"
+bytes = "1"
+cpal = "0.16"
+directories = "6.0"
+futures-util = "=0.3.32"
+gpui = "0.2.2"
+interceptor = "0.17.1"
+libc = "0.2"
+opus = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.13", default-features = false, features = ["json","native-tls","http2"] }
+tokio = { version = "1.49", features = ["macros", "rt-multi-thread", "time", "net", "process", "sync"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+url = "2.5"
+uuid = { version = "1.24", features = ["v4"] }
+webrtc = "0.17.1"
+gilrs = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "=0.10.0"
+core-video = "=0.4.3"
+
+[dev-dependencies]
+tempfile = "3.24"
