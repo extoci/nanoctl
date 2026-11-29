@@ -191,6 +191,8 @@ pub struct WindowsEncoder {
     reconfigure: bool,
     force_keyframe: bool,
     timestamp: i64,
+    nv12_scratch: Vec<u8>,
+    nv12_scratch_valid: bool,
 }
 
 impl Drop for WindowsEncoder {
@@ -225,6 +227,8 @@ impl WindowsEncoder {
             reconfigure: false,
             force_keyframe: false,
             timestamp: 0,
+            nv12_scratch: Vec::new(),
+            nv12_scratch_valid: false,
         };
         // `doctor` calls this constructor. Configure a real encoder rather than treating an
         // enumeration result as proof that its media types and buffers work.
@@ -274,6 +278,26 @@ impl FrameEncoder for WindowsEncoder {
         image: &crate::media::RgbaFrame<'_>,
         format: crate::media::PixelFormat,
     ) -> Result<EncodedFrame> {
+        self.encode_frame(image, format, None)
+    }
+
+    fn encode_format_with_constant_mb(
+        &mut self,
+        image: &crate::media::RgbaFrame<'_>,
+        format: crate::media::PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        self.encode_frame(image, format, constant_mb)
+    }
+}
+
+impl WindowsEncoder {
+    fn encode_frame(
+        &mut self,
+        image: &crate::media::RgbaFrame<'_>,
+        format: crate::media::PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
         let width = image.width();
         let height = image.height();
         let dimensions_changed = self
@@ -302,9 +326,26 @@ impl FrameEncoder for WindowsEncoder {
         let nv12_len = pixels
             .checked_add(pixels / 2)
             .context("NV12 frame size overflows")?;
+        let use_scratch = match constant_mb {
+            Some(constant_mb) if crate::nv12::sparse_constant_mb(constant_mb) => {
+                self.prepare_sparse_nv12(image, format, constant_mb, nv12_len)?
+            }
+            _ => false,
+        };
+        if !use_scratch {
+            // Dense damage already pays for a full conversion. Keep the direct
+            // no-copy path there and force the next sparse frame to rebuild the
+            // persistent image rather than trusting stale unchanged blocks.
+            self.nv12_scratch_valid = false;
+        }
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
         let sample = create_input_sample(nv12_len, self.timestamp, duration, |output| {
-            crate::nv12::pixels_to_nv12_slice(image.as_raw(), width, height, format, output)
+            if use_scratch {
+                output.copy_from_slice(&self.nv12_scratch);
+                Ok(())
+            } else {
+                crate::nv12::pixels_to_nv12_slice(image.as_raw(), width, height, format, output)
+            }
         })?;
         self.timestamp = self.timestamp.saturating_add(duration);
         let active = self
@@ -353,9 +394,46 @@ impl FrameEncoder for WindowsEncoder {
             height,
         })
     }
-}
 
-impl WindowsEncoder {
+    /// Maintains the persistent NV12 image used only for sparse damage. Media
+    /// Foundation input samples cannot be reused safely because vendor encoders
+    /// may retain references, so the updated image is copied into each fresh
+    /// sample; below the sparse threshold, skipped SIMD conversion is much
+    /// larger than that linear copy.
+    fn prepare_sparse_nv12(
+        &mut self,
+        image: &crate::media::RgbaFrame<'_>,
+        format: crate::media::PixelFormat,
+        constant_mb: &[u8],
+        nv12_len: usize,
+    ) -> Result<bool> {
+        if self.nv12_scratch.len() != nv12_len {
+            self.nv12_scratch.resize(nv12_len, 0);
+            self.nv12_scratch_valid = false;
+        }
+        if self.nv12_scratch_valid {
+            self.nv12_scratch_valid = false;
+            crate::nv12::pixels_to_nv12_constant_mb_slice(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                format,
+                constant_mb,
+                &mut self.nv12_scratch,
+            )?;
+        } else {
+            crate::nv12::pixels_to_nv12_slice(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                format,
+                &mut self.nv12_scratch,
+            )?;
+        }
+        self.nv12_scratch_valid = true;
+        Ok(true)
+    }
+
     fn recreate_active(&mut self, width: u32, height: u32) -> Result<()> {
         // `Option::take` is deliberately a separate statement: evaluating `Some(create_active())`
         // first leaves two hardware MFT sessions alive at once and fails on single-session GPUs.

@@ -91,6 +91,203 @@ pub fn pixels_to_nv12_slice(
     Ok(())
 }
 
+/// Converts one even-aligned rectangle inside a persistent full-frame NV12 image.
+/// `output` must already contain the previous conversion of the same packed-pixel
+/// dimensions; unchanged pixels outside the rectangle are preserved.
+struct Nv12Rect {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+fn pixels_to_nv12_rect_slice(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    rect: Nv12Rect,
+    output: &mut [u8],
+) -> Result<()> {
+    let Nv12Rect {
+        left,
+        top,
+        right,
+        bottom,
+    } = rect;
+    let width = width as usize;
+    let height = height as usize;
+    let pixels = width
+        .checked_mul(height)
+        .context("NV12 frame dimensions overflow")?;
+    if rgba.len() != pixels.checked_mul(4).context("RGBA frame size overflow")? {
+        bail!("RGBA frame length does not match its dimensions");
+    }
+    if output.len()
+        != pixels
+            .checked_add(pixels / 2)
+            .context("NV12 size overflows")?
+    {
+        bail!("NV12 output length does not match its dimensions");
+    }
+    if !left.is_multiple_of(2)
+        || !top.is_multiple_of(2)
+        || !right.is_multiple_of(2)
+        || !bottom.is_multiple_of(2)
+        || right > width
+        || bottom > height
+        || left >= right
+        || top >= bottom
+    {
+        bail!("invalid partial NV12 conversion rectangle");
+    }
+    // `yuv` walks stride-sized rows and therefore needs the padding after
+    // the final row to exist in the slice, even though it converts only
+    // `right - left` pixels. For a rectangle ending at the bottom edge
+    // that padding is outside the frame unless the slice starts at the
+    // left edge. Convert the preceding rows at their original width so
+    // tall damage strips only widen for their final two rows.
+    let top = if bottom == height && left != 0 && bottom - top > 2 {
+        pixels_to_nv12_rect_slice(
+            rgba,
+            width as u32,
+            height as u32,
+            format,
+            Nv12Rect {
+                left,
+                top,
+                right,
+                bottom: bottom - 2,
+            },
+            output,
+        )?;
+        bottom - 2
+    } else {
+        top
+    };
+    let left = if bottom == height { 0 } else { left };
+    let rect_width = right - left;
+    let rect_height = bottom - top;
+    let (luma, chroma) = output.split_at_mut(pixels);
+    let y_offset = top * width + left;
+    let y_len = rect_height * width;
+    let chroma_left = left / 2;
+    let chroma_top = top / 2;
+    let chroma_offset = chroma_top * width + chroma_left * 2;
+    let chroma_len = (rect_height / 2) * width;
+    let mut planar = yuv::YuvBiPlanarImageMut {
+        y_plane: yuv::BufferStoreMut::Borrowed(&mut luma[y_offset..y_offset + y_len]),
+        y_stride: width as u32,
+        uv_plane: yuv::BufferStoreMut::Borrowed(
+            &mut chroma[chroma_offset..chroma_offset + chroma_len],
+        ),
+        uv_stride: width as u32,
+        width: rect_width as u32,
+        height: rect_height as u32,
+    };
+    let stride = width * 4;
+    let input_offset = (top * width + left) * 4;
+    let input_len = rect_height * stride;
+    let input = &rgba[input_offset..input_offset + input_len];
+    let result = match format {
+        PixelFormat::Rgba => yuv::rgba_to_yuv_nv12(
+            &mut planar,
+            input,
+            stride as u32,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+        PixelFormat::Bgra => yuv::bgra_to_yuv_nv12(
+            &mut planar,
+            input,
+            stride as u32,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+    };
+    result.map_err(|error| {
+        anyhow::anyhow!("partial pixel input to NV12 conversion failed: {error}")
+    })?;
+    Ok(())
+}
+
+/// Converts only macroblocks marked dirty (`0`) in a row-major 16x16 constant
+/// map inside a persistent full-frame NV12 image. Fragmented or large damage
+/// falls back to the exact full-frame path; an empty damage set is a no-op.
+pub fn pixels_to_nv12_constant_mb_slice(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    constant_mb: &[u8],
+    output: &mut [u8],
+) -> Result<()> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        bail!("NV12 dimensions must be non-zero and even");
+    }
+    let mb_width = (width as usize).div_ceil(16);
+    let mb_height = (height as usize).div_ceil(16);
+    if constant_mb.len() != mb_width * mb_height {
+        bail!("constant macroblock map does not match NV12 dimensions");
+    }
+    let dirty = constant_mb.iter().filter(|value| **value == 0).count();
+    if dirty == 0 {
+        return Ok(());
+    }
+    if dirty * 10 >= constant_mb.len() * 3 {
+        return pixels_to_nv12_slice(rgba, width, height, format, output);
+    }
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for mb_y in 0..mb_height {
+        let mut x = 0;
+        while x < mb_width {
+            if constant_mb[mb_y * mb_width + x] != 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < mb_width && constant_mb[mb_y * mb_width + x] == 0 {
+                x += 1;
+            }
+            if let Some(rect) = rects
+                .iter_mut()
+                .find(|rect| rect.0 == start && rect.1 == x && rect.3 == mb_y)
+            {
+                rect.3 = mb_y + 1;
+            } else {
+                rects.push((start, x, mb_y, mb_y + 1));
+            }
+        }
+    }
+    for (x0, x1, y0, y1) in rects {
+        pixels_to_nv12_rect_slice(
+            rgba,
+            width,
+            height,
+            format,
+            Nv12Rect {
+                left: (x0 * 16).min(width_usize),
+                top: (y0 * 16).min(height_usize),
+                right: (x1 * 16).min(width_usize),
+                bottom: (y1 * 16).min(height_usize),
+            },
+            output,
+        )?;
+    }
+    Ok(())
+}
+
+/// The dirty-share threshold at which sparse persistent conversion plus a full
+/// NV12 copy is expected to beat converting every pixel again.
+pub fn sparse_constant_mb(constant_mb: &[u8]) -> bool {
+    let dirty = constant_mb.iter().filter(|value| **value == 0).count();
+    dirty * 10 < constant_mb.len() * 3
+}
+
 #[cfg(test)]
 fn convert_band(
     rgba: &[u8],
@@ -158,7 +355,11 @@ fn luma_of(pixel: &[u8], ri: usize, gi: usize, bi: usize) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelFormat, convert_band, pixels_to_nv12, rgba_to_nv12};
+    use super::{
+        PixelFormat, convert_band, pixels_to_nv12, pixels_to_nv12_constant_mb_slice, rgba_to_nv12,
+        sparse_constant_mb,
+    };
+    use proptest::prelude::*;
 
     /// The previous two-pass scalar conversion, kept as the bit-exact reference.
     fn reference(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
@@ -289,11 +490,308 @@ mod tests {
         }
     }
 
+    fn change_pixels(
+        frame: &mut [u8],
+        width: usize,
+        left: usize,
+        top: usize,
+        right: usize,
+        bottom: usize,
+    ) {
+        for y in top..bottom {
+            for x in left..right {
+                let offset = (y * width + x) * 4;
+                frame[offset] = frame[offset].wrapping_add(91);
+                frame[offset + 1] = frame[offset + 1].wrapping_add(47);
+                frame[offset + 2] = frame[offset + 2].wrapping_add(13);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_constant_conversion_matches_full_frames() {
+        let (width, height) = (64_usize, 128_usize);
+        let before = noise(width * height * 4);
+        let mut after = before.clone();
+        change_pixels(&mut after, width, 16, 16, 32, height);
+        let mut persistent = Vec::new();
+        pixels_to_nv12(
+            &before,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &mut persistent,
+        )
+        .unwrap();
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        let mut map = vec![1_u8; mb_width * mb_height];
+        for y in 1..mb_height {
+            map[y * mb_width + 1] = 0;
+        }
+        pixels_to_nv12_constant_mb_slice(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &map,
+            &mut persistent,
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        pixels_to_nv12(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(persistent, expected);
+    }
+
+    #[test]
+    fn sparse_constant_conversion_covers_partial_edge_macroblocks() {
+        let (width, height) = (34_usize, 18_usize);
+        let before = noise(width * height * 4);
+        let mut after = before.clone();
+        change_pixels(&mut after, width, 32, 16, 34, 18);
+        let mut persistent = Vec::new();
+        pixels_to_nv12(
+            &before,
+            width as u32,
+            height as u32,
+            PixelFormat::Bgra,
+            &mut persistent,
+        )
+        .unwrap();
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        let mut map = vec![1_u8; mb_width * mb_height];
+        map[mb_width + 2] = 0;
+        pixels_to_nv12_constant_mb_slice(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Bgra,
+            &map,
+            &mut persistent,
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        pixels_to_nv12(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Bgra,
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(persistent, expected);
+    }
+
+    #[test]
+    fn empty_constant_map_is_a_conversion_noop_and_dense_damage_uses_full_conversion() {
+        let (width, height) = (64_usize, 48_usize);
+        let before = noise(width * height * 4);
+        let mut after = before.clone();
+        change_pixels(&mut after, width, 0, 0, width, height);
+        let mut persistent = Vec::new();
+        pixels_to_nv12(
+            &before,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &mut persistent,
+        )
+        .unwrap();
+        let unchanged = persistent.clone();
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        let constant = vec![1_u8; mb_width * mb_height];
+        assert!(sparse_constant_mb(&constant));
+        pixels_to_nv12_constant_mb_slice(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &constant,
+            &mut persistent,
+        )
+        .unwrap();
+        assert_eq!(persistent, unchanged);
+
+        let dense = vec![0_u8; mb_width * mb_height];
+        assert!(!sparse_constant_mb(&dense));
+        pixels_to_nv12_constant_mb_slice(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &dense,
+            &mut persistent,
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        pixels_to_nv12(
+            &after,
+            width as u32,
+            height as u32,
+            PixelFormat::Rgba,
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(persistent, expected);
+    }
+
+    proptest! {
+        #[test]
+        fn constant_conversion_matches_full_frames_for_arbitrary_sparse_geometry(
+            width in (1_u32..=32).prop_map(|width| width * 2),
+            height in (1_u32..=32).prop_map(|height| height * 2),
+            blocks in proptest::collection::vec(any::<bool>(), 16),
+            bgra in any::<bool>(),
+        ) {
+            let (width_usize, height_usize) = (width as usize, height as usize);
+            let mb_width = width_usize.div_ceil(16);
+            let mb_height = height_usize.div_ceil(16);
+            let mb_len = mb_width * mb_height;
+            let map: Vec<u8> = blocks[..mb_len]
+                .iter()
+                .map(|constant| u8::from(*constant))
+                .collect();
+            let format = if bgra { PixelFormat::Bgra } else { PixelFormat::Rgba };
+            let before = noise(width_usize * height_usize * 4);
+            let mut after = before.clone();
+            for mb_y in 0..mb_height {
+                for mb_x in 0..mb_width {
+                    if map[mb_y * mb_width + mb_x] == 0 {
+                        change_pixels(
+                            &mut after,
+                            width_usize,
+                            (mb_x * 16).min(width_usize),
+                            (mb_y * 16).min(height_usize),
+                            ((mb_x + 1) * 16).min(width_usize),
+                            ((mb_y + 1) * 16).min(height_usize),
+                        );
+                    }
+                }
+            }
+            let mut persistent = Vec::new();
+            pixels_to_nv12(
+                &before,
+                width,
+                height,
+                format,
+                &mut persistent,
+            )
+            .unwrap();
+            pixels_to_nv12_constant_mb_slice(
+                &after,
+                width,
+                height,
+                format,
+                &map,
+                &mut persistent,
+            )
+            .unwrap();
+            let mut expected = Vec::new();
+            pixels_to_nv12(&after, width, height, format, &mut expected).unwrap();
+            prop_assert_eq!(persistent, expected);
+        }
+    }
+
     #[test]
     fn rejects_odd_or_mismatched_frames() {
         let mut output = Vec::new();
         assert!(rgba_to_nv12(&[0; 12], 3, 1, &mut output).is_err());
         assert!(rgba_to_nv12(&[0; 12], 2, 2, &mut output).is_err());
+        assert!(
+            pixels_to_nv12_constant_mb_slice(&[0; 12], 3, 1, PixelFormat::Rgba, &[1], &mut [0; 4],)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release benchmark_sparse_1080p -- --ignored --nocapture"]
+    fn benchmark_sparse_1080p() {
+        let (width, height) = (1_920_usize, 1_080_usize);
+        let before = noise(width * height * 4);
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        for tall_strips in [false, true] {
+            let mut after = before.clone();
+            let mut map = vec![1_u8; mb_width * mb_height];
+            if tall_strips {
+                // Separate scrolling columns reach the bottom edge. These must
+                // not each widen into an overlapping full-height conversion.
+                for column in 0..8 {
+                    let mb_x = column * 15 + 1;
+                    change_pixels(&mut after, width, mb_x * 16, 0, (mb_x + 2) * 16, height);
+                    for y in 0..mb_height {
+                        map[y * mb_width + mb_x..y * mb_width + mb_x + 2].fill(0);
+                    }
+                }
+            } else {
+                // A cursor/drag-sized damage patch.
+                change_pixels(&mut after, width, 800, 500, 864, 564);
+                for y in 31..=35 {
+                    for x in 50..=54 {
+                        map[y * mb_width + x] = 0;
+                    }
+                }
+            }
+            let mut scratch = Vec::new();
+            pixels_to_nv12(
+                &before,
+                width as u32,
+                height as u32,
+                PixelFormat::Bgra,
+                &mut scratch,
+            )
+            .unwrap();
+            let mut output = vec![0_u8; scratch.len()];
+            let iterations = 100;
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                pixels_to_nv12(
+                    &after,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &mut output,
+                )
+                .unwrap();
+                std::hint::black_box(&output);
+            }
+            let full_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
+            let expected = output.clone();
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                pixels_to_nv12_constant_mb_slice(
+                    &after,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &map,
+                    &mut scratch,
+                )
+                .unwrap();
+                output.copy_from_slice(&scratch);
+                std::hint::black_box(&output);
+            }
+            let sparse_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
+            assert_eq!(scratch, expected);
+            let workload = if tall_strips {
+                "eight scrolling columns"
+            } else {
+                "64x64 damage"
+            };
+            println!(
+                "1080p BGRA->NV12 {workload}: full {full_ms:.3} ms, sparse+copy {sparse_ms:.3} ms ({:.1}x less conversion-path time)",
+                full_ms / sparse_ms
+            );
+        }
     }
 
     #[test]
