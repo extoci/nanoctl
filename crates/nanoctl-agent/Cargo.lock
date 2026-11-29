@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "nanoctl-agent"
-version = "3.0.0-alpha.29"
+version = "3.0.0-alpha.30"
 dependencies = [
  "anstyle-query",
  "anyhow",

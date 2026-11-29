@@ -4,7 +4,7 @@ import { assertHostInfo, parseAgentMessage } from "../src";
 const host = {
   hostName: "desktop",
   platform: "linux",
-  version: "3.0.0-alpha.29",
+  version: "3.0.0-alpha.30",
   displays: [],
   remoteInput: false,
   capabilities: { displays: [] },
