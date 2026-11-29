@@ -574,6 +574,7 @@ impl FrameEncoder for ResilientX264 {
                         encoder.bitrate_kbps,
                         encoder.max_fps,
                         encoder.latency_mode,
+                        false,
                     )
                     .context("x264 failed and OpenH264 fallback is unavailable")?;
                     *self = Self::Fallback(Box::new(fallback));
@@ -598,6 +599,7 @@ impl FrameEncoder for ResilientX264 {
                         encoder.bitrate_kbps,
                         encoder.max_fps,
                         encoder.latency_mode,
+                        false,
                     )
                     .context("x264 failed and OpenH264 fallback is unavailable")?;
                     *self = Self::Fallback(Box::new(fallback));
@@ -624,6 +626,7 @@ impl FrameEncoder for ResilientX264 {
                             encoder.bitrate_kbps,
                             encoder.max_fps,
                             encoder.latency_mode,
+                            false,
                         )
                         .context("x264 failed and OpenH264 fallback is unavailable")?;
                         *self = Self::Fallback(Box::new(fallback));

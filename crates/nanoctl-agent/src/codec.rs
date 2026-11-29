@@ -106,6 +106,8 @@ pub struct NegotiatedCodec {
     /// The browser accepts H.264 High (profile_idc 100) for this payload, so hardware encoders
     /// can use CABAC and 8x8 transforms. Baseline output from software fallbacks still decodes.
     pub h264_high: bool,
+    /// The selected payload permits CABAC: H.264 Main (77) or High (100).
+    pub h264_cabac: bool,
 }
 
 /// Selects the sender codec from a browser offer. The browser lists payload types in its
@@ -189,14 +191,16 @@ fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
             continue;
         }
         let h264_high = codec == VideoCodec::H264 && offers_h264_high(parameters);
+        let h264_cabac = codec == VideoCodec::H264 && offers_h264_cabac(parameters);
         if let Some(existing) = offered
             .iter_mut()
             .find(|existing: &&mut NegotiatedCodec| existing.codec == codec)
         {
             // Prefer the browser's High payload over its Baseline ones for the same codec.
-            if h264_high && !existing.h264_high {
+            if (h264_cabac && !existing.h264_cabac) || (h264_high && !existing.h264_high) {
                 existing.offered_fmtp = parameters.to_owned();
-                existing.h264_high = true;
+                existing.h264_high = h264_high;
+                existing.h264_cabac = h264_cabac;
             }
             continue;
         }
@@ -204,6 +208,7 @@ fn offered_video_codecs(sdp: &str) -> Vec<NegotiatedCodec> {
             codec,
             offered_fmtp: parameters.to_owned(),
             h264_high,
+            h264_cabac,
         });
     }
     offered
@@ -215,6 +220,7 @@ impl NegotiatedCodec {
             codec: VideoCodec::H264,
             offered_fmtp: String::new(),
             h264_high: false,
+            h264_cabac: false,
         }
     }
 
@@ -235,8 +241,20 @@ fn fmtp_value<'a>(parameters: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn offers_h264_high(parameters: &str) -> bool {
-    fmtp_value(parameters, "profile-level-id")
-        .is_some_and(|value| value.len() == 6 && value[..2].eq_ignore_ascii_case("64"))
+    h264_profile_iop(parameters).is_some_and(|(profile, iop)| profile == 0x64 && iop & 0x80 == 0)
+}
+
+fn offers_h264_cabac(parameters: &str) -> bool {
+    h264_profile_iop(parameters)
+        .is_some_and(|(profile, iop)| matches!(profile, 0x4d | 0x64) && iop & 0x80 == 0)
+}
+
+fn h264_profile_iop(parameters: &str) -> Option<(u8, u8)> {
+    let value = fmtp_value(parameters, "profile-level-id")
+        .filter(|value| value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    let profile = u8::from_str_radix(&value[..2], 16).ok()?;
+    let iop = u8::from_str_radix(&value[2..4], 16).ok()?;
+    Some((profile, iop))
 }
 
 /// A missing parameter means the codec's default, which is the value nanoctl emits.
@@ -432,6 +450,7 @@ a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1
         let chosen = negotiate(offer, &[VideoCodec::H264], CodecPreference::Auto);
         assert_eq!(chosen.codec, VideoCodec::H264);
         assert!(chosen.h264_high);
+        assert!(chosen.h264_cabac);
         assert!(chosen.offered_fmtp.contains("640c1f"));
         assert!(chosen.offered_fmtp.contains("packetization-mode=1"));
         assert_eq!(chosen.h264_profile_level_id(), "640c34");
@@ -441,11 +460,37 @@ a=rtpmap:102 H264/90000\r\n\
 a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n";
         let baseline = negotiate(baseline_only, &[VideoCodec::H264], CodecPreference::Auto);
         assert!(!baseline.h264_high);
+        assert!(!baseline.h264_cabac);
         assert_eq!(baseline.h264_profile_level_id(), "42e034");
+
+        let main_only = "m=video 9 UDP/TLS/RTP/SAVPF 102 116\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\na=rtpmap:116 H264/90000\r\na=fmtp:116 packetization-mode=1;profile-level-id=4d001f\r\n";
+        let main = negotiate(main_only, &[VideoCodec::H264], CodecPreference::Auto);
+        assert!(!main.h264_high);
+        assert!(main.h264_cabac);
+        assert!(main.offered_fmtp.contains("4d001f"));
+        assert_eq!(main.h264_profile_level_id(), "4d0034");
+
+        let constrained_main = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id=4d801f\r\n";
+        let constrained = negotiate(constrained_main, &[VideoCodec::H264], CodecPreference::Auto);
+        assert!(!constrained.h264_high);
+        assert!(!constrained.h264_cabac);
         assert_eq!(
             NegotiatedCodec::default_h264().h264_profile_level_id(),
             "42e034"
         );
+    }
+
+    #[test]
+    fn malformed_h264_profiles_do_not_enable_cabac() {
+        for profile in ["4d0éx", "4d00zz", "6400zz", "4d001", "4d001ff"] {
+            let offer = format!(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id={profile}\r\n"
+            );
+            let chosen = negotiate(&offer, &[VideoCodec::H264], CodecPreference::Auto);
+            assert!(!chosen.h264_cabac, "{profile}");
+            assert!(!chosen.h264_high, "{profile}");
+            assert_eq!(chosen.h264_profile_level_id(), "42e034", "{profile}");
+        }
     }
 
     const CHROME_OFFER: &str = "v=0\r\n\

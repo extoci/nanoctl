@@ -1348,6 +1348,118 @@ describe("webcodecs video gating and teardown", () => {
     }
   });
 
+  test("clean H.264 profile switches reconfigure without resetting queued frames", async () => {
+    let now = 0;
+    installBrowserGlobals(() => now);
+    const queued: { type: string; timestamp: number }[] = [];
+    const presented: number[] = [];
+    const decoders: FakeVideoDecoderForProfileSwitch[] = [];
+    const configuredCodecs: string[] = [];
+    let resets = 0;
+    class FakeVideoDecoderForProfileSwitch {
+      constructor(private readonly init: { output: (frame: unknown) => void }) {
+        decoders.push(this);
+      }
+      get decodeQueueSize() {
+        return queued.length;
+      }
+      configure(config: { codec: string }) {
+        configuredCodecs.push(config.codec);
+      }
+      reset() {
+        resets += 1;
+        queued.length = 0;
+      }
+      decode(chunk: { init: { type: string; timestamp: number } }) {
+        queued.push(chunk.init);
+      }
+      drain() {
+        for (const chunk of queued.splice(0)) {
+          this.init.output({
+            timestamp: chunk.timestamp,
+            displayWidth: 64,
+            displayHeight: 64,
+            close() {},
+          });
+        }
+      }
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream({
+        write(frame: { timestamp: number }) {
+          presented.push(frame.timestamp);
+        },
+      });
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoderForProfileSwitch);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    const attached = attachDataChannelVideo(
+      channel as unknown as RTCDataChannel,
+      null,
+      video as unknown as HTMLVideoElement,
+    );
+    const keyframe = (seq: number, profile: number) => {
+      const au = [
+        0,
+        0,
+        0,
+        1,
+        0x67,
+        profile,
+        0x00,
+        0x1f,
+        0x00,
+        0x00,
+        0,
+        0,
+        0,
+        1,
+        0x68,
+        0xee,
+        0x3c,
+        0x80,
+        0,
+        0,
+        0,
+        1,
+        0x65,
+        0x88,
+      ];
+      const bytes = new Uint8Array(5 + au.length);
+      bytes[0] = seq;
+      bytes[4] = 1;
+      bytes.set(au, 5);
+      return bytes.buffer;
+    };
+    channel.onmessage?.({ data: keyframe(0, 0x42) } as MessageEvent);
+    expect(decoders[0]!.decodeQueueSize).toBe(1);
+    const firstTimestamp = queued[0]!.timestamp;
+    now = 16;
+    channel.onmessage?.({ data: keyframe(1, 0x4d) } as MessageEvent);
+    expect(decoders[0]!.decodeQueueSize).toBe(2);
+    expect(queued.map((chunk) => chunk.type)).toEqual(["key", "key"]);
+    const expectedTimestamps = queued.map((chunk) => chunk.timestamp);
+    expect(expectedTimestamps[0]).toBe(firstTimestamp);
+    expect(expectedTimestamps[1]).toBeGreaterThan(firstTimestamp);
+    decoders[0]!.drain();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(presented).toEqual(expectedTimestamps);
+    expect(decoders[0]!.decodeQueueSize).toBe(0);
+    expect(configuredCodecs).toEqual(["avc1.42001f", "avc1.4d001f"]);
+    expect(resets).toBe(0);
+    attached?.drop();
+  });
+
   test("data-channel stats expose wire bytes, decode shape, and loss counters", () => {
     installBrowserGlobals(() => 0);
     let output: ((frame: unknown) => void) | null = null;

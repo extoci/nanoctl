@@ -358,7 +358,11 @@ pub async fn run(seconds: u64) -> Result<Value> {
             latency_mode: LatencyMode::Balanced,
             encoder_preference: EncoderPreference::Software,
             codec: crate::codec::VideoCodec::H264,
-            h264_high: false,
+            // Browser H.264 offers generally include High profile. The harness can
+            // emulate that negotiation explicitly without making low-profile smoke
+            // results incomparable.
+            h264_high: std::env::var_os("NANOCTL_BENCH_H264_HIGH").is_some(),
+            h264_cabac: std::env::var_os("NANOCTL_BENCH_H264_HIGH").is_some(),
         },
     );
     tokio::time::sleep(Duration::from_secs(5)).await;

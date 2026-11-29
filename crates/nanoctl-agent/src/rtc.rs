@@ -33,7 +33,7 @@ use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
 use webrtc::rtp::extension::abs_send_time_extension::unix2ntp;
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpHeaderExtensionCapability, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
@@ -234,6 +234,8 @@ pub struct HostPeer {
     video_codec: VideoCodec,
     #[cfg(feature = "media")]
     h264_high: bool,
+    #[cfg(feature = "media")]
+    h264_cabac: bool,
 }
 
 /// Viewer-created unreliable data channel carrying raw compressed access units
@@ -786,6 +788,46 @@ impl HostPeer {
         tracing::info!(codec = negotiated.codec.id(), "negotiated video codec");
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
+        if negotiated.codec == VideoCodec::H264 {
+            // webrtc-rs otherwise falls back to its stock Constrained Baseline codec even
+            // when the browser offered the Main/High payload nanoctl selected above.
+            // Registering the exact selected profile keeps the SDP answer and the direct
+            // bitstream profile in agreement instead of silently negotiating Baseline.
+            media_engine.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line: format!(
+                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
+                            negotiated.h264_profile_level_id()
+                        ),
+                        rtcp_feedback: vec![
+                            RTCPFeedback {
+                                typ: "goog-remb".to_owned(),
+                                parameter: String::new(),
+                            },
+                            RTCPFeedback {
+                                typ: "ccm".to_owned(),
+                                parameter: "fir".to_owned(),
+                            },
+                            RTCPFeedback {
+                                typ: "nack".to_owned(),
+                                parameter: String::new(),
+                            },
+                            RTCPFeedback {
+                                typ: "nack".to_owned(),
+                                parameter: "pli".to_owned(),
+                            },
+                        ],
+                    },
+                    payload_type: 97,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )?;
+        }
         media_engine.register_header_extension(
             RTCRtpHeaderExtensionCapability {
                 uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".to_owned(),
@@ -1519,6 +1561,8 @@ impl HostPeer {
             video_codec: negotiated.codec,
             #[cfg(feature = "media")]
             h264_high: negotiated.h264_high,
+            #[cfg(feature = "media")]
+            h264_cabac: negotiated.h264_cabac,
         })
     }
 
@@ -1726,6 +1770,11 @@ impl HostPeer {
     #[cfg(feature = "media")]
     pub fn h264_high(&self) -> bool {
         self.h264_high
+    }
+
+    #[cfg(feature = "media")]
+    pub fn h264_cabac(&self) -> bool {
+        self.h264_cabac
     }
 
     #[cfg(feature = "media")]
@@ -2624,6 +2673,24 @@ mod tests {
     async fn production_host_peer_connects_to_a_real_controller_peer() {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line:
+                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"
+                                .to_owned(),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: 116,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )
+            .unwrap();
         let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
         let controller = Arc::new(
             APIBuilder::new()
@@ -2689,6 +2756,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut answer_applied = false;
+        let mut answer_sdp = None;
         let mut first_signal = true;
         while Instant::now() < deadline
             && (controller.connection_state() != RTCPeerConnectionState::Connected
@@ -2712,6 +2780,7 @@ mod tests {
                 Some("answer") => {
                     assert!(signal.sequence > 0);
                     let sdp = envelope["payload"]["sdp"].as_str().unwrap().to_owned();
+                    answer_sdp = Some(sdp.clone());
                     controller
                         .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
                         .await
@@ -2740,6 +2809,11 @@ mod tests {
         }
 
         assert!(answer_applied, "host did not publish its SDP answer");
+        let answer_sdp = answer_sdp.expect("answer sdp was captured");
+        assert!(
+            answer_sdp.contains("a=fmtp:116") && answer_sdp.contains("4d00"),
+            "host answer must keep the offered Main H.264 payload: {answer_sdp}"
+        );
         assert_eq!(
             controller.connection_state(),
             RTCPeerConnectionState::Connected
