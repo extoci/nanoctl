@@ -125,6 +125,7 @@ pub struct MacOsEncoder {
     clock: PresentationClock,
     restart_session: bool,
     keyframe: KeyframeRecovery,
+    surface_valid: bool,
 }
 
 impl MacOsEncoder {
@@ -152,6 +153,7 @@ impl MacOsEncoder {
             clock: PresentationClock::new(Instant::now()),
             restart_session: true,
             keyframe: KeyframeRecovery::default(),
+            surface_valid: false,
         };
         encoder.recreate_session(dimensions)?;
         Ok(encoder)
@@ -176,6 +178,7 @@ impl MacOsEncoder {
             );
         }
         self.dimensions = (width, height);
+        self.surface_valid = false;
         self.keyframe.session_restarted();
         self.restart_session = false;
         Ok(())
@@ -185,6 +188,7 @@ impl MacOsEncoder {
         &mut self,
         image: &crate::media::RgbaFrame<'_>,
         format: PixelFormat,
+        constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         let dimensions = image.dimensions();
         if dimensions.0 == 0
@@ -201,7 +205,9 @@ impl MacOsEncoder {
             .surface
             .clone()
             .context("VideoToolbox surface is unavailable")?;
-        copy_pixels_to_bgra_surface(image, format, &surface)?;
+        let sparse = constant_mb.filter(|map| self.surface_valid && sparse_constant_mb(map));
+        copy_pixels_to_bgra_surface(image, format, &surface, sparse)?;
+        self.surface_valid = true;
         let force_keyframe = self.keyframe.pending;
         let presentation_time = self.clock.timestamp(Instant::now());
         let encoded = match self
@@ -258,7 +264,7 @@ impl FrameEncoder for MacOsEncoder {
     }
 
     fn encode(&mut self, image: &crate::media::RgbaFrame<'_>) -> Result<EncodedFrame> {
-        self.encode_pixels(image, PixelFormat::Rgba)
+        self.encode_pixels(image, PixelFormat::Rgba, None)
     }
 
     fn encode_format(
@@ -266,7 +272,16 @@ impl FrameEncoder for MacOsEncoder {
         image: &crate::media::RgbaFrame<'_>,
         format: PixelFormat,
     ) -> Result<EncodedFrame> {
-        self.encode_pixels(image, format)
+        self.encode_pixels(image, format, None)
+    }
+
+    fn encode_format_with_constant_mb(
+        &mut self,
+        image: &crate::media::RgbaFrame<'_>,
+        format: PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        self.encode_pixels(image, format, constant_mb)
     }
 }
 
@@ -820,12 +835,58 @@ fn access_unit_has_irap(codec: VideoCodec, access_unit: &[u8], nal_length_size: 
     false
 }
 
+fn sparse_constant_mb(constant_mb: &[u8]) -> bool {
+    let dirty = constant_mb.iter().filter(|value| **value == 0).count();
+    dirty * 10 < constant_mb.len() * 3
+}
+
+fn copy_pixel_run(source: &[u8], destination: &mut [u8], format: PixelFormat) {
+    if format == PixelFormat::Bgra {
+        destination.copy_from_slice(source);
+    } else {
+        for (source, destination) in source.chunks_exact(4).zip(destination.chunks_exact_mut(4)) {
+            destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CopyRect {
+    left: usize,
+    right: usize,
+    top: usize,
+    bottom: usize,
+}
+
+fn copy_surface_rect(
+    image: &xcap::image::ImageBuffer<xcap::image::Rgba<u8>, impl std::ops::Deref<Target = [u8]>>,
+    format: PixelFormat,
+    destination: &mut [u8],
+    bytes_per_row: usize,
+    rect: CopyRect,
+) {
+    let width = image.width() as usize;
+    let run_bytes = (rect.right - rect.left) * 4;
+    for y in rect.top..rect.bottom {
+        let source_start = (y * width + rect.left) * 4;
+        let destination_start = y * bytes_per_row + rect.left * 4;
+        copy_pixel_run(
+            &image.as_raw()[source_start..source_start + run_bytes],
+            &mut destination[destination_start..destination_start + run_bytes],
+            format,
+        );
+    }
+}
+
 fn copy_pixels_to_bgra_surface(
     image: &xcap::image::ImageBuffer<xcap::image::Rgba<u8>, impl std::ops::Deref<Target = [u8]>>,
     format: PixelFormat,
     surface: &IOSurface,
+    constant_mb: Option<&[u8]>,
 ) -> Result<()> {
-    let width_bytes = image.width() as usize * 4;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let width_bytes = width * 4;
     let mut guard = surface
         .lock_read_write()
         .map_err(|status| anyhow::anyhow!("IOSurface lock failed: {status}"))?;
@@ -834,22 +895,68 @@ fn copy_pixels_to_bgra_surface(
         bail!("IOSurface row is smaller than the captured image");
     }
     let destination = guard.as_slice_mut().context("IOSurface is not writable")?;
-    for (source_row, destination_row) in image
-        .as_raw()
-        .chunks_exact(width_bytes)
-        .zip(destination.chunks_exact_mut(bytes_per_row))
-    {
-        let destination_row = &mut destination_row[..width_bytes];
-        if format == PixelFormat::Bgra {
-            destination_row.copy_from_slice(source_row);
-        } else {
-            for (source, destination) in source_row
-                .chunks_exact(4)
-                .zip(destination_row.chunks_exact_mut(4))
+    let Some(constant_mb) = constant_mb else {
+        copy_surface_rect(
+            image,
+            format,
+            destination,
+            bytes_per_row,
+            CopyRect {
+                left: 0,
+                right: width,
+                top: 0,
+                bottom: height,
+            },
+        );
+        return Ok(());
+    };
+    let mb_width = width.div_ceil(16);
+    let mb_height = height.div_ceil(16);
+    if constant_mb.len() != mb_width * mb_height {
+        bail!("constant macroblock map does not match VideoToolbox dimensions");
+    }
+    // Merge vertically adjacent runs with the same horizontal extent. This is
+    // the common cursor/text-caret shape and avoids hundreds of tiny row copies.
+    let mut rects: Vec<CopyRect> = Vec::new();
+    for mb_y in 0..mb_height {
+        let mut x = 0;
+        while x < mb_width {
+            if constant_mb[mb_y * mb_width + x] != 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < mb_width && constant_mb[mb_y * mb_width + x] == 0 {
+                x += 1;
+            }
+            if let Some(rect) = rects
+                .iter_mut()
+                .find(|rect| rect.left == start && rect.right == x && rect.bottom == mb_y)
             {
-                destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+                rect.bottom = mb_y + 1;
+            } else {
+                rects.push(CopyRect {
+                    left: start,
+                    right: x,
+                    top: mb_y,
+                    bottom: mb_y + 1,
+                });
             }
         }
+    }
+    for rect in rects {
+        copy_surface_rect(
+            image,
+            format,
+            destination,
+            bytes_per_row,
+            CopyRect {
+                left: (rect.left * 16).min(width),
+                right: (rect.right * 16).min(width),
+                top: (rect.top * 16).min(height),
+                bottom: (rect.bottom * 16).min(height),
+            },
+        );
     }
     Ok(())
 }
@@ -986,6 +1093,75 @@ mod tests {
             4
         ));
     }
+    fn surface_pixel(surface: &IOSurface, x: usize, y: usize) -> [u8; 4] {
+        let guard = surface.lock_read_only().unwrap();
+        let start = y * guard.bytes_per_row() + x * 4;
+        guard.as_slice()[start..start + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn sparse_surface_copy_updates_dirty_macroblocks_and_preserves_constant_pixels() {
+        let (width, height) = (48_usize, 32_usize);
+        let mut before = vec![0_u8; width * height * 4];
+        for (index, byte) in before.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let mut after = before.clone();
+        // Inside macroblock (1, 1): must be copied.
+        let inside = (20 * width + 20) * 4;
+        after[inside..inside + 4].copy_from_slice(&[10, 20, 30, 255]);
+        // Inside macroblock (0, 0), which the map marks constant: must not be copied.
+        let outside = 0;
+        after[outside..outside + 4].copy_from_slice(&[99, 88, 77, 255]);
+        let surface = IOSurface::create(width, height, BGRA, 4).unwrap();
+        let before_image =
+            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, before.clone())
+                .unwrap();
+        copy_pixels_to_bgra_surface(&before_image, PixelFormat::Bgra, &surface, None).unwrap();
+        let after_image =
+            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, after).unwrap();
+        let mut map = vec![1_u8; width.div_ceil(16) * height.div_ceil(16)];
+        map[width.div_ceil(16) + 1] = 0;
+        copy_pixels_to_bgra_surface(&after_image, PixelFormat::Bgra, &surface, Some(&map)).unwrap();
+        assert_eq!(surface_pixel(&surface, 20, 20), [10, 20, 30, 255]);
+        assert_eq!(surface_pixel(&surface, 0, 0), before[0..4]);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release macos_encoder::tests::surface_copy_benchmark -- --ignored --nocapture"]
+    fn surface_copy_benchmark() {
+        let (width, height) = (1920_usize, 1080_usize);
+        let mut pixels = vec![0_u8; width * height * 4];
+        for (index, byte) in pixels.iter_mut().enumerate() {
+            *byte = (index.wrapping_mul(31) % 251) as u8;
+        }
+        let image =
+            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, pixels).unwrap();
+        let surface = IOSurface::create(width, height, BGRA, 4).unwrap();
+        let iterations = 100;
+        let full_started = Instant::now();
+        for _ in 0..iterations {
+            copy_pixels_to_bgra_surface(&image, PixelFormat::Bgra, &surface, None).unwrap();
+        }
+        let full = full_started.elapsed();
+        let mb_width = width.div_ceil(16);
+        let mb_height = height.div_ceil(16);
+        let mut map = vec![1_u8; mb_width * mb_height];
+        // One cursor-sized macroblock, similar to the dominant desktop-update case.
+        map[mb_width + 1] = 0;
+        let sparse_started = Instant::now();
+        for _ in 0..iterations {
+            copy_pixels_to_bgra_surface(&image, PixelFormat::Bgra, &surface, Some(&map)).unwrap();
+        }
+        let sparse = sparse_started.elapsed();
+        eprintln!(
+            "1080p IOSurface upload: full {:.3}ms/frame, sparse {:.3}ms/frame ({:.1}x less)",
+            full.as_secs_f64() * 1e3 / iterations as f64,
+            sparse.as_secs_f64() * 1e3 / iterations as f64,
+            full.as_secs_f64() / sparse.as_secs_f64()
+        );
+    }
+
     /// Generates production-encoder benchmark streams when NANOCTL_VT_BENCH_DIR is set.
     /// Ignored by default: run explicitly on Apple Silicon, then decode the streams with
     /// ffmpeg's videotoolbox hwaccel and compare them with the raw BGRA references.

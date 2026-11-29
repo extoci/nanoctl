@@ -13,6 +13,7 @@ capture = [
   "dep:block2",
   "dep:dispatch2",
   "dep:objc2",
+  "dep:objc2-core-foundation",
   "dep:objc2-core-graphics",
   "dep:objc2-core-media",
   "dep:objc2-core-video",
@@ -109,6 +110,10 @@ apple-cf = { version = "0.9.3", optional = true }
 block2 = { version = "0.6.2", optional = true }
 dispatch2 = { version = "0.3.1", optional = true }
 objc2 = { version = "0.6.4", optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "CFCGTypes",
+  "objc2",
+], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
   "CGDirectDisplay",
 ], optional = true }

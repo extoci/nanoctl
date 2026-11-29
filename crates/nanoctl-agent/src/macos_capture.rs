@@ -1,6 +1,6 @@
 //! ScreenCaptureKit display capture into the encoder's latest-frame slot.
 
-use super::{LatestFrame, PixelFormat};
+use super::{DirtyRect, LatestFrame, PixelFormat};
 use anyhow::{Context, Result, ensure};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -10,6 +10,7 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
     sel,
 };
+use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
@@ -19,11 +20,12 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{
-    NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString,
+    NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSValue,
 };
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus, SCStreamOutput,
+    SCStreamOutputType,
 };
 use std::{
     ptr::NonNull,
@@ -49,10 +51,11 @@ define_class!(
             if kind == SCStreamOutputType::Screen
                 && let Some(latest) = self.ivars().upgrade()
                 && !latest.stopped.load(Ordering::Acquire)
-                && let Some(frame) = copy_frame(sample)
+                && let Some((frame, dirty_rects)) = copy_frame(sample)
                 && !latest.stopped.load(Ordering::Acquire)
             {
-                latest.replace_hint(frame, PixelFormat::Bgra, None, 0, None);
+                let backend_changed = dirty_rects.as_ref().map(|rects| !rects.is_empty());
+                latest.replace_hint(frame, PixelFormat::Bgra, backend_changed, 0, dirty_rects);
             }
         }
     }
@@ -70,7 +73,9 @@ define_class!(
     }
 );
 
-fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+fn frame_attachments(
+    sample: &CMSampleBuffer,
+) -> Option<Retained<NSDictionary<NSString, AnyObject>>> {
     // ScreenCaptureKit attaches one CFDictionary to the sample. CFArray and
     // CFDictionary are toll-free bridged to NSArray and NSDictionary.
     unsafe {
@@ -80,15 +85,98 @@ fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
         if array.count() == 0 {
             return None;
         }
-        let status = array
-            .objectAtIndex(0)
-            .objectForKey(SCStreamFrameInfoStatus)?;
-        let status = status.downcast::<NSNumber>().ok()?;
-        Some(SCFrameStatus(status.integerValue()))
+        Some(array.objectAtIndex(0))
     }
 }
 
-fn copy_frame(sample: &CMSampleBuffer) -> Option<xcap::Frame> {
+fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    // SAFETY: this is a process-lifetime framework constant.
+    let status = frame_attachments(sample)?.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
+    let status = status.downcast::<NSNumber>().ok()?;
+    Some(SCFrameStatus(status.integerValue()))
+}
+
+fn number_rect_component(dictionary: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<f64> {
+    let key = NSString::from_str(key);
+    dictionary
+        .objectForKey(&key)?
+        .downcast::<NSNumber>()
+        .ok()
+        .map(|number| number.as_f64())
+}
+
+fn rect_from_dictionary(dictionary: &NSDictionary<NSString, AnyObject>) -> Option<CGRect> {
+    let x = number_rect_component(dictionary, "X")?;
+    let y = number_rect_component(dictionary, "Y")?;
+    let width = number_rect_component(dictionary, "Width")?;
+    let height = number_rect_component(dictionary, "Height")?;
+    Some(CGRect::new(
+        objc2_core_foundation::CGPoint::new(x, y),
+        objc2_core_foundation::CGSize::new(width, height),
+    ))
+}
+
+fn clip_dirty_rect(rect: CGRect, width: u32, height: u32) -> Option<DirtyRect> {
+    if !rect.origin.x.is_finite()
+        || !rect.origin.y.is_finite()
+        || !rect.size.width.is_finite()
+        || !rect.size.height.is_finite()
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+    {
+        return None;
+    }
+    let left = rect.origin.x.floor().clamp(0.0, f64::from(width)) as u32;
+    let top = rect.origin.y.floor().clamp(0.0, f64::from(height)) as u32;
+    let right = (rect.origin.x + rect.size.width)
+        .ceil()
+        .clamp(0.0, f64::from(width)) as u32;
+    let bottom = (rect.origin.y + rect.size.height)
+        .ceil()
+        .clamp(0.0, f64::from(height)) as u32;
+    (right > left && bottom > top).then_some(DirtyRect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn dirty_rects(sample: &CMSampleBuffer, width: u32, height: u32) -> Option<Vec<DirtyRect>> {
+    // SAFETY: this is a process-lifetime framework constant.
+    let object = frame_attachments(sample)?.objectForKey(unsafe { SCStreamFrameInfoDirtyRects })?;
+    let values = object.downcast::<NSArray<AnyObject>>().ok()?;
+    let mut rects = Vec::with_capacity(values.count());
+    for index in 0..values.count() {
+        let object = values.objectAtIndex(index);
+        let rect = match object.downcast::<NSValue>() {
+            Ok(value) => {
+                if !value.contains_encoding::<CGRect>() {
+                    return None;
+                }
+                // SAFETY: the encoding check above proves this NSValue carries a CGRect.
+                unsafe { value.get::<CGRect>() }
+            }
+            Err(object) => {
+                let Ok(dictionary) = object.downcast::<NSDictionary>() else {
+                    return None;
+                };
+                // NSDictionary's key/value types are compile-time only; the rectangle
+                // representation uses string keys and number values as parsed below.
+                let dictionary = unsafe {
+                    Retained::cast_unchecked::<NSDictionary<NSString, AnyObject>>(dictionary)
+                };
+                rect_from_dictionary(&dictionary)?
+            }
+        };
+        if let Some(rect) = clip_dirty_rect(rect, width, height) {
+            rects.push(rect);
+        }
+    }
+    Some(rects)
+}
+
+fn copy_frame(sample: &CMSampleBuffer) -> Option<(xcap::Frame, Option<Vec<DirtyRect>>)> {
     if !matches!(
         frame_status(sample)?,
         SCFrameStatus::Complete | SCFrameStatus::Started
@@ -118,7 +206,17 @@ fn copy_frame(sample: &CMSampleBuffer) -> Option<xcap::Frame> {
             )
         })();
         CVPixelBufferUnlockBaseAddress(&pixels, access);
-        frame
+        frame.map(|frame| {
+            let dirty = dirty_rects(sample, frame.width, frame.height).unwrap_or_else(|| {
+                vec![DirtyRect {
+                    left: 0,
+                    top: 0,
+                    right: frame.width,
+                    bottom: frame.height,
+                }]
+            });
+            (frame, Some(dirty))
+        })
     }
 }
 
@@ -319,7 +417,7 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::copy_bgra;
+    use super::{CGRect, copy_bgra};
 
     fn convert(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<xcap::Frame> {
         unsafe { copy_bgra(width, height, stride, pixels.as_ptr(), pixels.len()) }
@@ -338,5 +436,27 @@ mod tests {
     fn rejects_incomplete_pixel_buffers() {
         assert!(convert(1, 2, 4, &[0; 7]).is_none());
         assert!(convert(1, 2, 3, &[0; 8]).is_none());
+    }
+
+    #[test]
+    fn clips_fractional_and_empty_dirty_rects() {
+        let rect = CGRect::new(
+            objc2_core_foundation::CGPoint::new(-1.2, 15.1),
+            objc2_core_foundation::CGSize::new(20.4, 0.0),
+        );
+        assert_eq!(super::clip_dirty_rect(rect, 64, 32), None);
+        let rect = CGRect::new(
+            objc2_core_foundation::CGPoint::new(-1.2, 15.1),
+            objc2_core_foundation::CGSize::new(20.4, 9.8),
+        );
+        assert_eq!(
+            super::clip_dirty_rect(rect, 64, 32),
+            Some(super::DirtyRect {
+                left: 0,
+                top: 15,
+                right: 20,
+                bottom: 25,
+            })
+        );
     }
 }
