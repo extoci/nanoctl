@@ -11,7 +11,9 @@ use interceptor::registry::Registry;
 use serde::{Deserialize, Serialize};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MediaEngine};
+use webrtc::api::media_engine::{
+    MIME_TYPE_AV1, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MediaEngine,
+};
 use webrtc::api::setting_engine::SettingEngine;
 #[cfg(feature = "media")]
 use webrtc::data_channel::RTCDataChannel;
@@ -79,6 +81,131 @@ const MAX_ICE_GENERATION: u64 = 1_000_000;
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 #[cfg(any(feature = "media", test))]
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
+
+fn negotiated_video_fmtp(negotiated: &crate::codec::NegotiatedCodec) -> String {
+    match negotiated.codec {
+        VideoCodec::H264 => format!(
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
+            negotiated.h264_profile_level_id()
+        ),
+        VideoCodec::Hevc | VideoCodec::Av1 => negotiated.offered_fmtp.clone(),
+    }
+}
+
+/// Registers exactly the video profile nanoctl is willing to send. Registering every
+/// H.264 profile lets webrtc-rs discard partial High/Main matches in favor of an exact
+/// Baseline match, producing a Baseline-only answer while codec.rs believed CABAC was
+/// legal. With one exact video capability the answer payload is unambiguous.
+fn media_engine_for_negotiated(negotiated: &crate::codec::NegotiatedCodec) -> Result<MediaEngine> {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48_000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                rtcp_feedback: vec![],
+            },
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    let feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+    let mime_type = match negotiated.codec {
+        VideoCodec::H264 => MIME_TYPE_H264,
+        VideoCodec::Hevc => MIME_TYPE_HEVC,
+        VideoCodec::Av1 => MIME_TYPE_AV1,
+    };
+    media_engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: mime_type.to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line: negotiated_video_fmtp(negotiated),
+                rtcp_feedback: feedback,
+            },
+            payload_type: negotiated.payload_type,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+    Ok(media_engine)
+}
+
+fn video_payload_attribute(line: &str) -> Option<&str> {
+    for prefix in ["a=rtpmap:", "a=fmtp:", "a=rtcp-fb:"] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.split_whitespace().next();
+        }
+    }
+    None
+}
+
+/// Narrows the first offered video m-section to the exact payload codec.rs selected.
+/// webrtc-rs intentionally ignores H.264's level byte when matching fmtp, so an offer
+/// containing High 4.0/4.1/4.2/5.1 otherwise produces several answer payloads even
+/// though only one encoder configuration exists. The original offer remains the
+/// controller-facing description; this filtered copy only constrains local answer
+/// generation.
+fn offer_with_only_negotiated_video_payload(
+    offer_sdp: &str,
+    negotiated: &crate::codec::NegotiatedCodec,
+) -> String {
+    let payload = negotiated.payload_type.to_string();
+    let mut filtered = Vec::new();
+    let mut in_video = false;
+    let mut filtered_video = false;
+    for line in offer_sdp.lines() {
+        if line.starts_with("m=") {
+            if !filtered_video && line.starts_with("m=video ") {
+                let mut parts = line.split_whitespace();
+                let (Some(media), Some(port), Some(protocol)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return offer_sdp.to_owned();
+                };
+                filtered.push(format!("{media} {port} {protocol} {payload}"));
+                in_video = true;
+                filtered_video = true;
+                continue;
+            }
+            in_video = false;
+        }
+        if in_video
+            && video_payload_attribute(line).is_some_and(|attribute_payload| {
+                attribute_payload != "*" && attribute_payload != payload
+            })
+        {
+            continue;
+        }
+        filtered.push(line.to_owned());
+    }
+    let mut sdp = filtered.join("\r\n");
+
+    sdp.push_str("\r\n");
+
+    sdp
+}
 
 #[cfg(any(feature = "media", test))]
 #[derive(Clone)]
@@ -231,11 +358,7 @@ pub struct HostPeer {
     #[cfg(feature = "media")]
     video_data_channel: Arc<DataChannelVideo>,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
-    video_codec: VideoCodec,
-    #[cfg(feature = "media")]
-    h264_high: bool,
-    #[cfg(feature = "media")]
-    h264_cabac: bool,
+    negotiated: crate::codec::NegotiatedCodec,
 }
 
 /// Viewer-created unreliable data channel carrying raw compressed access units
@@ -786,48 +909,7 @@ impl HostPeer {
             crate::codec::host_preference(),
         );
         tracing::info!(codec = negotiated.codec.id(), "negotiated video codec");
-        let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs()?;
-        if negotiated.codec == VideoCodec::H264 {
-            // webrtc-rs otherwise falls back to its stock Constrained Baseline codec even
-            // when the browser offered the Main/High payload nanoctl selected above.
-            // Registering the exact selected profile keeps the SDP answer and the direct
-            // bitstream profile in agreement instead of silently negotiating Baseline.
-            media_engine.register_codec(
-                RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
-                        mime_type: MIME_TYPE_H264.to_owned(),
-                        clock_rate: 90_000,
-                        channels: 0,
-                        sdp_fmtp_line: format!(
-                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
-                            negotiated.h264_profile_level_id()
-                        ),
-                        rtcp_feedback: vec![
-                            RTCPFeedback {
-                                typ: "goog-remb".to_owned(),
-                                parameter: String::new(),
-                            },
-                            RTCPFeedback {
-                                typ: "ccm".to_owned(),
-                                parameter: "fir".to_owned(),
-                            },
-                            RTCPFeedback {
-                                typ: "nack".to_owned(),
-                                parameter: String::new(),
-                            },
-                            RTCPFeedback {
-                                typ: "nack".to_owned(),
-                                parameter: "pli".to_owned(),
-                            },
-                        ],
-                    },
-                    payload_type: 97,
-                    ..Default::default()
-                },
-                RTPCodecType::Video,
-            )?;
-        }
+        let mut media_engine = media_engine_for_negotiated(&negotiated)?;
         media_engine.register_header_extension(
             RTCRtpHeaderExtensionCapability {
                 uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".to_owned(),
@@ -1279,13 +1361,7 @@ impl HostPeer {
                 .to_owned(),
                 clock_rate: 90_000,
                 channels: 0,
-                sdp_fmtp_line: match negotiated.codec {
-                    VideoCodec::H264 => format!(
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={}",
-                        negotiated.h264_profile_level_id()
-                    ),
-                    VideoCodec::Hevc | VideoCodec::Av1 => negotiated.offered_fmtp.clone(),
-                },
+                sdp_fmtp_line: negotiated_video_fmtp(&negotiated),
                 rtcp_feedback: vec![
                     RTCPFeedback {
                         typ: "nack".to_owned(),
@@ -1504,7 +1580,8 @@ impl HostPeer {
         });
 
         let _publication_guard = publication_lock.lock().await;
-        peer.set_remote_description(RTCSessionDescription::offer(offer)?)
+        let answerer_offer = offer_with_only_negotiated_video_payload(&offer, &negotiated);
+        peer.set_remote_description(RTCSessionDescription::offer(answerer_offer)?)
             .await?;
         let answer = peer.create_answer(None).await?;
         peer.set_local_description(answer).await?;
@@ -1512,6 +1589,24 @@ impl HostPeer {
             .local_description()
             .await
             .context("WebRTC answer was not created")?;
+        let accepted = crate::codec::accepted_negotiation(&local.sdp, &negotiated)?;
+        if accepted.codec != negotiated.codec
+            || accepted.payload_type != negotiated.payload_type
+            || (accepted.codec == VideoCodec::H264
+                && !accepted.h264_profile_level_id()[..4]
+                    .eq_ignore_ascii_case(&negotiated.h264_profile_level_id()[..4]))
+        {
+            anyhow::bail!(
+                "WebRTC answer changed the configured video payload or profile: expected {negotiated:?}, accepted {accepted:?}"
+            );
+        }
+        let negotiated = accepted;
+        tracing::info!(
+            codec = negotiated.codec.id(),
+            h264_profile = ?negotiated.h264_profile,
+            h264_cabac_allowed = negotiated.h264_profile.allows_cabac(),
+            "accepted video codec payload"
+        );
         remember_ice_ufrag(&ice_ufrag_generations, &local.sdp, initial_generation).await;
         let envelope = serialize_with_generation(
             &session_id,
@@ -1558,11 +1653,7 @@ impl HostPeer {
             video,
             #[cfg(feature = "media")]
             video_data_channel,
-            video_codec: negotiated.codec,
-            #[cfg(feature = "media")]
-            h264_high: negotiated.h264_high,
-            #[cfg(feature = "media")]
-            h264_cabac: negotiated.h264_cabac,
+            negotiated,
         })
     }
 
@@ -1661,6 +1752,15 @@ impl HostPeer {
                     anyhow::bail!("restart offer belongs to an inactive generation");
                 }
                 let _publication_guard = self.publication_lock.lock().await;
+                let restart = crate::codec::accepted_negotiation(&sdp, &self.negotiated)?;
+                if restart.payload_type != self.negotiated.payload_type
+                    || (restart.codec == VideoCodec::H264
+                        && !restart.h264_profile_level_id()[..4]
+                            .eq_ignore_ascii_case(&self.negotiated.h264_profile_level_id()[..4]))
+                {
+                    anyhow::bail!("ICE restart changed the selected video payload or profile");
+                }
+                let sdp = offer_with_only_negotiated_video_payload(&sdp, &self.negotiated);
                 self.peer
                     .set_remote_description(RTCSessionDescription::offer(sdp)?)
                     .await?;
@@ -1769,17 +1869,17 @@ impl HostPeer {
 
     #[cfg(feature = "media")]
     pub fn h264_high(&self) -> bool {
-        self.h264_high
+        self.negotiated.h264_high
     }
 
     #[cfg(feature = "media")]
     pub fn h264_cabac(&self) -> bool {
-        self.h264_cabac
+        self.negotiated.h264_cabac
     }
 
     #[cfg(feature = "media")]
     pub fn video_codec(&self) -> VideoCodec {
-        self.video_codec
+        self.negotiated.codec
     }
 
     #[cfg(feature = "media")]
@@ -2153,7 +2253,10 @@ mod tests {
     use serde_json::Value;
     use tokio::time::{Duration, Instant, timeout};
     use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
-    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    use webrtc::rtp_transceiver::{
+        RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
+    };
 
     #[test]
     fn websocket_ice_keeps_tailnet_ipv4_and_loopback_only() {
@@ -2669,23 +2772,248 @@ mod tests {
         assert!(result.is_err(), "malformed SDP must not create a host peer");
     }
 
+    async fn browser_style_offer(profiles: &[&str]) -> String {
+        let mut media_engine = MediaEngine::default();
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_OPUS.to_owned(),
+                        clock_rate: 48_000,
+                        channels: 2,
+                        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                        ..Default::default()
+                    },
+                    payload_type: 111,
+                    ..Default::default()
+                },
+                RTPCodecType::Audio,
+            )
+            .unwrap();
+        media_engine
+            .register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".to_owned(),
+                },
+                RTPCodecType::Video,
+                None,
+            )
+            .unwrap();
+        for (index, profile) in profiles.iter().enumerate() {
+            media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: RTCRtpCodecCapability {
+                            mime_type: MIME_TYPE_H264.to_owned(),
+                            clock_rate: 90_000,
+                            channels: 0,
+                            sdp_fmtp_line: format!(
+                                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"
+                            ),
+                            rtcp_feedback: vec![
+                                RTCPFeedback { typ: "goog-remb".into(), parameter: String::new() },
+                                RTCPFeedback { typ: "ccm".into(), parameter: "fir".into() },
+                            ],
+                        },
+                        payload_type: 96 + index as u8,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Video,
+                )
+                .unwrap();
+        }
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+        let controller = APIBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        controller
+            .add_transceiver_from_kind(
+                RTPCodecType::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        controller
+            .add_transceiver_from_kind(
+                RTPCodecType::Audio,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        let offer = controller.create_offer(None).await.unwrap();
+        controller.set_local_description(offer).await.unwrap();
+        let sdp = controller
+            .local_description()
+            .await
+            .expect("browser-style offer")
+            .sdp;
+        controller.close().await.unwrap();
+        sdp
+    }
+
+    async fn answer_sdp_for_offer(offer_sdp: String) -> String {
+        let session_id = "browser-profile-test";
+        let serialized_offer = serde_json::json!({
+            "version": PROTOCOL_VERSION,
+            "sessionId": session_id,
+            "controllerEpoch": "controller-test",
+            "hostEpoch": "",
+            "sequence": 0,
+            "sender": "controller",
+            "sentAt": 1,
+            "payload": {"type": "offer", "sdp": offer_sdp},
+        })
+        .to_string();
+        let (signals_tx, mut signals_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = HostPeer::answer_with_publisher(
+            SignalPublisher::test(signals_tx),
+            session_id.to_owned(),
+            &serialized_offer,
+            Vec::new(),
+            RTCIceTransportPolicy::All,
+            "host-test".to_owned(),
+            false,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let signal = timeout(Duration::from_secs(3), signals_rx.recv())
+            .await
+            .unwrap()
+            .expect("host answer signal");
+        host.close().await.unwrap();
+        let envelope: Value = serde_json::from_str(&signal.envelope).unwrap();
+        assert_eq!(envelope["payload"]["type"].as_str(), Some("answer"));
+        let answer = envelope["payload"]["sdp"].as_str().unwrap();
+        assert_eq!(
+            crate::codec::accepted_negotiation(answer, &host.negotiated).unwrap(),
+            host.negotiated,
+        );
+        answer.to_owned()
+    }
+
+    fn h264_answer_profiles(answer_sdp: &str) -> Vec<String> {
+        answer_sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=fmtp:"))
+            .filter_map(|line| line.split_once("profile-level-id="))
+            .map(|(_, rest)| rest[..6].to_ascii_lowercase())
+            .collect()
+    }
+
+    async fn assert_browser_answer(profiles: &[&str], expected: &str) -> String {
+        let answer = answer_sdp_for_offer(browser_style_offer(profiles).await).await;
+        let accepted = h264_answer_profiles(&answer);
+        assert_eq!(accepted, vec![expected.to_owned()], "answer SDP: {answer}");
+        let video_payloads = answer
+            .lines()
+            .find(|line| line.starts_with("m=video "))
+            .unwrap();
+        let payloads: Vec<_> = video_payloads.split_whitespace().skip(3).collect();
+        assert_eq!(payloads.len(), 1, "answer SDP: {answer}");
+        let pt = payloads[0];
+        for feedback in ["nack", "nack pli", "goog-remb", "ccm fir", "transport-cc"] {
+            assert!(
+                answer
+                    .lines()
+                    .any(|line| line == format!("a=rtcp-fb:{pt} {feedback}")),
+                "missing {feedback}: {answer}"
+            );
+        }
+        assert!(answer.contains("a=rtpmap:111 opus/48000/2"), "{answer}");
+        assert!(answer.contains("minptime=10;useinbandfec=1"), "{answer}");
+        assert!(
+            answer.contains("http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains(
+                "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+            ),
+            "{answer}"
+        );
+        answer
+    }
+
+    #[tokio::test]
+    async fn chrome_constrained_high_offer_answers_high_not_baseline() {
+        assert_browser_answer(&["42e01f", "4d001f", "640c1f"], "640c1f").await;
+    }
+
+    #[tokio::test]
+    async fn firefox_main_offer_answers_unconstrained_main() {
+        assert_browser_answer(&["42e01f", "4d001f"], "4d001f").await;
+    }
+
+    #[tokio::test]
+    async fn firefox_constrained_main_is_baseline_and_never_cabac() {
+        let answer = assert_browser_answer(&["42e01f", "4de01f"], "42e01f").await;
+        let accepted = crate::codec::accepted_negotiation(
+            &answer,
+            &crate::codec::negotiate(
+                &browser_style_offer(&["42e01f", "4de01f"]).await,
+                &[VideoCodec::H264],
+                crate::config::CodecPreference::Auto,
+            ),
+        )
+        .unwrap();
+        assert_eq!(accepted.h264_profile, crate::codec::H264Profile::Baseline);
+        assert!(!accepted.h264_profile.allows_cabac());
+    }
+
+    #[tokio::test]
+    async fn safari_constrained_high_offer_answers_high_not_baseline() {
+        assert_browser_answer(&["42e01f", "640c1f"], "640c1f").await;
+    }
+
+    #[tokio::test]
+    async fn multiple_high_levels_answer_only_the_selected_payload() {
+        assert_browser_answer(
+            &["42e01f", "640028", "640029", "64002a", "640033"],
+            "640028",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn constrained_main_only_offer_keeps_its_payload_and_disables_cabac() {
+        assert_browser_answer(&["4de01f"], "4de01f").await;
+    }
+
     #[tokio::test]
     async fn production_host_peer_connects_to_a_real_controller_peer() {
-        let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs().unwrap();
+        // Offer Main alone so this connection and ICE restart exercise Main, while
+        // the browser tests above cover preference for High when it is also offered.
+        let main = crate::codec::negotiate(
+            "m=video 9 RTP 116\r\na=rtpmap:116 H264/90000\r\na=fmtp:116 packetization-mode=1;profile-level-id=4d001f\r\n",
+            &[VideoCodec::H264],
+            crate::config::CodecPreference::Auto,
+        );
+        let mut media_engine = media_engine_for_negotiated(&main).unwrap();
         media_engine
             .register_codec(
                 RTCRtpCodecParameters {
                     capability: RTCRtpCodecCapability {
                         mime_type: MIME_TYPE_H264.to_owned(),
                         clock_rate: 90_000,
-                        channels: 0,
                         sdp_fmtp_line:
-                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"
+                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a"
                                 .to_owned(),
-                        rtcp_feedback: vec![],
+                        ..Default::default()
                     },
-                    payload_type: 116,
+                    payload_type: 117,
                     ..Default::default()
                 },
                 RTPCodecType::Video,
@@ -2702,7 +3030,13 @@ mod tests {
                 .unwrap(),
         );
         controller
-            .add_transceiver_from_kind(RTPCodecType::Video, None)
+            .add_transceiver_from_kind(
+                RTPCodecType::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
             .await
             .unwrap();
         let control = controller
@@ -2895,6 +3229,11 @@ mod tests {
                 Some("answer") if signal.sequence > 0 => {
                     let sdp = envelope["payload"]["sdp"].as_str().unwrap().to_owned();
                     assert_ne!(sdp, initial_remote_sdp);
+                    assert_eq!(
+                        sdp.lines().find(|line| line.starts_with("m=video ")),
+                        Some("m=video 9 UDP/TLS/RTP/SAVPF 116"),
+                        "ICE restart must keep the selected payload: {sdp}",
+                    );
                     controller
                         .set_remote_description(RTCSessionDescription::answer(sdp).unwrap())
                         .await
