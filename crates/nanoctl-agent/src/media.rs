@@ -4095,7 +4095,6 @@ fn spawn_video_inner(
         let mut recovery_keyframe_requested = false;
         let mut dc_backed_up = false;
         let mut dc_seq = 0_u32;
-        let mut dc_kf_seen = 0_u64;
         let mut dc_had_channel = false;
         let mut dc_replay: Option<std::collections::VecDeque<Bytes>> = None;
         let mut replay_last_orig: Option<u32> = None;
@@ -4298,21 +4297,6 @@ fn spawn_video_inner(
                     // deltas would wedge the decoder, so a stall requests a
                     // fresh keyframe once throughput recovers.
                     let is_idr = is_keyframe(quality.codec, &sample.data);
-                    let dc_kf = video_data_channel.keyframe_requests.load(Ordering::Relaxed);
-                    if dc_kf != dc_kf_seen {
-                        dc_kf_seen = dc_kf;
-                        // The encoded queue is capacity one, so an IDR already
-                        // in hand is at most one frame old and satisfies the
-                        // request when delivered. Forcing another one here is
-                        // what produced back-to-back startup IDRs: the encoder's
-                        // natural first keyframe followed immediately by a
-                        // forced copy of nearly the same picture.
-                        if !is_idr {
-                            delivery_recovery.send_modify(|generation| {
-                                *generation = generation.wrapping_add(1);
-                            });
-                        }
-                    }
                     let video_channel = video_data_channel.channel.lock().unwrap().clone();
                     let idr_channel = video_data_channel.idr_channel.lock().unwrap().clone();
                     let dc_live = video_channel.is_some();

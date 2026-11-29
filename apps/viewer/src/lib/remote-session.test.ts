@@ -1482,6 +1482,169 @@ describe("webcodecs video gating and teardown", () => {
     handle.drop();
   });
 
+  test("stale pre-keyframe partial deltas and late fragments do not trigger follow-up keyframe requests", () => {
+    const intervals: (() => void)[] = [];
+    installBrowserGlobals((callback) => {
+      intervals.push(callback);
+      return intervals.length;
+    });
+    const decoded: number[] = [];
+    class FakeVideoDecoder {
+      decodeQueueSize = 0;
+      configure() {}
+      reset() {}
+      decode(chunk: { init: { timestamp: number } }) {
+        decoded.push(Math.round(chunk.init.timestamp / 16_000));
+      }
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream();
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoder);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    const idrChannel = new FakeDataChannel();
+    let now = 10_000;
+    const realDateNow = Date.now;
+    Date.now = () => now;
+    try {
+      const handle = attachDataChannelVideo(
+        channel as unknown as RTCDataChannel,
+        idrChannel as unknown as RTCDataChannel,
+        video as unknown as HTMLVideoElement,
+      );
+      const message = (seq: number, key: boolean, part = 0, parts = 1) => {
+        const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
+        const fragmented = parts > 1;
+        const bytes = new Uint8Array((fragmented ? 9 : 5) + au.length);
+        bytes[0] = seq;
+        bytes[4] = (key ? 1 : 0) | (fragmented ? 2 : 0);
+        let offset = 5;
+        if (fragmented) {
+          bytes[5] = part;
+          bytes[7] = parts;
+          offset = 9;
+        }
+        bytes.set(au, offset);
+        return bytes.buffer;
+      };
+      const receive = (seq: number, key = false, part = 0, parts = 1) =>
+        (key ? idrChannel : channel).onmessage?.({
+          data: message(seq, key, part, parts),
+        } as MessageEvent);
+
+      // Deliver initial IDR, then drop seq 1 to enter recovery while leaving
+      // an incomplete partial delta (seq 10, within the 16-frame window) in
+      // `pending` long enough to prove fragment loss before IDR seq 20 supersedes it.
+      receive(0, true);
+      idrChannel.sent = [];
+      for (let seq = 2; seq <= 19; seq += 1) {
+        if (seq === 10) {
+          receive(seq, false, 0, 2);
+        } else {
+          receive(seq);
+        }
+      }
+      expect(idrChannel.sent).toEqual(["KF"]);
+      now += 150;
+      receive(20, true);
+      idrChannel.sent = [];
+
+      // Pruning the stalled partial delta (seq 10) must still report it to
+      // congestion control (seq 1 + seq 10 lost) without firing a follow-up KF.
+      expect(handle.stats().packetsLost).toBe(2);
+
+      // A late trailing fragment of seq 10 arrives after recovery, followed by
+      // normal post-recovery deltas and expiry ticks past DC_REORDER_AGE_MS.
+      receive(10, false, 1, 2);
+      now += 500;
+      for (const callback of intervals) callback();
+      receive(21);
+      receive(22);
+
+      expect(idrChannel.sent).toEqual([]);
+      expect(decoded).toEqual([0, 20, 21, 22]);
+      handle.drop();
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
+  test("delivering a delayed recovery keyframe does not emit an extra keyframe request", () => {
+    installBrowserGlobals(() => 0);
+    const decoded: number[] = [];
+    class FakeVideoDecoder {
+      decodeQueueSize = 0;
+      configure() {}
+      reset() {}
+      decode(chunk: { init: { timestamp: number } }) {
+        decoded.push(Math.round(chunk.init.timestamp / 16_000));
+      }
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream();
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoder);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    const idrChannel = new FakeDataChannel();
+    let now = 20_000;
+    const realDateNow = Date.now;
+    Date.now = () => now;
+    try {
+      const handle = attachDataChannelVideo(
+        channel as unknown as RTCDataChannel,
+        idrChannel as unknown as RTCDataChannel,
+        video as unknown as HTMLVideoElement,
+      );
+      const message = (seq: number, key: boolean) => {
+        const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
+        const bytes = new Uint8Array(5 + au.length);
+        bytes[0] = seq;
+        bytes[4] = key ? 1 : 0;
+        bytes.set(au, 5);
+        return bytes.buffer;
+      };
+      const receive = (seq: number, key = false) =>
+        (key ? idrChannel : channel).onmessage?.({
+          data: message(seq, key),
+        } as MessageEvent);
+
+      receive(0, true);
+      idrChannel.sent = [];
+      for (let seq = 2; seq <= 18; seq += 1) receive(seq);
+      expect(idrChannel.sent).toEqual(["KF"]);
+
+      // Recovery IDR arrives > 250ms after the KF request; accepting it must
+      // clear waitingForKey without firing a second KF request.
+      now += 350;
+      receive(25, true);
+      expect(idrChannel.sent).toEqual(["KF"]);
+      expect(decoded).toEqual([0, 25]);
+      handle.drop();
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+
   test("keyframe requests use the reliable idr channel when present", () => {
     installBrowserGlobals(() => 0);
     class FakeVideoDecoder {

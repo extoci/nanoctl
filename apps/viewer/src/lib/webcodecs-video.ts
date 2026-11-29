@@ -82,6 +82,10 @@ const DC_PARTIAL_REORDER_WINDOW = 16;
 // adaptation lowers the frame rate. Beyond this age a missing frame is loss
 // for interactive purposes even if fewer than sixteen newer frames arrived.
 const DC_REORDER_AGE_MS = 400;
+// Partial deltas superseded by a recovery IDR are pruned so they cannot fire a
+// delayed false gap. If a partial delta has already sat incomplete past ordinary
+// reorder jitter, count it as real network loss so congestion control sees it.
+const DC_PRUNED_PARTIAL_LOSS_AGE_MS = 120;
 // Reliable IDR reassembly can legitimately take seconds on a constrained
 // link. Keep a much longer bound only as memory/stall protection.
 const DC_KEYFRAME_REORDER_AGE_MS = 10_000;
@@ -959,6 +963,13 @@ export function attachDataChannelVideo(
     const now = Date.now();
     let expired = false;
     for (const [seq, entry] of pending) {
+      // Partial fragments older than expectedSeq were already superseded by a
+      // newer keyframe. Drop them silently so stale pre-recovery partials never
+      // trigger a spurious reference-chain loss after recovery succeeds.
+      if (expectedSeq !== null && ((seq - expectedSeq) | 0) < 0) {
+        pending.delete(seq);
+        continue;
+      }
       // IDR fragments ride the reliable lane. A large keyframe can legitimately
       // take longer than the delta reorder window on a constrained link;
       // expiring it turns that latency into a permanent black-screen/keyframe
@@ -975,6 +986,10 @@ export function attachDataChannelVideo(
       }
     }
     for (const [seq, entry] of reordered) {
+      if (expectedSeq !== null && ((seq - expectedSeq) | 0) < 0) {
+        reordered.delete(seq);
+        continue;
+      }
       if (now - entry.firstSeen >= DC_REORDER_AGE_MS) {
         reordered.delete(seq);
         expired = true;
@@ -1035,6 +1050,13 @@ export function attachDataChannelVideo(
       }
       if (data.length <= offset) return;
       expireReorderState();
+      // Drop fragments of already-delivered or superseded frames before
+      // creating pending reassembly entries; otherwise reordered trailing
+      // chunks from before an IDR linger in `pending` and fire a false gap.
+      if (expectedSeq !== null && ((seq - expectedSeq) | 0) < 0) {
+        dbg.late = ((dbg.late as number) || 0) + 1;
+        return;
+      }
       const chunk = data.subarray(offset);
       let au: Uint8Array | null = chunk;
       if (parts > 1) {
@@ -1076,11 +1098,26 @@ export function attachDataChannelVideo(
       let deliverNow = diff === 0;
       if (diff > 0 && isKey) {
         // An IDR does not reference any missing predecessor, so it always
-        // jumps the reorder window. Older reordered deltas are both undecodable
-        // and temporally stale once this newer keyframe exists.
+        // jumps the reorder window. Older reordered deltas and partial
+        // fragments are both undecodable and temporally stale once this newer
+        // keyframe exists.
         deliverNow = true;
         for (const buffered of reordered.keys()) {
           if (((buffered - seq) | 0) < 0) reordered.delete(buffered);
+        }
+        const now = Date.now();
+        for (const [buffered, entry] of pending) {
+          if (((buffered - seq) | 0) < 0) {
+            if (
+              waitingForKey &&
+              !entry.isKey &&
+              (now - entry.firstSeen >= DC_PRUNED_PARTIAL_LOSS_AGE_MS ||
+                ((seq - buffered) | 0) > DC_PARTIAL_REORDER_WINDOW)
+            ) {
+              countMissingVideoFrame();
+            }
+            pending.delete(buffered);
+          }
         }
       } else if (diff > 0) {
         // Unordered delivery reorders constantly; hold ahead-of-order frames
@@ -1104,8 +1141,10 @@ export function attachDataChannelVideo(
         }
         expectedSeq = (s + 1) >>> 0;
         if (waitingForKey) {
-          requestKeyframe();
-          if (!k) return;
+          if (!k) {
+            requestKeyframe();
+            return;
+          }
           waitingForKey = false;
           kfRequestedAt = 0;
           dbg.waitingForKey = false;
