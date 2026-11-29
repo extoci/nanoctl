@@ -114,6 +114,30 @@ struct Duplication {
     log_base: u64,
 }
 
+fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u8]) {
+    let w = width as usize;
+    for (patch_gen, patches) in patch_log {
+        if *patch_gen <= buf_gen {
+            continue;
+        }
+        for (rect, bytes) in patches {
+            let mut offset = 0usize;
+            let left = rect.left.max(0) as usize;
+            let top = rect.top.max(0) as usize;
+            let cols = (rect.right - rect.left).max(0) as usize;
+            let rows = (rect.bottom - rect.top).max(0) as usize;
+            for y in top..top + rows {
+                let start = (y * w + left) * 4;
+                let len = cols * 4;
+                if start + len <= buf.len() && offset + len <= bytes.len() {
+                    buf[start..start + len].copy_from_slice(&bytes[offset..offset + len]);
+                }
+                offset += len;
+            }
+        }
+    }
+}
+
 fn create_device() -> Result<ID3D11Device> {
     unsafe {
         for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
@@ -263,8 +287,7 @@ impl Duplication {
                 .into_iter()
                 .filter(|(_, buf)| buf.len() == frame_len)
                 .filter(|(eg, _)| *eg + 1 >= self.log_base && *eg <= self.emit_gen)
-                .max_by_key(|(eg, _)| *eg)
-                .map(|(_, buf)| buf);
+                .max_by_key(|(eg, _)| *eg);
             let dirty_pixels: u64 = rects
                 .iter()
                 .map(|r| {
@@ -273,8 +296,8 @@ impl Duplication {
                 })
                 .sum();
             let log_patches = dirty_pixels * 4 < frame_len as u64;
-            let (emit, logged, copy_elapsed) = if let Some(mut buf) = recycled {
-                self.replay_patches(&mut buf);
+            let (emit, logged, copy_elapsed) = if let Some((buf_gen, mut buf)) = recycled {
+                self.replay_patches(buf_gen, &mut buf);
                 let copy_started = Instant::now();
                 let logged = self.copy_dirty(&texture, &rects, &mut buf, log_patches)?;
                 (buf, logged, copy_started.elapsed())
@@ -398,26 +421,8 @@ impl Duplication {
 
     /// Replays the logged dirty-region pixels newer than `buf`'s generation
     /// so a recycled emit buffer matches the current accumulated image.
-    fn replay_patches(&self, buf: &mut [u8]) {
-        // `buf` was emitted gap generations ago; every logged patch applies.
-        let w = self.width as usize;
-        for (_, patches) in &self.patch_log {
-            for (rect, bytes) in patches {
-                let mut offset = 0usize;
-                let left = rect.left.max(0) as usize;
-                let top = rect.top.max(0) as usize;
-                let cols = (rect.right - rect.left).max(0) as usize;
-                let rows = (rect.bottom - rect.top).max(0) as usize;
-                for y in top..top + rows {
-                    let start = (y * w + left) * 4;
-                    let len = cols * 4;
-                    if start + len <= buf.len() && offset + len <= bytes.len() {
-                        buf[start..start + len].copy_from_slice(&bytes[offset..offset + len]);
-                    }
-                    offset += len;
-                }
-            }
-        }
+    fn replay_patches(&self, buf_gen: u64, buf: &mut [u8]) {
+        replay_patch_log(self.width, buf_gen, &self.patch_log, buf);
     }
 
     /// Copies the complete current texture into a newly allocated emit buffer.
@@ -735,6 +740,10 @@ mod tests {
         HMONITOR(NEXT_TEST_OUTPUT.fetch_add(0x10, Ordering::Relaxed) as *mut _)
     }
 
+    fn replay_patches_for_test(width: u32, buf_gen: u64, log: &PatchLog, buf: &mut [u8]) {
+        replay_patch_log(width, buf_gen, log, buf);
+    }
+
     #[test]
     fn output_permit_rejects_overlapping_try_acquire() {
         let monitor = test_monitor();
@@ -777,5 +786,46 @@ mod tests {
         let start = Instant::now();
         assert!(capture_loop_resumed(start, start + RESUME_GAP));
         assert!(capture_loop_resumed(start, start + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn patch_replay_skips_generations_already_in_recycled_buffer() {
+        let first = RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        let second = RECT {
+            left: 1,
+            top: 0,
+            right: 2,
+            bottom: 1,
+        };
+        let mut log = PatchLog::new();
+        log.push_back((1, vec![(first, vec![10, 0, 0, 255])]));
+        log.push_back((2, vec![(second, vec![30, 0, 0, 255])]));
+        // The recycled generation-2 buffer already has generation 2's first-pixel
+        // contents. Replaying generation 1 must not overwrite them merely because
+        // generation 2 touched a different rectangle.
+        let mut buf = vec![20, 0, 0, 255, 30, 0, 0, 255];
+        replay_patches_for_test(2, 2, &log, &mut buf);
+        assert_eq!(buf, [20, 0, 0, 255, 30, 0, 0, 255]);
+    }
+
+    #[test]
+    fn patch_replay_preserves_newest_overlapping_pixels() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        let mut log = PatchLog::new();
+        log.push_back((1, vec![(rect, vec![10, 0, 0, 255])]));
+        log.push_back((2, vec![(rect, vec![20, 0, 0, 255])]));
+        let mut buf = vec![0, 0, 0, 255];
+        replay_patches_for_test(1, 0, &log, &mut buf);
+        assert_eq!(buf, [20, 0, 0, 255]);
     }
 }
