@@ -1348,6 +1348,62 @@ describe("webcodecs video gating and teardown", () => {
     }
   });
 
+  test("clean H.264 profile switches reconfigure without resetting queued frames", () => {
+    installBrowserGlobals(() => 0);
+    const decoded: string[] = [];
+    const configuredCodecs: string[] = [];
+    let resets = 0;
+    class FakeVideoDecoderForProfileSwitch {
+      decodeQueueSize = 0;
+      configure(config: { codec: string }) {
+        configuredCodecs.push(config.codec);
+      }
+      reset() {
+        resets += 1;
+      }
+      decode(chunk: { init: { type: string } }) {
+        decoded.push(chunk.init.type);
+      }
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream();
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoderForProfileSwitch);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    attachDataChannelVideo(
+      channel as unknown as RTCDataChannel,
+      null,
+      video as unknown as HTMLVideoElement,
+    );
+    const keyframe = (seq: number, profile: number) => {
+      const au = [
+        0, 0, 0, 1, 0x67, profile, 0x00, 0x1f, 0x00, 0x00,
+        0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+        0, 0, 0, 1, 0x65, 0x88,
+      ];
+      const bytes = new Uint8Array(5 + au.length);
+      bytes[0] = seq;
+      bytes[4] = 1;
+      bytes.set(au, 5);
+      return bytes.buffer;
+    };
+    channel.onmessage?.({ data: keyframe(0, 0x42) } as MessageEvent);
+    channel.onmessage?.({ data: keyframe(1, 0x4d) } as MessageEvent);
+    expect(decoded).toEqual(["key", "key"]);
+    expect(configuredCodecs).toEqual(["avc1.42001f", "avc1.4d001f"]);
+    expect(resets).toBe(0);
+  });
+
   test("data-channel stats expose wire bytes, decode shape, and loss counters", () => {
     installBrowserGlobals(() => 0);
     let output: ((frame: unknown) => void) | null = null;

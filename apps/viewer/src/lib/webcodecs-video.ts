@@ -813,14 +813,16 @@ function createVideoSink(
     }
     // Adaptive encoders may switch profiles between random-access pictures.
     // Bitstreams carry the new sequence parameters in-band; re-configure the
-    // decoder so the codec string tracks them. A recovery keyframe also resets
-    // the decoder: its queue may still contain deltas whose reference chain
-    // was deliberately abandoned.
+    // decoder so the codec string tracks them. configure() is ordered behind
+    // already queued chunks, so a clean profile-switch keyframe does not need
+    // to discard frames that are still decoding. A recovery keyframe is
+    // different: its queue may contain deltas whose reference chain was
+    // deliberately abandoned, so that path still resets before reconfiguring.
     if (key) {
       const codec = h264Info?.codec ?? codecOf(scanned);
       if (resyncing || codec !== configuredCodec || descriptionDirty) {
         try {
-          decoder.reset();
+          if (resyncing) decoder.reset();
           decoder.configure(decoderConfig(codec, h264UsesAvcc ? avcDescription : null));
           configuredCodec = codec;
           descriptionDirty = false;
