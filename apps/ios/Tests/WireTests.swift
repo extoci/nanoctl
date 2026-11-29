@@ -76,6 +76,14 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(try HostEndpoint("192.168.1.20").usesTailnetMediaPath)
         XCTAssertFalse(try HostEndpoint("desktop.local").usesTailnetMediaPath)
         XCTAssertFalse(try HostEndpoint("http://127.0.0.1:7777", allowSimulatorLoopback: true).usesTailnetMediaPath)
+        XCTAssertTrue(try HostEndpoint("https://[fd7a:115c:a1e0::1]").usesTailnetMediaPath)
+    }
+
+    func testBracketedIPv6LoopbackIsRecognized() throws {
+        let endpoint = try HostEndpoint("http://[::1]:7777", allowSimulatorLoopback: true)
+        XCTAssertTrue(endpoint.isLoopback)
+        XCTAssertFalse(endpoint.usesTailnetMediaPath)
+        XCTAssertEqual(endpoint.socket.absoluteString, "ws://[::1]:7777/v1/connect")
     }
 
     func testTailnetCandidateFilterKeepsOnlyCgnatIPv4() {

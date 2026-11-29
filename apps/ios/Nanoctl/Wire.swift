@@ -14,7 +14,7 @@ struct HostEndpoint {
     /// addresses remain direct so simulator and development loopback keep
     /// working.
     var usesTailnetMediaPath: Bool {
-        guard let host = base.host()?.lowercased() else { return false }
+        guard let host = base.host().map(Self.normalizedHost) else { return false }
         if isLoopbackHost(host) { return false }
         if host.hasSuffix(".ts.net") { return true }
         if host.hasPrefix("fd7a:115c:a1e0:") { return true }
@@ -27,8 +27,14 @@ struct HostEndpoint {
     }
 
     var isLoopback: Bool {
-        guard let host = base.host()?.lowercased() else { return false }
+        guard let host = base.host().map(Self.normalizedHost) else { return false }
         return isLoopbackHost(host)
+    }
+
+    private static func normalizedHost(_ host: String) -> String {
+        let lower = host.lowercased()
+        guard lower.hasPrefix("["), lower.hasSuffix("]") else { return lower }
+        return String(lower.dropFirst().dropLast())
     }
 
     private func isLoopbackHost(_ host: String) -> Bool {
@@ -56,7 +62,8 @@ struct HostEndpoint {
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               parts.path.isEmpty || parts.path == "/",
               parts.scheme == "https" ||
-                (allowSimulatorLoopback && parts.scheme == "http" && ["127.0.0.1", "localhost"].contains(host)),
+                (allowSimulatorLoopback && parts.scheme == "http" &&
+                    ["127.0.0.1", "::1", "localhost"].contains(Self.normalizedHost(host))),
               (1...65535).contains(parts.port ?? 7337)
         else { throw ViewerError("Enter an HTTPS host address, optionally with a port.") }
         parts.port = parts.port ?? 7337
