@@ -186,6 +186,26 @@ impl AdaptPolicy {
     /// from reference-using tiers; dense gameplay pays their re-open and
     /// encode cost without producing fewer bytes.
     const TRIVIAL_BITS_PER_PIXEL: f64 = 0.10;
+    /// At 1080p the old fast/single-slice top tier is not realtime on the
+    /// measured eight-core host. The shim's high-resolution tier 3 uses a
+    /// parallel veryfast configuration instead, so the policy stops there.
+    const REALTIME_TIER_PIXELS: f64 = 1920.0 * 1080.0;
+
+    fn max_tier(pixel_count: f64) -> u8 {
+        if pixel_count >= Self::REALTIME_TIER_PIXELS {
+            3
+        } else {
+            Self::MAX_TIER
+        }
+    }
+
+    fn startup_headroom(pixel_count: f64) -> f64 {
+        if pixel_count >= Self::REALTIME_TIER_PIXELS {
+            0.30
+        } else {
+            0.12
+        }
+    }
 
     /// Returns `Some(tier)` when a switch is warranted; the caller applies it
     /// and reports back through `committed` (success) or `failed`.
@@ -216,6 +236,8 @@ impl AdaptPolicy {
             self.bytes_ewma += (bytes - self.bytes_ewma) * Self::EWMA_ALPHA;
         }
         let trivial_content = self.bytes_ewma * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL;
+        let max_tier = Self::max_tier(pixel_count);
+        let startup_headroom = Self::startup_headroom(pixel_count);
         // Leave reference-using tiers as soon as dense natural motion proves
         // they cannot pay back their encode cost; don't wait for CPU overload.
         if self.tier >= 3 && !trivial_content {
@@ -250,13 +272,13 @@ impl AdaptPolicy {
         if self.tier == 0
             && self.switches == 0
             && self.ease_frames >= Self::INITIAL_TRIVIAL_EASE_FRAMES
-            && self.encode_ewma_ns < 0.12 * budget_ns
+            && self.encode_ewma_ns < startup_headroom * budget_ns
             && (self.bytes_ewma < 0.20 * cap_bytes || self.network_constrained)
             && trivial_content
         {
-            return Some(Self::MAX_TIER);
+            return Some(max_tier);
         }
-        if self.tier < Self::MAX_TIER
+        if self.tier < max_tier
             && self.ease_frames >= Self::EASE_FRAMES[self.tier as usize]
             && self.cooldown >= Self::SWITCH_COOLDOWN
             && self.encode_ewma_ns < 0.30 * budget_ns
@@ -264,11 +286,11 @@ impl AdaptPolicy {
         {
             // Trivially easy content jumps straight to the most efficient tier —
             // one re-open/IDR, and no seconds spent with short references.
-            if self.encode_ewma_ns < 0.12 * budget_ns
+            if self.encode_ewma_ns < startup_headroom * budget_ns
                 && self.bytes_ewma < 0.20 * cap_bytes
                 && trivial_content
             {
-                return Some(Self::MAX_TIER);
+                return Some(max_tier);
             }
             let next = self.tier + 1;
             if next >= 3 && !trivial_content {
@@ -812,6 +834,44 @@ mod tests {
         let frame = encoder.encode(&image(64, 64)).unwrap();
         let mut decoder = openh264::decoder::Decoder::new().unwrap();
         assert!(decoder.decode(&frame.bytes).unwrap().is_some());
+    }
+
+    #[test]
+    fn high_resolution_reference_tiers_stay_parallel() {
+        let mut encoder = X264Encoder::new(4_000, 60, LatencyMode::Balanced, (1920, 1080)).unwrap();
+        assert_eq!(encoder.active.adapt(3), 0);
+        assert!(encoder.active.parameters().threads >= 2);
+        assert_eq!(encoder.active.adapt(4), 1);
+        assert!(encoder.active.parameters().threads >= 2);
+    }
+
+    #[test]
+    fn adapt_policy_caps_realtime_reference_tier_at_1080p() {
+        assert_eq!(AdaptPolicy::max_tier(PIXELS), AdaptPolicy::MAX_TIER);
+        assert_eq!(AdaptPolicy::max_tier(1920.0 * 1080.0), 3);
+
+        let mut policy = AdaptPolicy {
+            tier: 0,
+            encode_ewma_ns: 0.0,
+            bytes_ewma: 0.0,
+            ease_frames: 0,
+            stress_frames: 0,
+            cooldown: 0,
+            switches: 0,
+            network_constrained: false,
+        };
+        let budget = 1_000_000_000.0 / 60.0;
+        let cap = 100_000.0 * 125.0 / 60.0;
+        for _ in 0..AdaptPolicy::INITIAL_TRIVIAL_EASE_FRAMES - 1 {
+            assert_eq!(
+                policy.observe(4_500_000, 5_000, budget, cap, 1920.0 * 1080.0, false),
+                None
+            );
+        }
+        assert_eq!(
+            policy.observe(4_500_000, 5_000, budget, cap, 1920.0 * 1080.0, false),
+            Some(3)
+        );
     }
 
     #[test]
