@@ -13,7 +13,7 @@ use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::VARIANT_TRUE;
+use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -84,6 +84,7 @@ struct ActiveEncoder {
     output_buffer_size: u32,
     provides_output_samples: bool,
     needs_input: bool,
+    peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
 }
@@ -259,19 +260,21 @@ impl FrameEncoder for WindowsEncoder {
             let Ok(codec) = active.transform.cast::<ICodecAPI>() else {
                 return false;
             };
-            let mean = ui4_variant(target_kbps.saturating_mul(1_000));
-            let peak = ui4_variant(target_kbps.saturating_mul(2_000));
+            let mean = target_kbps.saturating_mul(1_000);
+            let peak = target_kbps.saturating_mul(2_000);
             // SAFETY: the live encoder and scalar VARIANTs are valid for these calls.
-            // MaxBitRate is optional on vendor MFTs: only MeanBitRate decides
-            // whether the change applied in place.
             unsafe {
-                let applied = codec
-                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean)
-                    .is_ok();
-                if applied {
-                    let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak);
-                }
-                applied
+                let mean_applied = codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) == S_OK
+                    && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMeanBitRate, mean);
+                // A peak accepted at startup remains enforced even when the
+                // driver cannot change it while streaming. Treat that update
+                // as requiring encoder replacement; ignoring it leaves the
+                // opening peak (often only 2x the 2Mbps probe rate) as a
+                // permanent ceiling while the mean keeps increasing.
+                let peak_applied = !active.peak_bitrate_configured
+                    || (codec.IsModifiable(&CODECAPI_AVEncCommonMaxBitRate) == S_OK
+                        && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMaxBitRate, peak));
+                mean_applied && peak_applied
             }
         });
         Ok(())
@@ -506,6 +509,7 @@ impl WindowsEncoder {
             // encoder still uses no frame reordering and a bounded output wait below.
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
         }
+        let mut peak_bitrate_configured = false;
         if let Ok(codec) = transform.cast::<ICodecAPI>() {
             let low_latency = VARIANT {
                 Anonymous: VARIANT_0 {
@@ -533,17 +537,30 @@ impl WindowsEncoder {
                 // indefinitely. This spends the adaptive controller's budget on
                 // fidelity during motion while still allowing frame-to-frame
                 // variation. Vendor MFTs without the property keep their default.
-                let _ = codec.SetValue(
+                let unconstrained_vbr = set_ui4_property_exact(
+                    &codec,
                     &CODECAPI_AVEncCommonRateControlMode,
-                    &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                    eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                );
+                // MF_MT_AVG_BITRATE is enough for Microsoft's H.264 MFT, but
+                // vendor AV1 MFTs also consume the codec property during
+                // initialization. Set both forms of the opening mean.
+                let _ = codec.SetValue(
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    &ui4_variant(self.bitrate_kbps.saturating_mul(1_000)),
                 );
                 // Microsoft's encoder applies MaxBitRate to peak-constrained
-                // VBR. Keep a best-effort 2x request for vendor MFTs that honor
-                // it; unconstrained VBR has no portable peak cap.
-                let _ = codec.SetValue(
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
-                );
+                // VBR, but unconstrained VBR has no portable peak cap. Only
+                // request the fallback 2x peak when the rate-control mode was
+                // not accepted, and track it so runtime updates cannot leave a
+                // stale cap behind.
+                if !unconstrained_vbr {
+                    peak_bitrate_configured = set_ui4_property_exact(
+                        &codec,
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        self.bitrate_kbps.saturating_mul(2_000),
+                    );
+                }
                 // Microsoft's quality-vs-speed scale is ascending: 0 is
                 // lower quality/faster and 100 is higher quality/slower.
                 let _ = codec.SetValue(
@@ -627,6 +644,7 @@ impl WindowsEncoder {
             output_buffer_size,
             provides_output_samples,
             needs_input: false,
+            peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
         };
@@ -672,6 +690,13 @@ fn ui4_variant(value: u32) -> VARIANT {
             }),
         },
     }
+}
+
+fn set_ui4_property_exact(codec: &ICodecAPI, api: &windows::core::GUID, value: u32) -> bool {
+    let value = ui4_variant(value);
+    // The safe wrapper collapses S_FALSE into Ok(()), but ICodecAPI uses
+    // S_FALSE when a property was not applied. Inspect the exact HRESULT.
+    unsafe { (Interface::vtable(codec).SetValue)(Interface::as_raw(codec), api, &value) == S_OK }
 }
 
 fn enumerate_hardware_encoders(codec: VideoCodec) -> Result<Vec<IMFActivate>> {
