@@ -101,7 +101,7 @@ The CLI also checks app copies beside the current executable and the legacy `nan
 - Manual address entry, persisted recents, and tailnet discovery seeded through `/v1/hosts` on recent agents.
 - Same-window connect/disconnect session flow.
 - WebSocket `/v1/connect` protocol v2 offer/answer and trickle ICE.
-- WebRTC data-channel video over `nanoctl.video.v1` and `nanoctl.video-idr.v1`, with fragmented-frame reassembly and keyframe requests.
+- WebRTC data-channel video over `nanoctl.video.v1` and `nanoctl.video-idr.v1`, with fragmented-frame reassembly, bounded reorder handling, heartbeat gap detection, and throttled keyframe recovery on the reliable IDR channel.
 - H.264/HEVC VideoToolbox decode; decoded full-range `CVPixelBuffer`s render through GPUI's native surface element with aspect-preserving containment.
 - Opus RTP audio receive through the default macOS output device, enabled by default, with a session mute toggle.
 - Keyboard, pointer, buttons and wheel over binary input wire v3. Input is only sent from the focused session window, input release is sent on window deactivation and disconnect, and Command maps to Control by default on Windows hosts.
@@ -134,8 +134,8 @@ Validated on the macOS Apple Silicon VM against `nanoctl debug bench host --scen
 - The desktop app launched as a native executable.
 - Manual loopback connection completed WebSocket signaling, WebRTC offer/answer, DTLS/SCTP connection and both video data channels.
 - The host logged `negotiated video codec codec="hevc"`, `peer connection state state=connected`, both video data channels open, and video IDR transmission.
-- The running app displayed the moving synthetic scroll-grid scene through VideoToolbox/GPUI and showed `Connected` status.
-- Disconnect returned to the connect screen in the same window.
+- The running app displayed the moving synthetic scroll-grid scene through VideoToolbox/GPUI and showed `Connected` status. After implementing reorder/keyframe recovery, the image continued advancing for roughly a minute, beyond the earlier failure point around 409 submitted frames.
+- Disconnect returned to the connect screen in the same window and closed the client WebSocket: only the bench host listener remained in `lsof` afterward.
 
 The scroll-grid bench scene is realistic motion suitable for codec/quality validation. This VM does not provide a physical gamepad or a separate Tailscale host, so controller behavior and tailnet-to-tailnet connectivity could not be exercised here. Audio decoded/played through the default output path only insofar as loopback media provided an audio track; audible output could not be independently verified in the VM.
 

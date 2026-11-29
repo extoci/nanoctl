@@ -5,9 +5,10 @@ mod gamepad;
 mod protocol;
 mod session;
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, Render, ScrollWheelEvent, SharedString, Subscription, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size, surface,
+    App, Application, Bounds, Context, FocusHandle, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollWheelEvent,
+    SharedString, Subscription, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
+    size, surface,
 };
 use protocol::*;
 use session::{Event, SessionHandle};
@@ -144,9 +145,9 @@ impl Render for AppView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.key(e, true, cx)))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
-            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
-                this.modifiers_changed(e, cx)
-            }));
+            .on_modifiers_changed(
+                cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
+            );
         if connected {
             let mut area = div()
                 .size_full()

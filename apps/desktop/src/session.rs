@@ -127,6 +127,9 @@ async fn connect_loop(
                 break;
             }
             Some(Err(e)) => {
+                if !wants.load(Ordering::SeqCst) {
+                    break;
+                }
                 let text = format!("{e:#}");
                 let fatal = text.contains("replaced")
                     || text.contains("Another viewer")
@@ -230,7 +233,10 @@ async fn connect_once(
         .context("Invalid WebSocket address")?;
     request.headers_mut().insert(
         "Origin",
-        endpoint.origin.parse().context("Invalid WebSocket origin")?,
+        endpoint
+            .origin
+            .parse()
+            .context("Invalid WebSocket origin")?,
     );
     let (ws, _) = tokio_tungstenite::connect_async(request)
         .await
@@ -264,7 +270,7 @@ async fn connect_once(
         .with_interceptor_registry(registry)
         .with_setting_engine(se)
         .build();
-    let peer = api.new_peer_connection(RTCConfiguration::default()).await?;
+    let peer = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
     if host.audio_available() {
         if let Ok(player) = AudioPlayer::start() {
             let player = Arc::new(Mutex::new(player));
@@ -307,7 +313,9 @@ async fn connect_once(
             ch.on_message(Box::new(move |m| {
                 let s = sink.clone();
                 Box::pin(async move {
-                    let _ = s.try_send(m.data);
+                    if !m.is_string {
+                        let _ = s.send(m.data).await;
+                    }
                 })
             }))
         }
@@ -369,9 +377,7 @@ async fn connect_once(
     {
         let decoder = decoder.clone();
         let ev = events.clone();
-        tokio::spawn(
-            async move { video_decode(video_rx, idr_rx, decoder, ev, video.clone()).await },
-        );
+        tokio::spawn(async move { video_decode(video_rx, idr_rx, decoder, ev, idr.clone()).await });
     }
     control.on_open({
         let events = events.clone();
@@ -391,6 +397,7 @@ async fn connect_once(
         let clip = clip.clone();
         let commands = commands.clone();
         let socket = write.clone();
+        let peer_for_commands = peer.clone();
         tokio::spawn(async move {
             while let Ok(cmd) = commands.recv().await {
                 match cmd {
@@ -414,7 +421,13 @@ async fn connect_once(
                             .to_string();
                         let _ = socket.lock().await.send(Message::Text(m.into())).await;
                     }
-                    Command::Disconnect => break,
+                    Command::Disconnect => {
+                        let _ = peer_for_commands.close().await;
+                        let mut writer = socket.lock().await;
+                        let _ = writer.send(Message::Close(None)).await;
+                        let _ = writer.close().await;
+                        break;
+                    }
                 }
             }
         });
@@ -575,83 +588,310 @@ async fn connect_once(
     }
     Err(anyhow!("Signaling socket closed"))
 }
+struct FragmentedFrame {
+    key: bool,
+    parts: u16,
+    got: Vec<Option<Vec<u8>>>,
+    count: u16,
+    first_seen: std::time::Instant,
+}
+struct ReorderedFrame {
+    au: Vec<u8>,
+    key: bool,
+    first_seen: std::time::Instant,
+}
+struct VideoState {
+    fragments: HashMap<u32, FragmentedFrame>,
+    reordered: HashMap<u32, ReorderedFrame>,
+    expected: Option<u32>,
+    newest: Option<u32>,
+    waiting_key: bool,
+    gaps: usize,
+    kf_requests: usize,
+    fed: usize,
+    late: usize,
+    last_kf: std::time::Instant,
+}
+impl VideoState {
+    fn new() -> Self {
+        Self {
+            fragments: HashMap::new(),
+            reordered: HashMap::new(),
+            expected: None,
+            newest: None,
+            waiting_key: true,
+            gaps: 0,
+            kf_requests: 0,
+            fed: 0,
+            late: 0,
+            last_kf: std::time::Instant::now() - std::time::Duration::from_secs(1),
+        }
+    }
+}
+fn seq_distance(newer: u32, older: u32) -> i32 {
+    newer.wrapping_sub(older) as i32
+}
+async fn request_keyframe(state: &mut VideoState, channel: &Arc<RTCDataChannel>, force: bool) {
+    if !force && state.last_kf.elapsed() < std::time::Duration::from_millis(400) {
+        return;
+    }
+    state.last_kf = std::time::Instant::now();
+    state.kf_requests += 1;
+    let _ = channel.send_text("KF").await;
+}
+async fn note_video_loss(state: &mut VideoState, channel: &Arc<RTCDataChannel>) {
+    state.waiting_key = true;
+    state.gaps += 1;
+    state.reordered.clear();
+    request_keyframe(state, channel, false).await;
+}
+async fn deliver_video_frame(
+    state: &mut VideoState,
+    decoder: &Arc<Mutex<Decoder>>,
+    channel: &Arc<RTCDataChannel>,
+    seq: u32,
+    au: Vec<u8>,
+    key: bool,
+) {
+    state.expected = Some(seq.wrapping_add(1));
+    if state.waiting_key {
+        if !key {
+            request_keyframe(state, channel, false).await;
+            return;
+        }
+        state.waiting_key = false;
+    }
+    if decoder.lock().await.decode(&au, key, seq).is_ok() {
+        state.fed += 1;
+    }
+}
+async fn expire_video_state(state: &mut VideoState, channel: &Arc<RTCDataChannel>) {
+    let now = std::time::Instant::now();
+    let mut expired = false;
+    let expected = state.expected;
+    state.fragments.retain(|seq, entry| {
+        let age = now.duration_since(entry.first_seen);
+        if expected.is_some_and(|expected| seq_distance(*seq, expected) < 0) {
+            return false;
+        }
+        let keep = if entry.key {
+            age < std::time::Duration::from_secs(10)
+        } else {
+            age < std::time::Duration::from_millis(400)
+                && state
+                    .newest
+                    .is_none_or(|newest| seq_distance(newest, *seq) <= 16)
+        };
+        if !keep {
+            expired = true;
+        }
+        keep
+    });
+    state.reordered.retain(|seq, entry| {
+        if expected.is_some_and(|expected| seq_distance(*seq, expected) < 0) {
+            return false;
+        }
+        let keep = now.duration_since(entry.first_seen) < std::time::Duration::from_millis(400);
+        if !keep {
+            expired = true;
+        }
+        keep
+    });
+    if expired && !state.waiting_key {
+        note_video_loss(state, channel).await;
+    }
+    if state.waiting_key {
+        request_keyframe(state, channel, false).await;
+    }
+}
+async fn process_video_message(
+    bytes: Bytes,
+    on_idr_channel: bool,
+    state: &mut VideoState,
+    decoder: &Arc<Mutex<Decoder>>,
+    channel: &Arc<RTCDataChannel>,
+) {
+    if bytes.len() < 5 {
+        return;
+    }
+    let seq = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let flags = bytes[4];
+    if flags & !0x0f != 0 {
+        return;
+    }
+    let key = on_idr_channel || flags & 1 != 0;
+    let fragmented = flags & 2 != 0;
+    let timestamped = flags & 4 != 0;
+    let heartbeat = flags & 8 != 0;
+    let mut offset = 5usize;
+    let (mut part, mut parts) = (0u16, 1u16);
+    if fragmented {
+        if bytes.len() < offset + 4 {
+            return;
+        }
+        part = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        parts = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]);
+        offset += 4;
+        if parts == 0 || part >= parts {
+            return;
+        }
+    }
+    if timestamped {
+        if bytes.len() < offset + 8 {
+            return;
+        }
+        offset += 8;
+    }
+    if state
+        .newest
+        .is_none_or(|newest| seq_distance(seq, newest) > 0)
+    {
+        state.newest = Some(seq);
+    }
+    if heartbeat {
+        if bytes.len() != offset {
+            return;
+        }
+        if let Some(expected) = state.expected {
+            if seq_distance(seq, expected) > 0 && !state.waiting_key {
+                note_video_loss(state, channel).await;
+            }
+        }
+        return;
+    }
+    if bytes.len() <= offset {
+        return;
+    }
+    if !(key && state.waiting_key)
+        && state
+            .expected
+            .is_some_and(|expected| seq_distance(seq, expected) < 0)
+    {
+        state.late += 1;
+        return;
+    }
+    let mut au = bytes[offset..].to_vec();
+    if fragmented {
+        let now = std::time::Instant::now();
+        let entry = state
+            .fragments
+            .entry(seq)
+            .or_insert_with(|| FragmentedFrame {
+                key,
+                parts,
+                got: vec![None; parts as usize],
+                count: 0,
+                first_seen: now,
+            });
+        if entry.got[part as usize].is_none() {
+            entry.got[part as usize] = Some(bytes[offset..].to_vec());
+            entry.count += 1;
+        }
+        if entry.count < entry.parts {
+            if state.fragments.len() > 32 {
+                state.fragments.clear();
+                if !state.waiting_key {
+                    note_video_loss(state, channel).await;
+                }
+            }
+            return;
+        }
+        let Some(entry) = state.fragments.remove(&seq) else {
+            return;
+        };
+        au = Vec::new();
+        for piece in entry.got.into_iter().flatten() {
+            au.extend_from_slice(&piece);
+        }
+    }
+    if state.expected.is_none() {
+        state.expected = Some(seq);
+    }
+    let mut expected = state.expected.unwrap_or(seq);
+    let mut diff = seq_distance(seq, expected);
+    if diff < 0 && key && state.waiting_key {
+        expected = seq;
+        state.expected = Some(seq);
+        diff = 0;
+    }
+    if diff < 0 {
+        state.late += 1;
+        return;
+    }
+    if key {
+        let older: Vec<u32> = state
+            .reordered
+            .keys()
+            .copied()
+            .filter(|buffered| seq_distance(*buffered, seq) < 0)
+            .collect();
+        for buffered in older {
+            state.reordered.remove(&buffered);
+        }
+    }
+    let frame = ReorderedFrame {
+        au,
+        key,
+        first_seen: std::time::Instant::now(),
+    };
+    if diff == 0 || key {
+        deliver_video_frame(state, decoder, channel, seq, frame.au, frame.key).await;
+    } else {
+        state.reordered.insert(seq, frame);
+        if state.reordered.len() > 16 && !state.waiting_key {
+            note_video_loss(state, channel).await;
+        }
+    }
+    loop {
+        let Some(expected) = state.expected else {
+            break;
+        };
+        let Some(entry) = state.reordered.remove(&expected) else {
+            break;
+        };
+        deliver_video_frame(state, decoder, channel, expected, entry.au, entry.key).await;
+    }
+}
 async fn video_decode(
     video: Receiver<Bytes>,
     idr: Receiver<Bytes>,
     decoder: Arc<Mutex<Decoder>>,
     events: Sender<Event>,
-    video_channel: Arc<RTCDataChannel>,
+    keyframe_channel: Arc<RTCDataChannel>,
 ) {
-    let mut fragments: HashMap<u32, (u16, HashMap<u16, Vec<u8>>)> = HashMap::new();
-    let mut waiting_key = true;
-    let mut next_seq = None;
-    let mut decoded = 0usize;
-    let mut last = std::time::Instant::now();
+    let mut state = VideoState::new();
+    let mut last_fed = 0usize;
+    let mut last_stats = std::time::Instant::now();
+    request_keyframe(&mut state, &keyframe_channel, true).await;
     loop {
-        tokio::select! {biased;x=idr.recv()=>{if let Ok(b)=x{handle(b,true,&mut fragments,&decoder,&video_channel,&mut waiting_key,&mut next_seq).await}else{break}},x=video.recv()=>{if let Ok(b)=x{handle(b,false,&mut fragments,&decoder,&video_channel,&mut waiting_key,&mut next_seq).await}else{break}},_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{if last.elapsed()>=std::time::Duration::from_secs(1){let d=decoder.lock().await;let _=events.send(Event::Stats(format!("{} fps  {} decoded  {} dropped",decoded,d.decoded,d.dropped))).await;decoded=0;last=std::time::Instant::now()}}}
-    }
-    async fn handle(
-        b: Bytes,
-        key: bool,
-        fragments: &mut HashMap<u32, (u16, HashMap<u16, Vec<u8>>)>,
-        decoder: &Arc<Mutex<Decoder>>,
-        video_channel: &Arc<RTCDataChannel>,
-        waiting_key: &mut bool,
-        next_seq: &mut Option<u32>,
-    ) {
-        if b.len() < 5 {
-            return;
-        }
-        let seq = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let flags = b[4];
-        if flags & 8 != 0 {
-            return;
-        }
-        let mut at = 5;
-        let payload = if flags & 2 != 0 {
-            if b.len() < 9 {
-                return;
-            }
-            let part = u16::from_le_bytes([b[5], b[6]]);
-            let parts = u16::from_le_bytes([b[7], b[8]]);
-            at = 9;
-            if flags & 4 != 0 {
-                at += 8
-            }
-            let e = fragments.entry(seq).or_insert((parts, HashMap::new()));
-            e.1.insert(part, b[at..].to_vec());
-            if e.1.len() < e.0 as usize {
-                return;
-            }
-            let mut all = Vec::new();
-            for i in 0..e.0 {
-                if let Some(p) = e.1.get(&i) {
-                    all.extend_from_slice(p)
+        tokio::select! {
+            x = idr.recv() => {
+                if let Ok(bytes) = x {
+                    process_video_message(bytes, true, &mut state, &decoder, &keyframe_channel).await;
+                } else {
+                    break;
                 }
             }
-            fragments.remove(&seq);
-            all
-        } else {
-            if flags & 4 != 0 {
-                at += 8
+            x = video.recv() => {
+                if let Ok(bytes) = x {
+                    process_video_message(bytes, false, &mut state, &decoder, &keyframe_channel).await;
+                } else {
+                    break;
+                }
             }
-            b[at..].to_vec()
-        };
-        if payload.is_empty() {
-            return;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                expire_video_state(&mut state, &keyframe_channel).await;
+                if last_stats.elapsed() >= std::time::Duration::from_secs(1) {
+                    let decoder_guard = decoder.lock().await;
+                    let _ = events.send(Event::Stats(format!(
+                        "{} fps  {} fed  {} decoded  {} dropped  {} gaps  {} kf",
+                        state.fed - last_fed, state.fed, decoder_guard.decoded, decoder_guard.dropped,
+                        state.gaps, state.kf_requests
+                    ))).await;
+                    last_fed = state.fed;
+                    last_stats = std::time::Instant::now();
+                }
+            }
         }
-        let keyframe = key || flags & 1 != 0;
-        if keyframe {
-            *waiting_key = false;
-            *next_seq = Some(seq.wrapping_add(1))
-        } else if *waiting_key || next_seq.is_some_and(|expected| seq != expected) {
-            let _ = video_channel.send(&Bytes::from_static(b"KF")).await;
-            *waiting_key = true;
-            *next_seq = None;
-            return;
-        } else {
-            *next_seq = Some(seq.wrapping_add(1))
-        }
-        let _ = decoder.lock().await.decode(&payload, keyframe, seq);
     }
 }

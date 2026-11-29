@@ -1,7 +1,12 @@
 #![cfg(target_os = "macos")]
 use anyhow::{Result, bail};
-use core_foundation::{base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString};
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef, CVPixelBufferRetain, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use core_foundation::{
+    base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString,
+};
+use core_video::pixel_buffer::{
+    CVPixelBuffer, CVPixelBufferRef, CVPixelBufferRetain, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+};
 use std::{collections::HashSet, ffi::c_void, ptr, sync::mpsc};
 
 type OSStatus = i32;
