@@ -70,6 +70,13 @@ describe("bench-panel client summary", () => {
     expect(summary.packetsLostDelta).toBe(3);
     expect(summary.codec).toBe("H.264");
     expect(summary.route).toBe("direct");
+
+    const withBaseline = summarizeClientSamples(
+      [sample({ framesDropped: 5, packetsLost: 4 }), sample({ framesDropped: 7, packetsLost: 6 })],
+      { framesDropped: 2, packetsLost: 1 },
+    );
+    expect(withBaseline.framesDroppedDelta).toBe(5);
+    expect(withBaseline.packetsLostDelta).toBe(5);
   });
 
   test("selectBatchSources filters single, clips, synthetics, and all presets", () => {

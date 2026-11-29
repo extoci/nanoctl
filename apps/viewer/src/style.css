@@ -855,6 +855,20 @@ kbd {
   justify-content: space-between;
   align-items: center;
 }
+.bench-corpus-row {
+  display: flex;
+  gap: 6px;
+}
+.bench-corpus-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+}
 .bench-controls {
   display: flex;
   gap: 6px;

@@ -80,8 +80,14 @@ function nums(values: Array<number | null | undefined>): number[] {
   return values.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
 }
 
+export interface ClientCounterBaseline {
+  framesDropped: number;
+  packetsLost: number;
+}
+
 export function summarizeClientSamples(
   samples: readonly RemoteSessionMetrics[],
+  baseline?: ClientCounterBaseline | null,
 ): ClientBenchSummary {
   const fps = nums(samples.map((s) => s.fps));
   const mbps = nums(samples.map((s) => (s.bitrateKbps === null ? null : s.bitrateKbps / 1000)));
@@ -90,6 +96,8 @@ export function summarizeClientSamples(
   const loss = nums(samples.map((s) => s.lossPercent));
   const first = samples[0];
   const last = samples.at(-1);
+  const startDropped = baseline?.framesDropped ?? first?.framesDropped ?? 0;
+  const startLost = baseline?.packetsLost ?? first?.packetsLost ?? 0;
   return {
     samples: samples.length,
     fpsP50: percentile(fps, 0.5),
@@ -101,8 +109,8 @@ export function summarizeClientSamples(
     decodeMsP50: percentile(decode, 0.5),
     decodeMsP95: percentile(decode, 0.95),
     lossPercentAvg: loss.length > 0 ? loss.reduce((a, b) => a + b, 0) / loss.length : null,
-    framesDroppedDelta: first && last ? Math.max(0, last.framesDropped - first.framesDropped) : 0,
-    packetsLostDelta: first && last ? Math.max(0, last.packetsLost - first.packetsLost) : 0,
+    framesDroppedDelta: last ? Math.max(0, last.framesDropped - startDropped) : 0,
+    packetsLostDelta: last ? Math.max(0, last.packetsLost - startLost) : 0,
     codec: last?.codec ?? null,
     decoder: last?.decoder ?? null,
     resolution: last?.resolution ?? null,

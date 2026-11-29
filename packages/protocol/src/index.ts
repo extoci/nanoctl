@@ -251,6 +251,7 @@ export type BenchModeInfo = {
   readonly height: number;
   readonly fps: number;
   readonly outDir?: string;
+  readonly corpusDir?: string | null;
   readonly sources: readonly BenchModeSource[];
 };
 
