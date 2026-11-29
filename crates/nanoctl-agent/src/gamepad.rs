@@ -664,13 +664,27 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                 target
                     .wait_ready()
                     .context("ViGEmBus Xbox 360 wait_ready")?;
-                Ok(Box::new(target))
+                let feedback = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                if let Ok(notification) = target.request_notification() {
+                    let feedback = std::sync::Arc::clone(&feedback);
+                    let slot = _slot as u8;
+                    std::mem::drop(notification.spawn_thread(move |_, data| {
+                        let mut pending = feedback.lock().unwrap();
+                        if pending.len() >= 64 {
+                            pending.remove(0);
+                        }
+                        pending.push(FeedbackMessage::Rumble {
+                            slot,
+                            low_frequency: u16::from(data.large_motor) * 257,
+                            high_frequency: u16::from(data.small_motor) * 257,
+                            duration_ms: 0,
+                        });
+                    }));
+                }
+                Ok(Box::new(Xbox360Backend { target, feedback }))
             }
             PadKind::DualShock4 => {
-                let mut target = vigem_client::DualShock4Wired::new(
-                    client,
-                    vigem_client::TargetId::DUALSHOCK4_WIRED,
-                );
+                let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
                 target.plugin().context("ViGEmBus DualShock 4 plugin")?;
                 target
                     .wait_ready()
@@ -701,10 +715,16 @@ fn map_vigem_update(result: Result<(), vigem_client::Error>) -> Result<UpdateSta
 }
 
 #[cfg(all(feature = "media", target_os = "windows"))]
-impl GamepadBackend for vigem_client::Xbox360Wired<vigem_client::Client> {
+struct Xbox360Backend {
+    target: vigem_client::Xbox360Wired<vigem_client::Client>,
+    feedback: std::sync::Arc<std::sync::Mutex<Vec<FeedbackMessage>>>,
+}
+
+#[cfg(all(feature = "media", target_os = "windows"))]
+impl GamepadBackend for Xbox360Backend {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         let Report(buttons, lt, rt, lx, ly, rx, ry) = report.state;
-        map_vigem_update(self.update(&vigem_client::XGamepad {
+        map_vigem_update(self.target.update(&vigem_client::XGamepad {
             buttons: buttons.into(),
             left_trigger: lt,
             right_trigger: rt,
@@ -713,6 +733,10 @@ impl GamepadBackend for vigem_client::Xbox360Wired<vigem_client::Client> {
             thumb_rx: rx,
             thumb_ry: ry,
         }))
+    }
+
+    fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        std::mem::take(&mut *self.feedback.lock().unwrap())
     }
 }
 
@@ -772,21 +796,40 @@ fn encode_ds4(Report(buttons, lt, rt, lx, ly, rx, ry): Report, ds4: Ds4Buttons) 
 }
 
 #[cfg(all(feature = "media", target_os = "windows"))]
-impl GamepadBackend for vigem_client::DualShock4Wired<vigem_client::Client> {
+impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         let encoded = encode_ds4(report.state, report.ds4.unwrap_or_default());
-        let [thumb_lx, thumb_ly, thumb_rx, thumb_ry] = encoded.sticks;
-        let [trigger_l, trigger_r] = encoded.triggers;
-        map_vigem_update(self.update(&vigem_client::DS4Report {
-            thumb_lx,
-            thumb_ly,
-            thumb_rx,
-            thumb_ry,
-            buttons: encoded.buttons,
-            special: encoded.special,
-            trigger_l,
-            trigger_r,
-        }))
+        match self.update_ex(encoded) {
+            Ok(()) => {
+                self.note_report(encoded);
+                Ok(UpdateStatus::Applied)
+            }
+            Err(ERROR_NO_MORE_ITEMS) => Ok(UpdateStatus::Retry),
+            Err(error) => Err(anyhow::anyhow!(
+                "ViGEmBus DS4 extended update failed: Win32 error {error}"
+            )),
+        }
+    }
+
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+        if self.set_extended(state)
+            && let Some(report) = self.last_report()
+        {
+            match self.update_ex(report) {
+                Ok(()) => self.mark_extended_retry(false),
+                Err(ERROR_NO_MORE_ITEMS) => self.mark_extended_retry(true),
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "ViGEmBus DS4 extended update failed: Win32 error {error}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        self.poll_feedback()
     }
 }
 
