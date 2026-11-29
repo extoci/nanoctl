@@ -1,8 +1,8 @@
 /**
  * Models the first four seconds of x264 adaptation on trivially easy scrolling
  * screen content. Packet sizes come from exact ffmpeg/libx264 encodes; the
- * frame schedule mirrors AdaptPolicy (one 30-frame trivial-content window, then either
- * the old 90-frame tier2 window or the direct top-tier jump).
+ * frame schedule mirrors AdaptPolicy and compares the previous 30-frame
+ * trivial-content startup window with the current 10-frame direct top-tier jump.
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -32,7 +32,6 @@ const tiers: Tier[] = [
     threads: 0,
     refs: 1,
   },
-  { name: "tier2", preset: "veryfast", profile: "high", me: "umh", subme: 2, threads: 2, refs: 1 },
   { name: "tier4", preset: "fast", profile: "high", me: "umh", subme: 6, threads: 1, refs: 4 },
 ];
 
@@ -133,12 +132,11 @@ try {
   );
   const measured = new Map(tiers.map((tier) => [tier.name, encode(directory, image, tier)]));
   const tier0 = measured.get("tier0")!;
-  const tier2 = measured.get("tier2")!;
   const tier4 = measured.get("tier4")!;
-  // Before: 1s tier0, 1.5s tier2, then 1.5s tier4 (plus one re-open IDR each).
-  // After: 0.5s tier0, then 3.5s directly in tier4 (one fewer re-open IDR).
-  const before = cost(tier0, 60) + cost(tier2, 90) + cost(tier4, 90);
-  const after = cost(tier0, 30) + cost(tier4, 210);
+  // Before: 0.5s tier0, then 3.5s in tier4.
+  // After: ten tier0 deltas, then the rest directly in tier4.
+  const before = cost(tier0, 30) + cost(tier4, 210);
+  const after = cost(tier0, 10) + cost(tier4, 230);
   const kbps = (bytes: number) => ((bytes * 8) / 4 / 1000).toFixed(1);
   const saved = (1 - after / before) * 100;
   for (const [name, packets] of measured) {
