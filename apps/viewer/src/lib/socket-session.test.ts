@@ -19,7 +19,7 @@ afterEach(() => {
 const info: HostInfo = {
   hostName: "desktop",
   platform: "linux",
-  version: "3.0.0-alpha.31",
+  version: "3.0.0-alpha.32",
   displays: [],
   remoteInput: false,
   viewer: {
