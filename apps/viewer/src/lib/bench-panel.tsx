@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { BenchModeInfo } from "@nanoctl/protocol";
+import type { BenchModeInfo, BenchModeSource } from "@nanoctl/protocol";
 import {
   buildBatchBundle,
   collectClientInfo,
@@ -36,8 +36,11 @@ export function BenchHostPanel(props: {
   live: boolean;
 }) {
   const { benchMode, hostName, metrics, live } = props;
-  const clipCount = benchMode.sources.filter((s) => s.kind === "clip").length;
-  const syntheticCount = benchMode.sources.filter((s) => s.kind === "synthetic").length;
+  const [sources, setSources] = useState<readonly BenchModeSource[]>(benchMode.sources);
+  const [corpusPath, setCorpusPath] = useState(benchMode.corpusDir ?? "");
+  const [loadingCorpus, setLoadingCorpus] = useState(false);
+  const clipCount = sources.filter((s) => s.kind === "clip").length;
+  const syntheticCount = sources.filter((s) => s.kind === "synthetic").length;
 
   const [collapsed, setCollapsed] = useState(false);
   const [preset, setPreset] = useState<BatchPreset>("single");
@@ -67,6 +70,49 @@ export function BenchHostPanel(props: {
     };
   }, []);
 
+  const loadCorpusFolder = async () => {
+    const trimmed = corpusPath.trim();
+    if (!trimmed) {
+      setError("Enter a host folder path (e.g. C:\\Users\\You\\Videos).");
+      return;
+    }
+    setError("");
+    setLoadingCorpus(true);
+    try {
+      const response = await fetch("/v1/bench/corpus", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: trimmed }),
+      });
+      if (!response.ok) {
+        throw new Error((await response.text()).trim() || `Load failed (${response.status})`);
+      }
+      const payload = (await response.json()) as {
+        corpusDir?: string;
+        clipCount?: number;
+        sources?: BenchModeSource[];
+      };
+      if (mountedRef.current && Array.isArray(payload.sources)) {
+        setSources(payload.sources);
+        if (payload.corpusDir) setCorpusPath(payload.corpusDir);
+        const loadedClips = payload.clipCount ?? 0;
+        if (loadedClips > 0) {
+          setPreset("clips");
+        } else {
+          setError("No supported video clips found in that folder or its subfolders.");
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLoadingCorpus(false);
+      }
+    }
+  };
+
   const runSingleSource = async (
     sourceId: string,
     durationSec: number,
@@ -74,6 +120,13 @@ export function BenchHostPanel(props: {
     batchIndex?: number,
     batchTotal?: number,
   ): Promise<MultiHostBenchResult | null> => {
+    const progressPrefix =
+      batchIndex !== undefined && batchTotal !== undefined && batchTotal > 1
+        ? `Run ${batchIndex}/${batchTotal} · `
+        : "";
+    if (mountedRef.current) {
+      setStatusText(`${progressPrefix}Loading ${shortSourceLabel(sourceId)}…`);
+    }
     const startResponse = await fetch("/v1/bench/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -86,12 +139,16 @@ export function BenchHostPanel(props: {
     }
 
     const samples: TimedClientSample[] = [];
+    const baselineMetrics = metricsRef.current;
+    const baseline = baselineMetrics
+      ? {
+          framesDropped: baselineMetrics.framesDropped,
+          packetsLost: baselineMetrics.packetsLost,
+        }
+      : null;
+    let lastRecordedMetrics: RemoteSessionMetrics | null = baselineMetrics;
     const startedAt = Date.now();
     const durationMs = durationSec * 1000;
-    const progressPrefix =
-      batchIndex !== undefined && batchTotal !== undefined && batchTotal > 1
-        ? `Run ${batchIndex}/${batchTotal} · `
-        : "";
 
     if (mountedRef.current) {
       setRemaining(durationSec);
@@ -115,7 +172,10 @@ export function BenchHostPanel(props: {
       timerId = window.setInterval(() => {
         const elapsedMs = Date.now() - startedAt;
         const current = metricsRef.current;
-        if (current) {
+        // Record only fresh metrics snapshots so faster panel polling never
+        // duplicates unchanged browser stats windows.
+        if (current && current !== lastRecordedMetrics) {
+          lastRecordedMetrics = current;
           samples.push({
             ...current,
             tSec: Math.round(elapsedMs / 100) / 10,
@@ -129,7 +189,7 @@ export function BenchHostPanel(props: {
         if (elapsedMs >= durationMs || cancelledRef.current) {
           done();
         }
-      }, 500);
+      }, 250);
     });
 
     const stopResponse = await fetch("/v1/bench/stop", { method: "POST" });
@@ -153,7 +213,7 @@ export function BenchHostPanel(props: {
       source: payload.source ?? sourceId,
       durationSeconds: durationSec,
       clientInfo,
-      client: summarizeClientSamples(samples),
+      client: summarizeClientSamples(samples, baseline),
       clientSamples: samples,
       host: payload.host ?? {},
     };
@@ -191,9 +251,9 @@ export function BenchHostPanel(props: {
   };
 
   const startRun = async () => {
-    const queue = selectBatchSources(benchMode.sources, preset, source);
+    const queue = selectBatchSources(sources, preset, source);
     if (queue.length === 0) {
-      setError("No benchmark sources selected. Pass --corpus <folder> on the host for clips.");
+      setError("No clips loaded. Paste a host folder path below or pass --corpus <folder>.");
       return;
     }
     const newSessionId = makeBenchSessionId();
@@ -293,7 +353,7 @@ export function BenchHostPanel(props: {
   const hostCpu =
     typeof latest?.host.processCpuPercent === "number" ? latest.host.processCpuPercent : null;
   const hostRss = typeof latest?.host.peakRssMb === "number" ? latest.host.peakRssMb : null;
-  const selectedQueueCount = selectBatchSources(benchMode.sources, preset, source).length;
+  const selectedQueueCount = selectBatchSources(sources, preset, source).length;
 
   return (
     <div
@@ -305,6 +365,26 @@ export function BenchHostPanel(props: {
         <strong>Bench Mode</strong>
         <button type="button" onClick={() => setCollapsed(true)} aria-label="Minimize bench panel">
           —
+        </button>
+      </div>
+      <div className="bench-corpus-row">
+        <input
+          type="text"
+          aria-label="Host clips folder path"
+          placeholder="Host clips folder (e.g. C:\Users\You\Videos)"
+          value={corpusPath}
+          disabled={running || loadingCorpus}
+          onChange={(e) => setCorpusPath(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void loadCorpusFolder();
+          }}
+        />
+        <button
+          type="button"
+          disabled={running || loadingCorpus || !corpusPath.trim()}
+          onClick={() => void loadCorpusFolder()}
+        >
+          {loadingCorpus ? "…" : "Load"}
         </button>
       </div>
       <div className="bench-controls">
@@ -319,7 +399,7 @@ export function BenchHostPanel(props: {
             All Clips ({clipCount})
           </option>
           <option value="synthetics">All Synthetics ({syntheticCount})</option>
-          <option value="all">Everything ({benchMode.sources.length})</option>
+          <option value="all">Everything ({sources.length})</option>
         </select>
         {preset === "single" && (
           <select
@@ -328,7 +408,7 @@ export function BenchHostPanel(props: {
             disabled={running}
             onChange={(e) => setSource(e.target.value)}
           >
-            {benchMode.sources.map((item) => (
+            {sources.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.label}
               </option>

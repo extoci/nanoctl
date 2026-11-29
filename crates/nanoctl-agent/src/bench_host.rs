@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -94,6 +94,13 @@ pub struct SaveBenchReportRequest {
     pub host: Value,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadCorpusRequest {
+    pub path: String,
+    pub max_clips: Option<usize>,
+}
+
 struct ActiveBenchRun {
     running: bool,
     generation: u64,
@@ -103,6 +110,7 @@ struct ActiveBenchRun {
     fps: u16,
     duration_secs: u64,
     started_at: Option<Instant>,
+    switch_latency_ms: Option<u64>,
     sampler_stop: Option<Arc<AtomicBool>>,
     #[cfg(feature = "media")]
     initial_pipe: Option<HashMap<&'static str, u64>>,
@@ -111,9 +119,13 @@ struct ActiveBenchRun {
 }
 
 pub struct BenchHostState {
-    sources: Vec<BenchSourceInfo>,
+    sources: Mutex<Vec<BenchSourceInfo>>,
+    corpus_dir: Mutex<Option<PathBuf>>,
+    max_clips: Option<usize>,
     out_dir: PathBuf,
     active: Mutex<ActiveBenchRun>,
+    ready_generation: Arc<AtomicU64>,
+    last_source_error: Arc<Mutex<Option<(u64, String)>>>,
     timeline: Arc<Mutex<Vec<Value>>>,
     report_lock: Mutex<()>,
     #[cfg(feature = "media")]
@@ -164,12 +176,60 @@ fn is_video_ext(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "mov" | "webm" | "avi" | "ts" | "y4m"
+                "mp4"
+                    | "mkv"
+                    | "mov"
+                    | "webm"
+                    | "avi"
+                    | "ts"
+                    | "m2ts"
+                    | "m4v"
+                    | "flv"
+                    | "wmv"
+                    | "mpg"
+                    | "mpeg"
+                    | "y4m"
             )
         })
 }
 
+const DEFAULT_MAX_CORPUS_CLIPS: usize = 256;
+const MAX_CORPUS_SCAN_DEPTH: usize = 8;
+
+fn collect_video_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    if depth > MAX_CORPUS_SCAN_DEPTH {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read directory {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            // Best-effort descent into subfolders so one unreadable folder does
+            // not abort discovery for the rest of a gaming clips directory.
+            let _ = collect_video_files(&path, depth + 1, out);
+        } else if path.is_file() && is_video_ext(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn discover_corpus_sources(corpus_dir: &Path) -> Result<Vec<BenchSourceInfo>> {
+    discover_corpus_sources_limited(corpus_dir, Some(DEFAULT_MAX_CORPUS_CLIPS))
+}
+
+pub fn discover_corpus_sources_limited(
+    corpus_dir: &Path,
+    max_clips: Option<usize>,
+) -> Result<Vec<BenchSourceInfo>> {
     ensure!(
         corpus_dir.is_dir(),
         "corpus directory does not exist: {}",
@@ -221,16 +281,29 @@ pub fn discover_corpus_sources(corpus_dir: &Path) -> Result<Vec<BenchSourceInfo>
         return Ok(out);
     }
 
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(corpus_dir)?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.is_file() && is_video_ext(p))
-        .collect();
+    let mut entries = Vec::new();
+    collect_video_files(corpus_dir, 0, &mut entries)?;
     entries.sort();
+    let limit = match max_clips {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => DEFAULT_MAX_CORPUS_CLIPS,
+    };
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
-    for path in entries.into_iter().take(64) {
+    for path in entries.into_iter().take(limit) {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
-        let slug = slugify(stem);
+        let rel_parent = path
+            .strip_prefix(corpus_dir)
+            .ok()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+        let slug_source = match &rel_parent {
+            Some(dir_name) => format!("{dir_name}-{stem}"),
+            None => stem.to_owned(),
+        };
+        let slug = slugify(&slug_source);
         let base_slug = if slug.is_empty() {
             format!("clip-{}", out.len() + 1)
         } else {
@@ -242,10 +315,14 @@ pub fn discover_corpus_sources(corpus_dir: &Path) -> Result<Vec<BenchSourceInfo>
             id_slug = format!("{base_slug}-{suffix}");
             suffix += 1;
         }
-        let bucket = guess_bucket(&id_slug).to_owned();
+        let bucket = guess_bucket(&slug_source).to_owned();
+        let label = match &rel_parent {
+            Some(dir_name) => format!("{dir_name} / {stem} ({bucket})"),
+            None => format!("{id_slug} ({bucket})"),
+        };
         out.push(BenchSourceInfo {
             id: format!("clip:{id_slug}"),
-            label: format!("{id_slug} ({bucket})"),
+            label,
             kind: "clip".to_owned(),
             bucket,
             path: Some(path),
@@ -259,9 +336,10 @@ pub fn discover_corpus_sources(corpus_dir: &Path) -> Result<Vec<BenchSourceInfo>
     Ok(out)
 }
 
-pub fn build_sources(
+pub fn build_sources_limited(
     corpus_dir: Option<&Path>,
     input_file: Option<&Path>,
+    max_clips: Option<usize>,
 ) -> Result<Vec<BenchSourceInfo>> {
     let mut sources: Vec<BenchSourceInfo> = SYNTHETIC_LIST
         .iter()
@@ -279,34 +357,40 @@ pub fn build_sources(
         })
         .collect();
     if let Some(path) = input_file {
-        ensure!(path.is_file(), "input clip not found: {}", path.display());
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
-        let slug = slugify(stem);
-        sources.push(BenchSourceInfo {
-            id: format!("clip:{slug}"),
-            label: format!("{slug} (input)"),
-            kind: "clip".to_owned(),
-            bucket: guess_bucket(stem).to_owned(),
-            path: Some(path.to_path_buf()),
-            start_sec: None,
-            seconds: None,
-            width: None,
-            height: None,
-            fps: None,
-        });
+        if path.is_dir() {
+            sources.extend(discover_corpus_sources_limited(path, max_clips)?);
+        } else {
+            ensure!(path.is_file(), "input clip not found: {}", path.display());
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
+            let slug = slugify(stem);
+            sources.push(BenchSourceInfo {
+                id: format!("clip:{slug}"),
+                label: format!("{slug} (input)"),
+                kind: "clip".to_owned(),
+                bucket: guess_bucket(stem).to_owned(),
+                path: Some(path.to_path_buf()),
+                start_sec: None,
+                seconds: None,
+                width: None,
+                height: None,
+                fps: None,
+            });
+        }
     }
     if let Some(dir) = corpus_dir {
-        sources.extend(discover_corpus_sources(dir)?);
+        sources.extend(discover_corpus_sources_limited(dir, max_clips)?);
     }
     Ok(sources)
 }
 
 impl BenchHostState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         default_scene: &str,
         corpus_dir: Option<&Path>,
         input_file: Option<&Path>,
         out_dir: Option<&Path>,
+        max_clips: Option<usize>,
         width: u32,
         height: u32,
         fps: u16,
@@ -315,8 +399,11 @@ impl BenchHostState {
             width >= 160 && width.is_multiple_of(2) && height >= 64 && height.is_multiple_of(2),
             "dimensions must be even and >= 160x64"
         );
-        let sources = build_sources(corpus_dir, input_file)?;
-        let initial_source = if let Some(path) = input_file {
+        let sources = build_sources_limited(corpus_dir, input_file, max_clips)?;
+        let initial_corpus_dir = corpus_dir
+            .map(Path::to_path_buf)
+            .or_else(|| input_file.filter(|p| p.is_dir()).map(Path::to_path_buf));
+        let initial_source = if let Some(path) = input_file.filter(|p| p.is_file()) {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
             format!("clip:{}", slugify(stem))
         } else {
@@ -336,7 +423,9 @@ impl BenchHostState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("nanoctl-bench-results"));
         Ok(Arc::new(Self {
-            sources,
+            sources: Mutex::new(sources),
+            corpus_dir: Mutex::new(initial_corpus_dir),
+            max_clips,
             out_dir: resolved_out_dir,
             active: Mutex::new(ActiveBenchRun {
                 running: false,
@@ -347,12 +436,15 @@ impl BenchHostState {
                 fps,
                 duration_secs: 15,
                 started_at: None,
+                switch_latency_ms: None,
                 sampler_stop: None,
                 #[cfg(feature = "media")]
                 initial_pipe: None,
                 #[cfg(feature = "media")]
                 initial_cpu_seconds: None,
             }),
+            ready_generation: Arc::new(AtomicU64::new(0)),
+            last_source_error: Arc::new(Mutex::new(None)),
             timeline: Arc::new(Mutex::new(Vec::new())),
             report_lock: Mutex::new(()),
             #[cfg(feature = "media")]
@@ -364,8 +456,24 @@ impl BenchHostState {
         &self.out_dir
     }
 
+    pub fn clip_count(&self) -> usize {
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.kind == "clip")
+            .count()
+    }
+
     pub fn info_json(&self) -> Value {
         let active = self.active.lock().unwrap();
+        let sources = self.sources.lock().unwrap().clone();
+        let corpus_dir = self
+            .corpus_dir
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.display().to_string());
         json!({
             "enabled": true,
             "running": active.running,
@@ -374,12 +482,20 @@ impl BenchHostState {
             "height": active.height,
             "fps": active.fps,
             "outDir": self.out_dir.display().to_string(),
-            "sources": self.sources,
+            "corpusDir": corpus_dir,
+            "sources": sources,
         })
     }
 
     pub fn status_json(&self) -> Value {
         let active = self.active.lock().unwrap();
+        let sources = self.sources.lock().unwrap().clone();
+        let corpus_dir = self
+            .corpus_dir
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.display().to_string());
         let elapsed_secs = active
             .started_at
             .map(|t| t.elapsed().as_secs_f64())
@@ -394,14 +510,44 @@ impl BenchHostState {
             "height": active.height,
             "fps": active.fps,
             "outDir": self.out_dir.display().to_string(),
+            "corpusDir": corpus_dir,
             "durationSeconds": active.duration_secs,
             "elapsedSeconds": elapsed_secs,
-            "sources": self.sources,
+            "sources": sources,
             "host": live_host,
         })
     }
 
-    pub fn start(&self, req: StartBenchRequest) -> Result<Value> {
+    pub fn load_corpus(&self, req: LoadCorpusRequest) -> Result<Value> {
+        let trimmed = req.path.trim().trim_matches('"');
+        ensure!(!trimmed.is_empty(), "corpus folder path cannot be empty");
+        let dir = PathBuf::from(trimmed);
+        let limit = req.max_clips.or(self.max_clips);
+        let new_sources = if dir.is_dir() {
+            build_sources_limited(Some(&dir), None, limit)?
+        } else if dir.is_file() {
+            build_sources_limited(None, Some(&dir), limit)?
+        } else {
+            anyhow::bail!("folder or clip does not exist on host: {}", dir.display());
+        };
+        let clip_count = new_sources.iter().filter(|s| s.kind == "clip").count();
+        *self.sources.lock().unwrap() = new_sources.clone();
+        *self.corpus_dir.lock().unwrap() = Some(dir.clone());
+        tracing::info!(
+            target: "nanoctl::status",
+            corpus = %dir.display(),
+            clips = clip_count,
+            "Reloaded bench corpus folder"
+        );
+        Ok(json!({
+            "corpusDir": dir.display().to_string(),
+            "clipCount": clip_count,
+            "sources": new_sources,
+        }))
+    }
+
+    fn prepare_start(&self, req: StartBenchRequest) -> Result<u64> {
+        let sources = self.sources.lock().unwrap();
         let mut active = self.active.lock().unwrap();
         if let Some(prev_stop) = active.sampler_stop.take() {
             prev_stop.store(true, Ordering::Release);
@@ -413,7 +559,7 @@ impl BenchHostState {
                 format!("synthetic:{source}")
             };
             ensure!(
-                self.sources.iter().any(|s| s.id == resolved),
+                sources.iter().any(|s| s.id == resolved),
                 "unknown bench source '{resolved}'"
             );
             active.source_id = resolved;
@@ -437,10 +583,20 @@ impl BenchHostState {
             active.fps = fps;
         }
         active.duration_secs = req.seconds.unwrap_or(15).clamp(3, 600);
-        active.running = true;
+        active.running = false;
+        active.started_at = None;
+        active.switch_latency_ms = None;
         active.generation = active.generation.wrapping_add(1);
+        *self.last_source_error.lock().unwrap() = None;
+        Ok(active.generation)
+    }
+
+    fn begin_measurement_window(&self, switch_latency_ms: Option<u64>) -> Value {
+        let mut active = self.active.lock().unwrap();
+        active.running = true;
         let started_at = Instant::now();
         active.started_at = Some(started_at);
+        active.switch_latency_ms = switch_latency_ms;
         self.timeline.lock().unwrap().clear();
 
         #[cfg(feature = "media")]
@@ -520,7 +676,7 @@ impl BenchHostState {
                 });
             }
         }
-        Ok(json!({
+        json!({
             "running": true,
             "generation": active.generation,
             "source": active.source_id,
@@ -528,7 +684,48 @@ impl BenchHostState {
             "height": active.height,
             "fps": active.fps,
             "durationSeconds": active.duration_secs,
-        }))
+            "switchLatencyMs": switch_latency_ms,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn start(&self, req: StartBenchRequest) -> Result<Value> {
+        let _generation = self.prepare_start(req)?;
+        Ok(self.begin_measurement_window(None))
+    }
+
+    /// Switches the active benchmark source and, when a live feeder is attached,
+    /// waits until the feeder has emitted the first frame of the new source
+    /// before starting the timed measurement window. Prevents FFmpeg startup
+    /// pauses from leaking into `t=0..2s` as fake 0-FPS stalls.
+    pub async fn start_and_wait(&self, req: StartBenchRequest) -> Result<Value> {
+        let generation = self.prepare_start(req)?;
+        let switch_started = Instant::now();
+        #[cfg(feature = "media")]
+        let has_live_feeder = self.live_stats.lock().unwrap().is_some();
+        #[cfg(not(feature = "media"))]
+        let has_live_feeder = false;
+
+        let switch_latency_ms = if has_live_feeder {
+            let deadline = Instant::now() + std::time::Duration::from_secs(8);
+            while self.ready_generation.load(Ordering::Acquire) < generation {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out waiting 8s for benchmark source to produce its first frame"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            if let Some((err_gen, err_msg)) = self.last_source_error.lock().unwrap().clone()
+                && err_gen == generation
+            {
+                anyhow::bail!("{err_msg}");
+            }
+            Some(switch_started.elapsed().as_millis() as u64)
+        } else {
+            None
+        };
+        Ok(self.begin_measurement_window(switch_latency_ms))
     }
 
     pub fn stop(&self) -> Value {
@@ -541,6 +738,7 @@ impl BenchHostState {
             .take()
             .map(|t| t.elapsed().as_secs_f64().max(0.001))
             .unwrap_or(0.0);
+        let switch_latency_ms = active.switch_latency_ms.take();
         active.running = false;
         let timeline = std::mem::take(&mut *self.timeline.lock().unwrap());
         let host_env = host_env_json();
@@ -554,7 +752,13 @@ impl BenchHostState {
                 .as_ref()
                 .map(|s| crate::replay_bench::pipeline_stats_snapshot(s));
             let cpu_end = crate::replay_bench::sample_process_cpu().map(|c| c.cpu_seconds);
-            let peak_rss_mb = crate::replay_bench::sample_peak_rss_mb();
+            let process_peak_rss_mb = crate::replay_bench::sample_peak_rss_mb();
+            let run_peak_rss_mb = timeline
+                .iter()
+                .filter_map(|pt| pt["rssMb"].as_f64())
+                .reduce(f64::max)
+                .or_else(crate::replay_bench::sample_current_rss_mb)
+                .or(process_peak_rss_mb);
             let cpu_percent = match (active.initial_cpu_seconds.take(), cpu_end) {
                 (Some(s), Some(e)) if elapsed > 0.0 => Some(((e - s).max(0.0) / elapsed) * 100.0),
                 _ => None,
@@ -588,13 +792,15 @@ impl BenchHostState {
             };
             json!({
                 "elapsedSeconds": elapsed,
+                "switchLatencyMs": switch_latency_ms,
                 "framesEncoded": frames_encoded,
                 "encodedFps": if elapsed > 0.0 { frames_encoded as f64 / elapsed } else { 0.0 },
                 "sendKbpsAvg": send_kbps,
                 "avgEncodeMs": (frames_encoded > 0).then(|| backend_ns as f64 / frames_encoded as f64 / 1e6),
                 "avgColorConvertMs": (frames_encoded > 0).then(|| color_ns as f64 / frames_encoded as f64 / 1e6),
                 "processCpuPercent": cpu_percent,
-                "peakRssMb": peak_rss_mb,
+                "peakRssMb": run_peak_rss_mb,
+                "processPeakRssMb": process_peak_rss_mb,
                 "hostEnv": host_env,
                 "pipeline": delta,
                 "timeline": timeline,
@@ -604,6 +810,7 @@ impl BenchHostState {
         #[cfg(not(feature = "media"))]
         let host_summary = json!({
             "elapsedSeconds": elapsed,
+            "switchLatencyMs": switch_latency_ms,
             "hostEnv": host_env,
             "timeline": timeline,
         });
@@ -787,7 +994,12 @@ impl BenchHostState {
 
     #[cfg(feature = "media")]
     fn find_source(&self, id: &str) -> Option<BenchSourceInfo> {
-        self.sources.iter().find(|s| s.id == id).cloned()
+        self.sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
     }
 }
 
@@ -884,12 +1096,15 @@ fn render_session_markdown(summary: &Value) -> String {
             rss.map_or_else(|| "n/a".into(), |r| format!("{r:.0}MB")),
         );
 
-        if let Some(f05) = fps05
-            && f05 < 50.0
+        if source != "synthetic:static-burst"
+            && let (Some(f50), Some(f05)) = (fps50, fps05)
         {
-            findings.push(format!(
-                "- **`{source}`**: low FPS floor (p05 = {f05:.1} fps)"
-            ));
+            let floor_threshold = (f50 * 0.75).min(48.0);
+            if f05 < floor_threshold {
+                findings.push(format!(
+                    "- **`{source}`**: low FPS floor (p05 = {f05:.1} vs p50 = {f50:.1} fps)"
+                ));
+            }
         }
         if dc_bp > 0 {
             findings.push(format!(
@@ -908,12 +1123,14 @@ fn render_session_markdown(summary: &Value) -> String {
                 "- **`{source}`**: high host encode time ({e:.1} ms avg)"
             ));
         }
-        if let Some(r99) = rtt99
-            && r99 > 40.0
-        {
-            findings.push(format!(
-                "- **`{source}`**: elevated RTT tail (p99 = {r99:.1} ms)"
-            ));
+        if let Some(r99) = rtt99 {
+            let spike_threshold = rtt50.map_or(80.0, |p50| (p50 * 2.5).max(80.0));
+            if r99 > spike_threshold {
+                findings.push(format!(
+                    "- **`{source}`**: RTT spike (p99 = {r99:.1} ms vs p50 = {} ms)",
+                    fmt(rtt50, 1)
+                ));
+            }
         }
     }
 
@@ -991,6 +1208,7 @@ fn run_live_feeder(bench: Arc<BenchHostState>, feeder: crate::media::FrameFeeder
     use std::time::Duration;
 
     let mut current_gen = 0u64;
+    let mut signaled_ready_gen = 0u64;
     let mut active_scene = crate::replay_bench::SyntheticScene::ScrollGrid;
     let mut active_w = 1280u32;
     let mut active_h = 720u32;
@@ -1033,12 +1251,21 @@ fn run_live_feeder(bench: Arc<BenchHostState>, feeder: crate::media::FrameFeeder
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("y4m"));
                 if is_y4m {
-                    if let Ok(file) = std::fs::File::open(&path)
-                        && let Ok(reader) = crate::replay_bench::Y4mReader::new(file)
-                    {
-                        active_w = reader.width as u32;
-                        active_h = reader.height as u32;
-                        raw_y4m_reader = Some((path, reader));
+                    match std::fs::File::open(&path).and_then(|file| {
+                        crate::replay_bench::Y4mReader::new(file).map_err(std::io::Error::other)
+                    }) {
+                        Ok(reader) => {
+                            active_w = reader.width as u32;
+                            active_h = reader.height as u32;
+                            raw_y4m_reader = Some((path, reader));
+                        }
+                        Err(err) => {
+                            let msg = format!("failed to open Y4M clip {}: {err}", path.display());
+                            tracing::warn!("{msg}");
+                            *bench.last_source_error.lock().unwrap() = Some((current_gen, msg));
+                            bench.ready_generation.store(current_gen, Ordering::Release);
+                            signaled_ready_gen = current_gen;
+                        }
                     }
                 } else {
                     let vf = format!(
@@ -1068,12 +1295,45 @@ fn run_live_feeder(bench: Arc<BenchHostState>, feeder: crate::media::FrameFeeder
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::null());
-                    if let Ok(mut child) = cmd.spawn()
-                        && let Some(stdout) = child.stdout.take()
-                        && let Ok(reader) = crate::replay_bench::Y4mReader::new(stdout)
-                    {
-                        clip_child = Some(child);
-                        clip_reader = Some(reader);
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            if let Some(stdout) = child.stdout.take() {
+                                match crate::replay_bench::Y4mReader::new(stdout) {
+                                    Ok(reader) => {
+                                        clip_child = Some(child);
+                                        clip_reader = Some(reader);
+                                    }
+                                    Err(err) => {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        let msg = format!(
+                                            "ffmpeg failed to decode clip {}: {err}",
+                                            path.display()
+                                        );
+                                        tracing::warn!("{msg}");
+                                        *bench.last_source_error.lock().unwrap() =
+                                            Some((current_gen, msg));
+                                        bench
+                                            .ready_generation
+                                            .store(current_gen, Ordering::Release);
+                                        signaled_ready_gen = current_gen;
+                                    }
+                                }
+                            } else {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "cannot spawn ffmpeg for clip {} (is ffmpeg on PATH?): {err}",
+                                path.display()
+                            );
+                            tracing::warn!("{msg}");
+                            *bench.last_source_error.lock().unwrap() = Some((current_gen, msg));
+                            bench.ready_generation.store(current_gen, Ordering::Release);
+                            signaled_ready_gen = current_gen;
+                        }
                     }
                 }
             }
@@ -1091,14 +1351,24 @@ fn run_live_feeder(bench: Arc<BenchHostState>, feeder: crate::media::FrameFeeder
                         &mut rng,
                     )
                 }),
-                _ => crate::replay_bench::render_synthetic(
-                    active_scene,
-                    active_w as usize,
-                    active_h as usize,
-                    active_fps,
-                    frame_id,
-                    &mut rng,
-                ),
+                _ => {
+                    if signaled_ready_gen != current_gen {
+                        let msg =
+                            format!("clip '{source_id}' produced no decodable frames from ffmpeg");
+                        tracing::warn!("{msg}");
+                        *bench.last_source_error.lock().unwrap() = Some((current_gen, msg));
+                        bench.ready_generation.store(current_gen, Ordering::Release);
+                        signaled_ready_gen = current_gen;
+                    }
+                    crate::replay_bench::render_synthetic(
+                        active_scene,
+                        active_w as usize,
+                        active_h as usize,
+                        active_fps,
+                        frame_id,
+                        &mut rng,
+                    )
+                }
             }
         } else if let Some((path, reader)) = raw_y4m_reader.as_mut() {
             match reader.next_frame() {
@@ -1137,6 +1407,12 @@ fn run_live_feeder(bench: Arc<BenchHostState>, feeder: crate::media::FrameFeeder
         );
         if !feeder.push_rgba(active_w, active_h, rgba) {
             break;
+        }
+        if signaled_ready_gen != current_gen {
+            origin = Instant::now();
+            tick = 0;
+            bench.ready_generation.store(current_gen, Ordering::Release);
+            signaled_ready_gen = current_gen;
         }
         frame_id = frame_id.wrapping_add(1).max(1);
         tick = tick.wrapping_add(1);
@@ -1214,6 +1490,7 @@ pub fn run_standalone_suite(
     scene_arg: Option<&str>,
     input_arg: Option<&Path>,
     corpus_dir: Option<&Path>,
+    max_clips: Option<usize>,
     clips_only: bool,
     seconds_override: Option<u64>,
     warmup_seconds: u64,
@@ -1273,19 +1550,24 @@ pub fn run_standalone_suite(
 
     let mut cases: Vec<BenchSourceInfo> = Vec::new();
     if let Some(path) = input_arg {
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
-        cases.push(BenchSourceInfo {
-            id: format!("clip:{}", slugify(stem)),
-            label: stem.to_owned(),
-            kind: "clip".to_owned(),
-            bucket: guess_bucket(stem).to_owned(),
-            path: Some(path.to_path_buf()),
-            start_sec: None,
-            seconds: None,
-            width: None,
-            height: None,
-            fps: None,
-        });
+        if path.is_dir() {
+            cases.extend(discover_corpus_sources_limited(path, max_clips)?);
+        } else {
+            ensure!(path.is_file(), "input clip not found: {}", path.display());
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
+            cases.push(BenchSourceInfo {
+                id: format!("clip:{}", slugify(stem)),
+                label: stem.to_owned(),
+                kind: "clip".to_owned(),
+                bucket: guess_bucket(stem).to_owned(),
+                path: Some(path.to_path_buf()),
+                start_sec: None,
+                seconds: None,
+                width: None,
+                height: None,
+                fps: None,
+            });
+        }
     } else {
         if !clips_only {
             let scene_names: Vec<&str> = match scene_arg {
@@ -1313,7 +1595,7 @@ pub fn run_standalone_suite(
             }
         }
         if let Some(dir) = corpus_dir {
-            cases.extend(discover_corpus_sources(dir)?);
+            cases.extend(discover_corpus_sources_limited(dir, max_clips)?);
         }
     }
     ensure!(!cases.is_empty(), "no benchmark cases selected");
@@ -1544,6 +1826,7 @@ mod tests {
             Some(dir.path()),
             None,
             Some(out_dir.path()),
+            None,
             1280,
             720,
             60,
@@ -1606,6 +1889,53 @@ mod tests {
     }
 
     #[test]
+    fn bench_host_discovers_nested_gaming_subfolders_and_supports_live_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Valorant")).unwrap();
+        std::fs::create_dir_all(dir.path().join("osu")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        std::fs::write(dir.path().join("Valorant").join("clutch.mp4"), b"fake").unwrap();
+        std::fs::write(dir.path().join("osu").join("map.mkv"), b"fake").unwrap();
+        std::fs::write(dir.path().join(".hidden").join("ignored.mp4"), b"fake").unwrap();
+
+        let sources = discover_corpus_sources(dir.path()).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources
+                .iter()
+                .any(|s| s.id == "clip:valorant-clutch" && s.label.contains("Valorant / clutch"))
+        );
+        assert!(sources.iter().any(|s| s.id == "clip:osu-map"));
+        assert!(!sources.iter().any(|s| s.id.contains("ignored")));
+
+        // Passing a directory to input_file treats it as a corpus folder.
+        let via_input = BenchHostState::new(
+            "scroll-grid",
+            None,
+            Some(dir.path()),
+            None,
+            None,
+            1280,
+            720,
+            60,
+        )
+        .unwrap();
+        assert_eq!(via_input.clip_count(), 2);
+
+        // Live reload replaces sources with a new folder cleanly.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(dir2.path().join("apex-clip.mp4"), b"fake").unwrap();
+        let reloaded = via_input
+            .load_corpus(LoadCorpusRequest {
+                path: dir2.path().display().to_string(),
+                max_clips: None,
+            })
+            .unwrap();
+        assert_eq!(reloaded["clipCount"], 1);
+        assert_eq!(via_input.clip_count(), 1);
+    }
+
+    #[test]
     fn bench_host_persists_batch_reports_summary_and_markdown() {
         let out_dir = tempfile::tempdir().unwrap();
         let state = BenchHostState::new(
@@ -1613,6 +1943,7 @@ mod tests {
             None,
             None,
             Some(out_dir.path()),
+            None,
             1280,
             720,
             60,
@@ -1623,24 +1954,24 @@ mod tests {
             .save_report(SaveBenchReportRequest {
                 session_id: Some("Mac M4 WiFi/../escape".into()),
                 batch_index: Some(1),
-                batch_total: Some(2),
+                batch_total: Some(3),
                 source: "synthetic:scroll-grid".into(),
                 duration_seconds: 15,
                 host_name: Some("malachite".into()),
                 created_at: Some("2026-11-29T02:00:00Z".into()),
                 client: json!({
-                    "fpsP50": 59.9,
-                    "fpsP05": 58.1,
+                    "fpsP50": 29.9,
+                    "fpsP05": 28.5,
                     "bitrateMbpsP50": 1.25,
-                    "rttMsP50": 4.0,
-                    "rttMsP99": 9.0,
+                    "rttMsP50": 42.0,
+                    "rttMsP99": 55.0,
                     "decodeMsP50": 2.1,
                     "framesDroppedDelta": 0,
                     "lossPercentAvg": 0.0,
-                    "codec": "AV1",
+                    "codec": "HEVC",
                     "route": "direct",
                 }),
-                client_samples: vec![json!({"tSec": 0.5, "fps": 60})],
+                client_samples: vec![json!({"tSec": 0.5, "fps": 30})],
                 client_info: Some(json!({"platform": "MacIntel", "userAgent": "TestBrowser/1.0"})),
                 host: json!({
                     "sendKbpsAvg": 1240.0,
@@ -1658,7 +1989,7 @@ mod tests {
             .save_report(SaveBenchReportRequest {
                 session_id: Some("Mac M4 WiFi/../escape".into()),
                 batch_index: Some(2),
-                batch_total: Some(2),
+                batch_total: Some(3),
                 source: "synthetic:noise".into(),
                 duration_seconds: 15,
                 host_name: Some("malachite".into()),
@@ -1667,8 +1998,8 @@ mod tests {
                     "fpsP50": 59.0,
                     "fpsP05": 43.2,
                     "bitrateMbpsP50": 4.1,
-                    "rttMsP50": 6.0,
-                    "rttMsP99": 48.0,
+                    "rttMsP50": 12.0,
+                    "rttMsP99": 115.0,
                     "decodeMsP50": 2.4,
                     "framesDroppedDelta": 3,
                     "lossPercentAvg": 0.85,
@@ -1707,9 +2038,13 @@ mod tests {
         let md = std::fs::read_to_string(session_dir.join("report.md")).unwrap();
         assert!(md.contains("`synthetic:scroll-grid`"));
         assert!(md.contains("`synthetic:noise`"));
+        // Healthy 30fps / 42-55ms RTT scroll-grid run must NOT trigger false alarms.
+        assert!(!md.contains("**`synthetic:scroll-grid`**: low FPS floor"));
+        assert!(!md.contains("**`synthetic:scroll-grid`**: RTT spike"));
+        // Real anomalies on noise run MUST be flagged.
         assert!(md.contains("4 DataChannel backpressure event(s)"));
-        assert!(md.contains("low FPS floor (p05 = 43.2 fps)"));
+        assert!(md.contains("low FPS floor (p05 = 43.2 vs p50 = 59.0 fps)"));
         assert!(md.contains("elevated loss (0.85% avg)"));
-        assert!(md.contains("elevated RTT tail (p99 = 48.0 ms)"));
+        assert!(md.contains("RTT spike (p99 = 115.0 ms vs p50 = 12.0 ms)"));
     }
 }

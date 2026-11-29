@@ -266,9 +266,12 @@ enum BenchCommand {
         /// Single local clip (.y4m or ffmpeg-supported video) to benchmark.
         #[arg(long)]
         input: Option<PathBuf>,
-        /// Local folder of clips (or set NANOCTL_BENCH_CORPUS).
+        /// Local folder of clips (scanned recursively, or set NANOCTL_BENCH_CORPUS).
         #[arg(long)]
         corpus: Option<PathBuf>,
+        /// Maximum clips auto-discovered from --corpus (default 256; 0 = unlimited).
+        #[arg(long)]
+        max_clips: Option<usize>,
         /// Skip synthetic scenes and run only --corpus clips.
         #[arg(long)]
         clips_only: bool,
@@ -320,9 +323,12 @@ enum BenchCommand {
         /// Optional single local clip (.y4m or ffmpeg-supported video).
         #[arg(long)]
         input: Option<PathBuf>,
-        /// Local folder of clips exposed to the WebUI bench picker (or NANOCTL_BENCH_CORPUS).
+        /// Local folder of clips exposed to the WebUI bench picker (scanned recursively, or NANOCTL_BENCH_CORPUS).
         #[arg(long)]
         corpus: Option<PathBuf>,
+        /// Maximum clips auto-discovered from --corpus (default 256; 0 = unlimited).
+        #[arg(long)]
+        max_clips: Option<usize>,
         /// Directory where host+client benchmark reports and summaries are saved.
         #[arg(long)]
         out_dir: Option<PathBuf>,
@@ -597,6 +603,7 @@ async fn run(cli: Cli) -> Result<()> {
                 scenes,
                 input,
                 corpus,
+                max_clips,
                 clips_only,
                 seconds,
                 warmup_seconds,
@@ -620,6 +627,7 @@ async fn run(cli: Cli) -> Result<()> {
                     scenes.as_deref(),
                     input.as_deref(),
                     corpus_path.as_deref(),
+                    max_clips,
                     clips_only,
                     seconds,
                     warmup_seconds,
@@ -640,6 +648,7 @@ async fn run(cli: Cli) -> Result<()> {
                 scene,
                 input,
                 corpus,
+                max_clips,
                 out_dir,
                 width,
                 height,
@@ -656,6 +665,7 @@ async fn run(cli: Cli) -> Result<()> {
                     corpus_path.as_deref(),
                     input.as_deref(),
                     out_dir.as_deref(),
+                    max_clips,
                     width,
                     height,
                     fps,
@@ -666,6 +676,7 @@ async fn run(cli: Cli) -> Result<()> {
                     width,
                     height,
                     fps,
+                    clips = bench.clip_count(),
                     out_dir = %bench.out_dir().display(),
                     "nanoctl bench host starting — connect via the WebUI to start a multi-host benchmark"
                 );

@@ -4158,6 +4158,7 @@ fn spawn_video_inner(
                             match send_video_data_message(&channel, &msg, false, &mut dc_impairment).await {
                                 Ok(true) => {
                                     writer_stats.bytes_sent.fetch_add(msg.len() as u64, Ordering::Relaxed);
+                                    writer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                                     writer_stats.send_window.lock().unwrap().writes.push_back((now, msg.len()));
                                 }
                                 Ok(false) => {}
