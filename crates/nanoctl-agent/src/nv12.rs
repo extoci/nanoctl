@@ -145,8 +145,26 @@ fn pixels_to_nv12_rect_slice(
     // the final row to exist in the slice, even though it converts only
     // `right - left` pixels. For a rectangle ending at the bottom edge
     // that padding is outside the frame unless the slice starts at the
-    // left edge. Widening the rectangle leftward is exact: converting
-    // unchanged extra pixels produces the same NV12 bytes.
+    // left edge. Convert the preceding rows at their original width so
+    // tall damage strips only widen for their final two rows.
+    let top = if bottom == height && left != 0 && bottom - top > 2 {
+        pixels_to_nv12_rect_slice(
+            rgba,
+            width as u32,
+            height as u32,
+            format,
+            Nv12Rect {
+                left,
+                top,
+                right,
+                bottom: bottom - 2,
+            },
+            output,
+        )?;
+        bottom - 2
+    } else {
+        top
+    };
     let left = if bottom == height { 0 } else { left };
     let rect_width = right - left;
     let rect_height = bottom - top;
@@ -492,10 +510,10 @@ mod tests {
 
     #[test]
     fn sparse_constant_conversion_matches_full_frames() {
-        let (width, height) = (64_usize, 48_usize);
+        let (width, height) = (64_usize, 128_usize);
         let before = noise(width * height * 4);
         let mut after = before.clone();
-        change_pixels(&mut after, width, 16, 16, 32, 32);
+        change_pixels(&mut after, width, 16, 16, 32, height);
         let mut persistent = Vec::new();
         pixels_to_nv12(
             &before,
@@ -508,7 +526,9 @@ mod tests {
         let mb_width = width.div_ceil(16);
         let mb_height = height.div_ceil(16);
         let mut map = vec![1_u8; mb_width * mb_height];
-        map[mb_width + 1] = 0;
+        for y in 1..mb_height {
+            map[y * mb_width + 1] = 0;
+        }
         pixels_to_nv12_constant_mb_slice(
             &after,
             width as u32,
@@ -693,65 +713,85 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing benchmark: cargo test --release nv12_sparse -- --ignored --nocapture"]
+    #[ignore = "timing benchmark: cargo test --release benchmark_sparse_1080p -- --ignored --nocapture"]
     fn benchmark_sparse_1080p() {
         let (width, height) = (1_920_usize, 1_080_usize);
         let before = noise(width * height * 4);
-        let mut after = before.clone();
-        // A large cursor/drag caret-sized 64x64 damage patch. Conversion cost
-        // is data-independent SIMD; the sparse patch shape is the workload.
-        change_pixels(&mut after, width, 800, 500, 864, 564);
         let mb_width = width.div_ceil(16);
         let mb_height = height.div_ceil(16);
-        let mut map = vec![1_u8; mb_width * mb_height];
-        for y in 31..=35 {
-            for x in 50..=54 {
-                map[y * mb_width + x] = 0;
+        for tall_strips in [false, true] {
+            let mut after = before.clone();
+            let mut map = vec![1_u8; mb_width * mb_height];
+            if tall_strips {
+                // Separate scrolling columns reach the bottom edge. These must
+                // not each widen into an overlapping full-height conversion.
+                for column in 0..8 {
+                    let mb_x = column * 15 + 1;
+                    change_pixels(&mut after, width, mb_x * 16, 0, (mb_x + 2) * 16, height);
+                    for y in 0..mb_height {
+                        map[y * mb_width + mb_x..y * mb_width + mb_x + 2].fill(0);
+                    }
+                }
+            } else {
+                // A cursor/drag-sized damage patch.
+                change_pixels(&mut after, width, 800, 500, 864, 564);
+                for y in 31..=35 {
+                    for x in 50..=54 {
+                        map[y * mb_width + x] = 0;
+                    }
+                }
             }
-        }
-        let mut scratch = Vec::new();
-        pixels_to_nv12(
-            &before,
-            width as u32,
-            height as u32,
-            PixelFormat::Bgra,
-            &mut scratch,
-        )
-        .unwrap();
-        let mut output = vec![0_u8; scratch.len()];
-        let iterations = 100;
-        let started = std::time::Instant::now();
-        for _ in 0..iterations {
+            let mut scratch = Vec::new();
             pixels_to_nv12(
-                &after,
+                &before,
                 width as u32,
                 height as u32,
                 PixelFormat::Bgra,
-                &mut output,
-            )
-            .unwrap();
-            std::hint::black_box(&output);
-        }
-        let full_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
-        let started = std::time::Instant::now();
-        for _ in 0..iterations {
-            pixels_to_nv12_constant_mb_slice(
-                &after,
-                width as u32,
-                height as u32,
-                PixelFormat::Bgra,
-                &map,
                 &mut scratch,
             )
             .unwrap();
-            output.copy_from_slice(&scratch);
-            std::hint::black_box(&output);
+            let mut output = vec![0_u8; scratch.len()];
+            let iterations = 100;
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                pixels_to_nv12(
+                    &after,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &mut output,
+                )
+                .unwrap();
+                std::hint::black_box(&output);
+            }
+            let full_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
+            let expected = output.clone();
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                pixels_to_nv12_constant_mb_slice(
+                    &after,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &map,
+                    &mut scratch,
+                )
+                .unwrap();
+                output.copy_from_slice(&scratch);
+                std::hint::black_box(&output);
+            }
+            let sparse_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
+            assert_eq!(scratch, expected);
+            let workload = if tall_strips {
+                "eight scrolling columns"
+            } else {
+                "64x64 damage"
+            };
+            println!(
+                "1080p BGRA->NV12 {workload}: full {full_ms:.3} ms, sparse+copy {sparse_ms:.3} ms ({:.1}x less conversion-path time)",
+                full_ms / sparse_ms
+            );
         }
-        let sparse_ms = started.elapsed().as_secs_f64() * 1_000.0 / iterations as f64;
-        println!(
-            "1080p BGRA->NV12 sparse 64x64 damage: full {full_ms:.3} ms, sparse+copy {sparse_ms:.3} ms ({:.1}x less conversion-path time)",
-            full_ms / sparse_ms
-        );
     }
 
     #[test]
