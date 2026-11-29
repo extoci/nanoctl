@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
+import { encodeGamepadFeedback } from "@nanoctl/protocol";
 import { RemoteSessionController, wheelPixels, type HostSignalRow } from "./remote-session";
 import { attachDataChannelVideo, attachWebCodecsVideo } from "./webcodecs-video";
 
@@ -319,7 +320,16 @@ describe("remote session lifecycle", () => {
   });
 
   test("gamepad polling resumes by itself when the connection recovers", async () => {
-    installBrowserGlobals();
+    const intervalCallbacks: (() => void)[] = [];
+    installBrowserGlobals((callback) => {
+      intervalCallbacks.push(callback);
+      return intervalCallbacks.length;
+    });
+    const flushGamepadPoll = () => {
+      for (const callback of intervalCallbacks.splice(0)) callback();
+    };
+    const effects: unknown[] = [];
+    let resets = 0;
     const pad = {
       axes: [0, 0, 0, 0],
       buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })),
@@ -327,6 +337,16 @@ describe("remote session lifecycle", () => {
       id: "Xbox Wireless Controller",
       index: 0,
       mapping: "standard",
+      vibrationActuator: {
+        playEffect: async (_type: string, params: unknown) => {
+          effects.push(params);
+          return {};
+        },
+        reset: async () => {
+          resets += 1;
+          return {};
+        },
+      },
     };
     defineGlobal("navigator", { getGamepads: () => [pad] });
     const peer = new FakePeer();
@@ -355,12 +375,24 @@ describe("remote session lifecycle", () => {
     expect(controller.snapshot.gamepadEnabled).toBe(true);
     controlChannel.sent = [];
     channel.sent = [];
-    flushAnimationFrame(1_000);
+    flushGamepadPoll();
     expect(JSON.parse(controlChannel.sent.at(-1)!)).toMatchObject({
       type: "gamepad",
       pads: [[0, 0, 0, 0, 0, 0, 0, 0]],
     });
     expect(channel.sent).toEqual([]);
+    controlChannel.onmessage?.({
+      data: encodeGamepadFeedback({
+        type: "gamepad-rumble",
+        slot: 0,
+        lowFrequency: 65535,
+        highFrequency: 32768,
+        durationMs: 100,
+      }),
+    } as MessageEvent);
+    expect(effects).toEqual([
+      { duration: 100, strongMagnitude: 1, weakMagnitude: 32768 / 65535, watchdogMs: 200 },
+    ]);
     channel.sent = [];
     expect(controller.sendControl({ type: "gamepad", pads: [] })).toBe(true);
     expect(JSON.parse(controlChannel.sent.at(-1)!)).toEqual({ type: "gamepad", pads: [] });
@@ -377,7 +409,7 @@ describe("remote session lifecycle", () => {
     expect(controller.snapshot.inputEnabled).toBe(true);
     expect(controller.snapshot.gamepadEnabled).toBe(true);
     channel.sent = [];
-    flushAnimationFrame(2_000);
+    flushGamepadPoll();
     expect(JSON.parse(controlChannel.sent.at(-1)!)).toMatchObject({
       type: "gamepad",
       pads: [[0, 0, 0, 0, 0, 0, 0, 0]],
@@ -389,13 +421,14 @@ describe("remote session lifecycle", () => {
     controller.setInputEnabled(true);
     expect(controller.snapshot.gamepadEnabled).toBe(true);
     channel.sent = [];
-    flushAnimationFrame(3_000);
+    flushGamepadPoll();
     expect(JSON.parse(controlChannel.sent.at(-1)!)).toMatchObject({
       type: "gamepad",
       pads: [[0, 0, 0, 0, 0, 0, 0, 0]],
     });
     expect(channel.sent).toEqual([]);
     await controller.stop();
+    expect(resets).toBeGreaterThan(0);
   });
 
   test("requests zero receiver buffering only through supported browser APIs", async () => {
@@ -1002,13 +1035,6 @@ function pressKey(type: string, target: unknown, properties: object): void {
 
 const animationFrames = new Map<number, FrameRequestCallback>();
 let animationFrameId = 0;
-
-/** Runs one round of queued rAF callbacks (they re-queue themselves). */
-function flushAnimationFrame(now: number): void {
-  const callbacks = [...animationFrames.values()];
-  animationFrames.clear();
-  for (const callback of callbacks) callback(now);
-}
 
 function installBrowserGlobals(setInterval?: (callback: () => void) => number): void {
   windowListeners.clear();

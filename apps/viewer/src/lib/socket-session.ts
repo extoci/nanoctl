@@ -176,6 +176,7 @@ export class SocketSession {
               remoteInputPolicy: message.host.viewer.mayControl,
               gamepadAvailable: message.host.capabilities.gamepad === true,
               binaryInput: message.host.capabilities.binaryInput === true,
+              gamepadExtended: message.host.capabilities.gamepadExtended === true,
               clipboardEnabled:
                 message.host.capabilities.clipboard &&
                 message.host.remoteInput &&

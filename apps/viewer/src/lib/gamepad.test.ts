@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { GamepadForwarder } from "./gamepad";
+import { GamepadForwarder, gamepadControllerKind, gamepadRumbleEffect } from "./gamepad";
 
 function pad(index: number, mapping: GamepadMappingType = "standard") {
   return {
@@ -19,7 +19,7 @@ function pad(index: number, mapping: GamepadMappingType = "standard") {
 test("reports whether the browser sees a supported controller", () => {
   const gamepad = new GamepadForwarder(() => true);
   expect(gamepad.sample([], 0)).toBe("waiting");
-  expect(gamepad.sample([pad(1, "")], 1)).toBe("unsupported");
+  expect(gamepad.sample([pad(1, "")], 1)).toBe("connected");
   expect(gamepad.sample([pad(1, ""), pad(2)], 2)).toBe("connected");
 });
 
@@ -27,7 +27,7 @@ test("maps standard controls and repeats active snapshots every poll", () => {
   const messages: unknown[] = [];
   const gamepad = new GamepadForwarder((message) => Boolean(messages.push(message)));
   const controller = pad(10);
-  gamepad.sample([null, controller, pad(12, "")], 0);
+  gamepad.sample([null, controller], 0);
   gamepad.sample([controller], 16);
   const pads = [[0, 5121, 128, 255, -32768, 32767, 16384, -32768]];
   expect(messages).toEqual([
@@ -144,4 +144,103 @@ test("other input liveness suppresses redundant idle heartbeats", () => {
   inputLivenessAt = -Infinity;
   gamepad.sample([controller], 520);
   expect(types).toEqual(["gamepad", "gamepad-sparse", "gamepad-heartbeat"]);
+});
+
+test("forwards browser capabilities, touch contacts, and applies layout options", () => {
+  const messages: any[] = [];
+  const gamepad = new GamepadForwarder((message) => Boolean(messages.push(message)));
+  gamepad.setExtendedOptions({ enabled: true, emulation: "xbox360", nintendoSwap: true });
+  const controller = {
+    ...pad(3),
+    id: "DualSense Wireless Controller",
+    vibrationActuator: { playEffect: async () => ({ preempted: false }) },
+    touches: [
+      { position: new Float32Array([-1, 1]) },
+      { position: new Float32Array([1, -1]), pressed: false },
+    ],
+  };
+  gamepad.sample([controller], 0);
+  expect(messages[0]).toEqual({
+    type: "gamepad-arrival",
+    slot: 0,
+    controllerKind: "dualSense",
+    emulation: "xbox360",
+    capabilities: 0x0005,
+  });
+  expect(messages[1]).toEqual({
+    type: "gamepad-touch",
+    slot: 0,
+    pointer: 0,
+    event: "down",
+    x: 0,
+    y: 65535,
+  });
+  const full = messages.find((message) => message.type === "gamepad");
+  // Nintendo swap turns the original button 0 press into button 1's XInput B bit.
+  expect(full?.pads[0]?.[1] & 0x2000).toBe(0x2000);
+  expect(full?.pads[0]?.[1] & 0x1000).toBe(0);
+  const touchCount = messages.filter((message) => message.type === "gamepad-touch").length;
+  gamepad.sample([controller], 2);
+  expect(messages.filter((message) => message.type === "gamepad-touch")).toHaveLength(touchCount);
+  gamepad.sample([{ ...controller, touches: [] }], 4);
+  expect(
+    messages.some((message) => message.type === "gamepad-touch" && message.event === "up"),
+  ).toBe(true);
+  expect(gamepadControllerKind("Nintendo Switch Pro Controller")).toBe("nintendo");
+});
+
+test("creates bounded standard rumble effects with a continuous-effect watchdog", () => {
+  expect(gamepadRumbleEffect(32768, 65535, 250)).toEqual({
+    duration: 250,
+    strongMagnitude: 32768 / 65535,
+    weakMagnitude: 1,
+    watchdogMs: 350,
+  });
+  expect(gamepadRumbleEffect(0, 0, 0).watchdogMs).toBe(750);
+});
+
+test("retries touch release and preserves the second finger when touches are reordered", () => {
+  const messages: any[] = [];
+  let writable = true;
+  const forwarder = new GamepadForwarder((message) => {
+    if (!writable) return false;
+    messages.push(message);
+    return true;
+  });
+  forwarder.setExtendedOptions({ enabled: true });
+  const first = { touchId: 10, position: new Float32Array([-1, 0]) };
+  const second = { touchId: 20, position: new Float32Array([1, 0]) };
+  forwarder.sample([{ ...pad(0), touches: [first, second] }], 0);
+  messages.length = 0;
+  writable = false;
+  forwarder.sample([{ ...pad(0), touches: [second] }], 10);
+  writable = true;
+  forwarder.sample([{ ...pad(0), touches: [second] }], 20);
+  expect(messages.filter((message) => message.type === "gamepad-touch")).toEqual([
+    { type: "gamepad-touch", slot: 0, pointer: 0, event: "up", x: 0, y: 32768 },
+  ]);
+  messages.length = 0;
+  forwarder.release();
+  expect(messages.find((message) => message.type === "gamepad-touch")).toMatchObject({
+    pointer: 1,
+    event: "up",
+  });
+});
+
+test("forwards Chromium typed-array touch movement", () => {
+  const messages: any[] = [];
+  const forwarder = new GamepadForwarder((message) => Boolean(messages.push(message)));
+  forwarder.setExtendedOptions({ enabled: true });
+  forwarder.sample(
+    [{ ...pad(0), touches: [{ touchId: 1, position: new Float32Array([-1, -1]) }] }],
+    0,
+  );
+  forwarder.sample(
+    [{ ...pad(0), touches: [{ touchId: 1, position: new Float32Array([1, 1]) }] }],
+    4,
+  );
+  expect(messages.filter((message) => message.type === "gamepad-touch")).toEqual([
+    { type: "gamepad-touch", slot: 0, pointer: 0, event: "down", x: 0, y: 0 },
+    { type: "gamepad-touch", slot: 0, pointer: 0, event: "move", x: 65535, y: 65535 },
+  ]);
 });
