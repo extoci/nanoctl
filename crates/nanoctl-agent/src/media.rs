@@ -1326,6 +1326,8 @@ struct SoftwareEncoder {
     dimensions: Option<(u32, u32)>,
     yuv: Option<I420Frame>,
     color_convert_ns: u64,
+    #[cfg(test)]
+    cabac_encode_time_override_ns: Option<u64>,
 }
 
 struct I420Frame {
@@ -2371,6 +2373,8 @@ impl SoftwareEncoder {
             dimensions: None,
             yuv: None,
             color_convert_ns: 0,
+            #[cfg(test)]
+            cabac_encode_time_override_ns: None,
         })
     }
 }
@@ -2479,6 +2483,10 @@ impl FrameEncoder for SoftwareEncoder {
             .to_vec();
         let encode_ns = encode_started.elapsed().as_nanos() as u64;
         if self.h264_cabac {
+            #[cfg(test)]
+            let policy_encode_ns = self.cabac_encode_time_override_ns.unwrap_or(encode_ns);
+            #[cfg(not(test))]
+            let policy_encode_ns = encode_ns;
             let keyframe = self.expect_keyframe;
             self.expect_keyframe = false;
             let budget_ns = 1_000_000_000.0 / f64::from(self.max_fps.max(1));
@@ -2490,7 +2498,7 @@ impl FrameEncoder for SoftwareEncoder {
                 / 8.0
                 / f64::from(self.max_fps.max(1));
             if let Some(enabled) = self.cabac_policy.observe(
-                encode_ns,
+                policy_encode_ns,
                 bytes.len(),
                 budget_ns,
                 pixel_count,
@@ -6728,6 +6736,7 @@ mod tests {
     #[test]
     fn software_encoder_promotes_cabac_after_a_sparse_low_cost_window() {
         let mut encoder = SoftwareEncoder::new(4_000, 60, LatencyMode::Balanced, true).unwrap();
+        encoder.cabac_encode_time_override_ns = Some(1_000_000);
         let mut image = xcap::image::RgbaImage::new(256, 128);
         let mut seed = 1_u32;
         for pixel in image.pixels_mut() {
@@ -6743,8 +6752,8 @@ mod tests {
             if frame_index > 0 {
                 // A small moving block is enough motion to produce delta frames while
                 // remaining far below the sparse-content bit-density threshold.
-                for y in 0..4 {
-                    for x in 0..4 {
+                for y in 0..16 {
+                    for x in 0..16 {
                         image.put_pixel(
                             x,
                             y,
