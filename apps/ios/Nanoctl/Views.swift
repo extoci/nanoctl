@@ -415,7 +415,9 @@ struct SessionView: View {
         .defersSystemGestures(on: .all)
         .animation(.spring(response: 0.38, dampingFraction: 0.78), value: expanded)
         .sheet(isPresented: $showControllers) {
-            GamepadSheet(statuses: model.gamepads)
+            GamepadSheet(statuses: model.gamepads) { slot, emulation in
+                desktop.gamepad.setEmulation(emulation, slot: slot)
+            }
         }
     }
 

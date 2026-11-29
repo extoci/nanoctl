@@ -1,3 +1,4 @@
+import CoreHaptics
 import GameController
 import UIKit
 
@@ -17,6 +18,74 @@ struct RepeatAnchorPolicy: Equatable {
     }
 }
 
+enum GamepadCapabilities {
+    static let rumble: UInt16 = 0x0001
+    static let triggerRumble: UInt16 = 0x0002
+    static let touchpad: UInt16 = 0x0004
+    static let gyro: UInt16 = 0x0008
+    static let accel: UInt16 = 0x0010
+    static let rgbLed: UInt16 = 0x0020
+    static let battery: UInt16 = 0x0040
+    static let adaptiveTriggers: UInt16 = 0x0080
+
+    static func make(rumble: Bool = false, triggerRumble: Bool = false, touchpad: Bool = false,
+                     gyro: Bool = false, accel: Bool = false, rgbLed: Bool = false,
+                     battery: Bool = false, adaptiveTriggers: Bool = false) -> UInt16 {
+        var bits: UInt16 = 0
+        if rumble { bits |= Self.rumble }
+        if triggerRumble { bits |= Self.triggerRumble }
+        if touchpad { bits |= Self.touchpad }
+        if gyro { bits |= Self.gyro }
+        if accel { bits |= Self.accel }
+        if rgbLed { bits |= Self.rgbLed }
+        if battery { bits |= Self.battery }
+        if adaptiveTriggers { bits |= Self.adaptiveTriggers }
+        return bits
+    }
+
+    static func names(_ bits: UInt16) -> [String] {
+        [
+            (Self.rumble, "Rumble"), (Self.triggerRumble, "Trigger rumble"),
+            (Self.touchpad, "Touchpad"), (Self.gyro, "Gyro"), (Self.accel, "Accelerometer"),
+            (Self.rgbLed, "LED"), (Self.battery, "Battery"), (Self.adaptiveTriggers, "Adaptive triggers"),
+        ].compactMap { bits & $0.0 != 0 ? $0.1 : nil }
+    }
+}
+
+struct GamepadTouchMapper {
+    static func coordinate(_ value: Float) -> UInt16 {
+        guard value.isFinite else { return 0 }
+        let normalized = (min(1, max(-1, value)) + 1) / 2
+        return UInt16((normalized * 65535).rounded())
+    }
+
+    static func contact(x: Float, y: Float) -> (x: UInt16, y: UInt16)? {
+        // Apple's Sony touchpad inputs expose positions but no explicit finger
+        // state. A released finger returns to exact zero; keep the protocol
+        // state machine isolated here if Apple exposes a better signal later.
+        guard x != 0 || y != 0 else { return nil }
+        // DS4 touch coordinates use zero at the top edge, while Apple's
+        // positive Y direction is upward. Invert only the vertical axis.
+        return (coordinate(x), coordinate(-y))
+    }
+}
+
+struct GamepadRumblePlan: Equatable {
+    let intensity: Float
+    let lowIntensity: Float
+    let highIntensity: Float
+    let sharpness: Float
+    let stopAfter: TimeInterval
+
+    init(lowFrequency: UInt16, highFrequency: UInt16, durationMs: UInt16) {
+        lowIntensity = Float(lowFrequency) / 65535
+        highIntensity = Float(highFrequency) / 65535
+        intensity = max(lowIntensity, highIntensity)
+        sharpness = Float(highFrequency) / 65535
+        stopAfter = durationMs == 0 ? 0.75 : TimeInterval(durationMs) / 1000 + 0.1
+    }
+}
+
 struct GamepadStatus: Identifiable, Equatable {
     let id: Int
     let slot: Int
@@ -25,10 +94,73 @@ struct GamepadStatus: Identifiable, Equatable {
     let hostDevice: String
     let batteryPercent: Int?
     let batteryState: String
+    let capabilities: [String]
+    let emulation: GamepadEmulation
 
     var batteryLabel: String {
         guard let batteryPercent else { return "Battery unknown" }
         return batteryState.isEmpty ? "\(batteryPercent)%" : "\(batteryPercent)% · \(batteryState)"
+    }
+}
+
+private struct TouchContact: Equatable {
+    let x: UInt16
+    let y: UInt16
+}
+
+private struct ArrivalSignature: Equatable {
+    let kind: GamepadControllerKind
+    let emulation: GamepadEmulation
+    let capabilities: UInt16
+}
+
+private struct SlotRuntime {
+    var touches: [TouchContact?] = [nil, nil]
+    var arrival: ArrivalSignature?
+    var batteryKey: String?
+    var gyroRate: UInt16 = 0
+    var accelRate: UInt16 = 0
+    var gyroSentAt: TimeInterval?
+    var accelSentAt: TimeInterval?
+    var rumbleDeadline: TimeInterval?
+    var triggerRumbleDeadline: TimeInterval?
+}
+
+@MainActor
+private final class HapticLane {
+    private let engine: CHHapticEngine
+    private var player: (any CHHapticAdvancedPatternPlayer)?
+
+    init?(controller: GCController, locality: GCHapticsLocality) {
+        guard let engine = controller.haptics?.createEngine(withLocality: locality) else { return nil }
+        self.engine = engine
+        try? engine.start()
+    }
+
+    func update(intensity: Float, sharpness: Float) {
+        guard intensity > 0 else {
+            stop()
+            return
+        }
+        if player == nil {
+            let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
+            ], relativeTime: 0, duration: 3600)
+            guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
+                  let player = try? engine.makeAdvancedPlayer(with: pattern) else { return }
+            self.player = player
+            try? player.start(atTime: 0)
+        }
+        try? player?.sendParameters([
+            CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0),
+            CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: sharpness, relativeTime: 0),
+        ], atTime: 0)
+    }
+
+    func stop() {
+        try? player?.stop(atTime: 0)
+        player = nil
     }
 }
 
@@ -40,6 +172,9 @@ final class Gamepad {
     /// connecting or disconnecting; slot identity matters because Windows sees
     /// these as independent virtual gamepads.
     private var controllers: [GCController?] = Array(repeating: nil, count: 4)
+    private var runtimes: [Int: SlotRuntime] = [:]
+    private var emulationOverrides = Array(repeating: GamepadEmulation.auto, count: 4)
+    private var haptics: [String: HapticLane] = [:]
     private var keepalive: Timer?
     private var repeatAnchor: Timer?
     private var repeatAnchorPolicy = RepeatAnchorPolicy()
@@ -55,6 +190,12 @@ final class Gamepad {
 
     init(session: Session) {
         self.session = session
+        session.onGamepadFeedback = { [weak self] feedback in
+            MainActor.assumeIsolated { self?.handleFeedback(feedback) }
+        }
+        session.onControlClosed = { [weak self] in
+            MainActor.assumeIsolated { self?.controlTransportClosed() }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(controllerNotification),
                                                name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(controllerNotification),
@@ -95,8 +236,20 @@ final class Gamepad {
             keepalive = timer
             send(force: true)
         } else {
+            releaseTouches()
             release()
+            stopAllHaptics()
+            stopMotionSensors()
+            runtimes.removeAll()
         }
+    }
+
+    func setEmulation(_ emulation: GamepadEmulation, slot: Int) {
+        guard (1...4).contains(slot), emulationOverrides[slot - 1] != emulation else { return }
+        emulationOverrides[slot - 1] = emulation
+        runtimes[slot - 1]?.arrival = nil
+        publishStatuses()
+        send(force: true)
     }
 
     @objc nonisolated private func controllerNotification() {
@@ -120,8 +273,16 @@ final class Gamepad {
         let unchanged = controllers.map { $0.map(ObjectIdentifier.init) } == next.map { $0.map(ObjectIdentifier.init) }
         if unchanged { return }
         let retained = Set(next.compactMap { $0 }.map(ObjectIdentifier.init))
-        for controller in controllers.compactMap({ $0 }) where !retained.contains(ObjectIdentifier(controller)) {
+        for (slot, controller) in controllers.enumerated() {
+            guard let controller, !retained.contains(ObjectIdentifier(controller)) else { continue }
+            endTouches(slot: slot)
+            stopHaptics(slot: slot)
+            runtimes.removeValue(forKey: slot)
             controller.extendedGamepad?.valueChangedHandler = nil
+            controller.motion?.valueChangedHandler = nil
+            if controller.motion?.sensorsRequireManualActivation == true {
+                controller.motion?.sensorsActive = false
+            }
         }
         controllers = next
         publishStatuses()
@@ -129,6 +290,9 @@ final class Gamepad {
             controller.handlerQueue = .main
             controller.extendedGamepad?.valueChangedHandler = { [weak self] _, _ in
                 MainActor.assumeIsolated { self?.send() }
+            }
+            controller.motion?.valueChangedHandler = { [weak self] motion in
+                MainActor.assumeIsolated { self?.motionChanged(motion) }
             }
         }
 
@@ -139,24 +303,54 @@ final class Gamepad {
         onChange?()
     }
 
+    private func controllerKind(_ controller: GCController, pad: GCExtendedGamepad) -> GamepadControllerKind {
+        if pad is GCDualSenseGamepad { return .dualSense }
+        if pad is GCDualShockGamepad { return .dualShock4 }
+        if pad is GCXboxGamepad { return .xbox360 }
+        if controller.vendorName?.localizedCaseInsensitiveContains("nintendo") == true { return .nintendo }
+        return .generic
+    }
+
+    private func capabilities(_ controller: GCController, pad: GCExtendedGamepad) -> UInt16 {
+        let localities = controller.haptics?.supportedLocalities ?? []
+        let handleRumble = !localities.isDisjoint(with: [.handles, .leftHandle, .rightHandle, .default])
+        let triggerRumble = !localities.isDisjoint(with: [.triggers, .leftTrigger, .rightTrigger])
+        let sony = pad is GCDualSenseGamepad || pad is GCDualShockGamepad
+        return GamepadCapabilities.make(
+            rumble: handleRumble,
+            triggerRumble: triggerRumble,
+            touchpad: sony,
+            gyro: controller.motion?.hasRotationRate == true,
+            accel: controller.motion?.hasGravityAndUserAcceleration == true,
+            rgbLed: controller.light != nil,
+            battery: controller.battery != nil
+        )
+    }
+
+    private func effectiveEmulation(kind: GamepadControllerKind, slot: Int) -> GamepadEmulation {
+        let selected = emulationOverrides[slot]
+        if selected != .auto { return selected }
+        return kind == .dualSense || kind == .dualShock4 ? .dualShock4 : .xbox360
+    }
+
+    private func hostDevice(emulation: GamepadEmulation) -> String {
+        emulation == .dualShock4 ? "DualShock 4" : "Xbox 360"
+    }
+
     private func publishStatuses() {
         let next = controllers.enumerated().compactMap { slot, controller -> GamepadStatus? in
             guard let controller, let pad = controller.extendedGamepad else { return nil }
+            let kind = controllerKind(controller, pad: pad)
             let recognition: String
-            let hostDevice: String
-            if pad is GCDualSenseGamepad {
-                recognition = "DualSense"
-                hostDevice = "DualShock 4"
-            } else if pad is GCDualShockGamepad {
-                recognition = "DualShock 4"
-                hostDevice = "DualShock 4"
-            } else if pad is GCXboxGamepad {
+            switch kind {
+            case .dualSense: recognition = "DualSense"
+            case .dualShock4: recognition = "DualShock 4"
+            case .xbox360:
                 recognition = controller.vendorName?.contains("Xbox") == true ? "Xbox controller" : (controller.vendorName ?? "Xbox-compatible")
-                hostDevice = "Xbox 360"
-            } else {
-                recognition = controller.vendorName ?? "MFi gamepad"
-                hostDevice = "Xbox 360"
+            case .nintendo: recognition = controller.vendorName ?? "Nintendo controller"
+            case .generic: recognition = controller.vendorName ?? "MFi gamepad"
             }
+            let emulation = effectiveEmulation(kind: kind, slot: slot)
             var percent: Int?
             var batteryState = ""
             if let battery = controller.battery {
@@ -172,8 +366,10 @@ final class Gamepad {
             }
             return GamepadStatus(id: slot, slot: slot + 1,
                                  name: controller.vendorName ?? recognition,
-                                 recognition: recognition, hostDevice: hostDevice,
-                                 batteryPercent: percent, batteryState: batteryState)
+                                 recognition: recognition, hostDevice: hostDevice(emulation: emulation),
+                                 batteryPercent: percent, batteryState: batteryState,
+                                 capabilities: GamepadCapabilities.names(capabilities(controller, pad: pad)),
+                                 emulation: emulationOverrides[slot])
         }
         guard next != statuses else { return }
         statuses = next
@@ -189,6 +385,16 @@ final class Gamepad {
         heartbeatAt = nil
     }
 
+    private func controlTransportClosed() {
+        stopAllHaptics()
+        stopMotionSensors()
+        // Arrival, battery, touch, motion-rate, and sparse-baseline state all
+        // belong to the closed peer connection. The replacement host peer has
+        // never seen them, even when the same physical controller is still present.
+        runtimes.removeAll()
+        resetState()
+    }
+
     private func scheduleRepeatAnchor(at now: TimeInterval) {
         repeatAnchor?.invalidate()
         let fireAt = repeatAnchorPolicy.stateChanged(at: now)
@@ -202,6 +408,279 @@ final class Gamepad {
     private func release() {
         if lastSent != nil { session.sendGamepad(GamepadMessage(pads: [])) }
         resetState()
+    }
+
+    private func touchpads(_ pad: GCExtendedGamepad) -> [GCControllerDirectionPad?] {
+        if let dualSense = pad as? GCDualSenseGamepad {
+            return [dualSense.touchpadPrimary, dualSense.touchpadSecondary]
+        }
+        if let dualShock = pad as? GCDualShockGamepad {
+            return [dualShock.touchpadPrimary, dualShock.touchpadSecondary]
+        }
+        return [nil, nil]
+    }
+
+    private func sendArrivals() {
+        for (slot, controller) in controllers.enumerated() {
+            guard let controller, let pad = controller.extendedGamepad else { continue }
+            let kind = controllerKind(controller, pad: pad)
+            let signature = ArrivalSignature(kind: kind, emulation: effectiveEmulation(kind: kind, slot: slot),
+                                             capabilities: capabilities(controller, pad: pad))
+            var runtime = runtimes[slot] ?? SlotRuntime()
+            guard runtime.arrival != signature else { continue }
+            if session.sendGamepadExtended(.arrival(slot: UInt8(slot), controllerKind: kind,
+                                                    emulation: signature.emulation,
+                                                    capabilities: signature.capabilities)) {
+                runtime.arrival = signature
+                runtime.batteryKey = nil
+                runtimes[slot] = runtime
+                sendBattery(slot: slot, controller: controller)
+            }
+        }
+    }
+
+    private func batteryWire(_ battery: GCDeviceBattery) -> (state: GamepadBatteryState, percent: UInt8, key: String) {
+        let state: GamepadBatteryState = switch battery.batteryState {
+        case .charging: .charging
+        case .full: .full
+        case .discharging: .discharging
+        default: .unknown
+        }
+        let percent = battery.batteryLevel >= 0 ? UInt8((min(1, battery.batteryLevel) * 100).rounded()) : 255
+        return (state, percent, "\(state.rawValue):\(percent)")
+    }
+
+    private func sendBattery(slot: Int, controller: GCController) {
+        guard let battery = controller.battery else { return }
+        let wire = batteryWire(battery)
+        var runtime = runtimes[slot] ?? SlotRuntime()
+        guard runtime.batteryKey != wire.key else { return }
+        if session.sendGamepadExtended(.battery(slot: UInt8(slot), state: wire.state, percent: wire.percent)) {
+            runtime.batteryKey = wire.key
+            runtimes[slot] = runtime
+        }
+    }
+
+    private func syncBatteries() {
+        for (slot, controller) in controllers.enumerated() {
+            if let controller { sendBattery(slot: slot, controller: controller) }
+        }
+    }
+
+    private func syncTouches() {
+        for (slot, controller) in controllers.enumerated() {
+            guard let controller, let pad = controller.extendedGamepad else { continue }
+            let inputs = touchpads(pad)
+            var runtime = runtimes[slot] ?? SlotRuntime()
+            for pointer in 0..<2 {
+                guard let input = inputs[pointer] else { continue }
+                let next = GamepadTouchMapper.contact(x: input.xAxis.value, y: input.yAxis.value)
+                    .map { TouchContact(x: $0.x, y: $0.y) }
+                let previous = runtime.touches[pointer]
+                guard next != previous else { continue }
+                let event: GamepadTouchEvent
+                let x: UInt16
+                let y: UInt16
+                switch (previous, next) {
+                case (nil, let contact?):
+                    event = .down; x = contact.x; y = contact.y
+                case (_?, nil):
+                    event = .up; x = previous?.x ?? 0; y = previous?.y ?? 0
+                case (_?, let contact?):
+                    event = .move; x = contact.x; y = contact.y
+                default:
+                    continue
+                }
+                if session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer),
+                                                       event: event, x: x, y: y)) {
+                    runtime.touches[pointer] = next
+                    runtimes[slot] = runtime
+                }
+            }
+        }
+    }
+
+    private func endTouches(slot: Int) {
+        guard var runtime = runtimes[slot] else { return }
+        for pointer in 0..<2 {
+            guard let contact = runtime.touches[pointer] else { continue }
+            _ = session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer), event: .up,
+                                                   x: contact.x, y: contact.y))
+            runtime.touches[pointer] = nil
+        }
+        runtimes[slot] = runtime
+    }
+
+    private func releaseTouches() {
+        for slot in 0..<4 { endTouches(slot: slot) }
+    }
+
+    private func stopMotionSensors() {
+        for controller in controllers.compactMap({ $0 }) {
+            if let motion = controller.motion, motion.sensorsRequireManualActivation {
+                motion.sensorsActive = false
+            }
+        }
+    }
+
+    private func motionChanged(_ motion: GCMotion) {
+        guard active, let slot = controllers.firstIndex(where: { $0?.motion === motion }) else { return }
+        var runtime = runtimes[slot] ?? SlotRuntime()
+        let now = Date.timeIntervalSinceReferenceDate
+        let timestampUs = UInt32((ProcessInfo.processInfo.systemUptime * 1_000_000)
+            .truncatingRemainder(dividingBy: 4_294_967_296))
+
+        func due(_ rate: UInt16, _ last: TimeInterval?) -> Bool {
+            rate > 0 && last.map { now - $0 >= 1 / TimeInterval(rate) } ?? true
+        }
+
+        if due(runtime.gyroRate, runtime.gyroSentAt) {
+            if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
+                                                   x: Float(motion.rotationRate.x), y: Float(motion.rotationRate.y),
+                                                   z: Float(motion.rotationRate.z))) {
+                runtime.gyroSentAt = now
+            }
+        }
+        if due(runtime.accelRate, runtime.accelSentAt) {
+            // DualShock accelerometers measure proper acceleration, so gravity
+            // remains part of the raw vector rather than using userAcceleration alone.
+            if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
+                                                   x: Float(motion.userAcceleration.x + motion.gravity.x),
+                                                   y: Float(motion.userAcceleration.y + motion.gravity.y),
+                                                   z: Float(motion.userAcceleration.z + motion.gravity.z))) {
+                runtime.accelSentAt = now
+            }
+        }
+        runtimes[slot] = runtime
+    }
+
+    private func hapticLane(slot: Int, controller: GCController, locality: GCHapticsLocality) -> HapticLane? {
+        let key = "\(slot):\(locality.rawValue)"
+        if let lane = haptics[key] { return lane }
+        guard let lane = HapticLane(controller: controller, locality: locality) else { return nil }
+        haptics[key] = lane
+        return lane
+    }
+
+    private func handleLocalities(_ controller: GCController) -> [GCHapticsLocality] {
+        let supported = controller.haptics?.supportedLocalities ?? []
+        if supported.contains(.leftHandle) || supported.contains(.rightHandle) { return [.leftHandle, .rightHandle].filter { supported.contains($0) } }
+        if supported.contains(.handles) { return [.handles] }
+        return supported.contains(.default) ? [.default] : []
+    }
+
+    private func triggerLocalities(_ controller: GCController) -> (left: GCHapticsLocality?, right: GCHapticsLocality?) {
+        let supported = controller.haptics?.supportedLocalities ?? []
+        if supported.contains(.leftTrigger) || supported.contains(.rightTrigger) {
+            return (supported.contains(.leftTrigger) ? .leftTrigger : nil,
+                    supported.contains(.rightTrigger) ? .rightTrigger : nil)
+        }
+        return supported.contains(.triggers) ? (.triggers, .triggers) : (nil, nil)
+    }
+
+    private func playRumble(slot: Int, lowFrequency: UInt16, highFrequency: UInt16, durationMs: UInt16) {
+        guard let controller = controllers[slot] else { return }
+        let plan = GamepadRumblePlan(lowFrequency: lowFrequency, highFrequency: highFrequency, durationMs: durationMs)
+        for locality in handleLocalities(controller) {
+            let intensity = locality == .leftHandle ? plan.lowIntensity
+                : locality == .rightHandle ? plan.highIntensity : plan.intensity
+            let sharpness: Float = locality == .leftHandle ? 0
+                : locality == .rightHandle ? 1 : plan.sharpness
+            hapticLane(slot: slot, controller: controller, locality: locality)?
+                .update(intensity: intensity, sharpness: sharpness)
+        }
+        var runtime = runtimes[slot] ?? SlotRuntime()
+        runtime.rumbleDeadline = plan.intensity > 0 ? Date.timeIntervalSinceReferenceDate + plan.stopAfter : nil
+        runtimes[slot] = runtime
+    }
+
+    private func playTriggerRumble(slot: Int, left: UInt16, right: UInt16) {
+        guard let controller = controllers[slot] else { return }
+        let localities = triggerLocalities(controller)
+        if let locality = localities.left {
+            let intensity = locality == localities.right ? Float(max(left, right)) : Float(left)
+            hapticLane(slot: slot, controller: controller, locality: locality)?
+                .update(intensity: intensity / 65535, sharpness: 0.5)
+        }
+        if let locality = localities.right, locality != localities.left {
+            hapticLane(slot: slot, controller: controller, locality: locality)?
+                .update(intensity: Float(right) / 65535, sharpness: 0.5)
+        }
+        var runtime = runtimes[slot] ?? SlotRuntime()
+        runtime.triggerRumbleDeadline = left == 0 && right == 0 ? nil : Date.timeIntervalSinceReferenceDate + 0.75
+        runtimes[slot] = runtime
+    }
+
+    private func stopHaptics(slot: Int) {
+        let keys = haptics.keys.filter { $0.hasPrefix("\(slot):") }
+        for key in keys {
+            haptics[key]?.stop()
+            haptics.removeValue(forKey: key)
+        }
+        runtimes[slot]?.rumbleDeadline = nil
+        runtimes[slot]?.triggerRumbleDeadline = nil
+    }
+
+    private func stopAllHaptics() {
+        for lane in haptics.values { lane.stop() }
+        haptics.removeAll()
+        for slot in Array(runtimes.keys) {
+            runtimes[slot]?.rumbleDeadline = nil
+            runtimes[slot]?.triggerRumbleDeadline = nil
+        }
+    }
+
+    private func enforceFeedbackDeadlines() {
+        let now = Date.timeIntervalSinceReferenceDate
+        for slot in Array(runtimes.keys) {
+            if runtimes[slot]?.rumbleDeadline.map({ now >= $0 }) == true {
+                playRumble(slot: slot, lowFrequency: 0, highFrequency: 0, durationMs: 0)
+            }
+            if runtimes[slot]?.triggerRumbleDeadline.map({ now >= $0 }) == true {
+                playTriggerRumble(slot: slot, left: 0, right: 0)
+            }
+        }
+    }
+
+    private func handleFeedback(_ feedback: GamepadFeedbackMessage) {
+        guard active else { return }
+        let slot = Int(feedbackSlot(feedback))
+        guard (0..<4).contains(slot) else { return }
+        switch feedback {
+        case let .rumble(_, lowFrequency, highFrequency, durationMs):
+            playRumble(slot: slot, lowFrequency: lowFrequency, highFrequency: highFrequency, durationMs: durationMs)
+        case let .triggerRumble(_, left, right):
+            playTriggerRumble(slot: slot, left: left, right: right)
+        case let .led(_, red, green, blue):
+            controllers[slot]?.light?.color = GCColor(red: Float(red) / 255, green: Float(green) / 255, blue: Float(blue) / 255)
+        case let .sensorRate(_, sensor, rateHz):
+            var runtime = runtimes[slot] ?? SlotRuntime()
+            switch sensor {
+            case .gyro:
+                runtime.gyroRate = rateHz
+                if rateHz == 0 { runtime.gyroSentAt = nil }
+            case .accel:
+                runtime.accelRate = rateHz
+                if rateHz == 0 { runtime.accelSentAt = nil }
+            }
+            runtimes[slot] = runtime
+            if let motion = controllers[slot]?.motion, motion.sensorsRequireManualActivation {
+                motion.sensorsActive = runtime.gyroRate > 0 || runtime.accelRate > 0
+            }
+        case .adaptiveTriggers, .unknown:
+            break
+        }
+    }
+
+    private func feedbackSlot(_ feedback: GamepadFeedbackMessage) -> UInt8 {
+        switch feedback {
+        case let .rumble(slot, _, _, _): return slot
+        case let .triggerRumble(slot, _, _): return slot
+        case let .led(slot, _, _, _): return slot
+        case let .sensorRate(slot, _, _): return slot
+        case let .adaptiveTriggers(slot, _): return slot
+        case let .unknown(_, slot, _): return slot
+        }
     }
 
     private func report(_ pad: GCExtendedGamepad, slot: Int) -> [Int] {
@@ -242,6 +721,10 @@ final class Gamepad {
 
     private func send(force: Bool = false, repeatAnchor: Bool = false) {
         guard active else { return }
+        enforceFeedbackDeadlines()
+        sendArrivals()
+        syncBatteries()
+        syncTouches()
         let message = currentMessage()
         if message.pads.isEmpty {
             // A full empty report is the host-side detach for every slot. Send
