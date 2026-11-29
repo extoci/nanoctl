@@ -8,3 +8,4 @@ Several agents push to this repo at the same time. Don't let your push undo some
 - Never force-push `master`, and never push a branch to `master` without checking the diff as described above.
 - If you find that earlier work was lost, restore it from the original commit in a separate PR, and say which PR overwrote it.
 - Every single PR title must be formatted conventionally. Examples: `feat(ios): support 4K streams over HEVC` or `fix(agent): memory leak in [whatever]`. Merge PRs when they are CI-green (if applicable and you have user permission). Commits can be named in any way, but conventional commits with scope are recommended.
+- All synthetic benchmarks must be realistic in what they attempt to measure. For example, a benchmark/test reviewing an update to bitrate/quality must be ran on a scene that's realistic enough in examples like gaming or scrolling. It's better to even go harder than what the user will end up doing with it, just to be safe.
