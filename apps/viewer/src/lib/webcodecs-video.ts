@@ -1012,6 +1012,15 @@ export function attachDataChannelVideo(
   const reorderExpiry = window.setInterval(expireReorderState, 100);
   const onFrame = (event: MessageEvent) => {
     try {
+      if (typeof event.data === "string" && event.data.startsWith("KI")) {
+        const seq = Number(event.data.slice(2));
+        if (Number.isFinite(seq)) {
+          keyframeSeqsInFlight.add(seq >>> 0);
+          keyframeInFlightAt = Date.now();
+          dbg.kfSignals = ((dbg.kfSignals as number) || 0) + 1;
+        }
+        return;
+      }
       const data = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
       if (!data || data.length < 5) {
         dbg.nonArrayBuffer = (dbg.nonArrayBuffer as number) + 1;

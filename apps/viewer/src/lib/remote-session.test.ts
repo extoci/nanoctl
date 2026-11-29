@@ -1969,6 +1969,49 @@ describe("webcodecs video gating and teardown", () => {
     expect(channel.sent).toContain("KF");
   });
 
+  test("keyframe retry pauses after an in-flight keyframe signal", () => {
+    const intervals: (() => void)[] = [];
+    installBrowserGlobals((callback) => {
+      intervals.push(callback);
+      return intervals.length;
+    });
+    class FakeVideoDecoder {
+      decodeQueueSize = 0;
+      configure() {}
+      reset() {}
+      decode() {}
+      close() {}
+    }
+    class FakeEncodedVideoChunk {
+      constructor(public readonly init: unknown) {}
+    }
+    class FakeTrackGenerator {
+      track = { stop() {} };
+      writable = new WritableStream();
+    }
+    defineGlobal("VideoDecoder", FakeVideoDecoder);
+    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+    const video = Object.assign(new FakeVideo(), {
+      ownerDocument: { createElement: () => ({}) },
+    });
+    const channel = new FakeDataChannel();
+    (window as unknown as { __noEarlyKf?: boolean }).__noEarlyKf = true;
+    const handle = attachDataChannelVideo(
+      channel as unknown as RTCDataChannel,
+      null,
+      video as unknown as HTMLVideoElement,
+    );
+    for (const callback of intervals) callback();
+    expect(channel.sent).toContain("KF");
+    channel.sent = [];
+
+    channel.onmessage?.({ data: "KI9" } as MessageEvent);
+    for (const callback of intervals) callback();
+    expect(channel.sent).not.toContain("KF");
+    handle.drop();
+  });
+
   test("keyframe retry pauses while recovery fragments are in flight", () => {
     const intervals: (() => void)[] = [];
     installBrowserGlobals((callback) => {
