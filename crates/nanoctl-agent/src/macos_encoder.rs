@@ -222,6 +222,7 @@ struct EncoderState {
 struct VtSession {
     session: ffi::VTCompressionSessionRef,
     callback_ref_con: *mut c_void,
+    codec: VideoCodec,
     out_rx: mpsc::Receiver<Result<VtEncoded, String>>,
 }
 
@@ -247,6 +248,11 @@ impl VtSession {
         });
         let callback_ref_con = Arc::into_raw(state).cast::<c_void>().cast_mut();
         let encoder_spec = encoder_specification();
+        if encoder_spec.is_null() {
+            // SAFETY: this is the Arc allocation created above and not yet shared with VideoToolbox.
+            unsafe { drop(Arc::from_raw(callback_ref_con.cast::<EncoderState>())) };
+            bail!("cannot allocate VideoToolbox encoder specification");
+        }
         let mut session: ffi::VTCompressionSessionRef = ptr::null_mut();
         // SAFETY: all pointers are valid for this call, the callback has the exact C signature,
         // and `callback_ref_con` is an Arc allocation kept alive for the session lifetime.
@@ -276,6 +282,7 @@ impl VtSession {
         let session = Self {
             session,
             callback_ref_con,
+            codec,
             out_rx: rx,
         };
         session.configure(bitrate_kbps, max_fps, latency_mode, codec, h264_high)?;
@@ -304,7 +311,7 @@ impl VtSession {
 
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
-            f64::from(bitrate_kbps) * 1_000.0,
+            rate_control_bitrate(codec, bitrate_kbps) * 1_000.0,
         )?;
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_ExpectedFrameRate },
@@ -327,7 +334,8 @@ impl VtSession {
         };
         self.set_number(unsafe { ffi::kVTCompressionPropertyKey_Quality }, quality)?;
         let window_seconds = data_rate_window_seconds();
-        let window_bytes = CFNumber::from_f64(f64::from(bitrate_kbps) * 125.0 * window_seconds);
+        let window_bytes =
+            CFNumber::from_f64(rate_control_bitrate(codec, bitrate_kbps) * 125.0 * window_seconds);
         let seconds = CFNumber::from_f64(window_seconds);
         let limits = CFArray::from_values(&[&window_bytes, &seconds]);
         // SAFETY: key and CFArray value are valid for this call.
@@ -404,10 +412,12 @@ impl VtSession {
     fn set_bitrate(&self, target_kbps: u32) -> Result<()> {
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
-            f64::from(target_kbps) * 1_000.0,
+            rate_control_bitrate(self.codec, target_kbps) * 1_000.0,
         )?;
         let window_seconds = data_rate_window_seconds();
-        let window_bytes = CFNumber::from_f64(f64::from(target_kbps) * 125.0 * window_seconds);
+        let window_bytes = CFNumber::from_f64(
+            rate_control_bitrate(self.codec, target_kbps) * 125.0 * window_seconds,
+        );
         let seconds = CFNumber::from_f64(window_seconds);
         let limits = CFArray::from_values(&[&window_bytes, &seconds]);
         // SAFETY: key and CFArray value are valid for this call.
@@ -530,6 +540,19 @@ fn cf_boolean(value: bool) -> ffi::CFTypeRef {
         }
     }
     .cast()
+}
+
+fn rate_control_bitrate(codec: VideoCodec, target_kbps: u32) -> f64 {
+    // VideoToolbox's HEVC encoder has substantial quality headroom over H.264 at
+    // the same numeric target in bandwidth-constrained operation. Give HEVC a
+    // reduced rate-control target so part of that efficiency becomes bandwidth savings.
+    const HEVC_RATE_CONTROL_SCALE: f64 = 0.7;
+    let scale = if codec == VideoCodec::Hevc {
+        HEVC_RATE_CONTROL_SCALE
+    } else {
+        1.0
+    };
+    f64::from(target_kbps) * scale
 }
 
 fn data_rate_window_seconds() -> f64 {
@@ -960,15 +983,10 @@ mod tests {
             if !encoded.bytes.is_empty() {
                 access_units += 1;
                 access_unit_indices.push(index);
-                crate::codec::validate_initial_access_unit(codec, &encoded.bytes)
-                    .or(Ok::<_, anyhow::Error>(()))
-                    .ok();
                 if crate::codec::is_keyframe(codec, &encoded.bytes) {
                     keyframes += 1;
                     keyframe_bytes += encoded.bytes.len() as u64;
-                    if index == 0 {
-                        crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
-                    }
+                    crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
                 }
                 wire_bytes += encoded.bytes.len() as u64;
                 stream.write_all(&encoded.bytes).unwrap();
@@ -1055,9 +1073,7 @@ mod tests {
                 if crate::codec::is_keyframe(codec, &encoded.bytes) {
                     keyframes += 1;
                     keyframe_bytes += encoded.bytes.len() as u64;
-                    if index == 0 || index == 75 || index == 100 {
-                        crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
-                    }
+                    crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
                 }
                 wire_bytes += encoded.bytes.len() as u64;
                 stream.write_all(&encoded.bytes).unwrap();
@@ -1101,7 +1117,7 @@ mod tests {
         width: u32,
         height: u32,
     ) -> KeyframeMechanismBenchmark {
-        let frames = (0..60)
+        let frames = (0..90)
             .map(|index| synthetic_bgra_frame(width, height, index, Scenario::SustainedScroll))
             .collect::<Vec<_>>();
         let mut encoder = MacOsEncoder::with_codec(
@@ -1114,8 +1130,8 @@ mod tests {
         )
         .unwrap();
         let benchmark_started = std::time::Instant::now();
-        let mut forced_keyframe_encode_ms = 0.0;
-        let mut forced_keyframe_bytes = 0_usize;
+        let mut forced_keyframe_encode_ms = Vec::new();
+        let mut forced_keyframe_bytes = Vec::new();
         let mut following_encode_ms = 0.0;
         let mut following_frame_bytes = 0_usize;
         let mut nonkey_bytes = 0_u64;
@@ -1130,7 +1146,7 @@ mod tests {
             }
             let image =
                 crate::media::RgbaFrame::from_raw(width, height, pixels.as_slice()).unwrap();
-            if index == 30 {
+            if matches!(index, 20 | 40 | 60 | 80) {
                 if restart {
                     // This is the old production behavior: the next encode destroyed and
                     // recreated the whole compression session before submitting the frame.
@@ -1143,9 +1159,9 @@ mod tests {
             let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
             let encode_ms = started.elapsed().as_micros() as f64 / 1000.0;
             wire_bytes += encoded.bytes.len() as u64;
-            if index == 30 {
-                forced_keyframe_encode_ms = encode_ms;
-                forced_keyframe_bytes = encoded.bytes.len();
+            if matches!(index, 20 | 40 | 60 | 80) {
+                forced_keyframe_encode_ms.push(encode_ms);
+                forced_keyframe_bytes.push(encoded.bytes.len());
                 assert!(
                     !encoded.bytes.is_empty() && crate::codec::is_keyframe(codec, &encoded.bytes),
                     "forced keyframe mechanism did not emit a keyframe"
@@ -1158,6 +1174,8 @@ mod tests {
                 nonkey_frames += 1;
             }
         }
+        forced_keyframe_encode_ms.sort_by(f64::total_cmp);
+        let forced_keyframe_total_bytes: usize = forced_keyframe_bytes.iter().sum();
         KeyframeMechanismBenchmark {
             codec: codec.id().into(),
             bitrate_kbps,
@@ -1166,8 +1184,8 @@ mod tests {
             } else {
                 "per_frame_option"
             },
-            forced_keyframe_encode_ms,
-            forced_keyframe_bytes,
+            forced_keyframe_encode_ms: percentile(&forced_keyframe_encode_ms, 0.50),
+            forced_keyframe_bytes: forced_keyframe_total_bytes / forced_keyframe_bytes.len().max(1),
             following_encode_ms,
             following_frame_bytes,
             nonkey_average_bytes: nonkey_bytes as f64 / nonkey_frames.max(1) as f64,
