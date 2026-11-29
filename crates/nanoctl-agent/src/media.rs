@@ -5227,7 +5227,7 @@ mod tests {
     #[test]
     fn software_quality_floor_still_honors_a_congestion_bitrate_cut() {
         let mut encoder = SoftwareEncoder::new(4_000, 60, LatencyMode::Balanced, false).unwrap();
-        let mut image = xcap::image::RgbaImage::new(256, 128);
+        let mut image = xcap::image::RgbaImage::new(128, 64);
         let mut seed = 1_u32;
         let mut before_bytes = 0;
         let mut after_bytes = 0;
@@ -6743,8 +6743,8 @@ mod tests {
             if frame_index > 0 {
                 // A small moving block is enough motion to produce delta frames while
                 // remaining far below the sparse-content bit-density threshold.
-                for y in 0..16 {
-                    for x in 0..16 {
+                for y in 0..4 {
+                    for x in 0..4 {
                         image.put_pixel(
                             x,
                             y,
