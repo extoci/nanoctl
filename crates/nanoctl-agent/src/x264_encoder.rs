@@ -156,7 +156,6 @@ struct AdaptPolicy {
     tier: u8,
     encode_ewma_ns: f64,
     bytes_ewma: f64,
-    startup_best_encode_ns: u64,
     ease_frames: u32,
     stress_frames: u32,
     cooldown: u32,
@@ -175,7 +174,7 @@ impl AdaptPolicy {
     /// are enough to separate sustained scrolling from continuous gameplay in
     /// the measured 720p corpus, while every extra startup tier-0 frame costs
     /// roughly 4-6KB in that scrolling workload.
-    const INITIAL_TRIVIAL_EASE_FRAMES: u32 = 10;
+    const INITIAL_TRIVIAL_EASE_FRAMES: u32 = 30;
     /// Consecutive stressed frames before a demotion (~0.33s at 60fps).
     const STRESS_FRAMES: u32 = 20;
     /// Minimum frames between any two tier switches.
@@ -216,9 +215,6 @@ impl AdaptPolicy {
             self.encode_ewma_ns += (encode - self.encode_ewma_ns) * Self::EWMA_ALPHA;
             self.bytes_ewma += (bytes - self.bytes_ewma) * Self::EWMA_ALPHA;
         }
-        if self.startup_best_encode_ns == 0 || encode_ns < self.startup_best_encode_ns {
-            self.startup_best_encode_ns = encode_ns;
-        }
         let trivial_content = self.bytes_ewma * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL;
         // Leave reference-using tiers as soon as dense natural motion proves
         // they cannot pay back their encode cost; don't wait for CPU overload.
@@ -254,10 +250,7 @@ impl AdaptPolicy {
         if self.tier == 0
             && self.switches == 0
             && self.ease_frames >= Self::INITIAL_TRIVIAL_EASE_FRAMES
-            // Encode-time noise is additive, so the best startup delta is the
-            // robust measure of machine headroom; keep the same strict 12%
-            // budget threshold without letting one cold frame delay promotion.
-            && (self.startup_best_encode_ns as f64) < 0.12 * budget_ns
+            && self.encode_ewma_ns < 0.12 * budget_ns
             && (self.bytes_ewma < 0.20 * cap_bytes || self.network_constrained)
             && trivial_content
         {
@@ -337,7 +330,6 @@ impl X264Encoder {
                 tier: 0,
                 encode_ewma_ns: 0.0,
                 bytes_ewma: 0.0,
-                startup_best_encode_ns: 0,
                 ease_frames: 0,
                 stress_frames: 0,
                 cooldown: 0,
@@ -828,7 +820,6 @@ mod tests {
             tier: 0,
             encode_ewma_ns: 0.0,
             bytes_ewma: 0.0,
-            startup_best_encode_ns: 0,
             ease_frames: 0,
             stress_frames: 0,
             cooldown: 0,
@@ -850,12 +841,11 @@ mod tests {
         );
         policy.committed(1);
 
-        // A fresh trivial stream skips the ladder after ten clean deltas.
+        // A fresh trivial stream skips the ladder after thirty clean deltas.
         let mut startup = AdaptPolicy {
             tier: 0,
             encode_ewma_ns: 0.0,
             bytes_ewma: 0.0,
-            startup_best_encode_ns: 0,
             ease_frames: 0,
             stress_frames: 0,
             cooldown: 0,
@@ -902,7 +892,6 @@ mod tests {
             tier: AdaptPolicy::MAX_TIER,
             encode_ewma_ns: 1_000_000.0,
             bytes_ewma: 500.0,
-            startup_best_encode_ns: 0,
             ease_frames: 10,
             stress_frames: 0,
             cooldown: 0,
@@ -936,7 +925,6 @@ mod tests {
             tier: 0,
             encode_ewma_ns: 0.0,
             bytes_ewma: 0.0,
-            startup_best_encode_ns: 0,
             ease_frames: 0,
             stress_frames: 0,
             cooldown: 0,
@@ -976,7 +964,6 @@ mod tests {
             tier: 1,
             encode_ewma_ns: 0.0,
             bytes_ewma: 0.0,
-            startup_best_encode_ns: 0,
             ease_frames: 0,
             stress_frames: 0,
             cooldown: 0,
