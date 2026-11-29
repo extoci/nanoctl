@@ -316,9 +316,12 @@ jobs:
           tool: cargo-audit
       # xcb uses quick-xml only in its build script against crate-owned protocol XML. Neither
       # vulnerable parser path nor quick-xml is present in the shipped agent runtime.
+      # RUSTSEC-2026-0620 affects only curve25519-dalek's AVX-512 Edwards/Ristretto backend.
+      # nanoctl builds on stable without that backend or AVX-512 target features, and its x25519
+      # use is unaffected; update signatures use a pinned signer key rather than attacker-chosen keys.
       - name: Audit Rust dependencies
         working-directory: crates/nanoctl-agent
-        run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+        run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0620
       # Run the official CLI directly instead of the hosted Action. The Action's license/API
       # validation can fail on organization repositories because of third-party rate limits even
       # when the scanner itself reports no findings.
