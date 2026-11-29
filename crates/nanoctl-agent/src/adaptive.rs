@@ -113,7 +113,7 @@ const AUDIO_CONSTRAINED_BITRATE_KBPS: u32 = 64;
 const AUDIO_SEVERE_BITRATE_KBPS: u32 = 48;
 const AUDIO_SEVERE_VIDEO_KBPS: u32 = 2_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AudioNetworkState {
     constrained: bool,
     video_rate_kbps: u32,
@@ -182,6 +182,7 @@ pub struct RateController {
     congestion_rate: Option<f64>,
     clean_since: Option<Instant>,
     low_fps_since: Option<Instant>,
+    published_audio_state: Option<AudioNetworkState>,
     send_kbps: Option<f64>,
     app_limited: bool,
     active_since: Option<Instant>,
@@ -223,6 +224,10 @@ impl RateController {
             congestion_rate: None,
             clean_since: None,
             low_fps_since: None,
+            published_audio_state: Some(AudioNetworkState {
+                constrained: false,
+                video_rate_kbps: initial,
+            }),
             send_kbps: None,
             app_limited: false,
             active_since: None,
@@ -232,12 +237,16 @@ impl RateController {
         }
     }
 
-    fn publish_audio_network_state(&self) {
-        publish_audio_network_state(
-            self.id,
-            !self.app_limited && self.last_congestion.is_some(),
-            self.rate.floor() as u32,
-        );
+    fn publish_audio_network_state(&mut self) {
+        let state = AudioNetworkState {
+            constrained: !self.app_limited && self.last_congestion.is_some(),
+            video_rate_kbps: self.rate.floor() as u32,
+        };
+        if self.published_audio_state == Some(state) {
+            return;
+        }
+        publish_audio_network_state(self.id, state.constrained, state.video_rate_kbps);
+        self.published_audio_state = Some(state);
     }
 
     /// Replaces the bitrate ceiling and frame-rate cap mid-session. The current estimate is kept
