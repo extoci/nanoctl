@@ -184,6 +184,8 @@ final class Session {
     }
     var onChange: (() -> Void)?
     var onClipboard: ((String) -> Void)?
+    var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
+    var onControlClosed: (() -> Void)?
 
     var host: HostInfo? { connection?.host }
     var displayMaxFps: Int {
@@ -397,6 +399,7 @@ final class Session {
         reconnectTask = nil
         let old = connection
         connection = nil
+        if old?.control != nil { onControlClosed?() }
         task?.cancel()
         task = nil
         timeout?.cancel()
@@ -441,6 +444,19 @@ final class Session {
     func sendGamepadHeartbeat() -> Bool {
         guard gamepadAllowed else { return false }
         return send(Data([11]), pointer: false, gamepad: true, limitBacklog: true, binary: true)
+    }
+
+    @discardableResult
+    func sendGamepadExtended(_ message: GamepadExtendedInput) -> Bool {
+        guard gamepadAllowed, connection?.host?.capabilities.gamepadExtended == true,
+              let data = GamepadExtendedWire.encodeInput(message) else { return false }
+        let lossy: Bool
+        switch message {
+        case .touch: lossy = false
+        case .motion: lossy = true
+        default: lossy = false
+        }
+        return send(data, gamepad: lossy, limitBacklog: lossy, binary: true)
     }
 
     private func appendPosition(_ data: inout Data, x: Double, y: Double) {
@@ -790,7 +806,14 @@ final class Session {
             guard let self, let current, self.connection === current else { return }
             if channel === current.video || channel === current.videoIdr {
                 self.deactivateDataChannelVideo(current)
+            } else if channel === current.control {
+                self.onControlClosed?()
             }
+        }
+        delegate.onControlData = { [weak self, weak current] data, isBinary in
+            guard let self, let current, self.connection === current, isBinary,
+                  let feedback = GamepadExtendedWire.decodeFeedback(data) else { return }
+            self.onGamepadFeedback?(feedback)
         }
         if let endpoint { applyNetworkAdapterPolicy(endpoint) }
         let configuration = RTCConfiguration()
@@ -1344,6 +1367,7 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onVideo: ((Data, Bool) -> Void)?
     var onVideoOpen: (() -> Void)?
     var onClipboard: ((Data) -> Void)?
+    var onControlData: ((Data, Bool) -> Void)?
     var onChannelClose: ((RTCDataChannel) -> Void)?
 
     func peerConnection(_ peer: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
@@ -1404,6 +1428,8 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             onVideo?(data, buffer.isBinary)
         case "nanoctl.clipboard.v1":
             DispatchQueue.main.async { [weak self] in self?.onClipboard?(data) }
+        case "nanoctl.control.v1":
+            DispatchQueue.main.async { [weak self] in self?.onControlData?(data, buffer.isBinary) }
         default:
             break
         }

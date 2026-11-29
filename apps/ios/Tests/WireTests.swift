@@ -212,10 +212,32 @@ final class WireTests: XCTestCase {
     func testGamepadStatusBatteryLabelHandlesUnknownAndCharging() {
         XCTAssertEqual(GamepadStatus(id: 1, slot: 0, name: "Controller", recognition: "DualSense",
                                      hostDevice: "DualShock 4", batteryPercent: 82,
-                                     batteryState: "charging").batteryLabel, "82% · charging")
+                                     batteryState: "charging", capabilities: [], emulation: .auto).batteryLabel, "82% · charging")
         XCTAssertEqual(GamepadStatus(id: 1, slot: 0, name: "Controller", recognition: "Xbox controller",
                                      hostDevice: "Xbox 360", batteryPercent: nil,
-                                     batteryState: "").batteryLabel, "Battery unknown")
+                                     batteryState: "", capabilities: [], emulation: .auto).batteryLabel, "Battery unknown")
+    }
+
+    func testGamepadCapabilitiesTouchMappingAndRumbleWatchdog() {
+        let capabilities = GamepadCapabilities.make(rumble: true, touchpad: true, gyro: true,
+                                                    accel: true, rgbLed: true, battery: true)
+        XCTAssertEqual(capabilities, 0x007d)
+        XCTAssertEqual(GamepadCapabilities.names(capabilities),
+                       ["Rumble", "Touchpad", "Gyro", "Accelerometer", "LED", "Battery"])
+
+        XCTAssertEqual(GamepadTouchMapper.coordinate(-1), 0)
+        XCTAssertEqual(GamepadTouchMapper.coordinate(0), 32768)
+        XCTAssertEqual(GamepadTouchMapper.coordinate(1), 65535)
+        XCTAssertNil(GamepadTouchMapper.contact(x: 0, y: 0))
+        XCTAssertEqual(GamepadTouchMapper.contact(x: -1, y: 1)?.x, 0)
+        XCTAssertEqual(GamepadTouchMapper.contact(x: -1, y: 1)?.y, 0)
+
+        let continuous = GamepadRumblePlan(lowFrequency: 32768, highFrequency: 65535, durationMs: 0)
+        XCTAssertEqual(continuous.intensity, 1)
+        XCTAssertEqual(continuous.sharpness, 1)
+        XCTAssertEqual(continuous.stopAfter, 0.75, accuracy: 0.0001)
+        let finite = GamepadRumblePlan(lowFrequency: 65535, highFrequency: 0, durationMs: 250)
+        XCTAssertEqual(finite.stopAfter, 0.35, accuracy: 0.0001)
     }
 
     func testMultiGamepadBinaryUsesIndependentSlotsInSortedOrder() {
@@ -265,6 +287,15 @@ final class WireTests: XCTestCase {
         let battery = GamepadExtendedInput.battery(slot: 0, state: .charging, percent: 82)
         XCTAssertEqual(GamepadExtendedWire.encodeInput(battery), data("12000252"))
         XCTAssertEqual(GamepadExtendedWire.decodeInput(data("12000252")), battery)
+    }
+
+    func testRumblePreservesIndependentMotorAmplitudes() {
+        let low = GamepadRumblePlan(lowFrequency: 65535, highFrequency: 0, durationMs: 0)
+        XCTAssertEqual(low.lowIntensity, 1)
+        XCTAssertEqual(low.highIntensity, 0)
+        let high = GamepadRumblePlan(lowFrequency: 0, highFrequency: 65535, durationMs: 0)
+        XCTAssertEqual(high.lowIntensity, 0)
+        XCTAssertEqual(high.highIntensity, 1)
     }
 
     func testExtendedGamepadFeedbackGoldenVectors() throws {
