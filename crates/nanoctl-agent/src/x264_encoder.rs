@@ -170,7 +170,7 @@ impl AdaptPolicy {
     /// careful. ~1s/1.5s/2.5s/4s at 60fps.
     const EASE_FRAMES: [u32; 4] = [60, 90, 150, 240];
     /// Frames needed for the first clearly trivial stream to skip the ladder.
-    /// Later tier-0 stays use the normal conservative ease window. Ten deltas
+    /// Later tier-0 stays use the normal conservative ease window. Thirty deltas
     /// are enough to separate sustained scrolling from continuous gameplay in
     /// the measured 720p corpus, while every extra startup tier-0 frame costs
     /// roughly 4-6KB in that scrolling workload.
@@ -265,7 +265,7 @@ impl AdaptPolicy {
         self.stress_frames = 0;
         self.ease_frames = self.ease_frames.saturating_add(1);
         // Startup is the expensive path: every extra second in tier0 re-encodes
-        // trivial scrolling content without CABAC/UMH/long references. Ten
+        // trivial scrolling content without CABAC/UMH/long references. Thirty
         // clean deltas are enough evidence when both encode time and produced
         // bytes are far below budget; after any switch, the conservative ladder
         // below prevents oscillation.
