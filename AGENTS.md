@@ -7,3 +7,4 @@ Several agents push to this repo at the same time. Don't let your push undo some
 - Resolve rebase conflicts by keeping both sides' intent, not by taking your copy of a file wholesale.
 - Never force-push `master`, and never push a branch to `master` without checking the diff as described above.
 - If you find that earlier work was lost, restore it from the original commit in a separate PR, and say which PR overwrote it.
+- Every single PR title must be formatted conventionally. Examples: `feat(ios): support 4K streams over HEVC` or `fix(agent): memory leak in [whatever]`. Merge PRs when they are CI-green (if applicable and you have user permission). Commits can be named in any way, but conventional commits with scope are recommended.
