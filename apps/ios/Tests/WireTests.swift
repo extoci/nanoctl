@@ -141,6 +141,34 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(extensionData["leftTriggerPressed"] as? Bool, true)
     }
 
+    func testRepeatAnchorUsesShortOneShotAfterEachStateChange() {
+        XCTAssertGreaterThanOrEqual(RepeatAnchorPolicy.delay, 0.015)
+        XCTAssertLessThanOrEqual(RepeatAnchorPolicy.delay, 0.020)
+        var policy = RepeatAnchorPolicy()
+        XCTAssertNil(policy.fireAt)
+        let first = policy.stateChanged(at: 100)
+        XCTAssertEqual(first, 100 + RepeatAnchorPolicy.delay, accuracy: 0.000001)
+        XCTAssertEqual(policy.fireAt, first)
+        let second = policy.stateChanged(at: 100.01)
+        XCTAssertEqual(second, 100.01 + RepeatAnchorPolicy.delay, accuracy: 0.000001)
+        XCTAssertEqual(policy.fireAt, second)
+        policy.cancel()
+        XCTAssertNil(policy.fireAt)
+    }
+
+    func testDualShockTouchpadClickSetsBinaryFlag() {
+        let clicked = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]], dualShock4: [
+            .init(slot: 0, leftTriggerPressed: false, rightTriggerPressed: false, touchpadPressed: true),
+        ])
+        XCTAssertEqual(clicked.binary(sequence: 1)?.last, 0x09)
+        XCTAssertEqual(clicked.sparseBinary(sequence: 1)?.last, 0x09)
+        let released = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]], dualShock4: [
+            .init(slot: 0, leftTriggerPressed: false, rightTriggerPressed: false, touchpadPressed: false),
+        ])
+        XCTAssertEqual(released.binary(sequence: 1)?.last, 0x01)
+        XCTAssertEqual(released.sparseBinary(sequence: 1)?.last, 0x01)
+    }
+
     func testGamepadBinaryMatchesAgentWireFormat() {
         // Same bytes as the agent's `Snapshot::parse_binary` test vector.
         let report = GamepadMessage(pads: [[2, 0x1001, 7, 8, -32768, 32767, -1, 1]], dualShock4: [

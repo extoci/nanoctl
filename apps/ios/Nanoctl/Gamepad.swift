@@ -1,6 +1,22 @@
 import GameController
 import UIKit
 
+struct RepeatAnchorPolicy: Equatable {
+    static let delay: TimeInterval = 0.018
+
+    private(set) var fireAt: TimeInterval?
+
+    mutating func stateChanged(at now: TimeInterval) -> TimeInterval {
+        let fireAt = now + Self.delay
+        self.fireAt = fireAt
+        return fireAt
+    }
+
+    mutating func cancel() {
+        fireAt = nil
+    }
+}
+
 struct GamepadStatus: Identifiable, Equatable {
     let id: Int
     let slot: Int
@@ -25,8 +41,9 @@ final class Gamepad {
     /// these as independent virtual gamepads.
     private var controllers: [GCController?] = Array(repeating: nil, count: 4)
     private var keepalive: Timer?
+    private var repeatAnchor: Timer?
+    private var repeatAnchorPolicy = RepeatAnchorPolicy()
     private var lastSent: GamepadMessage?
-    private var changedAt: TimeInterval?
     private var fullAt: TimeInterval?
     private var heartbeatAt: TimeInterval?
     private var statusTimer: Timer?
@@ -65,6 +82,9 @@ final class Gamepad {
         self.active = active
         keepalive?.invalidate()
         keepalive = nil
+        repeatAnchor?.invalidate()
+        repeatAnchor = nil
+        repeatAnchorPolicy.cancel()
         if active {
             // The host neutralizes pads after 750 ms without a report. The
             // 50 ms timer supplies repeat, heartbeat, and refresh deadlines.
@@ -161,10 +181,22 @@ final class Gamepad {
     }
 
     private func resetState() {
+        repeatAnchor?.invalidate()
+        repeatAnchor = nil
+        repeatAnchorPolicy.cancel()
         lastSent = nil
-        changedAt = nil
         fullAt = nil
         heartbeatAt = nil
+    }
+
+    private func scheduleRepeatAnchor(at now: TimeInterval) {
+        repeatAnchor?.invalidate()
+        let fireAt = repeatAnchorPolicy.stateChanged(at: now)
+        let timer = Timer(timeInterval: max(0, fireAt - now), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.send(repeatAnchor: true) }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        repeatAnchor = timer
     }
 
     private func release() {
@@ -192,9 +224,15 @@ final class Gamepad {
         for (slot, controller) in controllers.enumerated() {
             guard let pad = controller?.extendedGamepad else { continue }
             pads.append(report(pad, slot: slot))
+            var touchpadPressed = false
+            if let dualSense = pad as? GCDualSenseGamepad {
+                touchpadPressed = dualSense.touchpadButton.isPressed
+            } else if let dualShock = pad as? GCDualShockGamepad {
+                touchpadPressed = dualShock.touchpadButton.isPressed
+            }
             if pad is GCDualSenseGamepad || pad is GCDualShockGamepad {
                 sony.append(.init(slot: slot, leftTriggerPressed: pad.leftTrigger.isPressed,
-                                  rightTriggerPressed: pad.rightTrigger.isPressed, touchpadPressed: false))
+                                  rightTriggerPressed: pad.rightTrigger.isPressed, touchpadPressed: touchpadPressed))
             }
         }
         var message = GamepadMessage(pads: pads)
@@ -202,7 +240,7 @@ final class Gamepad {
         return message
     }
 
-    private func send(force: Bool = false) {
+    private func send(force: Bool = false, repeatAnchor: Bool = false) {
         guard active else { return }
         let message = currentMessage()
         if message.pads.isEmpty {
@@ -219,13 +257,11 @@ final class Gamepad {
 
         let now = Date.timeIntervalSinceReferenceDate
         let changed = message != lastSent
-        if changed { changedAt = now }
-        // Bounded SCTP retransmission now repairs loss; keep only a brief final-state anchor.
-        let repeating = changedAt.map { now - $0 < 0.03 } ?? false
+        if changed { scheduleRepeatAnchor(at: now) }
         let needsFull = fullAt.map { now - $0 >= 2.0 } ?? true
         let heartbeatDue = heartbeatAt.map { now - $0 >= 0.25 } ?? true
         var sent = false
-        if changed || repeating || needsFull {
+        if changed || repeatAnchor || needsFull {
             let sparse = !needsFull
             sent = session.sendGamepad(message, sparse: sparse)
             if sent {
