@@ -209,6 +209,11 @@ final class DCVideoReceiver {
         let now = CFAbsoluteTimeGetCurrent()
         var expired = false
         for (seq, entry) in pending {
+            // While waiting for a keyframe, unordered deltas ahead of an
+            // in-flight reliable IDR can initialize `expectedSeq` before the
+            // remaining IDR fragments arrive. Keep that IDR alive for its full
+            // reassembly window.
+            if entry.isKey, waitingForKey, now - entry.firstSeen < keyframeReorderAge { continue }
             // Partial fragments older than expectedSeq were already superseded
             // by a newer keyframe. Drop them silently so stale pre-recovery
             // partials never trigger a spurious reference-chain loss.
@@ -299,7 +304,9 @@ final class DCVideoReceiver {
         // Drop fragments of already-delivered or superseded frames before
         // creating pending reassembly entries; otherwise reordered trailing
         // chunks from before an IDR linger in `pending` and fire a false gap.
-        if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+        // While waiting for a keyframe, allow reliable IDR fragments through
+        // even if faster unordered deltas already initialized `expectedSeq`.
+        if !(isKey && waitingForKey), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
             stats.late += 1
             return
         }
@@ -349,7 +356,11 @@ final class DCVideoReceiver {
         }
 
         if expectedSeq == nil { expectedSeq = seq }
-        let diff = Int32(bitPattern: seq &- expectedSeq!)
+        var diff = Int32(bitPattern: seq &- expectedSeq!)
+        if diff < 0, isKey, waitingForKey {
+            expectedSeq = seq
+            diff = 0
+        }
         // Loss feedback needs a network-arrival denominator, not a decode
         // denominator. Complete access units still count as received while the
         // decoder waits for an IDR; only late duplicates are excluded.
