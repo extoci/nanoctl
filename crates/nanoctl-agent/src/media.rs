@@ -1239,6 +1239,11 @@ impl OpenH264CabacPolicy {
     // continuous Skydiver gameplay is ~0.20. CABAC saves 32% in the sparse
     // case but costs encode time without a 20% win in the dense case.
     const TRIVIAL_BITS_PER_PIXEL: f64 = 0.10;
+    // Bit density alone stops being a content signal once rate control binds:
+    // dense 1080p video at a few Mbps also has low bits/pixel. Sparse content
+    // leaves most of the per-frame bitrate budget unused, while dense content
+    // presses against it.
+    const TRIVIAL_RATE_OCCUPANCY: f64 = 0.65;
 
     fn observe(
         &mut self,
@@ -1246,6 +1251,7 @@ impl OpenH264CabacPolicy {
         au_bytes: usize,
         budget_ns: f64,
         pixel_count: f64,
+        rate_budget_bytes: f64,
         keyframe: bool,
     ) -> Option<bool> {
         self.cooldown = self.cooldown.saturating_add(1);
@@ -1261,8 +1267,12 @@ impl OpenH264CabacPolicy {
             self.encode_ewma_ns += (encode - self.encode_ewma_ns) * Self::EWMA_ALPHA;
             self.bytes_ewma += (bytes - self.bytes_ewma) * Self::EWMA_ALPHA;
         }
-        let trivial_content = self.bytes_ewma * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL;
-        let trivial_frame = bytes * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL;
+        let sparse_bytes = |bytes: f64| {
+            bytes * 8.0 / pixel_count < Self::TRIVIAL_BITS_PER_PIXEL
+                && bytes < rate_budget_bytes * Self::TRIVIAL_RATE_OCCUPANCY
+        };
+        let trivial_content = sparse_bytes(self.bytes_ewma);
+        let trivial_frame = sparse_bytes(bytes);
         if self.enabled {
             if !trivial_frame || !trivial_content || self.encode_ewma_ns > 0.55 * budget_ns {
                 self.ease_frames = 0;
@@ -2476,10 +2486,17 @@ impl FrameEncoder for SoftwareEncoder {
                 .0
                 .checked_mul(dimensions.1)
                 .map_or(1.0, |pixels| pixels as f64);
-            if let Some(enabled) =
-                self.cabac_policy
-                    .observe(encode_ns, bytes.len(), budget_ns, pixel_count, keyframe)
-            {
+            let rate_budget_bytes = f64::from(self.bitrate_kbps.max(1)) * 1_000.0
+                / 8.0
+                / f64::from(self.max_fps.max(1));
+            if let Some(enabled) = self.cabac_policy.observe(
+                encode_ns,
+                bytes.len(),
+                budget_ns,
+                pixel_count,
+                rate_budget_bytes,
+                keyframe,
+            ) {
                 match set_openh264_cabac(&mut self.encoder, enabled) {
                     Ok(()) => {
                         self.expect_keyframe = true;
@@ -6318,12 +6335,17 @@ mod tests {
                 .parse()
                 .unwrap();
             let header_len = header.len() as u64;
+            let bitrate_kbps = std::env::var("NANOCTL_BENCH_BITRATE_KBPS")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(100_000);
+            let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
             for mode in ["cavlc", "cabac", "adaptive"] {
                 file.seek(SeekFrom::Start(header_len)).unwrap();
                 let mut input = BufReader::new(&file);
                 let build_encoder = || {
                     let config = EncoderConfig::new()
-                        .bitrate(BitRate::from_bps(100_000_000))
+                        .bitrate(BitRate::from_bps(bitrate_bps))
                         .max_frame_rate(FrameRate::from_hz(60.0))
                         .intra_frame_period(IntraFramePeriod::from_num_frames(u32::MAX))
                         .usage_type(UsageType::CameraVideoRealTime)
@@ -6337,7 +6359,7 @@ mod tests {
                         .complexity(Complexity::Low)
                         .skip_frames(true)
                         .scene_change_detect(false)
-                        .max_slice_len(openh264_slice_len(100_000, 60, encode_threads()))
+                        .max_slice_len(openh264_slice_len(bitrate_kbps, 60, encode_threads()))
                         .num_threads(encode_threads());
                     Encoder::with_api_config(OpenH264API::from_source(), config).unwrap()
                 };
@@ -6406,11 +6428,13 @@ mod tests {
                         expect_keyframe = false;
                         let budget_ns = 1_000_000_000.0 / 60.0;
                         let pixel_count = (width * height) as f64;
+                        let rate_budget_bytes = f64::from(bitrate_kbps) * 1_000.0 / 8.0 / 60.0;
                         if let Some(enabled) = policy.observe(
                             frame_encode_ns as u64,
                             access_unit.len(),
                             budget_ns,
                             pixel_count,
+                            rate_budget_bytes,
                             keyframe,
                         ) {
                             super::set_openh264_cabac(&mut encoder, enabled).unwrap();
@@ -6486,12 +6510,12 @@ mod tests {
         let mut policy = super::OpenH264CabacPolicy::default();
         for _ in 0..29 {
             assert_eq!(
-                policy.observe(3_000_000, 3_000, budget, pixels, false),
+                policy.observe(3_000_000, 3_000, budget, pixels, 8_333.0, false),
                 None
             );
         }
         assert_eq!(
-            policy.observe(3_000_000, 3_000, budget, pixels, false),
+            policy.observe(3_000_000, 3_000, budget, pixels, 8_333.0, false),
             Some(true)
         );
         policy.committed(true);
@@ -6499,7 +6523,25 @@ mod tests {
         let mut dense = super::OpenH264CabacPolicy::default();
         for _ in 0..120 {
             assert_eq!(
-                dense.observe(8_000_000, 18_000, budget, pixels, false),
+                dense.observe(8_000_000, 18_000, budget, pixels, 8_333.0, false),
+                None
+            );
+        }
+
+        // At constrained real-world bitrates even dense video has low bits/pixel.
+        // Occupying most of the rate budget must therefore veto promotion on its own.
+        let constrained_pixels = 1_920.0 * 1_080.0;
+        let mut constrained_dense = super::OpenH264CabacPolicy::default();
+        for _ in 0..120 {
+            assert_eq!(
+                constrained_dense.observe(
+                    5_000_000,
+                    6_000,
+                    budget,
+                    constrained_pixels,
+                    8_333.0,
+                    false,
+                ),
                 None
             );
         }
@@ -6511,16 +6553,16 @@ mod tests {
         let pixels = 960.0 * 720.0;
         let mut policy = super::OpenH264CabacPolicy::default();
         for _ in 0..29 {
-            policy.observe(3_000_000, 3_000, budget, pixels, false);
+            policy.observe(3_000_000, 3_000, budget, pixels, 8_333.0, false);
         }
         assert_eq!(
-            policy.observe(3_000_000, 3_000, budget, pixels, false),
+            policy.observe(3_000_000, 3_000, budget, pixels, 8_333.0, false),
             Some(true)
         );
         policy.committed(true);
         let mut demote_at = None;
         for frame in 1..=40 {
-            if policy.observe(9_000_000, 18_000, budget, pixels, false) == Some(false) {
+            if policy.observe(9_000_000, 18_000, budget, pixels, 8_333.0, false) == Some(false) {
                 demote_at = Some(frame);
                 break;
             }
