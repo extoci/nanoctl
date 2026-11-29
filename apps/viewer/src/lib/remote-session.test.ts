@@ -1387,9 +1387,30 @@ describe("webcodecs video gating and teardown", () => {
     );
     const keyframe = (seq: number, profile: number) => {
       const au = [
-        0, 0, 0, 1, 0x67, profile, 0x00, 0x1f, 0x00, 0x00,
-        0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
-        0, 0, 0, 1, 0x65, 0x88,
+        0,
+        0,
+        0,
+        1,
+        0x67,
+        profile,
+        0x00,
+        0x1f,
+        0x00,
+        0x00,
+        0,
+        0,
+        0,
+        1,
+        0x68,
+        0xee,
+        0x3c,
+        0x80,
+        0,
+        0,
+        0,
+        1,
+        0x65,
+        0x88,
       ];
       const bytes = new Uint8Array(5 + au.length);
       bytes[0] = seq;

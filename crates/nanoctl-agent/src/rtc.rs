@@ -234,6 +234,7 @@ pub struct HostPeer {
     video_codec: VideoCodec,
     #[cfg(feature = "media")]
     h264_high: bool,
+    #[cfg(feature = "media")]
     h264_cabac: bool,
 }
 
@@ -1560,6 +1561,7 @@ impl HostPeer {
             video_codec: negotiated.codec,
             #[cfg(feature = "media")]
             h264_high: negotiated.h264_high,
+            #[cfg(feature = "media")]
             h264_cabac: negotiated.h264_cabac,
         })
     }
