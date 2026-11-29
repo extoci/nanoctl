@@ -549,17 +549,19 @@ function createVideoSink(
   // rVFC mediaTime is seconds; its timeline base and fractional precision
   // vary, so match the nearest decoded-frame timestamp within 5ms instead
   // of an exact key.
-  const decodeOutput = new Map<number, number>();
+  const presentProbeEnabled = (window as unknown as { __dcvProbe?: boolean }).__dcvProbe === true;
+  const decodeOutput = presentProbeEnabled ? new Map<number, number>() : null;
   const armPresentProbe = () => {
     if (
+      !presentProbeEnabled ||
       typeof (video as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback !==
-      "function"
+        "function"
     ) {
       return;
     }
     const onFrame = (now: number, meta: { mediaTime?: number }) => {
       const dbg = ((window as unknown as { __dcv?: Record<string, unknown> }).__dcv ??= {});
-      if (meta.mediaTime !== undefined && decodeOutput.size > 0) {
+      if (meta.mediaTime !== undefined && decodeOutput && decodeOutput.size > 0) {
         const stampUs = Math.round(meta.mediaTime * 1e6);
         let bestKey = 0;
         let bestDiff = Number.POSITIVE_INFINITY;
@@ -657,9 +659,11 @@ function createVideoSink(
           }
         }
         if (decodeSubmit.size > 64) decodeSubmit.clear();
-        decodeOutput.set(frame.timestamp, performance.now());
-        if (decodeOutput.size > 256) {
-          decodeOutput.delete(decodeOutput.keys().next().value!);
+        if (decodeOutput) {
+          decodeOutput.set(frame.timestamp, performance.now());
+          if (decodeOutput.size > 256) {
+            decodeOutput.delete(decodeOutput.keys().next().value!);
+          }
         }
         decodedWidth = frame.displayWidth;
         decodedHeight = frame.displayHeight;
