@@ -79,6 +79,55 @@ const VIDEO_FLAG_KEYFRAME: u8 = 1;
 const VIDEO_FLAG_FRAGMENTED: u8 = 2;
 const VIDEO_FLAG_TIMESTAMP: u8 = 4;
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
+const MIN_RELIABLE_IDR_INFLIGHT: Duration = Duration::from_millis(500);
+const MAX_RELIABLE_IDR_INFLIGHT: Duration = Duration::from_secs(2);
+
+fn reliable_idr_inflight_window(target_kbps: u32, wire_bytes: u32) -> Duration {
+    if wire_bytes == 0 {
+        return Duration::from_millis(750);
+    }
+    // bytes * 8 / kbps is milliseconds. Add a small transport/encode margin;
+    // cap the estimate because congestion feedback should shrink the target
+    // rather than keep recovery waiting forever on an optimistic one.
+    let serialization_ms = u64::from(wire_bytes) * 8 / u64::from(target_kbps.max(1));
+    Duration::from_millis((serialization_ms + 150).clamp(
+        MIN_RELIABLE_IDR_INFLIGHT.as_millis() as u64,
+        MAX_RELIABLE_IDR_INFLIGHT.as_millis() as u64,
+    ))
+}
+
+fn direct_recovery_request_covered(
+    last_forced_idr: Option<Instant>,
+    now: Instant,
+    target_kbps: u32,
+    last_idr_wire_bytes: u32,
+    reliable_idr_present: bool,
+) -> bool {
+    reliable_idr_present
+        && last_forced_idr.is_some_and(|at| {
+            now.saturating_duration_since(at)
+                < reliable_idr_inflight_window(target_kbps, last_idr_wire_bytes)
+        })
+}
+
+fn note_direct_recovery_request(
+    forced_keyframe: &mut bool,
+    last_forced_idr: Option<Instant>,
+    reliable_idr_present: bool,
+    stats: &PipelineStats,
+) {
+    let now = Instant::now();
+    if direct_recovery_request_covered(
+        last_forced_idr,
+        now,
+        stats.target_kbps.load(Ordering::Relaxed),
+        stats.last_idr_wire_bytes.load(Ordering::Relaxed),
+        reliable_idr_present,
+    ) {
+        return;
+    }
+    *forced_keyframe = true;
+}
 
 /// Bounded-retransmit deltas expire after 160ms at the receiver. Keep the local
 /// SCTP queue well below that lifetime at the current target rate so frames are
@@ -363,6 +412,7 @@ pub struct PipelineStats {
     pub pacer_skips: AtomicU64,
     pub backpressure_skips: AtomicU64,
     pub dc_backpressure_events: AtomicU64,
+    pub last_idr_wire_bytes: AtomicU32,
     pub queue_ns: AtomicU64,
     #[cfg(target_os = "linux")]
     pub producer_tid: AtomicU32,
@@ -3724,19 +3774,30 @@ fn spawn_video_inner(
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
+                    let reliable_idr_present =
+                        producer_video_channel.idr_channel.lock().unwrap().is_some();
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
-                        forced_keyframe = true;
+                        note_direct_recovery_request(
+                            &mut forced_keyframe,
+                            last_forced_idr,
+                            reliable_idr_present,
+                            &producer_stats,
+                        );
                     }
                     let dc_keyframes = producer_video_channel
                         .keyframe_requests
                         .load(Ordering::Relaxed);
                     if dc_keyframes != dc_keyframes_seen {
                         dc_keyframes_seen = dc_keyframes;
-                        forced_keyframe = true;
+                        note_direct_recovery_request(
+                            &mut forced_keyframe,
+                            last_forced_idr,
+                            reliable_idr_present,
+                            &producer_stats,
+                        );
                     }
-                    let reliable_idr_missing =
-                        producer_video_channel.idr_channel.lock().unwrap().is_none();
+                    let reliable_idr_missing = !reliable_idr_present;
                     if reliable_idr_missing && last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
                         forced_keyframe = true;
                     }
@@ -3776,19 +3837,30 @@ fn spawn_video_inner(
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
+                    let reliable_idr_present =
+                        producer_video_channel.idr_channel.lock().unwrap().is_some();
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
-                        forced_keyframe = true;
+                        note_direct_recovery_request(
+                            &mut forced_keyframe,
+                            last_forced_idr,
+                            reliable_idr_present,
+                            &producer_stats,
+                        );
                     }
                     let dc_keyframes = producer_video_channel
                         .keyframe_requests
                         .load(Ordering::Relaxed);
                     if dc_keyframes != dc_keyframes_seen {
                         dc_keyframes_seen = dc_keyframes;
-                        forced_keyframe = true;
+                        note_direct_recovery_request(
+                            &mut forced_keyframe,
+                            last_forced_idr,
+                            reliable_idr_present,
+                            &producer_stats,
+                        );
                     }
-                    let reliable_idr_missing =
-                        producer_video_channel.idr_channel.lock().unwrap().is_none();
+                    let reliable_idr_missing = !reliable_idr_present;
                     if reliable_idr_missing && last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
                         forced_keyframe = true;
                     }
@@ -4367,6 +4439,11 @@ fn spawn_video_inner(
                         if !skip_live_delta {
                             let dc_send_started = Instant::now();
                             let wire_len = messages.iter().map(|msg| msg.len()).sum::<usize>();
+                            if is_idr {
+                                writer_stats
+                                    .last_idr_wire_bytes
+                                    .store(wire_len.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+                            }
                             // Local backpressure is access-unit atomic. Sending only the
                             // parts that fit before the queue fills wastes constrained
                             // bandwidth on a frame the decoder can never complete.
@@ -4629,7 +4706,8 @@ mod tests {
         HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat, SoftwareEncoder,
         TimingSample, TimingSamples, VIDEO_DC_CHUNK, VIDEO_DC_KEYFRAME_CHUNK,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
-        bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
+        bitrate_target, delivery_failure_grace_elapsed, direct_recovery_request_covered,
+        fit_dimensions, reliable_idr_inflight_window, video_data_messages,
         video_delta_queue_budget, video_heartbeat_message, video_keyframe_queue_budget,
         viewport_scaled_rate,
     };
@@ -4680,6 +4758,51 @@ mod tests {
         assert_eq!(video_keyframe_queue_budget(250), 16 * 1024);
         assert_eq!(video_keyframe_queue_budget(2_000), 32_000);
         assert_eq!(video_keyframe_queue_budget(50_000), 96 * 1024);
+    }
+
+    #[test]
+    fn reliable_idr_inflight_window_tracks_keyframe_serialization() {
+        assert_eq!(
+            reliable_idr_inflight_window(2_000, 100_000),
+            Duration::from_millis(550)
+        );
+        assert_eq!(
+            reliable_idr_inflight_window(2_000, 20_000),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            reliable_idr_inflight_window(500, 150_000),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn direct_recovery_requests_are_covered_only_while_reliable_idr_is_inflight() {
+        let now = Instant::now();
+        assert!(direct_recovery_request_covered(
+            Some(now - Duration::from_millis(300)),
+            now,
+            2_000,
+            100_000,
+            true,
+        ));
+        assert!(!direct_recovery_request_covered(
+            Some(now - Duration::from_millis(300)),
+            now,
+            2_000,
+            100_000,
+            false,
+        ));
+        assert!(!direct_recovery_request_covered(
+            Some(now - Duration::from_millis(700)),
+            now,
+            2_000,
+            100_000,
+            true,
+        ));
+        assert!(!direct_recovery_request_covered(
+            None, now, 2_000, 100_000, true
+        ));
     }
 
     #[test]
