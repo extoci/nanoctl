@@ -101,7 +101,7 @@ describe("remote session lifecycle", () => {
         webCodecsVideo: {
           directDataChannel: boolean;
           stats: () => Record<string, unknown>;
-          takeLinkLoss: () => number;
+          takeLinkLoss: () => { loss: number; lost: number; received: number };
           drop: () => void;
         };
       }
@@ -118,7 +118,7 @@ describe("remote session lifecycle", () => {
         decodeTimeMs: 30,
         decodeTimedFrames: 30,
       }),
-      takeLinkLoss: () => 0.02,
+      takeLinkLoss: () => ({ loss: 0.02, lost: 1, received: 49 }),
       drop: () => {},
     };
 
@@ -136,10 +136,16 @@ describe("remote session lifecycle", () => {
     });
     peer.stats.set("local-1", { type: "local-candidate", candidateType: "host" });
     peer.stats.set("remote-1", { type: "remote-candidate", candidateType: "srflx" });
+    const control = peer.channels.get("nanoctl.control.v1")!;
+    control.onopen?.();
 
     for (const callback of intervals) callback();
     await flushSignals();
 
+    const linkStats = control.sent
+      .map((message) => JSON.parse(message))
+      .find((message) => message.type === "link-stats");
+    expect(linkStats).toMatchObject({ loss: 0.02, lost: 1, received: 49, rttMs: 8 });
     expect(controller.snapshot.metrics).toMatchObject({
       resolution: "1280×720",
       codec: "H.264",
@@ -1357,7 +1363,7 @@ describe("webcodecs video gating and teardown", () => {
 
     receive(0, true);
     for (let seq = 1; seq <= 10; seq += 1) receive(seq);
-    expect(handle.takeLinkLoss?.()).toBe(0);
+    expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 11 });
 
     // Lose only sequence 11. Sequences 12-28 overflow the reorder window and
     // sequence 40 is the recovery IDR; the 29 dependent frames skipped by that
@@ -1366,9 +1372,10 @@ describe("webcodecs video gating and teardown", () => {
     expect(channel.sent).toContain("KF");
     receive(40, true);
 
-    const loss = handle.takeLinkLoss?.();
-    expect(loss).toBeGreaterThan(0);
-    expect(loss).toBeLessThan(0.1);
+    const stats = handle.takeLinkLoss?.();
+    expect(stats?.loss).toBeGreaterThan(0);
+    expect(stats?.loss).toBeLessThan(0.1);
+    expect(stats?.lost).toBe(1);
     handle.drop();
   });
 

@@ -177,6 +177,11 @@ export type ControlMessage =
       /** Viewer-measured data-channel loss fraction; the host adapts bitrate and fps to it. */
       readonly type: "link-stats";
       readonly loss: number;
+      /** Unrecovered/received frame counts behind `loss`, for feedback confidence. */
+      readonly lost?: number;
+      readonly received?: number;
+      /** Latest ICE candidate-pair RTT in milliseconds, when already known. */
+      readonly rttMs?: number;
     };
 
 export type DeviceCapabilities = {
