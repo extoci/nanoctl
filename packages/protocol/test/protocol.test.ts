@@ -42,6 +42,24 @@ describe("signal validation", () => {
     expect(() => assertSignalEnvelope(signal)).toThrow("invalid SDP");
   });
 
+  test("applies session ID limits as UTF-8 bytes", () => {
+    const signal = {
+      version: PROTOCOL_VERSION,
+      sessionId: "é".repeat(64),
+      controllerEpoch: "controller-1",
+      hostEpoch: "",
+      generation: 0,
+      sequence: 0,
+      sender: "controller",
+      sentAt: 1,
+      payload: { type: "offer", sdp: "v=0" },
+    };
+    expect(() => assertSignalEnvelope(signal)).not.toThrow();
+    expect(() => assertSignalEnvelope({ ...signal, sessionId: "é".repeat(65) })).toThrow(
+      "invalid session id",
+    );
+  });
+
   test("requires explicit v2 peer epochs and ICE generation", () => {
     const controllerOffer = {
       version: PROTOCOL_VERSION,

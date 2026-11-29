@@ -517,8 +517,12 @@ export function clampNormalizedCoordinate(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+const boundedStringEncoder = new TextEncoder();
+
 function isBoundedString(value: unknown, min: number, max: number): value is string {
-  return typeof value === "string" && value.length >= min && value.length <= max;
+  if (typeof value !== "string") return false;
+  const bytes = boundedStringEncoder.encode(value).length;
+  return bytes >= min && bytes <= max;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
