@@ -836,6 +836,7 @@ mod tests {
         assert!(controller.decision().bitrate_kbps > 2_000);
     }
 
+    #[test]
     fn dc_loss_feedback_drives_the_rate_controller_down() {
         let mut controller = RateController::new(24_000, 60);
         let start = controller.decision().bitrate_kbps;
