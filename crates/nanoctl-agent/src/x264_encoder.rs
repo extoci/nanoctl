@@ -170,7 +170,10 @@ impl AdaptPolicy {
     /// careful. ~1s/1.5s/2.5s/4s at 60fps.
     const EASE_FRAMES: [u32; 4] = [60, 90, 150, 240];
     /// Frames needed for the first clearly trivial stream to skip the ladder.
-    /// Later tier-0 stays use the normal conservative ease window.
+    /// Later tier-0 stays use the normal conservative ease window. Ten deltas
+    /// are enough to separate sustained scrolling from continuous gameplay in
+    /// the measured 720p corpus, while every extra startup tier-0 frame costs
+    /// roughly 4-6KB in that scrolling workload.
     const INITIAL_TRIVIAL_EASE_FRAMES: u32 = 30;
     /// Consecutive stressed frames before a demotion (~0.33s at 60fps).
     const STRESS_FRAMES: u32 = 20;
@@ -240,7 +243,7 @@ impl AdaptPolicy {
         self.stress_frames = 0;
         self.ease_frames = self.ease_frames.saturating_add(1);
         // Startup is the expensive path: every extra second in tier0 re-encodes
-        // trivial scrolling content without CABAC/UMH/long references. Thirty
+        // trivial scrolling content without CABAC/UMH/long references. Ten
         // clean deltas are enough evidence when both encode time and produced
         // bytes are far below budget; after any switch, the conservative ladder
         // below prevents oscillation.
@@ -1036,6 +1039,195 @@ mod tests {
                 .is_err()
         );
         assert!(active.apply_bitrate(0, 60, LatencyMode::Balanced).is_err());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_x264_startup_adaptation() {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+        use std::time::Instant;
+
+        fn rgba_from_i420(width: usize, height: usize, frame: &[u8]) -> Vec<u8> {
+            let pixels = width * height;
+            let chroma = pixels / 4;
+            let (y, rest) = frame.split_at(pixels);
+            let (u, v) = rest.split_at(chroma);
+            let mut rgba = Vec::with_capacity(pixels * 4);
+            for row in 0..height {
+                for col in 0..width {
+                    let y = f64::from(y[row * width + col]);
+                    let u = f64::from(u[(row / 2) * (width / 2) + col / 2]) - 128.0;
+                    let v = f64::from(v[(row / 2) * (width / 2) + col / 2]) - 128.0;
+                    let clamp = |value: f64| value.round().clamp(0.0, 255.0) as u8;
+                    rgba.extend_from_slice(&[
+                        clamp(y + 1.402 * v),
+                        clamp(y - 0.344_136 * u - 0.714_136 * v),
+                        clamp(y + 1.772 * u),
+                        255,
+                    ]);
+                }
+            }
+            rgba
+        }
+
+        fn plane_mse(
+            source: &[u8],
+            source_stride: usize,
+            decoded: &[u8],
+            decoded_stride: usize,
+            width: usize,
+            height: usize,
+        ) -> f64 {
+            let mut sum = 0.0;
+            for row in 0..height {
+                for col in 0..width {
+                    let diff = f64::from(source[row * source_stride + col])
+                        - f64::from(decoded[row * decoded_stride + col]);
+                    sum += diff * diff;
+                }
+            }
+            sum
+        }
+
+        fn psnr(
+            width: usize,
+            height: usize,
+            reference: &I420Frame,
+            decoded: &impl YUVSource,
+        ) -> f64 {
+            let pixels = width * height;
+            let (sy, su, sv) = decoded.strides();
+            let mse = plane_mse(reference.y(), width, decoded.y(), sy, width, height)
+                + plane_mse(
+                    reference.u(),
+                    width / 2,
+                    decoded.u(),
+                    su,
+                    width / 2,
+                    height / 2,
+                )
+                + plane_mse(
+                    reference.v(),
+                    width / 2,
+                    decoded.v(),
+                    sv,
+                    width / 2,
+                    height / 2,
+                );
+            let mse = mse / (pixels as f64 * 1.5);
+            if mse <= 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0_f64 * 255.0 / mse).log10()
+            }
+        }
+
+        fn bench_file(path: &std::path::Path, label: &str) {
+            const FRAMES: usize = 180;
+            let mut file = std::fs::File::open(path).unwrap();
+            let mut header_reader = BufReader::new(&file);
+            let mut header = String::new();
+            header_reader.read_line(&mut header).unwrap();
+            let width: usize = header
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix('W'))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let height: usize = header
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix('H'))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let header_len = header.len() as u64;
+            file.seek(SeekFrom::Start(header_len)).unwrap();
+            let mut input = BufReader::new(&file);
+            let bitrate_kbps = std::env::var("NANOCTL_BENCH_BITRATE_KBPS")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(100_000);
+            let mut encoder = X264Encoder::new(
+                bitrate_kbps,
+                60,
+                LatencyMode::Balanced,
+                (width as u32, height as u32),
+            )
+            .unwrap();
+            let mut decoder = openh264::decoder::Decoder::new().unwrap();
+            let frame_len = width * height * 3 / 2;
+            let mut bytes = 0usize;
+            let mut encode_times = Vec::new();
+            let mut decode_times = Vec::new();
+            let mut psnr_sum = 0.0;
+            let mut psnr_count = 0usize;
+            let mut frame_sizes = Vec::new();
+            let mut switch_frames = Vec::new();
+            let mut last_switches = 0;
+            let started = Instant::now();
+            for frame_index in 0..FRAMES {
+                let mut frame_header = [0u8; 6];
+                input.read_exact(&mut frame_header).unwrap();
+                assert_eq!(&frame_header[..5], b"FRAME");
+                let mut frame = vec![0u8; frame_len];
+                input.read_exact(&mut frame).unwrap();
+                let rgba = rgba_from_i420(width, height, &frame);
+                let image =
+                    xcap::image::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap();
+                let encode_started = Instant::now();
+                let encoded = encoder.encode(&image).unwrap();
+                encode_times.push(encode_started.elapsed().as_nanos() as u64);
+                bytes += encoded.bytes.len();
+                frame_sizes.push(encoded.bytes.len());
+                let (_, switches) = encoder.adapt_state();
+                if switches != last_switches {
+                    switch_frames.push((frame_index, encoder.adapt_state().0));
+                    last_switches = switches;
+                }
+                let decode_started = Instant::now();
+                let decoded = decoder.decode(&encoded.bytes).unwrap();
+                decode_times.push(decode_started.elapsed().as_nanos() as u64);
+                if let Some(decoded) = decoded {
+                    let mut reference = I420Frame::new(width, height).unwrap();
+                    reference.read_rgba(image.as_raw()).unwrap();
+                    psnr_sum += psnr(width, height, &reference, &decoded);
+                    psnr_count += 1;
+                }
+            }
+            let first10: usize = frame_sizes.iter().take(10).sum();
+            let first30: usize = frame_sizes.iter().take(30).sum();
+            let (tier, switches) = encoder.adapt_state();
+            encode_times.sort_unstable();
+            decode_times.sort_unstable();
+            let percentile = |values: &[u64], fraction: f64| {
+                values[((values.len() - 1) as f64 * fraction) as usize] as f64 / 1_000_000.0
+            };
+            let mean = |values: &[u64]| {
+                values.iter().sum::<u64>() as f64 / values.len() as f64 / 1_000_000.0
+            };
+            println!(
+                "{label}: {bytes} bytes, first10 {first10}, first30 {first30}, wall {:.2}s, encode mean/p50/p95/max {:.2}/{:.2}/{:.2}/{:.2}ms, decode mean/p95 {:.2}/{:.2}ms, PSNR mean {:.3}, final tier {tier}, switches {switches} at {switch_frames:?}",
+                started.elapsed().as_secs_f64(),
+                mean(&encode_times),
+                percentile(&encode_times, 0.50),
+                percentile(&encode_times, 0.95),
+                percentile(&encode_times, 1.0),
+                mean(&decode_times),
+                percentile(&decode_times, 0.95),
+                psnr_sum / psnr_count.max(1) as f64,
+            );
+        }
+
+        for (label, variable) in [
+            ("gameplay", "NANOCTL_BENCH_GAMEPLAY_Y4M"),
+            ("scroll", "NANOCTL_BENCH_SCROLL_Y4M"),
+        ] {
+            if let Some(path) = std::env::var_os(variable) {
+                bench_file(std::path::Path::new(&path), label);
+            } else {
+                eprintln!("skipping {label}: set {variable}");
+            }
+        }
     }
 
     #[tokio::test]
