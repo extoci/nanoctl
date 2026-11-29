@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RTT_WINDOW: Duration = Duration::from_secs(30);
@@ -6,7 +8,7 @@ const RTT_FILTER_WINDOW: Duration = Duration::from_millis(1_500);
 const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
-const SLOW_PROBE_GAIN: f64 = 1.08;
+const SLOW_PROBE_GAIN: f64 = 1.09;
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -106,7 +108,67 @@ pub fn parse_link_stats(data: &[u8]) -> Option<f64> {
     (envelope.kind == "link-stats").then_some(envelope.loss?)
 }
 
+const AUDIO_FULL_BITRATE_KBPS: u32 = 128;
+const AUDIO_CONSTRAINED_BITRATE_KBPS: u32 = 64;
+const AUDIO_SEVERE_BITRATE_KBPS: u32 = 48;
+const AUDIO_SEVERE_VIDEO_KBPS: u32 = 2_000;
+
+#[derive(Clone, Copy)]
+struct AudioNetworkState {
+    constrained: bool,
+    video_rate_kbps: u32,
+}
+
+static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
+static AUDIO_NETWORK_STATES: OnceLock<Mutex<BTreeMap<u64, AudioNetworkState>>> = OnceLock::new();
+
+fn audio_network_states() -> &'static Mutex<BTreeMap<u64, AudioNetworkState>> {
+    AUDIO_NETWORK_STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn publish_audio_network_state(id: u64, constrained: bool, video_rate_kbps: u32) {
+    if let Ok(mut states) = audio_network_states().lock() {
+        states.insert(
+            id,
+            AudioNetworkState {
+                constrained,
+                video_rate_kbps,
+            },
+        );
+    }
+}
+
+fn remove_audio_network_state(id: u64) {
+    if let Ok(mut states) = audio_network_states().lock() {
+        states.remove(&id);
+    }
+}
+
+/// Highest Opus bitrate currently justified by active video rate controllers.
+/// Audio sessions are independent, but the bottleneck is normally the shared
+/// tailnet egress link; a congested controller therefore lowers every active
+/// audio encoder rather than letting constant-bitrate audio compete with video
+/// repair traffic.
+pub(crate) fn audio_bitrate_cap_kbps() -> u32 {
+    let Ok(states) = audio_network_states().lock() else {
+        return AUDIO_FULL_BITRATE_KBPS;
+    };
+    states
+        .values()
+        .filter(|state| state.constrained)
+        .map(|state| {
+            if state.video_rate_kbps < AUDIO_SEVERE_VIDEO_KBPS {
+                AUDIO_SEVERE_BITRATE_KBPS
+            } else {
+                AUDIO_CONSTRAINED_BITRATE_KBPS
+            }
+        })
+        .min()
+        .unwrap_or(AUDIO_FULL_BITRATE_KBPS)
+}
+
 pub struct RateController {
+    id: u64,
     ceiling: u32,
     max_fps: u16,
     rate: f64,
@@ -130,18 +192,21 @@ pub struct RateController {
 
 impl RateController {
     pub fn new(ceiling_kbps: u32, max_fps: u16) -> Self {
-        Self::with_opening_limit(ceiling_kbps, max_fps, 6_000)
+        Self::with_opening_limit(ceiling_kbps, max_fps, 4_000)
     }
 
     pub fn with_opening_limit(ceiling_kbps: u32, max_fps: u16, opening_kbps: u32) -> Self {
-        // Start high enough for a presentable first frame — a 4Mbps opening undershoots a
-        // LAN-scale link badly, and the probe-up path recovers in seconds on a real WAN.
+        // Start high enough for a presentable first frame without arming a multi-megabit
+        // burst before the first feedback report; the probe-up path recovers in seconds on LANs.
         let initial = (ceiling_kbps / 4)
             .min(opening_kbps)
             .clamp(ceiling_kbps.min(MIN_BITRATE_KBPS), ceiling_kbps);
         let max_fps = max_fps.max(1);
         let fps = Self::tier(initial as f64, max_fps);
+        let id = NEXT_CONTROLLER_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        publish_audio_network_state(id, false, initial);
         Self {
+            id,
             ceiling: ceiling_kbps,
             max_fps,
             rate: initial as f64,
@@ -167,6 +232,14 @@ impl RateController {
         }
     }
 
+    fn publish_audio_network_state(&self) {
+        publish_audio_network_state(
+            self.id,
+            !self.app_limited && self.last_congestion.is_some(),
+            self.rate.floor() as u32,
+        );
+    }
+
     /// Replaces the bitrate ceiling and frame-rate cap mid-session. The current estimate is kept
     /// below the new ceiling and the frame-rate tier is recomputed immediately.
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
@@ -180,6 +253,7 @@ impl RateController {
         self.fps = Self::tier(self.rate, self.max_fps);
         self.low_fps_since = None;
         self.reported = self.decision();
+        self.publish_audio_network_state();
         self.reported
     }
 
@@ -197,6 +271,7 @@ impl RateController {
         self.rate = (self.rate * 0.8).max(f64::from(self.ceiling.min(MIN_BITRATE_KBPS)));
         self.fps = Self::tier(self.rate, self.max_fps);
         self.reported = self.decision();
+        self.publish_audio_network_state();
     }
 
     pub fn decision(&self) -> RateDecision {
@@ -214,7 +289,11 @@ impl RateController {
         } else {
             self.active_since.get_or_insert(at);
         }
+        let activity_changed = self.app_limited != app_limited;
         self.app_limited = app_limited;
+        if activity_changed {
+            self.publish_audio_network_state();
+        }
     }
 
     fn tier(rate: f64, max_fps: u16) -> u16 {
@@ -416,7 +495,7 @@ impl RateController {
             }
         }
         if delay_cut {
-            self.rate *= 0.85;
+            self.rate *= 0.75;
         }
         let floor_probe = self.rate <= f64::from(MIN_BITRATE_KBPS * 2) && loss == 0.0;
         let remb_corroborated =
@@ -498,6 +577,7 @@ impl RateController {
                 "video rate decision"
             );
         }
+        self.publish_audio_network_state();
         if changed {
             self.reported = decision;
             Some(decision)
@@ -510,6 +590,12 @@ impl RateController {
         rtt.map_or(SLOW_PROBE_GAIN, |rtt| {
             (1.0 + 0.004 / rtt.as_secs_f64().max(0.001)).clamp(SLOW_PROBE_GAIN, 1.5)
         })
+    }
+}
+
+impl Drop for RateController {
+    fn drop(&mut self) {
+        remove_audio_network_state(self.id);
     }
 }
 
@@ -703,7 +789,7 @@ mod tests {
         assert_eq!(
             initial,
             RateDecision {
-                bitrate_kbps: 6_000,
+                bitrate_kbps: 4_000,
                 fps: 120
             }
         );
@@ -753,7 +839,7 @@ mod tests {
         let decision = controller
             .observe(sample(now + Duration::from_secs(2), 0.0))
             .unwrap();
-        assert_eq!(decision.bitrate_kbps, 2_332);
+        assert_eq!(decision.bitrate_kbps, 2_376);
         let mut single = RateController::new(8_000, 60);
         single.observe(sample(now, 0.0));
         single.observe(sample(now + Duration::from_secs(2), 0.0));
@@ -829,7 +915,7 @@ mod tests {
         }
         assert_eq!(
             controller.decision().bitrate_kbps,
-            (2_000.0 * 1.08_f64.powi(7)).floor() as u32
+            (2_000.0 * SLOW_PROBE_GAIN.powi(7)).floor() as u32
         );
     }
 
@@ -837,7 +923,7 @@ mod tests {
     fn clean_feedback_reaches_a_fifty_megabit_ceiling() {
         let now = Instant::now();
         let mut controller = RateController::new(50_000, 60);
-        assert_eq!(controller.decision().bitrate_kbps, 6_000);
+        assert_eq!(controller.decision().bitrate_kbps, 4_000);
         let mut ceiling_at = None;
         for second in 0..=14 {
             let mut input = sample(now + Duration::from_secs(second), 0.0);
@@ -883,7 +969,7 @@ mod tests {
             input.rtt = Some(Duration::from_millis(1));
             controller.observe(input);
         }
-        assert_eq!(controller.decision().bitrate_kbps, 17_544);
+        assert_eq!(controller.decision().bitrate_kbps, 11_628);
     }
 
     #[test]
@@ -916,17 +1002,17 @@ mod tests {
         input.at += Duration::from_millis(100);
         input.receiver_report_at = Some(input.at);
         input.rtt = Some(Duration::from_millis(120));
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_700);
+        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_500);
         input.at += Duration::from_millis(100);
         input.receiver_report_at = Some(input.at);
         assert_eq!(controller.observe(input), None);
         input.at += Duration::from_millis(200);
         input.receiver_report_at = Some(input.at);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_445);
+        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_125);
         input.at = now + Duration::from_secs(31);
         input.receiver_report_at = Some(input.at);
         controller.observe(input);
-        assert_eq!(controller.decision().bitrate_kbps, 1_445);
+        assert_eq!(controller.decision().bitrate_kbps, 1_125);
     }
 
     #[test]
@@ -1213,11 +1299,11 @@ mod tests {
         input.at += Duration::from_secs(1);
         input.receiver_report_at = Some(input.at);
         input.rtt = Some(Duration::from_millis(120));
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_700);
+        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_500);
         input.at += Duration::from_millis(100);
         input.receiver_report_at = Some(input.at);
         assert_eq!(controller.observe(input), None);
-        assert_eq!(controller.decision().bitrate_kbps, 1_700);
+        assert_eq!(controller.decision().bitrate_kbps, 1_500);
     }
 
     #[test]
@@ -1358,6 +1444,165 @@ mod tests {
             controller.observe(input);
         }
         assert!(controller.decision().bitrate_kbps > 260);
+    }
+
+    struct LinkSimResult {
+        max_queue_ms: f64,
+        dropped_kbits: f64,
+        excess_kbits: f64,
+        recovery_ms: Option<u64>,
+        final_rate_kbps: u32,
+    }
+
+    /// Deterministic fluid-model link benchmark. Feedback arrives every 100ms,
+    /// queueing delay is the fluid backlog divided by capacity, excess beyond a
+    /// 500ms buffer is counted as loss, and capacity/activity/loss schedules are
+    /// fixed inputs. This is intentionally not a network emulator; it isolates
+    /// whether the controller wastes bytes while finding the same link capacity.
+    fn simulate_link(
+        ceiling: u32,
+        baseline_rtt: Duration,
+        seconds: u32,
+        capacity_at: impl Fn(f64) -> f64,
+        active_at: impl Fn(f64) -> bool,
+        burst_loss_at: impl Fn(f64) -> f64,
+    ) -> LinkSimResult {
+        let now = Instant::now();
+        let mut controller = RateController::new(ceiling, 60);
+        let mut applied = controller.decision().bitrate_kbps;
+        let mut queued_kbits = 0.0_f64;
+        let mut feedback_loss = 0.0_f64;
+        let mut max_queue_ms = 0.0_f64;
+        let mut dropped_kbits = 0.0_f64;
+        let mut excess_kbits = 0.0_f64;
+        let mut recovery_ms = None;
+        let step = 0.1_f64;
+        for step_index in 0..seconds * 10 {
+            let t = f64::from(step_index) * step;
+            let capacity = capacity_at(t);
+            let active = active_at(t);
+            let at = now + Duration::from_secs_f64(t);
+            let queue_delay = queued_kbits / capacity;
+            let mut input = sample(at, feedback_loss);
+            input.rtt = Some(baseline_rtt + Duration::from_secs_f64(queue_delay));
+            input.receiver_report_at = Some(at);
+            controller.update_sender(if active { f64::from(applied) } else { 0.0 }, !active, at);
+            if let Some(decision) = controller.observe(input) {
+                applied = decision.bitrate_kbps;
+            }
+            if t >= 20.0 && recovery_ms.is_none() && capacity_at(t) >= 8_000.0 && applied >= 6_400 {
+                recovery_ms = Some(((t - 20.0) * 1_000.0) as u64);
+            }
+
+            let offered = if active {
+                f64::from(applied) * step
+            } else {
+                0.0
+            };
+            let served = capacity * step;
+            excess_kbits += (offered - served).max(0.0);
+            queued_kbits = (queued_kbits + offered - served).max(0.0);
+            let buffer_kbits = capacity * 0.5;
+            let dropped = (queued_kbits - buffer_kbits).max(0.0);
+            if dropped > 0.0 {
+                queued_kbits -= dropped;
+                dropped_kbits += dropped;
+            }
+            max_queue_ms = max_queue_ms.max(queued_kbits / capacity * 1_000.0);
+            let overflow_loss = if offered > 0.0 {
+                (dropped / offered).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            feedback_loss = burst_loss_at(t).max(overflow_loss);
+            if std::env::var("NANOCTL_SIM_TRACE").is_ok() && step_index % 5 == 0 {
+                println!(
+                    "t={t:.1} applied={applied} queue_ms={:.1} rtt_ms={:.1} loss={feedback_loss:.2}",
+                    queued_kbits / capacity * 1_000.0,
+                    (baseline_rtt + Duration::from_secs_f64(queue_delay)).as_secs_f64() * 1_000.0,
+                );
+            }
+        }
+        LinkSimResult {
+            max_queue_ms,
+            dropped_kbits,
+            excess_kbits,
+            recovery_ms,
+            final_rate_kbps: controller.decision().bitrate_kbps,
+        }
+    }
+
+    #[test]
+    #[ignore = "deterministic link benchmark; run with --ignored --nocapture"]
+    fn bench_congestion_link_simulator() {
+        let scenarios = [
+            ("2Mbps tight 8Mbps ceiling", 8_000, 2_000.0),
+            ("4Mbps tight 24Mbps ceiling", 24_000, 4_000.0),
+            ("8Mbps tight 50Mbps ceiling", 50_000, 8_000.0),
+        ];
+        for (name, ceiling, capacity) in scenarios {
+            let result = simulate_link(
+                ceiling,
+                Duration::from_millis(60),
+                40,
+                |_| capacity,
+                |_| true,
+                |_| 0.0,
+            );
+            println!(
+                "{name}: max_queue={:.1}ms dropped={:.1}kbit excess={:.1}kbit final={}kbps",
+                result.max_queue_ms,
+                result.dropped_kbits,
+                result.excess_kbits,
+                result.final_rate_kbps
+            );
+        }
+        let loss_burst = simulate_link(
+            24_000,
+            Duration::from_millis(60),
+            40,
+            |_| 8_000.0,
+            |_| true,
+            |t| if (10.0..11.0).contains(&t) { 0.15 } else { 0.0 },
+        );
+        println!(
+            "8Mbps loss burst: max_queue={:.1}ms dropped={:.1}kbit excess={:.1}kbit final={}kbps",
+            loss_burst.max_queue_ms,
+            loss_burst.dropped_kbits,
+            loss_burst.excess_kbits,
+            loss_burst.final_rate_kbps
+        );
+        let idle_burst = simulate_link(
+            8_000,
+            Duration::from_millis(60),
+            40,
+            |_| 2_000.0,
+            |t| !(5.0..15.0).contains(&t),
+            |_| 0.0,
+        );
+        println!(
+            "2Mbps idle<->burst: max_queue={:.1}ms dropped={:.1}kbit excess={:.1}kbit final={}kbps",
+            idle_burst.max_queue_ms,
+            idle_burst.dropped_kbits,
+            idle_burst.excess_kbits,
+            idle_burst.final_rate_kbps
+        );
+        let recovery = simulate_link(
+            24_000,
+            Duration::from_millis(60),
+            40,
+            |t| if t < 20.0 { 2_000.0 } else { 8_000.0 },
+            |_| true,
+            |_| 0.0,
+        );
+        println!(
+            "2->8Mbps recovery: recovery={:?}ms max_queue={:.1}ms dropped={:.1}kbit excess={:.1}kbit final={}kbps",
+            recovery.recovery_ms,
+            recovery.max_queue_ms,
+            recovery.dropped_kbits,
+            recovery.excess_kbits,
+            recovery.final_rate_kbps
+        );
     }
 
     fn two_megabit_link(ceiling: u32, baseline_rtt: Duration) -> (f64, u32) {

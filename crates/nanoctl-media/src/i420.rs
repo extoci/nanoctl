@@ -35,9 +35,13 @@ fn copy_nv12(frame: &RawFrame, pixels: usize, output: &mut [u8]) -> Result<(), M
     output[..pixels].copy_from_slice(&frame.pixels[..pixels]);
     let chroma_len = pixels / 4;
     let (u_plane, v_plane) = output[pixels..].split_at_mut(chroma_len);
-    for index in 0..chroma_len {
-        u_plane[index] = frame.pixels[pixels + index * 2];
-        v_plane[index] = frame.pixels[pixels + index * 2 + 1];
+    for ((u, v), pair) in u_plane
+        .iter_mut()
+        .zip(v_plane.iter_mut())
+        .zip(frame.pixels[pixels..].chunks_exact(2))
+    {
+        *u = pair[0];
+        *v = pair[1];
     }
     Ok(())
 }
@@ -162,5 +166,29 @@ mod tests {
             frame_to_i420(&frame(PixelFormat::Rgba32, 3, 2, vec![0; 24]), &mut output).is_err()
         );
         assert!(frame_to_i420(&frame(PixelFormat::Nv12, 2, 2, vec![0; 5]), &mut output).is_err());
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_nv12_to_i420_4k() {
+        use std::time::Instant;
+
+        let width = 3840;
+        let height = 2160;
+        let pixels = width as usize * height as usize;
+        let mut nv12 = vec![0_u8; pixels + pixels / 2];
+        for (index, byte) in nv12.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let frame = frame(PixelFormat::Nv12, width, height, nv12);
+        let mut output = Vec::new();
+        frame_to_i420(&frame, &mut output).unwrap();
+        let frames = 200;
+        let start = Instant::now();
+        for _ in 0..frames {
+            frame_to_i420(&frame, &mut output).unwrap();
+            std::hint::black_box(&output);
+        }
+        println!("NV12 4K -> I420: {:?}/frame", start.elapsed() / frames);
     }
 }

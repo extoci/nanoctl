@@ -25,7 +25,6 @@ pub fn frame_to_nv12(frame: &RawFrame, output: &mut Vec<u8>) -> Result<(), Media
 /// Converts or copies a raw frame into an exactly sized caller-provided NV12 buffer.
 pub fn frame_to_nv12_slice(frame: &RawFrame, output: &mut [u8]) -> Result<(), MediaError> {
     let width = frame.width as usize;
-    let height = frame.height as usize;
     let pixels = checked_dimensions(frame.width, frame.height)?;
     let nv12_len = pixels + pixels / 2;
     if output.len() != nv12_len {
@@ -44,35 +43,28 @@ pub fn frame_to_nv12_slice(frame: &RawFrame, output: &mut [u8]) -> Result<(), Me
             output.copy_from_slice(&frame.pixels);
             Ok(())
         }
-        PixelFormat::I420 => copy_i420(frame, width, height, pixels, output),
+        PixelFormat::I420 => copy_i420(frame, pixels, output),
         PixelFormat::Rgba32 | PixelFormat::Bgra32 => convert_rgba(frame, width, pixels, output),
     }
 }
 
-fn copy_i420(
-    frame: &RawFrame,
-    width: usize,
-    height: usize,
-    pixels: usize,
-    output: &mut [u8],
-) -> Result<(), MediaError> {
+fn copy_i420(frame: &RawFrame, pixels: usize, output: &mut [u8]) -> Result<(), MediaError> {
     if frame.pixels.len() != pixels + pixels / 2 {
         return Err(MediaError::Encode(
             "I420 frame length does not match its dimensions".to_string(),
         ));
     }
     output[..pixels].copy_from_slice(&frame.pixels[..pixels]);
-    let chroma_width = width / 2;
-    let chroma_height = height / 2;
+    let chroma_len = pixels / 4;
     let u_plane = pixels;
-    let v_plane = pixels + chroma_width * chroma_height;
-    for row in 0..chroma_height {
-        for column in 0..chroma_width {
-            let source = row * chroma_width + column;
-            let target = pixels + row * width + column * 2;
-            output[target] = frame.pixels[u_plane + source];
-            output[target + 1] = frame.pixels[v_plane + source];
-        }
+    let v_plane = pixels + chroma_len;
+    for ((pair, u), v) in output[pixels..]
+        .chunks_exact_mut(2)
+        .zip(frame.pixels[u_plane..v_plane].iter())
+        .zip(frame.pixels[v_plane..v_plane + chroma_len].iter())
+    {
+        pair[0] = *u;
+        pair[1] = *v;
     }
     Ok(())
 }
@@ -195,5 +187,29 @@ mod tests {
             frame_to_nv12(&frame(PixelFormat::Rgba32, 2, 2, vec![0; 15]), &mut output).is_err()
         );
         assert!(frame_to_nv12(&frame(PixelFormat::Nv12, 2, 2, vec![0; 5]), &mut output).is_err());
+    }
+
+    #[test]
+    #[ignore = "performance benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_i420_to_nv12_4k() {
+        use std::time::Instant;
+
+        let width = 3840;
+        let height = 2160;
+        let pixels = width as usize * height as usize;
+        let mut i420 = vec![0_u8; pixels + pixels / 2];
+        for (index, byte) in i420.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let frame = frame(PixelFormat::I420, width, height, i420);
+        let mut output = Vec::new();
+        frame_to_nv12(&frame, &mut output).unwrap();
+        let frames = 200;
+        let start = Instant::now();
+        for _ in 0..frames {
+            frame_to_nv12(&frame, &mut output).unwrap();
+            std::hint::black_box(&output);
+        }
+        println!("I420 4K -> NV12: {:?}/frame", start.elapsed() / frames);
     }
 }

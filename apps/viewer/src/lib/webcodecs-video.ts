@@ -67,18 +67,13 @@ export type DirectVideoCodec = "h264" | "hevc" | "av1";
  */
 export function containsIdr(annexB: Uint8Array, codec: DirectVideoCodec = "h264"): boolean {
   if (codec === "av1") return av1IsRandomAccess(annexB);
+  if (codec === "h264") return inspectH264AnnexB(annexB, false).key;
   for (let i = 0; i + 4 < annexB.length; i++) {
     if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) {
-      if (codec === "h264") {
-        const type = annexB[i + 3]! & 0x1f;
-        if (type === 5 || type === 7) return true;
-        if (type >= 1 && type <= 4) return false;
-      } else {
-        const type = (annexB[i + 3]! >> 1) & 0x3f;
-        // BLA/IDR/CRA pictures and the VPS/SPS/PPS that precede them.
-        if ((type >= 16 && type <= 21) || (type >= 32 && type <= 34)) return true;
-        if (type <= 18) return false;
-      }
+      const type = (annexB[i + 3]! >> 1) & 0x3f;
+      // BLA/IDR/CRA pictures and the VPS/SPS/PPS that precede them.
+      if ((type >= 16 && type <= 21) || (type >= 32 && type <= 34)) return true;
+      if (type <= 18) return false;
       i += 3;
     }
   }
@@ -105,38 +100,88 @@ export interface H264Nal {
   data: Uint8Array;
 }
 
+function findH264StartCode(
+  bitstream: Uint8Array,
+  from: number,
+): { start: number; length: number; header: number } | null {
+  // TypedArray indexOf is a native memchr-style scan in every modern JS engine.
+  // Checking the two zero bytes only when a one is found avoids a per-byte
+  // three-byte comparator over large slice NALs.
+  let scan = Math.max(from, 2);
+  // Leading parameter sets are only a few bytes apart; a scalar prefix scan is
+  // cheaper than repeated native indexOf calls there. Large slices then use the
+  // native memchr-style scan below.
+  const scalarEnd = Math.min(bitstream.length, 64);
+  while (scan < scalarEnd) {
+    if (bitstream[scan] === 1 && bitstream[scan - 1] === 0 && bitstream[scan - 2] === 0) {
+      const long = scan >= 3 && bitstream[scan - 3] === 0;
+      const start = scan - (long ? 3 : 2);
+      return { start, length: long ? 4 : 3, header: scan + 1 };
+    }
+    scan += 1;
+  }
+  while (scan < bitstream.length) {
+    const one = bitstream.indexOf(1, scan);
+    if (one < 0) return null;
+    if (bitstream[one - 1] === 0 && bitstream[one - 2] === 0) {
+      const long = one >= 3 && bitstream[one - 3] === 0;
+      const start = one - (long ? 3 : 2);
+      return { start, length: long ? 4 : 3, header: one + 1 };
+    }
+    scan = one + 1;
+  }
+  return null;
+}
+
 /** Splits an H.264 Annex-B access unit into its NAL units (3- or 4-byte start codes). */
 export function parseH264AnnexB(bitstream: Uint8Array): H264Nal[] {
-  const starts: number[] = [];
-  const lens: number[] = [];
-  let i = 0;
-  while (i + 3 <= bitstream.length) {
-    if (bitstream[i] === 0 && bitstream[i + 1] === 0 && bitstream[i + 2] === 1) {
-      starts.push(i);
-      lens.push(3);
-      i += 3;
-    } else if (
-      i + 4 <= bitstream.length &&
-      bitstream[i] === 0 &&
-      bitstream[i + 1] === 0 &&
-      bitstream[i + 2] === 0 &&
-      bitstream[i + 3] === 1
-    ) {
-      starts.push(i);
-      lens.push(4);
-      i += 4;
-    } else {
-      i += 1;
-    }
-  }
   const nals: H264Nal[] = [];
-  for (let k = 0; k < starts.length; k++) {
-    const start = starts[k]! + lens[k]!;
-    const end = k + 1 < starts.length ? starts[k + 1]! : bitstream.length;
-    if (end > start)
-      nals.push({ type: bitstream[start]! & 0x1f, data: bitstream.subarray(start, end) });
+  let nalStart = -1;
+  let nalType = 0;
+  let scan = 0;
+  for (;;) {
+    const startCode = findH264StartCode(bitstream, scan);
+    if (!startCode) break;
+    if (nalStart >= 0 && startCode.start > nalStart) {
+      nals.push({ type: nalType, data: bitstream.subarray(nalStart, startCode.start) });
+    }
+    nalStart = startCode.header;
+    nalType = (bitstream[nalStart] ?? 0) & 0x1f;
+    scan = startCode.header + 1;
+  }
+  if (nalStart >= 0 && bitstream.length > nalStart) {
+    nals.push({ type: nalType, data: bitstream.subarray(nalStart) });
   }
   return nals;
+}
+
+function inspectH264AnnexB(
+  bitstream: Uint8Array,
+  includeCodec = true,
+): { key: boolean; codec: string } {
+  let key = false;
+  let codec = "avc1.640028";
+  const hex = (byte: number) => byte.toString(16).padStart(2, "0");
+  let scan = 0;
+  for (;;) {
+    const startCode = findH264StartCode(bitstream, scan);
+    if (!startCode) break;
+    const header = startCode.header;
+    if (header + 1 >= bitstream.length) break;
+    const type = bitstream[header]! & 0x1f;
+    if (type === 7) {
+      key = true;
+      if (includeCodec && header + 3 < bitstream.length) {
+        codec = `avc1.${hex(bitstream[header + 1]!)}${hex(bitstream[header + 2]!)}${hex(bitstream[header + 3]!)}`;
+      }
+    } else if (type === 5) {
+      return { key: true, codec };
+    } else if (type >= 1 && type <= 4) {
+      return { key, codec };
+    }
+    scan = header + 1;
+  }
+  return { key, codec };
 }
 
 /** Builds the avcC decoder configuration record WebKit requires for H.264. */
@@ -161,12 +206,14 @@ export function buildAvcCDescription(sps: Uint8Array, pps: Uint8Array): Uint8Arr
 
 /** Repacks NAL units as a length-prefixed AVCC sample, dropping parameter sets. */
 export function buildAvccPayload(nals: H264Nal[]): Uint8Array {
-  const kept = nals.filter((nal) => nal.type !== 7 && nal.type !== 8);
   let total = 0;
-  for (const nal of kept) total += 4 + nal.data.length;
+  for (const nal of nals) {
+    if (nal.type !== 7 && nal.type !== 8) total += 4 + nal.data.length;
+  }
   const out = new Uint8Array(total);
   let offset = 0;
-  for (const nal of kept) {
+  for (const nal of nals) {
+    if (nal.type === 7 || nal.type === 8) continue;
     const length = nal.data.length;
     out[offset] = length >>> 24;
     out[offset + 1] = (length >>> 16) & 0xff;
@@ -539,17 +586,21 @@ function createVideoSink(
       latencyMode: "realtime",
     } as VideoDecoderConfig & { latencyMode: "realtime" };
     // WebKit's H.264 decoder only accepts length-prefixed samples with the
-    // parameter sets carried in the configuration record; Chrome accepts
-    // both. Feeding AVCC with a description is correct in every engine.
+    // parameter sets carried in the configuration record. Chromium also
+    // accepts Annex-B, which lets its hot path skip the AVCC repack copy.
     if (description) config.description = description;
     return config;
   };
 
   let configuredCodec: string | undefined;
+  // WebKit requires AVCC samples plus an avcC description. Chromium accepts
+  // Annex-B directly, and using it there avoids a full per-frame repack copy.
+  const h264UsesAvcc =
+    typeof navigator !== "undefined" && navigator.vendor?.includes("Apple") === true;
 
-  const ensureDecoder = (annexB: Uint8Array) => {
+  const ensureDecoder = (annexB: Uint8Array, knownCodec?: string) => {
     if (decoder || typeof VideoDecoder !== "function") return;
-    const codec = codecOf(annexB);
+    const codec = knownCodec ?? codecOf(annexB);
     const next = new VideoDecoder({
       output: (frame) => {
         const dbg = (window as unknown as { __dcv?: Record<string, unknown> }).__dcv;
@@ -599,7 +650,7 @@ function createVideoSink(
       error: decoderFault,
     });
     try {
-      next.configure(decoderConfig(codec, avcDescription));
+      next.configure(decoderConfig(codec, h264UsesAvcc ? avcDescription : null));
       decoder = next;
       configuredCodec = codec;
       descriptionDirty = false;
@@ -627,8 +678,9 @@ function createVideoSink(
     ) {
       return data;
     }
-    // Try length-prefixed (AVCC) NAL units -> Annex-B.
-    const out: number[] = [];
+    // Try length-prefixed (AVCC) NAL units -> Annex-B. Size and validate in
+    // one header-only pass, then bulk-copy NAL payloads into one exact output.
+    let total = 0;
     let offset = 0;
     let ok = true;
     while (offset + 4 <= data.length) {
@@ -642,8 +694,7 @@ function createVideoSink(
         ok = false;
         break;
       }
-      out.push(0, 0, 0, 1);
-      for (let i = 0; i < len; i++) out.push(data[offset + i]!);
+      total += 4 + len;
       offset += len;
     }
     if (!ok || offset !== data.length) {
@@ -653,7 +704,22 @@ function createVideoSink(
       single.set(data, 4);
       return single;
     }
-    return new Uint8Array(out);
+    const out = new Uint8Array(total);
+    let input = 0;
+    let output = 0;
+    while (input + 4 <= data.length) {
+      const len =
+        (data[input]! << 24) |
+        (data[input + 1]! << 16) |
+        (data[input + 2]! << 8) |
+        data[input + 3]!;
+      input += 4;
+      out.set([0, 0, 0, 1], output);
+      out.set(data.subarray(input, input + len), output + 4);
+      input += len;
+      output += 4 + len;
+    }
+    return out;
   };
 
   const feed = (data: Uint8Array, isKey: boolean, timestampUs: number): boolean => {
@@ -662,8 +728,9 @@ function createVideoSink(
     // Scan the Annex-B form for random-access pictures and parameter sets;
     // the payload actually fed may be repacked as AVCC below.
     const scanned = videoCodec === "av1" ? data : toAnnexB(data);
+    const h264Info = videoCodec === "h264" ? inspectH264AnnexB(scanned) : null;
     let avcc: Uint8Array | null = null;
-    if (videoCodec === "h264") {
+    if (videoCodec === "h264" && h264UsesAvcc) {
       const nals = parseH264AnnexB(scanned);
       if (nals.length > 0) {
         const sps = nals.find((nal) => nal.type === 7)?.data;
@@ -689,17 +756,18 @@ function createVideoSink(
       }
     }
     const bitstream = avcc ?? scanned;
+    const scannedKey = h264Info?.key ?? containsIdr(scanned, videoCodec);
     if (!decoderConfigured) {
-      if (!isKey && !containsIdr(scanned, videoCodec)) {
+      if (!isKey && !scannedKey) {
         dropped += 1;
         return false;
       }
-      ensureDecoder(scanned);
+      ensureDecoder(scanned, h264Info?.codec);
       if (!decoder) return false;
       decoderConfigured = true;
     }
     if (!decoder) return false;
-    const key = isKey || containsIdr(scanned, videoCodec);
+    const key = isKey || scannedKey;
     if (resyncing && !key) {
       dropped += 1;
       return false;
@@ -710,11 +778,11 @@ function createVideoSink(
     // the decoder: its queue may still contain deltas whose reference chain
     // was deliberately abandoned.
     if (key) {
-      const codec = codecOf(scanned);
+      const codec = h264Info?.codec ?? codecOf(scanned);
       if (resyncing || codec !== configuredCodec || descriptionDirty) {
         try {
           decoder.reset();
-          decoder.configure(decoderConfig(codec, avcDescription));
+          decoder.configure(decoderConfig(codec, h264UsesAvcc ? avcDescription : null));
           configuredCodec = codec;
           descriptionDirty = false;
           resyncing = false;

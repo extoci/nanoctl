@@ -93,10 +93,51 @@ impl OutputSelection {
     }
 }
 
+const AUDIO_BITRATE_STEPS: [u32; 3] = [48_000, 64_000, 128_000];
+const AUDIO_RESTORE_DELAY: Duration = Duration::from_millis(750);
+
+struct AudioBitrateAdapter {
+    applied_step: usize,
+    restore_since: Option<std::time::Instant>,
+}
+
+impl AudioBitrateAdapter {
+    fn new() -> Self {
+        Self {
+            applied_step: AUDIO_BITRATE_STEPS.len() - 1,
+            restore_since: None,
+        }
+    }
+
+    fn poll(&mut self, now: std::time::Instant, cap_kbps: u32) -> u32 {
+        let cap = cap_kbps.saturating_mul(1_000);
+        let target_step = AUDIO_BITRATE_STEPS
+            .iter()
+            .position(|bitrate| *bitrate >= cap)
+            .unwrap_or(AUDIO_BITRATE_STEPS.len() - 1);
+        if target_step < self.applied_step {
+            self.applied_step = target_step;
+            self.restore_since = None;
+        } else if target_step > self.applied_step {
+            let since = *self.restore_since.get_or_insert(now);
+            if now.duration_since(since) >= AUDIO_RESTORE_DELAY {
+                self.applied_step += 1;
+                self.restore_since = (self.applied_step < target_step).then_some(now);
+            }
+        } else {
+            self.restore_since = None;
+        }
+        AUDIO_BITRATE_STEPS[self.applied_step]
+    }
+}
+
 fn encoder() -> Result<opus::Encoder> {
     let mut encoder =
         opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay)?;
-    encoder.set_bitrate(opus::Bitrate::Bits(128_000))?;
+    encoder.set_vbr(true)?;
+    encoder.set_bitrate(opus::Bitrate::Bits(
+        AUDIO_BITRATE_STEPS[AUDIO_BITRATE_STEPS.len() - 1] as i32,
+    ))?;
     // Discontinuous transmission: silence sends a tiny comfort-noise frame
     // instead of a full 128kbps encode. A muted desktop stops paying for
     // audio it never had.
@@ -514,6 +555,8 @@ async fn stream_inner(
     let encode_enabled = enabled.clone();
     tokio::task::spawn_blocking(move || {
         let mut output = [0; 4000];
+        let mut bitrate = AudioBitrateAdapter::new();
+        let mut applied_bitrate = AUDIO_BITRATE_STEPS[AUDIO_BITRATE_STEPS.len() - 1];
         while let Some(frame) = pcm.blocking_recv() {
             if encoded.is_closed() {
                 break;
@@ -523,6 +566,24 @@ async fn stream_inner(
             }
             if !*encode_enabled.borrow() {
                 continue;
+            }
+            let target_bitrate = bitrate.poll(
+                std::time::Instant::now(),
+                crate::adaptive::audio_bitrate_cap_kbps(),
+            );
+            if target_bitrate != applied_bitrate {
+                match encoder.set_bitrate(opus::Bitrate::Bits(target_bitrate as i32)) {
+                    Ok(()) => {
+                        tracing::info!(
+                            bitrate_kbps = target_bitrate / 1_000,
+                            "adapted Opus bitrate to video congestion"
+                        );
+                        applied_bitrate = target_bitrate;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Opus bitrate adaptation failed");
+                    }
+                }
             }
             match encoder.encode(&frame, &mut output) {
                 Ok(size) => {
@@ -674,6 +735,51 @@ mod tests {
         assert!(!rtp.packet(vec![1; 40]).unwrap().header.marker);
     }
 
+    #[test]
+    fn bitrate_steps_down_immediately_and_restores_gradually() {
+        let now = std::time::Instant::now();
+        let mut adapter = AudioBitrateAdapter::new();
+        assert_eq!(adapter.poll(now, 128), 128_000);
+        assert_eq!(adapter.poll(now, 64), 64_000);
+        assert_eq!(adapter.poll(now, 48), 48_000);
+        let headroom = now + Duration::from_millis(100);
+        assert_eq!(adapter.poll(headroom, 128), 48_000);
+        assert_eq!(
+            adapter.poll(
+                headroom + AUDIO_RESTORE_DELAY - Duration::from_millis(1),
+                128
+            ),
+            48_000
+        );
+        assert_eq!(adapter.poll(headroom + AUDIO_RESTORE_DELAY, 128), 64_000);
+        assert_eq!(
+            adapter.poll(
+                headroom + AUDIO_RESTORE_DELAY * 2 - Duration::from_millis(1),
+                128
+            ),
+            64_000
+        );
+        assert_eq!(
+            adapter.poll(headroom + AUDIO_RESTORE_DELAY * 2, 128),
+            128_000
+        );
+    }
+
+    #[test]
+    fn changing_opus_bitrate_in_place_never_drops_active_frames() {
+        let mut encoder = encoder().unwrap();
+        let mut output = [0; 4000];
+        let pcm: Vec<i16> = (0..SAMPLES)
+            .map(|index| ((index as i32 * 11_009 + 17) % 31_999 - 16_000) as i16)
+            .collect();
+        for bitrate in [128_000, 64_000, 48_000, 64_000, 128_000] {
+            encoder.set_bitrate(opus::Bitrate::Bits(bitrate)).unwrap();
+            for _ in 0..10 {
+                assert!(encoder.encode(&pcm, &mut output).unwrap() > 0);
+            }
+        }
+    }
+
     /// Wire bytes per second for synthetic system-audio scenes, before and
     /// after DTX gating. Run with `--ignored --nocapture`.
     #[test]
@@ -717,28 +823,31 @@ mod tests {
             ),
             ("continuous tone", Box::new(move |f| tone(f, 8_000.0))),
         ];
-        for (name, scene) in scenes {
-            let mut encoder = encoder().unwrap();
-            let mut output = [0; 4000];
-            let mut rtp = OpusRtp::default();
-            let (mut before, mut after, mut before_packets, mut after_packets) = (0, 0, 0, 0);
-            for frame in 0..frames {
-                let size = encoder.encode(&scene(frame), &mut output).unwrap();
-                before += size + OVERHEAD;
-                before_packets += 1;
-                if let Some(packet) = rtp.packet(output[..size].to_vec()) {
-                    after += packet.payload.len() + OVERHEAD;
-                    after_packets += 1;
+        for bitrate in [128_000, 64_000, 48_000] {
+            for (name, scene) in &scenes {
+                let mut encoder = encoder().unwrap();
+                encoder.set_bitrate(opus::Bitrate::Bits(bitrate)).unwrap();
+                let mut output = [0; 4000];
+                let mut rtp = OpusRtp::default();
+                let (mut before, mut after, mut before_packets, mut after_packets) = (0, 0, 0, 0);
+                for frame in 0..frames {
+                    let size = encoder.encode(&scene(frame), &mut output).unwrap();
+                    before += size + OVERHEAD;
+                    before_packets += 1;
+                    if let Some(packet) = rtp.packet(output[..size].to_vec()) {
+                        after += packet.payload.len() + OVERHEAD;
+                        after_packets += 1;
+                    }
                 }
+                println!(
+                    "{name} @ {bitrate}bps: {:.2} -> {:.2} kbps ({:+.1}%), {:.1} -> {:.1} pkt/s",
+                    before as f64 * 8.0 / SECONDS as f64 / 1000.0,
+                    after as f64 * 8.0 / SECONDS as f64 / 1000.0,
+                    (after as f64 / before as f64 - 1.0) * 100.0,
+                    before_packets as f64 / SECONDS as f64,
+                    after_packets as f64 / SECONDS as f64,
+                );
             }
-            println!(
-                "{name}: {:.2} -> {:.2} kbps ({:+.1}%), {:.1} -> {:.1} pkt/s",
-                before as f64 * 8.0 / SECONDS as f64 / 1000.0,
-                after as f64 * 8.0 / SECONDS as f64 / 1000.0,
-                (after as f64 / before as f64 - 1.0) * 100.0,
-                before_packets as f64 / SECONDS as f64,
-                after_packets as f64 / SECONDS as f64,
-            );
         }
     }
 
