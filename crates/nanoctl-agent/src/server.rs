@@ -234,6 +234,7 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
         .route("/v1/bench/status", get(bench_status))
         .route("/v1/bench/start", axum::routing::post(bench_start))
         .route("/v1/bench/stop", axum::routing::post(bench_stop))
+        .route("/v1/bench/report", axum::routing::post(bench_report))
         .route("/v1/hosts", get(hosts))
         .route("/v1/connect", get(connect))
         .fallback(get(asset))
@@ -460,6 +461,29 @@ async fn bench_stop(
     };
     match state.authenticate(peer, &headers, false, tls).await {
         Ok((_, true)) => axum::Json(bench.stop()).into_response(),
+        Ok((identity, false)) => forbidden(anyhow::anyhow!(
+            "identity={}: benchmark mode requires control permission",
+            identity.login
+        )),
+        Err(error) => forbidden(error),
+    }
+}
+
+async fn bench_report(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(tls): Extension<bool>,
+    headers: HeaderMap,
+    axum::Json(request): axum::Json<crate::bench_host::SaveBenchReportRequest>,
+) -> Response {
+    let Some(bench) = &state.bench_host else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.authenticate(peer, &headers, false, tls).await {
+        Ok((_, true)) => match bench.save_report(request) {
+            Ok(payload) => axum::Json(payload).into_response(),
+            Err(error) => (StatusCode::BAD_REQUEST, format!("{error}\n")).into_response(),
+        },
         Ok((identity, false)) => forbidden(anyhow::anyhow!(
             "identity={}: benchmark mode requires control permission",
             identity.login

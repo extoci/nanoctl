@@ -1,10 +1,32 @@
 import { useEffect, useRef, useState } from "react";
 import type { BenchModeInfo } from "@nanoctl/protocol";
-import { summarizeClientSamples, type MultiHostBenchResult } from "./bench-summary";
+import {
+  buildBatchBundle,
+  collectClientInfo,
+  makeBenchSessionId,
+  selectBatchSources,
+  summarizeClientSamples,
+  type BatchPreset,
+  type HostSavedReportInfo,
+  type MultiHostBenchResult,
+  type TimedClientSample,
+} from "./bench-summary";
 import type { RemoteSessionMetrics } from "./remote-session";
 
-function fmt(value: number | null, digits: number, suffix = ""): string {
-  return value === null ? "n/a" : `${value.toFixed(digits)}${suffix}`;
+function fmt(value: number | null | undefined, digits: number, suffix = ""): string {
+  return typeof value !== "number" || !Number.isFinite(value)
+    ? "n/a"
+    : `${value.toFixed(digits)}${suffix}`;
+}
+
+function shortSourceLabel(sourceId: string): string {
+  return sourceId.replace(/^(synthetic|clip):/, "");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
 }
 
 export function BenchHostPanel(props: {
@@ -14,101 +36,222 @@ export function BenchHostPanel(props: {
   live: boolean;
 }) {
   const { benchMode, hostName, metrics, live } = props;
+  const clipCount = benchMode.sources.filter((s) => s.kind === "clip").length;
+  const syntheticCount = benchMode.sources.filter((s) => s.kind === "synthetic").length;
+
   const [collapsed, setCollapsed] = useState(false);
+  const [preset, setPreset] = useState<BatchPreset>("single");
   const [source, setSource] = useState(benchMode.source);
   const [seconds, setSeconds] = useState(15);
   const [running, setRunning] = useState(false);
+  const [statusText, setStatusText] = useState("");
   const [remaining, setRemaining] = useState(0);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const [result, setResult] = useState<MultiHostBenchResult | null>(null);
+  const [sessionId, setSessionId] = useState("");
+  const [results, setResults] = useState<MultiHostBenchResult[]>([]);
+  const [lastSaved, setLastSaved] = useState<HostSavedReportInfo | null>(null);
 
   const metricsRef = useRef<RemoteSessionMetrics | null>(metrics);
   metricsRef.current = metrics;
-  const samplesRef = useRef<RemoteSessionMetrics[]>([]);
-  const timerRef = useRef<number | null>(null);
-  const runningRef = useRef(false);
-
-  const stopRun = async () => {
-    if (!runningRef.current) return;
-    runningRef.current = false;
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    setRunning(false);
-    setRemaining(0);
-    try {
-      const response = await fetch("/v1/bench/stop", { method: "POST" });
-      if (!response.ok) {
-        throw new Error(`Host stop failed (${response.status})`);
-      }
-      const payload = (await response.json()) as {
-        source?: string;
-        host?: Record<string, unknown>;
-      };
-      setResult({
-        schemaVersion: 1,
-        mode: "multi-host",
-        createdAt: new Date().toISOString(),
-        hostName,
-        source: payload.source ?? source,
-        durationSeconds: seconds,
-        client: summarizeClientSamples(samplesRef.current),
-        host: payload.host ?? {},
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const startRun = async () => {
-    setError("");
-    setResult(null);
-    setCopied(false);
-    try {
-      const response = await fetch("/v1/bench/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source, seconds }),
-      });
-      if (!response.ok) {
-        throw new Error((await response.text()).trim() || `Start failed (${response.status})`);
-      }
-      samplesRef.current = [];
-      runningRef.current = true;
-      setRunning(true);
-      const startedAt = Date.now();
-      const durationMs = seconds * 1000;
-      setRemaining(seconds);
-
-      timerRef.current = window.setInterval(() => {
-        const current = metricsRef.current;
-        if (current) samplesRef.current.push(current);
-        const elapsedMs = Date.now() - startedAt;
-        const left = Math.max(0, Math.ceil((durationMs - elapsedMs) / 1000));
-        setRemaining(left);
-        if (elapsedMs >= durationMs) {
-          void stopRun();
-        }
-      }, 500);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const cancelledRef = useRef(false);
+  const activeRunAbortRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (timerRef.current !== null) {
-        window.clearInterval(timerRef.current);
-      }
+      mountedRef.current = false;
+      cancelledRef.current = true;
+      activeRunAbortRef.current?.();
     };
   }, []);
 
-  const copyJson = async () => {
-    if (!result) return;
+  const runSingleSource = async (
+    sourceId: string,
+    durationSec: number,
+    activeSessionId: string,
+    batchIndex?: number,
+    batchTotal?: number,
+  ): Promise<MultiHostBenchResult | null> => {
+    const startResponse = await fetch("/v1/bench/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: sourceId, seconds: durationSec }),
+    });
+    if (!startResponse.ok) {
+      throw new Error(
+        (await startResponse.text()).trim() || `Start failed (${startResponse.status})`,
+      );
+    }
+
+    const samples: TimedClientSample[] = [];
+    const startedAt = Date.now();
+    const durationMs = durationSec * 1000;
+    const progressPrefix =
+      batchIndex !== undefined && batchTotal !== undefined && batchTotal > 1
+        ? `Run ${batchIndex}/${batchTotal} · `
+        : "";
+
+    if (mountedRef.current) {
+      setRemaining(durationSec);
+      setStatusText(`${progressPrefix}${shortSourceLabel(sourceId)} · ${durationSec}s`);
+    }
+
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      let timerId: number | null = null;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        if (timerId !== null) {
+          window.clearInterval(timerId);
+          timerId = null;
+        }
+        activeRunAbortRef.current = null;
+        resolve();
+      };
+      activeRunAbortRef.current = done;
+      timerId = window.setInterval(() => {
+        const elapsedMs = Date.now() - startedAt;
+        const current = metricsRef.current;
+        if (current) {
+          samples.push({
+            ...current,
+            tSec: Math.round(elapsedMs / 100) / 10,
+          });
+        }
+        const left = Math.max(0, Math.ceil((durationMs - elapsedMs) / 1000));
+        if (mountedRef.current) {
+          setRemaining(left);
+          setStatusText(`${progressPrefix}${shortSourceLabel(sourceId)} · ${left}s`);
+        }
+        if (elapsedMs >= durationMs || cancelledRef.current) {
+          done();
+        }
+      }, 500);
+    });
+
+    const stopResponse = await fetch("/v1/bench/stop", { method: "POST" });
+    if (!stopResponse.ok) {
+      throw new Error(`Host stop failed (${stopResponse.status})`);
+    }
+    const payload = (await stopResponse.json()) as {
+      source?: string;
+      host?: Record<string, unknown>;
+    };
+
+    const clientInfo = collectClientInfo();
+    const runResult: MultiHostBenchResult = {
+      schemaVersion: 2,
+      mode: "multi-host",
+      sessionId: activeSessionId,
+      ...(batchIndex !== undefined ? { batchIndex } : {}),
+      ...(batchTotal !== undefined ? { batchTotal } : {}),
+      createdAt: new Date().toISOString(),
+      hostName,
+      source: payload.source ?? sourceId,
+      durationSeconds: durationSec,
+      clientInfo,
+      client: summarizeClientSamples(samples),
+      clientSamples: samples,
+      host: payload.host ?? {},
+    };
+
     try {
-      await navigator.clipboard.writeText(JSON.stringify(result, null, 2));
+      const reportResponse = await fetch("/v1/bench/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(runResult),
+      });
+      if (reportResponse.ok) {
+        const saved = (await reportResponse.json()) as HostSavedReportInfo;
+        runResult.savedOnHost = saved;
+        if (mountedRef.current) {
+          setLastSaved(saved);
+        }
+      } else if (mountedRef.current) {
+        const body = (await reportResponse.text()).trim();
+        setError(body || `Host report save failed (${reportResponse.status})`);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(
+          `Saved locally only (host upload failed: ${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
+    }
+
+    return runResult;
+  };
+
+  const stopRun = () => {
+    cancelledRef.current = true;
+    activeRunAbortRef.current?.();
+  };
+
+  const startRun = async () => {
+    const queue = selectBatchSources(benchMode.sources, preset, source);
+    if (queue.length === 0) {
+      setError("No benchmark sources selected. Pass --corpus <folder> on the host for clips.");
+      return;
+    }
+    const newSessionId = makeBenchSessionId();
+    cancelledRef.current = false;
+    setError("");
+    setCopied(false);
+    setResults([]);
+    setLastSaved(null);
+    setSessionId(newSessionId);
+    setRunning(true);
+
+    try {
+      for (let idx = 0; idx < queue.length; idx++) {
+        if (cancelledRef.current || !mountedRef.current) break;
+        const item = queue[idx];
+        if (!item) continue;
+        const runResult = await runSingleSource(
+          item.id,
+          seconds,
+          newSessionId,
+          queue.length > 1 ? idx + 1 : undefined,
+          queue.length > 1 ? queue.length : undefined,
+        );
+        if (runResult && mountedRef.current) {
+          setResults((prev) => [...prev, runResult]);
+        }
+        if (idx + 1 < queue.length && !cancelledRef.current && mountedRef.current) {
+          const nextItem = queue[idx + 1];
+          setStatusText(
+            `Run ${idx + 1}/${queue.length} saved · Next: ${shortSourceLabel(nextItem?.id ?? "")}…`,
+          );
+          await sleep(1500);
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRunning(false);
+        setRemaining(0);
+        setStatusText("");
+      }
+    }
+  };
+
+  const exportPayload = () => {
+    if (results.length === 0) return null;
+    if (results.length === 1) return results[0];
+    return buildBatchBundle(sessionId || makeBenchSessionId(), hostName, results);
+  };
+
+  const copyJson = async () => {
+    const payload = exportPayload();
+    if (!payload) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -117,14 +260,19 @@ export function BenchHostPanel(props: {
   };
 
   const downloadJson = () => {
-    if (!result) return;
-    const blob = new Blob([`${JSON.stringify(result, null, 2)}\n`], {
+    const payload = exportPayload();
+    if (!payload) return;
+    const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `nanoctl-bench-${result.source.replaceAll(/[^a-zA-Z0-9_-]+/g, "-")}.json`;
+    const filename =
+      results.length === 1 && results[0]
+        ? `nanoctl-bench-${results[0].source.replaceAll(/[^a-zA-Z0-9_-]+/g, "-")}.json`
+        : `nanoctl-${sessionId || "bench-batch"}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -132,18 +280,27 @@ export function BenchHostPanel(props: {
   if (collapsed) {
     return (
       <button className="bench-pill" type="button" onClick={() => setCollapsed(false)}>
-        {running ? `Bench · ${remaining}s` : "Bench Mode"}
+        {running ? `Bench · ${statusText || `${remaining}s`}` : "Bench Mode"}
       </button>
     );
   }
 
+  const latest = results.at(-1) ?? null;
   const hostEncodeMs =
-    typeof result?.host.avgEncodeMs === "number" ? result.host.avgEncodeMs : null;
+    typeof latest?.host.avgEncodeMs === "number" ? latest.host.avgEncodeMs : null;
   const hostSendKbps =
-    typeof result?.host.sendKbpsAvg === "number" ? result.host.sendKbpsAvg : null;
+    typeof latest?.host.sendKbpsAvg === "number" ? latest.host.sendKbpsAvg : null;
+  const hostCpu =
+    typeof latest?.host.processCpuPercent === "number" ? latest.host.processCpuPercent : null;
+  const hostRss = typeof latest?.host.peakRssMb === "number" ? latest.host.peakRssMb : null;
+  const selectedQueueCount = selectBatchSources(benchMode.sources, preset, source).length;
 
   return (
-    <div className="bench-panel" role="region" aria-label="Benchmark Mode">
+    <div
+      className={`bench-panel${results.length > 1 ? " bench-panel-wide" : ""}`}
+      role="region"
+      aria-label="Benchmark Mode"
+    >
       <div className="bench-header">
         <strong>Bench Mode</strong>
         <button type="button" onClick={() => setCollapsed(true)} aria-label="Minimize bench panel">
@@ -152,17 +309,32 @@ export function BenchHostPanel(props: {
       </div>
       <div className="bench-controls">
         <select
-          aria-label="Benchmark source"
-          value={source}
+          aria-label="Benchmark run mode"
+          value={preset}
           disabled={running}
-          onChange={(e) => setSource(e.target.value)}
+          onChange={(e) => setPreset(e.target.value as BatchPreset)}
         >
-          {benchMode.sources.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.label}
-            </option>
-          ))}
+          <option value="single">Single source</option>
+          <option value="clips" disabled={clipCount === 0}>
+            All Clips ({clipCount})
+          </option>
+          <option value="synthetics">All Synthetics ({syntheticCount})</option>
+          <option value="all">Everything ({benchMode.sources.length})</option>
         </select>
+        {preset === "single" && (
+          <select
+            aria-label="Benchmark source"
+            value={source}
+            disabled={running}
+            onChange={(e) => setSource(e.target.value)}
+          >
+            {benchMode.sources.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        )}
         <select
           aria-label="Benchmark duration"
           value={seconds}
@@ -172,58 +344,106 @@ export function BenchHostPanel(props: {
           <option value={10}>10s</option>
           <option value={15}>15s</option>
           <option value={30}>30s</option>
+          <option value={60}>60s</option>
         </select>
         {running ? (
-          <button type="button" onClick={() => void stopRun()}>
+          <button type="button" onClick={stopRun}>
             Stop ({remaining}s)
           </button>
         ) : (
           <button
             type="button"
             className="primary"
-            disabled={!live}
+            disabled={!live || selectedQueueCount === 0}
             onClick={() => void startRun()}
           >
-            Start Bench
+            {preset === "single" ? "Start Bench" : `Run Batch (${selectedQueueCount})`}
           </button>
         )}
       </div>
+      {running && statusText && <div className="bench-status">{statusText}</div>}
+      {!running && !lastSaved && benchMode.outDir && (
+        <div className="bench-hint">Host auto-save: {benchMode.outDir}</div>
+      )}
+      {lastSaved && (
+        <div className="bench-saved" title={lastSaved.markdownPath}>
+          Saved on host ({lastSaved.runCount}): {lastSaved.markdownPath}
+        </div>
+      )}
       {error && <div className="bench-error">{error}</div>}
-      {result && (
+      {latest && (
         <div className="bench-result">
           <div className="bench-grid">
+            <span>Latest</span>
+            <strong>{shortSourceLabel(latest.source)}</strong>
             <span>FPS p50/p05</span>
             <strong>
-              {fmt(result.client.fpsP50, 1)} / {fmt(result.client.fpsP05, 1)}
+              {fmt(latest.client.fpsP50, 1)} / {fmt(latest.client.fpsP05, 1)}
             </strong>
             <span>Wire (client/host)</span>
             <strong>
-              {fmt(result.client.bitrateMbpsP50, 2, "M")} /{" "}
+              {fmt(latest.client.bitrateMbpsP50, 2, "M")} /{" "}
               {hostSendKbps !== null ? `${(hostSendKbps / 1000).toFixed(2)}M` : "n/a"}
             </strong>
             <span>RTT p50/p99</span>
             <strong>
-              {fmt(result.client.rttMsP50, 1, "ms")} / {fmt(result.client.rttMsP99, 1, "ms")}
+              {fmt(latest.client.rttMsP50, 1, "ms")} / {fmt(latest.client.rttMsP99, 1, "ms")}
             </strong>
             <span>Decode / Encode</span>
             <strong>
-              {fmt(result.client.decodeMsP50, 1, "ms")} / {fmt(hostEncodeMs, 1, "ms")}
+              {fmt(latest.client.decodeMsP50, 1, "ms")} / {fmt(hostEncodeMs, 1, "ms")}
             </strong>
             <span>Drops / Loss</span>
             <strong>
-              {result.client.framesDroppedDelta}f / {fmt(result.client.lossPercentAvg, 2, "%")}
+              {latest.client.framesDroppedDelta}f / {fmt(latest.client.lossPercentAvg, 2, "%")}
             </strong>
             <span>Codec / Route</span>
             <strong>
-              {result.client.codec ?? "?"} · {result.client.route ?? "?"}
+              {latest.client.codec ?? "?"} · {latest.client.route ?? "?"}
             </strong>
+            {(hostCpu !== null || hostRss !== null) && (
+              <>
+                <span>Host CPU / RSS</span>
+                <strong>
+                  {fmt(hostCpu, 1, "%")} · {fmt(hostRss, 0, "MB")}
+                </strong>
+              </>
+            )}
           </div>
+          {results.length > 1 && (
+            <div className="bench-table-wrap">
+              <table className="bench-table">
+                <thead>
+                  <tr>
+                    <th>Source</th>
+                    <th>FPS</th>
+                    <th>Mbps</th>
+                    <th>RTT</th>
+                    <th>Loss</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {results.map((run, idx) => (
+                    <tr key={`${run.source}-${idx}`}>
+                      <td title={run.source}>{shortSourceLabel(run.source)}</td>
+                      <td>
+                        {fmt(run.client.fpsP50, 0)}/{fmt(run.client.fpsP05, 0)}
+                      </td>
+                      <td>{fmt(run.client.bitrateMbpsP50, 2)}</td>
+                      <td>{fmt(run.client.rttMsP50, 0, "ms")}</td>
+                      <td>{fmt(run.client.lossPercentAvg, 2, "%")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           <div className="bench-actions">
             <button type="button" onClick={() => void copyJson()}>
-              {copied ? "Copied!" : "Copy JSON"}
+              {copied ? "Copied!" : results.length > 1 ? "Copy Bundle JSON" : "Copy JSON"}
             </button>
             <button type="button" onClick={downloadJson}>
-              Download JSON
+              {results.length > 1 ? `Download Bundle (${results.length})` : "Download JSON"}
             </button>
           </div>
         </div>
