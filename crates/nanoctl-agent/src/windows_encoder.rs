@@ -38,6 +38,14 @@ fn h264_ref_frames() -> u32 {
     parse_h264_ref_frames(std::env::var("NANOCTL_MF_H264_REF_FRAMES").ok().as_deref())
 }
 
+fn quality_speed(mode: LatencyMode) -> u32 {
+    match mode {
+        LatencyMode::Responsiveness => 30,
+        LatencyMode::Balanced => 60,
+        LatencyMode::Quality => 85,
+    }
+}
+
 struct MediaFoundationRuntime;
 
 impl MediaFoundationRuntime {
@@ -520,31 +528,27 @@ impl WindowsEncoder {
                 // RTCP loss path, so periodic IDRs are pure overhead. Vendor
                 // MFTs default to ~2s; best-effort.
                 let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &ui4_variant(u32::MAX));
-                // Peak-constrained VBR lets easy frames undershoot the
-                // target instead of padding to it; MeanBitRate stays the
-                // average cap. Vendor MFTs without the property keep CBR.
+                // Unconstrained VBR targets MeanBitRate as an average instead
+                // of treating it as a ceiling that easy content may undershoot
+                // indefinitely. This spends the adaptive controller's budget on
+                // fidelity during motion while still allowing frame-to-frame
+                // variation. Vendor MFTs without the property keep their default.
                 let _ = codec.SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
-                    &ui4_variant(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                    &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
                 );
-                // With no explicit peak, vendor MFTs typically clamp bursts
-                // near the mean, which starves hard frames (motion, scene
-                // cuts) and reads as blocking. 2x the mean lets VBR absorb
-                // them while the controller still owns the average.
+                // Microsoft's encoder applies MaxBitRate to peak-constrained
+                // VBR. Keep a best-effort 2x request for vendor MFTs that honor
+                // it; unconstrained VBR has no portable peak cap.
                 let _ = codec.SetValue(
                     &CODECAPI_AVEncCommonMaxBitRate,
                     &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
                 );
-                // Quality-vs-speed bias (0 = best quality, 100 = fastest).
-                // The latency mode was plumbed in but never applied.
-                let quality_speed: u32 = match self.latency_mode {
-                    LatencyMode::Responsiveness => 70,
-                    LatencyMode::Balanced => 40,
-                    LatencyMode::Quality => 20,
-                };
+                // Microsoft's quality-vs-speed scale is ascending: 0 is
+                // lower quality/faster and 100 is higher quality/slower.
                 let _ = codec.SetValue(
                     &CODECAPI_AVEncCommonQualityVsSpeed,
-                    &ui4_variant(quality_speed),
+                    &ui4_variant(quality_speed(self.latency_mode)),
                 );
                 if self.codec == VideoCodec::H264 {
                     // Vendor low-latency H.264 MFTs can default to one reference
@@ -897,7 +901,8 @@ fn validate_annex_b(bytes: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, validate_annex_b};
+    use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, validate_annex_b};
+    use crate::config::LatencyMode;
 
     #[test]
     fn validates_only_annex_b_access_units() {
@@ -914,5 +919,11 @@ mod tests {
         assert_eq!(parse_h264_ref_frames(Some("0")), DEFAULT_H264_REF_FRAMES);
         assert_eq!(parse_h264_ref_frames(Some("17")), DEFAULT_H264_REF_FRAMES);
         assert_eq!(parse_h264_ref_frames(Some("bad")), DEFAULT_H264_REF_FRAMES);
+    }
+    #[test]
+    fn quality_mode_requests_higher_encoder_complexity() {
+        assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));
+        assert!(quality_speed(LatencyMode::Balanced) > quality_speed(LatencyMode::Responsiveness));
+        assert_eq!(quality_speed(LatencyMode::Quality), 85);
     }
 }
