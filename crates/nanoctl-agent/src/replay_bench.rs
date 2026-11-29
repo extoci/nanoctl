@@ -1266,7 +1266,6 @@ impl DcVideoReceiver {
 #[derive(Default)]
 struct RtpStats {
     measure_start: Option<Instant>,
-    measure_seconds: usize,
     wire_bytes_per_second: Vec<u64>,
     frames_received: u64,
     timestamps: std::collections::HashSet<u32>,
@@ -1424,7 +1423,6 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
 
     let dc_receiver = Arc::new(Mutex::new(DcVideoReceiver::new(options.seconds as usize)));
     let rtp_stats = Arc::new(Mutex::new(RtpStats {
-        measure_seconds: options.seconds as usize,
         wire_bytes_per_second: vec![0; options.seconds as usize],
         ..Default::default()
     }));

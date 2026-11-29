@@ -97,6 +97,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Measure the real video pipeline over an in-process loopback WebRTC connection.
     #[cfg(all(feature = "media", target_os = "linux"))]
@@ -248,6 +249,7 @@ enum DebugCommand {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum BenchCommand {
     /// Run the deterministic loopback benchmark suite directly from this executable.
     #[cfg(feature = "media")]
