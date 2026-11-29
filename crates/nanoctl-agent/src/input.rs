@@ -237,6 +237,7 @@ enum ControlMessage {
     Ping,
     Gamepad(crate::gamepad::Snapshot),
     GamepadHeartbeat,
+    GamepadExtended(crate::gamepad_wire::InputMessage),
     Display {
         #[serde(rename = "displayId")]
         display_id: String,
@@ -282,12 +283,13 @@ const BINARY_GAMEPAD_HEARTBEAT: u8 = 11;
 const BINARY_GAMEPAD_SPARSE: u8 = 12;
 const BINARY_KEY_EX: u8 = 13;
 const BINARY_POINTER_RELATIVE: u8 = 14;
+const BINARY_GAMEPAD_EXTENDED_MAX: u8 = 18;
 const BINARY_KEY_NAMED: u8 = 4;
 
 pub(crate) fn is_binary_input_message(bytes: &[u8]) -> bool {
     bytes
         .first()
-        .is_some_and(|kind| (BINARY_POINTER_MOVE..=BINARY_POINTER_RELATIVE).contains(kind))
+        .is_some_and(|kind| (BINARY_POINTER_MOVE..=BINARY_GAMEPAD_EXTENDED_MAX).contains(kind))
 }
 
 fn binary_named_key(id: u8) -> Option<&'static str> {
@@ -391,6 +393,12 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 .map(ControlMessage::Gamepad)
                 .map_err(anyhow::Error::msg)
         }
+        crate::gamepad_wire::GAMEPAD_ARRIVAL_KIND
+        | crate::gamepad_wire::GAMEPAD_TOUCH_KIND
+        | crate::gamepad_wire::GAMEPAD_MOTION_KIND
+        | crate::gamepad_wire::GAMEPAD_BATTERY_KIND => crate::gamepad_wire::parse_input(bytes)
+            .map(ControlMessage::GamepadExtended)
+            .map_err(anyhow::Error::msg),
         BINARY_POINTER_BUTTON => {
             if bytes.len() != 6 {
                 anyhow::bail!("invalid binary pointer button length");
@@ -607,6 +615,16 @@ impl InputController {
                 InputLane::PointerMotion,
             ) => {}
             (
+                ControlMessage::GamepadExtended(
+                    crate::gamepad_wire::InputMessage::Touch {
+                        event: crate::gamepad_wire::TouchEvent::Move,
+                        ..
+                    }
+                    | crate::gamepad_wire::InputMessage::Motion { .. },
+                ),
+                InputLane::PointerMotion,
+            ) => {}
+            (
                 ControlMessage::Pointer {
                     action: PointerAction::Move,
                     ..
@@ -688,6 +706,7 @@ impl InputController {
                 }
                 Ok(None)
             }
+            ControlMessage::GamepadExtended(_) => Ok(None),
             ControlMessage::Display { display_id } => {
                 self.select_display(&display_id)?;
                 Ok(Some(display_id))

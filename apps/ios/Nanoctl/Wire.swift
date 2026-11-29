@@ -157,6 +157,7 @@ struct HostInfo: Decodable {
         let clipboard: Bool?
         let displays: [DisplayInfo]?
         let binaryInput: Bool?
+        let gamepadExtended: Bool?
     }
 
     let hostName: String
@@ -211,6 +212,275 @@ struct ServerMessage: Decodable {
 struct ClientSignal: Encodable {
     let type = "signal"
     let envelope: SignalEnvelope
+}
+
+enum GamepadControllerKind: String, Equatable {
+    case generic, xbox360, dualShock4, dualSense, nintendo
+
+    var wireValue: UInt8 {
+        switch self {
+        case .generic: return 0
+        case .xbox360: return 1
+        case .dualShock4: return 2
+        case .dualSense: return 3
+        case .nintendo: return 4
+        }
+    }
+
+    static func wire(_ value: UInt8) -> GamepadControllerKind? {
+        switch value {
+        case 0: return .generic
+        case 1: return .xbox360
+        case 2: return .dualShock4
+        case 3: return .dualSense
+        case 4: return .nintendo
+        default: return nil
+        }
+    }
+}
+
+enum GamepadEmulation: String, Hashable {
+    case auto, xbox360, dualShock4
+
+    var wireValue: UInt8 {
+        switch self {
+        case .auto: return 0
+        case .xbox360: return 1
+        case .dualShock4: return 2
+        }
+    }
+
+    static func wire(_ value: UInt8) -> GamepadEmulation? {
+        switch value {
+        case 0: return .auto
+        case 1: return .xbox360
+        case 2: return .dualShock4
+        default: return nil
+        }
+    }
+}
+
+enum GamepadTouchEvent: String, Equatable {
+    case down, move, up
+
+    var wireValue: UInt8 {
+        switch self {
+        case .down: return 0
+        case .move: return 1
+        case .up: return 2
+        }
+    }
+
+    static func wire(_ value: UInt8) -> GamepadTouchEvent? {
+        switch value {
+        case 0: return .down
+        case 1: return .move
+        case 2: return .up
+        default: return nil
+        }
+    }
+}
+
+enum GamepadSensor: String, Equatable {
+    case gyro, accel
+
+    var wireValue: UInt8 { self == .gyro ? 0 : 1 }
+    static func wire(_ value: UInt8) -> GamepadSensor? {
+        value == 0 ? .gyro : value == 1 ? .accel : nil
+    }
+}
+
+enum GamepadBatteryState: String, Equatable {
+    case unknown, discharging, charging, full, wired
+
+    var wireValue: UInt8 {
+        switch self {
+        case .unknown: return 0
+        case .discharging: return 1
+        case .charging: return 2
+        case .full: return 3
+        case .wired: return 4
+        }
+    }
+
+    static func wire(_ value: UInt8) -> GamepadBatteryState? {
+        switch value {
+        case 0: return .unknown
+        case 1: return .discharging
+        case 2: return .charging
+        case 3: return .full
+        case 4: return .wired
+        default: return nil
+        }
+    }
+}
+
+enum GamepadExtendedInput: Equatable {
+    case arrival(slot: UInt8, controllerKind: GamepadControllerKind, emulation: GamepadEmulation, capabilities: UInt16)
+    case touch(slot: UInt8, pointer: UInt8, event: GamepadTouchEvent, x: UInt16, y: UInt16)
+    case motion(slot: UInt8, sensor: GamepadSensor, timestampUs: UInt32, x: Float32, y: Float32, z: Float32)
+    case battery(slot: UInt8, state: GamepadBatteryState, percent: UInt8)
+}
+
+enum GamepadFeedbackMessage: Equatable {
+    case rumble(slot: UInt8, lowFrequency: UInt16, highFrequency: UInt16, durationMs: UInt16)
+    case triggerRumble(slot: UInt8, left: UInt16, right: UInt16)
+    case led(slot: UInt8, red: UInt8, green: UInt8, blue: UInt8)
+    case sensorRate(slot: UInt8, sensor: GamepadSensor, rateHz: UInt16)
+    case adaptiveTriggers(slot: UInt8, payload: Data)
+    case unknown(tag: UInt8, slot: UInt8, payload: Data)
+}
+
+enum GamepadExtendedWire {
+    static let arrivalKind: UInt8 = 15
+    static let touchKind: UInt8 = 16
+    static let motionKind: UInt8 = 17
+    static let batteryKind: UInt8 = 18
+    static let feedbackKind: UInt8 = 19
+    static let maxFeedbackPayload = 64
+
+    private static func validSlot(_ slot: UInt8) -> Bool { slot <= 3 }
+    private static func validBatteryPercent(_ percent: UInt8) -> Bool { percent <= 100 || percent == 255 }
+
+    private static func appendU16(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(value & 0xff))
+        data.append(UInt8(value >> 8))
+    }
+
+    private static func appendU32(_ value: UInt32, to data: inout Data) {
+        for shift in stride(from: 0, through: 24, by: 8) { data.append(UInt8((value >> UInt32(shift)) & 0xff)) }
+    }
+
+    private static func appendF32(_ value: Float32, to data: inout Data) {
+        appendU32(value.bitPattern, to: &data)
+    }
+
+    private static func u16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+        UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
+    }
+
+    private static func u32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8 |
+            UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
+    }
+
+    private static func f32(_ bytes: [UInt8], _ offset: Int) -> Float32 {
+        Float32(bitPattern: u32(bytes, offset))
+    }
+
+    static func encodeInput(_ message: GamepadExtendedInput) -> Data? {
+        switch message {
+        case let .arrival(slot, controllerKind, emulation, capabilities):
+            guard validSlot(slot) else { return nil }
+            return Data([arrivalKind, slot, controllerKind.wireValue, emulation.wireValue,
+                         UInt8(capabilities & 0xff), UInt8(capabilities >> 8)])
+        case let .touch(slot, pointer, event, x, y):
+            guard validSlot(slot), pointer <= 1 else { return nil }
+            return Data([touchKind, slot, pointer, event.wireValue,
+                         UInt8(x & 0xff), UInt8(x >> 8), UInt8(y & 0xff), UInt8(y >> 8)])
+        case let .motion(slot, sensor, timestampUs, x, y, z):
+            guard validSlot(slot), x.isFinite, y.isFinite, z.isFinite else { return nil }
+            var data = Data([motionKind, slot, sensor.wireValue])
+            appendU32(timestampUs, to: &data)
+            appendF32(x, to: &data)
+            appendF32(y, to: &data)
+            appendF32(z, to: &data)
+            return data
+        case let .battery(slot, state, percent):
+            guard validSlot(slot), validBatteryPercent(percent) else { return nil }
+            return Data([batteryKind, slot, state.wireValue, percent])
+        }
+    }
+
+    static func decodeInput(_ data: Data) -> GamepadExtendedInput? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 2, validSlot(bytes[1]) else { return nil }
+        switch bytes[0] {
+        case arrivalKind:
+            guard bytes.count == 6, let controllerKind = GamepadControllerKind.wire(bytes[2]),
+                  let emulation = GamepadEmulation.wire(bytes[3]) else { return nil }
+            return .arrival(slot: bytes[1], controllerKind: controllerKind, emulation: emulation,
+                            capabilities: u16(bytes, 4))
+        case touchKind:
+            guard bytes.count == 8, bytes[2] <= 1, let event = GamepadTouchEvent.wire(bytes[3]) else { return nil }
+            return .touch(slot: bytes[1], pointer: bytes[2], event: event, x: u16(bytes, 4), y: u16(bytes, 6))
+        case motionKind:
+            guard bytes.count == 19, let sensor = GamepadSensor.wire(bytes[2]) else { return nil }
+            return .motion(slot: bytes[1], sensor: sensor, timestampUs: u32(bytes, 3),
+                           x: f32(bytes, 7), y: f32(bytes, 11), z: f32(bytes, 15))
+        case batteryKind:
+            guard bytes.count == 4, validBatteryPercent(bytes[3]),
+                  let state = GamepadBatteryState.wire(bytes[2]) else { return nil }
+            return .battery(slot: bytes[1], state: state, percent: bytes[3])
+        default:
+            return nil
+        }
+    }
+
+    static func encodeFeedback(_ message: GamepadFeedbackMessage) -> Data? {
+        let tag: UInt8
+        let slot: UInt8
+        var payload = Data()
+        switch message {
+        case let .rumble(messageSlot, lowFrequency, highFrequency, durationMs):
+            tag = 1; slot = messageSlot
+            appendU16(lowFrequency, to: &payload)
+            appendU16(highFrequency, to: &payload)
+            appendU16(durationMs, to: &payload)
+        case let .triggerRumble(messageSlot, left, right):
+            tag = 2; slot = messageSlot
+            appendU16(left, to: &payload)
+            appendU16(right, to: &payload)
+        case let .led(messageSlot, red, green, blue):
+            tag = 3; slot = messageSlot
+            payload.append(contentsOf: [red, green, blue])
+        case let .sensorRate(messageSlot, sensor, rateHz):
+            tag = 4; slot = messageSlot
+            payload.append(sensor.wireValue)
+            appendU16(rateHz, to: &payload)
+        case let .adaptiveTriggers(messageSlot, adaptivePayload):
+            guard !adaptivePayload.isEmpty, adaptivePayload.count <= 22 else { return nil }
+            tag = 5; slot = messageSlot; payload = adaptivePayload
+        case let .unknown(feedbackTag, messageSlot, unknownPayload):
+            guard feedbackTag >= 6 else { return nil }
+            tag = feedbackTag; slot = messageSlot; payload = unknownPayload
+        }
+        guard validSlot(slot), payload.count <= maxFeedbackPayload else { return nil }
+        var data = Data([feedbackKind, tag, slot, UInt8(payload.count)])
+        data.append(payload)
+        return data
+    }
+
+    static func decodeFeedback(_ data: Data) -> GamepadFeedbackMessage? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4, bytes[0] == feedbackKind, validSlot(bytes[2]) else { return nil }
+        let length = Int(bytes[3])
+        guard length <= maxFeedbackPayload, bytes.count == 4 + length else { return nil }
+        let payload = Data(bytes[4...])
+        let slot = bytes[2]
+        func payloadU16(_ offset: Int) -> UInt16 { u16(bytes, 4 + offset) }
+        switch bytes[1] {
+        case 1:
+            guard length == 6 else { return nil }
+            return .rumble(slot: slot, lowFrequency: payloadU16(0), highFrequency: payloadU16(2), durationMs: payloadU16(4))
+        case 2:
+            guard length == 4 else { return nil }
+            return .triggerRumble(slot: slot, left: payloadU16(0), right: payloadU16(2))
+        case 3:
+            guard length == 3 else { return nil }
+            return .led(slot: slot, red: payload[0], green: payload[1], blue: payload[2])
+        case 4:
+            guard length == 3, let sensor = GamepadSensor.wire(payload[0]) else { return nil }
+            return .sensorRate(slot: slot, sensor: sensor, rateHz: payloadU16(1))
+        case 5:
+            guard (1...22).contains(length) else { return nil }
+            return .adaptiveTriggers(slot: slot, payload: payload)
+        case 6...255:
+            return .unknown(tag: bytes[1], slot: slot, payload: payload)
+        default:
+            return nil
+        }
+    }
 }
 
 struct GamepadMessage: Encodable, Equatable {

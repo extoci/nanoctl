@@ -1,3 +1,5 @@
+export * from "./gamepad-extended";
+
 export type HostLocation = { hostName: string; dnsName: string; url: string };
 export type HostsResponse = {
   self: HostLocation;
@@ -200,6 +202,7 @@ export type DeviceCapabilities = {
   /** Compact binary pointer-motion/gamepad messages on the normal input channels. */
   readonly binaryInput?: boolean;
   readonly gamepad?: boolean;
+  readonly gamepadExtended?: boolean;
   readonly ready?: boolean;
   readonly readiness?: ReadinessState;
 };

@@ -1,0 +1,103 @@
+{
+  "inputs": {
+    "arrival": {
+      "hex": "0f0103027d00",
+      "value": {
+        "type": "gamepad-arrival",
+        "slot": 1,
+        "controllerKind": "dualSense",
+        "emulation": "dualShock4",
+        "capabilities": 125
+      }
+    },
+    "touch": {
+      "hex": "10020101008000c0",
+      "value": {
+        "type": "gamepad-touch",
+        "slot": 2,
+        "pointer": 1,
+        "event": "move",
+        "x": 32768,
+        "y": 49152
+      }
+    },
+    "motion": {
+      "hex": "11030040420f000000c03f000020c00000803e",
+      "value": {
+        "type": "gamepad-motion",
+        "slot": 3,
+        "sensor": "gyro",
+        "timestampUs": 1000000,
+        "x": 1.5,
+        "y": -2.5,
+        "z": 0.25
+      }
+    },
+    "battery": {
+      "hex": "12000252",
+      "value": {
+        "type": "gamepad-battery",
+        "slot": 0,
+        "state": "charging",
+        "percent": 82
+      }
+    }
+  },
+  "feedback": {
+    "rumble": {
+      "hex": "130102061027204efa00",
+      "value": {
+        "type": "gamepad-rumble",
+        "slot": 2,
+        "lowFrequency": 10000,
+        "highFrequency": 20000,
+        "durationMs": 250
+      }
+    },
+    "triggerRumble": {
+      "hex": "1302010434127856",
+      "value": {
+        "type": "gamepad-trigger-rumble",
+        "slot": 1,
+        "left": 4660,
+        "right": 22136
+      }
+    },
+    "led": {
+      "hex": "13030003ff8000",
+      "value": {
+        "type": "gamepad-led",
+        "slot": 0,
+        "red": 255,
+        "green": 128,
+        "blue": 0
+      }
+    },
+    "sensorRate": {
+      "hex": "13040303007800",
+      "value": {
+        "type": "gamepad-sensor-rate",
+        "slot": 3,
+        "sensor": "gyro",
+        "rateHz": 120
+      }
+    },
+    "adaptiveTriggers": {
+      "hex": "1305020401102030",
+      "value": {
+        "type": "gamepad-adaptive-triggers",
+        "slot": 2,
+        "payloadHex": "01102030"
+      }
+    },
+    "unknown": {
+      "hex": "13630102aabb",
+      "value": {
+        "type": "gamepad-unknown-feedback",
+        "tag": 99,
+        "slot": 1,
+        "payloadHex": "aabb"
+      }
+    }
+  }
+}
