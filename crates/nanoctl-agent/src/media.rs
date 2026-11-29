@@ -1188,7 +1188,7 @@ const HARDWARE_BACKENDS: &[HardwareBackend] = &[
         "videotoolbox",
         "VideoToolbox",
         crate::macos_encoder::MacOsEncoder,
-        codecs: [H264]
+        codecs: [H264, Hevc]
     ),
     #[cfg(target_os = "windows")]
     hardware_backend!(

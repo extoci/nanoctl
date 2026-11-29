@@ -1,6 +1,6 @@
 //! ScreenCaptureKit display capture into the encoder's latest-frame slot.
 
-use super::LatestFrame;
+use super::{LatestFrame, PixelFormat};
 use anyhow::{Context, Result, ensure};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -52,7 +52,7 @@ define_class!(
                 && let Some(frame) = copy_frame(sample)
                 && !latest.stopped.load(Ordering::Acquire)
             {
-                latest.replace(frame);
+                latest.replace_hint(frame, PixelFormat::Bgra, None, 0, None);
             }
         }
     }
@@ -109,7 +109,7 @@ fn copy_frame(sample: &CMSampleBuffer) -> Option<xcap::Frame> {
             let height = CVPixelBufferGetHeight(&pixels).try_into().ok()?;
             let stride = CVPixelBufferGetBytesPerRow(&pixels);
             let base = NonNull::new(CVPixelBufferGetBaseAddress(&pixels))?;
-            bgra_to_rgba(
+            copy_bgra(
                 width,
                 height,
                 stride,
@@ -124,7 +124,7 @@ fn copy_frame(sample: &CMSampleBuffer) -> Option<xcap::Frame> {
 
 // SAFETY: The supplied size must describe a live allocation at base, with all
 // visible pixels initialized. Row padding does not need to be initialized.
-unsafe fn bgra_to_rgba(
+unsafe fn copy_bgra(
     width: u32,
     height: u32,
     stride: usize,
@@ -151,9 +151,6 @@ unsafe fn bgra_to_rgba(
                 std::slice::from_raw_parts(base.add(row * stride), row_bytes)
             });
         }
-    }
-    for pixel in raw.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
     }
     Some(xcap::Frame::new(width, height, raw))
 }
@@ -322,18 +319,18 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::bgra_to_rgba;
+    use super::copy_bgra;
 
     fn convert(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<xcap::Frame> {
-        unsafe { bgra_to_rgba(width, height, stride, pixels.as_ptr(), pixels.len()) }
+        unsafe { copy_bgra(width, height, stride, pixels.as_ptr(), pixels.len()) }
     }
 
     #[test]
-    fn copies_bgra_rows_without_padding() {
+    fn copies_bgra_rows_without_padding_or_swizzling() {
         let bgra = [1, 2, 3, 4, 0xaa, 5, 6, 7, 8, 0xbb];
         assert_eq!(
             convert(1, 2, 5, &bgra).unwrap().raw,
-            [3, 2, 1, 4, 7, 6, 5, 8]
+            [1, 2, 3, 4, 5, 6, 7, 8]
         );
     }
 
