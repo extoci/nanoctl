@@ -6059,7 +6059,7 @@ mod tests {
 
         fn read_ue(&mut self) -> Option<u32> {
             let mut zeros = 0u32;
-            while self.read_bit()? == false {
+            while !self.read_bit()? {
                 zeros += 1;
                 if zeros > 31 {
                     return None;
@@ -6385,8 +6385,7 @@ mod tests {
                     assert_eq!(&frame_header[..5], b"FRAME");
                     let mut frame = I420Frame::new(width, height).unwrap();
                     input.read_exact(&mut frame.bytes).unwrap();
-                    let entropy_before_encode =
-                        policy.enabled || force_cabac == false && mode == "cabac";
+                    let entropy_before_encode = policy.enabled || (!force_cabac && mode == "cabac");
                     let delta_before_encode = if adaptive {
                         !expect_keyframe
                     } else {
