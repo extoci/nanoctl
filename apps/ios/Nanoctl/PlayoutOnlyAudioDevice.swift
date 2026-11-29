@@ -2,18 +2,22 @@ import AVFAudio
 import Foundation
 import WebRTC
 
-/// WebRTC audio device that renders remote audio through a RemoteIO output
-/// unit with its input bus disabled. Unlike the default VoiceProcessingIO
-/// device module, creating this unit never opens the microphone.
+private let playoutLog = AppLogger(subsystem: "ai.nanoctl.viewer", category: "audio")
+
+/// WebRTC audio device that renders remote audio through AVAudioEngine's output
+/// graph without attaching the input node. Unlike the default VoiceProcessingIO
+/// device module, this never opens the microphone.
 final class PlayoutOnlyAudioDevice: NSObject {
     private let audioSession = AVAudioSession.sharedInstance()
     private var delegate: RTCAudioDeviceDelegate?
-    private var audioUnit: AUAudioUnit?
+    private var audioEngine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
     private var outputFormat: AVAudioFormat?
     private var observers: [NSObjectProtocol] = []
     private var shouldPlay = false
     private var interrupted = false
     private var outputLatencySeconds = 0.0
+    private var outputGraphConnected = false
 
     private func configureAudioSession() throws {
         try audioSession.setCategory(.playback, mode: .default, options: [.allowBluetoothA2DP])
@@ -21,19 +25,25 @@ final class PlayoutOnlyAudioDevice: NSObject {
     }
 
     private func stopHardware() {
-        guard let audioUnit else { return }
-        if audioUnit.isRunning {
-            audioUnit.stopHardware()
-            delegate?.notifyAudioOutputInterrupted()
+        guard let audioEngine, audioEngine.isRunning else { return }
+        audioEngine.stop()
+        delegate?.notifyAudioOutputInterrupted()
+    }
+
+    private func resetSourceNode() {
+        guard let audioEngine, let sourceNode else { return }
+        if audioEngine.isRunning {
+            audioEngine.stop()
         }
-        if audioUnit.renderResourcesAllocated {
-            audioUnit.deallocateRenderResources()
-        }
+        delegate?.notifyAudioOutputInterrupted()
+        audioEngine.detach(sourceNode)
+        self.sourceNode = nil
+        outputFormat = nil
     }
 
     @discardableResult
-    private func updateAudioUnit() -> Bool {
-        guard let audioUnit, let delegate else { return false }
+    private func updateAudioEngine() -> Bool {
+        guard let audioEngine, let delegate else { return false }
         guard shouldPlay, !interrupted else {
             stopHardware()
             return true
@@ -41,59 +51,60 @@ final class PlayoutOnlyAudioDevice: NSObject {
         do {
             try configureAudioSession()
         } catch {
+            playoutLog.error("audio session configuration failed: \(error.localizedDescription)")
             return false
         }
 
-        func restartForFormatChange() {
-            stopHardware()
-        }
-        if audioUnit.isInputEnabled {
-            restartForFormatChange()
-            audioUnit.isInputEnabled = false
-        }
-        if !audioUnit.isOutputEnabled {
-            restartForFormatChange()
-            audioUnit.isOutputEnabled = true
-        }
-
-        let channels = AVAudioChannelCount(max(1, min(2, audioSession.outputNumberOfChannels)))
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: audioSession.sampleRate,
-            channels: channels,
-            interleaved: true
-        ) else { return false }
-        do {
-            if audioUnit.inputBusses[0].format != format {
-                restartForFormatChange()
-                try audioUnit.inputBusses[0].setFormat(format)
+        if sourceNode == nil {
+            let channels = AVAudioChannelCount(max(1, min(2, audioSession.outputNumberOfChannels)))
+            guard let rtcFormat = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: audioSession.sampleRate,
+                channels: channels,
+                interleaved: true
+            ) else {
+                playoutLog.error("invalid audio output format")
+                return false
             }
-        } catch {
-            return false
-        }
-        let changed = outputFormat != format || outputLatencySeconds != audioSession.outputLatency
-        outputFormat = format
-        outputLatencySeconds = audioSession.outputLatency
-        if changed {
-            delegate.notifyAudioOutputParametersChange()
-        }
 
-        if audioUnit.outputProvider == nil {
+            guard let engineFormat = AVAudioFormat(
+                standardFormatWithSampleRate: audioSession.sampleRate,
+                channels: channels
+            ) else { return false }
             let getPlayoutData = delegate.getPlayoutData
-            audioUnit.outputProvider = { actionFlags, timestamp, frameCount, busNumber, outputData in
-                getPlayoutData(actionFlags, timestamp, busNumber, frameCount, outputData)
+            let source = AVAudioSourceNode(format: rtcFormat) { isSilence, timestamp, frameCount, outputData in
+                var flags: AudioUnitRenderActionFlags = []
+                let status = getPlayoutData(&flags, timestamp, 0, frameCount, outputData)
+                guard status == noErr else { return status }
+                isSilence.pointee = ObjCBool(flags.contains(.unitRenderAction_OutputIsSilence))
+                return noErr
+            }
+            audioEngine.attach(source)
+            audioEngine.connect(source, to: audioEngine.mainMixerNode, format: engineFormat)
+            if !outputGraphConnected {
+                // Output-only chains can rate-convert into the output node. Leaving
+                // this connection's format unset lets AVAudioEngine follow route
+                // sample-rate and channel-count changes.
+                audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: nil)
+                outputGraphConnected = true
+            }
+            sourceNode = source
+
+            let changed = outputFormat != rtcFormat || outputLatencySeconds != audioSession.outputLatency
+            outputFormat = rtcFormat
+            outputLatencySeconds = audioSession.outputLatency
+            if changed {
+                delegate.notifyAudioOutputParametersChange()
             }
         }
 
+        guard !audioEngine.isRunning else { return true }
+        audioEngine.prepare()
         do {
-            if !audioUnit.renderResourcesAllocated {
-                try audioUnit.allocateRenderResources()
-            }
-            if !audioUnit.isRunning {
-                try audioUnit.startHardware()
-            }
+            try audioEngine.start()
             return true
         } catch {
+            playoutLog.error("audio engine start failed: \(error.localizedDescription)")
             return false
         }
     }
@@ -118,7 +129,7 @@ final class PlayoutOnlyAudioDevice: NSObject {
             case .ended:
                 self.delegate?.dispatchAsync {
                     self.interrupted = false
-                    self.updateAudioUnit()
+                    self.updateAudioEngine()
                 }
             @unknown default:
                 break
@@ -130,7 +141,10 @@ final class PlayoutOnlyAudioDevice: NSObject {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.delegate?.dispatchAsync { self.updateAudioUnit() }
+            self.delegate?.dispatchAsync {
+                self.resetSourceNode()
+                self.updateAudioEngine()
+            }
         })
         observers.append(center.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
@@ -138,8 +152,24 @@ final class PlayoutOnlyAudioDevice: NSObject {
             queue: nil
         ) { [weak self] _ in
             guard let self else { return }
-            self.delegate?.dispatchAsync { self.updateAudioUnit() }
+            self.delegate?.dispatchAsync {
+                self.resetSourceNode()
+                self.updateAudioEngine()
+            }
         })
+        if let audioEngine {
+            observers.append(center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: audioEngine,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.delegate?.dispatchAsync {
+                    self.resetSourceNode()
+                    self.updateAudioEngine()
+                }
+            })
+        }
     }
 }
 
@@ -156,35 +186,22 @@ extension PlayoutOnlyAudioDevice: RTCAudioDevice {
     }
     var outputLatency: TimeInterval { outputLatencySeconds }
 
-    var isInitialized: Bool { delegate != nil && audioUnit != nil }
+    var isInitialized: Bool { delegate != nil && audioEngine != nil }
 
     func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
         guard self.delegate == nil else { return false }
-        let description = AudioComponentDescription(
-            componentType: kAudioUnitType_Output,
-            componentSubType: kAudioUnitSubType_RemoteIO,
-            componentManufacturer: kAudioUnitManufacturer_Apple,
-            componentFlags: 0,
-            componentFlagsMask: 0
-        )
-        do {
-            let audioUnit = try AUAudioUnit(componentDescription: description)
-            audioUnit.isInputEnabled = false
-            audioUnit.isOutputEnabled = false
-            audioUnit.maximumFramesToRender = 1024
-            self.audioUnit = audioUnit
-            self.delegate = delegate
-            observeAudioSession()
-            return true
-        } catch {
-            return false
-        }
+        audioEngine = AVAudioEngine()
+        self.delegate = delegate
+        observeAudioSession()
+        return true
     }
 
     func terminateDevice() -> Bool {
         shouldPlay = false
         stopHardware()
-        audioUnit = nil
+        resetSourceNode()
+        audioEngine = nil
+        outputGraphConnected = false
         delegate = nil
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
@@ -206,6 +223,7 @@ extension PlayoutOnlyAudioDevice: RTCAudioDevice {
             outputLatencySeconds = audioSession.outputLatency
             return outputFormat != nil
         } catch {
+            playoutLog.error("initialize playout failed: \(error.localizedDescription)")
             return false
         }
     }
@@ -213,7 +231,9 @@ extension PlayoutOnlyAudioDevice: RTCAudioDevice {
 
     func startPlayout() -> Bool {
         shouldPlay = true
-        return updateAudioUnit()
+        let started = updateAudioEngine()
+        if !started { playoutLog.error("start playout failed") }
+        return started
     }
 
     func stopPlayout() -> Bool {
