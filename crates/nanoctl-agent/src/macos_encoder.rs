@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use apple_cf::cf::{CFArray, CFNumber};
@@ -13,6 +14,84 @@ use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder, PixelFormat, avcc_to_annex_b};
 
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+const PTS_TIMESCALE: i32 = 1_000_000_000;
+const MAX_KEYFRAME_MISSES: u8 = 3;
+
+struct PresentationClock {
+    started: Instant,
+    last: Option<i64>,
+}
+
+impl PresentationClock {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            last: None,
+        }
+    }
+
+    fn timestamp(&mut self, now: Instant) -> (i64, i32) {
+        // Frame count cannot represent idle gaps or changes in capture pacing. With
+        // reordering disabled, these timestamps also clock the data-rate window.
+        let elapsed = now
+            .duration_since(self.started)
+            .as_nanos()
+            .min(i64::MAX as u128) as i64;
+        let value = self
+            .last
+            .map_or(elapsed, |last| elapsed.max(last.saturating_add(1)));
+        self.last = Some(value);
+        (value, PTS_TIMESCALE)
+    }
+}
+
+#[derive(Default)]
+struct KeyframeRecovery {
+    pending: bool,
+    misses: u8,
+}
+
+impl KeyframeRecovery {
+    fn request(&mut self) {
+        // Repeated requests must not reset the fallback budget.
+        self.pending = true;
+    }
+
+    fn session_restarted(&mut self) {
+        self.pending = true;
+        self.misses = 0;
+    }
+
+    fn needs_restart(&self) -> bool {
+        self.pending && self.misses >= MAX_KEYFRAME_MISSES
+    }
+
+    fn output(&mut self, codec: VideoCodec, encoded: VtEncoded) -> Result<Vec<u8>> {
+        if self.pending {
+            self.misses = self.misses.saturating_add(1);
+        }
+        if encoded.data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keyframe = access_unit_has_irap(codec, &encoded.data, encoded.nal_length_size);
+        let parameter_refs = if keyframe {
+            encoded
+                .parameter_sets
+                .iter()
+                .map(Vec::as_slice)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let bytes = avcc_to_annex_b(&encoded.data, encoded.nal_length_size, &parameter_refs)?;
+        if keyframe {
+            crate::codec::validate_initial_access_unit(codec, &bytes)?;
+            self.pending = false;
+            self.misses = 0;
+        }
+        Ok(bytes)
+    }
+}
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
@@ -43,9 +122,9 @@ pub struct MacOsEncoder {
     bitrate_kbps: u32,
     max_fps: u16,
     latency_mode: LatencyMode,
-    frame_index: i64,
+    clock: PresentationClock,
     restart_session: bool,
-    force_keyframe: bool,
+    keyframe: KeyframeRecovery,
 }
 
 impl MacOsEncoder {
@@ -70,9 +149,9 @@ impl MacOsEncoder {
             bitrate_kbps,
             max_fps,
             latency_mode,
-            frame_index: 0,
+            clock: PresentationClock::new(Instant::now()),
             restart_session: true,
-            force_keyframe: false,
+            keyframe: KeyframeRecovery::default(),
         };
         encoder.recreate_session(dimensions)?;
         Ok(encoder)
@@ -97,7 +176,7 @@ impl MacOsEncoder {
             );
         }
         self.dimensions = (width, height);
-        self.frame_index = 0;
+        self.keyframe.session_restarted();
         self.restart_session = false;
         Ok(())
     }
@@ -123,26 +202,25 @@ impl MacOsEncoder {
             .clone()
             .context("VideoToolbox surface is unavailable")?;
         copy_pixels_to_bgra_surface(image, format, &surface)?;
-        let force_keyframe = self.force_keyframe;
+        let force_keyframe = self.keyframe.pending;
+        let presentation_time = self.clock.timestamp(Instant::now());
         let encoded = match self
             .session
             .as_ref()
             .context("VideoToolbox session is unavailable")?
-            .encode(
-                &surface,
-                (self.frame_index, i32::from(self.max_fps)),
-                force_keyframe,
-            ) {
+            .encode(&surface, presentation_time, force_keyframe)
+        {
             Ok(encoded) => encoded,
             Err(error) if force_keyframe => {
                 // Very old or non-hardware encoder implementations can reject per-frame
                 // keyframe options. Restarting preserves recovery semantics for them.
                 tracing::debug!(%error, "per-frame VideoToolbox keyframe failed; recreating session");
                 self.recreate_session(dimensions)?;
+                let presentation_time = self.clock.timestamp(Instant::now());
                 self.session
                     .as_ref()
                     .context("VideoToolbox session is unavailable")?
-                    .encode(&surface, (self.frame_index, i32::from(self.max_fps)), false)
+                    .encode(&surface, presentation_time, false)
                     .map_err(|restart_error| {
                         restart_error
                             .context("VideoToolbox encode failed after keyframe session restart")
@@ -150,28 +228,12 @@ impl MacOsEncoder {
             }
             Err(error) => return Err(error.context("VideoToolbox encode failed")),
         };
-        self.frame_index = self.frame_index.saturating_add(1);
-        self.force_keyframe = false;
-        if encoded.data.is_empty() {
-            return Ok(EncodedFrame {
-                bytes: Vec::new(),
-                width: image.width(),
-                height: image.height(),
-            });
-        }
-        let keyframe = access_unit_has_irap(self.codec, &encoded.data, encoded.nal_length_size);
-        let parameter_refs = if keyframe {
-            encoded
-                .parameter_sets
-                .iter()
-                .map(Vec::as_slice)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let bytes = avcc_to_annex_b(&encoded.data, encoded.nal_length_size, &parameter_refs)?;
+        let bytes = self.keyframe.output(self.codec, encoded);
+        // VideoToolbox can accept ForceKeyFrame yet drop the frame or emit a delta.
+        // Keep requesting recovery, then start a fresh GOP after a bounded retry.
+        self.restart_session |= self.keyframe.needs_restart();
         Ok(EncodedFrame {
-            bytes,
+            bytes: bytes?,
             width: image.width(),
             height: image.height(),
         })
@@ -180,7 +242,7 @@ impl MacOsEncoder {
 
 impl FrameEncoder for MacOsEncoder {
     fn force_keyframe(&mut self) {
-        self.force_keyframe = true;
+        self.keyframe.request();
     }
 
     fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
@@ -365,7 +427,9 @@ impl VtSession {
     ) -> Result<VtEncoded> {
         let pixel_buffer = wrap_iosurface(surface)?;
         let pts = ffi::CMTime::new(presentation_time.0, presentation_time.1);
-        let duration = ffi::CMTime::new(1, presentation_time.1);
+        // The next captured frame may arrive after an idle gap or a pacing change.
+        // Its duration is unknown at submission time.
+        let duration = ffi::CMTime::INVALID;
         let options = force_keyframe.then(keyframe_options).flatten();
         if force_keyframe && options.is_none() {
             unsafe { ffi::CFRelease(pixel_buffer.cast()) };
@@ -795,6 +859,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presentation_clock_includes_idle_gaps() {
+        use std::time::Duration;
+
+        let started = Instant::now();
+        let mut clock = PresentationClock::new(started);
+        assert_eq!(clock.timestamp(started), (0, PTS_TIMESCALE));
+        let before_idle = clock.timestamp(started + Duration::from_millis(16));
+        let resumed = clock.timestamp(started + Duration::from_secs(10));
+        // Old bytes must age out of the one-second rate window even when no
+        // unchanged frames were submitted during the idle interval.
+        assert_eq!(resumed.0 - before_idle.0, 9_984_000_000);
+        assert_eq!(resumed.1, PTS_TIMESCALE);
+    }
+
+    #[test]
+    fn presentation_clock_tracks_variable_pacing() {
+        use std::time::Duration;
+
+        let started = Instant::now();
+        let mut clock = PresentationClock::new(started);
+        // Capture shifts between 30, 120 and 10 fps. A burst must not advance
+        // the rate window by nominal frame intervals and allow excess bytes.
+        for elapsed_us in [0, 33_333, 41_666, 49_999, 50_000, 50_001, 150_001] {
+            let pts = clock.timestamp(started + Duration::from_micros(elapsed_us));
+            assert_eq!(pts, (elapsed_us as i64 * 1_000, PTS_TIMESCALE));
+        }
+    }
+
+    #[test]
+    fn presentation_clock_is_strictly_increasing_at_clock_resolution() {
+        let started = Instant::now();
+        let mut clock = PresentationClock::new(started);
+        assert_eq!(clock.timestamp(started).0, 0);
+        assert_eq!(clock.timestamp(started).0, 1);
+    }
+
+    fn encoded_nals(nals: &[&[u8]], parameter_sets: &[&[u8]]) -> VtEncoded {
+        let mut data = Vec::new();
+        for nal in nals {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        VtEncoded {
+            data,
+            parameter_sets: parameter_sets.iter().map(|set| set.to_vec()).collect(),
+            nal_length_size: 4,
+        }
+    }
+
+    #[test]
+    fn keyframe_request_survives_dropped_and_delta_outputs_until_valid_irap() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let (delta, irap, parameters): (&[u8], &[u8], Vec<&[u8]>) = match codec {
+                VideoCodec::H264 => (&[0x41, 0], &[0x65, 0], vec![&[0x67, 0], &[0x68, 0]]),
+                VideoCodec::Hevc => (
+                    &[2, 1, 0],
+                    &[38, 1, 0],
+                    vec![&[64, 1, 0], &[66, 1, 0], &[68, 1, 0]],
+                ),
+                VideoCodec::Av1 => unreachable!(),
+            };
+            let mut recovery = KeyframeRecovery::default();
+            recovery.request();
+            assert!(
+                recovery
+                    .output(codec, encoded_nals(&[], &[]))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(recovery.pending, "a dropped frame consumed the request");
+            recovery.output(codec, encoded_nals(&[delta], &[])).unwrap();
+            assert!(recovery.pending, "a delta frame consumed the request");
+            assert!(!recovery.needs_restart());
+
+            // An IRAP without its required parameter sets cannot fulfill recovery.
+            assert!(recovery.output(codec, encoded_nals(&[irap], &[])).is_err());
+            assert!(recovery.pending);
+            assert!(recovery.needs_restart());
+            recovery.session_restarted();
+            assert!(recovery.pending);
+            assert!(!recovery.needs_restart());
+
+            let bytes = recovery
+                .output(codec, encoded_nals(&[irap], &parameters))
+                .unwrap();
+            crate::codec::validate_initial_access_unit(codec, &bytes).unwrap();
+            assert!(!recovery.pending);
+            assert_eq!(recovery.misses, 0);
+        }
+    }
+
+    #[test]
+    fn repeated_keyframe_requests_cannot_postpone_restart() {
+        let mut recovery = KeyframeRecovery::default();
+        for attempt in 1..=MAX_KEYFRAME_MISSES {
+            recovery.request();
+            recovery
+                .output(VideoCodec::Hevc, encoded_nals(&[], &[]))
+                .unwrap();
+            assert!(recovery.pending);
+            assert_eq!(recovery.needs_restart(), attempt == MAX_KEYFRAME_MISSES);
+        }
+    }
+
+    #[test]
     fn detects_length_prefixed_irap_frames() {
         assert!(access_unit_has_irap(
             VideoCodec::H264,
@@ -1041,6 +1210,7 @@ mod tests {
         let benchmark_started = std::time::Instant::now();
         let mut access_units = 0_usize;
         let mut access_unit_indices = Vec::new();
+        let mut resize_output_pending = false;
         for index in 0..150 {
             let presentation_at = benchmark_started
                 + std::time::Duration::from_nanos((index as u64) * 1_000_000_000 / 60);
@@ -1064,10 +1234,26 @@ mod tests {
             if index == 75 || index == 76 {
                 encoder.force_keyframe();
             }
+            if index == 100 {
+                resize_output_pending = true;
+            }
             let started = std::time::Instant::now();
             let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
             encode_us.push(started.elapsed().as_micros() as f64 / 1000.0);
+            if index == 75 || index == 76 {
+                assert!(
+                    crate::codec::is_keyframe(codec, &encoded.bytes),
+                    "forced keyframe {index} was not emitted"
+                );
+                crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
+            }
             if !encoded.bytes.is_empty() {
+                if resize_output_pending {
+                    assert_eq!((encoded.width, encoded.height), (1280, 720));
+                    crate::codec::validate_initial_access_unit(codec, &encoded.bytes)
+                        .expect("first output after resize must start a fresh GOP");
+                    resize_output_pending = false;
+                }
                 access_units += 1;
                 access_unit_indices.push(index);
                 if crate::codec::is_keyframe(codec, &encoded.bytes) {
@@ -1079,6 +1265,7 @@ mod tests {
                 stream.write_all(&encoded.bytes).unwrap();
             }
         }
+        assert!(!resize_output_pending, "no output was emitted after resize");
         encode_us.sort_by(f64::total_cmp);
         EncoderBenchmark {
             codec: codec.id().into(),
