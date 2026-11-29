@@ -39,6 +39,10 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 
 use crate::adaptive::{LinkSample, VideoNetworkSample};
 
+fn websocket_ice_ip_allowed(ip: std::net::IpAddr, dev_loopback: bool) -> bool {
+    (ip.is_ipv4() && crate::tailnet::is_tailnet_ip(ip)) || (dev_loopback && ip.is_loopback())
+}
+
 fn reception_report_sample(
     report: &ReceptionReport,
     video_ssrc: u32,
@@ -795,10 +799,15 @@ impl HostPeer {
             settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
             settings.set_ip_filter(Box::new(move |ip| {
                 if force_loopback_ice {
-                    ip.is_loopback()
-                } else {
-                    crate::tailnet::is_tailnet_ip(ip) || (dev_loopback && ip.is_loopback())
+                    return ip.is_loopback();
                 }
+                // Tailscale nodes always have a CGNAT IPv4 address. Advertising
+                // the companion ULA IPv6 address lets ICE family priority pick
+                // it on some viewers; when Windows IPv6 tunnel binding/routing
+                // is broken that pair is one-way (host ICE connects, viewer
+                // never receives responses, DTLS stalls). Prefer the universally
+                // available IPv4 leg instead of publishing a nondeterministic path.
+                websocket_ice_ip_allowed(ip, dev_loopback)
             }));
         }
         let api = APIBuilder::new()
@@ -2082,6 +2091,28 @@ mod tests {
     use tokio::time::{Duration, Instant, timeout};
     use webrtc::peer_connection::offer_answer_options::RTCOfferOptions;
     use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+
+    #[test]
+    fn websocket_ice_keeps_tailnet_ipv4_and_loopback_only() {
+        assert!(websocket_ice_ip_allowed(
+            "100.102.202.1".parse().unwrap(),
+            false
+        ));
+        assert!(!websocket_ice_ip_allowed(
+            "fd7a:115c:a1e0::6139:ca02".parse().unwrap(),
+            false
+        ));
+        assert!(!websocket_ice_ip_allowed(
+            "192.168.1.20".parse().unwrap(),
+            false
+        ));
+        assert!(websocket_ice_ip_allowed("127.0.0.1".parse().unwrap(), true));
+        assert!(websocket_ice_ip_allowed("::1".parse().unwrap(), true));
+        assert!(!websocket_ice_ip_allowed(
+            "127.0.0.1".parse().unwrap(),
+            false
+        ));
+    }
 
     #[test]
     fn parses_audio_enabled_control() {
