@@ -260,14 +260,12 @@ impl FrameEncoder for WindowsEncoder {
             let Ok(codec) = active.transform.cast::<ICodecAPI>() else {
                 return false;
             };
-            let mean = ui4_variant(target_kbps.saturating_mul(1_000));
-            let peak = ui4_variant(target_kbps.saturating_mul(2_000));
+            let mean = target_kbps.saturating_mul(1_000);
+            let peak = target_kbps.saturating_mul(2_000);
             // SAFETY: the live encoder and scalar VARIANTs are valid for these calls.
             unsafe {
                 let mean_applied = codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) == S_OK
-                    && codec
-                        .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean)
-                        .is_ok();
+                    && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMeanBitRate, mean);
                 // A peak accepted at startup remains enforced even when the
                 // driver cannot change it while streaming. Treat that update
                 // as requiring encoder replacement; ignoring it leaves the
@@ -275,9 +273,7 @@ impl FrameEncoder for WindowsEncoder {
                 // permanent ceiling while the mean keeps increasing.
                 let peak_applied = !active.peak_bitrate_configured
                     || (codec.IsModifiable(&CODECAPI_AVEncCommonMaxBitRate) == S_OK
-                        && codec
-                            .SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak)
-                            .is_ok());
+                        && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMaxBitRate, peak));
                 mean_applied && peak_applied
             }
         });
@@ -541,12 +537,11 @@ impl WindowsEncoder {
                 // indefinitely. This spends the adaptive controller's budget on
                 // fidelity during motion while still allowing frame-to-frame
                 // variation. Vendor MFTs without the property keep their default.
-                let unconstrained_vbr = codec
-                    .SetValue(
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        &ui4_variant(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
-                    )
-                    .is_ok();
+                let unconstrained_vbr = set_ui4_property_exact(
+                    &codec,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                );
                 // MF_MT_AVG_BITRATE is enough for Microsoft's H.264 MFT, but
                 // vendor AV1 MFTs also consume the codec property during
                 // initialization. Set both forms of the opening mean.
@@ -560,12 +555,11 @@ impl WindowsEncoder {
                 // not accepted, and track it so runtime updates cannot leave a
                 // stale cap behind.
                 if !unconstrained_vbr {
-                    peak_bitrate_configured = codec
-                        .SetValue(
-                            &CODECAPI_AVEncCommonMaxBitRate,
-                            &ui4_variant(self.bitrate_kbps.saturating_mul(2_000)),
-                        )
-                        .is_ok();
+                    peak_bitrate_configured = set_ui4_property_exact(
+                        &codec,
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        self.bitrate_kbps.saturating_mul(2_000),
+                    );
                 }
                 // Microsoft's quality-vs-speed scale is ascending: 0 is
                 // lower quality/faster and 100 is higher quality/slower.
@@ -696,6 +690,13 @@ fn ui4_variant(value: u32) -> VARIANT {
             }),
         },
     }
+}
+
+fn set_ui4_property_exact(codec: &ICodecAPI, api: &windows::core::GUID, value: u32) -> bool {
+    let value = ui4_variant(value);
+    // The safe wrapper collapses S_FALSE into Ok(()), but ICodecAPI uses
+    // S_FALSE when a property was not applied. Inspect the exact HRESULT.
+    unsafe { (Interface::vtable(codec).SetValue)(Interface::as_raw(codec), api, &value) == S_OK }
 }
 
 fn enumerate_hardware_encoders(codec: VideoCodec) -> Result<Vec<IMFActivate>> {
