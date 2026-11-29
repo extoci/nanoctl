@@ -675,6 +675,13 @@ final class Session {
             case "ice-candidate":
                 guard let sdp = signal.payload.candidate, !sdp.isEmpty,
                       let index = signal.payload.sdpMLineIndex, index >= 0 else { return }
+                if endpoint?.usesTailnetMediaPath == true, !HostEndpoint.isTailnetIPv4Candidate(sdp) {
+                    current.skippedNonTailnetIPv4Candidates += 1
+                    if current.skippedNonTailnetIPv4Candidates == 1 {
+                        sessionLog.info("ignoring non-tailnet IPv4 host candidates")
+                    }
+                    return
+                }
                 let candidate = RTCIceCandidate(sdp: sdp, sdpMLineIndex: index, sdpMid: signal.payload.sdpMid)
                 if current.answered { try await peer.add(candidate) }
                 else if current.remoteCandidates.count < 256 { current.remoteCandidates.append(candidate) }
@@ -785,6 +792,12 @@ final class Session {
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
         configuration.iceServers = []
+        // The agent's ICE stack only gathers UDP4/UDP6. Native iOS otherwise
+        // emits a second wave of unusable TCP host candidates, doubling the
+        // check matrix and keeping slow attempts alive without improving the
+        // chance of a writable pair.
+        configuration.tcpCandidatePolicy = .disabled
+        configuration.continualGatheringPolicy = .gatherOnce
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         guard let peer = factory.peerConnection(with: configuration, constraints: constraints, delegate: delegate)
         else { throw ViewerError("Could not create a WebRTC peer.") }
@@ -1266,6 +1279,7 @@ private final class Connection {
     var clipboard: RTCDataChannel?
     var dcVideo: DCVideoReceiver?
     var remoteCandidates: [RTCIceCandidate] = []
+    var skippedNonTailnetIPv4Candidates = 0
     var localSignals: [SignalPayload] = []
     var offerSent = false
     var answered = false

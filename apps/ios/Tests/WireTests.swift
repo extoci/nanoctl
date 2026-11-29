@@ -78,6 +78,21 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(try HostEndpoint("http://127.0.0.1:7777", allowSimulatorLoopback: true).usesTailnetMediaPath)
     }
 
+    func testTailnetCandidateFilterKeepsOnlyCgnatIPv4() {
+        XCTAssertTrue(HostEndpoint.isTailnetIPv4Candidate(
+            "candidate:842163049 1 udp 1677729535 100.102.202.1 62641 typ host generation 0 ufrag abcd network-id 1"
+        ))
+        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
+            "candidate:842163049 1 udp 1677729535 fd7a:115c:a1e0::6139:ca02 62641 typ host generation 0 ufrag abcd network-id 1"
+        ))
+        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
+            "candidate:842163049 1 udp 1677729535 192.168.1.20 62641 typ host generation 0 ufrag abcd network-id 1"
+        ))
+        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
+            "candidate:842163049 1 udp 1677729535 host.local 62641 typ host generation 0 ufrag abcd network-id 1"
+        ))
+    }
+
     func testRejectsInsecureNonLoopbackAndAmbiguousURLs() {
         for url in ["http://127.0.0.1", "https://name:pass@host", "https://host/path", "https://host?x=1",
                     "https://host:0"] {
