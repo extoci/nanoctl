@@ -737,7 +737,7 @@ a=rtpmap:53 H265/90000\r\na=fmtp:53 level-id=156;profile-id=1;tier-flag=0\r\n";
         match codec {
             VideoCodec::H264 => {
                 let profile = ["42e01f", "4d001f", "640c1f", "4d801f", "4d00zz"][variant % 5];
-                let packetization = if variant % 2 == 0 { 1 } else { 0 };
+                let packetization = if variant.is_multiple_of(2) { 1 } else { 0 };
                 format!("packetization-mode={packetization};profile-level-id={profile}")
             }
             VideoCodec::Hevc => match variant % 3 {
