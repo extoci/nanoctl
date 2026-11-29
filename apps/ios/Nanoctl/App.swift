@@ -86,6 +86,15 @@ final class Desktop {
 
     var hasVideo: Bool { session.track != nil || session.transport == .dataChannel }
 
+    /// `@Observable` emits a mutation even when a setter receives the same
+    /// value. The session stats loop calls `update()` every second, so
+    /// unconditional assignments invalidated the whole session chrome and
+    /// recreated an open menu/scroll position once per second.
+    private func assign<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<ViewerModel, Value>, _ value: Value) {
+        guard model[keyPath: keyPath] != value else { return }
+        model[keyPath: keyPath] = value
+    }
+
     func update() {
         let previousProgress = model.connectProgress
         if track !== session.track {
@@ -101,26 +110,26 @@ final class Desktop {
         UIApplication.shared.isIdleTimerDisabled = hasVideo
 
         let host = session.host
-        model.active = session.wantsConnection
-        model.hasVideo = hasVideo
-        model.external = external != nil
-        model.status = session.state
-        model.connectProgress = session.connectProgress
-        model.hostName = host?.hostName ?? session.endpoint?.base.host()
-        model.stats = session.statsLine
-        model.audioAvailable = host?.audioAvailable == true
-        model.audioEnabled = session.audioEnabled
-        model.audioOutputs = session.audioOutputs
-        model.selectedAudioOutput = session.selectedAudioOutput
-        model.clipboard = host?.capabilities.clipboard == true && session.inputReady
-        model.displays = host?.displayList ?? []
-        model.touchMode = stage.touchMode
-        model.pointerSensitivity = stage.pointerSensitivity
-        model.scrollSpeed = stage.scrollSpeed
-        model.codec = session.codecPreference
-        model.maxFps = session.maxFps
-        model.maxBitrateKbps = session.maxBitrateKbps
-        model.displayMaxFps = session.displayMaxFps
+        assign(\.active, session.wantsConnection)
+        assign(\.hasVideo, hasVideo)
+        assign(\.external, external != nil)
+        assign(\.status, session.state)
+        assign(\.connectProgress, session.connectProgress)
+        assign(\.hostName, host?.hostName ?? session.endpoint?.base.host())
+        assign(\.stats, session.statsLine)
+        assign(\.audioAvailable, host?.audioAvailable == true)
+        assign(\.audioEnabled, session.audioEnabled)
+        assign(\.audioOutputs, session.audioOutputs)
+        assign(\.selectedAudioOutput, session.selectedAudioOutput)
+        assign(\.clipboard, host?.capabilities.clipboard == true && session.inputReady)
+        assign(\.displays, host?.displayList ?? [])
+        assign(\.touchMode, stage.touchMode)
+        assign(\.pointerSensitivity, stage.pointerSensitivity)
+        assign(\.scrollSpeed, stage.scrollSpeed)
+        assign(\.codec, session.codecPreference)
+        assign(\.maxFps, session.maxFps)
+        assign(\.maxBitrateKbps, session.maxBitrateKbps)
+        assign(\.displayMaxFps, session.displayMaxFps)
 
         if previousProgress.stage != .live, model.connectProgress.stage == .live {
             NanoHaptics.notify(.success)
