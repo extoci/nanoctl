@@ -240,8 +240,15 @@ impl RateController {
         self.rate < self.ceiling as f64 && self.last_congestion.is_some()
     }
 
-    pub fn update_sender(&mut self, kbps: f64, app_limited: bool, at: Instant) {
+    pub fn update_sender(&mut self, kbps: f64, idle_content: bool, at: Instant) {
         self.send_kbps = (kbps.is_finite() && kbps >= 0.0).then_some(kbps);
+        // Static damage is only application-limited when the encoder is also
+        // far below its target. Near-target output means the bitrate is really
+        // buying fidelity, so clean feedback may recover quality even while
+        // nothing moves; conflating both cases freezes a prior congestion cut.
+        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        let output_near_target = kbps.is_finite() && kbps >= effective_target * 0.5;
+        let app_limited = idle_content && !output_near_target;
         if app_limited {
             self.active_since = None;
             self.high_loss_reports = 0;
@@ -1372,6 +1379,52 @@ mod tests {
             controller.observe(input);
         }
         assert_eq!(controller.decision().fps, 30);
+    }
+
+    #[test]
+    fn static_output_near_target_can_recover_quality_after_a_congestion_cut() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        for cut in 0..5 {
+            controller.note_local_backpressure(now + Duration::from_millis(500 * cut));
+        }
+        let reduced = controller.decision().bitrate_kbps;
+        assert!(reduced < 700, "{reduced}");
+        let recovery_start = now + Duration::from_secs(4);
+        for second in 0..=4 {
+            let at = recovery_start + Duration::from_secs(second);
+            let current_target = controller.decision().bitrate_kbps;
+            controller.update_sender(f64::from(current_target) * 0.9, true, at);
+            let mut input = sample(at, 0.0);
+            input.rtt = Some(Duration::from_millis(1));
+            controller.observe(input);
+        }
+        assert!(!controller.app_limited);
+        assert!(
+            controller.decision().bitrate_kbps > reduced,
+            "static output near the target must recover quality: {} -> {}",
+            reduced,
+            controller.decision().bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn static_output_far_below_target_remains_application_limited() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        for cut in 0..5 {
+            controller.note_local_backpressure(now + Duration::from_millis(500 * cut));
+        }
+        let reduced = controller.decision();
+        for second in 0..=4 {
+            let at = now + Duration::from_secs(4 + second);
+            controller.update_sender(1.0, true, at);
+            let mut input = sample(at, 0.0);
+            input.rtt = Some(Duration::from_millis(1));
+            controller.observe(input);
+        }
+        assert!(controller.app_limited);
+        assert_eq!(controller.decision(), reduced);
     }
 
     #[test]
