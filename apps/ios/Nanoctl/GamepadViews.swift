@@ -6,28 +6,28 @@ struct GamepadStatusList: View {
 
     var body: some View {
         if statuses.isEmpty {
-            HStack(spacing: 14) {
-                Image(systemName: "gamecontroller")
-                    .font(.title3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No controller paired")
+                    .font(.subheadline.weight(.medium))
+                Text(emptyMessage)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(width: 34)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("No controller paired")
-                        .font(.subheadline.weight(.medium))
-                    Text(emptyMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
         } else {
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 ForEach(statuses) { status in
                     GamepadStatusRow(status: status)
+                    if status.id != statuses.last?.id {
+                        Divider()
+                            .overlay(.white.opacity(0.06))
+                            .padding(.leading, 14)
+                    }
                 }
             }
+            .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: false)
         }
     }
 }
@@ -36,38 +36,33 @@ struct GamepadStatusRow: View {
     let status: GamepadStatus
 
     var body: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(.white.opacity(0.1))
-                Text("\(status.slot)")
-                    .font(.caption.weight(.bold).monospacedDigit())
-            }
-            .frame(width: 34, height: 34)
-
+        HStack {
             VStack(alignment: .leading, spacing: 3) {
                 Text(status.recognition)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text("Maps to \(status.hostDevice)")
+                Text("Player \(status.slot) · Maps to \(status.hostDevice)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 3) {
-                Image(systemName: batteryIcon)
+            if let shortBatteryLabel {
+                Label(shortBatteryLabel, systemImage: batteryIcon)
+                    .font(.caption)
                     .foregroundStyle(batteryColor)
-                Text(status.batteryLabel)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.horizontal, 14)
+        .frame(minHeight: 54)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(status.recognition), player \(status.slot), maps to \(status.hostDevice), \(status.batteryLabel)")
+    }
+
+    private var shortBatteryLabel: String? {
+        guard status.batteryPercent != nil || status.batteryState == "charging" else { return nil }
+        return status.batteryLabel.replacingOccurrences(of: "Battery ", with: "")
     }
 
     private var batteryIcon: String {
@@ -95,23 +90,21 @@ struct GamepadSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Controllers keep stable player slots, so the host sees the same virtual devices even when another controller joins or leaves.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-                    GamepadStatusList(statuses: statuses)
-                }
-                .padding(20)
+                GamepadStatusList(statuses: statuses)
+                    .padding(20)
             }
             .navigationTitle("Controllers")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        NanoHaptics.selection()
+                        dismiss()
+                    }
                 }
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
