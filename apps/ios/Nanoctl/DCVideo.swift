@@ -44,7 +44,9 @@ final class DCVideoReceiver {
     private let window = 16
     private let partialWindow = 16
     private let reorderAge: CFAbsoluteTime = 0.4
+    private let prunedPartialLossAge: CFAbsoluteTime = 0.12
     private let keyframeReorderAge: CFAbsoluteTime = 10
+    private let keyframeInflightRetryAge: CFAbsoluteTime = 1.2
     /// The codec SDP negotiation reported, used only when the stream itself
     /// carries no parameter sets to sniff. SDP can lie (the answer may merely
     /// mirror the offer's codec ordering); the bitstream does not.
@@ -74,6 +76,8 @@ final class DCVideoReceiver {
     private var expectedSeq: UInt32?
     private var waitingForKey = true
     private var kfRequestedAt: CFAbsoluteTime = 0
+    private var keyframeSeqsInFlight: Set<UInt32> = []
+    private var keyframeInFlightAt: CFAbsoluteTime = 0
     private var pending: [UInt32: (isKey: Bool, parts: Int, got: [Data?], n: Int, firstSeen: CFAbsoluteTime)] = [:]
     private var reordered: [UInt32: (au: Data, isKey: Bool, firstSeen: CFAbsoluteTime)] = [:]
     private var decodedWidth = 0
@@ -92,7 +96,7 @@ final class DCVideoReceiver {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.expireReorderState()
-            if self.waitingForKey { self.requestKeyframeThrottled() }
+            if self.waitingForKey { self.requestKeyframeThrottled(respectInFlight: true) }
         }
         timer.resume()
         maintenanceTimer = timer
@@ -114,8 +118,14 @@ final class DCVideoReceiver {
         queue.async { self.process(data) }
     }
 
+    /// Handles text control signals on the video channels (such as `"KI<seq>"`
+    /// advising that a reliable recovery keyframe is already in flight).
+    func receiveControl(_ text: String) {
+        queue.async { self.processControl(text) }
+    }
+
     /// Rolling loss fraction plus the counters since the last call.
-    func takeLinkStats() -> (fractionLost: Double, transitMs: Double, frames: Int) {
+    func takeLinkStats() -> (fractionLost: Double, transitMs: Double, frames: Int, lost: Int) {
         var lost = 0
         var received = 0
         var transit = 0.0
@@ -127,7 +137,7 @@ final class DCVideoReceiver {
             self.received = 0
         }
         let total = lost + received
-        return (total > 0 ? Double(lost) / Double(total) : 0, transit, received)
+        return (total > 0 ? Double(lost) / Double(total) : 0, transit, received, lost)
     }
 
     func statusSnapshot() -> Status {
@@ -140,9 +150,21 @@ final class DCVideoReceiver {
         }
     }
 
-    private func requestKeyframeThrottled() {
-        guard CFAbsoluteTimeGetCurrent() - kfRequestedAt >= 0.4 else { return }
-        kfRequestedAt = CFAbsoluteTimeGetCurrent()
+    private func processControl(_ text: String) {
+        guard text.hasPrefix("KI"), let seq = UInt32(text.dropFirst(2)) else { return }
+        keyframeSeqsInFlight.insert(seq)
+        keyframeInFlightAt = CFAbsoluteTimeGetCurrent()
+    }
+
+    private func isKeyframeInFlight(now: CFAbsoluteTime) -> Bool {
+        !keyframeSeqsInFlight.isEmpty && now - keyframeInFlightAt < keyframeInflightRetryAge
+    }
+
+    private func requestKeyframeThrottled(respectInFlight: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if respectInFlight, isKeyframeInFlight(now: now) { return }
+        guard now - kfRequestedAt >= 0.4 else { return }
+        kfRequestedAt = now
         stats.kfRequests += 1
         requestKeyframe()
     }
@@ -187,6 +209,14 @@ final class DCVideoReceiver {
         let now = CFAbsoluteTimeGetCurrent()
         var expired = false
         for (seq, entry) in pending {
+            // Partial fragments older than expectedSeq were already superseded
+            // by a newer keyframe. Drop them silently so stale pre-recovery
+            // partials never trigger a spurious reference-chain loss.
+            if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+                pending.removeValue(forKey: seq)
+                if entry.isKey { keyframeSeqsInFlight.remove(seq) }
+                continue
+            }
             // IDR fragments ride the reliable lane. A large keyframe can
             // legitimately take longer than the delta reorder window on a
             // constrained link; expiring it turns that latency into a permanent
@@ -196,13 +226,20 @@ final class DCVideoReceiver {
             let distance = newestSeq.map { Int32(bitPattern: $0 &- seq) } ?? 0
             if distance > partialWindow || now - entry.firstSeen >= reorderAge {
                 pending.removeValue(forKey: seq)
+                if entry.isKey { keyframeSeqsInFlight.remove(seq) }
                 if waitingForKey { lost += 1 }
                 expired = true
             }
         }
-        for (seq, entry) in reordered where now - entry.firstSeen >= reorderAge {
-            reordered.removeValue(forKey: seq)
-            expired = true
+        for (seq, entry) in reordered {
+            if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+                reordered.removeValue(forKey: seq)
+                continue
+            }
+            if now - entry.firstSeen >= reorderAge {
+                reordered.removeValue(forKey: seq)
+                expired = true
+            }
         }
         if expired, !waitingForKey {
             noteReferenceChainLoss()
@@ -210,37 +247,42 @@ final class DCVideoReceiver {
     }
 
     private func process(_ data: Data) {
-        stats.bytes += data.count
         guard data.count >= 5 else { return }
-        stats.msgs += 1
-        let seq = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-        if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
         let flags = data[4]
+        guard flags & ~0x0F == 0 else { return }
+        let seq = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         let isKey = flags & 1 != 0
-        if isKey { stats.keys += 1 }
+        let isFragmented = flags & 2 != 0
+        let hasTimestamp = flags & 4 != 0
+        let isHeartbeat = flags & 8 != 0
         var offset = 5
         var part = 0
         var parts = 1
-        if flags & 2 != 0 {
+        if isFragmented {
             guard data.count >= offset + 5 else { return }
             part = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt16.self) })
             parts = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset + 2, as: UInt16.self) })
             offset += 4
-            guard part < parts else { return }
+            guard parts > 0, part < parts else { return }
         }
-        if flags & 4 != 0 {
+        var transitMs: Double?
+        if hasTimestamp {
             guard data.count >= offset + 8 else { return }
             let sentMs = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }
-            stats.transitMs = Date().timeIntervalSince1970 * 1000 - Double(sentMs)
+            transitMs = Date().timeIntervalSince1970 * 1000 - Double(sentMs)
             offset += 8
         }
-        if flags & 8 != 0 {
-            stats.heartbeats += 1
+        if isHeartbeat {
             // Heartbeats carry the next live sequence as a watermark rather
             // than consuming it. A watermark ahead of the decoder means the
             // final delta before the idle period was lost even though no newer
             // frame exists to expose the gap.
             guard data.count == offset else { return }
+            stats.bytes += data.count
+            stats.msgs += 1
+            stats.heartbeats += 1
+            if let transitMs { stats.transitMs = transitMs }
+            if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
             guard let expected = expectedSeq else { return }
             let diff = Int32(bitPattern: seq &- expected)
             if diff > 0, !waitingForKey {
@@ -249,10 +291,27 @@ final class DCVideoReceiver {
             return
         }
         guard data.count > offset else { return }
+        stats.bytes += data.count
+        stats.msgs += 1
+        if let transitMs { stats.transitMs = transitMs }
+        if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
+        expireReorderState()
+        // Drop fragments of already-delivered or superseded frames before
+        // creating pending reassembly entries; otherwise reordered trailing
+        // chunks from before an IDR linger in `pending` and fire a false gap.
+        if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+            stats.late += 1
+            return
+        }
+        if isKey, parts > 1 {
+            keyframeSeqsInFlight.insert(seq)
+            keyframeInFlightAt = CFAbsoluteTimeGetCurrent()
+        }
         // One throttled request is not a recovery guarantee: SCTP or the
         // host's forced-IDR cooldown can still drop/ignore it. While repair is
-        // outstanding, live traffic and the maintenance timer both keep asking.
-        if waitingForKey { requestKeyframeThrottled() }
+        // outstanding, live traffic and the maintenance timer both keep asking
+        // unless a reliable IDR is already in flight.
+        if waitingForKey { requestKeyframeThrottled(respectInFlight: true) }
         var chunk = data.subdata(in: offset..<data.count)
 
         if parts > 1 {
@@ -281,10 +340,12 @@ final class DCVideoReceiver {
             var joined = Data(capacity: entry.got.reduce(0) { $0 + ($1?.count ?? 0) })
             for piece in entry.got.compactMap({ $0 }) { joined.append(piece) }
             chunk = joined
-            // Drop stale partials that can never complete.
-            for key in pending.keys where Int32(bitPattern: seq &- key) > 0 {
-                pending.removeValue(forKey: key)
-            }
+        }
+
+        if isKey {
+            stats.keys += 1
+            keyframeSeqsInFlight.remove(seq)
+            keyframeInFlightAt = CFAbsoluteTimeGetCurrent()
         }
 
         if expectedSeq == nil { expectedSeq = seq }
@@ -296,6 +357,17 @@ final class DCVideoReceiver {
         if diff < 0 {
             stats.late += 1
             return
+        }
+        if isKey {
+            let now = CFAbsoluteTimeGetCurrent()
+            for (buffered, entry) in pending where Int32(bitPattern: buffered &- seq) < 0 {
+                if waitingForKey, !entry.isKey,
+                   now - entry.firstSeen >= prunedPartialLossAge
+                       || Int32(bitPattern: seq &- buffered) > partialWindow {
+                    lost += 1
+                }
+                pending.removeValue(forKey: buffered)
+            }
         }
         var deliverNow = diff == 0
         if diff > 0, isKey {
@@ -331,9 +403,12 @@ final class DCVideoReceiver {
         }
         expectedSeq = seq &+ 1
         if waitingForKey {
-            requestKeyframeThrottled()
-            guard isKey else { return }
+            guard isKey else {
+                requestKeyframeThrottled(respectInFlight: true)
+                return
+            }
             waitingForKey = false
+            kfRequestedAt = 0
         }
         stats.fed += 1
         guard let decoder = ensureDecoder(au) else { return }

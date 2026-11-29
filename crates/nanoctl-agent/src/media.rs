@@ -501,16 +501,23 @@ impl EncodeScale {
     }
 }
 
-fn viewport_scaled_rate(bitrate_kbps: u32, ceiling_kbps: u32, pixel_ratio: f64) -> (u32, u32) {
-    if pixel_ratio >= 1.0 {
-        return (bitrate_kbps, ceiling_kbps);
+fn viewport_rate_scale(pixel_ratio: f64) -> f64 {
+    if !pixel_ratio.is_finite() || pixel_ratio >= 1.0 {
+        return 1.0;
     }
     // Bitrate needs fall off more slowly than pixel count: the smaller encode has
     // less redundant area and needs more bits per output pixel to remain transparent
     // at the physical size the viewer actually renders. The 0.8 exponent was
     // measured indistinguishable from sqrt scaling at the viewport while using
     // 22-34% fewer bytes.
-    let rate_scale = pixel_ratio.powf(0.8);
+    pixel_ratio.max(0.0).powf(0.8)
+}
+
+fn viewport_scaled_rate(bitrate_kbps: u32, ceiling_kbps: u32, pixel_ratio: f64) -> (u32, u32) {
+    let rate_scale = viewport_rate_scale(pixel_ratio);
+    if rate_scale >= 1.0 {
+        return (bitrate_kbps, ceiling_kbps);
+    }
     (
         (f64::from(bitrate_kbps) * rate_scale).round().max(1.0) as u32,
         (f64::from(ceiling_kbps) * rate_scale).round().max(1.0) as u32,
@@ -3885,7 +3892,7 @@ fn spawn_video_inner(
                             fps = decision.fps;
                             pacer.set_fps(fps);
                             forced_keyframe |= scale.changed_limits(
-                                target_kbps,
+                                decision.bitrate_kbps,
                                 quality.max_width,
                                 quality.max_height,
                             );
@@ -3915,7 +3922,7 @@ fn spawn_video_inner(
                             fps = decision.fps;
                             pacer.set_fps(fps);
                             forced_keyframe |= scale.changed_limits(
-                                target_kbps,
+                                decision.bitrate_kbps,
                                 quality.max_width,
                                 quality.max_height,
                             );
@@ -3950,7 +3957,7 @@ fn spawn_video_inner(
                         fps = decision.fps;
                         pacer.set_fps(fps);
                         forced_keyframe |= scale.changed_limits(
-                            target_kbps,
+                            decision.bitrate_kbps,
                             quality.max_width,
                             quality.max_height,
                         );
@@ -4083,6 +4090,7 @@ fn spawn_video_inner(
                     .min(1.0);
                     if (viewport_scale - viewport_bitrate_scale).abs() >= 0.005 {
                         viewport_bitrate_scale = viewport_scale;
+                        controller.set_rate_scale(viewport_rate_scale(viewport_bitrate_scale));
                         let decision = controller.decision();
                         let (target_kbps, target_ceiling) = viewport_scaled_rate(
                             decision.bitrate_kbps,

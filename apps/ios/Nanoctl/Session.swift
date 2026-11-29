@@ -766,9 +766,13 @@ final class Session {
             self.onControlOpen(current)
             self.onChange?()
         }
-        delegate.onVideo = { [weak self, weak current] data in
+        delegate.onVideo = { [weak self, weak current] data, isBinary in
             guard let self, let current, self.connection === current else { return }
-            current.dcVideo?.receive(data)
+            if isBinary {
+                current.dcVideo?.receive(data)
+            } else if let text = String(data: data, encoding: .utf8) {
+                current.dcVideo?.receiveControl(text)
+            }
         }
         delegate.onVideoOpen = { [weak self, weak current] in
             guard let self, let current, self.connection === current else { return }
@@ -824,8 +828,8 @@ final class Session {
             videoConfig.isOrdered = false
             // Time-bounded retransmission repairs isolated SCTP loss for a
             // fraction of an IDR's cost; unordered delivery prevents head-of-line
-            // blocking, and expired copies would be too late for the reorder window.
-            videoConfig.maxPacketLifeTime = 80
+            // blocking, and 160ms matches the web viewer and host queue pacing.
+            videoConfig.maxPacketLifeTime = 160
             current.video = peer.dataChannel(forLabel: "nanoctl.video.v1", configuration: videoConfig)
             current.videoIdr = peer.dataChannel(forLabel: "nanoctl.video-idr.v1",
                                                 configuration: RTCDataChannelConfiguration())
@@ -1028,7 +1032,8 @@ final class Session {
         statsTask = nil
         statsTask = Task { [weak self, weak current] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let interval: Duration = current?.dcVideo != nil ? .milliseconds(250) : .seconds(1)
+                try? await Task.sleep(for: interval)
                 guard let self, let current, self.connection === current else { return }
                 await self.collectStats(current)
             }
@@ -1122,31 +1127,51 @@ final class Session {
         let status = receiver.statusSnapshot()
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
-        let (loss, transit, frames) = receiver.takeLinkStats()
-        // Receiver-measured loss is the host's only congestion signal while
-        // video rides the data channel: RTP feedback describes the thin
-        // keepalive leg, not real egress, so the rate controller adapts to
-        // these reports instead — the difference between a stream that
-        // degrades gracefully and one that collapses on a bad link.
-        _ = sendControlFree(["type": "link-stats", "loss": loss])
+        let (loss, transit, frames, lost) = receiver.takeLinkStats()
+        if let rttMs { current.lastIceRttMs = rttMs }
+        // Receiver-measured loss plus frame counts and ICE RTT are the host's
+        // congestion signals while video rides the data channel: RTP feedback
+        // describes the thin keepalive leg, not real egress, so report them at
+        // 250ms cadence while keeping the HUD and liveness checks on a 1s window.
+        var linkStats: [String: Any] = [
+            "type": "link-stats",
+            "loss": loss,
+            "lost": lost,
+            "received": frames,
+        ]
+        if let feedbackRttMs = rttMs ?? current.lastIceRttMs {
+            linkStats["rttMs"] = Int(feedbackRttMs.rounded())
+        }
+        _ = sendControlFree(linkStats)
+        current.dcHudFrames += frames
+        current.dcHudLost += lost
         let now = Date()
+        if let lastHud = current.dcStatsAt, now.timeIntervalSince(lastHud) < 0.95 {
+            return
+        }
         var bitrateKbps: Int?
+        var hudFps: Int?
         if let before = current.dcStatsAt {
             let elapsed = now.timeIntervalSince(before)
             if elapsed > 0 {
                 bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
+                hudFps = Int((Double(current.dcHudFrames) / elapsed).rounded())
             }
         }
+        let hudTotal = current.dcHudLost + current.dcHudFrames
+        let hudLoss = hudTotal > 0 ? Double(current.dcHudLost) / Double(hudTotal) : 0
         current.dcStatsAt = now
         current.dcStatsBytes = wire.bytes
+        current.dcHudFrames = 0
+        current.dcHudLost = 0
         var diagnostics = StreamDiagnostics(
             transport: "DC",
             codec: status.codec?.rawValue ?? codec,
-            fps: frames,
+            fps: hudFps,
             bitrateKbps: bitrateKbps,
-            rttMs: rttMs,
+            rttMs: rttMs ?? current.lastIceRttMs,
             path: path,
-            lossPercent: loss * 100,
+            lossPercent: hudLoss * 100,
             decoder: "VideoToolbox",
             dropped: status.dropped
         )
@@ -1156,10 +1181,10 @@ final class Session {
         // Loss/gap visibility is what distinguishes a congested or relayed
         // transport from decoder trouble in the field; log it once a second
         // only when there is something to say.
-        if loss > 0.01 || wire.gaps != lastLoggedGaps || wire.kfRequests != lastLoggedKf {
+        if hudLoss > 0.01 || wire.gaps != lastLoggedGaps || wire.kfRequests != lastLoggedKf {
             lastLoggedGaps = wire.gaps
             lastLoggedKf = wire.kfRequests
-            sessionLog.info("dc link: loss \(String(format: "%.1f", loss * 100))% gaps \(wire.gaps) kf \(wire.kfRequests) fed \(wire.fed) decoded \(status.decoded) transit \(String(format: "%.0f", transit))ms")
+            sessionLog.info("dc link: loss \(String(format: "%.1f", hudLoss * 100))% gaps \(wire.gaps) kf \(wire.kfRequests) fed \(wire.fed) decoded \(status.decoded) transit \(String(format: "%.0f", transit))ms")
         }
 
         // Moonlight-style liveness supervision: never trust an open channel as
@@ -1298,6 +1323,9 @@ private final class Connection {
     var rtpStatsLost = 0
     var dcStatsAt: Date?
     var dcStatsBytes = 0
+    var dcHudFrames = 0
+    var dcHudLost = 0
+    var lastIceRttMs: Double?
     var videoSilentSeconds = 0
     var decoderStallSeconds = 0
     var statePoll: Task<Void, Never>?
@@ -1313,7 +1341,7 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onState: ((RTCPeerConnectionState) -> Void)?
     var onIceState: ((RTCIceConnectionState) -> Void)?
     var onControl: (() -> Void)?
-    var onVideo: ((Data) -> Void)?
+    var onVideo: ((Data, Bool) -> Void)?
     var onVideoOpen: (() -> Void)?
     var onClipboard: ((Data) -> Void)?
     var onChannelClose: ((RTCDataChannel) -> Void)?
@@ -1373,7 +1401,7 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         let data = buffer.data
         switch channel.label {
         case "nanoctl.video.v1", "nanoctl.video-idr.v1":
-            onVideo?(data)
+            onVideo?(data, buffer.isBinary)
         case "nanoctl.clipboard.v1":
             DispatchQueue.main.async { [weak self] in self?.onClipboard?(data) }
         default:

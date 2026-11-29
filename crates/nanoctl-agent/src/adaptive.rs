@@ -163,6 +163,7 @@ pub struct RateController {
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
     send_kbps: Option<f64>,
+    rate_scale: f64,
     direct_video_feedback: bool,
     app_limited: bool,
     active_since: Option<Instant>,
@@ -199,6 +200,7 @@ impl RateController {
             low_fps_since: None,
             last_local_backpressure_cut: None,
             send_kbps: None,
+            rate_scale: 1.0,
             direct_video_feedback: false,
             app_limited: false,
             active_since: None,
@@ -247,6 +249,39 @@ impl RateController {
             self.active_since.get_or_insert(at);
         }
         self.app_limited = app_limited;
+    }
+
+    /// Records the viewport bitrate scale currently applied to the encoder so
+    /// sender-utilization checks compare wire egress against the encoder's
+    /// actual target instead of the unscaled controller rate.
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
+    pub fn set_rate_scale(&mut self, scale: f64) {
+        self.rate_scale = if scale.is_finite() {
+            scale.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Minimum controller rate required before sender-shortfall gating may hold
+    /// probing. Below this rate the controller itself is restricting resolution
+    /// (`EncodeScale` < 1800 kbps) or frame rate (tier hysteresis below
+    /// `max_fps`), which reduces encoder output and would otherwise deadlock
+    /// recovery after a transient cut.
+    fn quality_recovery_floor(&self) -> f64 {
+        let ceiling = f64::from(self.ceiling);
+        let base = 2_000.0_f64.min(ceiling);
+        if self.fps >= self.max_fps {
+            return base;
+        }
+        let fps_floor = if self.fps < self.max_fps.min(30) {
+            700.0 * 1.2 + 1.0
+        } else if self.fps < self.max_fps.min(60) {
+            2_000.0 * 1.2 + 1.0
+        } else {
+            5_000.0 * 1.2 + 1.0
+        };
+        base.max(fps_floor).min(ceiling)
     }
 
     fn tier(rate: f64, max_fps: u16) -> u16 {
@@ -367,10 +402,11 @@ impl RateController {
             && raw_trend.is_some_and(|slope| slope > 0.015)
             && previous.is_some_and(|(_, signal)| signal.trend.is_some_and(|slope| slope > 0.015));
         let queue_limit = (baseline / 4).max(Duration::from_millis(30));
+        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
         let sending_at_target = self.reported.bitrate_kbps >= MIN_BITRATE_KBPS * 2
             && self
                 .send_kbps
-                .is_none_or(|sent| sent >= f64::from(self.reported.bitrate_kbps) * 0.85);
+                .is_none_or(|sent| sent >= effective_target * 0.85);
         let congested = if sending_at_target {
             rtt.saturating_sub(baseline) > queue_limit
         } else {
@@ -407,9 +443,6 @@ impl RateController {
             .last_sample
             .map_or(0.0, |last| sample.at.duration_since(last).as_secs_f64());
         self.last_sample = Some(sample.at);
-        if sample.unrecovered_video_loss {
-            self.direct_video_feedback = true;
-        }
         let new_remb = sample
             .remb_kbps
             .filter(|remb| Some(*remb) != self.last_remb);
@@ -419,6 +452,10 @@ impl RateController {
         let fresh_report = sample
             .receiver_report_at
             .is_some_and(|at| previous_report.is_none_or(|last| at > last));
+        if fresh_report {
+            self.direct_video_feedback = sample.unrecovered_video_loss;
+        }
+        let empty_video_window = sample.unrecovered_video_loss && sample.loss_evidence == Some(0);
         // RTP loss is often repairable and noisy at low rates. Direct-video loss
         // is different: the viewer counts it only after bounded retransmission
         // failed, and one missing reference frame already forces an IDR. Treat
@@ -429,7 +466,7 @@ impl RateController {
         } else {
             0.1
         };
-        if fresh_report {
+        if fresh_report && !empty_video_window {
             self.last_loss_report = sample.receiver_report_at;
             self.high_loss_reports = if loss > loss_threshold && !self.app_limited {
                 self.high_loss_reports.saturating_add(1)
@@ -438,14 +475,16 @@ impl RateController {
             };
         }
         let sustained_loss = self.high_loss_reports >= 2;
-        // A fraction derived from one or two arrivals is too noisy to trigger
-        // an immediate severe cut; persistent loss still accumulates normally.
+        // Require known frame counts for a single-report severe cut; legacy
+        // loss-only reports and tiny windows still cut through sustained loss.
         let enough_video_evidence =
-            !sample.unrecovered_video_loss || sample.loss_evidence.is_none_or(|total| total >= 10);
+            !sample.unrecovered_video_loss || sample.loss_evidence.is_some_and(|total| total >= 10);
         let severe_unrecovered =
             sample.unrecovered_video_loss && loss >= 0.1 && enough_video_evidence;
-        let loss_cut =
-            fresh_report && loss > loss_threshold && (sustained_loss || severe_unrecovered);
+        let loss_cut = fresh_report
+            && !empty_video_window
+            && loss > loss_threshold
+            && (sustained_loss || severe_unrecovered);
         let previous_rate = self.rate;
         let delay = self.delay_signal(sample, fresh_report);
         let delay_congested = delay.congested;
@@ -463,9 +502,15 @@ impl RateController {
         if delay_cut {
             self.last_delay_cut = Some(sample.at);
         }
-        if loss < 0.02 && !delay_congested && delay.rtt.is_some() && !self.app_limited {
+        // On RTP, require a measured RTT before declaring the link clean for
+        // fast probes. On direct-video feedback, older viewers may omit RTT;
+        // still allow non-empty lossless reports to advance clean recovery with
+        // the conservative no-RTT probe gain so congestion memory can clear.
+        let clean_feedback =
+            delay.rtt.is_some() || (sample.unrecovered_video_loss && !empty_video_window);
+        if loss < 0.02 && !delay_congested && clean_feedback && !self.app_limited {
             self.clean_since.get_or_insert(sample.at);
-        } else {
+        } else if !empty_video_window {
             self.clean_since = None;
         }
         if self.app_limited {
@@ -488,7 +533,7 @@ impl RateController {
             } else {
                 1.0 - 0.5 * loss
             };
-        } else if loss < 0.02 && !delay_congested {
+        } else if !empty_video_window && loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
                     let gain = if delay
@@ -533,17 +578,21 @@ impl RateController {
         if delay_cut {
             self.rate *= 0.85;
         }
-        // Never probe into a target the encoder is not even approaching. Content
-        // that cannot use the current budget proves nothing about spare network
-        // capacity; without this guard a low-bitrate desktop can still walk the
-        // target into tens of Mbps and the first complex burst congests the link.
+        // Never probe far above a target the encoder is not approaching once
+        // full resolution and frame rate have been restored. Below that floor,
+        // downscaling/fps caps themselves lower egress and would otherwise
+        // deadlock recovery after a transient cut.
+        let effective_previous = previous_rate * self.rate_scale;
         if self.rate > previous_rate
             && self.direct_video_feedback
             && self
                 .send_kbps
-                .is_some_and(|sent| sent < previous_rate * 0.5)
+                .is_some_and(|sent| sent < effective_previous * 0.5)
         {
-            self.rate = previous_rate;
+            let cap = previous_rate.max(self.quality_recovery_floor());
+            if self.rate > cap {
+                self.rate = cap;
+            }
         }
         let floor_probe = self.rate <= f64::from(MIN_BITRATE_KBPS * 2) && loss == 0.0;
         let remb_corroborated =
@@ -796,8 +845,122 @@ mod tests {
         let mut controller = RateController::new(8_000, 60);
         let mut input = sample(now, 0.12);
         input.unrecovered_video_loss = true;
+        input.loss_evidence = Some(20);
         let decision = controller.observe(input).unwrap();
         assert!(decision.bitrate_kbps < 1_650, "{decision:?}");
+    }
+
+    #[test]
+    fn missing_or_sparse_evidence_requires_sustained_loss_before_cutting() {
+        let now = Instant::now();
+        for evidence in [None, Some(4)] {
+            let mut controller = RateController::new(8_000, 60);
+            let mut first = sample(now, 0.25);
+            first.unrecovered_video_loss = true;
+            first.loss_evidence = evidence;
+            assert!(
+                controller.observe(first).is_none(),
+                "single sparse/uncounted report must not cut immediately: evidence={evidence:?}"
+            );
+            assert_eq!(controller.decision().bitrate_kbps, 2_000);
+
+            let mut second = sample(now + Duration::from_secs(1), 0.25);
+            second.unrecovered_video_loss = true;
+            second.loss_evidence = evidence;
+            let decision = controller.observe(second).unwrap();
+            assert!(
+                decision.bitrate_kbps < 1_600,
+                "sustained loss must still cut: evidence={evidence:?} {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_egress_after_transient_loss_recovers_resolution_and_fps() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 120);
+        // Transient congestion drives bitrate below the 1500 kbps resolution
+        // threshold and sustains it long enough to drop fps to 30.
+        for offset in 0..=2 {
+            let at = now + Duration::from_secs(offset);
+            controller.update_sender(120.0, false, at);
+            let mut loss = sample(at, 0.25);
+            loss.unrecovered_video_loss = true;
+            loss.loss_evidence = Some(20);
+            loss.rtt = Some(Duration::from_millis(9));
+            controller.observe(loss);
+        }
+        assert!(controller.decision().bitrate_kbps < 1_500);
+        assert_eq!(controller.decision().fps, 30);
+
+        // Clean feedback with low egress (typical of downscaled 960x540 @ 30fps
+        // content) must still recover full resolution (>= 1800 kbps) and full fps.
+        for second in 3..=12 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(120.0, false, at);
+            let mut clean = sample(at, 0.0);
+            clean.unrecovered_video_loss = true;
+            clean.loss_evidence = Some(30);
+            clean.rtt = Some(Duration::from_millis(9));
+            controller.observe(clean);
+        }
+        let recovered = controller.decision();
+        assert!(
+            recovered.bitrate_kbps >= 6_000,
+            "expected recovery past full-res and 120fps thresholds, got {recovered:?}"
+        );
+        assert_eq!(recovered.fps, 120);
+    }
+
+    #[test]
+    fn legacy_direct_video_feedback_without_rtt_still_recovers_after_loss() {
+        let now = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        for offset in 0..=2 {
+            let at = now + Duration::from_secs(offset);
+            controller.update_sender(120.0, false, at);
+            let mut loss = sample(at, 0.25);
+            loss.unrecovered_video_loss = true;
+            controller.observe(loss);
+        }
+        assert!(controller.decision().bitrate_kbps < 1_500);
+
+        for second in 3..=25 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(120.0, false, at);
+            let mut clean = sample(at, 0.0);
+            clean.unrecovered_video_loss = true;
+            controller.observe(clean);
+        }
+        let recovered = controller.decision();
+        assert!(
+            recovered.bitrate_kbps >= 2_400,
+            "legacy loss-only feedback must recover full res and 60fps, got {recovered:?}"
+        );
+        assert_eq!(recovered.fps, 60);
+    }
+
+    #[test]
+    fn viewport_scaled_sender_utilization_does_not_block_probing() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        controller.set_rate_scale(0.33);
+        // At 2000 kbps * 0.33 = 660 kbps applied encoder target, 600 kbps actual
+        // egress is ~91% utilization and must allow probing above 2000 kbps.
+        for second in 0..=6 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(600.0, false, at);
+            let mut clean = sample(at, 0.0);
+            clean.unrecovered_video_loss = true;
+            clean.loss_evidence = Some(60);
+            clean.rtt = Some(Duration::from_millis(9));
+            controller.observe(clean);
+        }
+        assert!(
+            controller.decision().bitrate_kbps > 2_000,
+            "viewport-scaled utilization should probe up: {:?}",
+            controller.decision()
+        );
     }
 
     #[test]
