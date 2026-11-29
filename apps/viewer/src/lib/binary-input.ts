@@ -1,4 +1,8 @@
-import type { ControlMessage } from "@nanoctl/protocol";
+import {
+  encodeGamepadExtendedInput,
+  type ControlMessage,
+  type GamepadExtendedInput,
+} from "@nanoctl/protocol";
 
 const POINTER_MOVE = 1;
 const GAMEPAD = 2;
@@ -121,7 +125,17 @@ function encodeGamepadState(payload: GamepadStateInput): ArrayBuffer | null {
  * message boundaries, so the kind byte is the only framing overhead; all
  * integer and floating-point fields are little-endian.
  */
-export function encodeBinaryInput(payload: ControlMessage | GamepadStateInput): ArrayBuffer | null {
+export function encodeBinaryInput(
+  payload: ControlMessage | GamepadStateInput | GamepadExtendedInput,
+): ArrayBuffer | null {
+  if (
+    payload.type === "gamepad-arrival" ||
+    payload.type === "gamepad-touch" ||
+    payload.type === "gamepad-motion" ||
+    payload.type === "gamepad-battery"
+  ) {
+    return encodeGamepadExtendedInput(payload);
+  }
   if (payload.type === "pointer" && payload.action === "move") {
     const deltaX = payload.deltaX ?? 0;
     const deltaY = payload.deltaY ?? 0;

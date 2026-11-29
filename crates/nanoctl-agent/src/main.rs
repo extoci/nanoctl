@@ -14,6 +14,9 @@ mod diagnostics;
 #[cfg(feature = "media")]
 mod gamepad;
 #[cfg(feature = "media")]
+#[allow(dead_code)]
+mod gamepad_wire;
+#[cfg(feature = "media")]
 mod input;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;

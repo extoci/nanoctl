@@ -188,9 +188,9 @@ and omitted slots keep their current host state. Each sparse slot entry remains 
 rather than delta-encoded: zero-valued buttons, triggers, and axes are omitted behind the
 field mask, so any received entry completely repairs that slot even after earlier packet
 loss. Empty detach snapshots also use the reliable control channel because they are one-shot
-control transitions rather than repeatable state. The host keeps the latest pointer move and
-latest gamepad snapshot in separate slots, so a per-frame snapshot never replaces the
-pointer move sent in the same frame.
+control transitions rather than repeatable state. The host coalesces pointer motion and
+queues gamepad snapshots in a separate bounded lane. A full queue applies backpressure
+so a release cannot be discarded behind older pressed states.
 
 Slots are 0–3, buttons use XInput flags, triggers are unsigned 8-bit values, and axes are
 signed 16-bit values with positive Y up. The host presents slots with DualShock flags as
@@ -201,3 +201,29 @@ snapshots at least every 2 s; after 750 ms without a report the host neutralizes
 pads. Sparse snapshots received before any full baseline are ignored without consuming their
 sequence, so a delayed reliable baseline can still reset the stream. Channel or session
 teardown unplugs all pads.
+
+Extended gamepad wire v3 messages use kinds `15`–`18` viewer-to-host. All integer fields are little-endian.
+Kind `15` is arrival/capabilities (6 bytes): kind, slot u8 (0–3), controller kind u8 (`0` generic,
+`1` Xbox 360, `2` DualShock 4, `3` DualSense, `4` Nintendo), requested emulation u8 (`0` auto,
+`1` Xbox 360, `2` DualShock 4), then capability bitmask u16. Capability bits are `0x0001` rumble,
+`0x0002` trigger rumble, `0x0004` touchpad, `0x0008` gyro, `0x0010` accelerometer, `0x0020` RGB LED,
+`0x0040` battery, and `0x0080` adaptive triggers; unknown bits are reserved and ignored by receivers.
+Kind `16` is touch (8 bytes): kind, slot, pointer u8 (0–1), event u8 (`0` down, `1` move, `2` up),
+then normalized unsigned u16 `x` and `y`. Kind `17` is motion (19 bytes): kind, slot, sensor u8
+(`0` gyro radians/s, `1` accelerometer g), timestamp microseconds u32, then IEEE-754 f32 `x`, `y`,
+and `z`. Kind `18` is battery (4 bytes): kind, slot, state u8 (`0` unknown, `1` discharging,
+`2` charging, `3` full, `4` wired), and percent u8 (0–100 or 255 for unknown).
+
+Arrival, battery, and all touch events are reliable ordered control-channel messages; keeping touch
+moves on that lane prevents a delayed move from overtaking its release. High-rate motion samples ride
+the unordered bounded-retransmit gamepad channel and may be coalesced to the latest sample per
+sensor. Existing kind-2/11/12 clients remain valid unchanged; extended messages supplement
+rather than replace those snapshots, and hosts ignore extended state for slots/capabilities that were
+not advertised by arrival.
+
+Kind `19` is host-to-viewer feedback on the reliable control channel: kind, feedback tag u8, slot u8,
+payload length u8, then at most 64 payload bytes. Tags are `1` rumble — low-frequency u16,
+high-frequency u16, duration milliseconds u16 (`0` means continuous until another rumble update); `2` trigger rumble — left u16 and right u16; `3` LED —
+red, green, blue u8; `4` sensor rate — sensor u8 and rate Hz u16; `5` adaptive triggers — opaque
+1–22 byte payload. Tags `6`–`255` are reserved for forward-compatible feedback and must be preserved
+as unknown tag/slot/payload rather than reinterpreted. Feedback for a disconnected slot is ignored.

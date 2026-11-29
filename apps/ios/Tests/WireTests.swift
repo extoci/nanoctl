@@ -1,4 +1,5 @@
 import CoreVideo
+import Foundation
 import WebRTC
 import XCTest
 @testable import Nanoctl
@@ -231,4 +232,82 @@ final class WireTests: XCTestCase {
         ]))
         XCTAssertEqual(message.sparseBinary(sequence: 3).map { Data($0.prefix(3)) }, Data([12, 3, 5]))
     }
+    func testExtendedGamepadGoldenVectors() throws {
+        func data(_ hex: String) -> Data {
+            var out = Data()
+            var index = hex.startIndex
+            while index < hex.endIndex {
+                let next = hex.index(index, offsetBy: 2)
+                out.append(UInt8(hex[index..<next], radix: 16)!)
+                index = next
+            }
+            return out
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let vectorsData = try Data(contentsOf: root.appendingPathComponent("packages/protocol/test/gamepad-extended-vectors.json"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: vectorsData) as? [String: Any])
+        let inputs = try XCTUnwrap(json["inputs"] as? [String: [String: Any]])
+        XCTAssertEqual(inputs["arrival"]?["hex"] as? String, "0f0103027d00")
+        XCTAssertEqual(inputs["touch"]?["hex"] as? String, "10020101008000c0")
+        XCTAssertEqual(inputs["motion"]?["hex"] as? String, "11030040420f000000c03f000020c00000803e")
+        XCTAssertEqual(inputs["battery"]?["hex"] as? String, "12000252")
+
+        let arrival = GamepadExtendedInput.arrival(slot: 1, controllerKind: .dualSense, emulation: .dualShock4, capabilities: 125)
+        XCTAssertEqual(GamepadExtendedWire.encodeInput(arrival), data("0f0103027d00"))
+        XCTAssertEqual(GamepadExtendedWire.decodeInput(data("0f0103027d00")), arrival)
+        let touch = GamepadExtendedInput.touch(slot: 2, pointer: 1, event: .move, x: 32768, y: 49152)
+        XCTAssertEqual(GamepadExtendedWire.encodeInput(touch), data("10020101008000c0"))
+        XCTAssertEqual(GamepadExtendedWire.decodeInput(data("10020101008000c0")), touch)
+        let motion = GamepadExtendedInput.motion(slot: 3, sensor: .gyro, timestampUs: 1_000_000, x: 1.5, y: -2.5, z: 0.25)
+        XCTAssertEqual(GamepadExtendedWire.encodeInput(motion), data("11030040420f000000c03f000020c00000803e"))
+        XCTAssertEqual(GamepadExtendedWire.decodeInput(data("11030040420f000000c03f000020c00000803e")), motion)
+        let battery = GamepadExtendedInput.battery(slot: 0, state: .charging, percent: 82)
+        XCTAssertEqual(GamepadExtendedWire.encodeInput(battery), data("12000252"))
+        XCTAssertEqual(GamepadExtendedWire.decodeInput(data("12000252")), battery)
+    }
+
+    func testExtendedGamepadFeedbackGoldenVectors() throws {
+        func data(_ hex: String) -> Data {
+            var out = Data()
+            var index = hex.startIndex
+            while index < hex.endIndex {
+                let next = hex.index(index, offsetBy: 2)
+                out.append(UInt8(hex[index..<next], radix: 16)!)
+                index = next
+            }
+            return out
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let vectorsData = try Data(contentsOf: root.appendingPathComponent("packages/protocol/test/gamepad-extended-vectors.json"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: vectorsData) as? [String: Any])
+        let feedback = try XCTUnwrap(json["feedback"] as? [String: [String: Any]])
+        XCTAssertEqual(feedback["rumble"]?["hex"] as? String, "130102061027204efa00")
+        XCTAssertEqual(feedback["triggerRumble"]?["hex"] as? String, "1302010434127856")
+        XCTAssertEqual(feedback["led"]?["hex"] as? String, "13030003ff8000")
+        XCTAssertEqual(feedback["sensorRate"]?["hex"] as? String, "13040303007800")
+        XCTAssertEqual(feedback["adaptiveTriggers"]?["hex"] as? String, "1305020401102030")
+        XCTAssertEqual(feedback["unknown"]?["hex"] as? String, "13630102aabb")
+
+        let rumble = GamepadFeedbackMessage.rumble(slot: 2, lowFrequency: 10_000, highFrequency: 20_000, durationMs: 250)
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(rumble), data("130102061027204efa00"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("130102061027204efa00")), rumble)
+        let trigger = GamepadFeedbackMessage.triggerRumble(slot: 1, left: 4_660, right: 22_136)
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(trigger), data("1302010434127856"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("1302010434127856")), trigger)
+        let led = GamepadFeedbackMessage.led(slot: 0, red: 255, green: 128, blue: 0)
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(led), data("13030003ff8000"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("13030003ff8000")), led)
+        let sensor = GamepadFeedbackMessage.sensorRate(slot: 3, sensor: .gyro, rateHz: 120)
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(sensor), data("13040303007800"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("13040303007800")), sensor)
+        let adaptive = GamepadFeedbackMessage.adaptiveTriggers(slot: 2, payload: data("01102030"))
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(adaptive), data("1305020401102030"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("1305020401102030")), adaptive)
+        let unknown = GamepadFeedbackMessage.unknown(tag: 99, slot: 1, payload: data("aabb"))
+        XCTAssertEqual(GamepadExtendedWire.encodeFeedback(unknown), data("13630102aabb"))
+        XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("13630102aabb")), unknown)
+    }
+
 }
