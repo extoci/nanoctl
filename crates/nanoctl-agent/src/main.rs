@@ -50,6 +50,8 @@ mod terminal;
 mod tls;
 mod update;
 #[cfg(all(feature = "media", target_os = "windows"))]
+mod vigem_ds4;
+#[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_encoder;
 
 use std::fs::OpenOptions;
