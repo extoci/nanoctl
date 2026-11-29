@@ -8,7 +8,7 @@ const RTT_FILTER_WINDOW: Duration = Duration::from_millis(1_500);
 const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
-const SLOW_PROBE_GAIN: f64 = 1.08;
+const SLOW_PROBE_GAIN: f64 = 1.085;
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -848,7 +848,7 @@ mod tests {
         let decision = controller
             .observe(sample(now + Duration::from_secs(2), 0.0))
             .unwrap();
-        assert_eq!(decision.bitrate_kbps, 2_332);
+        assert_eq!(decision.bitrate_kbps, 2_354);
         let mut single = RateController::new(8_000, 60);
         single.observe(sample(now, 0.0));
         single.observe(sample(now + Duration::from_secs(2), 0.0));
@@ -978,7 +978,7 @@ mod tests {
             input.rtt = Some(Duration::from_millis(1));
             controller.observe(input);
         }
-        assert_eq!(controller.decision().bitrate_kbps, 11_696);
+        assert_eq!(controller.decision().bitrate_kbps, 11_662);
     }
 
     #[test]
