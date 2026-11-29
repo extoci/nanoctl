@@ -97,6 +97,11 @@ webrtc = { version = "0.17.1", optional = true }
 xcap = { version = "0.9.7", features = ["wgc"], optional = true }
 x509-parser = "0.16"
 yuv = "0.8.21"
+fast_image_resize = { version = "6.2", default-features = false, features = [
+  "std",
+  "only_u8x4",
+], optional = true }
+
 
 [target.'cfg(target_os = "linux")'.dependencies]
 xcb = { version = "1.7", features = ["damage", "randr"], optional = true }
@@ -150,10 +155,6 @@ videotoolbox = { version = "0.18.1", default-features = false, features = [
 libloading = { version = "0.8", optional = true }
 anstyle-query = "1.1.5"
 cpal = { version = "0.16", optional = true }
-fast_image_resize = { version = "6.2", default-features = false, features = [
-  "std",
-  "only_u8x4",
-], optional = true }
 vigem-client = { version = "0.1.4", features = [
   "unstable_ds4",
   "unstable_xtarget_notification",

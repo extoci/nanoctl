@@ -1,8 +1,11 @@
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
+#[cfg(test)]
 use xcap::image::RgbaImage;
 
 #[derive(Default)]
@@ -11,14 +14,15 @@ pub(super) struct RgbaResizer {
 }
 
 impl RgbaResizer {
-    pub(super) fn resize(
+    pub(super) fn resize_into(
         &mut self,
         pixels: &[u8],
         width: u32,
         height: u32,
         target_width: u32,
         target_height: u32,
-    ) -> Result<RgbaImage> {
+        output_pixels: &mut Vec<u8>,
+    ) -> Result<()> {
         ensure!(
             width > 0 && height > 0 && target_width > 0 && target_height > 0,
             "resize dimensions must be non-zero"
@@ -31,7 +35,16 @@ impl RgbaResizer {
             "resize pixels do not match RGBA dimensions"
         );
         let source = ImageRef::new(width, height, pixels, PixelType::U8x4)?;
-        let mut output = Image::new(target_width, target_height, PixelType::U8x4);
+        let output_len = target_width as usize * target_height as usize * 4;
+        if output_pixels.len() != output_len {
+            output_pixels.resize(output_len, 0);
+        }
+        let mut output = Image::from_slice_u8(
+            target_width,
+            target_height,
+            output_pixels.as_mut_slice(),
+            PixelType::U8x4,
+        )?;
         self.resizer.resize(
             &source,
             &mut output,
@@ -39,7 +52,28 @@ impl RgbaResizer {
                 .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
                 .use_alpha(false),
         )?;
-        RgbaImage::from_raw(target_width, target_height, output.into_vec())
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn resize(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<RgbaImage> {
+        let mut output = Vec::new();
+        self.resize_into(
+            pixels,
+            width,
+            height,
+            target_width,
+            target_height,
+            &mut output,
+        )?;
+        xcap::image::RgbaImage::from_raw(target_width, target_height, output)
             .context("resizer returned invalid RGBA pixels")
     }
 }
@@ -65,6 +99,87 @@ mod tests {
                 assert!(actual.abs_diff(*expected) <= 2, "{actual} != {expected}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release media::resize::tests::resize_benchmark -- --ignored --nocapture"]
+    fn resize_benchmark() {
+        let (width, height, target_width, target_height) = (1600_u32, 1200_u32, 1280_u32, 720_u32);
+        let source = xcap::image::RgbaImage::from_fn(width, height, |x, y| {
+            xcap::image::Rgba([
+                (x % 251) as u8,
+                (y % 241) as u8,
+                ((x * 3 + y * 7) % 239) as u8,
+                255,
+            ])
+        });
+        let iterations = 20;
+        let reference_started = std::time::Instant::now();
+        let mut reference = None;
+        for _ in 0..iterations {
+            reference = Some(imageops::resize(
+                &source,
+                target_width,
+                target_height,
+                imageops::FilterType::Triangle,
+            ));
+        }
+        let reference_elapsed = reference_started.elapsed();
+        let reference = reference.unwrap();
+
+        let mut resizer = RgbaResizer::default();
+        let mut scratch = Vec::new();
+        let fast_started = std::time::Instant::now();
+        for _ in 0..iterations {
+            resizer
+                .resize_into(
+                    source.as_raw(),
+                    width,
+                    height,
+                    target_width,
+                    target_height,
+                    &mut scratch,
+                )
+                .unwrap();
+        }
+        let fast_elapsed = fast_started.elapsed();
+        let max_diff = scratch
+            .iter()
+            .zip(reference.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or_default();
+        let different = scratch
+            .iter()
+            .zip(reference.as_raw())
+            .filter(|(a, b)| a != b)
+            .count();
+        let mse = scratch
+            .iter()
+            .zip(reference.as_raw())
+            .map(|(a, b)| {
+                let diff = f64::from(a.abs_diff(*b));
+                diff * diff
+            })
+            .sum::<f64>()
+            / scratch.len() as f64;
+        let psnr = if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0_f64 * 255.0 / mse).log10()
+        };
+        assert!(max_diff <= 1);
+        assert!(psnr > 50.0);
+        eprintln!(
+            "resize output bytes: different={different}/{} max_diff={max_diff} psnr={psnr:.2}dB",
+            scratch.len()
+        );
+        eprintln!(
+            "1600x1200 -> 1280x720 RGBA resize: imageops {:.3}ms/frame, fast_image_resize reusable-output {:.3}ms/frame ({:.1}x faster)",
+            reference_elapsed.as_secs_f64() * 1e3 / iterations as f64,
+            fast_elapsed.as_secs_f64() * 1e3 / iterations as f64,
+            reference_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64(),
+        );
     }
 
     #[test]

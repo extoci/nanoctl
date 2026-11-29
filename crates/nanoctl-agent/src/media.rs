@@ -55,7 +55,6 @@ use crate::codec::{VideoCodec, is_keyframe};
 use crate::config::QualityConfig;
 use crate::config::{EncoderPreference, LatencyMode};
 
-#[cfg(target_os = "windows")]
 #[path = "media_resize.rs"]
 mod resize;
 
@@ -1043,8 +1042,8 @@ pub struct CaptureEncoder {
     encoder: EncoderBackend,
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
-    #[cfg(target_os = "windows")]
     resizer: resize::RgbaResizer,
+    resize_scratch: Vec<u8>,
 }
 
 enum CaptureRecorder {
@@ -1696,8 +1695,8 @@ impl CaptureEncoder {
             display_id,
             encoder,
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: resize::RgbaResizer::default(),
+            resize_scratch: Vec::new(),
         })
     }
 
@@ -1737,8 +1736,8 @@ impl CaptureEncoder {
             display_id: "injected".to_owned(),
             encoder,
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: resize::RgbaResizer::default(),
+            resize_scratch: Vec::new(),
         })
     }
 
@@ -1861,35 +1860,21 @@ impl CaptureEncoder {
         let (source_width, source_height) = source.dimensions();
         let (target_width, target_height) =
             fit_dimensions(source_width, source_height, max_width, max_height);
-        let resized;
         let image = if target_width == source_width && target_height == source_height {
             source
         } else {
-            resized = {
-                #[cfg(target_os = "windows")]
-                {
-                    self.resizer.resize(
-                        source.as_raw(),
-                        source_width,
-                        source_height,
-                        target_width,
-                        target_height,
-                    )?
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    xcap::image::imageops::resize(
-                        &source,
-                        target_width,
-                        target_height,
-                        xcap::image::imageops::FilterType::Triangle,
-                    )
-                }
-            };
+            self.resizer.resize_into(
+                source.as_raw(),
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+                &mut self.resize_scratch,
+            )?;
             xcap::image::ImageBuffer::from_raw(
                 target_width,
                 target_height,
-                resized.as_raw().as_slice(),
+                self.resize_scratch.as_slice(),
             )
             .context("resized capture returned an invalid RGBA frame")?
         };
@@ -5550,8 +5535,8 @@ mod tests {
             )
             .unwrap(),
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: super::resize::RgbaResizer::default(),
+            resize_scratch: Vec::new(),
         };
         let mut captured = super::CapturedFrame {
             frame: xcap::Frame::new(64, 64, vec![128; 64 * 64 * 4]),
