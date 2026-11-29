@@ -1542,16 +1542,30 @@ describe("webcodecs video gating and teardown", () => {
           data: message(seq, key, part, parts),
         } as MessageEvent);
 
-      // Deliver initial IDR, then leave a partial delta (seq 1) in `pending`
-      // and recover past it with IDR seq 20.
+      // Deliver initial IDR, then drop seq 1 to enter recovery while leaving
+      // an incomplete partial delta (seq 10, within the 16-frame window) in
+      // `pending` long enough to prove fragment loss before IDR seq 20 supersedes it.
       receive(0, true);
-      receive(1, false, 0, 2);
+      idrChannel.sent = [];
+      for (let seq = 2; seq <= 19; seq += 1) {
+        if (seq === 10) {
+          receive(seq, false, 0, 2);
+        } else {
+          receive(seq);
+        }
+      }
+      expect(idrChannel.sent).toEqual(["KF"]);
+      now += 150;
       receive(20, true);
       idrChannel.sent = [];
 
-      // A late trailing fragment of seq 1 arrives after recovery, followed by
+      // Pruning the stalled partial delta (seq 10) must still report it to
+      // congestion control (seq 1 + seq 10 lost) without firing a follow-up KF.
+      expect(handle.stats().packetsLost).toBe(2);
+
+      // A late trailing fragment of seq 10 arrives after recovery, followed by
       // normal post-recovery deltas and expiry ticks past DC_REORDER_AGE_MS.
-      receive(1, false, 1, 2);
+      receive(10, false, 1, 2);
       now += 500;
       for (const callback of intervals) callback();
       receive(21);

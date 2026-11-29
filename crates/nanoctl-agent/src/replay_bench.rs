@@ -82,6 +82,7 @@ const DC_FLAG_HEARTBEAT: u8 = 8;
 const DC_REORDER_WINDOW: usize = 16;
 const DC_PARTIAL_REORDER_WINDOW: i32 = 16;
 const DC_REORDER_AGE_MS: u128 = 400;
+const DC_PRUNED_PARTIAL_LOSS_AGE_MS: u128 = 120;
 const DC_KEYFRAME_REORDER_AGE_MS: u128 = 10_000;
 const DC_KF_COOLDOWN_MS: u128 = 250;
 
@@ -1197,8 +1198,23 @@ impl DcVideoReceiver {
             deliver_now = true;
             self.reordered
                 .retain(|&buffered, _| (buffered.wrapping_sub(seq) as i32) >= 0);
-            self.pending
-                .retain(|&buffered, _| (buffered.wrapping_sub(seq) as i32) >= 0);
+            let waiting = self.waiting_for_key;
+            let mut pruned_lost = 0u64;
+            self.pending.retain(|&buffered, entry| {
+                if (buffered.wrapping_sub(seq) as i32) >= 0 {
+                    return true;
+                }
+                if waiting
+                    && !entry.is_key
+                    && (now.saturating_duration_since(entry.first_seen).as_millis()
+                        >= DC_PRUNED_PARTIAL_LOSS_AGE_MS
+                        || (seq.wrapping_sub(buffered) as i32) > DC_PARTIAL_REORDER_WINDOW)
+                {
+                    pruned_lost += 1;
+                }
+                false
+            });
+            self.dc_lost_window += pruned_lost;
         } else if diff > 0 {
             self.reordered.insert(
                 seq,

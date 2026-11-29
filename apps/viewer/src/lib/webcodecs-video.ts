@@ -82,6 +82,10 @@ const DC_PARTIAL_REORDER_WINDOW = 16;
 // adaptation lowers the frame rate. Beyond this age a missing frame is loss
 // for interactive purposes even if fewer than sixteen newer frames arrived.
 const DC_REORDER_AGE_MS = 400;
+// Partial deltas superseded by a recovery IDR are pruned so they cannot fire a
+// delayed false gap. If a partial delta has already sat incomplete past ordinary
+// reorder jitter, count it as real network loss so congestion control sees it.
+const DC_PRUNED_PARTIAL_LOSS_AGE_MS = 120;
 // Reliable IDR reassembly can legitimately take seconds on a constrained
 // link. Keep a much longer bound only as memory/stall protection.
 const DC_KEYFRAME_REORDER_AGE_MS = 10_000;
@@ -1101,8 +1105,19 @@ export function attachDataChannelVideo(
         for (const buffered of reordered.keys()) {
           if (((buffered - seq) | 0) < 0) reordered.delete(buffered);
         }
-        for (const buffered of pending.keys()) {
-          if (((buffered - seq) | 0) < 0) pending.delete(buffered);
+        const now = Date.now();
+        for (const [buffered, entry] of pending) {
+          if (((buffered - seq) | 0) < 0) {
+            if (
+              waitingForKey &&
+              !entry.isKey &&
+              (now - entry.firstSeen >= DC_PRUNED_PARTIAL_LOSS_AGE_MS ||
+                ((seq - buffered) | 0) > DC_PARTIAL_REORDER_WINDOW)
+            ) {
+              countMissingVideoFrame();
+            }
+            pending.delete(buffered);
+          }
         }
       } else if (diff > 0) {
         // Unordered delivery reorders constantly; hold ahead-of-order frames
