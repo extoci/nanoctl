@@ -218,6 +218,7 @@ impl Render for AppView {
                                 if let Some(s) = this.session.take() {
                                     s.disconnect()
                                 }
+                                this.status.clear();
                                 cx.notify()
                             },
                         )),
@@ -424,10 +425,19 @@ fn action_button(
         .rounded_md()
         .cursor_pointer()
         .child(t.to_string())
+        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, w, cx| f(this, w, cx)),
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                f(this, w, cx)
+            }),
         )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
 }
 impl AppView {
     fn start(&mut self, cx: &mut Context<Self>) {

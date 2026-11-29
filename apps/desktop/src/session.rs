@@ -862,6 +862,7 @@ async fn video_decode(
     let mut state = VideoState::new();
     let mut last_fed = 0usize;
     let mut last_stats = std::time::Instant::now();
+    let mut stats_timer = tokio::time::interval(std::time::Duration::from_millis(100));
     request_keyframe(&mut state, &keyframe_channel, true).await;
     loop {
         tokio::select! {
@@ -879,14 +880,14 @@ async fn video_decode(
                     break;
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+            _ = stats_timer.tick() => {
                 expire_video_state(&mut state, &keyframe_channel).await;
                 if last_stats.elapsed() >= std::time::Duration::from_secs(1) {
                     let decoder_guard = decoder.lock().await;
                     let _ = events.send(Event::Stats(format!(
                         "{} fps  {} fed  {} decoded  {} dropped  {} gaps  {} kf",
-                        state.fed - last_fed, state.fed, decoder_guard.decoded, decoder_guard.dropped,
-                        state.gaps, state.kf_requests
+                        ((state.fed - last_fed) as f64 / last_stats.elapsed().as_secs_f64()).round() as usize,
+                        state.fed, decoder_guard.decoded, decoder_guard.dropped, state.gaps, state.kf_requests
                     ))).await;
                     last_fed = state.fed;
                     last_stats = std::time::Instant::now();

@@ -135,7 +135,9 @@ Validated on the macOS Apple Silicon VM against `nanoctl debug bench host --scen
 - Manual loopback connection completed WebSocket signaling, WebRTC offer/answer, DTLS/SCTP connection and both video data channels.
 - The host logged `negotiated video codec codec="hevc"`, `peer connection state state=connected`, both video data channels open, and video IDR transmission.
 - The running app displayed the moving synthetic scroll-grid scene through VideoToolbox/GPUI and showed `Connected` status. After implementing reorder/keyframe recovery, the image continued advancing for roughly a minute, beyond the earlier failure point around 409 submitted frames.
-- Disconnect returned to the connect screen in the same window and closed the client WebSocket: only the bench host listener remained in `lsof` afterward.
+- Disconnect returned to the connect screen in the same window and closed the client WebSocket: only the bench host listener remained in `lsof` afterward. The connect screen did not retain a stale connected/error status.
+- The statistics overlay reported realistic live rates (about 59-60 fps on the scroll-grid bench) instead of a stale zero or burst total.
+- Clicks on clipboard/session controls did not produce host `control message rejected` warnings, verifying that control input is not forwarded to the remote pointer lane.
 
 The scroll-grid bench scene is realistic motion suitable for codec/quality validation. This VM does not provide a physical gamepad or a separate Tailscale host, so controller behavior and tailnet-to-tailnet connectivity could not be exercised here. Audio decoded/played through the default output path only insofar as loopback media provided an audio track; audible output could not be independently verified in the VM.
 
