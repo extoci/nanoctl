@@ -1707,13 +1707,15 @@ impl CaptureEncoder {
         let (initial_width, initial_height) =
             fit_dimensions(source_width, source_height, max_width, max_height);
         let encoder = EncoderBackend::new_for_codec(
-            codec,
-            h264_high,
-            h264_cabac,
+            EncoderSettings {
+                codec,
+                h264_high,
+                h264_cabac,
+                bitrate_kbps: max_bitrate_kbps,
+                max_fps,
+                latency_mode,
+            },
             encoder_preference,
-            max_bitrate_kbps,
-            max_fps,
-            latency_mode,
             (initial_width, initial_height),
         )?;
         Ok(Self {

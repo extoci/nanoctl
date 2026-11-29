@@ -1188,6 +1188,7 @@ pub fn spawn_host_media(
             encoder_preference: config.quality.encoder,
             codec: peer.video_codec(),
             h264_high: peer.h264_high(),
+            h264_cabac: peer.h264_cabac(),
         },
         init_w,
         init_h,

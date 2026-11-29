@@ -1897,6 +1897,7 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
             encoder_preference: options.encoder,
             codec: options.codec,
             h264_high: false,
+            h264_cabac: false,
         },
         source_width,
         source_height,
