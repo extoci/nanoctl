@@ -15,11 +15,29 @@ static void *symbol(Library library, const char *name) {
 }
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 typedef void *Library;
 static Library load(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
 static void unload(Library library) { dlclose(library); }
 static void *symbol(Library library, const char *name) { return dlsym(library, name); }
 #endif
+
+static int logical_cpus(void) {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors > 0 ? (int)info.dwNumberOfProcessors : 2;
+#else
+    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    return count > 0 ? (int)count : 2;
+#endif
+}
+
+static int realtime_high_tier_threads(void) {
+    int cpus = logical_cpus();
+    if (cpus < 2) return 2;
+    return cpus < 8 ? cpus : 8;
+}
 
 #define STRING_(value) #value
 #define STRING(value) STRING_(value)
@@ -45,6 +63,10 @@ typedef struct {
        bit5 refs, bit6 trellis: env-pinned knobs adapt may not touch. */
     int pins;
 } NanoX264;
+
+static int uses_realtime_high_tier(const NanoX264 *context) {
+    return (int64_t)context->width * context->height >= 1920LL * 1080;
+}
 
 void nano_x264_close(NanoX264 *context) {
     if (!context) return;
@@ -219,22 +241,41 @@ fail:
 /* Adaptive parameter tiers: 0 = baseline/hex/subme2/auto threads (worst-case safe:
    incompressible content is encode-time-bound, and auto threads cut it ~40% at no
    measured quality cost there),
-   1 = +CABAC/8x8 (high profile), 2 = +UMH, 3 = preset fast/subme6/reference frames,
-   4 = one slice thread and four reference frames (only reachable after a long
-   easy window). Env-pinned knobs are left alone. Returns 0 on a re-open, 1 when
-   the masked target already matches, -2 when adapt is disabled, -1 on failure
+   1 = +CABAC/8x8 (high profile), 2 = +UMH, 3 = subme6/reference frames,
+   4 = one slice thread and four reference frames below 1080p (only reachable
+   after a long easy window). At 1080p and above the reference tier keeps the
+   veryfast preset and parallelizes slice encoding: the measured fast/one- or
+   two-thread configuration cannot sustain realtime there, while veryfast with
+   eight slices preserves nearly all of the byte reduction inside a 60fps frame
+   budget. Env-pinned knobs are left alone. Returns 0 on a re-open, 1 when the
+   masked target already matches, -2 when adapt is disabled, -1 on failure
    (previous params restored). */
 int nano_x264_adapt(NanoX264 *context, int tier) {
     const char *off = getenv("NANOCTL_X264_ADAPT");
     if (off && (!strcmp(off, "0") || !strcmp(off, "false"))) return -2;
     const char *preset;
     int high, me, subme, threads, refs, trellis = 0;
+    int realtime_high = uses_realtime_high_tier(context);
     switch (tier) {
     case 0: preset = "veryfast"; high = 0; me = X264_ME_HEX; subme = 2; threads = 0; refs = 1; break;
     case 1: preset = "veryfast"; high = 1; me = X264_ME_HEX; subme = 2; threads = 2; refs = 1; break;
     case 2: preset = "veryfast"; high = 1; me = X264_ME_UMH; subme = 2; threads = 2; refs = 1; break;
-    case 3: preset = "fast";     high = 1; me = X264_ME_UMH; subme = 6; threads = 2; refs = 4; break;
-    case 4: preset = "fast";     high = 1; me = X264_ME_UMH; subme = 6; threads = 1; refs = 4; break;
+    case 3:
+        preset = realtime_high ? "veryfast" : "fast";
+        high = 1;
+        me = realtime_high ? X264_ME_HEX : X264_ME_UMH;
+        subme = 6;
+        threads = realtime_high ? realtime_high_tier_threads() : 2;
+        refs = realtime_high ? 2 : 4;
+        break;
+    case 4:
+        preset = realtime_high ? "veryfast" : "fast";
+        high = 1;
+        me = realtime_high ? X264_ME_HEX : X264_ME_UMH;
+        subme = 6;
+        threads = realtime_high ? realtime_high_tier_threads() : 1;
+        refs = realtime_high ? 2 : 4;
+        break;
     default: return -1;
     }
     if (context->pins & 1) high = context->want_high;

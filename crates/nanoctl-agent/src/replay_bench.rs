@@ -947,6 +947,8 @@ struct DcVideoReceiver {
     stored_aus: Vec<StoredAu>,
     stored_au_bytes: usize,
     stored_au_overflow: bool,
+    wire_trace: Option<std::io::BufWriter<std::fs::File>>,
+    last_wall_ms: u64,
 }
 
 impl DcVideoReceiver {
@@ -977,6 +979,10 @@ impl DcVideoReceiver {
             stored_aus: Vec::new(),
             stored_au_bytes: 0,
             stored_au_overflow: false,
+            wire_trace: std::env::var("NANOCTL_BENCH_WIRE_TRACE").ok().and_then(|path| {
+                std::fs::File::create(path).ok().map(std::io::BufWriter::new)
+            }),
+            last_wall_ms: 0,
         }
     }
 
@@ -1026,6 +1032,10 @@ impl DcVideoReceiver {
             return false;
         }
         self.last_kf_requested = Some(now);
+        if let Some(trace) = &mut self.wire_trace {
+            use std::io::Write as _;
+            let _ = writeln!(trace, "kfreq wall={} expected={:?}", self.last_wall_ms, self.expected_seq);
+        }
         if self.measure_start.is_some() {
             self.kf_requests += 1;
         }
@@ -1053,6 +1063,14 @@ impl DcVideoReceiver {
 
     fn note_reference_chain_loss(&mut self, now: Instant) -> bool {
         self.count_missing_frames();
+        if let Some(trace) = &mut self.wire_trace {
+            use std::io::Write as _;
+            let _ = writeln!(
+                trace,
+                "chainloss wall={} expected={:?} newest={:?}",
+                self.last_wall_ms, self.expected_seq, self.newest_seq
+            );
+        }
         self.waiting_for_key = true;
         if self.gap_started_at.is_none() {
             self.gap_started_at = Some(now);
@@ -1124,6 +1142,16 @@ impl DcVideoReceiver {
             }
         }
         let seq = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        self.last_wall_ms = wall_ms;
+        if let Some(trace) = &mut self.wire_trace {
+            use std::io::Write as _;
+            let _ = writeln!(
+                trace,
+                "msg wall={wall_ms} seq={seq} flags={} len={}",
+                data[4],
+                data.len()
+            );
+        }
         if self
             .newest_seq
             .is_none_or(|newest| (seq.wrapping_sub(newest) as i32) > 0)
@@ -1284,6 +1312,14 @@ impl DcVideoReceiver {
 
     fn deliver(&mut self, seq: u32, au: Vec<u8>, is_key: bool, now: Instant) -> bool {
         let mut need_kf = false;
+        if let Some(trace) = &mut self.wire_trace {
+            use std::io::Write as _;
+            let _ = writeln!(
+                trace,
+                "deliver wall={} seq={seq} key={is_key} waiting={}",
+                self.last_wall_ms, self.waiting_for_key
+            );
+        }
         if let Some(expected) = self.expected_seq
             && (seq.wrapping_sub(expected) as i32) > 0
             && !self.waiting_for_key
@@ -1702,7 +1738,20 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                 "nanoctl.video.v1",
                 Some(RTCDataChannelInit {
                     ordered: Some(false),
-                    max_retransmits: Some(0),
+                    // Mirror the real viewer: unordered delivery with
+                    // time-bounded retransmission (160ms) rather than pure
+                    // fire-and-forget. NANOCTL_BENCH_DELTA_RETRANSMITS=0
+                    // reproduces the older pure-unstable harness behavior.
+                    max_packet_life_time: match std::env::var("NANOCTL_BENCH_DELTA_RETRANSMITS") {
+                        Ok(_) => None,
+                        Err(_) => match std::env::var("NANOCTL_BENCH_DELTA_MAX_LIFE_MS") {
+                            Ok(v) => v.parse::<u16>().ok().filter(|ms| *ms > 0),
+                            Err(_) => Some(160),
+                        },
+                    },
+                    max_retransmits: std::env::var("NANOCTL_BENCH_DELTA_RETRANSMITS")
+                        .ok()
+                        .and_then(|v| v.parse::<u16>().ok()),
                     ..Default::default()
                 }),
             )
@@ -1713,6 +1762,14 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
         let attach_handler = |channel: &Arc<RTCDataChannel>, kf_target: Arc<RTCDataChannel>| {
             let rx = dc_receiver.clone();
             channel.on_message(Box::new(move |msg| {
+                // The reliable IDR lane also carries tiny "KI<seq>" text
+                // in-flight hints. They are not video wire format; feeding
+                // them to the binary parser corrupts the sequence tracker
+                // ("KI18" reads as a huge u32) and causes a keyframe storm
+                // the real viewer never experiences.
+                if msg.is_string {
+                    return Box::pin(async {});
+                }
                 let need_kf = {
                     let mut guard = rx.lock().unwrap();
                     guard.on_message(&msg.data, Instant::now(), now_unix_ms())
