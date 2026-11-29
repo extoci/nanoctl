@@ -175,6 +175,9 @@ video {
   display: block;
   outline: none;
 }
+.stage:has(> .touch-cursor.remote-cursor) > video {
+  cursor: none;
+}
 .webcodecs-video {
   position: absolute;
   inset: 0;
