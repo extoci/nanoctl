@@ -1231,7 +1231,8 @@ struct OpenH264CabacPolicy {
 
 impl OpenH264CabacPolicy {
     const PROMOTE_FRAMES: u32 = 30;
-    const DEMOTE_FRAMES: u32 = 5;
+    // Dense motion must persist for half a second before paying for another IDR.
+    const DEMOTE_FRAMES: u32 = 30;
     const SWITCH_COOLDOWN: u32 = 60;
     const EWMA_ALPHA: f64 = 0.2;
     // Measured 5px/frame scrolling is ~0.044 bits/pixel at 960x720 while
@@ -2361,7 +2362,7 @@ impl SoftwareEncoder {
         h264_cabac: bool,
     ) -> Result<Self> {
         Ok(Self {
-            encoder: create_encoder(bitrate_kbps, max_fps, latency_mode, false)?,
+            encoder: create_encoder(bitrate_kbps, max_fps, latency_mode)?,
             bitrate_kbps,
             max_fps,
             latency_mode,
@@ -2448,15 +2449,11 @@ impl FrameEncoder for SoftwareEncoder {
             // OpenH264 does not promise dynamic resolution changes. Recreate the software
             // encoder at a display handoff just as the hardware backends do, guaranteeing a
             // fresh parameter set and an IDR for the new frame size.
-            self.encoder = create_encoder(
-                self.bitrate_kbps,
-                self.max_fps,
-                self.latency_mode,
-                self.cabac_policy.enabled,
-            )?;
+            self.encoder = create_encoder(self.bitrate_kbps, self.max_fps, self.latency_mode)?;
             self.yuv = None;
             self.dimensions = Some(dimensions);
             self.expect_keyframe = true;
+            self.cabac_policy = OpenH264CabacPolicy::default();
         }
         let dimensions = (dimensions.0 as usize, dimensions.1 as usize);
         let color_started = Instant::now();
@@ -2494,9 +2491,8 @@ impl FrameEncoder for SoftwareEncoder {
                 self.cabac_policy
                     .observe(encode_ns, bytes.len(), budget_ns, pixel_count, keyframe)
             {
-                match create_encoder(self.bitrate_kbps, self.max_fps, self.latency_mode, enabled) {
-                    Ok(encoder) => {
-                        self.encoder = encoder;
+                match set_openh264_cabac(&mut self.encoder, enabled) {
+                    Ok(()) => {
                         self.expect_keyframe = true;
                         self.cabac_policy.committed(enabled);
                     }
@@ -2668,12 +2664,42 @@ fn openh264_slice_len(bitrate_kbps: u32, max_fps: u16, threads: u16) -> u32 {
     (frame_bytes / u64::from(threads.max(1))).clamp(2_048, 16_384) as u32
 }
 
-fn create_encoder(
-    bitrate_kbps: u32,
-    max_fps: u16,
-    latency_mode: LatencyMode,
-    h264_high: bool,
-) -> Result<Encoder> {
+/// Toggle OpenH264 entropy coding in place after the encoder has initialized. Recreating
+/// the encoder leaves a window where bitrate updates can reach an uninitialized native object;
+/// SVC param adjustment avoids that and the following IDR carries the new SPS in-band.
+fn set_openh264_cabac(encoder: &mut Encoder, enabled: bool) -> Result<()> {
+    let mut params = openh264_sys2::SEncParamExt::default();
+    // SAFETY: GetOption synchronously writes this matching parameter structure for an initialized encoder.
+    let result = unsafe {
+        encoder.raw_api().get_option(
+            openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+            std::ptr::from_mut(&mut params).cast(),
+        )
+    };
+    if result != 0 {
+        bail!("OpenH264 parameter read failed before CABAC switch: {result}");
+    }
+    params.iEntropyCodingModeFlag = if enabled { 1 } else { 0 };
+    params.sSpatialLayers[0].uiProfileIdc = if enabled {
+        openh264_sys2::PRO_MAIN
+    } else {
+        openh264_sys2::PRO_BASELINE
+    };
+    // SAFETY: SetOption synchronously consumes this matching parameter structure without taking ownership.
+    let result = unsafe {
+        encoder.raw_api().set_option(
+            openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+            std::ptr::from_mut(&mut params).cast(),
+        )
+    };
+    if result != 0 {
+        bail!("OpenH264 CABAC parameter update failed: {result}");
+    }
+    encoder.force_intra_frame();
+    Ok(())
+}
+
+fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) -> Result<Encoder> {
     let (complexity, skip_frames, qp_min) = match latency_mode {
         // Responsiveness caps QP at 26: below ~47dB PSNR the bits are invisible on easy
         // scenes anyway, and the floor only binds there — a ~40% bitstream cut on
@@ -2698,7 +2724,6 @@ fn create_encoder(
         // A zero minimum is OpenH264's sentinel for its lossy 26–35 screen default.
         .qp(QpRange::new(qp_min, 51))
         .complexity(complexity)
-        .cabac(h264_high)
         .skip_frames(skip_frames)
         .scene_change_detect(false)
         // Slice-parallel encode: OpenH264 only uses encoder threads when the
@@ -2707,11 +2732,6 @@ fn create_encoder(
         // keyframes into hundreds of slices, which VideoToolbox rejects.
         .max_slice_len(openh264_slice_len(bitrate_kbps, max_fps, encode_threads()))
         .num_threads(encode_threads());
-    let config = if h264_high {
-        config.profile(openh264::encoder::Profile::Main)
-    } else {
-        config
-    };
     Encoder::with_api_config(OpenH264API::from_source(), config)
         .context("H.264 encoder is unavailable")
 }
@@ -5972,6 +5992,98 @@ mod tests {
         },
     };
 
+    fn annex_b_nal_payloads(bytes: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut starts = Vec::new();
+        let mut offset = 0usize;
+        while offset + 3 < bytes.len() {
+            let start_len = if bytes[offset..].starts_with(&[0, 0, 0, 1]) {
+                4
+            } else if bytes[offset..].starts_with(&[0, 0, 1]) {
+                3
+            } else {
+                offset += 1;
+                continue;
+            };
+            starts.push((offset, start_len));
+            offset += start_len;
+        }
+        starts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(start, start_len))| {
+                let payload_start = start + start_len;
+                let end = starts.get(index + 1).map_or(bytes.len(), |(next, _)| *next);
+                let payload = bytes.get(payload_start..end)?;
+                let (&header, payload) = payload.split_first()?;
+                Some((header & 0x1f, payload))
+            })
+            .collect()
+    }
+
+    fn rbsp(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len());
+        let mut zeros = 0;
+        for &byte in payload {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            out.push(byte);
+        }
+        out
+    }
+
+    struct BitReader<'a> {
+        bytes: &'a [u8],
+        bit: usize,
+    }
+
+    impl BitReader<'_> {
+        fn read_bit(&mut self) -> Option<bool> {
+            let byte = *self.bytes.get(self.bit / 8)?;
+            let value = byte & (1 << (7 - (self.bit % 8))) != 0;
+            self.bit += 1;
+            Some(value)
+        }
+
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut zeros = 0u32;
+            while self.read_bit()? == false {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            let mut suffix = 0u32;
+            for _ in 0..zeros {
+                suffix = (suffix << 1) | u32::from(self.read_bit()?);
+            }
+            Some((1 << zeros) - 1 + suffix)
+        }
+    }
+
+    fn h264_pps_entropy_coding_enabled(access_unit: &[u8]) -> Option<bool> {
+        let (_, pps) = annex_b_nal_payloads(access_unit)
+            .into_iter()
+            .find(|(nal_type, _)| *nal_type == 8)?;
+        let rbsp = rbsp(pps);
+        let mut bits = BitReader {
+            bytes: &rbsp,
+            bit: 0,
+        };
+        bits.read_ue()?;
+        bits.read_ue()?;
+        bits.read_bit()
+    }
+
+    fn h264_sps_profile(access_unit: &[u8]) -> Option<u8> {
+        let (_, sps) = annex_b_nal_payloads(access_unit)
+            .into_iter()
+            .find(|(nal_type, _)| *nal_type == 7)?;
+        rbsp(sps).first().copied()
+    }
+
     fn assert_decodable_idr(frame: &EncodedFrame) {
         let types = annex_b_nal_types(&frame.bytes).expect("Annex-B output");
         assert!([5, 7, 8].iter().all(|nal| types.contains(nal)));
@@ -6185,12 +6297,12 @@ mod tests {
     #[ignore = "benchmark"]
     fn bench_openh264_cabac_gameplay() {
         use super::{I420Frame, encode_threads, i420_psnr, openh264_slice_len};
-        use openh264::OpenH264API;
         use openh264::decoder::Decoder;
         use openh264::encoder::{
             BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod,
             MatrixCoefficients, QpRange, RateControlMode, UsageType, VuiConfig,
         };
+        use openh264::{OpenH264API, Timestamp};
         use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
         use std::time::Instant;
 
@@ -6216,7 +6328,7 @@ mod tests {
             for mode in ["cavlc", "cabac", "adaptive"] {
                 file.seek(SeekFrom::Start(header_len)).unwrap();
                 let mut input = BufReader::new(&file);
-                let build_encoder = |cabac| {
+                let build_encoder = || {
                     let config = EncoderConfig::new()
                         .bitrate(BitRate::from_bps(100_000_000))
                         .max_frame_rate(FrameRate::from_hz(60.0))
@@ -6230,7 +6342,6 @@ mod tests {
                         .rate_control_mode(RateControlMode::Bitrate)
                         .qp(QpRange::new(26, 51))
                         .complexity(Complexity::Low)
-                        .cabac(cabac)
                         .skip_frames(true)
                         .scene_change_detect(false)
                         .max_slice_len(openh264_slice_len(100_000, 60, encode_threads()))
@@ -6238,7 +6349,8 @@ mod tests {
                     Encoder::with_api_config(OpenH264API::from_source(), config).unwrap()
                 };
                 let adaptive = mode == "adaptive";
-                let mut encoder = build_encoder(mode == "cabac");
+                let mut encoder = build_encoder();
+                let mut force_cabac = mode == "cabac";
                 let mut policy = super::OpenH264CabacPolicy::default();
                 let mut expect_keyframe = true;
                 let mut switches = 0usize;
@@ -6248,17 +6360,54 @@ mod tests {
                 let mut decode_ns = 0u128;
                 let mut psnr_sum = 0.0;
                 let mut psnr_count = 0usize;
-                for _ in 0..FRAMES {
+                let mut cavlc_delta_bytes = 0usize;
+                let mut cavlc_delta_frames = 0usize;
+                let mut cabac_delta_bytes = 0usize;
+                let mut cabac_delta_frames = 0usize;
+                for frame_index in 0..FRAMES {
                     let mut frame_header = [0u8; 6];
                     input.read_exact(&mut frame_header).unwrap();
                     assert_eq!(&frame_header[..5], b"FRAME");
                     let mut frame = I420Frame::new(width, height).unwrap();
                     input.read_exact(&mut frame.bytes).unwrap();
+                    let entropy_before_encode =
+                        policy.enabled || force_cabac == false && mode == "cabac";
+                    let delta_before_encode = if adaptive {
+                        !expect_keyframe
+                    } else {
+                        frame_index > 0
+                    };
                     let started = Instant::now();
-                    let access_unit = encoder.encode(&frame).unwrap().to_vec();
+                    let access_unit = encoder
+                        .encode_at(
+                            &frame,
+                            Timestamp::from_millis(frame_index as u64 * 1_000 / 60),
+                        )
+                        .unwrap()
+                        .to_vec();
                     let frame_encode_ns = started.elapsed().as_nanos();
                     encode_ns += frame_encode_ns;
                     bytes += access_unit.len();
+                    if frame_index == 0 {
+                        println!(
+                            "{label} {mode} initial profile={:?} entropy={:?}",
+                            h264_sps_profile(&access_unit),
+                            h264_pps_entropy_coding_enabled(&access_unit)
+                        );
+                    }
+                    if delta_before_encode {
+                        if entropy_before_encode {
+                            cabac_delta_bytes += access_unit.len();
+                            cabac_delta_frames += 1;
+                        } else {
+                            cavlc_delta_bytes += access_unit.len();
+                            cavlc_delta_frames += 1;
+                        }
+                    }
+                    if force_cabac && frame_encode_ns > 0 {
+                        super::set_openh264_cabac(&mut encoder, true).unwrap();
+                        force_cabac = false;
+                    }
                     if adaptive {
                         let keyframe = expect_keyframe;
                         expect_keyframe = false;
@@ -6271,7 +6420,7 @@ mod tests {
                             pixel_count,
                             keyframe,
                         ) {
-                            encoder = build_encoder(enabled);
+                            super::set_openh264_cabac(&mut encoder, enabled).unwrap();
                             expect_keyframe = true;
                             policy.committed(enabled);
                             switches += 1;
@@ -6286,10 +6435,12 @@ mod tests {
                     }
                 }
                 println!(
-                    "{label} {mode}: {bytes} bytes, encode mean {:.2}ms, decode mean {:.2}ms, PSNR mean {:.3}, switches {switches}",
+                    "{label} {mode}: {bytes} bytes, encode mean {:.2}ms, decode mean {:.2}ms, PSNR mean {:.3}, switches {switches}, delta avg cavlc {:.0}B/{cavlc_delta_frames}f cabac {:.0}B/{cabac_delta_frames}f",
                     encode_ns as f64 / FRAMES as f64 / 1_000_000.0,
                     decode_ns as f64 / FRAMES as f64 / 1_000_000.0,
                     psnr_sum / psnr_count.max(1) as f64,
+                    cavlc_delta_bytes as f64 / cavlc_delta_frames.max(1) as f64,
+                    cabac_delta_bytes as f64 / cabac_delta_frames.max(1) as f64,
                 );
             }
         }
@@ -6308,7 +6459,7 @@ mod tests {
 
     #[test]
     fn software_encoder_reports_the_last_encoded_frame_statistics() {
-        let mut encoder = super::create_encoder(4_000, 60, LatencyMode::Balanced, false).unwrap();
+        let mut encoder = super::create_encoder(4_000, 60, LatencyMode::Balanced).unwrap();
         assert!(super::encoder_statistics(&mut encoder).is_err());
         let frame = super::I420Frame::new(32, 32).unwrap();
         for count in 1..=3 {
@@ -6322,7 +6473,7 @@ mod tests {
 
     #[test]
     fn software_encoder_does_not_schedule_periodic_idrs() {
-        let mut encoder = super::create_encoder(4_000, 30, LatencyMode::Balanced, false).unwrap();
+        let mut encoder = super::create_encoder(4_000, 30, LatencyMode::Balanced).unwrap();
         let mut frame = super::I420Frame::new(32, 32).unwrap();
         frame.read_rgba(&[128; 32 * 32 * 4]).unwrap();
         let mut idrs = 0;
@@ -6375,26 +6526,32 @@ mod tests {
         );
         policy.committed(true);
         let mut demote_at = None;
-        for frame in 1..=20 {
+        for frame in 1..=40 {
             if policy.observe(9_000_000, 18_000, budget, pixels, false) == Some(false) {
                 demote_at = Some(frame);
                 break;
             }
         }
-        assert_eq!(demote_at, Some(5));
+        assert_eq!(demote_at, Some(30));
     }
 
     #[test]
-    fn software_encoder_uses_main_profile_for_cabac_negotiation() {
-        for (h264_high, entropy, profile) in [
-            (false, 0, openh264_sys2::PRO_BASELINE),
-            (true, 1, openh264_sys2::PRO_MAIN),
-        ] {
-            let mut encoder =
-                super::create_encoder(4_000, 60, LatencyMode::Balanced, h264_high).unwrap();
-            let mut frame = super::I420Frame::new(16, 16).unwrap();
-            frame.read_rgba(&[128; 16 * 16 * 4]).unwrap();
-            encoder.encode(&frame).unwrap();
+    fn software_encoder_switches_cabac_in_place_with_main_profile() {
+        let mut encoder = super::create_encoder(4_000, 60, LatencyMode::Balanced).unwrap();
+        let mut frame = super::I420Frame::new(16, 16).unwrap();
+        frame.read_rgba(&[128; 16 * 16 * 4]).unwrap();
+        encoder.encode(&frame).unwrap();
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let assert_decodable_idr = |decoder: &mut openh264::decoder::Decoder,
+                                    encoder: &mut super::Encoder,
+                                    frame: &super::I420Frame| {
+            let access_unit = encoder.encode(frame).unwrap().to_vec();
+            let types = super::tests::annex_b_nal_types(&access_unit).unwrap();
+            assert!([5, 7, 8].iter().all(|nal| types.contains(nal)));
+            assert!(decoder.decode(&access_unit).unwrap().is_some());
+            access_unit
+        };
+        let read_params = |encoder: &mut super::Encoder| {
             let mut params = openh264_sys2::SEncParamExt::default();
             // SAFETY: GetOption synchronously writes the matching initialized parameter structure.
             let result = unsafe {
@@ -6404,9 +6561,34 @@ mod tests {
                 )
             };
             assert_eq!(result, 0);
-            assert_eq!(params.iEntropyCodingModeFlag, entropy);
-            assert_eq!(params.sSpatialLayers[0].uiProfileIdc, profile);
-        }
+            params
+        };
+        let params = read_params(&mut encoder);
+        assert_eq!(params.iEntropyCodingModeFlag, 0);
+        assert_eq!(
+            params.sSpatialLayers[0].uiProfileIdc,
+            openh264_sys2::PRO_BASELINE
+        );
+        super::set_openh264_cabac(&mut encoder, true).unwrap();
+        let cabac_idr = assert_decodable_idr(&mut decoder, &mut encoder, &frame);
+        assert_eq!(h264_sps_profile(&cabac_idr), Some(77));
+        assert_eq!(h264_pps_entropy_coding_enabled(&cabac_idr), Some(true));
+        let params = read_params(&mut encoder);
+        assert_eq!(params.iEntropyCodingModeFlag, 1);
+        assert_eq!(
+            params.sSpatialLayers[0].uiProfileIdc,
+            openh264_sys2::PRO_MAIN
+        );
+        super::set_openh264_cabac(&mut encoder, false).unwrap();
+        let cavlc_idr = assert_decodable_idr(&mut decoder, &mut encoder, &frame);
+        assert_eq!(h264_sps_profile(&cavlc_idr), Some(66));
+        assert_eq!(h264_pps_entropy_coding_enabled(&cavlc_idr), Some(false));
+        let params = read_params(&mut encoder);
+        assert_eq!(params.iEntropyCodingModeFlag, 0);
+        assert_eq!(
+            params.sSpatialLayers[0].uiProfileIdc,
+            openh264_sys2::PRO_BASELINE
+        );
     }
 
     #[test]
@@ -6457,7 +6639,7 @@ mod tests {
         assert_eq!(params.iEntropyCodingModeFlag, 1);
         assert_eq!(
             params.sSpatialLayers[0].uiProfileIdc,
-            openh264_sys2::PRO_HIGH
+            openh264_sys2::PRO_MAIN
         );
     }
 
@@ -6468,7 +6650,7 @@ mod tests {
             LatencyMode::Balanced,
             LatencyMode::Quality,
         ] {
-            let mut encoder = super::create_encoder(4_000, 60, mode, false).unwrap();
+            let mut encoder = super::create_encoder(4_000, 60, mode).unwrap();
             let mut frame = super::I420Frame::new(16, 16).unwrap();
             frame.read_rgba(&[128; 16 * 16 * 4]).unwrap();
             encoder.encode(&frame).unwrap();
