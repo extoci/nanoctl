@@ -323,6 +323,9 @@ enum BenchCommand {
         /// Local folder of clips exposed to the WebUI bench picker (or NANOCTL_BENCH_CORPUS).
         #[arg(long)]
         corpus: Option<PathBuf>,
+        /// Directory where host+client benchmark reports and summaries are saved.
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
         /// Stream width (must be even, >= 160).
         #[arg(long, default_value_t = 1280)]
         width: u32,
@@ -637,6 +640,7 @@ async fn run(cli: Cli) -> Result<()> {
                 scene,
                 input,
                 corpus,
+                out_dir,
                 width,
                 height,
                 fps,
@@ -651,6 +655,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &scene,
                     corpus_path.as_deref(),
                     input.as_deref(),
+                    out_dir.as_deref(),
                     width,
                     height,
                     fps,
@@ -661,6 +666,7 @@ async fn run(cli: Cli) -> Result<()> {
                     width,
                     height,
                     fps,
+                    out_dir = %bench.out_dir().display(),
                     "nanoctl bench host starting — connect via the WebUI to start a multi-host benchmark"
                 );
                 service::run_bench_host(config, bench).await?;

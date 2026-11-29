@@ -122,6 +122,21 @@ describe("remote session lifecycle", () => {
       drop: () => {},
     };
 
+    peer.stats.set("transport", {
+      type: "transport",
+      selectedCandidatePairId: "pair-1",
+    });
+    peer.stats.set("pair-1", {
+      type: "candidate-pair",
+      state: "succeeded",
+      nominated: true,
+      localCandidateId: "local-1",
+      remoteCandidateId: "remote-1",
+      currentRoundTripTime: 0.008,
+    });
+    peer.stats.set("local-1", { type: "local-candidate", candidateType: "host" });
+    peer.stats.set("remote-1", { type: "remote-candidate", candidateType: "srflx" });
+
     for (const callback of intervals) callback();
     await flushSignals();
 
@@ -132,6 +147,8 @@ describe("remote session lifecycle", () => {
       lossPercent: 2,
       packetsLost: 0,
       framesDropped: 0,
+      rttMs: 8,
+      route: "direct",
     });
     await controller.stop();
   });

@@ -764,6 +764,43 @@ pub(crate) fn render_synthetic(
     rgba
 }
 
+/// Returns the barcode tag ID to stamp on synthetic frames.
+///
+/// For `StaticBurst`, the first half of every 4-second cycle is intentionally
+/// static so the host pipeline's frame differ can exercise `skipped_unchanged`
+/// and keepalive cadence. Holding the tag constant across that static half keeps
+/// the pixel buffer byte-for-byte identical instead of forcing a diff on pixel 0.
+pub(crate) fn synthetic_frame_tag(scene: SyntheticScene, fps: u16, frame_id: u32) -> u32 {
+    match scene {
+        SyntheticScene::StaticBurst => {
+            let cycle = u32::from(fps.max(1)) * 4;
+            let phase = frame_id % cycle;
+            if phase < cycle / 2 {
+                (frame_id - phase).max(1)
+            } else {
+                frame_id
+            }
+        }
+        _ => frame_id,
+    }
+}
+
+/// Builds a 32-byte IVF container header so `ffmpeg -f ivf` can decode raw AV1
+/// temporal units across all ffmpeg versions without depending on `-f obu`.
+fn build_ivf_header(width: u32, height: u32, fps: u16, frame_count: u32) -> [u8; 32] {
+    let mut hdr = [0u8; 32];
+    hdr[0..4].copy_from_slice(b"DKIF");
+    hdr[4..6].copy_from_slice(&0u16.to_le_bytes()); // version
+    hdr[6..8].copy_from_slice(&32u16.to_le_bytes()); // header size
+    hdr[8..12].copy_from_slice(b"AV01");
+    hdr[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+    hdr[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+    hdr[16..20].copy_from_slice(&u32::from(fps.max(1)).to_le_bytes()); // timebase den (fps)
+    hdr[20..24].copy_from_slice(&1u32.to_le_bytes()); // timebase num
+    hdr[24..28].copy_from_slice(&frame_count.to_le_bytes());
+    hdr
+}
+
 /// Computes Y+U+V PSNR (dB) over rows `skip_rows..height`, capping identical frames at 99 dB.
 fn i420_psnr_cropped(source: &CompactI420, decoded: &impl YuvPlanes, skip_rows: usize) -> f64 {
     let (w, h) = (source.width, source.height);
@@ -1327,7 +1364,33 @@ pub(crate) fn sample_process_cpu() -> Option<ProcessCpuSample> {
             cpu_seconds: ticks as f64 / hz as f64,
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+            .ok()?;
+        }
+        let to_secs = |ft: FILETIME| -> f64 {
+            let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+            ticks as f64 / 10_000_000.0
+        };
+        Some(ProcessCpuSample {
+            cpu_seconds: to_secs(kernel) + to_secs(user),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -1346,10 +1409,130 @@ pub(crate) fn sample_peak_rss_mb() -> Option<f64> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size).ok()?;
+        }
+        Some(counters.PeakWorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
+}
+
+#[cfg(feature = "media")]
+pub(crate) fn sample_current_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024.0);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe {
+            GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size).ok()?;
+        }
+        Some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "media")]
+fn decode_aus_with_ffmpeg(
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    fps: u16,
+    payloads: Vec<Vec<u8>>,
+) -> Result<Vec<CompactI420>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let input_fmt = match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Av1 => "ivf",
+    };
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            input_fmt,
+            "-i",
+            "pipe:0",
+            "-f",
+            "yuv4mpegpipe",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("ffmpeg not available on PATH for post-run quality decode")?;
+
+    let mut stdin = child.stdin.take().context("ffmpeg stdin unavailable")?;
+    let stdout = child.stdout.take().context("ffmpeg stdout unavailable")?;
+    let writer = std::thread::Builder::new()
+        .name("nanoctl-bench-ffmpeg-in".into())
+        .spawn(move || {
+            if codec == VideoCodec::Av1 {
+                let header = build_ivf_header(width, height, fps, payloads.len() as u32);
+                if stdin.write_all(&header).is_err() {
+                    return;
+                }
+            }
+            for (idx, au) in payloads.into_iter().enumerate() {
+                if codec == VideoCodec::Av1 {
+                    let mut frame_hdr = [0u8; 12];
+                    frame_hdr[0..4].copy_from_slice(&(au.len() as u32).to_le_bytes());
+                    frame_hdr[4..12].copy_from_slice(&(idx as u64).to_le_bytes());
+                    if stdin.write_all(&frame_hdr).is_err() {
+                        return;
+                    }
+                }
+                if stdin.write_all(&au).is_err() {
+                    return;
+                }
+            }
+            let _ = stdin.flush();
+        })?;
+
+    let mut frames = Vec::new();
+    if let Ok(mut reader) = Y4mReader::new(stdout) {
+        while let Ok(Some(frame)) = reader.next_frame() {
+            frames.push(frame);
+        }
+    }
+    let _ = writer.join();
+    let _ = child.wait();
+    Ok(frames)
 }
 
 fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
@@ -1466,7 +1649,7 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
     let mut settings = SettingEngine::default();
     settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    settings.set_ip_filter(Box::new(|ip| ip.is_ipv4() && ip.is_loopback()));
     let controller = Arc::new(
         APIBuilder::new()
             .with_setting_engine(settings)
@@ -1615,19 +1798,27 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
     .await
     .context("loopback ICE connection timed out")??;
 
+    let mut dc_open = false;
+    let mut idr_open = false;
     if let (Some(delta_dc), Some(idr_dc)) = (&delta_dc_opt, &idr_dc_opt) {
+        let host_dc = host.video_data_channel();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if delta_dc.ready_state()
+            dc_open = delta_dc.ready_state()
                 == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
-                && idr_dc.ready_state()
-                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
-            {
+                && host_dc.channel.lock().unwrap().is_some();
+            idr_open = idr_dc.ready_state()
+                == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+                && host_dc.idr_channel.lock().unwrap().is_some();
+            if dc_open && idr_open {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let _ = idr_dc.send_text("KF".to_owned()).await;
+        ensure!(
+            dc_open && idr_open,
+            "loopback video data channels failed to open within 5s (delta_open={dc_open}, idr_open={idr_open})"
+        );
     }
 
     let (pipeline, feeder) = spawn_video_injected(
@@ -1653,6 +1844,10 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
         source_width,
         source_height,
     );
+
+    if let Some(idr_dc) = &idr_dc_opt {
+        let _ = idr_dc.send_text("KF".to_owned()).await;
+    }
 
     let maintenance_stop = Arc::new(AtomicBool::new(false));
     let maintenance_task = if let Some(idr_dc) = idr_dc_opt.clone() {
@@ -1711,12 +1906,14 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
         let in_measure_flag = in_measure_flag.clone();
         let max_ref_frames = options.max_ref_frames;
         let measure_quality = options.measure_quality;
+        let synthetic_scene = options.input.is_none().then_some(options.scene);
         std::thread::Builder::new()
             .name("nanoctl-replay-feeder".into())
             .spawn(move || -> Result<u64> {
                 let frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps.max(1)));
                 let origin = Instant::now();
                 let mut frame_id = 1u32;
+                let mut last_tag_id = 0u32;
                 let mut measured_index = 0usize;
                 let mut pushed_measured = 0u64;
                 while !feeder_stop.load(Ordering::Acquire) {
@@ -1724,15 +1921,21 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                         feeder_eof.store(true, Ordering::Release);
                         break;
                     };
+                    let tag_id = synthetic_scene
+                        .map(|scene| synthetic_frame_tag(scene, target_fps, frame_id))
+                        .unwrap_or(frame_id);
                     stamp_tag_rgba(
                         &mut rgba,
                         source_width as usize,
                         source_height as usize,
-                        frame_id,
+                        tag_id,
                     );
+                    let tag_changed = tag_id != last_tag_id;
+                    last_tag_id = tag_id;
                     let measuring = in_measure_flag.load(Ordering::Acquire);
                     if measuring {
-                        if measure_quality
+                        if tag_changed
+                            && measure_quality
                             && max_ref_frames > 0
                             && measured_index.is_multiple_of(ref_stride)
                         {
@@ -1744,7 +1947,7 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                                     &rgba,
                                 )
                             {
-                                refs.insert(frame_id, i420);
+                                refs.insert(tag_id, i420);
                             }
                         }
                         measured_index += 1;
@@ -1754,7 +1957,9 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
                         break;
                     }
                     if measuring {
-                        pushed_times.lock().unwrap().insert(frame_id, push_at);
+                        if tag_changed {
+                            pushed_times.lock().unwrap().insert(tag_id, push_at);
+                        }
                         pushed_measured += 1;
                     }
                     frame_id = frame_id.wrapping_add(1).max(1);
@@ -1876,6 +2081,28 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
     drop(dc);
     drop(rtp);
 
+    let mut pipe_delta = serde_json::Map::new();
+    for (key, end_val) in &final_pipe {
+        let start_val = initial_pipe.get(key).copied().unwrap_or(0);
+        pipe_delta.insert((*key).to_owned(), json!(end_val.saturating_sub(start_val)));
+    }
+    let frames_encoded_delta = pipe_delta
+        .get("frames_encoded")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes_sent_delta = pipe_delta
+        .get("bytes_sent")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    ensure!(
+        delivered_frames > 0 || options.seconds == 0,
+        "replay benchmark delivered 0 frames over {} ({}s): frames_pushed={frames_pushed}, frames_encoded={frames_encoded_delta}, bytes_sent={bytes_sent_delta}, codec={}, dc_open={dc_open}, idr_open={idr_open}",
+        options.transport.as_str(),
+        options.seconds,
+        options.codec.id(),
+    );
+
     let total_wire_bytes: u64 = wire_bytes_per_second.iter().sum();
     let wire_kbps_avg = total_wire_bytes as f64 * 8.0 / elapsed / 1000.0;
     let delivered_fps = delivered_frames as f64 / elapsed;
@@ -1891,64 +2118,133 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
     let mut decode_errors = 0u64;
     let mut tag_matches = 0u64;
     let mut quality_matched_frames = 0u64;
+    let mut quality_decoder = "none";
+    let mut quality_note: Option<String> = None;
 
     if options.measure_quality
         && options.transport == TransportMode::DataChannel
-        && options.codec == VideoCodec::H264
         && !stored_aus.is_empty()
     {
         let pushed_map = pushed_times.lock().unwrap();
         let ref_map = source_refs.lock().unwrap();
-        let mut decoder =
-            Decoder::new().context("H.264 decoder unavailable for post-run scoring")?;
-        for item in &stored_aus {
-            match decoder.decode(&item.au) {
-                Ok(Some(decoded)) => {
-                    if !item.in_measurement {
-                        continue;
-                    }
-                    decoded_frames += 1;
-                    let (dw, dh) = decoded.dimensions();
-                    let (sy, _, _) = decoded.strides();
-                    if let Some(fid) = read_tag_luma(decoded.y(), sy, dw, dh) {
-                        tag_matches += 1;
-                        if let Some(&pushed_at) = pushed_map.get(&fid)
-                            && item.received_at >= pushed_at
-                        {
-                            e2e_latency_ms.push(
-                                item.received_at.duration_since(pushed_at).as_secs_f64() * 1000.0,
-                            );
+        let mut seen_e2e_tags = std::collections::HashSet::<u32>::new();
+
+        // Fast path: OpenH264 in-process decode (works for Baseline H.264).
+        if options.codec == VideoCodec::H264
+            && let Ok(mut decoder) = Decoder::new()
+        {
+            for item in &stored_aus {
+                match decoder.decode(&item.au) {
+                    Ok(Some(decoded)) => {
+                        if !item.in_measurement {
+                            continue;
                         }
-                        if let Some(reference) = ref_map.get(&fid)
-                            && reference.width == dw
-                            && reference.height == dh
-                        {
-                            quality_matched_frames += 1;
-                            let view = DecodedYuvView(&decoded);
-                            psnr_samples.push(i420_psnr_cropped(reference, &view, TAG_HEIGHT));
-                            ssim_samples.push(luma_ssim_cropped(reference, &view, TAG_HEIGHT));
+                        decoded_frames += 1;
+                        let (dw, dh) = decoded.dimensions();
+                        let (sy, _, _) = decoded.strides();
+                        if let Some(fid) = read_tag_luma(decoded.y(), sy, dw, dh) {
+                            tag_matches += 1;
+                            if seen_e2e_tags.insert(fid)
+                                && let Some(&pushed_at) = pushed_map.get(&fid)
+                                && item.received_at >= pushed_at
+                            {
+                                e2e_latency_ms.push(
+                                    item.received_at.duration_since(pushed_at).as_secs_f64()
+                                        * 1000.0,
+                                );
+                            }
+                            if let Some(reference) = ref_map.get(&fid)
+                                && reference.width == dw
+                                && reference.height == dh
+                            {
+                                quality_matched_frames += 1;
+                                let view = DecodedYuvView(&decoded);
+                                psnr_samples.push(i420_psnr_cropped(reference, &view, TAG_HEIGHT));
+                                ssim_samples.push(luma_ssim_cropped(reference, &view, TAG_HEIGHT));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        if item.in_measurement {
+                            decode_errors += 1;
                         }
                     }
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    if item.in_measurement {
-                        decode_errors += 1;
+            }
+            if decoded_frames > 0 {
+                quality_decoder = "openh264";
+            }
+        }
+
+        // Fallback: pipe captured AUs through `ffmpeg` for HW H.264 High/Main,
+        // HEVC, and AV1 streams that OpenH264's Baseline decoder cannot decode.
+        if decoded_frames == 0 {
+            let au_meta: Vec<(Instant, bool)> = stored_aus
+                .iter()
+                .map(|item| (item.received_at, item.in_measurement))
+                .collect();
+            let payloads: Vec<Vec<u8>> = stored_aus.into_iter().map(|item| item.au).collect();
+            match decode_aus_with_ffmpeg(
+                options.codec,
+                source_width,
+                source_height,
+                target_fps,
+                payloads,
+            ) {
+                Ok(frames) if !frames.is_empty() => {
+                    quality_decoder = "ffmpeg";
+                    decode_errors = 0;
+                    seen_e2e_tags.clear();
+                    for (idx, frame) in frames.iter().enumerate() {
+                        let meta = au_meta.get(idx).copied();
+                        let in_measurement = meta.map(|(_, m)| m).unwrap_or(true);
+                        if !in_measurement {
+                            continue;
+                        }
+                        decoded_frames += 1;
+                        if let Some(fid) =
+                            read_tag_luma(&frame.y, frame.width, frame.width, frame.height)
+                        {
+                            tag_matches += 1;
+                            if seen_e2e_tags.insert(fid)
+                                && let Some((received_at, _)) = meta
+                                && let Some(&pushed_at) = pushed_map.get(&fid)
+                                && received_at >= pushed_at
+                            {
+                                let ms =
+                                    received_at.duration_since(pushed_at).as_secs_f64() * 1000.0;
+                                if ms < 10_000.0 {
+                                    e2e_latency_ms.push(ms);
+                                }
+                            }
+                            if let Some(reference) = ref_map.get(&fid)
+                                && reference.width == frame.width
+                                && reference.height == frame.height
+                            {
+                                quality_matched_frames += 1;
+                                psnr_samples.push(i420_psnr_cropped(reference, frame, TAG_HEIGHT));
+                                ssim_samples.push(luma_ssim_cropped(reference, frame, TAG_HEIGHT));
+                            }
+                        }
                     }
+                }
+                Ok(_) => {
+                    quality_note = Some(format!(
+                        "ffmpeg decoded 0 {} frames from captured access units",
+                        options.codec.id()
+                    ));
+                }
+                Err(error) => {
+                    quality_note = Some(format!(
+                        "install ffmpeg on PATH for {} PSNR/SSIM/e2e scoring ({error})",
+                        options.codec.id()
+                    ));
                 }
             }
         }
     }
 
-    let mut pipe_delta = serde_json::Map::new();
-    for (key, end_val) in &final_pipe {
-        let start_val = initial_pipe.get(key).copied().unwrap_or(0);
-        pipe_delta.insert((*key).to_owned(), json!(end_val.saturating_sub(start_val)));
-    }
-    let frames_encoded_delta = pipe_delta
-        .get("frames_encoded")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
     let backend_ns_delta = pipe_delta
         .get("backend_ns")
         .and_then(Value::as_u64)
@@ -2028,6 +2324,8 @@ pub async fn run(options: ReplayOptions) -> Result<Value> {
         },
         "quality": {
             "enabled": options.measure_quality,
+            "decoder": quality_decoder,
+            "note": quality_note,
             "decoded_frames": decoded_frames,
             "decode_errors": decode_errors,
             "tag_matches": tag_matches,
@@ -2227,6 +2525,54 @@ mod tests {
                 48,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn static_burst_holds_constant_tag_during_static_half() {
+        // 60fps => 240-frame cycle; frames 0..120 static, 120..240 scrolling.
+        let t1 = synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 1);
+        let t50 = synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 50);
+        let t119 = synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 119);
+        assert_eq!(t1, 1);
+        assert_eq!(t50, 1);
+        assert_eq!(t119, 1);
+
+        // Active half advances every frame.
+        assert_eq!(
+            synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 120),
+            120
+        );
+        assert_eq!(
+            synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 180),
+            180
+        );
+
+        // Next cycle's static half holds constant at cycle boundary 240.
+        assert_eq!(
+            synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 240),
+            240
+        );
+        assert_eq!(
+            synthetic_frame_tag(SyntheticScene::StaticBurst, 60, 300),
+            240
+        );
+
+        // Non-static scenes advance every frame.
+        assert_eq!(synthetic_frame_tag(SyntheticScene::ScrollGrid, 60, 50), 50);
+    }
+
+    #[test]
+    fn ivf_header_encodes_av1_metadata() {
+        let hdr = build_ivf_header(1280, 720, 60, 180);
+        assert_eq!(&hdr[0..4], b"DKIF");
+        assert_eq!(&hdr[8..12], b"AV01");
+        assert_eq!(u16::from_le_bytes([hdr[12], hdr[13]]), 1280);
+        assert_eq!(u16::from_le_bytes([hdr[14], hdr[15]]), 720);
+        assert_eq!(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]), 60);
+        assert_eq!(
+            u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]),
+            180
         );
     }
 }

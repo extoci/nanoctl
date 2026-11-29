@@ -799,7 +799,7 @@ impl HostPeer {
             settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
             settings.set_ip_filter(Box::new(move |ip| {
                 if force_loopback_ice {
-                    return ip.is_loopback();
+                    return ip.is_ipv4() && ip.is_loopback();
                 }
                 // Tailscale nodes always have a CGNAT IPv4 address. Advertising
                 // the companion ULA IPv6 address lets ICE family priority pick
@@ -839,7 +839,7 @@ impl HostPeer {
             let connection_state = connection_state.clone();
             Box::new(move |state| {
                 #[cfg(feature = "media")]
-                let _ = connection_state.send(state);
+                connection_state.send_replace(state);
                 tracing::info!(state = %state, "peer connection state");
                 Box::pin(async {})
             })

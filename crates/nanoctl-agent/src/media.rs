@@ -4345,6 +4345,7 @@ fn spawn_video_inner(
                         video_data_channel.needs_keyframe.load(Ordering::Acquire) && !is_idr;
                     if let Some(channel) = target {
                         if !skip_live_delta {
+                            let dc_send_started = Instant::now();
                             let wire_len = messages.iter().map(|msg| msg.len()).sum::<usize>();
                             // Local backpressure is access-unit atomic. Sending only the
                             // parts that fit before the queue fills wastes constrained
@@ -4400,6 +4401,12 @@ fn spawn_video_inner(
                                     }
                                     break;
                                 }
+                            }
+                            if sent_wire_len > 0 {
+                                writer_stats.send_ns.fetch_add(
+                                    dc_send_started.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
                             }
                             if is_idr && !dc_backed_up {
                                 video_data_channel.needs_keyframe.store(false, Ordering::Release);

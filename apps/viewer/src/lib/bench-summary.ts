@@ -1,4 +1,24 @@
+import type { BenchModeSource } from "@nanoctl/protocol";
 import type { RemoteSessionMetrics } from "./remote-session";
+
+export interface TimedClientSample extends RemoteSessionMetrics {
+  tSec: number;
+}
+
+export interface ClientEnvironmentInfo {
+  userAgent: string;
+  platform: string;
+  hardwareConcurrency: number | null;
+  devicePixelRatio: number | null;
+}
+
+export interface HostSavedReportInfo {
+  savedPath: string;
+  sessionDir: string;
+  summaryPath: string;
+  markdownPath: string;
+  runCount: number;
+}
 
 export interface ClientBenchSummary {
   samples: number;
@@ -20,15 +40,34 @@ export interface ClientBenchSummary {
 }
 
 export interface MultiHostBenchResult {
-  schemaVersion: 1;
+  schemaVersion: 2;
   mode: "multi-host";
+  sessionId: string;
+  batchIndex?: number;
+  batchTotal?: number;
   createdAt: string;
   hostName: string;
   source: string;
   durationSeconds: number;
+  clientInfo: ClientEnvironmentInfo;
   client: ClientBenchSummary;
+  clientSamples: TimedClientSample[];
   host: Record<string, unknown>;
+  savedOnHost?: HostSavedReportInfo;
 }
+
+export interface MultiHostBenchBundle {
+  schemaVersion: 2;
+  mode: "multi-host-batch";
+  sessionId: string;
+  createdAt: string;
+  hostName: string;
+  clientInfo: ClientEnvironmentInfo;
+  runCount: number;
+  runs: MultiHostBenchResult[];
+}
+
+export type BatchPreset = "single" | "clips" | "synthetics" | "all";
 
 function percentile(values: number[], fraction: number): number | null {
   if (values.length === 0) return null;
@@ -68,5 +107,60 @@ export function summarizeClientSamples(
     decoder: last?.decoder ?? null,
     resolution: last?.resolution ?? null,
     route: last?.route ?? null,
+  };
+}
+
+export function selectBatchSources(
+  sources: readonly BenchModeSource[],
+  preset: BatchPreset,
+  selectedSingleId: string,
+): BenchModeSource[] {
+  if (preset === "single") {
+    const match = sources.find((s) => s.id === selectedSingleId);
+    return match ? [match] : sources.slice(0, 1);
+  }
+  if (preset === "clips") {
+    return sources.filter((s) => s.kind === "clip");
+  }
+  if (preset === "synthetics") {
+    return sources.filter((s) => s.kind === "synthetic");
+  }
+  // "all": run clips first (if present), then synthetics for a consistent baseline.
+  const clips = sources.filter((s) => s.kind === "clip");
+  const synthetics = sources.filter((s) => s.kind === "synthetic");
+  return [...clips, ...synthetics];
+}
+
+export function collectClientInfo(): ClientEnvironmentInfo {
+  const nav = typeof navigator !== "undefined" ? navigator : undefined;
+  const win = typeof window !== "undefined" ? window : undefined;
+  return {
+    userAgent: nav?.userAgent ?? "unknown",
+    platform: nav?.platform ?? "unknown",
+    hardwareConcurrency:
+      typeof nav?.hardwareConcurrency === "number" ? nav.hardwareConcurrency : null,
+    devicePixelRatio: typeof win?.devicePixelRatio === "number" ? win.devicePixelRatio : null,
+  };
+}
+
+export function makeBenchSessionId(now = new Date()): string {
+  return `bench-${now.toISOString().replaceAll(/[:.]/g, "-").replace(/Z$/, "z")}`;
+}
+
+export function buildBatchBundle(
+  sessionId: string,
+  hostName: string,
+  runs: readonly MultiHostBenchResult[],
+  clientInfo: ClientEnvironmentInfo = collectClientInfo(),
+): MultiHostBenchBundle {
+  return {
+    schemaVersion: 2,
+    mode: "multi-host-batch",
+    sessionId,
+    createdAt: new Date().toISOString(),
+    hostName,
+    clientInfo,
+    runCount: runs.length,
+    runs: [...runs],
   };
 }

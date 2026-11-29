@@ -840,10 +840,15 @@ kbd {
 }
 .bench-panel {
   padding: 12px;
-  width: min(360px, calc(100vw - 32px));
+  width: min(380px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.bench-panel-wide {
+  width: min(460px, calc(100vw - 32px));
 }
 .bench-header {
   display: flex;
@@ -858,6 +863,20 @@ kbd {
 .bench-controls select {
   flex: 1 1 auto;
   min-width: 80px;
+}
+.bench-status {
+  color: #93c5fd;
+  font-size: 12px;
+}
+.bench-hint {
+  color: rgba(240, 244, 248, 0.65);
+  font-size: 11px;
+  word-break: break-all;
+}
+.bench-saved {
+  color: #86efac;
+  font-size: 11px;
+  word-break: break-all;
 }
 .bench-error {
   color: #ff8a8a;
@@ -875,6 +894,28 @@ kbd {
   grid-template-columns: 1fr auto;
   gap: 4px 12px;
   font-size: 12px;
+}
+.bench-table-wrap {
+  max-height: 160px;
+  overflow-y: auto;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 6px;
+}
+.bench-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.bench-table th,
+.bench-table td {
+  text-align: left;
+  padding: 2px 4px;
+  white-space: nowrap;
+}
+.bench-table td:first-child {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .bench-actions {
   display: flex;

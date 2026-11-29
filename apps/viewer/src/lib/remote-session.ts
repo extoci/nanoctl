@@ -1687,7 +1687,11 @@ export class RemoteSessionController {
     }
   }
 
-  private applyDirectVideoStats(dcLoss: number | undefined): void {
+  private applyDirectVideoStats(
+    dcLoss: number | undefined,
+    rttMs: number | null,
+    route: RemoteSessionMetrics["route"],
+  ): void {
     const directStats = this.webCodecsVideo?.directDataChannel ? this.webCodecsVideo.stats() : null;
     if (directStats?.bytes === undefined) return;
     const base: RemoteSessionMetrics = this.metrics ?? {
@@ -1732,6 +1736,8 @@ export class RemoteSessionController {
           : base.resolution,
       fps: directRates.fps,
       bitrateKbps: directRates.bitrateKbps,
+      rttMs: rttMs ?? base.rttMs,
+      route: route !== "unknown" ? route : base.route,
       packetsLost: directStats.packetsLost ?? base.packetsLost,
       framesDropped: directStats.dropped,
       lossPercent: dcLoss !== undefined ? Math.round(dcLoss * 1_000) / 10 : base.lossPercent,
@@ -1764,6 +1770,7 @@ export class RemoteSessionController {
       const report = await peer.getStats();
       if (!this.isCurrent(lifecycle, peer)) return;
       let inbound: RTCStats | undefined;
+      let activeTransport: RTCStats | undefined;
       const nominatedPairs: RTCStats[] = [];
       report.forEach((stats) => {
         if (
@@ -1771,6 +1778,9 @@ export class RemoteSessionController {
           (statString(stats, "kind") === "video" || statString(stats, "mediaType") === "video")
         ) {
           inbound = stats;
+        }
+        if (stats.type === "transport" && statString(stats, "selectedCandidatePairId")) {
+          activeTransport = stats;
         }
         if (
           stats.type === "candidate-pair" &&
@@ -1780,28 +1790,11 @@ export class RemoteSessionController {
           nominatedPairs.push(stats);
         }
       });
-      if (!inbound) {
-        // Safari can omit inbound RTP stats while the thin RTP keepalive leg is
-        // suppressed. Direct data-channel video has its own byte/frame counters
-        // and must not depend on that RTP stats object existing.
-        this.applyDirectVideoStats(dcLoss);
-        this.publishSnapshot();
-        return;
-      }
-      const sample: VideoSample = {
-        id: inbound.id,
-        bytes: statNumber(inbound, "bytesReceived") ?? 0,
-        frames: statNumber(inbound, "framesDecoded"),
-        timestamp: inbound.timestamp,
-      };
-      const rates = videoRates(
-        sample,
-        this.previousVideoSample,
-        statNumber(inbound, "framesPerSecond"),
-      );
-      this.previousVideoSample = sample;
+      // Extract ICE candidate-pair RTT and route before any inbound-rtp early
+      // return so direct DataChannel video sessions report real RTT and route
+      // even when RTP video stats are absent.
       const transportId = statString(inbound, "transportId");
-      const transport = transportId ? report.get(transportId) : undefined;
+      const transport = (transportId ? report.get(transportId) : undefined) ?? activeTransport;
       const selectedPairId = statString(transport, "selectedCandidatePairId");
       const selectedPair = selectedPairId ? report.get(selectedPairId) : undefined;
       const candidatePair =
@@ -1820,13 +1813,34 @@ export class RemoteSessionController {
         remoteCandidateId ? report.get(remoteCandidateId) : undefined,
         "candidateType",
       );
-      const route =
+      const route: RemoteSessionMetrics["route"] =
         localType === "relay" || remoteType === "relay"
           ? "relay"
           : localType && remoteType
             ? "direct"
             : "unknown";
       const rtt = statNumber(candidatePair, "currentRoundTripTime");
+      const rttMs = rtt !== undefined && rtt > 0 ? Math.round(rtt * 1_000) : null;
+      if (!inbound) {
+        // Safari and direct-DC sessions can omit inbound RTP stats while the
+        // thin RTP keepalive leg is suppressed. Direct data-channel video has
+        // its own byte/frame counters and must not depend on RTP stats existing.
+        this.applyDirectVideoStats(dcLoss, rttMs, route);
+        this.publishSnapshot();
+        return;
+      }
+      const sample: VideoSample = {
+        id: inbound.id,
+        bytes: statNumber(inbound, "bytesReceived") ?? 0,
+        frames: statNumber(inbound, "framesDecoded"),
+        timestamp: inbound.timestamp,
+      };
+      const rates = videoRates(
+        sample,
+        this.previousVideoSample,
+        statNumber(inbound, "framesPerSecond"),
+      );
+      this.previousVideoSample = sample;
       const codecId = statString(inbound, "codecId");
       const decodeTime = statNumber(inbound, "totalDecodeTime");
       const decodedFrames = statNumber(inbound, "framesDecoded");
@@ -1865,7 +1879,7 @@ export class RemoteSessionController {
             ? `${statNumber(inbound, "frameWidth")}×${statNumber(inbound, "frameHeight")}`
             : "—",
         ...rates,
-        rttMs: rtt !== undefined && rtt > 0 ? Math.round(rtt * 1_000) : null,
+        rttMs,
         packetsLost: Math.max(0, Math.round(statNumber(inbound, "packetsLost") ?? 0)),
         framesDropped: Math.max(0, Math.round(statNumber(inbound, "framesDropped") ?? 0)),
         lossPercent,
@@ -1875,7 +1889,7 @@ export class RemoteSessionController {
         decoder: statString(inbound, "decoderImplementation") ?? null,
         decodeMs: decodeMs !== null && decodeMs >= 0 ? Math.round(decodeMs * 10) / 10 : null,
       };
-      this.applyDirectVideoStats(dcLoss);
+      this.applyDirectVideoStats(dcLoss, rttMs, route);
       this.publishSnapshot();
     } catch {
       // Stats are advisory. A browser can reject the query while the media path is healthy.
