@@ -126,6 +126,7 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
       gaps: result.dcv.gaps ?? 0,
       decoderErrors: result.dcv.decoderErrors ?? 0,
       decoded: result.dcv.decoded ?? 0,
+      rtpFallback: result.dcv.rtpFallback ?? 0,
     };
     const report = {
       schemaVersion: 1,

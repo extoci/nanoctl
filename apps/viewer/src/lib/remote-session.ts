@@ -283,6 +283,8 @@ export class RemoteSessionController {
   private previousDecode: { id: string; time: number; frames: number } | null = null;
   private previousLoss: { id: string; lost: number; received: number } | null = null;
   private lastIceRttMs: number | null = null;
+  private directVideoLossWindow: { at: number; lost: number; received: number }[] = [];
+  private directVideoFallbackRequested = false;
 
   private readonly onWindowBlur = () => {
     this.gamepad.release();
@@ -1174,6 +1176,8 @@ export class RemoteSessionController {
         }
         // The data-channel path beats the jitter-buffered transform tap.
         this.webCodecsVideo?.drop();
+        this.directVideoLossWindow = [];
+        this.directVideoFallbackRequested = false;
         this.webCodecsVideo = attachDataChannelVideo(
           videoChannel,
           idrChannel,
@@ -2138,6 +2142,45 @@ export class RemoteSessionController {
     });
   }
 
+  private considerDirectVideoRtpFallback(
+    sample: { lost: number; received: number } | undefined,
+    rttMs: number | null,
+  ): void {
+    const handle = this.webCodecsVideo;
+    if (!handle?.directDataChannel || !sample || this.directVideoFallbackRequested) return;
+    const now = performance.now();
+    this.directVideoLossWindow.push({ at: now, ...sample });
+    this.directVideoLossWindow = this.directVideoLossWindow.filter(
+      (entry) => now - entry.at <= 3_000,
+    );
+    let lost = 0;
+    let received = 0;
+    for (const entry of this.directVideoLossWindow) {
+      lost += entry.lost;
+      received += entry.received;
+    }
+    const total = lost + received;
+    // Wait for roughly a second of 30fps evidence so one loss burst does not
+    // permanently forfeit the zero-jitter-buffer path. Once loss persists for
+    // seconds, however, bounded SCTP retransmission has already failed to keep
+    // the reference chain alive; RTP's NACK/jitter machinery is the useful
+    // tailnet-only recovery path. High-RTT paths have even less time to repair
+    // loss inside the data channel's 160ms lifetime, so use a lower threshold.
+    if (total < 24) return;
+    const loss = lost / total;
+    const threshold = rttMs !== null && rttMs >= 50 ? 0.02 : 0.05;
+    if (loss < threshold) return;
+    this.directVideoFallbackRequested = true;
+    diagEvent("client.rtc.directVideoRtpFallback", {
+      loss,
+      lost,
+      received,
+      rttMs,
+      windowMs: now - (this.directVideoLossWindow[0]?.at ?? now),
+    });
+    handle.fallbackToRtp?.();
+  }
+
   private async collectStats(lifecycle: number): Promise<void> {
     // Receiver-measured data-channel loss is the host's only congestion
     // signal while video rides the data channel — RTP feedback describes the
@@ -2161,6 +2204,7 @@ export class RemoteSessionController {
     const peer = this.peer;
     if (!peer || !this.isCurrent(lifecycle, peer) || this.statsInFlight) {
       reportDcStats();
+      this.considerDirectVideoRtpFallback(dcStats, this.lastIceRttMs);
       return;
     }
     this.statsInFlight = true;
@@ -2221,6 +2265,7 @@ export class RemoteSessionController {
       const rttMs = rtt !== undefined && rtt > 0 ? Math.round(rtt * 1_000) : null;
       if (rttMs !== null) this.lastIceRttMs = rttMs;
       reportDcStats();
+      this.considerDirectVideoRtpFallback(dcStats, rttMs ?? this.lastIceRttMs);
       if (!inbound) {
         // Safari and direct-DC sessions can omit inbound RTP stats while the
         // thin RTP keepalive leg is suppressed. Direct data-channel video has

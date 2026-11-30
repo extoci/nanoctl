@@ -33,6 +33,8 @@ export interface WebCodecsVideoHandle {
   /** Rolling data-channel loss fraction since the previous call, when the
    * handle tracks sequence numbers (data-channel video). */
   takeLinkLoss?(): { loss: number; lost: number; received: number };
+  /** Permanently abandon direct data-channel video so the host resumes RTP. */
+  fallbackToRtp?(): void;
 }
 
 interface EncodedVideoFrameLike {
@@ -1337,7 +1339,10 @@ export function attachDataChannelVideo(
     } catch {}
     sink.teardown(true);
   }, 4000);
+  let closed = false;
   const onClosed = () => {
+    if (closed) return;
+    closed = true;
     recoveryStopped = true;
     window.clearTimeout(watchdog);
     window.clearInterval(keyframeRetry);
@@ -1347,6 +1352,25 @@ export function attachDataChannelVideo(
   };
   channel.onclose = onClosed;
   if (idrChannel) idrChannel.onclose = onClosed;
+  let fallbackRequested = false;
+  const fallbackToRtp = () => {
+    if (fallbackRequested || recoveryStopped) return;
+    fallbackRequested = true;
+    dbg.rtpFallback = 1;
+    diagEvent("client.video.directFallback", {
+      decoded: sink.stats().decoded,
+      gaps: dbg.gaps ?? 0,
+      keyframes: dbg.keys ?? 0,
+      packetsLost: dcLostTotal,
+    });
+    try {
+      channel.close();
+    } catch {}
+    try {
+      idrChannel?.close();
+    } catch {}
+    onClosed();
+  };
   return {
     canvas: sink.canvas,
     drop: () => {
@@ -1359,6 +1383,7 @@ export function attachDataChannelVideo(
     },
     stats: () => ({ ...sink.stats(), bytes: dcBytes, packetsLost: dcLostTotal }),
     directDataChannel: true,
+    fallbackToRtp,
     takeLinkLoss: () => {
       const lost = dcLost;
       const received = dcReceived;

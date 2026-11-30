@@ -1307,6 +1307,46 @@ class FakePeer {
   }
 }
 
+describe("direct video RTP fallback", () => {
+  test("persistent loss on a high-RTT path abandons data-channel video once", () => {
+    installBrowserGlobals(() => 0);
+    const controller = new RemoteSessionController({
+      sessionId: "session",
+      controllerEpoch: "controller",
+      displays: [],
+      iceServers: [],
+      video: new FakeVideo() as unknown as HTMLVideoElement,
+      operations: { sendSignal: async () => null, endSession: async () => null },
+      peerFactory: () => new FakePeer() as unknown as RTCPeerConnection,
+      onSnapshot: () => {},
+    });
+    let fallbacks = 0;
+    (
+      controller as unknown as {
+        webCodecsVideo: { directDataChannel: boolean; fallbackToRtp(): void };
+      }
+    ).webCodecsVideo = {
+      directDataChannel: true,
+      fallbackToRtp: () => {
+        fallbacks += 1;
+      },
+    };
+    const privateController = controller as unknown as {
+      considerDirectVideoRtpFallback(
+        sample: { lost: number; received: number },
+        rttMs: number | null,
+      ): void;
+    };
+
+    privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
+    expect(fallbacks).toBe(0);
+    privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
+    expect(fallbacks).toBe(1);
+    privateController.considerDirectVideoRtpFallback({ lost: 20, received: 0 }, 100);
+    expect(fallbacks).toBe(1);
+  });
+});
+
 describe("webcodecs video gating and teardown", () => {
   test("creates WebCodecs encoded streams whenever the choice allows H.264", async () => {
     installBrowserGlobals(() => 0);
