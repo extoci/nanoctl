@@ -386,9 +386,12 @@ try {
         ...report.samples.map((sample) => sample.viewportHeight ?? 0),
       );
       const minRenderedHeight = Math.min(...renderedSamples.map((frame) => frame.height));
-      const rtpRenders = renderedSamples.filter((frame) => frame.transport === "rtp");
       const directRenders = report.renderedFrames.filter(
-        (frame) => frame.transport === "data-channel",
+        (frame) => frame.transport === "data-channel" && frame.at <= analysisEnd,
+      );
+      const lastDirectRenderAt = Math.max(-Infinity, ...directRenders.map((frame) => frame.at));
+      const rtpRenders = renderedSamples.filter(
+        (frame) => frame.transport === "rtp" && frame.at > lastDirectRenderAt,
       );
       const rtpRenderSpanMs =
         rtpRenders.length > 1 ? (rtpRenders.at(-1)!.at - rtpRenders[0]!.at) * 1000 : 0;
