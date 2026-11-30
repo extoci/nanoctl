@@ -1,17 +1,58 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod audio;
 mod controller_hub;
 mod controllers_view;
 #[cfg(target_os = "macos")]
 mod decoder;
+#[cfg(not(target_os = "macos"))]
+mod decoder {
+    use anyhow::Result;
+    use std::sync::mpsc;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Codec {
+        H264,
+        Hevc,
+    }
+    impl Codec {
+        pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
+            let has = |name| host.iter().any(|c| c.eq_ignore_ascii_case(name));
+            match preference {
+                Some("hevc") if has("hevc") => Self::Hevc,
+                _ => Self::H264,
+            }
+        }
+    }
+    #[derive(Clone)]
+    pub struct SendFrame;
+    pub struct Decoder {
+        pub decoded: u64,
+        pub dropped: u64,
+    }
+    impl Decoder {
+        pub fn new(_codec: Codec, _tx: mpsc::Sender<Result<SendFrame, String>>) -> Self {
+            Self {
+                decoded: 0,
+                dropped: 0,
+            }
+        }
+        pub fn decode(&mut self, _au: &[u8], _key: bool, _seq: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+}
 mod dualsense;
 mod gamepad;
 mod protocol;
 mod session;
+#[cfg(target_os = "macos")]
+use gpui::surface;
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     ScrollWheelEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, rgba, size, surface,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use protocol::*;
 use session::{Event, SessionHandle};
@@ -32,6 +73,7 @@ struct AppView {
     agent_child: Option<std::process::Child>,
     agent_status: String,
     host: Option<HostInfo>,
+    #[cfg(target_os = "macos")]
     frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
     status: String,
     stats: String,
@@ -85,10 +127,13 @@ impl Render for AppView {
                     push_log(&mut self.logs, self.status.clone());
                     self.connecting = false
                 }
-                Event::Frame(f) => {
-                    self.frame_w = f.0.get_width() as f64;
-                    self.frame_h = f.0.get_height() as f64;
-                    self.frame = Some(f.0)
+                Event::Frame(_f) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.frame_w = _f.0.get_width() as f64;
+                        self.frame_h = _f.0.get_height() as f64;
+                        self.frame = Some(_f.0);
+                    }
                 }
                 Event::Stats(s) => self.stats = s,
                 Event::Log(s) | Event::Error(s) => {
@@ -102,7 +147,10 @@ impl Render for AppView {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
                     self.session = None;
-                    self.frame = None;
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.frame = None;
+                    }
                     self.connecting = false
                 }
                 Event::Closed {
@@ -173,7 +221,11 @@ impl Render for AppView {
                 self.controls = false;
                 self.more_open = false;
             }
-            let show_controls = self.controls || self.clipboard_prompt || self.frame.is_none();
+            #[cfg(target_os = "macos")]
+            let has_frame = self.frame.is_some();
+            #[cfg(not(target_os = "macos"))]
+            let has_frame = false;
+            let show_controls = self.controls || self.clipboard_prompt || !has_frame;
             let mut area = div()
                 .size_full()
                 .flex()
@@ -195,8 +247,15 @@ impl Render for AppView {
                     cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e, 0)),
                 )
                 .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| this.wheel(e)));
-            if let Some(f) = self.frame.clone() {
-                area = area.child(surface(f).size_full())
+            #[cfg(target_os = "macos")]
+            let rendered_frame = self.frame.clone();
+            #[cfg(not(target_os = "macos"))]
+            let rendered_frame: Option<()> = None;
+            if let Some(_f) = rendered_frame {
+                #[cfg(target_os = "macos")]
+                {
+                    area = area.child(surface(_f).size_full());
+                }
             } else {
                 let pending_host = self
                     .host
@@ -1736,7 +1795,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("nanoctl".into()),
-                        appears_transparent: true,
+                        appears_transparent: cfg!(target_os = "macos"),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(560.), px(600.))),
@@ -1758,6 +1817,7 @@ fn main() {
                         agent_child: None,
                         agent_status: "Off".into(),
                         host: None,
+                        #[cfg(target_os = "macos")]
                         frame: None,
                         status: String::new(),
                         stats: String::new(),

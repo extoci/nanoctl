@@ -1,14 +1,12 @@
-//! Native GPUI Controllers testing view with full DualSense hardware lab
-//! (inputs, dual-stick scopes, 2-finger touchpad, IMU, lightbar RGB, player LEDs,
-//! mute LED, L2/R2 adaptive triggers, and rumble haptics).
+//! Minimal native GPUI Controllers testing view for DualSense, DualShock 4,
+//! and generic gamepads.
 
 use crate::AppView;
 use crate::controller_hub::{
     ControllerCommand, ControllerHub, ControllerState, preview_dualsense_state,
 };
 use crate::dualsense::{
-    ButtonState, DualSenseOutput, ImuState, LightbarBrightness, MuteLedMode, TouchPoint,
-    TriggerEffect,
+    ButtonState, DualSenseOutput, LightbarBrightness, MuteLedMode, TriggerEffect,
 };
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
 use std::time::{Duration, Instant};
@@ -164,10 +162,6 @@ impl ControllersUi {
     }
 }
 
-fn rgb_u32(c: [u8; 3]) -> u32 {
-    ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32)
-}
-
 fn scaled_rgb_u32(c: [u8; 3], factor: f32) -> u32 {
     let f = factor.clamp(0.0, 1.0);
     let r = (c[0] as f32 * f).round() as u32;
@@ -182,658 +176,386 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
     let trigger_target = app.controllers.trigger_target;
     let phase_secs = app.controllers.preview_started.elapsed().as_secs_f32();
 
-    let canvas = rgb(0x050505);
-    let card = rgb(0x16181c);
-    let card_border = rgb(0x2a2e35);
-    let pill = rgb(0x24262a);
-    let pill_border = rgb(0x383c42);
-    let accent = rgb(0x57adff);
-    let secondary = rgb(0x8f969e);
-    let tertiary = rgb(0x626972);
+    let bg = rgb(0x050505);
+    let hairline = rgb(0x1a1d22);
+    let muted = rgb(0x7c838d);
+    let subtle = rgb(0x4c525c);
 
-    let subtitle = if let Some(ctrl) = &active {
-        let transport = ctrl
-            .transport
-            .map(|t| format!(" · {}", t.label()))
-            .unwrap_or_default();
-        let hz = if ctrl.poll_hz > 0 {
-            format!(" · {} Hz", ctrl.poll_hz)
-        } else {
-            String::new()
-        };
-        format!("{}{}{}", ctrl.kind.badge(), transport, hz)
-    } else {
-        "No controller connected".to_string()
-    };
-
-    // Header bar (clears macOS transparent titlebar traffic lights)
-    let mut header_left = div()
+    // Top bar — minimal, single line
+    let mut top_left = div()
         .flex()
         .items_center()
         .gap_3()
         .child(
             div()
-                .id("controllers-back")
-                .px_3()
+                .id("ctrl-back")
+                .px_2()
                 .py_1()
-                .rounded_full()
-                .bg(pill)
-                .border_1()
-                .border_color(pill_border)
-                .hover(|d| d.bg(rgb(0x2e3238)))
+                .rounded(px(6.))
+                .hover(|d| d.bg(rgb(0x16181c)))
                 .cursor_pointer()
                 .text_sm()
-                .text_color(rgb(0xf2f2f2))
+                .text_color(rgb(0xb8bec7))
                 .child("← Back")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.show_controllers = false;
                         this.controllers.close();
-                        this.editing = true;
                         cx.notify();
                     }),
                 ),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xf2f4f7))
                 .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Controllers"),
-                )
-                .child(div().text_xs().text_color(secondary).child(subtitle)),
+                    active
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Controllers".into()),
+                ),
         );
 
-    if controllers.len() > 1 {
-        let mut switcher = div().flex().items_center().gap_1().ml_3();
-        for (idx, ctrl) in controllers.iter().enumerate() {
-            let is_selected = active.as_ref().is_some_and(|a| a.id == ctrl.id);
-            let id_clone = ctrl.id.clone();
-            switcher = switcher.child(
-                div()
-                    .id(SharedString::from(format!("ctrl-pick-{idx}")))
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(if is_selected { accent } else { pill })
-                    .border_1()
-                    .border_color(if is_selected { accent } else { pill_border })
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if is_selected {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0xd0d5dc)
-                    })
-                    .child(format!("{}. {}", idx + 1, ctrl.kind.badge()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.controllers.selected_id = Some(id_clone.clone());
-                            cx.notify();
-                        }),
-                    ),
-            );
+    if let Some(c) = &active {
+        let mut meta = Vec::new();
+        if let Some(t) = c.transport {
+            meta.push(t.label().to_string());
         }
-        header_left = header_left.child(switcher);
+        if let Some(pct) = c.battery_percent {
+            if c.charging {
+                meta.push(format!("{pct}% charging"));
+            } else {
+                meta.push(format!("{pct}%"));
+            }
+        }
+        if !meta.is_empty() {
+            top_left = top_left.child(div().text_xs().text_color(muted).child(meta.join(" · ")));
+        }
     }
 
-    let mut header_right = div()
+    if controllers.len() > 1 {
+        let mut switcher = div().flex().items_center().gap_1().pl_2();
+        for (idx, c) in controllers.iter().enumerate() {
+            let is_sel = active.as_ref().is_some_and(|a| a.id == c.id);
+            let id = c.id.clone();
+            switcher = switcher.child(text_tab(
+                cx,
+                format!("ctrl-sel-{idx}"),
+                &c.name,
+                is_sel,
+                move |this| this.controllers.selected_id = Some(id.clone()),
+            ));
+        }
+        top_left = top_left.child(switcher);
+    }
+
+    let mut top_right = div()
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .id("controllers-rescan")
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(pill)
-                .border_1()
-                .border_color(pill_border)
-                .hover(|d| d.bg(rgb(0x2e3238)))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(0xd8dce1))
-                .child("Rescan")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.controllers.rescan();
-                        cx.notify();
-                    }),
-                ),
-        )
-        .child(
-            div()
-                .id("controllers-preview")
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .bg(if preview_on { accent } else { pill })
-                .border_1()
-                .border_color(if preview_on { accent } else { pill_border })
-                .hover(|d| {
-                    d.bg(if preview_on {
-                        rgb(0x69baff)
-                    } else {
-                        rgb(0x2e3238)
-                    })
-                })
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(if preview_on {
-                    rgb(0xffffff)
-                } else {
-                    rgb(0xd8dce1)
-                })
-                .child(if preview_on { "Preview: On" } else { "Preview" })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.controllers.preview = !this.controllers.preview;
-                        if this.controllers.preview {
-                            this.controllers.preview_started = Instant::now();
-                            this.controllers.selected_id = Some("preview:dualsense".into());
-                        } else if this.controllers.selected_id.as_deref()
-                            == Some("preview:dualsense")
-                        {
-                            this.controllers.selected_id = None;
-                        }
-                        cx.notify();
-                    }),
-                ),
-        );
+        .child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
+            this.controllers.rescan()
+        }))
+        .child(text_tab(
+            cx,
+            "ctrl-preview",
+            if preview_on { "Preview" } else { "Preview" },
+            preview_on,
+            |this| {
+                this.controllers.preview = !this.controllers.preview;
+                if this.controllers.preview {
+                    this.controllers.preview_started = Instant::now();
+                    this.controllers.selected_id = Some("preview:dualsense".into());
+                } else if this.controllers.selected_id.as_deref() == Some("preview:dualsense") {
+                    this.controllers.selected_id = None;
+                }
+            },
+        ));
 
-    if let Some(ctrl) = &active {
-        if ctrl.has_hid_output {
-            let id_reset = ctrl.id.clone();
-            header_right = header_right.child(
-                div()
-                    .id("controllers-reset")
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .bg(rgb(0x2a1c1d))
-                    .border_1()
-                    .border_color(rgb(0x5a3033))
-                    .hover(|d| d.bg(rgb(0x3a2426)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xff8c85))
-                    .child("Reset All")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.controllers.reset_outputs(&id_reset);
-                            cx.notify();
-                        }),
-                    ),
-            );
+    if let Some(c) = &active {
+        if c.has_hid_output {
+            let id = c.id.clone();
+            top_right = top_right.child(text_tab(cx, "ctrl-reset", "Reset", false, move |this| {
+                this.controllers.reset_outputs(&id);
+            }));
         }
     }
 
-    let header = div()
+    let top_bar = div()
         .w_full()
-        .px_5()
-        .pt(px(30.))
-        .pb_2()
+        .px_6()
+        .pt(if cfg!(target_os = "macos") {
+            px(30.)
+        } else {
+            px(12.)
+        })
+        .pb_3()
         .border_b_1()
-        .border_color(rgb(0x1c1f24))
+        .border_color(hairline)
         .flex()
         .items_center()
         .justify_between()
-        .child(header_left)
-        .child(header_right);
+        .child(top_left)
+        .child(top_right);
 
     let body = if let Some(ctrl) = active {
-        let left_col = div()
-            .flex_1()
-            .min_w(px(460.))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(render_input_deck(
-                &ctrl,
-                phase_secs,
-                card,
-                card_border,
-                secondary,
-            ))
-            .child(render_imu_and_status(&ctrl, card, card_border, secondary));
-
-        let right_col = div()
-            .w(px(400.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(render_lighting_card(
-                cx,
-                &ctrl,
-                card,
-                card_border,
-                secondary,
-            ))
-            .child(render_adaptive_triggers_card(
-                cx,
-                &ctrl,
-                trigger_target,
-                card,
-                card_border,
-                secondary,
-            ))
-            .child(render_haptics_card(cx, &ctrl, card, card_border, secondary));
+        let left_stage = render_input_stage(&ctrl, phase_secs, muted, subtle);
+        let right_inspector = render_inspector(cx, &ctrl, trigger_target, hairline, muted);
 
         div()
             .flex_1()
-            .id("controllers-scroll")
-            .overflow_y_scroll()
-            .px_5()
-            .py_3()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .child(left_col)
-                    .child(right_col),
-            )
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(left_stage)
+            .child(right_inspector)
             .into_any_element()
     } else {
         div()
             .flex_1()
+            .w_full()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .p_6()
+            .gap_3()
             .child(
                 div()
-                    .w(px(480.))
-                    .bg(card)
-                    .border_1()
-                    .border_color(card_border)
-                    .rounded(px(24.))
-                    .p_6()
+                    .text_base()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe8ecf2))
+                    .child("No controller connected"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Plug in or pair a DualSense, DualShock 4, or standard gamepad."),
+            )
+            .child(
+                div()
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .size(px(56.))
-                            .rounded_full()
-                            .bg(rgb(0x1f242c))
-                            .border_1()
-                            .border_color(rgb(0x323945))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(24.))
-                            .text_color(accent)
-                            .child("◎"),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Waiting for a controller"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(secondary)
-                            .child("Connect a DualSense, DualShock 4, Xbox, or any standard gamepad over USB or Bluetooth. DualSense controllers unlock live touchpad, IMU, lightbar, player LEDs, rumble, and adaptive trigger controls."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pt_2()
-                            .child(
-                                div()
-                                    .id("empty-rescan")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_full()
-                                    .bg(pill)
-                                    .border_1()
-                                    .border_color(pill_border)
-                                    .hover(|d| d.bg(rgb(0x2e3238)))
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Rescan Devices")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.controllers.rescan();
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("empty-preview")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .hover(|d| d.bg(rgb(0x69baff)))
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child("Open DualSense Preview")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.controllers.preview = true;
-                                            this.controllers.preview_started = Instant::now();
-                                            this.controllers.selected_id =
-                                                Some("preview:dualsense".into());
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tertiary)
-                            .child("Press Esc to return home"),
-                    ),
+                    .gap_2()
+                    .pt_2()
+                    .child(text_tab(cx, "empty-rescan", "Rescan", false, |this| {
+                        this.controllers.rescan();
+                    }))
+                    .child(text_tab(
+                        cx,
+                        "empty-preview",
+                        "Open Preview",
+                        true,
+                        |this| {
+                            this.controllers.preview = true;
+                            this.controllers.preview_started = Instant::now();
+                            this.controllers.selected_id = Some("preview:dualsense".into());
+                        },
+                    )),
             )
             .into_any_element()
     };
 
     div()
         .size_full()
-        .bg(canvas)
+        .bg(bg)
         .flex()
         .flex_col()
-        .child(header)
+        .child(top_bar)
         .child(body)
 }
 
-fn render_input_deck(
+fn render_input_stage(
     ctrl: &ControllerState,
     phase_secs: f32,
-    card: gpui::Rgba,
-    card_border: gpui::Rgba,
-    secondary: gpui::Rgba,
+    muted: gpui::Rgba,
+    subtle: gpui::Rgba,
 ) -> impl IntoElement {
     let b = ctrl.buttons;
     let is_ps = ctrl.kind.is_playstation();
     let brightness_scale = match ctrl.output.lightbar_brightness {
         LightbarBrightness::High => 1.0,
-        LightbarBrightness::Medium => 0.56,
-        LightbarBrightness::Low => 0.25,
+        LightbarBrightness::Medium => 0.55,
+        LightbarBrightness::Low => 0.24,
     };
     let lb_color = rgb(scaled_rgb_u32(ctrl.output.lightbar_rgb, brightness_scale));
 
-    // Top row: L2 / L1 and R1 / R2
-    let triggers_row = div()
+    // Top: L2/L1 and R1/R2
+    let shoulders = div()
         .w_full()
+        .max_w(px(560.))
         .flex()
         .items_center()
-        .justify_between()
-        .gap_4()
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(trigger_meter(
-                    "L2",
-                    ctrl.l2_analog,
-                    ctrl.has_adaptive_triggers
-                        .then_some(ctrl.output.left_trigger.label()),
-                ))
-                .child(bumper_pill(if is_ps { "L1" } else { "LB" }, b.l1)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(trigger_meter(
-                    "R2",
-                    ctrl.r2_analog,
-                    ctrl.has_adaptive_triggers
-                        .then_some(ctrl.output.right_trigger.label()),
-                ))
-                .child(bumper_pill(if is_ps { "R1" } else { "RB" }, b.r1)),
-        );
-
-    // Middle row: D-Pad | Touchpad + Center buttons | Face buttons
-    let dpad = render_dpad(b);
-    let center = render_touchpad_cluster(ctrl, lb_color, phase_secs, secondary);
-    let face = render_face_buttons(b, is_ps);
-
-    let middle_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .py_2()
-        .child(dpad)
-        .child(center)
-        .child(face);
-
-    // Bottom row: Left Stick & Right Stick precision scopes
-    let sticks_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(stick_scope(
-            "Left Stick",
-            "L3",
-            ctrl.left_stick,
-            b.l3,
-            secondary,
+        .gap_6()
+        .child(shoulder_pair(
+            "L2",
+            if is_ps { "L1" } else { "LB" },
+            ctrl.l2_analog,
+            b.l1,
+            ctrl.has_adaptive_triggers
+                .then_some(ctrl.output.left_trigger.label())
+                .filter(|s| *s != "Off"),
+            muted,
         ))
-        .child(stick_scope(
-            "Right Stick",
-            "R3",
-            ctrl.right_stick,
-            b.r3,
-            secondary,
+        .child(shoulder_pair(
+            "R2",
+            if is_ps { "R1" } else { "RB" },
+            ctrl.r2_analog,
+            b.r1,
+            ctrl.has_adaptive_triggers
+                .then_some(ctrl.output.right_trigger.label())
+                .filter(|s| *s != "Off"),
+            muted,
         ));
 
-    div()
+    // Center: D-Pad | Touchpad + Center Buttons | Face Buttons
+    let center = div()
         .w_full()
-        .bg(card)
-        .border_1()
-        .border_color(card_border)
-        .rounded(px(18.))
-        .p_3()
+        .max_w(px(560.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(render_dpad(b))
+        .child(render_touchpad_center(
+            ctrl, lb_color, phase_secs, muted, subtle,
+        ))
+        .child(render_face_buttons(b, is_ps));
+
+    // Bottom: Left & Right Stick scopes (borderless, clean)
+    let sticks = div()
+        .w_full()
+        .max_w(px(460.))
+        .flex()
+        .items_center()
+        .justify_around()
+        .child(stick_scope("L", ctrl.left_stick, b.l3, muted))
+        .child(stick_scope("R", ctrl.right_stick, b.r3, muted));
+
+    // Quiet single-line IMU readout
+    let imu_line = if ctrl.has_imu {
+        format!(
+            "Gyro {:+.2} {:+.2} {:+.2} rad/s   ·   Accel {:+.2} {:+.2} {:+.2} g",
+            ctrl.imu.gyro[0],
+            ctrl.imu.gyro[1],
+            ctrl.imu.gyro[2],
+            ctrl.imu.accel[0],
+            ctrl.imu.accel[1],
+            ctrl.imu.accel[2],
+        )
+    } else {
+        "No IMU".to_string()
+    };
+
+    div()
+        .flex_1()
+        .h_full()
+        .px_8()
+        .py_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .child(shoulders)
+        .child(center)
+        .child(sticks)
+        .child(div().text_xs().text_color(subtle).child(imu_line))
+}
+
+fn shoulder_pair(
+    trig_label: &str,
+    bumper_label: &str,
+    analog: u8,
+    bumper_pressed: bool,
+    mode: Option<&str>,
+    muted: gpui::Rgba,
+) -> impl IntoElement {
+    let pct = (analog as f32 / 255.0).clamp(0.0, 1.0);
+    let pct_i = (pct * 100.0).round() as u32;
+    let label_str = match mode {
+        Some(m) => format!("{trig_label} · {m}"),
+        None => trig_label.to_string(),
+    };
+
+    div()
+        .flex_1()
         .flex()
         .flex_col()
         .gap_2()
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child(ctrl.name.clone()),
-                )
-                .child(div().flex().items_center().gap_2().when_some(
-                    ctrl.battery_percent,
-                    |d, pct| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_full()
-                                .bg(rgb(0x1f242b))
-                                .text_xs()
-                                .text_color(if ctrl.charging {
-                                    rgb(0x3ddb8a)
-                                } else {
-                                    secondary
-                                })
-                                .child(if ctrl.charging {
-                                    format!("⚡ {pct}%")
-                                } else {
-                                    format!("Bat {pct}%")
-                                }),
-                        )
-                    },
-                )),
-        )
-        .child(triggers_row)
-        .child(middle_row)
-        .child(sticks_row)
-}
-
-fn trigger_meter(label: &str, value: u8, mode: Option<&str>) -> impl IntoElement {
-    let pct = (value as f32 / 255.0).clamp(0.0, 1.0);
-    let fill_w = (pct * 100.0).round();
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if value > 8 {
-                                    rgb(0x57adff)
-                                } else {
-                                    rgb(0xd0d5dc)
-                                })
-                                .child(label.to_string()),
-                        )
-                        .when_some(mode, |d, m| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .rounded_full()
-                                    .bg(if m == "Off" {
-                                        rgb(0x1d2026)
-                                    } else {
-                                        rgb(0x1d344a)
-                                    })
-                                    .text_size(px(10.))
-                                    .text_color(if m == "Off" {
-                                        rgb(0x767e88)
-                                    } else {
-                                        rgb(0x7cc1ff)
-                                    })
-                                    .child(m.to_string()),
-                            )
-                        }),
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(muted).child(label_str))
+                        .child(div().text_color(rgb(0xa4abb5)).child(format!("{pct_i}%"))),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0x8f969e))
-                        .child(format!("{:3}% ({value})", (pct * 100.0).round() as u32)),
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgb(0x181b20))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct))
+                                .rounded_full()
+                                .bg(rgb(0x57adff)),
+                        ),
                 ),
         )
         .child(
             div()
                 .w_full()
-                .h(px(10.))
-                .rounded_full()
-                .bg(rgb(0x0d0f12))
-                .border_1()
-                .border_color(rgb(0x262a32))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(fill_w / 100.0))
-                        .rounded_full()
-                        .bg(rgb(0x57adff)),
-                ),
+                .h(px(22.))
+                .rounded(px(6.))
+                .bg(if bumper_pressed {
+                    rgb(0x57adff)
+                } else {
+                    rgb(0x131519)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if bumper_pressed {
+                    rgb(0x050505)
+                } else {
+                    rgb(0x8a919c)
+                })
+                .child(bumper_label.to_string()),
         )
-}
-
-fn bumper_pill(label: &str, pressed: bool) -> impl IntoElement {
-    div()
-        .w_full()
-        .h(px(26.))
-        .rounded_full()
-        .bg(if pressed {
-            rgb(0x57adff)
-        } else {
-            rgb(0x1f2228)
-        })
-        .border_1()
-        .border_color(if pressed {
-            rgb(0x7cc1ff)
-        } else {
-            rgb(0x30353e)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(if pressed {
-            rgb(0xffffff)
-        } else {
-            rgb(0xb0b7c0)
-        })
-        .child(label.to_string())
 }
 
 fn dpad_cell(label: &str, pressed: bool) -> impl IntoElement {
     div()
-        .size(px(34.))
-        .rounded(px(8.))
+        .size(px(30.))
+        .rounded(px(6.))
         .bg(if pressed {
             rgb(0x57adff)
         } else {
-            rgb(0x1f2228)
-        })
-        .border_1()
-        .border_color(if pressed {
-            rgb(0x7cc1ff)
-        } else {
-            rgb(0x323740)
+            rgb(0x131519)
         })
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
-        .font_weight(FontWeight::BOLD)
         .text_color(if pressed {
-            rgb(0xffffff)
+            rgb(0x050505)
         } else {
-            rgb(0x9aa1a9)
+            rgb(0x6e7580)
         })
         .child(label.to_string())
 }
@@ -843,51 +565,38 @@ fn render_dpad(b: ButtonState) -> impl IntoElement {
         .flex()
         .flex_col()
         .items_center()
-        .gap_1()
+        .gap(px(3.))
         .child(dpad_cell("▲", b.dpad_up))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(3.))
                 .child(dpad_cell("◀", b.dpad_left))
-                .child(
-                    div()
-                        .size(px(34.))
-                        .rounded(px(8.))
-                        .bg(rgb(0x14171b))
-                        .border_1()
-                        .border_color(rgb(0x23272f)),
-                )
+                .child(div().size(px(30.)).rounded(px(6.)).bg(rgb(0x0d0f12)))
                 .child(dpad_cell("▶", b.dpad_right)),
         )
         .child(dpad_cell("▼", b.dpad_down))
 }
 
-fn face_btn(label: &str, pressed: bool, active_hex: u32) -> impl IntoElement {
+fn face_btn(label: &str, pressed: bool) -> impl IntoElement {
     div()
-        .size(px(36.))
+        .size(px(32.))
         .rounded_full()
         .bg(if pressed {
-            rgb(active_hex)
+            rgb(0xf2f4f7)
         } else {
-            rgb(0x1f2228)
-        })
-        .border_1()
-        .border_color(if pressed {
-            rgb(0xffffff)
-        } else {
-            rgb(0x323740)
+            rgb(0x131519)
         })
         .flex()
         .items_center()
         .justify_center()
-        .text_sm()
-        .font_weight(FontWeight::BOLD)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if pressed {
-            rgb(0xffffff)
+            rgb(0x050505)
         } else {
-            rgb(active_hex)
+            rgb(0x9aa1ab)
         })
         .child(label.to_string())
 }
@@ -902,65 +611,40 @@ fn render_face_buttons(b: ButtonState, is_ps: bool) -> impl IntoElement {
         .flex()
         .flex_col()
         .items_center()
-        .gap_1()
-        .child(face_btn(top, b.triangle, 0x3ddb8a))
+        .gap(px(3.))
+        .child(face_btn(top, b.triangle))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .child(face_btn(left, b.square, 0xb88cff))
-                .child(div().size(px(34.)))
-                .child(face_btn(right, b.circle, 0xff6b62)),
+                .gap(px(3.))
+                .child(face_btn(left, b.square))
+                .child(div().size(px(30.)))
+                .child(face_btn(right, b.circle)),
         )
-        .child(face_btn(bottom, b.cross, 0x57adff))
+        .child(face_btn(bottom, b.cross))
 }
 
-fn small_pill(label: &str, pressed: bool) -> impl IntoElement {
-    div()
-        .px_2()
-        .py_1()
-        .rounded_full()
-        .bg(if pressed {
-            rgb(0x57adff)
-        } else {
-            rgb(0x1f2228)
-        })
-        .border_1()
-        .border_color(if pressed {
-            rgb(0x7cc1ff)
-        } else {
-            rgb(0x323740)
-        })
-        .text_size(px(10.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(if pressed {
-            rgb(0xffffff)
-        } else {
-            rgb(0x9aa1a9)
-        })
-        .child(label.to_string())
-}
-
-fn render_touchpad_cluster(
+fn render_touchpad_center(
     ctrl: &ControllerState,
     lb_color: gpui::Rgba,
     phase_secs: f32,
-    secondary: gpui::Rgba,
+    muted: gpui::Rgba,
+    subtle: gpui::Rgba,
 ) -> impl IntoElement {
     let b = ctrl.buttons;
-    let pad_w = 200.0f32;
-    let pad_h = 104.0f32;
+    let pad_w = 216.0f32;
+    let pad_h = 112.0f32;
 
     let mut pad = div()
         .w(px(pad_w))
         .h(px(pad_h))
         .relative()
-        .rounded(px(14.))
+        .rounded(px(12.))
         .bg(if b.touchpad {
-            rgb(0x1b2736)
+            rgb(0x151e29)
         } else {
-            rgb(0x0d0f13)
+            rgb(0x0d0f12)
         })
         .border_2()
         .border_color(if b.touchpad {
@@ -968,28 +652,9 @@ fn render_touchpad_cluster(
         } else if ctrl.has_hid_output {
             lb_color
         } else {
-            rgb(0x2d323b)
+            rgb(0x1e2228)
         })
-        .overflow_hidden()
-        // Subtle center crosshairs
-        .child(
-            div()
-                .absolute()
-                .top(px(pad_h / 2.0))
-                .left(px(0.))
-                .w_full()
-                .h(px(1.))
-                .bg(rgb(0x1c2028)),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(pad_w / 2.0))
-                .top(px(0.))
-                .h_full()
-                .w(px(1.))
-                .bg(rgb(0x1c2028)),
-        );
+        .overflow_hidden();
 
     if !ctrl.has_touchpad {
         pad = pad.child(
@@ -999,488 +664,247 @@ fn render_touchpad_cluster(
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgb(0x525862))
+                .text_color(subtle)
                 .child("No Touchpad"),
         );
     } else {
-        let dot_colors = [rgb(0x57adff), rgb(0x3ddb8a)];
+        let dot_colors = [rgb(0x57adff), rgb(0xf2f4f7)];
         for (idx, touch) in ctrl.touches.iter().enumerate() {
             if touch.active {
-                let x = (touch.norm_x() * (pad_w - 18.0)).clamp(0.0, pad_w - 18.0);
-                let y = (touch.norm_y() * (pad_h - 18.0)).clamp(0.0, pad_h - 18.0);
+                let x = (touch.norm_x() * (pad_w - 14.0)).clamp(0.0, pad_w - 14.0);
+                let y = (touch.norm_y() * (pad_h - 14.0)).clamp(0.0, pad_h - 14.0);
                 pad = pad.child(
                     div()
                         .absolute()
                         .left(px(x))
                         .top(px(y))
-                        .size(px(18.))
+                        .size(px(14.))
                         .rounded_full()
-                        .bg(dot_colors[idx])
-                        .border_2()
-                        .border_color(rgb(0xffffff))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x050505))
-                        .child(format!("{}", idx + 1)),
+                        .bg(dot_colors[idx]),
                 );
             }
         }
     }
 
-    // 5 Player LEDs bar directly beneath touchpad
-    let mut led_bar = div().flex().items_center().justify_center().gap_2().pt_1();
+    // 5 Player LEDs directly under touchpad
+    let mut leds = div().flex().items_center().justify_center().gap_2().pt_1();
     for i in 0..5 {
         let on = (ctrl.output.player_leds & (1 << i)) != 0 && ctrl.has_hid_output;
-        led_bar = led_bar.child(div().size(px(6.)).rounded_full().bg(if on {
-            rgb(0xffffff)
+        leds = leds.child(div().size(px(5.)).rounded_full().bg(if on {
+            rgb(0xf2f4f7)
         } else {
-            rgb(0x2a2e36)
+            rgb(0x23272e)
         }));
     }
 
-    let touch_readout = if ctrl.has_touchpad {
-        let fmt_t = |label: &str, t: TouchPoint| {
-            if t.active {
-                format!("{label}: {:4},{:4}", t.x, t.y)
-            } else {
-                format!("{label}: —")
-            }
-        };
-        format!(
-            "{}   {}",
-            fmt_t("T1", ctrl.touches[0]),
-            fmt_t("T2", ctrl.touches[1])
-        )
+    // Quiet touch coordinates
+    let coords = if ctrl.has_touchpad {
+        let parts: Vec<String> = ctrl
+            .touches
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.active)
+            .map(|(i, t)| format!("T{} {},{}", i + 1, t.x, t.y))
+            .collect();
+        if parts.is_empty() {
+            "—".to_string()
+        } else {
+            parts.join("  ·  ")
+        }
     } else {
-        "Touchpad unavailable".to_string()
+        String::new()
     };
 
     let mute_led_color = match ctrl.output.mute_led {
-        MuteLedMode::Off => rgb(0x3a3f48),
+        MuteLedMode::Off => rgb(0x2f343d),
         MuteLedMode::Solid => rgb(0xff9f43),
         MuteLedMode::Pulse => {
-            let wave = 0.25 + 0.75 * (0.5 + 0.5 * (phase_secs * 5.0).sin());
+            let wave = 0.22 + 0.78 * (0.5 + 0.5 * (phase_secs * 5.0).sin());
             rgb(scaled_rgb_u32([0xff, 0x9f, 0x43], wave))
         }
     };
+
+    let micro_btn = |label: &str, pressed: bool| {
+        div()
+            .px_2()
+            .py(px(2.))
+            .rounded(px(5.))
+            .bg(if pressed {
+                rgb(0x57adff)
+            } else {
+                rgb(0x131519)
+            })
+            .text_size(px(10.))
+            .text_color(if pressed { rgb(0x050505) } else { muted })
+            .child(label.to_string())
+    };
+
+    let center_buttons = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .child(micro_btn(
+            if ctrl.kind.is_playstation() {
+                "Create"
+            } else {
+                "View"
+            },
+            b.create,
+        ))
+        .child(micro_btn(
+            if ctrl.kind.is_playstation() {
+                "PS"
+            } else {
+                "Home"
+            },
+            b.ps,
+        ))
+        .child(
+            div()
+                .px_2()
+                .py(px(2.))
+                .rounded(px(5.))
+                .bg(if b.mute { rgb(0x57adff) } else { rgb(0x131519) })
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().size(px(5.)).rounded_full().bg(mute_led_color))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(if b.mute { rgb(0x050505) } else { muted })
+                        .child("Mute"),
+                ),
+        )
+        .child(micro_btn(
+            if ctrl.kind.is_playstation() {
+                "Options"
+            } else {
+                "Menu"
+            },
+            b.options,
+        ));
 
     div()
         .flex()
         .flex_col()
         .items_center()
         .gap_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(small_pill(
-                    if ctrl.kind.is_playstation() {
-                        "Create"
-                    } else {
-                        "View"
-                    },
-                    b.create,
-                ))
-                .child(pad)
-                .child(small_pill(
-                    if ctrl.kind.is_playstation() {
-                        "Options"
-                    } else {
-                        "Menu"
-                    },
-                    b.options,
-                )),
-        )
-        .child(led_bar)
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(secondary)
-                .child(touch_readout),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .pt_1()
-                .child(small_pill(
-                    if ctrl.kind.is_playstation() {
-                        "PS"
-                    } else {
-                        "Home"
-                    },
-                    b.ps,
-                ))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_full()
-                        .bg(if b.mute { rgb(0xff9f43) } else { rgb(0x1f2228) })
-                        .border_1()
-                        .border_color(if b.mute { rgb(0xffbe76) } else { rgb(0x323740) })
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().size(px(6.)).rounded_full().bg(mute_led_color))
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if b.mute { rgb(0x050505) } else { rgb(0x9aa1a9) })
-                                .child("Mute"),
-                        ),
-                ),
-        )
+        .child(pad)
+        .child(leds)
+        .child(div().text_size(px(10.)).text_color(subtle).child(coords))
+        .child(center_buttons)
 }
 
-fn stick_scope(
-    title: &str,
-    click_label: &str,
-    xy: [f32; 2],
-    clicked: bool,
-    secondary: gpui::Rgba,
-) -> impl IntoElement {
-    let size_px = 98.0f32;
-    let radius = size_px / 2.0 - 8.0;
-    let dot_x = size_px / 2.0 + xy[0].clamp(-1.0, 1.0) * radius - 7.0;
-    let dot_y = size_px / 2.0 - xy[1].clamp(-1.0, 1.0) * radius - 7.0;
-    let mag = (xy[0] * xy[0] + xy[1] * xy[1]).sqrt().min(1.0);
+fn stick_scope(label: &str, stick: [f32; 2], pressed: bool, muted: gpui::Rgba) -> impl IntoElement {
+    let size = 104.0f32;
+    let half = size / 2.0;
+    let r = half - 8.0;
+    let dx = (stick[0].clamp(-1.0, 1.0) * r).clamp(-r, r);
+    let dy = (stick[1].clamp(-1.0, 1.0) * r).clamp(-r, r);
 
     div()
-        .flex_1()
-        .bg(rgb(0x101216))
-        .border_1()
-        .border_color(if clicked {
-            rgb(0x57adff)
-        } else {
-            rgb(0x242830)
-        })
-        .rounded(px(16.))
-        .p_3()
-        .flex()
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .size(px(size_px))
-                .relative()
-                .rounded_full()
-                .bg(rgb(0x090b0e))
-                .border_1()
-                .border_color(if clicked {
-                    rgb(0x57adff)
-                } else {
-                    rgb(0x2e333c)
-                })
-                // Crosshairs
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(size_px / 2.0))
-                        .left(px(0.))
-                        .w_full()
-                        .h(px(1.))
-                        .bg(rgb(0x1e232b)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(size_px / 2.0))
-                        .top(px(0.))
-                        .h_full()
-                        .w(px(1.))
-                        .bg(rgb(0x1e232b)),
-                )
-                // Inner 15% deadzone ring
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(size_px / 2.0 - 12.0))
-                        .top(px(size_px / 2.0 - 12.0))
-                        .size(px(24.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(0x2a303a)),
-                )
-                // Live stick position dot
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(dot_x))
-                        .top(px(dot_y))
-                        .size(px(14.))
-                        .rounded_full()
-                        .bg(if clicked {
-                            rgb(0x3ddb8a)
-                        } else {
-                            rgb(0x57adff)
-                        })
-                        .border_2()
-                        .border_color(rgb(0xffffff)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .child(title.to_string()),
-                        )
-                        .child(small_pill(click_label, clicked)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(secondary)
-                        .child(format!("X  {:+.2}", xy[0])),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(secondary)
-                        .child(format!("Y  {:+.2}", xy[1])),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x6c7480))
-                        .child(format!("R   {:.2}", mag)),
-                ),
-        )
-}
-
-fn render_imu_and_status(
-    ctrl: &ControllerState,
-    card: gpui::Rgba,
-    card_border: gpui::Rgba,
-    secondary: gpui::Rgba,
-) -> impl IntoElement {
-    let imu: ImuState = ctrl.imu;
-    div()
-        .w_full()
-        .bg(card)
-        .border_1()
-        .border_color(card_border)
-        .rounded(px(18.))
-        .p_3()
         .flex()
         .flex_col()
+        .items_center()
         .gap_2()
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
+                .size(px(size))
+                .relative()
+                .rounded_full()
+                .bg(rgb(0x0c0e11))
+                .border_1()
+                .border_color(if pressed {
+                    rgb(0x57adff)
+                } else {
+                    rgb(0x23272f)
+                })
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Motion Sensors (IMU)"),
+                        .absolute()
+                        .top(px(half))
+                        .left(px(0.))
+                        .w_full()
+                        .h(px(1.))
+                        .bg(rgb(0x181b21)),
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(secondary)
-                        .child(if ctrl.has_imu {
-                            "6-axis Gyro + Accel"
+                        .absolute()
+                        .left(px(half))
+                        .top(px(0.))
+                        .h_full()
+                        .w(px(1.))
+                        .bg(rgb(0x181b21)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(half + dx - 5.0))
+                        .top(px(half + dy - 5.0))
+                        .size(px(10.))
+                        .rounded_full()
+                        .bg(if pressed {
+                            rgb(0xffffff)
                         } else {
-                            "Not exposed on this controller"
+                            rgb(0x57adff)
                         }),
                 ),
         )
         .child(
             div()
-                .w_full()
-                .flex()
-                .gap_4()
-                .opacity(if ctrl.has_imu { 1.0 } else { 0.45 })
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(secondary)
-                                .child("Gyroscope (rad/s)"),
-                        )
-                        .child(signed_bar("Pitch", imu.gyro[0], 6.0, rgb(0x57adff)))
-                        .child(signed_bar("Yaw", imu.gyro[1], 6.0, rgb(0x3ddb8a)))
-                        .child(signed_bar("Roll", imu.gyro[2], 6.0, rgb(0xb88cff))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(secondary)
-                                .child("Accelerometer (g)"),
-                        )
-                        .child(signed_bar("X", imu.accel[0], 2.0, rgb(0xff9f43)))
-                        .child(signed_bar("Y", imu.accel[1], 2.0, rgb(0x57adff)))
-                        .child(signed_bar("Z", imu.accel[2], 2.0, rgb(0x3ddb8a))),
-                ),
+                .text_xs()
+                .text_color(muted)
+                .child(format!("{label}  {:+.2}, {:+.2}", stick[0], stick[1])),
         )
 }
 
-fn signed_bar(label: &str, value: f32, max_abs: f32, color: gpui::Rgba) -> impl IntoElement {
-    let norm = (value / max_abs).clamp(-1.0, 1.0);
-    let half_pct = norm.abs() * 0.5;
-    let left_pct = if norm >= 0.0 { 0.5 } else { 0.5 - half_pct };
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .w(px(36.))
-                .text_xs()
-                .text_color(rgb(0x8f969e))
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h(px(8.))
-                .relative()
-                .rounded_full()
-                .bg(rgb(0x0d0f12))
-                .border_1()
-                .border_color(rgb(0x232730))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .left(gpui::relative(0.5))
-                        .top(px(0.))
-                        .w(px(1.))
-                        .h_full()
-                        .bg(rgb(0x323742)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(gpui::relative(left_pct))
-                        .top(px(0.))
-                        .w(gpui::relative(half_pct))
-                        .h_full()
-                        .bg(color),
-                ),
-        )
-        .child(
-            div()
-                .w(px(46.))
-                .text_xs()
-                .text_color(rgb(0xb8bec6))
-                .child(format!("{:+.2}", value)),
-        )
-}
-
-fn render_lighting_card(
+fn render_inspector(
     cx: &Context<AppView>,
     ctrl: &ControllerState,
-    card: gpui::Rgba,
-    card_border: gpui::Rgba,
-    secondary: gpui::Rgba,
+    target: TriggerTarget,
+    hairline: gpui::Rgba,
+    muted: gpui::Rgba,
 ) -> impl IntoElement {
-    let enabled = ctrl.has_hid_output;
-    let is_ds = ctrl.kind.is_dualsense();
+    let hid = ctrl.has_hid_output;
+    let is_ds = ctrl.has_adaptive_triggers;
     let out = ctrl.output;
     let id = ctrl.id.clone();
-    let [r, g, b] = out.lightbar_rgb;
 
-    let presets: [(&str, [u8; 3]); 8] = [
-        ("PS Blue", [0x00, 0x66, 0xff]),
-        ("White", [0xff, 0xff, 0xff]),
-        ("Red", [0xff, 0x2a, 0x3c]),
-        ("Emerald", [0x1e, 0xd7, 0x76]),
-        ("Violet", [0x9b, 0x51, 0xff]),
-        ("Amber", [0xff, 0x99, 0x00]),
-        ("Cyan", [0x00, 0xd8, 0xff]),
-        ("Off", [0x00, 0x00, 0x00]),
+    // 1. Lightbar
+    let presets: [([u8; 3], &str); 8] = [
+        ([0x00, 0x66, 0xff], "blue"),
+        ([0xff, 0xff, 0xff], "white"),
+        ([0xff, 0x3b, 0x30], "red"),
+        ([0x1e, 0xd7, 0x76], "green"),
+        ([0x9b, 0x59, 0xff], "violet"),
+        ([0xff, 0x9f, 0x0a], "amber"),
+        ([0x00, 0xd4, 0xff], "cyan"),
+        ([0x00, 0x00, 0x00], "off"),
     ];
-
     let mut swatches = div().flex().items_center().gap_2();
-    for (idx, (_, color)) in presets.iter().enumerate() {
-        let active_swatch = out.lightbar_rgb == *color && !ctrl.rainbow;
+    for (color, name) in presets {
+        let active = !ctrl.rainbow && out.lightbar_rgb == color;
         let id_c = id.clone();
-        let mut next_out = out;
-        next_out.lightbar_rgb = *color;
+        let mut next = out;
+        next.lightbar_rgb = color;
         swatches = swatches.child(
             div()
-                .id(SharedString::from(format!("lb-preset-{idx}")))
-                .size(px(26.))
-                .rounded_full()
-                .bg(rgb(rgb_u32(*color)))
-                .border_2()
-                .border_color(if active_swatch {
-                    rgb(0xffffff)
-                } else {
-                    rgb(0x3a3f48)
-                })
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if enabled {
-                            this.controllers.set_rainbow(&id_c, false);
-                            this.controllers.apply_output(&id_c, next_out);
-                            cx.notify();
-                        }
-                    }),
-                ),
-        );
-    }
-
-    let id_rainbow = id.clone();
-    let rainbow_on = ctrl.rainbow;
-
-    // 5 Player LEDs + presets
-    let mut led_dots = div().flex().items_center().gap_2();
-    for i in 0..5u8 {
-        let bit = 1u8 << i;
-        let on = (out.player_leds & bit) != 0;
-        let id_c = id.clone();
-        let mut next_out = out;
-        next_out.player_leds ^= bit;
-        led_dots = led_dots.child(
-            div()
-                .id(SharedString::from(format!("player-led-{i}")))
+                .id(SharedString::from(format!("sw-{name}")))
                 .size(px(18.))
                 .rounded_full()
-                .bg(if on { rgb(0xffffff) } else { rgb(0x1f2228) })
-                .border_1()
-                .border_color(if on { rgb(0x57adff) } else { rgb(0x383c42) })
+                .bg(rgb(scaled_rgb_u32(color, 1.0)))
+                .border_2()
+                .border_color(if active { rgb(0xffffff) } else { rgb(0x2a2e35) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        if enabled && is_ds {
-                            this.controllers.apply_output(&id_c, next_out);
+                        if hid {
+                            this.controllers.set_rainbow(&id_c, false);
+                            this.controllers.apply_output(&id_c, next);
                             cx.notify();
                         }
                     }),
@@ -1488,268 +912,441 @@ fn render_lighting_card(
         );
     }
 
-    let led_presets: [(&str, u8); 6] = [
-        ("Off", 0x00),
-        ("P1", 0x04),
-        ("P2", 0x0a),
-        ("P3", 0x15),
-        ("P4", 0x1b),
-        ("All", 0x1f),
-    ];
-    let mut led_preset_row = div().flex().items_center().gap_1();
-    for (idx, (label, mask)) in led_presets.iter().enumerate() {
-        let active_p = (out.player_leds & 0x1f) == *mask;
-        let id_c = id.clone();
-        let mut next_out = out;
-        next_out.player_leds = *mask;
-        led_preset_row = led_preset_row.child(segment_pill(
-            cx,
-            &format!("led-preset-{idx}"),
-            label,
-            active_p,
-            move |this| {
-                if enabled && is_ds {
-                    this.controllers.apply_output(&id_c, next_out);
-                }
-            },
-        ));
-    }
+    let id_rb = id.clone();
+    let rb = ctrl.rainbow;
 
-    let brightness_row = div()
+    let brightness = div()
         .flex()
         .items_center()
         .gap_1()
-        .child(brightness_pill(
+        .child(brightness_tab(
             cx,
             &id,
             out,
-            enabled && is_ds,
+            hid && is_ds,
             "High",
             LightbarBrightness::High,
         ))
-        .child(brightness_pill(
+        .child(brightness_tab(
             cx,
             &id,
             out,
-            enabled && is_ds,
+            hid && is_ds,
             "Med",
             LightbarBrightness::Medium,
         ))
-        .child(brightness_pill(
+        .child(brightness_tab(
             cx,
             &id,
             out,
-            enabled && is_ds,
+            hid && is_ds,
             "Low",
             LightbarBrightness::Low,
         ));
 
-    let mute_row = div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(mute_pill(
-            cx,
-            &id,
-            out,
-            enabled && is_ds,
-            "Off",
-            MuteLedMode::Off,
-        ))
-        .child(mute_pill(
-            cx,
-            &id,
-            out,
-            enabled && is_ds,
-            "Solid",
-            MuteLedMode::Solid,
-        ))
-        .child(mute_pill(
-            cx,
-            &id,
-            out,
-            enabled && is_ds,
-            "Pulse",
-            MuteLedMode::Pulse,
-        ));
-
-    div()
+    let lightbar_section = div()
         .w_full()
-        .bg(card)
-        .border_1()
-        .border_color(card_border)
-        .rounded(px(18.))
-        .p_3()
-        .opacity(if enabled { 1.0 } else { 0.45 })
+        .pb_4()
+        .border_b_1()
+        .border_color(hairline)
+        .opacity(if hid { 1.0 } else { 0.4 })
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_3()
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .child("Lightbar & LEDs"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(secondary)
-                                .child(format!("#{r:02X}{g:02X}{b:02X}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("lb-rainbow")
-                        .px_2()
-                        .py_1()
-                        .rounded_full()
-                        .bg(if rainbow_on {
-                            rgb(0x57adff)
-                        } else {
-                            rgb(0x24262a)
-                        })
-                        .border_1()
-                        .border_color(if rainbow_on {
-                            rgb(0x7cc1ff)
-                        } else {
-                            rgb(0x383c42)
-                        })
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if rainbow_on {
-                            rgb(0xffffff)
-                        } else {
-                            rgb(0xc8ced6)
-                        })
-                        .child("Rainbow")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if enabled {
-                                    this.controllers.set_rainbow(&id_rainbow, !rainbow_on);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                ),
+                .child(section_title("Lightbar", muted))
+                .child(text_tab(cx, "lb-rainbow", "Rainbow", rb, move |this| {
+                    if hid {
+                        this.controllers.set_rainbow(&id_rb, !rb);
+                    }
+                })),
         )
         .child(swatches)
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .child(rgb_step_bar(cx, "R", r, 0xff5252, &id, out, enabled, 0))
-                .child(rgb_step_bar(cx, "G", g, 0x3ddb8a, &id, out, enabled, 1))
-                .child(rgb_step_bar(cx, "B", b, 0x57adff, &id, out, enabled, 2)),
-        )
-        .child(
-            div()
-                .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().text_color(secondary).child("Brightness"))
-                .child(brightness_row),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().text_color(secondary).child("Player LEDs"))
-                        .child(led_dots),
-                )
-                .child(led_preset_row),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(secondary).child("Mute LED"))
-                .child(mute_row),
-        )
-}
+                .child(div().text_xs().text_color(muted).child("Brightness"))
+                .child(brightness),
+        );
 
-fn rgb_step_bar(
-    cx: &Context<AppView>,
-    label: &str,
-    value: u8,
-    fill_hex: u32,
-    id: &str,
-    out: DualSenseOutput,
-    enabled: bool,
-    channel: usize,
-) -> impl IntoElement {
-    let steps = 16usize;
-    let active_step = ((value as f32 / 255.0) * (steps - 1) as f32).round() as usize;
-    let mut bar = div().flex_1().flex().items_center().gap(px(2.));
-    for s in 0..steps {
-        let filled = s <= active_step && value > 0;
-        let next_val = ((s as f32 / (steps - 1) as f32) * 255.0).round() as u8;
-        let id_c = id.to_string();
-        let mut next_out = out;
-        next_out.lightbar_rgb[channel] = next_val;
-        bar = bar.child(
+    // 2. Player & Mute LEDs
+    let mut led_dots = div().flex().items_center().gap_2();
+    for i in 0..5u8 {
+        let bit = 1u8 << i;
+        let on = (out.player_leds & bit) != 0;
+        let id_c = id.clone();
+        let mut next = out;
+        next.player_leds ^= bit;
+        led_dots = led_dots.child(
             div()
-                .id(SharedString::from(format!("rgb-{channel}-{s}")))
-                .flex_1()
-                .h(px(9.))
-                .rounded(px(3.))
-                .bg(if filled { rgb(fill_hex) } else { rgb(0x1b1e24) })
+                .id(SharedString::from(format!("pled-{i}")))
+                .size(px(16.))
+                .rounded_full()
+                .bg(if on { rgb(0xf2f4f7) } else { rgb(0x181b20) })
+                .border_1()
+                .border_color(if on { rgb(0xffffff) } else { rgb(0x2c313a) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
-                        if enabled {
-                            this.controllers.set_rainbow(&id_c, false);
-                            this.controllers.apply_output(&id_c, next_out);
+                        if hid && is_ds {
+                            this.controllers.apply_output(&id_c, next);
                             cx.notify();
                         }
                     }),
                 ),
         );
     }
-    div()
-        .w_full()
+
+    let mute_tabs = div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1()
+        .child(mute_tab(
+            cx,
+            &id,
+            out,
+            hid && is_ds,
+            "Off",
+            MuteLedMode::Off,
+        ))
+        .child(mute_tab(
+            cx,
+            &id,
+            out,
+            hid && is_ds,
+            "Solid",
+            MuteLedMode::Solid,
+        ))
+        .child(mute_tab(
+            cx,
+            &id,
+            out,
+            hid && is_ds,
+            "Pulse",
+            MuteLedMode::Pulse,
+        ));
+
+    let leds_section = div()
+        .w_full()
+        .py_4()
+        .border_b_1()
+        .border_color(hairline)
+        .opacity(if hid && is_ds { 1.0 } else { 0.4 })
+        .flex()
+        .flex_col()
+        .gap_3()
         .child(
             div()
-                .w(px(14.))
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0x8f969e))
-                .child(label.to_string()),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(muted).child("Player LEDs"))
+                .child(led_dots),
         )
-        .child(bar)
         .child(
             div()
-                .w(px(28.))
-                .text_xs()
-                .text_color(rgb(0xb8bec6))
-                .child(format!("{value:3}")),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(muted).child("Mute LED"))
+                .child(mute_tabs),
+        );
+
+    // 3. Adaptive Triggers
+    let current_effect = match target {
+        TriggerTarget::Right => out.right_trigger,
+        TriggerTarget::Left | TriggerTarget::Both => out.left_trigger,
+    };
+
+    let target_tabs = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(text_tab(
+            cx,
+            "trig-both",
+            "Both",
+            target == TriggerTarget::Both,
+            |this| this.controllers.trigger_target = TriggerTarget::Both,
+        ))
+        .child(text_tab(
+            cx,
+            "trig-l2",
+            "L2",
+            target == TriggerTarget::Left,
+            |this| this.controllers.trigger_target = TriggerTarget::Left,
+        ))
+        .child(text_tab(
+            cx,
+            "trig-r2",
+            "R2",
+            target == TriggerTarget::Right,
+            |this| this.controllers.trigger_target = TriggerTarget::Right,
+        ));
+
+    let preset_tabs = div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .child(trigger_preset_tab(
+            cx,
+            "tp-off",
+            "Off",
+            matches!(current_effect, TriggerEffect::Off),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Off,
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-soft",
+            "Soft",
+            matches!(current_effect, TriggerEffect::Feedback { strength, .. } if strength <= 4),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Feedback {
+                position: 2,
+                strength: 3,
+            },
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-rigid",
+            "Rigid",
+            matches!(current_effect, TriggerEffect::Feedback { strength, .. } if strength > 4),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Feedback {
+                position: 0,
+                strength: 8,
+            },
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-weapon",
+            "Weapon",
+            matches!(current_effect, TriggerEffect::Weapon { .. }),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Weapon {
+                start: 2,
+                end: 6,
+                strength: 7,
+            },
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-vib",
+            "Pulse",
+            matches!(current_effect, TriggerEffect::Vibration { .. }),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Vibration {
+                position: 1,
+                amplitude: 7,
+                frequency: 28,
+            },
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-bow",
+            "Bow",
+            matches!(current_effect, TriggerEffect::Bow { .. }),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::Bow {
+                start: 1,
+                end: 6,
+                strength: 6,
+                snap_force: 7,
+            },
+        ))
+        .child(trigger_preset_tab(
+            cx,
+            "tp-slope",
+            "Slope",
+            matches!(current_effect, TriggerEffect::SlopeFeedback { .. }),
+            &id,
+            out,
+            target,
+            is_ds,
+            TriggerEffect::SlopeFeedback {
+                start: 1,
+                end: 8,
+                start_strength: 2,
+                end_strength: 8,
+            },
+        ));
+
+    let params = render_trigger_params(cx, current_effect, &id, out, target, is_ds, muted);
+
+    let triggers_section = div()
+        .w_full()
+        .py_4()
+        .border_b_1()
+        .border_color(hairline)
+        .opacity(if is_ds { 1.0 } else { 0.4 })
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title("Adaptive Triggers", muted))
+                .child(target_tabs),
+        )
+        .child(preset_tabs)
+        .when_some(params, |d, p| d.child(p));
+
+    // 4. Rumble
+    let id_l = id.clone();
+    let id_r = id.clone();
+    let id_b = id.clone();
+    let id_s = id.clone();
+    let mut stop_out = out;
+    stop_out.rumble_left = 0;
+    stop_out.rumble_right = 0;
+
+    let rumble_section = div()
+        .w_full()
+        .pt_4()
+        .opacity(if hid { 1.0 } else { 0.4 })
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(section_title("Rumble", muted))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(rumble_bar(
+                    cx,
+                    "L",
+                    out.rumble_left,
+                    &id,
+                    out,
+                    hid,
+                    true,
+                    muted,
+                ))
+                .child(rumble_bar(
+                    cx,
+                    "R",
+                    out.rumble_right,
+                    &id,
+                    out,
+                    hid,
+                    false,
+                    muted,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(text_tab(cx, "rumble-pl", "Pulse L", false, move |this| {
+                    if hid {
+                        this.controllers.pulse_rumble(&id_l, 220, 0, 350);
+                    }
+                }))
+                .child(text_tab(cx, "rumble-pr", "Pulse R", false, move |this| {
+                    if hid {
+                        this.controllers.pulse_rumble(&id_r, 0, 220, 350);
+                    }
+                }))
+                .child(text_tab(cx, "rumble-pb", "Dual", false, move |this| {
+                    if hid {
+                        this.controllers.pulse_rumble(&id_b, 255, 255, 450);
+                    }
+                }))
+                .child(text_tab(cx, "rumble-stop", "Stop", false, move |this| {
+                    if hid {
+                        this.controllers.apply_output(&id_s, stop_out);
+                    }
+                })),
+        );
+
+    div()
+        .w(px(320.))
+        .h_full()
+        .id("ctrl-inspector")
+        .overflow_y_scroll()
+        .border_l_1()
+        .border_color(hairline)
+        .px_5()
+        .py_5()
+        .flex()
+        .flex_col()
+        .child(lightbar_section)
+        .child(leds_section)
+        .child(triggers_section)
+        .child(rumble_section)
+}
+
+fn section_title(text: &str, muted: gpui::Rgba) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(muted)
+        .child(text.to_string())
+}
+
+fn text_tab(
+    cx: &Context<AppView>,
+    id: impl Into<SharedString>,
+    label: &str,
+    active: bool,
+    f: impl Fn(&mut AppView) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px_2()
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(if active { rgb(0x232730) } else { rgb(0x050505) })
+        .hover(|d| d.bg(if active { rgb(0x2a2f3a) } else { rgb(0x14171c) }))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { rgb(0xf2f4f7) } else { rgb(0x7c838d) })
+        .child(label.to_string())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                f(this);
+                cx.notify();
+            }),
         )
 }
 
-fn brightness_pill(
+fn brightness_tab(
     cx: &Context<AppView>,
     id: &str,
     out: DualSenseOutput,
@@ -1758,22 +1355,22 @@ fn brightness_pill(
     mode: LightbarBrightness,
 ) -> impl IntoElement {
     let id_c = id.to_string();
-    let mut next_out = out;
-    next_out.lightbar_brightness = mode;
-    segment_pill(
+    let mut next = out;
+    next.lightbar_brightness = mode;
+    text_tab(
         cx,
-        format!("bright-{label}"),
+        format!("br-{label}"),
         label,
         out.lightbar_brightness == mode,
         move |this| {
             if enabled {
-                this.controllers.apply_output(&id_c, next_out);
+                this.controllers.apply_output(&id_c, next);
             }
         },
     )
 }
 
-fn mute_pill(
+fn mute_tab(
     cx: &Context<AppView>,
     id: &str,
     out: DualSenseOutput,
@@ -1782,16 +1379,16 @@ fn mute_pill(
     mode: MuteLedMode,
 ) -> impl IntoElement {
     let id_c = id.to_string();
-    let mut next_out = out;
-    next_out.mute_led = mode;
-    segment_pill(
+    let mut next = out;
+    next.mute_led = mode;
+    text_tab(
         cx,
-        format!("mute-led-{label}"),
+        format!("mu-{label}"),
         label,
         out.mute_led == mode,
         move |this| {
             if enabled {
-                this.controllers.apply_output(&id_c, next_out);
+                this.controllers.apply_output(&id_c, next);
             }
         },
     )
@@ -1814,360 +1411,309 @@ fn apply_trigger_effect(
     next
 }
 
-fn render_adaptive_triggers_card(
+#[allow(clippy::too_many_arguments)]
+fn trigger_preset_tab(
     cx: &Context<AppView>,
-    ctrl: &ControllerState,
+    id: &str,
+    label: &str,
+    active: bool,
+    ctrl_id: &str,
+    out: DualSenseOutput,
     target: TriggerTarget,
-    card: gpui::Rgba,
-    card_border: gpui::Rgba,
-    secondary: gpui::Rgba,
+    enabled: bool,
+    effect: TriggerEffect,
 ) -> impl IntoElement {
-    let enabled = ctrl.has_adaptive_triggers;
-    let out = ctrl.output;
-    let id = ctrl.id.clone();
-
-    let current_effect = match target {
-        TriggerTarget::Right => out.right_trigger,
-        TriggerTarget::Left | TriggerTarget::Both => out.left_trigger,
-    };
-
-    let target_row = div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(segment_pill(
-            cx,
-            "trig-target-both",
-            "Both",
-            target == TriggerTarget::Both,
-            |this| this.controllers.trigger_target = TriggerTarget::Both,
-        ))
-        .child(segment_pill(
-            cx,
-            "trig-target-l2",
-            "L2",
-            target == TriggerTarget::Left,
-            |this| this.controllers.trigger_target = TriggerTarget::Left,
-        ))
-        .child(segment_pill(
-            cx,
-            "trig-target-r2",
-            "R2",
-            target == TriggerTarget::Right,
-            |this| this.controllers.trigger_target = TriggerTarget::Right,
-        ));
-
-    let presets: [(&str, TriggerEffect); 7] = [
-        ("Off", TriggerEffect::Off),
-        (
-            "Soft",
-            TriggerEffect::Feedback {
-                position: 2,
-                strength: 3,
-            },
-        ),
-        (
-            "Rigid",
-            TriggerEffect::Feedback {
-                position: 0,
-                strength: 8,
-            },
-        ),
-        (
-            "Weapon",
-            TriggerEffect::Weapon {
-                start: 2,
-                end: 6,
-                strength: 7,
-            },
-        ),
-        (
-            "Machine Gun",
-            TriggerEffect::Vibration {
-                position: 2,
-                amplitude: 7,
-                frequency: 35,
-            },
-        ),
-        (
-            "Bow",
-            TriggerEffect::Bow {
-                start: 1,
-                end: 6,
-                strength: 5,
-                snap_force: 7,
-            },
-        ),
-        (
-            "Slope",
-            TriggerEffect::SlopeFeedback {
-                start: 1,
-                end: 9,
-                start_strength: 1,
-                end_strength: 8,
-            },
-        ),
-    ];
-
-    let mut preset_row = div().flex().flex_wrap().gap_1();
-    for (idx, (label, eff)) in presets.iter().enumerate() {
-        let is_active = std::mem::discriminant(&current_effect) == std::mem::discriminant(eff)
-            && match (current_effect, *eff) {
-                (
-                    TriggerEffect::Feedback { strength: a, .. },
-                    TriggerEffect::Feedback { strength: b, .. },
-                ) => (a <= 4) == (b <= 4),
-                _ => true,
-            };
-        let id_c = id.clone();
-        let next_out = apply_trigger_effect(out, target, *eff);
-        preset_row = preset_row.child(segment_pill(
-            cx,
-            &format!("trig-preset-{idx}"),
-            label,
-            is_active,
-            move |this| {
-                if enabled {
-                    this.controllers.apply_output(&id_c, next_out);
-                }
-            },
-        ));
-    }
-
-    // Dynamic fine-tuning parameters for current trigger effect
-    let mut params = div().flex().flex_col().gap_2();
-    match current_effect {
-        TriggerEffect::Off => {
-            params = params.child(
-                div()
-                    .text_xs()
-                    .text_color(secondary)
-                    .child("Select a preset above to feel real-time resistance on L2 / R2."),
-            );
+    let id_c = ctrl_id.to_string();
+    let next = apply_trigger_effect(out, target, effect);
+    text_tab(cx, id.to_string(), label, active, move |this| {
+        if enabled {
+            this.controllers.apply_output(&id_c, next);
         }
-        TriggerEffect::Feedback { position, strength } => {
-            params = params
-                .child(param_step_bar(
+    })
+}
+
+fn render_trigger_params(
+    cx: &Context<AppView>,
+    effect: TriggerEffect,
+    ctrl_id: &str,
+    out: DualSenseOutput,
+    target: TriggerTarget,
+    enabled: bool,
+    muted: gpui::Rgba,
+) -> Option<gpui::Div> {
+    match effect {
+        TriggerEffect::Off => None,
+        TriggerEffect::Feedback { position, strength } => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(step_bar(
                     cx,
-                    "trig-fb-pos",
-                    "Start Zone",
+                    "Start",
+                    "fb-pos",
                     position,
                     0,
                     9,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Feedback {
-                                position: val,
+                                position: v,
                                 strength,
                             },
                         )
                     },
                 ))
-                .child(param_step_bar(
+                .child(step_bar(
                     cx,
-                    "trig-fb-str",
-                    "Resistance",
+                    "Force",
+                    "fb-str",
                     strength,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Feedback {
                                 position,
-                                strength: val,
+                                strength: v,
                             },
                         )
                     },
-                ));
-        }
+                )),
+        ),
         TriggerEffect::Weapon {
             start,
             end,
             strength,
-        } => {
-            params = params
-                .child(param_step_bar(
+        } => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(step_bar(
                     cx,
-                    "trig-wp-start",
                     "Start",
+                    "wp-s",
                     start,
                     2,
                     7,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Weapon {
-                                start: val,
-                                end: end.max(val + 1).min(8),
+                                start: v,
+                                end: end.max(v + 1).min(8),
                                 strength,
                             },
                         )
                     },
                 ))
-                .child(param_step_bar(
+                .child(step_bar(
                     cx,
-                    "trig-wp-end",
                     "Break",
+                    "wp-e",
                     end,
                     3,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Weapon {
-                                start: start.min(val.saturating_sub(1)).max(2),
-                                end: val,
+                                start: start.min(v.saturating_sub(1)).max(2),
+                                end: v,
                                 strength,
                             },
                         )
                     },
                 ))
-                .child(param_step_bar(
+                .child(step_bar(
                     cx,
-                    "trig-wp-str",
                     "Force",
+                    "wp-f",
                     strength,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Weapon {
                                 start,
                                 end,
-                                strength: val,
+                                strength: v,
                             },
                         )
                     },
-                ));
-        }
+                )),
+        ),
         TriggerEffect::Vibration {
             position,
             amplitude,
             frequency,
         } => {
-            let freq_step = ((frequency as f32 / 10.0).round() as u8).clamp(1, 10);
-            params = params
-                .child(param_step_bar(
-                    cx,
-                    "trig-vib-pos",
-                    "Start",
-                    position,
-                    0,
-                    9,
-                    &id,
-                    enabled,
-                    move |val| {
-                        apply_trigger_effect(
-                            out,
-                            target,
-                            TriggerEffect::Vibration {
-                                position: val,
-                                amplitude,
-                                frequency,
-                            },
-                        )
-                    },
-                ))
-                .child(param_step_bar(
-                    cx,
-                    "trig-vib-amp",
-                    "Amplitude",
-                    amplitude,
-                    1,
-                    8,
-                    &id,
-                    enabled,
-                    move |val| {
-                        apply_trigger_effect(
-                            out,
-                            target,
-                            TriggerEffect::Vibration {
-                                position,
-                                amplitude: val,
-                                frequency,
-                            },
-                        )
-                    },
-                ))
-                .child(param_step_bar(
-                    cx,
-                    "trig-vib-freq",
-                    &format!("Freq ({frequency} Hz)"),
-                    freq_step,
-                    1,
-                    10,
-                    &id,
-                    enabled,
-                    move |val| {
-                        apply_trigger_effect(
-                            out,
-                            target,
-                            TriggerEffect::Vibration {
-                                position,
-                                amplitude,
-                                frequency: val.saturating_mul(10).max(5),
-                            },
-                        )
-                    },
-                ));
+            let freq_step = ((frequency as f32 / 60.0) * 8.0).round().clamp(1.0, 8.0) as u8;
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(step_bar(
+                        cx,
+                        "Start",
+                        "vb-p",
+                        position,
+                        0,
+                        9,
+                        ctrl_id,
+                        enabled,
+                        muted,
+                        move |v| {
+                            apply_trigger_effect(
+                                out,
+                                target,
+                                TriggerEffect::Vibration {
+                                    position: v,
+                                    amplitude,
+                                    frequency,
+                                },
+                            )
+                        },
+                    ))
+                    .child(step_bar(
+                        cx,
+                        "Force",
+                        "vb-a",
+                        amplitude,
+                        1,
+                        8,
+                        ctrl_id,
+                        enabled,
+                        muted,
+                        move |v| {
+                            apply_trigger_effect(
+                                out,
+                                target,
+                                TriggerEffect::Vibration {
+                                    position,
+                                    amplitude: v,
+                                    frequency,
+                                },
+                            )
+                        },
+                    ))
+                    .child(step_bar(
+                        cx,
+                        "Rate",
+                        "vb-f",
+                        freq_step,
+                        1,
+                        8,
+                        ctrl_id,
+                        enabled,
+                        muted,
+                        move |v| {
+                            let hz = ((v as f32 / 8.0) * 60.0).round().clamp(5.0, 60.0) as u8;
+                            apply_trigger_effect(
+                                out,
+                                target,
+                                TriggerEffect::Vibration {
+                                    position,
+                                    amplitude,
+                                    frequency: hz,
+                                },
+                            )
+                        },
+                    )),
+            )
         }
         TriggerEffect::Bow {
             start,
             end,
             strength,
             snap_force,
-        } => {
-            params = params
-                .child(param_step_bar(
+        } => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(step_bar(
                     cx,
-                    "trig-bow-str",
-                    "Pull Force",
+                    "Start",
+                    "bw-s",
+                    start,
+                    0,
+                    7,
+                    ctrl_id,
+                    enabled,
+                    muted,
+                    move |v| {
+                        apply_trigger_effect(
+                            out,
+                            target,
+                            TriggerEffect::Bow {
+                                start: v,
+                                end: end.max(v + 1).min(8),
+                                strength,
+                                snap_force,
+                            },
+                        )
+                    },
+                ))
+                .child(step_bar(
+                    cx,
+                    "Pull",
+                    "bw-f",
                     strength,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::Bow {
                                 start,
                                 end,
-                                strength: val,
+                                strength: v,
                                 snap_force,
                             },
                         )
                     },
                 ))
-                .child(param_step_bar(
+                .child(step_bar(
                     cx,
-                    "trig-bow-snap",
-                    "Snap Back",
+                    "Snap",
+                    "bw-k",
                     snap_force,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
@@ -2175,51 +1721,56 @@ fn render_adaptive_triggers_card(
                                 start,
                                 end,
                                 strength,
-                                snap_force: val,
+                                snap_force: v,
                             },
                         )
                     },
-                ));
-        }
+                )),
+        ),
         TriggerEffect::SlopeFeedback {
             start,
             end,
             start_strength,
             end_strength,
-        } => {
-            params = params
-                .child(param_step_bar(
+        } => Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(step_bar(
                     cx,
-                    "trig-slope-s",
-                    "Start Force",
+                    "From",
+                    "sl-s",
                     start_strength,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
                             TriggerEffect::SlopeFeedback {
                                 start,
                                 end,
-                                start_strength: val,
+                                start_strength: v,
                                 end_strength,
                             },
                         )
                     },
                 ))
-                .child(param_step_bar(
+                .child(step_bar(
                     cx,
-                    "trig-slope-e",
-                    "End Force",
+                    "To",
+                    "sl-e",
                     end_strength,
                     1,
                     8,
-                    &id,
+                    ctrl_id,
                     enabled,
-                    move |val| {
+                    muted,
+                    move |v| {
                         apply_trigger_effect(
                             out,
                             target,
@@ -2227,70 +1778,45 @@ fn render_adaptive_triggers_card(
                                 start,
                                 end,
                                 start_strength,
-                                end_strength: val,
+                                end_strength: v,
                             },
                         )
                     },
-                ));
-        }
+                )),
+        ),
     }
-
-    div()
-        .w_full()
-        .bg(card)
-        .border_1()
-        .border_color(card_border)
-        .rounded(px(18.))
-        .p_3()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Adaptive Triggers"),
-                )
-                .child(target_row),
-        )
-        .child(preset_row)
-        .child(params)
 }
 
-fn param_step_bar(
+#[allow(clippy::too_many_arguments)]
+fn step_bar(
     cx: &Context<AppView>,
-    id_prefix: &str,
     label: &str,
+    prefix: &str,
     value: u8,
     min: u8,
     max: u8,
     ctrl_id: &str,
     enabled: bool,
-    build_output: impl Fn(u8) -> DualSenseOutput + Copy + 'static,
+    muted: gpui::Rgba,
+    build: impl Fn(u8) -> DualSenseOutput + Copy + 'static,
 ) -> impl IntoElement {
-    let mut row = div().flex_1().flex().items_center().gap(px(2.));
+    let mut track = div().flex_1().flex().items_center().gap(px(2.));
     for v in min..=max {
         let filled = v <= value;
         let id_c = ctrl_id.to_string();
-        row = row.child(
+        track = track.child(
             div()
-                .id(SharedString::from(format!("{id_prefix}-{v}")))
+                .id(SharedString::from(format!("{prefix}-{v}")))
                 .flex_1()
-                .h(px(9.))
-                .rounded(px(3.))
-                .bg(if filled { rgb(0x57adff) } else { rgb(0x1b1e24) })
+                .h(px(6.))
+                .rounded(px(2.))
+                .bg(if filled { rgb(0x57adff) } else { rgb(0x181b20) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         if enabled {
-                            this.controllers.apply_output(&id_c, build_output(v));
+                            this.controllers.apply_output(&id_c, build(v));
                             cx.notify();
                         }
                     }),
@@ -2304,138 +1830,22 @@ fn param_step_bar(
         .gap_2()
         .child(
             div()
-                .w(px(86.))
+                .w(px(40.))
                 .text_xs()
-                .text_color(rgb(0x8f969e))
+                .text_color(muted)
                 .child(label.to_string()),
         )
-        .child(row)
+        .child(track)
         .child(
             div()
-                .w(px(20.))
+                .w(px(16.))
                 .text_xs()
-                .text_color(rgb(0xb8bec6))
+                .text_color(rgb(0xa4abb5))
                 .child(format!("{value}")),
         )
 }
 
-fn render_haptics_card(
-    cx: &Context<AppView>,
-    ctrl: &ControllerState,
-    card: gpui::Rgba,
-    card_border: gpui::Rgba,
-    secondary: gpui::Rgba,
-) -> impl IntoElement {
-    let enabled = ctrl.has_hid_output;
-    let out = ctrl.output;
-    let id = ctrl.id.clone();
-
-    let id_pl = id.clone();
-    let id_pr = id.clone();
-    let id_pb = id.clone();
-    let id_stop = id.clone();
-    let mut stop_out = out;
-    stop_out.rumble_left = 0;
-    stop_out.rumble_right = 0;
-
-    div()
-        .w_full()
-        .bg(card)
-        .border_1()
-        .border_color(card_border)
-        .rounded(px(18.))
-        .p_3()
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Haptics & Rumble"),
-                )
-                .child(div().text_xs().text_color(secondary).child(if enabled {
-                    "Dual Motors"
-                } else {
-                    "DualSense HID"
-                })),
-        )
-        .child(rumble_bar(
-            cx,
-            "Heavy (L)",
-            out.rumble_left,
-            &id,
-            out,
-            enabled,
-            true,
-        ))
-        .child(rumble_bar(
-            cx,
-            "Light (R)",
-            out.rumble_right,
-            &id,
-            out,
-            enabled,
-            false,
-        ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(segment_pill(
-                    cx,
-                    "rumble-pulse-l",
-                    "Pulse L",
-                    false,
-                    move |this| {
-                        if enabled {
-                            this.controllers.pulse_rumble(&id_pl, 220, 0, 350);
-                        }
-                    },
-                ))
-                .child(segment_pill(
-                    cx,
-                    "rumble-pulse-r",
-                    "Pulse R",
-                    false,
-                    move |this| {
-                        if enabled {
-                            this.controllers.pulse_rumble(&id_pr, 0, 220, 350);
-                        }
-                    },
-                ))
-                .child(segment_pill(
-                    cx,
-                    "rumble-pulse-both",
-                    "Dual Hit",
-                    false,
-                    move |this| {
-                        if enabled {
-                            this.controllers.pulse_rumble(&id_pb, 255, 255, 450);
-                        }
-                    },
-                ))
-                .child(segment_pill(
-                    cx,
-                    "rumble-stop",
-                    "Stop",
-                    false,
-                    move |this| {
-                        if enabled {
-                            this.controllers.apply_output(&id_stop, stop_out);
-                        }
-                    },
-                )),
-        )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn rumble_bar(
     cx: &Context<AppView>,
     label: &str,
@@ -2444,36 +1854,37 @@ fn rumble_bar(
     out: DualSenseOutput,
     enabled: bool,
     is_left: bool,
+    muted: gpui::Rgba,
 ) -> impl IntoElement {
-    let steps = 11usize; // 0%, 10% .. 100%
+    let steps = 11usize;
     let active_step = ((value as f32 / 255.0) * 10.0).round() as usize;
-    let mut bar = div().flex_1().flex().items_center().gap(px(2.));
+    let mut track = div().flex_1().flex().items_center().gap(px(2.));
     for s in 0..steps {
         let filled = s <= active_step && value > 0;
         let next_val = ((s as f32 / 10.0) * 255.0).round() as u8;
         let id_c = id.to_string();
-        let mut next_out = out;
+        let mut next = out;
         if is_left {
-            next_out.rumble_left = next_val;
+            next.rumble_left = next_val;
         } else {
-            next_out.rumble_right = next_val;
+            next.rumble_right = next_val;
         }
-        bar = bar.child(
+        track = track.child(
             div()
                 .id(SharedString::from(format!(
-                    "rumble-{}-{s}",
+                    "rb-{}-{s}",
                     if is_left { "l" } else { "r" }
                 )))
                 .flex_1()
-                .h(px(9.))
-                .rounded(px(3.))
-                .bg(if filled { rgb(0x3ddb8a) } else { rgb(0x1b1e24) })
+                .h(px(6.))
+                .rounded(px(2.))
+                .bg(if filled { rgb(0xf2f4f7) } else { rgb(0x181b20) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         if enabled {
-                            this.controllers.apply_output(&id_c, next_out);
+                            this.controllers.apply_output(&id_c, next);
                             cx.notify();
                         }
                     }),
@@ -2488,47 +1899,17 @@ fn rumble_bar(
         .gap_2()
         .child(
             div()
-                .w(px(64.))
+                .w(px(14.))
                 .text_xs()
-                .text_color(rgb(0x8f969e))
+                .text_color(muted)
                 .child(label.to_string()),
         )
-        .child(bar)
+        .child(track)
         .child(
             div()
-                .w(px(34.))
+                .w(px(32.))
                 .text_xs()
-                .text_color(rgb(0xb8bec6))
+                .text_color(rgb(0xa4abb5))
                 .child(format!("{pct:3}%")),
-        )
-}
-
-fn segment_pill(
-    cx: &Context<AppView>,
-    id: impl Into<SharedString>,
-    label: &str,
-    active: bool,
-    f: impl Fn(&mut AppView) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px_2()
-        .py(px(2.))
-        .rounded_full()
-        .bg(if active { rgb(0x57adff) } else { rgb(0x24262a) })
-        .border_1()
-        .border_color(if active { rgb(0x7cc1ff) } else { rgb(0x383c42) })
-        .hover(|d| d.bg(if active { rgb(0x69baff) } else { rgb(0x2f333a) }))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(if active { rgb(0xffffff) } else { rgb(0xc8ced6) })
-        .child(label.to_string())
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                f(this);
-                cx.notify();
-            }),
         )
 }
