@@ -37,6 +37,41 @@ Use `--require-hardware` when software fallback would invalidate the result,
 and `--psnr` when measuring decoded image quality rather than throughput.
 Browser and loopback-WebRTC benchmark jobs have been removed.
 
+## On-demand PR builds
+
+To build downloadable apps for an open PR, add the `upload-build` label or post
+`/upload-build` as a PR conversation comment. `upload-build` without the slash
+also works. The requester must have write or admin access to this repository.
+The workflow checks current permissions and pins the PR head commit, including
+for a fork. A changed head requires a new request. An existing label does not
+build later pushes automatically. Remove and add the label again, or post a new
+command, to request another build.
+
+The `PR builds` workflow produces these artifacts for that commit:
+
+- The Windows x64 release EXE and its SHA-256 checksum.
+- The macOS arm64 release binary and its SHA-256 checksum.
+- The iOS simulator app ZIP.
+- An unsigned iOS device archive ZIP. Sign it with your Apple team before
+  installing it on an iPhone. The workflow needs no signing credentials.
+
+Download them from the workflow run's summary or Artifacts section. Artifacts
+expire after seven days. They include the source commit; desktop and iOS
+packages also include checksums. These builds do not create a release or install
+anything. Normal PR checks do not run these full app builds.
+
+The comment handler only reads workflow code from the default branch and can
+dispatch builds. Build jobs use a read-only token, do not persist checkout
+credentials, and do not save caches. They never receive signing secrets.
+The comment command becomes available after these workflow files reach the
+default branch. The workflow also has a manual PR-number input in Actions.
+
+Run the request authorization tests locally with:
+
+```sh
+bun test scripts/pr-builds.test.ts
+```
+
 ## iPhone
 
 Generate the Xcode project with `xcodegen` in `apps/ios`, then run its test scheme

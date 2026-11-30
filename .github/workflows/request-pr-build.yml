@@ -1,0 +1,28 @@
+name: Request PR build
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write
+
+jobs:
+  request:
+    if: >-
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, 'upload-build')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # This job can dispatch workflows. It only loads code from the default branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
+        with:
+          script: |
+            await require('./.github/scripts/pr-builds.cjs').request({ github, context, core });
