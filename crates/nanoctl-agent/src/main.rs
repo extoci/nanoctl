@@ -321,29 +321,42 @@ fn launch_desktop_app() -> Result<()> {
     if let Some(home) = std::env::var_os("HOME") {
         apps.push(PathBuf::from(home).join("Library/Application Support/nanoctl/Nanoctl.app"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            apps.push(dir.join("../Nanoctl.app"));
-            apps.push(dir.join("Nanoctl.app"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        apps.push(dir.join("../Nanoctl.app"));
+        apps.push(dir.join("Nanoctl.app"));
     }
-    if let Some(app) = apps.into_iter().find(|path| path.join("Contents/MacOS/nanoctl-desktop").exists()) {
-        let status = std::process::Command::new("/usr/bin/open").arg(&app).status()?;
-        if status.success() { return Ok(()); }
+    if let Some(app) = apps
+        .into_iter()
+        .find(|path| path.join("Contents/MacOS/nanoctl-desktop").exists())
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&app)
+            .status()?;
+        if status.success() {
+            return Ok(());
+        }
         anyhow::bail!("could not launch {}", app.display());
     }
     let mut executables = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
-        executables.push(PathBuf::from(home).join("Library/Application Support/nanoctl/bin/nanoctl-desktop"));
+        executables.push(
+            PathBuf::from(home).join("Library/Application Support/nanoctl/bin/nanoctl-desktop"),
+        );
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() { executables.push(dir.join("nanoctl-desktop")); }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        executables.push(dir.join("nanoctl-desktop"));
     }
     if let Some(binary) = executables.into_iter().find(|path| path.exists()) {
         std::process::Command::new(binary).spawn()?;
         return Ok(());
     }
-    anyhow::bail!("The nanoctl desktop app is not installed. Build it with packaging/macos/build-desktop-app.sh, then install Nanoctl.app in /Applications or ~/Library/Application Support/nanoctl.")
+    anyhow::bail!(
+        "The nanoctl desktop app is not installed. Build it with packaging/macos/build-desktop-app.sh, then install Nanoctl.app in /Applications or ~/Library/Application Support/nanoctl."
+    )
 }
 
 async fn run(cli: Cli) -> Result<()> {

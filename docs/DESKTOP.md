@@ -20,38 +20,38 @@ This document is the implementation plan and capability checklist for the GPUI d
 
 ## Capability checklist
 
-| Capability | Desktop disposition |
-| --- | --- |
-| Manual address connection | Port from iOS. |
-| Tailnet discovery through recent/seed agents | Port from iOS `/v1/hosts` behavior. |
-| Recent connections, forget, persistence | Port from iOS, desktop storage. |
-| Connection progress, failure detail, diagnostics | Port iOS signaling/networking/media stages and hints. |
-| Same-window connect/disconnect | Required desktop adaptation. |
-| Aspect-preserving fit without host resolution changes | Required desktop adaptation. |
-| Collapsing session controls | Port iOS chrome, adapted to pointer/keyboard. |
-| Video codecs automatic/HEVC/H.264/AV1 | Use host capability intersection and honest decoder support. |
-| Direct data-channel video | Primary low-latency path, matching iOS/web. |
-| RTP video fallback | Implement when supported by native stack; otherwise document precisely. |
-| Hardware video decode | VideoToolbox where codec/session creation is supported. |
-| System audio receive | Opus RTP receive and native output, default enabled. |
-| Host audio output selection | Existing websocket selection message. |
-| Keyboard input | Binary KeyEx input with physical key identity where GPUI exposes it; release on focus loss/disconnect. |
-| Command-to-Control on Windows hosts | Enabled by default, configurable per user. |
-| Mouse and wheel input | Existing binary input lanes, normalized remote coordinates. |
-| Relative mouse/cursor handling | Implement web viewer's cursor and relative-input protocol where host supports it. |
-| Gamepad forwarding/status | Poll native macOS game controllers and forward wire v3 reports; expose status. |
-| Clipboard permission per computer | Ask once, remember allow/deny, settings override, no clipboard access before consent. |
-| Remote clipboard receive | Write locally only after permission. |
-| Paste to host | Explicit action only; no continuous automatic synchronization. |
-| Display selection | Existing binary display command. |
-| Stream preset/frame-rate/bitrate/codec preferences | Per-computer persisted settings, iOS defaults. |
-| Statistics overlay | Real transport/decode statistics, no simulated values. |
-| Logs and diagnostic export | Native log view/export plus host debug report when authorized. |
-| Fullscreen | Native macOS fullscreen control. |
-| Automatic reconnect | Bounded backoff after unexpected failure; explicit stop cancels. Replacement is terminal. |
-| Local agent integration | Settings screen, existing CLI discovery, no duplicate independent agents, desktop-owned child lifetime. |
-| Packaging and `nanoctl desktop` | `.app` bundle and clear absent-app instruction. |
-| Windows x64 boundaries | Keep media/input/platform code separated; Windows support is not completed in this PR. |
+| Capability                                            | Desktop disposition                                                                                     |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Manual address connection                             | Port from iOS.                                                                                          |
+| Tailnet discovery through recent/seed agents          | Port from iOS `/v1/hosts` behavior.                                                                     |
+| Recent connections, forget, persistence               | Port from iOS, desktop storage.                                                                         |
+| Connection progress, failure detail, diagnostics      | Port iOS signaling/networking/media stages and hints.                                                   |
+| Same-window connect/disconnect                        | Required desktop adaptation.                                                                            |
+| Aspect-preserving fit without host resolution changes | Required desktop adaptation.                                                                            |
+| Collapsing session controls                           | Port iOS chrome, adapted to pointer/keyboard.                                                           |
+| Video codecs automatic/HEVC/H.264/AV1                 | Use host capability intersection and honest decoder support.                                            |
+| Direct data-channel video                             | Primary low-latency path, matching iOS/web.                                                             |
+| RTP video fallback                                    | Implement when supported by native stack; otherwise document precisely.                                 |
+| Hardware video decode                                 | VideoToolbox where codec/session creation is supported.                                                 |
+| System audio receive                                  | Opus RTP receive and native output, default enabled.                                                    |
+| Host audio output selection                           | Existing websocket selection message.                                                                   |
+| Keyboard input                                        | Binary KeyEx input with physical key identity where GPUI exposes it; release on focus loss/disconnect.  |
+| Command-to-Control on Windows hosts                   | Enabled by default, configurable per user.                                                              |
+| Mouse and wheel input                                 | Existing binary input lanes, normalized remote coordinates.                                             |
+| Relative mouse/cursor handling                        | Implement web viewer's cursor and relative-input protocol where host supports it.                       |
+| Gamepad forwarding/status                             | Poll native macOS game controllers and forward wire v3 reports; expose status.                          |
+| Clipboard permission per computer                     | Ask once, remember allow/deny, settings override, no clipboard access before consent.                   |
+| Remote clipboard receive                              | Write locally only after permission.                                                                    |
+| Paste to host                                         | Explicit action only; no continuous automatic synchronization.                                          |
+| Display selection                                     | Existing binary display command.                                                                        |
+| Stream preset/frame-rate/bitrate/codec preferences    | Per-computer persisted settings, iOS defaults.                                                          |
+| Statistics overlay                                    | Real transport/decode statistics, no simulated values.                                                  |
+| Logs and diagnostic export                            | Native log view/export plus host debug report when authorized.                                          |
+| Fullscreen                                            | Native macOS fullscreen control.                                                                        |
+| Automatic reconnect                                   | Bounded backoff after unexpected failure; explicit stop cancels. Replacement is terminal.               |
+| Local agent integration                               | Settings screen, existing CLI discovery, no duplicate independent agents, desktop-owned child lifetime. |
+| Packaging and `nanoctl desktop`                       | `.app` bundle and clear absent-app instruction.                                                         |
+| Windows x64 boundaries                                | Keep media/input/platform code separated; Windows support is not completed in this PR.                  |
 
 ## Explicit non-goals for this PR
 
