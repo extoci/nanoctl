@@ -97,6 +97,7 @@ describe("remote session lifecycle", () => {
       onSnapshot: () => {},
     });
     await controller.start();
+    let linkLossCalls = 0;
     (
       controller as unknown as {
         webCodecsVideo: {
@@ -119,7 +120,10 @@ describe("remote session lifecycle", () => {
         decodeTimeMs: 30,
         decodeTimedFrames: 30,
       }),
-      takeLinkLoss: () => ({ loss: 0.02, lost: 1, received: 49 }),
+      takeLinkLoss: () => {
+        linkLossCalls += 1;
+        return { loss: 0.02, lost: 1, received: 49 };
+      },
       drop: () => {},
     };
 
@@ -147,6 +151,16 @@ describe("remote session lifecycle", () => {
       .map((message) => JSON.parse(message))
       .find((message) => message.type === "link-stats");
     expect(linkStats).toMatchObject({ loss: 0.02, lost: 1, received: 49, rttMs: 8 });
+    expect(linkLossCalls).toBe(1);
+    const internals = controller as unknown as { lastLinkStatsReportAt: number };
+    internals.lastLinkStatsReportAt = performance.now();
+    for (const callback of intervals) callback();
+    await flushSignals();
+    expect(linkLossCalls).toBe(1);
+    internals.lastLinkStatsReportAt = performance.now() - 1_001;
+    for (const callback of intervals) callback();
+    await flushSignals();
+    expect(linkLossCalls).toBe(2);
     expect(controller.snapshot.metrics).toMatchObject({
       resolution: "1280×720",
       codec: "H.264",
@@ -1332,7 +1346,7 @@ describe("webcodecs video gating and teardown", () => {
       );
       expect(peer.channelConfigs.get("nanoctl.video.v1")).toMatchObject({
         ordered: false,
-        maxPacketLifeTime: 160,
+        maxPacketLifeTime: 320,
       });
       await controller.stop("done", false);
     }

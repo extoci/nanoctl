@@ -276,6 +276,7 @@ export class RemoteSessionController {
   private videoTransceiver: RTCRtpTransceiver | null = null;
   private qualityLimits: QualityLimits = {};
   private statsRollupCounter = 0;
+  private lastLinkStatsReportAt = -Infinity;
   private viewportObserver: ResizeObserver | null = null;
   private lastViewportQualityKey = "";
   private codecPreferencesApplied = false;
@@ -1150,10 +1151,12 @@ export class RemoteSessionController {
         ordered: false,
         // Time-bounded retransmission repairs isolated SCTP loss for a fraction
         // of an IDR's cost. Unordered delivery means it cannot head-of-line
-        // block newer frames. The lifetime covers one retransmission on real
-        // WAN/Tailscale RTTs while staying well below the viewer's 400ms
-        // reorder expiry, after which copies would be too stale to matter.
-        maxPacketLifeTime: 160,
+        // block newer frames. One loss repair needs roughly two RTTs (loss
+        // detection plus the retransmitted packet's flight); 160ms was already
+        // marginal on 80-100ms WAN/Tailscale paths and turned repairable loss
+        // into keyframe storms. Keep repair inside the viewer's 400ms reorder
+        // expiry, after which copies would be too stale to matter.
+        maxPacketLifeTime: 320,
       });
       const idrChannel = peer.createDataChannel("nanoctl.video-idr.v1");
       // Compressed access units must arrive as ArrayBuffer. The spec default is
@@ -2138,8 +2141,15 @@ export class RemoteSessionController {
   private async collectStats(lifecycle: number): Promise<void> {
     // Receiver-measured data-channel loss is the host's only congestion
     // signal while video rides the data channel — RTP feedback describes the
-    // thin keepalive leg — so report it every second before any early return.
-    const dcStats = this.webCodecsVideo?.takeLinkLoss?.();
+    // thin keepalive leg. `takeLinkLoss` drains the receiver counters, so
+    // calling it at the 250ms metrics cadence made one missing tail frame look
+    // like a 10-80% loss burst and triggered spurious host-side multiplicative
+    // decreases. Drain/report once per second before any early return while
+    // metrics continue to refresh at the faster cadence.
+    const now = performance.now();
+    const reportLinkStats = now - this.lastLinkStatsReportAt >= 1_000;
+    const dcStats = reportLinkStats ? this.webCodecsVideo?.takeLinkLoss?.() : undefined;
+    if (dcStats !== undefined) this.lastLinkStatsReportAt = now;
     const reportDcStats = () => {
       if (dcStats === undefined) return;
       this.sendControl({

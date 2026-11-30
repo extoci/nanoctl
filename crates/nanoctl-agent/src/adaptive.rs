@@ -328,6 +328,33 @@ impl RateController {
     /// not one or more RTTs old, but it can flap during keyframe bursts, so cuts
     /// are limited to twice per second.
     pub fn note_local_backpressure(&mut self, at: Instant) -> Option<RateDecision> {
+        // The access-unit latency budget can be hit by an encoder/keyframe
+        // burst while average egress is far below the configured rate. That is
+        // a burst-shaping event, not proof that the network cannot sustain the
+        // target; cutting anyway turns every scene-change burst into a
+        // multiplicative-decrease death spiral. Sustained overload still shows
+        // up when the sender is actually using a meaningful fraction of target.
+        let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        if self
+            .send_kbps
+            .is_some_and(|sent| sent < effective_target * 0.5)
+        {
+            tracing::info!(
+                target_kbps = self.reported.bitrate_kbps,
+                send_kbps = self.send_kbps,
+                rate_scale = self.rate_scale,
+                "video local backpressure ignored while sender is below target"
+            );
+            crate::diagnostics::event(
+                "host.video.localBackpressureSuppressed",
+                serde_json::json!({
+                    "targetKbps": self.reported.bitrate_kbps,
+                    "sendKbps": self.send_kbps,
+                    "rateScale": self.rate_scale,
+                }),
+            );
+            return None;
+        }
         if self
             .last_local_backpressure_cut
             .is_some_and(|last| at.saturating_duration_since(last) < Duration::from_millis(500))
@@ -885,6 +912,23 @@ mod tests {
             .unwrap();
         assert_eq!(third.bitrate_kbps, 1_024);
         assert_eq!(third.fps, 30, "sustained low bitrate lowers fps after 1s");
+    }
+
+    #[test]
+    fn local_backpressure_burst_below_target_does_not_cut() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        controller.update_sender(221.0, false, now);
+        assert_eq!(controller.note_local_backpressure(now), None);
+        assert_eq!(controller.decision().bitrate_kbps, 2_000);
+        controller.update_sender(1_100.0, false, now);
+        assert_eq!(
+            controller
+                .note_local_backpressure(now)
+                .unwrap()
+                .bitrate_kbps,
+            1_600
+        );
     }
 
     #[test]
