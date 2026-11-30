@@ -1,0 +1,268 @@
+import Foundation
+import Network
+import os
+
+/// Binary wire framing for the direct UDP transport (matches `udp_transport.rs`).
+enum UdpWire {
+    static let version: UInt8 = 1
+    static let headerLength = 10
+
+    enum Kind: UInt8 {
+        case hello = 0x01
+        case helloAck = 0x02
+        case ping = 0x03
+        case pong = 0x04
+        case video = 0x10
+        case audio = 0x11
+        case input = 0x20
+        case keyframeReq = 0x21
+        case linkStats = 0x22
+        case gamepadFeedback = 0x23
+    }
+
+    struct Header: Equatable {
+        let kind: Kind
+        let flags: UInt8
+        let token: UInt64
+    }
+
+    static func encode(kind: Kind, flags: UInt8 = 0, token: UInt64, payload: Data = Data()) -> Data {
+        var out = Data(capacity: headerLength + payload.count)
+        out.append((version << 6) | (kind.rawValue & 0x3F))
+        out.append(flags)
+        var leToken = token.littleEndian
+        withUnsafeBytes(of: &leToken) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
+    }
+
+    static func decode(_ data: Data) -> (Header, Data)? {
+        guard data.count >= headerLength else { return nil }
+        let b0 = data[data.startIndex]
+        guard (b0 >> 6) == version, let kind = Kind(rawValue: b0 & 0x3F) else { return nil }
+        let flags = data[data.startIndex + 1]
+        var rawToken: UInt64 = 0
+        _ = withUnsafeMutableBytes(of: &rawToken) { dst in
+            data.copyBytes(to: dst, from: (data.startIndex + 2)..<(data.startIndex + 10))
+        }
+        let token = UInt64(littleEndian: rawToken)
+        let payload = data.subdata(in: (data.startIndex + headerLength)..<data.endIndex)
+        return (Header(kind: kind, flags: flags, token: token), payload)
+    }
+
+    static func encodeLinkStats(received: UInt32, lost: UInt32, rttMs: UInt16) -> Data {
+        var out = Data(capacity: 10)
+        var r = received.littleEndian
+        var l = lost.littleEndian
+        var rtt = rttMs.littleEndian
+        withUnsafeBytes(of: &r) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &l) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rtt) { out.append(contentsOf: $0) }
+        return out
+    }
+}
+
+/// Direct UDP media and low-latency input transport over Tailscale (or loopback),
+/// replacing WebRTC ICE/DTLS/SCTP for native clients.
+final class UdpTransport {
+    private let log = Logger(subsystem: "ai.nanoctl.viewer", category: "udp")
+    private let queue = DispatchQueue(label: "nanoctl.udp.transport", qos: .userInteractive)
+    private let token: UInt64
+    private let connection: NWConnection
+    private var helloTimer: DispatchSourceTimer?
+    private var pingTimer: DispatchSourceTimer?
+    private var connected = false
+    private var stopped = false
+    private var startedAt = CFAbsoluteTimeGetCurrent()
+    private var lastReceivedAt: CFAbsoluteTime = 0
+    private(set) var rttMs: Double = 0
+
+    var onConnected: (() -> Void)?
+    var onDisconnected: ((String) -> Void)?
+    var onVideo: ((Data) -> Void)?
+    var onAudio: ((Data) -> Void)?
+    var onGamepadFeedback: ((Data) -> Void)?
+
+    init?(host: String, port: Int, tokenHex: String) {
+        guard let portNum = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
+              let parsedToken = UInt64(tokenHex, radix: 16) else { return nil }
+        self.token = parsedToken
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVideo
+        self.connection = NWConnection(host: NWEndpoint.Host(host), port: portNum, using: params)
+    }
+
+    func start() {
+        queue.async {
+            guard !self.stopped else { return }
+            self.startedAt = CFAbsoluteTimeGetCurrent()
+            self.connection.stateUpdateHandler = { [weak self] state in
+                guard let self, !self.stopped else { return }
+                switch state {
+                case .ready:
+                    self.log.info("UDP socket ready; sending HELLO")
+                    self.startHelloLoop()
+                    self.receiveNext()
+                case .failed(let error):
+                    self.log.error("UDP connection failed: \(error.localizedDescription)")
+                    self.handleFailure("UDP connection failed.")
+                default:
+                    break
+                }
+            }
+            self.connection.start(queue: self.queue)
+        }
+    }
+
+    func stop() {
+        queue.async {
+            guard !self.stopped else { return }
+            self.stopped = true
+            self.helloTimer?.cancel()
+            self.helloTimer = nil
+            self.pingTimer?.cancel()
+            self.pingTimer = nil
+            self.connection.stateUpdateHandler = nil
+            self.connection.cancel()
+        }
+    }
+
+    func sendInput(_ data: Data) {
+        let packet = UdpWire.encode(kind: .input, token: token, payload: data)
+        queue.async {
+            guard !self.stopped, self.connected else { return }
+            self.connection.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    func sendKeyframeRequest() {
+        let packet = UdpWire.encode(kind: .keyframeReq, token: token)
+        queue.async {
+            guard !self.stopped else { return }
+            self.connection.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    func sendLinkStats(received: UInt32, lost: UInt32) {
+        queue.async {
+            guard !self.stopped, self.connected else { return }
+            let rtt = UInt16(clamping: Int(self.rttMs.rounded()))
+            let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: rtt)
+            let packet = UdpWire.encode(kind: .linkStats, token: self.token, payload: payload)
+            self.connection.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    private func startHelloLoop() {
+        helloTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            if self.connected {
+                self.helloTimer?.cancel()
+                self.helloTimer = nil
+                return
+            }
+            if CFAbsoluteTimeGetCurrent() - self.startedAt > 8.0 {
+                self.handleFailure("UDP handshake timed out.")
+                return
+            }
+            let hello = UdpWire.encode(kind: .hello, token: self.token)
+            self.connection.send(content: hello, completion: .idempotent)
+        }
+        timer.resume()
+        helloTimer = timer
+    }
+
+    private func startPingLoop() {
+        pingTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.connected else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if self.lastReceivedAt > 0, now - self.lastReceivedAt > 8.0 {
+                self.handleFailure("UDP connection lost.")
+                return
+            }
+            var ts = UInt64(Date().timeIntervalSince1970 * 1000).littleEndian
+            let payload = withUnsafeBytes(of: &ts) { Data($0) }
+            let ping = UdpWire.encode(kind: .ping, token: self.token, payload: payload)
+            self.connection.send(content: ping, completion: .idempotent)
+        }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    private func receiveNext() {
+        connection.receiveMessage { [weak self] content, _, _, error in
+            guard let self, !self.stopped else { return }
+            if let data = content, !data.isEmpty {
+                self.handleDatagram(data)
+            }
+            if let error {
+                self.log.debug("UDP receive error: \(error.localizedDescription)")
+                if case .posix(let code) = error, code == .ECANCELED {
+                    return
+                }
+            }
+            self.receiveNext()
+        }
+    }
+
+    private func handleDatagram(_ data: Data) {
+        guard let (header, payload) = UdpWire.decode(data), header.token == token else { return }
+        lastReceivedAt = CFAbsoluteTimeGetCurrent()
+
+        switch header.kind {
+        case .helloAck:
+            if !connected {
+                connected = true
+                helloTimer?.cancel()
+                helloTimer = nil
+                startPingLoop()
+                log.info("UDP transport connected")
+                let cb = onConnected
+                DispatchQueue.main.async { cb?() }
+            }
+        case .pong:
+            if payload.count >= 8 {
+                var rawTs: UInt64 = 0
+                _ = withUnsafeMutableBytes(of: &rawTs) { dst in
+                    payload.copyBytes(to: dst, from: payload.startIndex..<(payload.startIndex + 8))
+                }
+                let sentMs = UInt64(littleEndian: rawTs)
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+                if nowMs >= sentMs && nowMs - sentMs < 10_000 {
+                    rttMs = Double(nowMs - sentMs)
+                }
+            }
+        case .video:
+            onVideo?(payload)
+        case .audio:
+            // Audio payload: [u32 seq LE][u32 ts LE][opus bytes]
+            if payload.count > 8 {
+                let opus = payload.subdata(in: (payload.startIndex + 8)..<payload.endIndex)
+                onAudio?(opus)
+            }
+        case .gamepadFeedback:
+            let cb = onGamepadFeedback
+            DispatchQueue.main.async { cb?(payload) }
+        default:
+            break
+        }
+    }
+
+    private func handleFailure(_ reason: String) {
+        guard !stopped else { return }
+        stopped = true
+        helloTimer?.cancel()
+        helloTimer = nil
+        pingTimer?.cancel()
+        pingTimer = nil
+        connection.cancel()
+        let cb = onDisconnected
+        DispatchQueue.main.async { cb?(reason) }
+    }
+}

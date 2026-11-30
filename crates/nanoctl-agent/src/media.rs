@@ -288,6 +288,15 @@ fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     } else {
         VIDEO_DC_CHUNK
     };
+    video_data_messages_with_chunk(seq, is_keyframe, data, chunk)
+}
+
+fn video_data_messages_with_chunk(
+    seq: u32,
+    is_keyframe: bool,
+    data: &[u8],
+    chunk: usize,
+) -> Vec<Bytes> {
     let parts = data.len().div_ceil(chunk).max(1) as u16;
     let timestamped = is_keyframe || seq.is_multiple_of(16);
     let sent_ms = if timestamped {
@@ -4250,7 +4259,9 @@ fn spawn_video_inner(
                         // sends sparse IDRs — the browser's REMB describes
                         // that thin stream, not real egress, so it must not
                         // bind the encoder rate.
-                        if producer_video_channel.channel.lock().unwrap().is_some() {
+                        if producer_video_channel.channel.lock().unwrap().is_some()
+                            || producer_video_channel.udp_sink.is_some()
+                        {
                             sample.remb_kbps = None;
                         }
                         if let Some(decision) = controller.observe(sample) {
@@ -4411,7 +4422,10 @@ fn spawn_video_inner(
                     // by the writer. Encoding the unchanged desktop again only
                     // paid for loss detection, not new image data. RTP fallback
                     // still needs a real frame because it has no such watermark.
-                    if keepalive && producer_video_channel.channel.lock().unwrap().is_some() {
+                    if keepalive
+                        && (producer_video_channel.channel.lock().unwrap().is_some()
+                            || producer_video_channel.udp_sink.is_some())
+                    {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -4577,12 +4591,9 @@ fn spawn_video_inner(
                         // watermark, letting the viewer detect a lost final
                         // delta without reordering hazards or a redundant AU.
                         last_dc_activity = Some(now);
-                        let channel = video_data_channel.channel.lock().unwrap().clone();
-                        if let Some(channel) = channel
-                            && channel.buffered_amount().await <= 64 * 1024
-                        {
+                        if let Some(udp_sink) = &video_data_channel.udp_sink {
                             let msg = video_heartbeat_message(dc_seq);
-                            match send_video_data_message(&channel, &msg, false, &mut dc_impairment).await {
+                            match udp_sink.send_video(&msg, false).await {
                                 Ok(true) => {
                                     writer_stats.bytes_sent.fetch_add(msg.len() as u64, Ordering::Relaxed);
                                     writer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
@@ -4590,7 +4601,25 @@ fn spawn_video_inner(
                                 }
                                 Ok(false) => {}
                                 Err(error) => {
-                                    tracing::warn!(%error, "video data channel heartbeat failed")
+                                    tracing::warn!(%error, "UDP video heartbeat failed");
+                                }
+                            }
+                        } else {
+                            let channel = video_data_channel.channel.lock().unwrap().clone();
+                            if let Some(channel) = channel
+                                && channel.buffered_amount().await <= 64 * 1024
+                            {
+                                let msg = video_heartbeat_message(dc_seq);
+                                match send_video_data_message(&channel, &msg, false, &mut dc_impairment).await {
+                                    Ok(true) => {
+                                        writer_stats.bytes_sent.fetch_add(msg.len() as u64, Ordering::Relaxed);
+                                        writer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
+                                        writer_stats.send_window.lock().unwrap().writes.push_back((now, msg.len()));
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        tracing::warn!(%error, "video data channel heartbeat failed")
+                                    }
                                 }
                             }
                         }
@@ -4746,7 +4775,8 @@ fn spawn_video_inner(
                     let is_idr = is_keyframe(quality.codec, &sample.data);
                     let video_channel = video_data_channel.channel.lock().unwrap().clone();
                     let idr_channel = video_data_channel.idr_channel.lock().unwrap().clone();
-                    let dc_live = video_channel.is_some();
+                    let udp_sink = video_data_channel.udp_sink.as_ref();
+                    let dc_live = video_channel.is_some() || udp_sink.is_some();
                     if dc_live != dc_was_live {
                         dc_was_live = dc_live;
                         if !dc_live {
@@ -4782,7 +4812,16 @@ fn spawn_video_inner(
                     dc_seq = dc_seq.wrapping_add(1);
                     // Messages are built even without an attached viewer so the
                     // replay window stays warm for the next attach.
-                    let messages = video_data_messages(seq, is_idr, &sample.data);
+                    let messages = if udp_sink.is_some() {
+                        video_data_messages_with_chunk(
+                            seq,
+                            is_idr,
+                            &sample.data,
+                            crate::udp_transport::UDP_VIDEO_CHUNK,
+                        )
+                    } else {
+                        video_data_messages(seq, is_idr, &sample.data)
+                    };
                     let target = if is_idr {
                         idr_channel.as_ref().or(video_channel.as_ref())
                     } else {
@@ -4790,7 +4829,42 @@ fn spawn_video_inner(
                     };
                     let skip_live_delta =
                         video_data_channel.needs_keyframe.load(Ordering::Acquire) && !is_idr;
-                    if let Some(channel) = target {
+                    if let Some(udp_sink) = udp_sink {
+                        if !skip_live_delta {
+                            let udp_send_started = Instant::now();
+                            let mut sent_wire_len = 0_u64;
+                            let mut udp_failed = false;
+                            for (index, msg) in messages.iter().enumerate() {
+                                if is_idr && index > 0 && index % 4 == 0 {
+                                    tokio::time::sleep(Duration::from_micros(250)).await;
+                                }
+                                match udp_sink.send_video(msg, is_idr).await {
+                                    Ok(true) => {
+                                        sent_wire_len += msg.len() as u64;
+                                    }
+                                    Ok(false) => {
+                                        udp_failed = true;
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "UDP video send failed");
+                                        udp_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if sent_wire_len > 0 {
+                                let send_ns = udp_send_started.elapsed().as_nanos() as u64;
+                                writer_stats.send_ns.fetch_add(send_ns, Ordering::Relaxed);
+                                writer_stats.bytes_sent.fetch_add(sent_wire_len, Ordering::Relaxed);
+                                writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sent_wire_len as usize));
+                                last_dc_activity = Some(Instant::now());
+                            }
+                            if is_idr && !udp_failed {
+                                video_data_channel.needs_keyframe.store(false, Ordering::Release);
+                            }
+                        }
+                    } else if let Some(channel) = target {
                         if !skip_live_delta {
                             if is_idr {
                                 // Advise the viewer before the first byte arrives.

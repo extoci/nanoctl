@@ -164,6 +164,7 @@ final class Session {
     var audioEnabled = true {
         didSet {
             audioTrack?.isEnabled = audioEnabled
+            connection?.opusPlayer?.setEnabled(audioEnabled)
             _ = sendControlBytesFree([9, audioEnabled ? 1 : 0])
         }
     }
@@ -199,7 +200,8 @@ final class Session {
     }
     var gamepadAllowed: Bool { connection?.host?.capabilities.gamepad == true }
     var inputReady: Bool {
-        connection?.host?.canControl == true && connection?.control?.readyState == .open
+        connection?.host?.canControl == true &&
+        (connection?.udpConnected == true || connection?.control?.readyState == .open)
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -414,6 +416,9 @@ final class Session {
         statsTask = nil
         old?.statePoll?.cancel()
         old?.iceWatchdog?.cancel()
+        old?.udpStatsTask?.cancel()
+        old?.udp?.stop()
+        old?.opusPlayer?.stop()
         old?.socket.cancel(with: .normalClosure, reason: nil)
         // libwebrtc runs every peer connection of the factory on one shared
         // signaling thread, and close() occupies that thread for about a
@@ -568,10 +573,24 @@ final class Session {
         return sendClipboardText(text)
     }
 
+    private func sendUdpReliableControl(_ data: Data) -> Bool {
+        guard let current = connection, current.udpConnected else { return false }
+        let message: [String: Any] = [
+            "type": "udp-control",
+            "base64": data.base64EncodedString(),
+        ]
+        guard let json = try? JSONSerialization.data(withJSONObject: message) else { return false }
+        current.socket.send(.string(String(decoding: json, as: UTF8.self))) { _ in }
+        return true
+    }
+
     private func sendClipboardText(_ text: String) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": text]),
-              data.count < 64 * 1024, let channel = connection?.clipboard,
-              channel.readyState == .open else { return false }
+              data.count < 64 * 1024 else { return false }
+        if connection?.udpConnected == true {
+            return sendUdpReliableControl(data)
+        }
+        guard let channel = connection?.clipboard, channel.readyState == .open else { return false }
         return channel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
@@ -593,7 +612,15 @@ final class Session {
     }
 
     private func send(_ data: Data, pointer: Bool = false, gamepad: Bool = false, limitBacklog: Bool = false, binary: Bool = false) -> Bool {
-        guard inputReady, let channel = gamepad ? connection?.gamepad : pointer ? connection?.pointer : connection?.control,
+        guard inputReady else { return false }
+        if let udp = connection?.udp, connection?.udpConnected == true {
+            if pointer || gamepad {
+                udp.sendInput(data)
+                return true
+            }
+            return sendUdpReliableControl(data)
+        }
+        guard let channel = gamepad ? connection?.gamepad : pointer ? connection?.pointer : connection?.control,
               channel.readyState == .open, !limitBacklog || channel.bufferedAmount < 4096 else { return false }
         return channel.sendData(RTCDataBuffer(data: data, isBinary: binary))
     }
@@ -601,13 +628,19 @@ final class Session {
     /// Control-channel send that does not require input admission (used for
     /// ping, which is view-only safe).
     private func sendControlFree(_ value: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: value),
-              let channel = connection?.control, channel.readyState == .open else { return false }
+        guard let data = try? JSONSerialization.data(withJSONObject: value) else { return false }
+        if connection?.udpConnected == true {
+            return sendUdpReliableControl(data)
+        }
+        guard let channel = connection?.control, channel.readyState == .open else { return false }
         return channel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
     /// Binary control-channel send that does not require input admission.
     private func sendControlBytesFree(_ bytes: [UInt8]) -> Bool {
+        if connection?.udpConnected == true {
+            return sendUdpReliableControl(Data(bytes))
+        }
         guard let channel = connection?.control, channel.readyState == .open else { return false }
         return channel.sendData(RTCDataBuffer(data: Data(bytes), isBinary: true))
     }
@@ -647,11 +680,17 @@ final class Session {
             try Self.checkHost(host)
             current.id = id
             current.host = host
-            sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable)")
+            sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true)")
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
             if audioOutputs.isEmpty == false { _ = selectAudioOutput(nil) }
-            try await negotiate(current, injectHevc: codecPreference.injectHevc && !forceH264 && !forceRtp)
+            if host.udpTransport == true && !forceRtp {
+                try startUdpSession(current, host: host)
+            } else {
+                try await negotiate(current, injectHevc: codecPreference.injectHevc && !forceH264 && !forceRtp)
+            }
+        case "udp-ready":
+            try activateUdpTransport(message, current)
         case "signal":
             guard let id = current.id, let peer = current.peer, let signal = message.envelope,
                   signal.belongs(to: id, controller: current.epoch, generation: 0) else { return }
@@ -975,6 +1014,107 @@ final class Session {
 
     /// Both video data channels must be open before the host will route
     /// keyframes to the IDR channel and accept transport opt-out.
+    private func preferredUdpCodecs() -> [String] {
+        if forceH264 || codecPreference == .h264 { return ["h264"] }
+        if codecPreference == .av1 { return ["av1", "hevc", "h264"] }
+        return ["hevc", "h264", "av1"]
+    }
+
+    private func startUdpSession(_ current: Connection, host: HostInfo) throws {
+        let message: [String: Any] = [
+            "type": "udp-start",
+            "codecs": preferredUdpCodecs(),
+            "audio": host.audioAvailable,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: message)
+        current.socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+        sessionLog.info("requested direct UDP session: codecs=\(self.preferredUdpCodecs().joined(separator: ","))")
+    }
+
+    private func activateUdpTransport(_ message: ServerMessage, _ current: Connection) throws {
+        guard let port = message.port, let token = message.token,
+              let hostAddr = endpoint?.base.host(), !hostAddr.isEmpty,
+              let udp = UdpTransport(host: hostAddr, port: port, tokenHex: token) else {
+            throw ViewerError("Invalid UDP transport configuration from host.")
+        }
+        let negotiatedCodec = message.codec
+        codec = negotiatedCodec
+        let receiver = DCVideoReceiver(codec: negotiatedCodec.flatMap(VTDecoder.Codec.init(rawValue:)))
+        receiver.requestKeyframe = { [weak udp] in
+            udp?.sendKeyframeRequest()
+        }
+        receiver.onBuffer = { [weak self, weak current] buffer in
+            self?.pixelMailbox.put(buffer)
+            Task { @MainActor in
+                guard let self, let current, self.connection === current else { return }
+                self.markMediaLive(current, decodedFrames: 1)
+            }
+        }
+        receiver.onPersistentFault = { [weak self, weak current] in
+            Task { @MainActor in
+                guard let session = self, let current = current ?? session.connection else { return }
+                session.fail("Video decoder failed.", current)
+            }
+        }
+        current.dcVideo = receiver
+        current.udp = udp
+
+        let opusPlayer: OpusAudioPlayer? = (message.audio == true) ? OpusAudioPlayer() : nil
+        current.opusPlayer = opusPlayer
+
+        udp.onVideo = { [weak receiver] data in
+            receiver?.receive(data)
+        }
+        udp.onAudio = { [weak opusPlayer] opus in
+            opusPlayer?.receive(opusPacket: opus)
+        }
+        udp.onGamepadFeedback = { [weak self, weak current] data in
+            guard let self, let current, self.connection === current,
+                  let feedback = GamepadExtendedWire.decodeFeedback(data) else { return }
+            self.onGamepadFeedback?(feedback)
+        }
+        udp.onConnected = { [weak self, weak current] in
+            guard let self, let current, self.connection === current else { return }
+            current.udpConnected = true
+            self.timeout?.cancel()
+            self.reconnectAttempts = 0
+            self.transport = .dataChannel
+            self.connectProgress.advance(to: .media, detail: "Direct UDP connected. Waiting for first frame…")
+            sessionLog.info("direct UDP active: codec=\(negotiatedCodec ?? "auto") audio=\(message.audio == true)")
+            receiver.begin()
+            opusPlayer?.start(enabled: self.audioEnabled)
+            self.onControlOpen(current)
+            self.startUdpStats(current)
+            self.onChange?()
+        }
+        udp.onDisconnected = { [weak self, weak current] reason in
+            guard let self, let current, self.connection === current else { return }
+            self.fail(reason, current)
+        }
+        udp.start()
+    }
+
+    private func startUdpStats(_ current: Connection) {
+        current.udpStatsTask?.cancel()
+        current.udpStatsTask = Task { [weak self, weak current] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, let current,
+                      self.connection === current,
+                      let udp = current.udp,
+                      let dc = current.dcVideo else { break }
+                let link = dc.takeLinkStats()
+                udp.sendLinkStats(received: UInt32(clamping: link.frames), lost: UInt32(clamping: link.lost))
+                let snap = dc.statusSnapshot()
+                let label = (snap.codec?.rawValue ?? self.codec ?? "video").uppercased()
+                let rtt = udp.rttMs > 0 ? " · \(Int(udp.rttMs.rounded())) ms" : ""
+                let res = snap.width > 0 && snap.height > 0 ? " · \(snap.width)×\(snap.height)" : ""
+                self.statsLine = "UDP · \(label)\(res)\(rtt)"
+                self.onChange?()
+            }
+        }
+    }
+
     private func activateDataChannelVideo(_ current: Connection) {
         guard let video = current.video, video.readyState == .open,
               let idr = current.videoIdr, idr.readyState == .open,
@@ -1371,6 +1511,10 @@ private final class Connection {
     var videoIdr: RTCDataChannel?
     var clipboard: RTCDataChannel?
     var dcVideo: DCVideoReceiver?
+    var udp: UdpTransport?
+    var udpConnected = false
+    var opusPlayer: OpusAudioPlayer?
+    var udpStatsTask: Task<Void, Never>?
     var remoteCandidates: [RTCIceCandidate] = []
     var skippedNonTailnetIPv4Candidates = 0
     var localSignals: [SignalPayload] = []

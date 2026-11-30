@@ -112,6 +112,7 @@ impl ServerState {
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
             "version":env!("CARGO_PKG_VERSION"), "displays":capabilities["displays"],
             "remoteInput": capabilities["remoteInput"], "capabilities":capabilities,
+            "udpTransport": cfg!(feature = "rtc"),
             "dangerouslyLogEverything": crate::diagnostics::dangerously_enabled(),
             "viewer":{"identity":identity,"mayControl":control}
         });
@@ -681,6 +682,8 @@ async fn session(
     let mut reports_audio_outputs = false;
     #[cfg(feature = "rtc")]
     let mut peer: Option<crate::rtc::HostPeer> = None;
+    #[cfg(feature = "rtc")]
+    let mut udp_session: Option<crate::udp_transport::UdpHostSession> = None;
     #[cfg(feature = "media")]
     let mut media: Option<crate::media::VideoPipeline> = None;
     #[cfg(feature = "media")]
@@ -714,11 +717,16 @@ async fn session(
                     }
                     if media_restarts >= 2 { break "media-failed".into(); }
                     if let Some(peer) = &peer { media = Some(crate::service::spawn_media(peer, &state.config)); }
+                    else if let Some(udp) = &udp_session { media = Some(crate::service::spawn_media_udp(udp, &state.config)); }
                     media_restarts += 1;
                 }
                 #[cfg(feature = "rtc")]
                 if let Some(peer) = &peer {
                     if peer.connection_failed() {
+                        if failed_since.get_or_insert_with(tokio::time::Instant::now).elapsed() >= Duration::from_secs(15) { break "connection-failed".into(); }
+                    } else { failed_since = None; }
+                } else if let Some(udp) = &udp_session {
+                    if udp.connection_failed() {
                         if failed_since.get_or_insert_with(tokio::time::Instant::now).elapsed() >= Duration::from_secs(15) { break "connection-failed".into(); }
                     } else { failed_since = None; }
                 }
@@ -745,6 +753,78 @@ async fn session(
                         let message = audio_output_state(selection, &audio_output);
                         if send(&mut socket, message.clone()).await.is_err() { break "disconnected".into(); }
                         last_audio_message = Some(message);
+                    }
+                    continue;
+                }
+                #[cfg(feature = "rtc")]
+                if message["type"] == "udp-start" {
+                    if peer.is_some() || udp_session.is_some() {
+                        break "invalid-message".into();
+                    }
+                    let codecs: Vec<String> = message
+                        .get("codecs")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let wants_audio = message
+                        .get("audio")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let bind_ip = {
+                        let node = state.node.read().await;
+                        crate::udp_transport::select_bind_ip(&node.ips, dev_user().is_some())
+                    };
+                    match crate::udp_transport::UdpHostSession::start(
+                        bind_ip,
+                        &codecs,
+                        wants_audio,
+                        state.config.features.remote_input && control,
+                        state.config.features.clipboard && state.config.features.remote_input && control,
+                        state.config.features.system_audio.then(|| audio_output.subscribe()),
+                    )
+                    .await
+                    {
+                        Ok(session) => {
+                            let ready = json!({
+                                "type": "udp-ready",
+                                "port": session.port(),
+                                "token": session.token_hex(),
+                                "codec": session.video_codec().id(),
+                                "audio": session.audio_available(),
+                                "mtu": crate::udp_transport::UDP_VIDEO_CHUNK,
+                            });
+                            if send(&mut socket, ready).await.is_err() {
+                                session.close().await;
+                                break "disconnected".into();
+                            }
+                            #[cfg(feature = "media")]
+                            {
+                                media = Some(crate::service::spawn_media_udp(&session, &state.config));
+                            }
+                            udp_session = Some(session);
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "UDP session start failed");
+                            break "udp-failed".into();
+                        }
+                    }
+                }
+                #[cfg(feature = "rtc")]
+                if message["type"] == "udp-control" {
+                    if let Some(udp) = &udp_session {
+                        if let Some(encoded) = message.get("base64").and_then(|v| v.as_str()) {
+                            use base64::Engine as _;
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                                udp.handle_reliable_control(&bytes);
+                            }
+                        } else if let Some(text) = message.get("text").and_then(|v| v.as_str()) {
+                            udp.handle_reliable_control(text.as_bytes());
+                        }
                     }
                     continue;
                 }
@@ -797,8 +877,18 @@ async fn session(
         peer.revoke_input();
     }
     #[cfg(feature = "media")]
+    if let Some(udp) = &udp_session {
+        udp.revoke_input();
+    }
+    #[cfg(feature = "media")]
     if let Some(media) = media {
         media.stop().await;
+    }
+    #[cfg(feature = "rtc")]
+    if let Some(udp) = udp_session {
+        udp.close().await;
+        #[cfg(feature = "media")]
+        crate::media::release_session_memory().await;
     }
     #[cfg(feature = "rtc")]
     if let Some(peer) = peer {

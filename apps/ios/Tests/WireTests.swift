@@ -120,6 +120,24 @@ final class WireTests: XCTestCase {
         ), "mdns")
     }
 
+    func testUdpWireRoundTripAndValidation() {
+        let sessionId: UInt64 = 42
+        let payload = Data("hello-udp".utf8)
+        let encoded = UdpWire.encode(kind: .video, flags: 1, token: sessionId, payload: payload)
+        let decoded = UdpWire.decode(encoded)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.0, UdpWire.Header(kind: .video, flags: 1, token: sessionId))
+        XCTAssertEqual(decoded?.1, payload)
+
+        XCTAssertNil(UdpWire.decode(Data(repeating: 0, count: 9)))
+        var badVersion = encoded
+        badVersion[0] = (2 << 6) | UdpWire.Kind.video.rawValue
+        XCTAssertNil(UdpWire.decode(badVersion))
+
+        let stats = UdpWire.encodeLinkStats(received: 120, lost: 3, rttMs: 18)
+        XCTAssertEqual(stats.count, 10)
+    }
+
     func testRejectsInsecureNonLoopbackAndAmbiguousURLs() {
         for url in ["http://127.0.0.1", "https://name:pass@host", "https://host/path", "https://host?x=1",
                     "https://host:0"] {

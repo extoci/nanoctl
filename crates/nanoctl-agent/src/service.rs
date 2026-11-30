@@ -204,6 +204,35 @@ pub(crate) fn spawn_media(
     )
 }
 
+#[cfg(feature = "media")]
+pub(crate) fn spawn_media_udp(
+    session: &crate::udp_transport::UdpHostSession,
+    config: &AgentConfig,
+) -> crate::media::VideoPipeline {
+    crate::media::spawn_video(
+        session.video_track(),
+        session.video_data_channel(),
+        session.keyframe_requests(),
+        session.link_feedback(),
+        session.video_network_sender(),
+        session.viewer_limits(),
+        session.display_selection(),
+        session.display_selection_feedback_sender(),
+        session.connection_state(),
+        crate::media::VideoQuality {
+            max_bitrate_kbps: config.quality.max_bitrate_kbps,
+            max_fps: crate::media::effective_max_fps(config.quality.max_fps),
+            max_width: config.quality.max_width,
+            max_height: config.quality.max_height,
+            latency_mode: config.quality.latency_mode,
+            encoder_preference: config.quality.encoder,
+            codec: session.video_codec(),
+            h264_high: session.h264_high(),
+            h264_cabac: session.h264_cabac(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod readiness_tests {
     use super::ReadyFile;

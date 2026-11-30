@@ -46,7 +46,7 @@ fn websocket_ice_ip_allowed(ip: std::net::IpAddr, dev_loopback: bool) -> bool {
     (ip.is_ipv4() && crate::tailnet::is_tailnet_ip(ip)) || (dev_loopback && ip.is_loopback())
 }
 
-fn classify_candidate_address(address: &str) -> &'static str {
+pub(crate) fn classify_candidate_address(address: &str) -> &'static str {
     if address.ends_with(".local") {
         return "mdns";
     }
@@ -409,7 +409,7 @@ enum InputAdmission {
 }
 
 #[cfg(any(feature = "media", test))]
-fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
+pub(crate) fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
     (bytes.len() == 2 && bytes[0] == 9).then(|| bytes[1] != 0)
 }
 
@@ -488,6 +488,7 @@ pub struct HostPeer {
 pub(crate) struct DataChannelVideo {
     pub channel: std::sync::Mutex<Option<Arc<RTCDataChannel>>>,
     pub idr_channel: std::sync::Mutex<Option<Arc<RTCDataChannel>>>,
+    pub udp_sink: Option<Arc<crate::udp_transport::UdpVideoSink>>,
     pub keyframe_requests: AtomicU64,
     pub needs_keyframe: AtomicBool,
     pub replay: Arc<std::sync::Mutex<VideoReplay>>,
@@ -1166,6 +1167,7 @@ impl HostPeer {
         let video_data_channel = Arc::new(DataChannelVideo {
             channel: std::sync::Mutex::new(None),
             idr_channel: std::sync::Mutex::new(None),
+            udp_sink: None,
             keyframe_requests: AtomicU64::new(0),
             needs_keyframe: AtomicBool::new(false),
             replay: video_replay(),
