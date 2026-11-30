@@ -1192,6 +1192,9 @@ export function attachDataChannelVideo(
       }
       if (data.length <= offset) return;
       expireReorderState();
+      // SCTP duplicates may arrive after decode-buffer expiry. Do not let a
+      // duplicate fragment recreate an incomplete frame and false loss event.
+      if (completedSequences.has(seq)) return;
       // Drop fragments of already-delivered or superseded frames before
       // creating pending reassembly entries; otherwise reordered trailing
       // chunks from before an IDR linger in `pending` and fire a false gap.

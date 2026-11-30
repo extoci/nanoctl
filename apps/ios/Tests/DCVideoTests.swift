@@ -12,6 +12,9 @@ final class DCVideoTests: XCTestCase {
         XCTAssertEqual(stats.lost, 1)
         XCTAssertEqual(stats.frames, 3)
         XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+        receiver.receive(fragment(2, keyframe: false, part: 0, parts: 2, payload: [1]))
+        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
         receiver.receive(message(4, keyframe: true))
         XCTAssertEqual(receiver.takeLinkStats().lost, 0)
     }

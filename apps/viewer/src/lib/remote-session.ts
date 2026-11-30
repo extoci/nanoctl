@@ -1143,6 +1143,17 @@ export class RemoteSessionController {
       this.previousVideoSample = null;
       this.previousDecode = null;
       this.previousLoss = null;
+      // Creating insertable streams intercepts Chromium's RTP decoder input.
+      // If direct video opened first, no transform has consumed that input yet.
+      // Release it to the native decoder when returning to RTP.
+      const encoded = this.pendingEncodedStreams as {
+        readable: ReadableStream;
+        writable: WritableStream;
+      } | null;
+      this.pendingEncodedStreams = null;
+      if (encoded && !encoded.readable.locked) {
+        void encoded.readable.pipeTo(encoded.writable).catch(() => {});
+      }
       if (!this.remoteVideoStream) return;
       if (this.options.video.srcObject !== this.remoteVideoStream) {
         this.options.video.srcObject = this.remoteVideoStream;

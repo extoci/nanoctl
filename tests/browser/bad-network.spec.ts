@@ -1,3 +1,4 @@
+import { startNetworkScene } from "./network-scene";
 import { chromium, expect, test } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -7,6 +8,8 @@ test.use({ viewport: { width: 1920, height: 1080 } });
 interface FrameEvent {
   time: number;
   presented: number;
+  width: number;
+  height: number;
 }
 
 interface MotionPhase {
@@ -45,29 +48,7 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
     await marker.setContent(
       '<body style="margin:0;background:black;overflow:hidden"><canvas style="display:block;width:100vw;height:100vh"></canvas></body>',
     );
-    await marker.evaluate(() => {
-      const canvas = document.querySelector("canvas")!;
-      canvas.width = 1440;
-      canvas.height = 1080;
-      const context = canvas.getContext("2d")!;
-      const state = { enabled: true, paints: 0 };
-      (window as unknown as { badNetworkMotion: typeof state }).badNetworkMotion = state;
-      const render = () => {
-        if (state.enabled) {
-          state.paints += 1;
-          context.fillStyle = "black";
-          context.fillRect(0, 0, canvas.width, canvas.height);
-          for (let index = 0; index < 32; index += 1) {
-            const x = (state.paints * (3 + (index % 5)) + index * 173) % canvas.width;
-            const y = (state.paints * (2 + (index % 3)) + index * 97) % canvas.height;
-            context.fillStyle = `hsl(${(state.paints * 7 + index * 31) % 360} 90% 55%)`;
-            context.fillRect(x, y, 90 + (index % 4) * 30, 34 + (index % 3) * 24);
-          }
-        }
-        requestAnimationFrame(render);
-      };
-      requestAnimationFrame(render);
-    });
+    await marker.evaluate(startNetworkScene);
 
     await page.goto("/");
     await expect(page.getByTestId("connection-state")).toHaveText("Live", { timeout: 30_000 });
@@ -79,7 +60,12 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
       const probe = { frames: [] as FrameEvent[], zero: performance.now() };
       (window as unknown as { badNetworkProbe: typeof probe }).badNetworkProbe = probe;
       const callback: VideoFrameRequestCallback = (now, metadata) => {
-        probe.frames.push({ time: now - probe.zero, presented: metadata.presentedFrames });
+        probe.frames.push({
+          time: now - probe.zero,
+          presented: metadata.presentedFrames,
+          width: metadata.width,
+          height: metadata.height,
+        });
         video.requestVideoFrameCallback(callback);
       };
       video.requestVideoFrameCallback(callback);
@@ -118,6 +104,13 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
       };
     });
     const motion = phases.map((phase) => ({ ...phase, ...phaseStats(result.frames, phase) }));
+    const minMotionHeight = Math.min(
+      ...result.frames
+        .filter((frame) =>
+          phases.some((phase) => frame.time >= phase.start && frame.time < phase.end),
+        )
+        .map((frame) => frame.height),
+    );
     const sourcePaints = await marker.evaluate(
       () => (window as unknown as { badNetworkMotion: { paints: number } }).badNetworkMotion.paints,
     );
@@ -157,7 +150,7 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
 
     expect(result.videoWidth).toBeGreaterThan(0);
     expect(
-      result.videoHeight,
+      minMotionHeight,
       "bad-network evidence must be at least 1080p-height",
     ).toBeGreaterThanOrEqual(1080);
     expect(sourcePaints, "source must actually animate during the test").toBeGreaterThan(1000);

@@ -1365,6 +1365,7 @@ describe("direct video RTP fallback", () => {
         close() {}
       },
     );
+    defineGlobal("EncodedVideoChunk", class {});
     defineGlobal(
       "MediaStreamTrackGenerator",
       class {
@@ -1377,6 +1378,11 @@ describe("direct video RTP fallback", () => {
         sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
       },
     });
+    const encoded = { readable: new ReadableStream(), writable: new WritableStream() };
+    peer.addTransceiver = (kind: string, init: RTCRtpTransceiverInit) => {
+      peer.transceivers.push([kind, init.direction]);
+      return { receiver: { createEncodedStreams: () => encoded } } as unknown as RTCRtpTransceiver;
+    };
     const video = Object.assign(new FakeVideo(), { ownerDocument: { createElement: () => ({}) } });
     const controller = new RemoteSessionController({
       sessionId: "fallback-session",
@@ -1398,9 +1404,11 @@ describe("direct video RTP fallback", () => {
     } as unknown as RTCTrackEvent);
     const internals = controller as unknown as { webCodecsVideo: { fallbackToRtp(): void } | null };
     expect(internals.webCodecsVideo).not.toBeNull();
+    expect(encoded.readable.locked).toBe(false);
     internals.webCodecsVideo!.fallbackToRtp();
     expect(internals.webCodecsVideo).toBeNull();
     expect(video.srcObject).toBe(stream);
+    expect(encoded.readable.locked).toBe(true);
     for (const second of [1, 2]) {
       peer.stats.set("video", {
         id: "video",
@@ -2281,6 +2289,15 @@ describe("webcodecs video gating and teardown", () => {
       for (const callback of intervals) callback();
       expect(channel.sent).toContain("KF");
       expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
+      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+      // A duplicate fragment must not recreate a partial AU for a frame that
+      // already arrived complete, even while reference repair is pending.
+      now = 1_600;
+      channel.onmessage?.({
+        data: new Uint8Array([2, 0, 0, 0, 2, 0, 0, 2, 0, 1]).buffer,
+      } as MessageEvent);
+      now = 2_101;
+      for (const callback of intervals) callback();
       expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
       receive(4, true);
       expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });

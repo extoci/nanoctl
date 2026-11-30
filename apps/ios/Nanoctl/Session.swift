@@ -811,7 +811,7 @@ final class Session {
         delegate.onChannelClose = { [weak self, weak current] channel in
             guard let self, let current, self.connection === current else { return }
             if channel === current.video || channel === current.videoIdr {
-                self.deactivateDataChannelVideo(current)
+                self.fallbackToRtp(current)
             } else if channel === current.control {
                 self.onControlClosed?()
             }
@@ -908,8 +908,8 @@ final class Session {
                     self.onControlOpen(current)
                 }
                 self.activateDataChannelVideo(current)
-                if current.video?.readyState == .open && current.videoIdr?.readyState == .open,
-                   current.control?.readyState == .open {
+                if current.control?.readyState == .open,
+                   self.forceRtp || (current.video?.readyState == .open && current.videoIdr?.readyState == .open) {
                     return
                 }
             }
@@ -998,9 +998,7 @@ final class Session {
             // decodes for every negotiated codec.
             Task { @MainActor in
                 guard let session = self, let current = current ?? session.connection else { return }
-                current.video?.close()
-                current.videoIdr?.close()
-                session.deactivateDataChannelVideo(current)
+                session.fallbackToRtp(current)
             }
         }
         current.dcVideo = receiver
@@ -1037,7 +1035,7 @@ final class Session {
     }
 
     private func fallbackToRtp(_ current: Connection) {
-        guard connection === current else { return }
+        guard connection === current, current.dcVideo != nil || transport == .dataChannel else { return }
         forceRtp = true
         if (current.dcVideo?.codec?.rawValue ?? codec) == "hevc", !forceH264 {
             forceH264 = true
@@ -1046,9 +1044,9 @@ final class Session {
             if let endpoint { connect(endpoint) }
             return
         }
+        deactivateDataChannelVideo(current)
         current.video?.close()
         current.videoIdr?.close()
-        deactivateDataChannelVideo(current)
     }
 
     private func deactivateDataChannelVideo(_ current: Connection) {
@@ -1271,9 +1269,7 @@ final class Session {
             : 0
         if current.videoSilentSeconds >= 8 {
             sessionLog.error("data-channel video silent for 8s; falling back to RTP")
-            current.video?.close()
-            current.videoIdr?.close()
-            deactivateDataChannelVideo(current)
+            fallbackToRtp(current)
             return
         }
         if current.decoderStallSeconds >= 3 || (status.decoded == 0 && wire.msgs > 90 && status.faulted) {

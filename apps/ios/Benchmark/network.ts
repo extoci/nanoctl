@@ -1,3 +1,4 @@
+import { startNetworkScene } from "../../../tests/browser/network-scene";
 import { chromium } from "@playwright/test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -76,6 +77,7 @@ for (const name of selected) if (!scenarios[name]) throw new Error(`Unknown scen
 
 type Report = {
   renders: number[];
+  renderedFrames: { at: number; width: number; height: number }[];
   states: { at: number; state: string }[];
   samples: {
     at: number;
@@ -188,26 +190,7 @@ try {
   await marker.setContent(
     '<body style="margin:0;background:black;overflow:hidden"><canvas style="display:block;width:100vw;height:100vh"></canvas></body>',
   );
-  await marker.evaluate(() => {
-    const canvas = document.querySelector("canvas")!;
-    canvas.width = 1440;
-    canvas.height = 1080;
-    const context = canvas.getContext("2d")!;
-    let paints = 0;
-    const render = () => {
-      paints += 1;
-      context.fillStyle = "black";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      for (let index = 0; index < 28; index += 1) {
-        const x = (paints * (4 + (index % 5)) + index * 173) % canvas.width;
-        const y = (paints * (3 + (index % 3)) + index * 97) % canvas.height;
-        context.fillStyle = `hsl(${(paints * 7 + index * 31) % 360} 90% 55%)`;
-        context.fillRect(x, y, 100 + (index % 4) * 30, 42 + (index % 3) * 24);
-      }
-      requestAnimationFrame(render);
-    };
-    requestAnimationFrame(render);
-  });
+  await marker.evaluate(startNetworkScene);
 
   for (const name of selected) {
     const scenario = scenarios[name];
@@ -384,12 +367,8 @@ try {
         0,
         ...report.samples.map((sample) => sample.viewportHeight ?? 0),
       );
-      const renderedSamples = report.samples.filter(
-        (sample) => sample.at >= analysisStart && (sample.renderedHeight ?? 0) > 0,
-      );
-      const minRenderedHeight = Math.min(
-        ...renderedSamples.map((sample) => sample.renderedHeight!),
-      );
+      const renderedSamples = report.renderedFrames.filter((frame) => frame.at >= analysisStart);
+      const minRenderedHeight = Math.min(...renderedSamples.map((frame) => frame.height));
       const summary = {
         description: scenario.description,
         impairment: scenario.impairment,

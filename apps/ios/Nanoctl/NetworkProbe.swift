@@ -29,6 +29,11 @@ final class NetworkProbe {
         let at: Double
         let state: String
     }
+    struct RenderedFrame: Encodable {
+        let at: Double
+        let width: Int
+        let height: Int
+    }
     struct Sample: Encodable {
         let at: Double
         let state: String
@@ -57,6 +62,7 @@ final class NetworkProbe {
         let schemaVersion: Int
         let startedAt: Double
         let renders: [Double]
+        let renderedFrames: [RenderedFrame]
         let states: [StateChange]
         let samples: [Sample]
     }
@@ -67,6 +73,7 @@ final class NetworkProbe {
     private let started = CACurrentMediaTime()
     private let epochOffset = Date().timeIntervalSince1970 - CACurrentMediaTime()
     private var renders: [Double] = []
+    private var renderedFrames: [RenderedFrame] = []
     private var renderedWidth = 0
     private var renderedHeight = 0
     private var states: [StateChange] = []
@@ -89,8 +96,11 @@ final class NetworkProbe {
     func recordRender(width: Int, height: Int) {
         renderedWidth = width
         renderedHeight = height
-        renders.append(CACurrentMediaTime() - started)
+        let at = CACurrentMediaTime() - started
+        renders.append(at)
+        renderedFrames.append(RenderedFrame(at: at, width: width, height: height))
         if renders.count > 5000 { renders.removeFirst(renders.count - 5000) }
+        if renderedFrames.count > 5000 { renderedFrames.removeFirst(renderedFrames.count - 5000) }
     }
 
     private func sample() {
@@ -119,7 +129,7 @@ final class NetworkProbe {
 
     private func write() {
         let report = Report(schemaVersion: 1, startedAt: started + epochOffset,
-                            renders: renders, states: states, samples: samples)
+                            renders: renders, renderedFrames: renderedFrames, states: states, samples: samples)
         guard let data = try? JSONEncoder().encode(report) else { return }
         try? data.write(to: URL.documentsDirectory.appending(path: "network-probe.json"), options: .atomic)
     }
