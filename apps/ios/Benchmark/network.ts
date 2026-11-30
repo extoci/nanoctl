@@ -176,7 +176,7 @@ try {
     const config = join(directory, "config.toml");
     await writeFile(
       config,
-      `[tailnet]\nport = 7337\ntls = "off"\nallow_users = ["dev@example.com"]\nserve_loopback = false\n[quality]\nencoder = "software"\nmax_width = 1280\nmax_height = 720\nmax_fps = 30\nmax_bitrate_kbps = 24000\n`,
+      `[tailnet]\nport = 7337\ntls = "off"\nallow_users = ["dev@example.com"]\nserve_loopback = false\n[quality]\nencoder = "software"\nmax_width = 1920\nmax_height = 1080\nmax_fps = 30\nmax_bitrate_kbps = 24000\n`,
     );
     const env: NodeJS.ProcessEnv = {
       ...process.env,

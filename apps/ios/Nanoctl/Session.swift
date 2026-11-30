@@ -999,6 +999,8 @@ final class Session {
         current.dcVideo = receiver
         receiver.begin()
         transport = .dataChannel
+        current.dcLossWindow = []
+        current.dcRtpFallbackRequested = false
         connectProgress.advance(to: .media, detail: "Video channel open. Waiting for first frame…")
         sessionLog.info("data-channel video active: codec=\(receiver.codec?.rawValue ?? "pending")")
         // The agent suppresses delta-frame RTP writes automatically while the
@@ -1166,9 +1168,33 @@ final class Session {
             linkStats["rttMs"] = Int(feedbackRttMs.rounded())
         }
         _ = sendControlFree(linkStats)
+        let now = Date()
+
+        // Persistent receiver-observed loss means bounded SCTP retransmission
+        // is not keeping the reference chain alive. RTP's NACK/jitter machinery
+        // is the useful recovery path on lossy high-RTT tailnet routes; clean
+        // links keep the zero-jitter data-channel path.
+        current.dcLossWindow.append((at: now, lost: lost, received: frames))
+        current.dcLossWindow = current.dcLossWindow.filter { now.timeIntervalSince($0.at) <= 3 }
+        let windowLost = current.dcLossWindow.reduce(0) { $0 + $1.lost }
+        let windowReceived = current.dcLossWindow.reduce(0) { $0 + $1.received }
+        let windowTotal = windowLost + windowReceived
+        if !current.dcRtpFallbackRequested, windowTotal >= 24 {
+            let windowLoss = Double(windowLost) / Double(windowTotal)
+            let fallbackRttMs = rttMs ?? current.lastIceRttMs
+            let threshold = fallbackRttMs != nil && fallbackRttMs! >= 50 ? 0.02 : 0.05
+            if windowLoss >= threshold {
+                current.dcRtpFallbackRequested = true
+                sessionLog.error("data-channel video loss persisted; falling back to RTP")
+                current.video?.close()
+                current.videoIdr?.close()
+                deactivateDataChannelVideo(current)
+                return
+            }
+        }
+
         current.dcHudFrames += frames
         current.dcHudLost += lost
-        let now = Date()
         if let lastHud = current.dcStatsAt, now.timeIntervalSince(lastHud) < 0.95 {
             return
         }
@@ -1348,6 +1374,8 @@ private final class Connection {
     var dcStatsBytes = 0
     var dcHudFrames = 0
     var dcHudLost = 0
+    var dcLossWindow: [(at: Date, lost: Int, received: Int)] = []
+    var dcRtpFallbackRequested = false
     var lastIceRttMs: Double?
     var videoSilentSeconds = 0
     var decoderStallSeconds = 0
