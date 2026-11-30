@@ -2233,79 +2233,113 @@ describe("webcodecs video gating and teardown", () => {
     expect(channel.sent).toContain("KF");
   });
 
-  test("data-channel loss recovery does not wait for sixteen frames at low frame rates", () => {
-    const intervals: (() => void)[] = [];
-    installBrowserGlobals((callback) => {
-      intervals.push(callback);
-      return intervals.length;
-    });
-    class FakeVideoDecoder {
-      decodeQueueSize = 0;
-      configure() {}
-      reset() {}
-      decode() {}
-      close() {}
-    }
-    class FakeEncodedVideoChunk {
-      constructor(public readonly init: unknown) {}
-    }
-    class FakeTrackGenerator {
-      track = { stop() {} };
-      writable = new WritableStream();
-    }
-    defineGlobal("VideoDecoder", FakeVideoDecoder);
-    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
-    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
-    const video = Object.assign(new FakeVideo(), {
-      ownerDocument: { createElement: () => ({}) },
-    });
-    const channel = new FakeDataChannel();
-    const handle = attachDataChannelVideo(
-      channel as unknown as RTCDataChannel,
-      null,
-      video as unknown as HTMLVideoElement,
-    );
-    const message = (seq: number, key: boolean) => {
-      const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
-      const bytes = new Uint8Array(5 + au.length);
-      bytes[0] = seq;
-      bytes[4] = key ? 1 : 0;
-      bytes.set(au, 5);
-      return bytes.buffer;
-    };
-    const receive = (seq: number, key = false) =>
-      channel.onmessage?.({ data: message(seq, key) } as MessageEvent);
-    const originalNow = Date.now;
-    let now = 1_000;
-    Date.now = () => now;
-    try {
-      receive(0, true);
-      channel.sent = [];
-      now = 1_100;
-      receive(2);
-      receive(3);
-      expect(channel.sent).not.toContain("KF");
-      now = 1_501;
-      for (const callback of intervals) callback();
-      expect(channel.sent).toContain("KF");
-      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
-      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
-      // A duplicate fragment must not recreate a partial AU for a frame that
-      // already arrived complete, even while reference repair is pending.
-      now = 1_600;
-      channel.onmessage?.({
-        data: new Uint8Array([2, 0, 0, 0, 2, 0, 0, 2, 0, 1]).buffer,
-      } as MessageEvent);
-      now = 2_101;
-      for (const callback of intervals) callback();
-      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
-      receive(4, true);
-      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });
-    } finally {
-      Date.now = originalNow;
-      handle.drop();
-    }
-  });
+  test.each([0, 0x7fff_ffff, 0xffff_fffe])(
+    "loss accounting survives expiry and recovery from sequence %i",
+    (start) => {
+      const intervals: (() => void)[] = [];
+      installBrowserGlobals((callback) => {
+        intervals.push(callback);
+        return intervals.length;
+      });
+      class FakeVideoDecoder {
+        decodeQueueSize = 0;
+        configure() {}
+        reset() {}
+        decode() {}
+        close() {}
+      }
+      class FakeEncodedVideoChunk {
+        constructor(public readonly init: unknown) {}
+      }
+      class FakeTrackGenerator {
+        track = { stop() {} };
+        writable = new WritableStream();
+      }
+      defineGlobal("VideoDecoder", FakeVideoDecoder);
+      defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+      defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+      const video = Object.assign(new FakeVideo(), {
+        ownerDocument: { createElement: () => ({}) },
+      });
+      const channel = new FakeDataChannel();
+      const handle = attachDataChannelVideo(
+        channel as unknown as RTCDataChannel,
+        null,
+        video as unknown as HTMLVideoElement,
+      );
+      const message = (seq: number, key: boolean) => {
+        const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
+        const bytes = new Uint8Array(5 + au.length);
+        new DataView(bytes.buffer).setUint32(0, seq >>> 0, true);
+        bytes[4] = key ? 1 : 0;
+        bytes.set(au, 5);
+        return bytes.buffer;
+      };
+      const receive = (seq: number, key = false) =>
+        channel.onmessage?.({ data: message((start + seq) >>> 0, key) } as MessageEvent);
+      const originalNow = Date.now;
+      let now = 1_000;
+      Date.now = () => now;
+      try {
+        receive(0, true);
+        channel.sent = [];
+        now = 1_100;
+        receive(2);
+        receive(3);
+        expect(channel.sent).not.toContain("KF");
+        now = 1_501;
+        for (const callback of intervals) callback();
+        expect(channel.sent).toContain("KF");
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        // A duplicate fragment must not recreate a partial AU for a frame that
+        // already arrived complete, even while reference repair is pending.
+        now = 1_600;
+        const partial = new Uint8Array([0, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
+        const partialHeader = new DataView(partial.buffer);
+        partialHeader.setUint32(0, (start + 2) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 2_101;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        now = 2_200;
+        partialHeader.setUint32(0, (start + 1) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 2_701;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        receive(4, true);
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });
+        // An incomplete frame still contributes exactly one loss, including
+        // after late fragments arrive in a later reporting window.
+        now = 2_800;
+        partialHeader.setUint32(0, (start + 5) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        receive(6);
+        now = 3_301;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.5, lost: 1, received: 1 });
+        now = 3_400;
+        partial[5] = 1;
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 3_901;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        receive(7, true);
+        handle.takeLinkLoss?.();
+        now = 4_000;
+        partial[5] = 0;
+        partialHeader.setUint32(0, (start + 8) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 4_501;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 1, lost: 1, received: 0 });
+      } finally {
+        Date.now = originalNow;
+        handle.drop();
+      }
+    },
+  );
 
   test("data-channel reassembly tolerates fragmented frames interleaved with newer sequences", () => {
     installBrowserGlobals(() => 0);

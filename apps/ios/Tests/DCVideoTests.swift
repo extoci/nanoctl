@@ -2,21 +2,36 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
-    func testExpiredCompleteFramesAreNotCountedAsMissing() {
-        let receiver = DCVideoReceiver()
-        receiver.receive(message(0, keyframe: true, payload: [0, 0, 0, 1, 0x67]))
-        receiver.receive(message(2))
-        receiver.receive(message(3))
-        Thread.sleep(forTimeInterval: 0.6)
-        let stats = receiver.takeLinkStats()
-        XCTAssertEqual(stats.lost, 1)
-        XCTAssertEqual(stats.frames, 3)
-        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
-        receiver.receive(fragment(2, keyframe: false, part: 0, parts: 2, payload: [1]))
-        Thread.sleep(forTimeInterval: 0.6)
-        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
-        receiver.receive(message(4, keyframe: true))
-        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+    func testLossEvidenceSurvivesExpiryRecoveryAndSequenceWrap() {
+        for start in [UInt32(0), UInt32.max - 1] {
+            let receiver = DCVideoReceiver()
+            receiver.receive(message(start, keyframe: true, payload: [0, 0, 0, 1, 0x67]))
+            receiver.receive(message(start &+ 2))
+            receiver.receive(message(start &+ 3))
+            Thread.sleep(forTimeInterval: 0.6)
+            let stats = receiver.takeLinkStats()
+            XCTAssertEqual(stats.lost, 1)
+            XCTAssertEqual(stats.frames, 3)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(fragment(start &+ 2, keyframe: false, part: 0, parts: 2, payload: [1]))
+            receiver.receive(fragment(start &+ 1, keyframe: false, part: 1, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(message(start &+ 4, keyframe: true))
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(fragment(start &+ 5, keyframe: false, part: 0, parts: 2, payload: [1]))
+            receiver.receive(message(start &+ 6))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 1)
+            receiver.receive(fragment(start &+ 5, keyframe: false, part: 1, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(message(start &+ 7, keyframe: true))
+            _ = receiver.takeLinkStats()
+            receiver.receive(fragment(start &+ 8, keyframe: false, part: 0, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 1)
+        }
     }
 
     private func message(_ seq: UInt32, keyframe: Bool = false, payload: [UInt8] = [1]) -> Data {

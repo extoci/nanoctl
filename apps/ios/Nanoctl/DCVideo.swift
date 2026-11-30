@@ -84,6 +84,8 @@ final class DCVideoReceiver {
     // This history is bounded to the missing-frame scan's maximum distance.
     private var completedSequences: Set<UInt32> = []
     private var completedOrder: [UInt32] = []
+    private var missingSequences: Set<UInt32> = []
+    private var missingOrder: [UInt32] = []
     private var decodedWidth = 0
     private var decodedHeight = 0
     private var newestSeq: UInt32?
@@ -181,13 +183,18 @@ final class DCVideoReceiver {
         guard let expectedSeq, let newestSeq else { return }
         let distance = Int32(bitPattern: newestSeq &- expectedSeq)
         guard distance > 0 else { return }
-        var missing = 0
         var seq = expectedSeq
         for _ in 0..<min(Int(distance), 256) {
-            if pending[seq] == nil && !completedSequences.contains(seq) { missing += 1 }
+            if pending[seq] == nil { countMissingVideoFrame(seq) }
             seq &+= 1
         }
-        lost += missing
+    }
+
+    private func countMissingVideoFrame(_ seq: UInt32) {
+        guard !completedSequences.contains(seq), missingSequences.insert(seq).inserted else { return }
+        lost += 1
+        missingOrder.append(seq)
+        if missingOrder.count > 256 { missingSequences.remove(missingOrder.removeFirst()) }
     }
 
     private func noteReferenceChainLoss() {
@@ -236,7 +243,7 @@ final class DCVideoReceiver {
             if distance > partialWindow || now - entry.firstSeen >= reorderAge {
                 pending.removeValue(forKey: seq)
                 if entry.isKey { keyframeSeqsInFlight.remove(seq) }
-                if waitingForKey { lost += 1 }
+                countMissingVideoFrame(seq)
                 expired = true
             }
         }
@@ -305,7 +312,7 @@ final class DCVideoReceiver {
         if let transitMs { stats.transitMs = transitMs }
         if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
         expireReorderState()
-        if completedSequences.contains(seq) { return }
+        if completedSequences.contains(seq) || (!isKey && missingSequences.contains(seq)) { return }
         // Drop fragments of already-delivered or superseded frames before
         // creating pending reassembly entries; otherwise reordered trailing
         // chunks from before an IDR linger in `pending` and fire a false gap.
@@ -386,7 +393,7 @@ final class DCVideoReceiver {
                 if waitingForKey, !entry.isKey,
                    now - entry.firstSeen >= prunedPartialLossAge
                        || Int32(bitPattern: seq &- buffered) > partialWindow {
-                    lost += 1
+                    countMissingVideoFrame(buffered)
                 }
                 pending.removeValue(forKey: buffered)
             }

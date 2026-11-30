@@ -2,9 +2,10 @@
 
 The native viewer connects directly to an existing nanoctl agent. Video arrives over
 unordered/reliable WebRTC data channels (`nanoctl.video.v1`, `nanoctl.video-idr.v1`)
-and is hardware-decoded by VideoToolbox into Metal — bypassing the RTP jitter buffer
-for lower glass-to-glass latency. H.264 and HEVC take this path; other codecs (e.g.
-AV1) fall back to the classic RTP track decoded by libwebrtc. The app also handles
+and is decoded by VideoToolbox into Metal. H.264, HEVC and AV1 can use this path
+when the device supports the codec. Persistent delivery loss or decoder failure
+switches video to the RTP track. HEVC requires a fresh H.264 connection because
+the bundled libwebrtc receiver does not support HEVC RTP. The app also handles
 Opus audio + mute, clipboard sync, display selection, touch/pointer, keyboard and
 gamepad input, ping keepalive, a stats overlay, and automatic reconnect. See
 `docs/PROTOCOL.md` for the wire format and the `video-transport`/`link-stats`
@@ -107,6 +108,13 @@ The network probe uses the same real agent, encoder, SCTP data channels and
 VideoToolbox decoder, then applies the agent's test-only impairment at the SCTP
 send boundary. It writes `network-probe.json` in the Simulator container and the
 runner scores frame continuity, decode progress, input readiness and final state:
+
+The captured scene combines dense scrolling text and moving panels. The report
+records each rendered frame's dimensions, and the runner checks the full measured
+interval for 1080p height. The small AV1 fixture has its own 120-pixel height check.
+Impairment is applied only to data-channel sends. Once video falls back to RTP,
+that impairment no longer affects video. This harness validates the handoff and
+continued rendering, not RTP performance on an impaired WAN.
 
 ```sh
 cargo build --release --locked --features media \

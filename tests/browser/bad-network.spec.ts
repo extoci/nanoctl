@@ -44,7 +44,7 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
 
   const markerBrowser = await chromium.launch({ headless: false, args: ["--kiosk"] });
   try {
-    const marker = await markerBrowser.newPage();
+    const marker = await markerBrowser.newPage({ viewport: null });
     await marker.setContent(
       '<body style="margin:0;background:black;overflow:hidden"><canvas style="display:block;width:100vw;height:100vh"></canvas></body>',
     );

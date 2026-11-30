@@ -1016,6 +1016,18 @@ export function attachDataChannelVideo(
   // Arrival evidence must outlive decode-buffer cleanup. Keep the same bounded
   // history as the missing-frame scan so expired complete frames stay received.
   const completedSequences = new Set<number>();
+  const missingSequences = new Set<number>();
+  const rememberSequence = (history: Set<number>, seq: number) => {
+    if (history.has(seq)) return false;
+    history.add(seq);
+    if (history.size > 256) history.delete(history.values().next().value!);
+    return true;
+  };
+  const countMissingVideoFrame = (seq: number) => {
+    if (completedSequences.has(seq) || !rememberSequence(missingSequences, seq)) return;
+    dcLost += 1;
+    dcLostTotal += 1;
+  };
   let newestSeq: number | null = null;
   // A missing delta invalidates every dependent delta until the next IDR, but
   // those dependent frames are not independent evidence of network loss. When
@@ -1028,20 +1040,13 @@ export function attachDataChannelVideo(
     if (expectedSeq === null || newestSeq === null) return;
     const distance = (newestSeq - expectedSeq) | 0;
     if (distance <= 0) return;
-    let missing = 0;
     let seq = expectedSeq;
     // The window constants keep real reorder within tens of frames. The bound
     // only prevents a malformed sequence jump from making this loop unbounded.
     for (let i = 0; i < distance && i < 256; i += 1) {
-      if (!pending.has(seq) && !completedSequences.has(seq)) missing += 1;
+      if (!pending.has(seq)) countMissingVideoFrame(seq);
       seq = (seq + 1) >>> 0;
     }
-    dcLost += missing;
-    dcLostTotal += missing;
-  };
-  const countMissingVideoFrame = () => {
-    dcLost += 1;
-    dcLostTotal += 1;
   };
   const noteReferenceChainLoss = () => {
     countMissingVideoFrames();
@@ -1072,10 +1077,9 @@ export function attachDataChannelVideo(
       if (distance > DC_PARTIAL_REORDER_WINDOW || now - entry.firstSeen >= DC_REORDER_AGE_MS) {
         pending.delete(seq);
         if (entry.isKey) keyframeSeqsInFlight.delete(seq);
-        // A partial delta that survives this long is real network loss. Count
-        // it directly when repair is already active; otherwise the reference
-        // chain observer below counts the resulting sequence hole once.
-        if (waitingForKey) countMissingVideoFrame();
+        // Count even the final incomplete AU before idle, when no newer
+        // sequence exists for the hole scan. Sequence history prevents recounts.
+        countMissingVideoFrame(seq);
         expired = true;
       }
     }
@@ -1155,7 +1159,7 @@ export function attachDataChannelVideo(
       if (dbg.firstMsgMs === undefined) {
         dbg.firstMsgMs = performance.now() - joinAt;
       }
-      const seq = data[0]! | (data[1]! << 8) | (data[2]! << 16) | (data[3]! << 24);
+      const seq = (data[0]! | (data[1]! << 8) | (data[2]! << 16) | (data[3]! << 24)) >>> 0;
       if (newestSeq === null || ((seq - newestSeq) | 0) > 0) newestSeq = seq;
       const flags = data[4]!;
       const isKey = (flags & 1) !== 0;
@@ -1194,7 +1198,7 @@ export function attachDataChannelVideo(
       expireReorderState();
       // SCTP duplicates may arrive after decode-buffer expiry. Do not let a
       // duplicate fragment recreate an incomplete frame and false loss event.
-      if (completedSequences.has(seq)) return;
+      if (completedSequences.has(seq) || (!isKey && missingSequences.has(seq))) return;
       // Drop fragments of already-delivered or superseded frames before
       // creating pending reassembly entries; otherwise reordered trailing
       // chunks from before an IDR linger in `pending` and fire a false gap.
@@ -1243,12 +1247,8 @@ export function attachDataChannelVideo(
       // Loss feedback needs a network-arrival denominator, not a decode
       // denominator. Complete access units still count as received while the
       // decoder waits for an IDR; only late duplicates are excluded.
-      if (diff >= 0 && !completedSequences.has(seq)) {
+      if (diff >= 0 && rememberSequence(completedSequences, seq)) {
         dcReceived += 1;
-        completedSequences.add(seq);
-        if (completedSequences.size > 256) {
-          completedSequences.delete(completedSequences.values().next().value!);
-        }
       }
       if (diff < 0) {
         dbg.late = ((dbg.late as number) || 0) + 1;
@@ -1273,7 +1273,7 @@ export function attachDataChannelVideo(
               (now - entry.firstSeen >= DC_PRUNED_PARTIAL_LOSS_AGE_MS ||
                 ((seq - buffered) | 0) > DC_PARTIAL_REORDER_WINDOW)
             ) {
-              countMissingVideoFrame();
+              countMissingVideoFrame(buffered);
             }
             pending.delete(buffered);
           }
