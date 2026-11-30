@@ -5,14 +5,14 @@ mod gamepad;
 mod protocol;
 mod session;
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollWheelEvent,
-    SharedString, Subscription, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size, surface,
+    App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    ScrollWheelEvent, SharedString, Subscription, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, rgb, size, surface,
 };
 use protocol::*;
 use session::{Event, SessionHandle};
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Instant};
 fn rt() -> &'static tokio::runtime::Runtime {
     static R: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     R.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
@@ -49,6 +49,7 @@ struct AppView {
     mods: (bool, bool, bool, bool),
     focus_subscription: Option<Subscription>,
     window_active: bool,
+    last_input: Instant,
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -140,8 +141,8 @@ impl Render for AppView {
         let root = div()
             .id("root")
             .size_full()
-            .bg(rgb(0x111214))
-            .text_color(rgb(0xeeeeee))
+            .bg(rgb(0x050505))
+            .text_color(rgb(0xf2f2f2))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.key(e, true, cx)))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
@@ -149,10 +150,14 @@ impl Render for AppView {
                 cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
             );
         if connected {
+            let show_controls = self.last_input.elapsed() < std::time::Duration::from_secs(4)
+                || self.clipboard_prompt
+                || self.frame.is_none();
             let mut area = div()
                 .size_full()
                 .flex()
                 .relative()
+                .bg(rgb(0x000000))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
                     this.pointer(f32::from(e.position.x), f32::from(e.position.y))
                 }))
@@ -168,84 +173,168 @@ impl Render for AppView {
             if let Some(f) = self.frame.clone() {
                 area = area.child(surface(f).size_full())
             } else {
-                area = area.child(div().m_auto().child("Waiting for video"))
+                area = area.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(34.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Opening the machine"),
+                        )
+                        .child(div().text_sm().text_color(rgb(0x8d8d8d)).child(
+                            if self.status.is_empty() {
+                                "Negotiating media".into()
+                            } else {
+                                self.status.clone()
+                            },
+                        )),
+                )
             }
-            if self.controls {
+            area = area.child(
+                div()
+                    .absolute()
+                    .top(px(14.))
+                    .left(px(14.))
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x101010))
+                    .border_1()
+                    .border_color(rgb(0x282828))
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(7.)).rounded_md().bg(rgb(0x34d399)))
+                    .child(
+                        div().text_sm().child(
+                            self.host
+                                .as_ref()
+                                .map(|h| h.hostName.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| "nanoctl session".into()),
+                        ),
+                    ),
+            );
+            if show_controls {
                 area = area.child(
                     div()
                         .absolute()
-                        .top(px(12.))
-                        .right(px(12.))
+                        .bottom(px(16.))
+                        .left(px(0.))
+                        .w_full()
+                        .h(px(52.))
                         .flex()
-                        .gap_2()
-                        .child(action_button(cx, "Sound", "sound", |this, _, cx| {
-                            this.toggle_audio(cx)
-                        }))
-                        .child(action_button(cx, "Output", "output", |this, _, cx| {
-                            this.next_audio_output(cx)
-                        }))
-                        .child(action_button(cx, "Display", "display", |this, _, cx| {
-                            this.next_display(cx)
-                        }))
-                        .child(action_button(cx, "Preset", "preset", |this, _, cx| {
-                            this.next_preset(cx)
-                        }))
-                        .child(action_button(cx, "Stats", "stats", |this, _, cx| {
-                            this.store.show_stats = !this.store.show_stats;
-                            this.store.save();
-                            cx.notify()
-                        }))
-                        .child(action_button(
-                            cx,
-                            "Full screen",
-                            "fullscreen",
-                            |_, w, cx| {
-                                w.toggle_fullscreen();
-                                cx.notify()
-                            },
-                        ))
-                        .child(action_button(
-                            cx,
-                            "Paste to host",
-                            "paste",
-                            |this, _, cx| this.paste_host(cx),
-                        ))
-                        .child(action_button(
-                            cx,
-                            "Disconnect",
-                            "disconnect",
-                            |this, _, cx| {
-                                if let Some(s) = this.session.take() {
-                                    s.disconnect()
-                                }
-                                this.status.clear();
-                                cx.notify()
-                            },
-                        )),
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .bg(rgb(0x101010))
+                                .border_1()
+                                .border_color(rgb(0x2b2b2b))
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.last_input = Instant::now();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                .child(action_button(cx, "Sound", "sound", |this, _, cx| {
+                                    this.toggle_audio(cx)
+                                }))
+                                .child(action_button(cx, "Output", "output", |this, _, cx| {
+                                    this.next_audio_output(cx)
+                                }))
+                                .child(action_button(cx, "Display", "display", |this, _, cx| {
+                                    this.next_display(cx)
+                                }))
+                                .child(action_button(cx, "Preset", "preset", |this, _, cx| {
+                                    this.next_preset(cx)
+                                }))
+                                .child(action_button(cx, "Stats", "stats", |this, _, cx| {
+                                    this.store.show_stats = !this.store.show_stats;
+                                    this.store.save();
+                                    cx.notify()
+                                }))
+                                .child(action_button(cx, "Full", "fullscreen", |_, w, cx| {
+                                    w.toggle_fullscreen();
+                                    cx.notify()
+                                }))
+                                .child(action_button(cx, "Paste", "paste", |this, _, cx| {
+                                    this.paste_host(cx)
+                                }))
+                                .child(action_button(cx, "End", "disconnect", |this, _, cx| {
+                                    if let Some(s) = this.session.take() {
+                                        s.disconnect()
+                                    }
+                                    this.status.clear();
+                                    cx.notify()
+                                })),
+                        ),
                 )
             }
             if self.clipboard_prompt {
                 area = area.child(
                     div()
                         .absolute()
-                        .top(px(48.))
-                        .right(px(12.))
-                        .bg(rgb(0x222222))
-                        .p_3()
+                        .top(px(58.))
+                        .left(px(0.))
+                        .w_full()
+                        .h(px(190.))
                         .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child("Allow clipboard sharing with this computer?")
+                        .items_center()
+                        .justify_center()
                         .child(
                             div()
+                                .w(px(360.))
+                                .bg(rgb(0x101010))
+                                .border_1()
+                                .border_color(rgb(0x303030))
+                                .rounded_md()
+                                .p_4()
                                 .flex()
-                                .gap_2()
-                                .child(action_button(cx, "Allow", "allow", |this, _, cx| {
-                                    this.clipboard_decision(true, cx)
-                                }))
-                                .child(action_button(cx, "Deny", "deny", |this, _, cx| {
-                                    this.clipboard_decision(false, cx)
-                                })),
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("Share clipboard?"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0x9a9a9a))
+                                        .child("This computer wants to place text on your clipboard. Nothing is shared until you choose."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .child(action_button(cx, "Allow", "allow", |this, _, cx| {
+                                            this.clipboard_decision(true, cx)
+                                        }))
+                                        .child(action_button(cx, "Deny", "deny", |this, _, cx| {
+                                            this.clipboard_decision(false, cx)
+                                        })),
+                                ),
                         ),
                 )
             }
@@ -253,10 +342,16 @@ impl Render for AppView {
                 area = area.child(
                     div()
                         .absolute()
-                        .bottom(px(10.))
-                        .left(px(10.))
-                        .bg(rgb(0x000000))
-                        .px_2()
+                        .top(px(14.))
+                        .right(px(14.))
+                        .bg(rgb(0x101010))
+                        .border_1()
+                        .border_color(rgb(0x282828))
+                        .rounded_md()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(rgb(0xb8b8b8))
                         .child(if self.stats.is_empty() {
                             self.status.clone()
                         } else {
@@ -268,72 +363,134 @@ impl Render for AppView {
         } else {
             let mut c = div()
                 .size_full()
+                .relative()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_4()
-                .child(div().text_3xl().child("nanoctl"))
+                .gap_5()
                 .child(
                     div()
-                        .w(px(420.))
-                        .bg(rgb(0x22252a))
-                        .border_1()
-                        .border_color(rgb(0x555555))
-                        .rounded_md()
-                        .px_3()
-                        .py_2()
-                        .child(if self.address.is_empty() {
-                            "host.tailnet.ts.net".into()
-                        } else {
-                            self.address.clone()
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, _| {
-                                this.editing = true;
-                                w.focus(&this.focus)
-                            }),
-                        ),
+                        .absolute()
+                        .top(px(24.))
+                        .left(px(28.))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().size(px(8.)).rounded_md().bg(rgb(0xffffff)))
+                        .child(div().text_sm().font_weight(FontWeight::BOLD).child("nanoctl")),
                 )
                 .child(
-                    div()
-                        .id("connect")
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(0x30343a))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .child("Connect")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.start(cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xaaaaaa))
-                        .child(self.status.clone()),
-                );
-            if !self.discovered.is_empty() {
-                c = c.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child("On your tailnet")
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(54.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Control any machine."),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(0x9a9a9a))
+                                .child("Native remote desktop for your tailnet. Fast video, precise input, no browser shell."),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(620.))
+                        .bg(rgb(0x101010))
+                        .border_1()
+                        .border_color(rgb(0x2a2a2a))
+                        .rounded_md()
+                        .p_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .px_3()
+                                .py_2()
+                                .text_color(if self.address.is_empty() {
+                                    rgb(0x686868)
+                                } else {
+                                    rgb(0xf0f0f0)
+                                })
+                                .child(if self.address.is_empty() {
+                                    "host.tailnet.ts.net".into()
+                                } else {
+                                    self.address.clone()
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, _| {
+                                        this.editing = true;
+                                        w.focus(&this.focus)
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("connect")
+                                .px_4()
+                                .py_2()
+                                .bg(rgb(0xf2f2f2))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_color(rgb(0x050505))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if self.connecting { "Connecting" } else { "Connect" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.start(cx)),
+                                ),
+                        ),
+                );
+            if !self.status.is_empty() {
+                c = c.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9a9a9a))
+                        .child(self.status.clone()),
+                )
+            }
+            if !self.discovered.is_empty() {
+                c = c.child(
+                    div()
+                        .w(px(620.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x777777))
+                                .child("ON YOUR TAILNET"),
+                        )
                         .children(
                             self.discovered
                                 .clone()
                                 .into_iter()
+                                .take(3)
                                 .map(|h| {
                                     let label =
                                         format!("{}  {}", h.hostName, h.os.unwrap_or_default());
                                     div()
+                                        .bg(rgb(0x101010))
+                                        .border_1()
+                                        .border_color(rgb(0x242424))
+                                        .rounded_md()
+                                        .px_4()
+                                        .py_3()
                                         .cursor_pointer()
-                                        .text_color(rgb(0x66aaff))
-                                        .child(label)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_sm().child(label))
+                                        .child(div().text_color(rgb(0x777777)).child("→"))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -350,48 +507,60 @@ impl Render for AppView {
             }
             if !self.store.recents.is_empty() {
                 c = c.child(
-                    div().flex().flex_col().gap_1().child("Recent").children(
-                        self.store
-                            .recents
-                            .clone()
-                            .into_iter()
-                            .map(|r| {
-                                div()
-                                    .cursor_pointer()
-                                    .text_color(rgb(0x66aaff))
-                                    .child(r.clone())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.address = r.clone();
-                                            this.start(cx)
-                                        }),
-                                    )
-                                    .into_element()
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(rgb(0x777777)).child("RECENT"))
+                        .children(
+                            self.store
+                                .recents
+                                .clone()
+                                .into_iter()
+                                .take(3)
+                                .map(|r| {
+                                    div()
+                                        .bg(rgb(0x101010))
+                                        .border_1()
+                                        .border_color(rgb(0x242424))
+                                        .rounded_md()
+                                        .px_3()
+                                        .py_1()
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .text_color(rgb(0xbdbdbd))
+                                        .child(r.clone())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.address = r.clone();
+                                                this.start(cx)
+                                            }),
+                                        )
+                                        .into_element()
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
                 )
             }
             c = c.child(
                 div()
-                    .pt_4()
+                    .absolute()
+                    .bottom(px(24.))
+                    .left(px(28.))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap_2()
-                    .child("Settings")
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Local sharing: {}", self.agent_status)),
-                    )
+                    .gap_3()
+                    .child(div().text_sm().text_color(rgb(0x858585)).child(format!(
+                        "Local sharing {}",
+                        self.agent_status.to_lowercase()
+                    )))
                     .child(action_button(
                         cx,
                         if self.agent_child.is_some() {
-                            "Stop local sharing"
+                            "Stop sharing"
                         } else {
-                            "Start local sharing"
+                            "Start sharing"
                         },
                         "agent",
                         |this, _, cx| this.toggle_agent(cx),
@@ -421,11 +590,17 @@ fn action_button(
         .id(SharedString::from(id.to_string()))
         .px_3()
         .py_1()
-        .bg(rgb(0x30343a))
+        .bg(rgb(0x151515))
+        .border_1()
+        .border_color(rgb(0x2b2b2b))
         .rounded_md()
         .cursor_pointer()
+        .text_color(rgb(0xe8e8e8))
         .child(t.to_string())
-        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.last_input = Instant::now();
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, w, cx| {
@@ -666,6 +841,7 @@ impl AppView {
         )
     }
     fn pointer(&mut self, x: f32, y: f32) {
+        self.last_input = Instant::now();
         if let Some(s) = &self.session {
             let (x, y) = self.normalized(x, y);
             s.send_input(encode_pointer_move(x, y))
@@ -870,6 +1046,7 @@ fn main() {
                         mods: (false, false, false, false),
                         focus_subscription: None,
                         window_active: true,
+                        last_input: Instant::now(),
                     })
                 },
             )
