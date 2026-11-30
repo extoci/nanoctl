@@ -123,15 +123,23 @@ final class WireTests: XCTestCase {
 
     func testNativeOpusDecoderAcceptsRawTwentyMillisecondPackets() throws {
         let decoder = try XCTUnwrap(OpusPacketDecoder())
-        // A standard Opus comfort-noise packet. It has no container header.
-        for _ in 0..<4 {
-            let pcm = try XCTUnwrap(decoder.decode(Data([0xf8, 0xff, 0xfe])))
-            XCTAssertEqual(pcm.format.sampleRate, 48_000)
-            XCTAssertEqual(pcm.format.channelCount, 2)
-            XCTAssertEqual(pcm.frameLength, 960)
+        // A standard 20 ms Opus comfort-noise packet without a container header.
+        // Core Audio can trim priming samples from the first output buffer.
+        // Check startup and steady playback, then repeat after a stream reset.
+        for _ in 0..<2 {
+            decoder.reset()
+            for packetIndex in 0..<4 {
+                let pcm = try XCTUnwrap(decoder.decode(Data([0xf8, 0xff, 0xfe])))
+                XCTAssertEqual(pcm.format.sampleRate, 48_000)
+                XCTAssertEqual(pcm.format.channelCount, 2)
+                if packetIndex == 0 {
+                    XCTAssertGreaterThan(pcm.frameLength, 0)
+                    XCTAssertLessThanOrEqual(pcm.frameLength, 960)
+                } else {
+                    XCTAssertEqual(pcm.frameLength, 960)
+                }
+            }
         }
-        decoder.reset()
-        XCTAssertNotNil(decoder.decode(Data([0xf8, 0xff, 0xfe])))
     }
 
     func testUdpWireRoundTripAndValidation() {
