@@ -87,7 +87,10 @@ pub fn decode_packet(bytes: &[u8]) -> Option<(PacketHeader, &[u8])> {
     let kind = PacketKind::from_u8(bytes[0] & 0x3F)?;
     let flags = bytes[1];
     let token = u64::from_le_bytes(bytes[2..10].try_into().ok()?);
-    Some((PacketHeader { kind, flags, token }, &bytes[UDP_HEADER_LEN..]))
+    Some((
+        PacketHeader { kind, flags, token },
+        &bytes[UDP_HEADER_LEN..],
+    ))
 }
 
 pub fn encode_audio_payload(seq: u32, timestamp: u32, opus: &[u8]) -> Vec<u8> {
@@ -117,7 +120,11 @@ pub struct UdpVideoSink {
 }
 
 impl UdpVideoSink {
-    pub fn new(socket: Arc<UdpSocket>, peer_addr: Arc<RwLock<Option<SocketAddr>>>, token: u64) -> Self {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        peer_addr: Arc<RwLock<Option<SocketAddr>>>,
+        token: u64,
+    ) -> Self {
         Self {
             socket,
             peer_addr,
@@ -134,7 +141,11 @@ impl UdpVideoSink {
         self.connected.load(Ordering::Acquire)
     }
 
-    pub async fn send_video(&self, dc_video_msg: &Bytes, is_keyframe: bool) -> std::io::Result<bool> {
+    pub async fn send_video(
+        &self,
+        dc_video_msg: &Bytes,
+        is_keyframe: bool,
+    ) -> std::io::Result<bool> {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
@@ -153,15 +164,6 @@ impl UdpVideoSink {
         self.socket.send_to(&datagram, peer).await?;
         Ok(true)
     }
-
-    pub async fn send_gamepad_feedback(&self, feedback: &[u8]) -> std::io::Result<bool> {
-        let Some(peer) = *self.peer_addr.read().await else {
-            return Ok(false);
-        };
-        let datagram = encode_packet(PacketKind::GamepadFeedback, 0, self.token, feedback);
-        self.socket.send_to(&datagram, peer).await?;
-        Ok(true)
-    }
 }
 
 /// Bind a UDP socket on the Tailscale IPv4 address (or loopback in dev mode).
@@ -172,21 +174,21 @@ pub async fn bind_udp_socket(bind_ip: IpAddr) -> Result<UdpSocket> {
         .with_context(|| format!("cannot bind UDP socket on {addr}"))
 }
 
-pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> IpAddr {
+pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> Result<IpAddr> {
     if loopback {
-        return IpAddr::V4(Ipv4Addr::LOCALHOST);
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
     tailnet_ips
         .iter()
         .copied()
         .find(|ip| ip.is_ipv4() && crate::tailnet::is_tailnet_ip(*ip))
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .context("no Tailscale IPv4 address is available for UDP")
 }
 
 #[cfg(feature = "rtc")]
-pub fn negotiate_codec(requested: &[String]) -> VideoCodec {
+pub fn negotiate_codec(requested: &[String]) -> Result<VideoCodec> {
     let host_codecs = crate::codec::host_codecs();
-    let mut parsed: Vec<VideoCodec> = requested
+    let parsed: Vec<VideoCodec> = requested
         .iter()
         .filter_map(|name| match name.to_ascii_lowercase().as_str() {
             "hevc" | "h265" => Some(VideoCodec::Hevc),
@@ -195,9 +197,6 @@ pub fn negotiate_codec(requested: &[String]) -> VideoCodec {
             _ => None,
         })
         .collect();
-    if parsed.is_empty() {
-        parsed = vec![VideoCodec::Hevc, VideoCodec::H264];
-    }
     // Honor host preference first if mutually supported, otherwise pick first
     // client-preferred codec supported by the host.
     let pref = crate::codec::host_preference();
@@ -211,14 +210,14 @@ pub fn negotiate_codec(requested: &[String]) -> VideoCodec {
         && parsed.contains(&p)
         && host_codecs.contains(&p)
     {
-        return p;
+        return Ok(p);
     }
     for codec in &parsed {
         if host_codecs.contains(codec) {
-            return *codec;
+            return Ok(*codec);
         }
     }
-    host_codecs.first().copied().unwrap_or(VideoCodec::H264)
+    anyhow::bail!("no mutually supported UDP video codec")
 }
 
 #[cfg(feature = "rtc")]
@@ -247,11 +246,9 @@ pub struct UdpHostSession {
     #[cfg(feature = "media")]
     connection_state: watch::Sender<RTCPeerConnectionState>,
     #[cfg(feature = "media")]
-    audio_enabled: watch::Sender<bool>,
-    #[cfg(feature = "media")]
     input: Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
-    allow_remote_input: bool,
-    allow_clipboard: bool,
+    #[cfg(feature = "media")]
+    controls: UdpControls,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -265,11 +262,12 @@ impl UdpHostSession {
         allow_remote_input: bool,
         allow_clipboard: bool,
         audio_output: Option<watch::Receiver<Option<String>>>,
+        outgoing: tokio::sync::mpsc::Sender<serde_json::Value>,
     ) -> Result<Self> {
         let socket = Arc::new(bind_udp_socket(bind_ip).await?);
         let port = socket.local_addr()?.port();
         let token: u64 = uuid::Uuid::new_v4().as_u128() as u64;
-        let codec = negotiate_codec(requested_codecs);
+        let codec = negotiate_codec(requested_codecs)?;
         let peer_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
         let udp_sink = Arc::new(UdpVideoSink::new(socket.clone(), peer_addr.clone(), token));
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -331,10 +329,72 @@ impl UdpHostSession {
         };
 
         let mut tasks = Vec::new();
-        let audio_available = cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
+        #[cfg(not(feature = "media"))]
+        let _ = (outgoing, allow_remote_input, allow_clipboard);
+        #[cfg(feature = "media")]
+        let revoked = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "media")]
+        let input_queue = input.as_ref().map(|input| {
+            let (queue, workers) = crate::rtc::SessionInput::start(
+                input.clone(),
+                display_selection.clone(),
+                display_selection_feedback.subscribe(),
+                shutdown_rx.clone(),
+                revoked.clone(),
+            );
+            tasks.extend(workers);
+            queue
+        });
+        #[cfg(feature = "media")]
+        let clipboard = allow_clipboard.then(crate::clipboard::backend).flatten();
+        #[cfg(feature = "media")]
+        if let Some(backend) = clipboard.clone() {
+            let mut changes = backend.changes.clone();
+            let mut stop = shutdown_rx.clone();
+            let outgoing = outgoing.clone();
+            let revoked = revoked.clone();
+            tasks.push(tokio::spawn(async move {
+                changes.borrow_and_update();
+                let mut next = backend.current();
+                loop {
+                    if revoked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(message) = next.take() {
+                        // Clipboard is JSON text, so no base64 expansion is needed.
+                        if let Ok(value) = serde_json::from_str(&message) {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                result = outgoing.send(value) => if result.is_err() { break; },
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        result = changes.changed() => {
+                            if result.is_err() { break; }
+                            next = changes.borrow_and_update().clone();
+                        }
+                    }
+                }
+            }));
+        }
+        #[cfg(feature = "media")]
+        let controls = UdpControls {
+            input: input_queue,
+            clipboard,
+            viewer_limits: viewer_limits.clone(),
+            display_selection: display_selection.clone(),
+            audio_enabled: audio_enabled.clone(),
+            revoked,
+        };
+        let audio_available =
+            cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
 
         #[cfg(feature = "media")]
-        if let Some(output) = audio_output && client_wants_audio {
+        if let Some(output) = audio_output
+            && client_wants_audio
+        {
             tasks.push(tokio::spawn(crate::audio::run_udp(
                 udp_sink.clone(),
                 connection_state.subscribe(),
@@ -345,27 +405,32 @@ impl UdpHostSession {
             )));
         }
 
-        // Idle key release + gamepad rumble feedback task.
+        // Match SCTP key repeats, idle release and gamepad liveness.
         #[cfg(feature = "media")]
         if let Some(input_ctrl) = input.clone() {
+            let revoked = controls.revoked.clone();
             let mut stop = shutdown_rx.clone();
-            let sink_for_fb = udp_sink.clone();
+            let outgoing = outgoing.clone();
             tasks.push(tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(50));
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
                 loop {
                     tokio::select! {
                         _ = stop.changed() => break,
                         _ = tick.tick() => {
                             let feedbacks = {
                                 let mut guard = input_ctrl.lock().unwrap();
-                                guard.release_if_idle(
-                                    Duration::from_secs(5),
-                                    Duration::from_secs(10),
-                                );
+                                if revoked.load(Ordering::Acquire) { break; }
+                                guard.pump_key_repeats(Instant::now());
+                                guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
                                 guard.take_gamepad_feedback()
                             };
                             for fb in feedbacks {
-                                let _ = sink_for_fb.send_gamepad_feedback(&fb).await;
+                                use base64::Engine as _;
+                                let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(fb)});
+                                tokio::select! {
+                                    _ = stop.changed() => return,
+                                    result = outgoing.send(message) => if result.is_err() { return; },
+                                }
                             }
                         }
                     }
@@ -388,13 +453,7 @@ impl UdpHostSession {
             #[cfg(feature = "media")]
             let video_data_channel = video_data_channel.clone();
             #[cfg(feature = "media")]
-            let input_ctrl = input.clone();
-            #[cfg(feature = "media")]
-            let viewer_limits = viewer_limits.clone();
-            #[cfg(feature = "media")]
-            let display_selection = display_selection.clone();
-            #[cfg(feature = "media")]
-            let audio_enabled = audio_enabled.clone();
+            let controls = controls.clone();
 
             tasks.push(tokio::spawn(async move {
                 let mut buf = vec![0_u8; 64 * 1024];
@@ -412,7 +471,10 @@ impl UdpHostSession {
                     let Some((hdr, payload)) = decode_packet(&buf[..len]) else {
                         continue;
                     };
-                    if hdr.token != token {
+                    if hdr.token != token
+                        || !(crate::tailnet::is_tailnet_ip(from.ip())
+                            || (bind_ip.is_loopback() && from.ip().is_loopback()))
+                    {
                         continue;
                     }
                     let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -423,7 +485,8 @@ impl UdpHostSession {
                         let mut guard = peer_addr.write().await;
                         if *guard != Some(from) {
                             tracing::info!(
-                                peer_class = crate::rtc::classify_candidate_address(&from.ip().to_string()),
+                                peer_class =
+                                    crate::rtc::classify_candidate_address(&from.ip().to_string()),
                                 "UDP peer endpoint locked"
                             );
                             *guard = Some(from);
@@ -438,9 +501,14 @@ impl UdpHostSession {
                                 udp_sink.mark_connected();
                                 #[cfg(feature = "media")]
                                 {
-                                    connection_state.send_replace(RTCPeerConnectionState::Connected);
-                                    video_data_channel.needs_keyframe.store(true, Ordering::Release);
-                                    video_data_channel.keyframe_requests.fetch_add(1, Ordering::AcqRel);
+                                    connection_state
+                                        .send_replace(RTCPeerConnectionState::Connected);
+                                    video_data_channel
+                                        .needs_keyframe
+                                        .store(true, Ordering::Release);
+                                    video_data_channel
+                                        .keyframe_requests
+                                        .fetch_add(1, Ordering::AcqRel);
                                     keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                                 }
                                 tracing::info!("UDP transport connected");
@@ -453,8 +521,12 @@ impl UdpHostSession {
                         PacketKind::KeyframeReq => {
                             #[cfg(feature = "media")]
                             {
-                                video_data_channel.needs_keyframe.store(true, Ordering::Release);
-                                video_data_channel.keyframe_requests.fetch_add(1, Ordering::AcqRel);
+                                video_data_channel
+                                    .needs_keyframe
+                                    .store(true, Ordering::Release);
+                                video_data_channel
+                                    .keyframe_requests
+                                    .fetch_add(1, Ordering::AcqRel);
                                 keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                             }
                         }
@@ -466,30 +538,23 @@ impl UdpHostSession {
                                 } else {
                                     0.0
                                 };
-                                let rtt = (rtt_ms > 0).then(|| Duration::from_millis(u64::from(rtt_ms)));
+                                let rtt =
+                                    (rtt_ms > 0).then(|| Duration::from_millis(u64::from(rtt_ms)));
+                                let at = Instant::now();
                                 link_feedback.send_replace(Some(crate::adaptive::LinkSample {
                                     fraction_lost,
                                     rtt,
                                     remb_kbps: None,
-                                    at: Instant::now(),
-                                    receiver_report_at: None,
-                                    unrecovered_video_loss: lost > 0,
-                                    loss_evidence: None,
+                                    at,
+                                    receiver_report_at: Some(at),
+                                    unrecovered_video_loss: true,
+                                    loss_evidence: Some(u64::from(total)),
                                 }));
                             }
                         }
                         PacketKind::Input => {
                             #[cfg(feature = "media")]
-                            handle_control_bytes(
-                                payload,
-                                crate::input::InputLane::PointerMotion,
-                                allow_remote_input,
-                                allow_clipboard,
-                                &input_ctrl,
-                                &viewer_limits,
-                                &display_selection,
-                                &audio_enabled,
-                            );
+                            controls.handle(payload, false).await;
                         }
                         _ => {}
                     }
@@ -497,7 +562,12 @@ impl UdpHostSession {
             }));
         }
 
-        tracing::info!(port, codec = codec.id(), audio = audio_available, "UDP session ready");
+        tracing::info!(
+            port,
+            codec = codec.id(),
+            audio = audio_available,
+            "UDP session ready"
+        );
         Ok(Self {
             port,
             token,
@@ -523,11 +593,9 @@ impl UdpHostSession {
             #[cfg(feature = "media")]
             connection_state,
             #[cfg(feature = "media")]
-            audio_enabled,
-            #[cfg(feature = "media")]
             input,
-            allow_remote_input,
-            allow_clipboard,
+            #[cfg(feature = "media")]
+            controls,
             tasks,
         })
     }
@@ -566,23 +634,11 @@ impl UdpHostSession {
         }
     }
 
-    #[cfg(feature = "media")]
-    pub fn handle_reliable_control(&self, bytes: &[u8]) {
-        handle_control_bytes(
-            bytes,
-            crate::input::InputLane::Reliable,
-            self.allow_remote_input,
-            self.allow_clipboard,
-            &self.input,
-            &self.viewer_limits,
-            &self.display_selection,
-            &self.audio_enabled,
-        );
-    }
-
-    #[cfg(not(feature = "media"))]
-    pub fn handle_reliable_control(&self, _bytes: &[u8]) {
-        let _ = (self.allow_remote_input, self.allow_clipboard);
+    pub async fn handle_reliable_control(&self, bytes: &[u8]) {
+        #[cfg(feature = "media")]
+        self.controls.handle(bytes, true).await;
+        #[cfg(not(feature = "media"))]
+        let _ = bytes;
     }
 
     #[cfg(feature = "media")]
@@ -604,7 +660,9 @@ impl UdpHostSession {
         self.link_feedback.subscribe()
     }
 
-    pub fn video_network_sender(&self) -> watch::Sender<Option<crate::adaptive::VideoNetworkSample>> {
+    pub fn video_network_sender(
+        &self,
+    ) -> watch::Sender<Option<crate::adaptive::VideoNetworkSample>> {
         self.video_network.clone()
     }
 
@@ -630,6 +688,7 @@ impl UdpHostSession {
 
     #[cfg(feature = "media")]
     pub fn revoke_input(&self) {
+        self.controls.revoked.store(true, Ordering::Release);
         if let Some(ctrl) = &self.input {
             let mut guard = ctrl.lock().unwrap();
             guard.release_all();
@@ -647,44 +706,66 @@ impl UdpHostSession {
         }
         for task in self.tasks.drain(..) {
             task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(feature = "rtc")]
+impl Drop for UdpHostSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        #[cfg(feature = "media")]
+        self.revoke_input();
+        for task in &self.tasks {
+            task.abort();
         }
     }
 }
 
 #[cfg(feature = "media")]
-#[allow(clippy::too_many_arguments)]
-fn handle_control_bytes(
-    bytes: &[u8],
-    lane: crate::input::InputLane,
-    allow_remote_input: bool,
-    allow_clipboard: bool,
-    input: &Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
-    viewer_limits: &watch::Sender<crate::adaptive::ViewerLimits>,
-    display_selection: &watch::Sender<String>,
-    audio_enabled: &watch::Sender<bool>,
-) {
-    if let Some(enabled) = crate::rtc::parse_audio_enabled(bytes) {
-        audio_enabled.send_replace(enabled);
-        return;
-    }
-    if let Some(limits) = crate::adaptive::ViewerLimits::parse(bytes) {
-        viewer_limits.send_replace(limits);
-        return;
-    }
-    if allow_clipboard
-        && let Some(content) = crate::clipboard::parse(bytes)
-        && let Some(backend) = crate::clipboard::backend()
-    {
-        backend.set(content);
-        return;
-    }
-    if !allow_remote_input {
-        return;
-    }
-    if let Some(ctrl) = input {
-        let result = ctrl.lock().unwrap().dispatch(bytes, lane);
-        if let Ok(Some(selected_display)) = result {
-            display_selection.send_replace(selected_display);
+#[derive(Clone)]
+struct UdpControls {
+    input: Option<crate::rtc::SessionInput>,
+    clipboard: Option<crate::clipboard::Backend>,
+    viewer_limits: watch::Sender<crate::adaptive::ViewerLimits>,
+    display_selection: watch::Sender<String>,
+    audio_enabled: watch::Sender<bool>,
+    revoked: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "media")]
+impl UdpControls {
+    async fn handle(&self, bytes: &[u8], reliable: bool) {
+        if self.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if reliable {
+            if let Some(enabled) = crate::rtc::parse_audio_enabled(bytes) {
+                self.audio_enabled.send_replace(enabled);
+                return;
+            }
+            if let Some(limits) = crate::adaptive::ViewerLimits::parse(bytes) {
+                self.viewer_limits.send_replace(limits);
+                return;
+            }
+            if let Some(content) = crate::clipboard::parse(bytes) {
+                if let Some(backend) = &self.clipboard {
+                    backend.set(content);
+                }
+                return;
+            }
+        }
+        if let Some(input) = &self.input {
+            input.send(Bytes::copy_from_slice(bytes), reliable).await;
+        } else if reliable && bytes.first() == Some(&10) {
+            // Display selection also belongs to view-only sessions.
+            if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())
+                && bytes.get(1).copied().map(usize::from) == Some(display.len())
+                && !display.is_empty()
+            {
+                self.display_selection.send_replace(display.to_owned());
+            }
         }
     }
 }
@@ -721,13 +802,96 @@ mod tests {
             "192.168.1.10".parse().unwrap(),
         ];
         assert_eq!(
-            select_bind_ip(&ips, false),
+            select_bind_ip(&ips, false).unwrap(),
             "100.102.202.1".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            select_bind_ip(&ips, true),
+            select_bind_ip(&ips, true).unwrap(),
             "127.0.0.1".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn refuses_wildcard_bind_and_unsupported_codec() {
+        assert!(select_bind_ip(&[], false).is_err());
+        assert!(select_bind_ip(&["192.168.1.1".parse().unwrap()], false).is_err());
+        #[cfg(feature = "rtc")]
+        {
+            assert!(negotiate_codec(&[]).is_err());
+            assert!(negotiate_codec(&["vp9".into()]).is_err());
+        }
+    }
+
+    #[cfg(feature = "rtc")]
+    #[tokio::test]
+    async fn udp_reports_cut_congested_video_and_probe_back_to_the_ceiling() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+        let mut feedback = session.link_feedback();
+        let mut controller = crate::adaptive::RateController::new(50_000, 120);
+        let initial = controller.decision().bitrate_kbps;
+        let now = Instant::now();
+        let mut lowest = initial;
+        // Each report represents one second of active 60 fps content. Four
+        // congested windows precede a clean, actively used link, so sender
+        // egress supplies evidence for probes rather than idle speculation.
+        for second in 0..65 {
+            let (received, lost) = if second < 4 {
+                (45_u32, 15_u32)
+            } else {
+                (60, 0)
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&received.to_le_bytes());
+            payload.extend_from_slice(&lost.to_le_bytes());
+            payload.extend_from_slice(&25_u16.to_le_bytes());
+            client
+                .send_to(
+                    &encode_packet(PacketKind::LinkStats, 0, token, &payload),
+                    address,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), feedback.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut sample = feedback.borrow_and_update().unwrap();
+            assert!(sample.receiver_report_at.is_some());
+            assert!(sample.unrecovered_video_loss);
+            assert_eq!(sample.loss_evidence, Some(60));
+            // Advance the modeled report time without adding a minute to the suite.
+            let at = now + Duration::from_secs(second);
+            sample.at = at;
+            sample.receiver_report_at = Some(at);
+            controller.update_sender(
+                f64::from(controller.decision().bitrate_kbps) * 0.9,
+                false,
+                at,
+            );
+            controller.observe(sample);
+            lowest = lowest.min(controller.decision().bitrate_kbps);
+        }
+        assert!(lowest < initial, "congestion must cut the rate");
+        assert_eq!(
+            controller.decision().bitrate_kbps,
+            50_000,
+            "clean active feedback must recover to the configured ceiling"
+        );
+        assert_eq!(controller.decision().fps, 120);
+        session.close().await;
     }
 
     #[test]
@@ -750,6 +914,7 @@ mod tests {
             false,
             false,
             None,
+            tokio::sync::mpsc::channel(8).0,
         )
         .await
         .expect("UDP host session should bind loopback");

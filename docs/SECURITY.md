@@ -5,7 +5,9 @@
 nanoctl 3 has no hosted nanoctl control plane, enrollment endpoint, device secret or
 hosted signaling database. A host serves its own viewer and signaling only on Tailscale
 addresses. Tailscale's identity/network infrastructure and the host OS remain trusted.
-WebRTC DTLS-SRTP/SCTP runs inside WireGuard; a DERP relay does not decrypt that traffic.
+WebRTC DTLS-SRTP/SCTP runs inside WireGuard. Native direct UDP uses WireGuard
+for encryption and a session token issued over the authenticated WebSocket.
+A DERP relay does not decrypt either media path.
 
 Threats include unauthorized tailnet users, malicious browser origins, DNS rebinding,
 untrusted local users, compromised clients/hosts, and stale signals after replacement.
@@ -44,7 +46,7 @@ your tailnet policy (replace the destination with the host's Tailscale IP):
 ```
 
 Use `{"control":false}` for view-only. TCP carries the viewer and signaling; UDP
-allows dynamic WebRTC host ports. Add allowed source tags to the host config when
+allows dynamic WebRTC and native media ports. Add allowed source tags to the host config when
 using tagged controller nodes. Capabilities come from whois, not browser headers.
 
 ## HTTPS and browser boundary

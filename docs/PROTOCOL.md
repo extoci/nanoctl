@@ -109,6 +109,60 @@ inside them, scale the bitrate ceiling by the measured 0.8 power of the viewport
 ratio, and force a keyframe when they change. Omitted dimensions preserve the configured
 encode size, so older iOS and web viewers remain compatible.
 
+### Direct UDP for native viewers
+
+A media-capable host advertises `hello.host.udpTransport: true`. Native viewers
+can send `{"type":"udp-start","codecs":["hevc","h264"],"audio":true}` on the
+same authenticated WebSocket. The codec list must contain a codec that both
+endpoints support. The host replies with `udp-ready`, containing `address`,
+`port`, a 16-digit hexadecimal `token`, `codec`, `audio`, and `mtu: 1160`.
+`address` is the actual bound Tailscale IPv4 address, or IPv4 loopback in explicit
+development mode. The agent refuses a wildcard bind. Using the advertised
+address avoids a DNS choice of IPv6 for an IPv4-only socket.
+
+Each UDP datagram starts with a ten-byte header: version `1` in the top two bits
+of byte zero, packet kind in its lower six bits, a flags byte, and a little-endian
+u64 session token. Kinds are `0x01` Hello, `0x02` HelloAck, `0x03` Ping, `0x04`
+Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, and `0x22`
+LinkStats. A valid token is required. Production peers must use a Tailscale
+address. The token is sent over the authenticated WebSocket. Tailscale supplies
+the encryption and network access rules for these datagrams.
+
+The viewer repeats Hello until HelloAck arrives and sends a Ping each second.
+Pong echoes the Ping's eight-byte timestamp for RTT measurement. UDP failure or
+eight seconds without a first decoded frame causes iOS to reconnect through the
+WebRTC H.264 path. Persistent video loss and decoder faults use that fallback too.
+A session uses either UDP or WebRTC. WebSocket closure ends the session and
+releases input.
+
+Video payloads use the data-channel frame header below. Both keyframes and
+deltas use chunks of at most 1160 payload bytes. Including the largest frame
+header, UDP transport header, UDP header, and IPv4 header costs at most 1215
+bytes, below the Tailscale MTU. UDP does not retransmit video packets. The viewer
+reorders frames, requests replacement keyframes after loss, and uses the existing
+video watchdog and transport fallback if recovery fails.
+
+Audio payloads contain little-endian u32 sequence and 48 kHz timestamp fields,
+then one raw 20 ms stereo Opus packet. Sequence numbers remain monotonic within
+the session, including output-device changes. iOS waits 40 ms for reordering,
+bounds queued audio, discards stale and duplicate packets, and inserts silence
+for missing packets. A long gap resets playout and decoder state.
+
+LinkStats contains little-endian u32 received-frame and lost-frame counts, then
+u16 RTT milliseconds. These are one-second observation windows. Each report
+supplies fresh direct-video feedback to the existing rate controller. Measured
+congestion can reduce the rate. Clean active reports allow upward probes back
+to the configured ceiling. Empty idle windows do not count as frame-loss evidence.
+
+Pointer motion and repeatable gamepad state use UDP Input packets with wire v3
+payloads. Discrete input, display selection, audio enablement, and quality limits
+use `{"type":"udp-control","base64":"..."}` on the WebSocket. Clipboard text
+uses the plain `{"type":"clipboard","text":"..."}` message in both directions
+to preserve the existing 64 KiB limit without base64 expansion. Host gamepad
+feedback uses reliable WebSocket `udp-feedback` messages with a base64 wire v3
+payload, so rumble stops and sensor settings cannot disappear with a lost UDP
+packet. View-only sessions cannot inject input or access either clipboard direction.
+
 ### Video over data channel
 
 A viewer may also create `nanoctl.video.v1` (unordered, `maxPacketLifeTime: 80`) and

@@ -572,12 +572,56 @@ async fn stream(
 
 async fn stream_inner(
     track: &TrackLocalStaticRTP,
-    mut pcm: mpsc::Receiver<Vec<i16>>,
+    pcm: mpsc::Receiver<Vec<i16>>,
     enabled: watch::Receiver<bool>,
     video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
 ) -> Result<()> {
+    let mut packets = encode_audio(
+        pcm,
+        enabled.clone(),
+        video_network,
+        Arc::new(AudioClock::default()),
+    )?;
+    let mut rtp = OpusRtp::default();
+    while let Some(packet) = packets.recv().await {
+        if !*enabled.borrow() {
+            continue;
+        }
+        if let Some(packet) = rtp.packet(packet.data) {
+            let _ = tokio::time::timeout(FRAME_DURATION * 2, track.write_rtp(&packet)).await;
+        }
+    }
+    Ok(())
+}
+
+struct AudioClock {
+    sequence: std::sync::atomic::AtomicU32,
+    started: std::time::Instant,
+}
+
+impl Default for AudioClock {
+    fn default() -> Self {
+        Self {
+            sequence: std::sync::atomic::AtomicU32::new(0),
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+struct EncodedAudio {
+    sequence: u32,
+    timestamp: u32,
+    data: Vec<u8>,
+}
+
+fn encode_audio(
+    mut pcm: mpsc::Receiver<Vec<i16>>,
+    enabled: watch::Receiver<bool>,
+    video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
+    clock: Arc<AudioClock>,
+) -> Result<mpsc::Receiver<EncodedAudio>> {
     let mut encoder = encoder()?;
-    let (encoded, mut packets) = mpsc::channel(2);
+    let (encoded, packets) = mpsc::channel(2);
     let encode_enabled = enabled.clone();
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -589,6 +633,10 @@ async fn stream_inner(
             if encoded.is_closed() {
                 break;
             }
+            let sequence = clock
+                .sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let timestamp = (clock.started.elapsed().as_micros() * 48 / 1_000) as u32;
             if frame.len() != SAMPLES {
                 continue;
             }
@@ -606,7 +654,11 @@ async fn stream_inner(
             }
             match encoder.encode(&frame, &mut output) {
                 Ok(size) => {
-                    let _ = encoded.try_send(output[..size].to_vec());
+                    let _ = encoded.try_send(EncodedAudio {
+                        sequence,
+                        timestamp,
+                        data: output[..size].to_vec(),
+                    });
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Opus encode failed");
@@ -615,16 +667,7 @@ async fn stream_inner(
             }
         }
     });
-    let mut rtp = OpusRtp::default();
-    while let Some(packet) = packets.recv().await {
-        if !*enabled.borrow() {
-            continue;
-        }
-        if let Some(packet) = rtp.packet(packet) {
-            let _ = tokio::time::timeout(FRAME_DURATION * 2, track.write_rtp(&packet)).await;
-        }
-    }
-    Ok(())
+    Ok(packets)
 }
 
 pub async fn run_udp(
@@ -635,6 +678,7 @@ pub async fn run_udp(
     enabled: watch::Receiver<bool>,
     video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
 ) {
+    let clock = Arc::new(AudioClock::default());
     if *shutdown.borrow() {
         return;
     }
@@ -651,7 +695,7 @@ pub async fn run_udp(
         Ok((_capture, pcm)) => {
             tokio::select! {
                 _ = shutdown.changed() => {},
-                _ = stream_udp(&sink, pcm, enabled.clone(), video_network.clone()) => {},
+                _ = stream_udp(&sink, pcm, enabled.clone(), video_network.clone(), clock.clone()) => {},
             }
         }
         Err(error) => tracing::warn!(%error, "UDP system audio stopped"),
@@ -671,11 +715,13 @@ pub async fn run_udp(
                             if result.is_err() { return; }
                             continue;
                         },
-                        _ = stream_udp(&sink, pcm, enabled.clone(), video_network.clone()) => {},
+                        _ = stream_udp(&sink, pcm, enabled.clone(), video_network.clone(), clock.clone()) => {},
                         _ = &mut capture.failed => {},
                     }
                 }
-                Err(error) => tracing::warn!(%error, "cannot start Windows loopback capture for UDP"),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot start Windows loopback capture for UDP")
+                }
             }
             tokio::select! {
                 _ = shutdown.changed() => return,
@@ -693,65 +739,26 @@ pub async fn run_udp(
 
 async fn stream_udp(
     sink: &crate::udp_transport::UdpVideoSink,
-    mut pcm: mpsc::Receiver<Vec<i16>>,
+    pcm: mpsc::Receiver<Vec<i16>>,
     enabled: watch::Receiver<bool>,
     video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
+    clock: Arc<AudioClock>,
 ) {
-    let mut encoder = match encoder() {
-        Ok(enc) => enc,
+    let mut packets = match encode_audio(pcm, enabled.clone(), video_network, clock) {
+        Ok(packets) => packets,
         Err(error) => {
             tracing::warn!(%error, "UDP Opus encoder init failed");
             return;
         }
     };
-    let (encoded, mut packets) = mpsc::channel(2);
-    let encode_enabled = enabled.clone();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        let _mmcss = crate::media::register_mmcss();
-        let mut output = [0; 4000];
-        let mut adaptive = AdaptiveAudioBitrate::default();
-        let mut encoder_kbps = 128;
-        while let Some(frame) = pcm.blocking_recv() {
-            if encoded.is_closed() {
-                break;
-            }
-            if frame.len() != SAMPLES || !*encode_enabled.borrow() {
-                continue;
-            }
-            if let Some(sample) = *video_network.borrow() {
-                let target = adaptive.observe(sample);
-                if target != encoder_kbps {
-                    match encoder.set_bitrate(opus::Bitrate::Bits(target as i32 * 1_000)) {
-                        Ok(()) => encoder_kbps = target,
-                        Err(error) => tracing::warn!(%error, target, "Opus bitrate update failed"),
-                    }
-                }
-            }
-            match encoder.encode(&frame, &mut output) {
-                Ok(size) => {
-                    let _ = encoded.try_send(output[..size].to_vec());
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Opus encode failed");
-                    break;
-                }
-            }
-        }
-    });
-    let mut seq: u32 = 0;
-    let mut timestamp: u32 = 0;
     while let Some(packet) = packets.recv().await {
-        if !*enabled.borrow() {
-            timestamp = timestamp.wrapping_add(RTP_FRAME_TICKS);
-            continue;
+        // Sequence and capture time remain monotonic across mute, DTX, dropped
+        // encode work, and output-device changes within the UDP session.
+        if *enabled.borrow() && packet.data.len() > 2 {
+            let _ = sink
+                .send_audio(packet.sequence, packet.timestamp, &packet.data)
+                .await;
         }
-        // Drop DTX silence TOC-only frames (1-2 bytes) just like OpusRtp.
-        if packet.len() > 2 {
-            let _ = sink.send_audio(seq, timestamp, &packet).await;
-            seq = seq.wrapping_add(1);
-        }
-        timestamp = timestamp.wrapping_add(RTP_FRAME_TICKS);
     }
 }
 
@@ -800,6 +807,39 @@ impl OpusRtp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_audio_clock_survives_capture_restart() {
+        let clock = Arc::new(AudioClock::default());
+        let (_, enabled) = watch::channel(true);
+        let (_, network) = watch::channel(None);
+        let mut previous = None;
+        for _ in 0..2 {
+            let (capture, pcm) = mpsc::channel(2);
+            let mut packets =
+                encode_audio(pcm, enabled.clone(), network.clone(), clock.clone()).unwrap();
+            // A real stereo PCM frame, with distinct left/right signals.
+            let samples = (0..960)
+                .flat_map(|i| {
+                    let left = ((i as f32 * 0.0576).sin() * 8_000.0) as i16;
+                    let right = ((i as f32 * 0.0864).sin() * 6_000.0) as i16;
+                    [left, right]
+                })
+                .collect();
+            capture.send(samples).await.unwrap();
+            drop(capture);
+            let packet = packets.recv().await.unwrap();
+            assert!(packet.data.len() > 2);
+            if let Some((seq, timestamp)) = previous {
+                assert!(
+                    packet.sequence > seq,
+                    "output switches must not reset audio sequence"
+                );
+                assert!(packet.timestamp >= timestamp);
+            }
+            previous = Some((packet.sequence, packet.timestamp));
+        }
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

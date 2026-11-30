@@ -112,7 +112,7 @@ impl ServerState {
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
             "version":env!("CARGO_PKG_VERSION"), "displays":capabilities["displays"],
             "remoteInput": capabilities["remoteInput"], "capabilities":capabilities,
-            "udpTransport": cfg!(feature = "rtc"),
+            "udpTransport": cfg!(feature = "media"),
             "dangerouslyLogEverything": crate::diagnostics::dangerously_enabled(),
             "viewer":{"identity":identity,"mayControl":control}
         });
@@ -776,7 +776,10 @@ async fn session(
                         .unwrap_or(true);
                     let bind_ip = {
                         let node = state.node.read().await;
-                        crate::udp_transport::select_bind_ip(&node.ips, dev_user().is_some())
+                        match crate::udp_transport::select_bind_ip(&node.ips, dev_user().is_some()) {
+                            Ok(ip) => ip,
+                            Err(error) => { tracing::warn!(%error, "UDP address unavailable"); break "udp-failed".into(); }
+                        }
                     };
                     match crate::udp_transport::UdpHostSession::start(
                         bind_ip,
@@ -785,6 +788,7 @@ async fn session(
                         state.config.features.remote_input && control,
                         state.config.features.clipboard && state.config.features.remote_input && control,
                         state.config.features.system_audio.then(|| audio_output.subscribe()),
+                        outgoing.clone(),
                     )
                     .await
                     {
@@ -792,6 +796,7 @@ async fn session(
                             let ready = json!({
                                 "type": "udp-ready",
                                 "port": session.port(),
+                                "address": bind_ip.to_string(),
                                 "token": session.token_hex(),
                                 "codec": session.video_codec().id(),
                                 "audio": session.audio_available(),
@@ -815,19 +820,28 @@ async fn session(
                     }
                 }
                 #[cfg(feature = "rtc")]
+                if message["type"] == "clipboard" {
+                    if let Some(udp) = &udp_session {
+                        udp.handle_reliable_control(text.as_bytes()).await;
+                    }
+                    continue;
+                }
+                #[cfg(feature = "rtc")]
                 if message["type"] == "udp-control" {
                     if let Some(udp) = &udp_session {
                         if let Some(encoded) = message.get("base64").and_then(|v| v.as_str()) {
                             use base64::Engine as _;
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
-                                udp.handle_reliable_control(&bytes);
+                                udp.handle_reliable_control(&bytes).await;
                             }
                         } else if let Some(text) = message.get("text").and_then(|v| v.as_str()) {
-                            udp.handle_reliable_control(text.as_bytes());
+                            udp.handle_reliable_control(text.as_bytes()).await;
                         }
                     }
                     continue;
                 }
+                #[cfg(feature = "rtc")]
+                if udp_session.is_some() { break "invalid-message".into(); }
                 if message["type"] != "signal" || !message["envelope"].is_object() { break "invalid-message".into(); }
                 #[cfg(not(feature = "rtc"))]
                 { let _ = &outgoing; break "rtc-unavailable".into(); }

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreVideo
 import Foundation
 import WebRTC
@@ -118,6 +119,19 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(HostEndpoint.candidateAddressClass(
             "candidate:1 1 udp 1 host.local 62641 typ host"
         ), "mdns")
+    }
+
+    func testNativeOpusDecoderAcceptsRawTwentyMillisecondPackets() throws {
+        let decoder = try XCTUnwrap(OpusPacketDecoder())
+        // A standard Opus comfort-noise packet. It has no container header.
+        for _ in 0..<4 {
+            let pcm = try XCTUnwrap(decoder.decode(Data([0xf8, 0xff, 0xfe])))
+            XCTAssertEqual(pcm.format.sampleRate, 48_000)
+            XCTAssertEqual(pcm.format.channelCount, 2)
+            XCTAssertEqual(pcm.frameLength, 960)
+        }
+        decoder.reset()
+        XCTAssertNotNil(decoder.decode(Data([0xf8, 0xff, 0xfe])))
     }
 
     func testUdpWireRoundTripAndValidation() {

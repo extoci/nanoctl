@@ -75,7 +75,9 @@ final class UdpTransport {
     private var stopped = false
     private var startedAt = CFAbsoluteTimeGetCurrent()
     private var lastReceivedAt: CFAbsoluteTime = 0
-    private(set) var rttMs: Double = 0
+    private let rttLock = NSLock()
+    private var measuredRttMs: Double = 0
+    var rttMs: Double { rttLock.withLock { measuredRttMs } }
 
     var onConnected: (() -> Void)?
     var onDisconnected: ((String) -> Void)?
@@ -84,7 +86,8 @@ final class UdpTransport {
     var onGamepadFeedback: ((Data) -> Void)?
 
     init?(host: String, port: Int, tokenHex: String) {
-        guard let portNum = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
+        guard (1...65535).contains(port),
+              let portNum = NWEndpoint.Port(rawValue: UInt16(port)),
               let parsedToken = UInt64(tokenHex, radix: 16) else { return nil }
         self.token = parsedToken
         let params = NWParameters.udp
@@ -124,6 +127,11 @@ final class UdpTransport {
             self.pingTimer = nil
             self.connection.stateUpdateHandler = nil
             self.connection.cancel()
+            self.onVideo = nil
+            self.onAudio = nil
+            self.onConnected = nil
+            self.onDisconnected = nil
+            self.onGamepadFeedback = nil
         }
     }
 
@@ -235,7 +243,7 @@ final class UdpTransport {
                 let sentMs = UInt64(littleEndian: rawTs)
                 let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
                 if nowMs >= sentMs && nowMs - sentMs < 10_000 {
-                    rttMs = Double(nowMs - sentMs)
+                    rttLock.withLock { measuredRttMs = Double(nowMs - sentMs) }
                 }
             }
         case .video:
@@ -243,8 +251,7 @@ final class UdpTransport {
         case .audio:
             // Audio payload: [u32 seq LE][u32 ts LE][opus bytes]
             if payload.count > 8 {
-                let opus = payload.subdata(in: (payload.startIndex + 8)..<payload.endIndex)
-                onAudio?(opus)
+                onAudio?(payload)
             }
         case .gamepadFeedback:
             let cb = onGamepadFeedback
