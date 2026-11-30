@@ -100,6 +100,24 @@ final class WireTests: XCTestCase {
         XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
             "candidate:842163049 1 udp 1677729535 host.local 62641 typ host generation 0 ufrag abcd network-id 1"
         ))
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 100.102.202.1 62641 typ host"
+        ), "tailnet-v4")
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 fd7a:115c:a1e0::6139:ca02 62641 typ host"
+        ), "tailnet-v6")
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 192.168.1.20 62641 typ host"
+        ), "v4")
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 fe80::1 62641 typ host"
+        ), "v6")
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 127.0.0.1 62641 typ host"
+        ), "loopback")
+        XCTAssertEqual(HostEndpoint.candidateAddressClass(
+            "candidate:1 1 udp 1 host.local 62641 typ host"
+        ), "mdns")
     }
 
     func testRejectsInsecureNonLoopbackAndAmbiguousURLs() {

@@ -729,6 +729,12 @@ final class Session {
         delegate.onCandidate = { [weak self, weak current] payload in
             guard let self, let current, self.connection === current,
                   current.localSignals.count < 256 else { return }
+            if payload.type == "ice-candidate",
+               self.endpoint?.usesTailnetMediaPath == true,
+               let sdp = payload.candidate,
+               !HostEndpoint.isTailnetIPv4Candidate(sdp) {
+                return
+            }
             current.localSignals.append(payload)
             self.flush(current)
         }
@@ -824,6 +830,7 @@ final class Session {
         if let endpoint { applyNetworkAdapterPolicy(endpoint) }
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
+        configuration.bundlePolicy = .maxBundle
         configuration.iceServers = []
         // The agent's ICE stack only gathers UDP4/UDP6. Native iOS otherwise
         // emits a second wave of unusable TCP host candidates, doubling the
@@ -1423,8 +1430,8 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         // that cannot resolve mDNS (or form peer-reflexive pairs) can never
         // complete checks against it, which is precisely the failure shape
         // seen against the Windows agent.
-        let concealment = sdp.contains(".local") ? "mdns" : "ip"
-        sessionLog.info("ice candidate: \(kind)/\(transport)/\(concealment)")
+        let addressClass = HostEndpoint.candidateAddressClass(sdp)
+        sessionLog.info("ice candidate: \(kind)/\(transport)/\(addressClass) m=\(candidate.sdpMLineIndex)")
         DispatchQueue.main.async { [weak self] in self?.onCandidate?(payload) }
     }
 

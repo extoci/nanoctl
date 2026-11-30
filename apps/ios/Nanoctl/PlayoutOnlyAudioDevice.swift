@@ -20,7 +20,9 @@ final class PlayoutOnlyAudioDevice: NSObject {
     private var outputGraphConnected = false
 
     private func configureAudioSession() throws {
-        try audioSession.setCategory(.playback, mode: .default, options: [.allowBluetoothA2DP])
+        // .playback already routes to Bluetooth A2DP automatically; passing
+        // .allowBluetoothA2DP with .playback fails with OSStatus -50 on iOS.
+        try audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try audioSession.setActive(true)
     }
 
