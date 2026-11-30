@@ -356,6 +356,19 @@ impl RateController {
             send_kbps = self.send_kbps,
             "video rate decision"
         );
+        crate::diagnostics::event(
+            "host.video.rateDecision",
+            serde_json::json!({
+                "reason": "local-backpressure",
+                "previousKbps": previous_rate,
+                "targetKbps": decision.bitrate_kbps,
+                "targetFps": decision.fps,
+                "applied": changed,
+                "sendKbps": self.send_kbps,
+                "ceilingKbps": self.ceiling,
+                "rateScale": self.rate_scale,
+            }),
+        );
         if changed {
             self.reported = decision;
             Some(decision)
@@ -667,6 +680,34 @@ impl RateController {
                 remb_kbps = sample.remb_kbps,
                 send_kbps = self.send_kbps,
                 "video rate decision"
+            );
+            crate::diagnostics::event(
+                "host.video.rateDecision",
+                serde_json::json!({
+                    "reason": reason,
+                    "previousKbps": previous_rate,
+                    "targetKbps": decision.bitrate_kbps,
+                    "targetFps": decision.fps,
+                    "applied": changed,
+                    "loss": loss,
+                    "lossCut": loss_cut,
+                    "highLossReports": self.high_loss_reports,
+                    "delayCut": delay_cut,
+                    "rembCut": remb_cut,
+                    "rembCorroborated": remb_corroborated,
+                    "rttMs": sample.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+                    "filteredRttMs": delay.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+                    "baselineMs": delay.baseline.map(|rtt| rtt.as_secs_f64() * 1000.0),
+                    "trendMsPerS": delay.trend.map(|slope| slope * 1000.0),
+                    "rembKbps": sample.remb_kbps,
+                    "sendKbps": self.send_kbps,
+                    "ceilingKbps": self.ceiling,
+                    "rateScale": self.rate_scale,
+                    "appLimited": self.app_limited,
+                    "directVideoFeedback": self.direct_video_feedback,
+                    "lossEvidence": sample.loss_evidence,
+                    "unrecoveredVideoLoss": sample.unrecovered_video_loss,
+                }),
             );
         }
         if changed {

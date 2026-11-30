@@ -6,6 +6,7 @@ import {
   type AgentClientMessage,
   type AudioOutputState,
 } from "@nanoctl/protocol";
+import { configureDangerousDiagnostics } from "./dangerous-diagnostics";
 import {
   RemoteSessionController,
   createControllerEpoch,
@@ -150,6 +151,10 @@ export class SocketSession {
             welcomed = true;
             if (this.timer !== null) clearTimeout(this.timer);
             this.timer = null;
+            configureDangerousDiagnostics(
+              message.host.dangerouslyLogEverything === true,
+              message.sessionId,
+            );
             this.options.onInfo(message.host);
             this.options.onStatus("online");
             const audioOutputs = message.host.capabilities.audioOutputs;

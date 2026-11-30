@@ -8,6 +8,8 @@
  * re-enqueued downstream), so stats and the <video> fallback keep working.
  */
 
+import { diagEvent } from "./dangerous-diagnostics";
+
 export type WebCodecsVideoStats = {
   decoded: number;
   dropped: number;
@@ -1087,6 +1089,45 @@ export function attachDataChannelVideo(
     }
   };
   const reorderExpiry = window.setInterval(expireReorderState, 100);
+  const diagnosticsRollup = window.setInterval(() => {
+    const st = sink.stats();
+    diagEvent("client.video.directRollup", {
+      msgs: dbg.msgs ?? 0,
+      fed: dbg.fed ?? 0,
+      gaps: dbg.gaps ?? 0,
+      keyframeRequests: dbg.kf ?? 0,
+      keyframeSignals: dbg.kfSignals ?? 0,
+      nonArrayBuffer: dbg.nonArrayBuffer ?? 0,
+      bytes: dbg.bytes ?? 0,
+      reordered: dbg.reordered ?? 0,
+      late: dbg.late ?? 0,
+      keys: dbg.keys ?? 0,
+      waitingForKey,
+      expectedSeq,
+      newestSeq,
+      pendingPartials: pending.size,
+      reorderWindow: reordered.size,
+      dcLossTotal: dcLostTotal,
+      dcReceivedSinceReport: dcReceived,
+      transitMs: dbg.transitMs ?? null,
+      transitAvgMs: dbg.transitN ? (dbg.transitSum as number) / (dbg.transitN as number) : null,
+      decoded: st.decoded,
+      decodeDropped: st.dropped,
+      decoderErrors: st.decoderErrors ?? 0,
+      width: st.width ?? null,
+      height: st.height ?? null,
+      codec: st.codec ?? null,
+      decodeTimeMs: st.decodeTimeMs ?? null,
+      decodeTimedFrames: st.decodeTimedFrames ?? 0,
+      decodeAvgMs: dbg.decodeN ? (dbg.decodeSum as number) / (dbg.decodeN as number) : null,
+      decodeMaxMs: dbg.decodeMax ?? null,
+      presentAvgMs: dbg.presentN ? (dbg.presentSum as number) / (dbg.presentN as number) : null,
+      presentMaxMs: dbg.presentMax ?? null,
+      firstMsgMs: dbg.firstMsgMs ?? null,
+      firstDecodeMs: dbg.firstDecodeMs ?? null,
+      joinMs: dbg.joinMs ?? null,
+    });
+  }, 1_000);
   const onFrame = (event: MessageEvent) => {
     try {
       if (typeof event.data === "string" && event.data.startsWith("KI")) {
@@ -1301,6 +1342,7 @@ export function attachDataChannelVideo(
     window.clearTimeout(watchdog);
     window.clearInterval(keyframeRetry);
     window.clearInterval(reorderExpiry);
+    window.clearInterval(diagnosticsRollup);
     sink.teardown(true);
   };
   channel.onclose = onClosed;
@@ -1312,6 +1354,7 @@ export function attachDataChannelVideo(
       window.clearTimeout(watchdog);
       window.clearInterval(keyframeRetry);
       window.clearInterval(reorderExpiry);
+      window.clearInterval(diagnosticsRollup);
       sink.teardown(false);
     },
     stats: () => ({ ...sink.stats(), bytes: dcBytes, packetsLost: dcLostTotal }),

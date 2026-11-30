@@ -448,6 +448,42 @@ impl PipelineStats {
             queue_ns = self.queue_ns.load(Ordering::Relaxed),
             "video pipeline statistics"
         );
+        let frames_encoded = self.frames_encoded.load(Ordering::Relaxed).max(1) as f64;
+        let frames_captured = self.frames_captured.load(Ordering::Relaxed).max(1) as f64;
+        let encode_attempts = self.encode_attempts.load(Ordering::Relaxed).max(1) as f64;
+        crate::diagnostics::event(
+            "host.video.pipelineRollup",
+            serde_json::json!({
+                "framesCaptured": self.frames_captured.load(Ordering::Relaxed),
+                "framesEncoded": self.frames_encoded.load(Ordering::Relaxed),
+                "changedEncodes": self.changed_encodes.load(Ordering::Relaxed),
+                "unchangedEncodes": self.unchanged_encodes.load(Ordering::Relaxed),
+                "skippedUnchanged": self.skipped_unchanged.load(Ordering::Relaxed),
+                "keepalives": self.keepalives.load(Ordering::Relaxed),
+                "bytesSent": self.bytes_sent.load(Ordering::Relaxed),
+                "sendKbps": self.send_kbps.load(Ordering::Relaxed),
+                "targetKbps": self.target_kbps.load(Ordering::Relaxed),
+                "targetFps": self.target_fps.load(Ordering::Relaxed),
+                "encodedWidth": self.encoded_width.load(Ordering::Relaxed),
+                "encodedHeight": self.encoded_height.load(Ordering::Relaxed),
+                "freshFrames": self.fresh_frames.load(Ordering::Relaxed),
+                "encodeAttempts": self.encode_attempts.load(Ordering::Relaxed),
+                "emptyEncodes": self.empty_encodes.load(Ordering::Relaxed),
+                "pacerSkips": self.pacer_skips.load(Ordering::Relaxed),
+                "backpressureSkips": self.backpressure_skips.load(Ordering::Relaxed),
+                "dcBackpressureEvents": self.dc_backpressure_events.load(Ordering::Relaxed),
+                "sampleWrites": self.sample_writes.load(Ordering::Relaxed),
+                "lastIdrWireBytes": self.last_idr_wire_bytes.load(Ordering::Relaxed),
+                "captureNsTotal": self.capture_ns.load(Ordering::Relaxed),
+                "captureWaitMsAvg": self.capture_wait_ns.load(Ordering::Relaxed) as f64 / frames_captured / 1e6,
+                "compareMsAvg": self.compare_ns.load(Ordering::Relaxed) as f64 / frames_captured / 1e6,
+                "preprocessMsAvg": self.preprocess_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
+                "backendMsAvg": self.backend_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
+                "colorConvertMsAvg": self.color_convert_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
+                "captureToEncodeQueueMsAvg": self.queue_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
+                "sendMsAvg": self.send_ns.load(Ordering::Relaxed) as f64 / frames_encoded / 1e6,
+            }),
+        );
     }
 }
 
@@ -3162,6 +3198,81 @@ impl ReferenceRecovery {
     }
 }
 
+/// Exact one-second egress accounting for the data-channel writer. This is
+/// deliberately aggregated instead of one noisy line per frame: every byte and
+/// skip is counted, while rare transitions still get their own events.
+#[derive(Default)]
+struct VideoEgressRollup {
+    access_units: u64,
+    keyframes: u64,
+    deltas: u64,
+    au_bytes: u64,
+    wire_bytes: u64,
+    sent_wire_bytes: u64,
+    parts: u64,
+    max_au_bytes: usize,
+    max_wire_bytes: usize,
+    max_buffered_amount: usize,
+    buffered_amount_sum: u64,
+    buffered_samples: u64,
+    delta_budget_skips: u64,
+    send_errors: u64,
+    rtp_writes: u64,
+    rtp_bytes: u64,
+    dc_send_ns: u64,
+    idr_pace_wait_ns: u64,
+}
+
+impl VideoEgressRollup {
+    fn observe_au(
+        &mut self,
+        is_keyframe: bool,
+        au_bytes: usize,
+        wire_bytes: usize,
+        parts: u16,
+        buffered_amount: usize,
+    ) {
+        self.access_units += 1;
+        if is_keyframe {
+            self.keyframes += 1;
+        } else {
+            self.deltas += 1;
+        }
+        self.au_bytes += au_bytes as u64;
+        self.wire_bytes += wire_bytes as u64;
+        self.parts += u64::from(parts);
+        self.max_au_bytes = self.max_au_bytes.max(au_bytes);
+        self.max_wire_bytes = self.max_wire_bytes.max(wire_bytes);
+        self.max_buffered_amount = self.max_buffered_amount.max(buffered_amount);
+        self.buffered_amount_sum += buffered_amount as u64;
+        self.buffered_samples += 1;
+    }
+
+    fn take(&mut self) -> serde_json::Value {
+        let out = serde_json::json!({
+            "accessUnits": self.access_units,
+            "keyframes": self.keyframes,
+            "deltas": self.deltas,
+            "auBytes": self.au_bytes,
+            "wireBytes": self.wire_bytes,
+            "sentWireBytes": self.sent_wire_bytes,
+            "parts": self.parts,
+            "maxAuBytes": self.max_au_bytes,
+            "maxWireBytes": self.max_wire_bytes,
+            "maxBufferedAmount": self.max_buffered_amount,
+            "avgBufferedAmount": if self.buffered_samples == 0 { 0.0 } else { self.buffered_amount_sum as f64 / self.buffered_samples as f64 },
+            "deltaBudgetSkips": self.delta_budget_skips,
+            "sendErrors": self.send_errors,
+            "rtpWrites": self.rtp_writes,
+            "rtpBytes": self.rtp_bytes,
+            "dcSendMs": self.dc_send_ns as f64 / 1e6,
+            "idrPaceWaitMs": self.idr_pace_wait_ns as f64 / 1e6,
+        });
+        *self = Self::default();
+        out
+    }
+}
+
 struct TimingSample {
     capture_to_encode: Duration,
     encode: Duration,
@@ -4410,9 +4521,11 @@ fn spawn_video_inner(
         let mut previous_written = None;
         let extensions = [video_playout_delay(quality.latency_mode)];
         let mut stats_tick = tokio::time::interval(Duration::from_secs(
-            if tracing::enabled!(
-                target: "nanoctl::encoder", tracing::Level::DEBUG
-            ) {
+            if crate::diagnostics::dangerously_enabled()
+                || tracing::enabled!(
+                    target: "nanoctl::encoder", tracing::Level::DEBUG
+                )
+            {
                 1
             } else {
                 10
@@ -4430,6 +4543,7 @@ fn spawn_video_inner(
         let mut replay_last_new = 0_u32;
         let mut dc_was_live = false;
         let mut dc_skips = 0_u64;
+        let mut egress_rollup = VideoEgressRollup::default();
         let mut dc_impairment = VideoNetworkImpairment::from_env();
         if dc_impairment.is_some() {
             tracing::info!("test video network impairment enabled");
@@ -4449,7 +4563,10 @@ fn spawn_video_inner(
         let mut last_dc_activity: Option<Instant> = None;
         loop {
             tokio::select! {
-                _ = stats_tick.tick() => writer_stats.log(),
+                _ = stats_tick.tick() => {
+                    writer_stats.log();
+                    crate::diagnostics::event("host.video.egressRollup", egress_rollup.take());
+                },
                 _ = heartbeat_poll.tick() => {
                     let now = Instant::now();
                     if last_dc_activity.is_some_and(|last| {
@@ -4697,6 +4814,13 @@ fn spawn_video_inner(
                             // parts that fit before the queue fills wastes constrained
                             // bandwidth on a frame the decoder can never complete.
                             let buffered_amount = channel.buffered_amount().await;
+                            egress_rollup.observe_au(
+                                is_idr,
+                                sample.data.len(),
+                                wire_len,
+                                parts,
+                                buffered_amount,
+                            );
                             let queue_budget =
                                 video_delta_queue_budget(writer_stats.target_kbps.load(Ordering::Relaxed));
                             // Always admit one delta to an empty queue; otherwise
@@ -4718,6 +4842,7 @@ fn spawn_video_inner(
                                     let keyframe_budget = video_keyframe_queue_budget(
                                         writer_stats.target_kbps.load(Ordering::Relaxed),
                                     );
+                                    let pace_started = Instant::now();
                                     for _ in 0..125 {
                                         let buffered = channel.buffered_amount().await;
                                         if buffered == 0 || buffered + msg.len() <= keyframe_budget {
@@ -4725,12 +4850,14 @@ fn spawn_video_inner(
                                         }
                                         tokio::time::sleep(Duration::from_millis(2)).await;
                                     }
+                                    egress_rollup.idr_pace_wait_ns += pace_started.elapsed().as_nanos() as u64;
                                     match send_video_data_message(channel, msg, true, &mut dc_impairment).await {
                                         Ok(sent) => {
                                             dc_backed_up = false;
                                             sent_wire_len += u64::from(sent) * msg.len() as u64;
                                         }
                                         Err(error) => {
+                                            egress_rollup.send_errors += 1;
                                             tracing::warn!(%error, "video data channel send failed");
                                             dc_backed_up = true;
                                             break;
@@ -4743,6 +4870,7 @@ fn spawn_video_inner(
                                             sent_wire_len += u64::from(sent) * msg.len() as u64;
                                         }
                                         Err(error) => {
+                                            egress_rollup.send_errors += 1;
                                             tracing::warn!(%error, "video data channel send failed");
                                             dc_backed_up = true;
                                             break;
@@ -4750,6 +4878,7 @@ fn spawn_video_inner(
                                     }
                                 } else {
                                     dc_skips += 1;
+                                    egress_rollup.delta_budget_skips += 1;
                                     if !dc_backed_up {
                                         dc_backed_up = true;
                                         writer_stats
@@ -4763,10 +4892,10 @@ fn spawn_video_inner(
                                 }
                             }
                             if sent_wire_len > 0 {
-                                writer_stats.send_ns.fetch_add(
-                                    dc_send_started.elapsed().as_nanos() as u64,
-                                    Ordering::Relaxed,
-                                );
+                                let dc_send_ns = dc_send_started.elapsed().as_nanos() as u64;
+                                writer_stats.send_ns.fetch_add(dc_send_ns, Ordering::Relaxed);
+                                egress_rollup.sent_wire_bytes += sent_wire_len;
+                                egress_rollup.dc_send_ns += dc_send_ns;
                             }
                             if is_idr && !dc_backed_up {
                                 video_data_channel.needs_keyframe.store(false, Ordering::Release);
@@ -4819,6 +4948,8 @@ fn spawn_video_inner(
                             trace::sent(&sample.data, trace_started, trace::now());
                             previous_written = Some(written_at);
                             writer_stats.bytes_sent.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
+                            egress_rollup.rtp_writes += 1;
+                            egress_rollup.rtp_bytes += sample.data.len() as u64;
                             writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sample.data.len()));
                         }
                         match result {

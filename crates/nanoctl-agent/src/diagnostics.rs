@@ -5,7 +5,11 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use directories::ProjectDirs;
@@ -13,7 +17,7 @@ use tracing_subscriber::{
     EnvFilter, Layer,
     fmt::{
         format::Writer,
-        time::{FormatTime, SystemTime},
+        time::{FormatTime, SystemTime as TracingSystemTime},
     },
     registry::LookupSpan,
 };
@@ -31,6 +35,239 @@ pub fn log_path() -> Option<PathBuf> {
             .join("logs")
             .join("diagnostics.log")
     })
+}
+
+fn logs_directory() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "nanoctl", "nanoctl")
+        .map(|project| project.data_local_dir().join("logs"))
+}
+
+/// `dangerously-log-everything` is intentionally disk-hungry, but still bounded:
+/// each side keeps the current file plus seven 64 MiB rotations. The ordinary
+/// diagnostics log remains small and separate so the verbose stream cannot
+/// evict the baseline debugging history.
+const DANGEROUS_LOG_LIMIT: u64 = 64 * 1024 * 1024;
+const DANGEROUS_LOG_ROTATIONS: usize = 7;
+const MAX_CLIENT_LOG_BATCH_BYTES: usize = 256 * 1024;
+const MAX_CLIENT_LOG_LINE_BYTES: usize = 16 * 1024;
+const MAX_CLIENT_LOG_LINES_PER_BATCH: usize = 1_000;
+
+static DANGEROUS_ENABLED: AtomicBool = AtomicBool::new(false);
+static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();
+static HOST_EVENTS: OnceLock<Option<EventLog>> = OnceLock::new();
+static CLIENT_EVENTS: OnceLock<Option<EventLog>> = OnceLock::new();
+
+struct EventLog {
+    path: PathBuf,
+    state: Mutex<Option<(File, u64)>>,
+    sequence: AtomicU64,
+}
+
+impl EventLog {
+    fn open(path: &Path) -> std::io::Result<(File, u64)> {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path)?;
+        let size = file.metadata()?.len();
+        Ok((file, size))
+    }
+
+    fn rotated(path: &Path, generation: usize) -> PathBuf {
+        if generation == 0 {
+            return path.to_owned();
+        }
+        path.with_extension(format!("ndjson.{generation}"))
+    }
+
+    fn rotate(path: &Path) {
+        let oldest = Self::rotated(path, DANGEROUS_LOG_ROTATIONS);
+        if oldest.exists() {
+            let _ = std::fs::remove_file(&oldest);
+        }
+        for generation in (1..DANGEROUS_LOG_ROTATIONS).rev() {
+            let from = Self::rotated(path, generation);
+            let to = Self::rotated(path, generation + 1);
+            if from.exists() {
+                if generation + 1 > DANGEROUS_LOG_ROTATIONS {
+                    let _ = std::fs::remove_file(&from);
+                } else {
+                    let _ = std::fs::rename(&from, &to);
+                }
+            }
+        }
+        if path.exists() {
+            let _ = std::fs::rename(path, Self::rotated(path, 1));
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state
+            .as_ref()
+            .is_none_or(|(_, size)| *size + bytes.len() as u64 >= DANGEROUS_LOG_LIMIT)
+        {
+            if state.take().is_some() {
+                Self::rotate(&self.path);
+            }
+            *state = Some(Self::open(&self.path)?);
+        }
+        let (file, size) = state.as_mut().expect("event log opened");
+        file.write_all(bytes)?;
+        *size += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn next_sequence(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
+fn event_log(slot: &'static OnceLock<Option<EventLog>>, name: &str) -> Option<&'static EventLog> {
+    slot.get_or_init(|| {
+        let path = logs_directory()?.join(name);
+        private_directory(path.parent()?).ok()?;
+        let (file, size) = EventLog::open(&path).ok()?;
+        Some(EventLog {
+            path,
+            state: Mutex::new(Some((file, size))),
+            sequence: AtomicU64::new(0),
+        })
+    })
+    .as_ref()
+}
+
+fn host_event_log() -> Option<&'static EventLog> {
+    event_log(&HOST_EVENTS, "dangerous-host.ndjson")
+}
+
+fn client_event_log() -> Option<&'static EventLog> {
+    event_log(&CLIENT_EVENTS, "dangerous-client.ndjson")
+}
+
+fn monotonic_ms() -> u128 {
+    PROCESS_STARTED
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default()
+}
+
+pub fn dangerously_enabled() -> bool {
+    DANGEROUS_ENABLED.load(Ordering::Acquire)
+        || std::env::var("NANOCTL_DANGEROUSLY_LOG_EVERYTHING")
+            .ok()
+            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
+pub fn enable_dangerously_log_everything() {
+    DANGEROUS_ENABLED.store(true, Ordering::Release);
+    event(
+        "diagnostics.enabled",
+        serde_json::json!({
+            "mode": "dangerously-log-everything",
+            "hostLog": logs_directory().map(|path| path.join("dangerous-host.ndjson").display().to_string()),
+            "clientLog": logs_directory().map(|path| path.join("dangerous-client.ndjson").display().to_string()),
+            "rotationBytes": DANGEROUS_LOG_LIMIT,
+            "rotations": DANGEROUS_LOG_ROTATIONS,
+        }),
+    );
+}
+
+/// Paths the user should zip after a dangerous-logging run. They are paths, not
+/// evidence that both files have been written yet.
+pub fn dangerous_log_paths() -> Vec<PathBuf> {
+    logs_directory()
+        .map(|directory| {
+            vec![
+                directory.join("dangerous-host.ndjson"),
+                directory.join("dangerous-client.ndjson"),
+            ]
+        })
+        .unwrap_or_default()
+}
+
+/// Appends one structured host event. Fields must be metadata only: timings,
+/// counters, sizes, states and correlation identifiers — never pixels,
+/// compressed bitstream contents, clipboard text, key contents or credentials.
+pub fn event(event: &str, fields: serde_json::Value) {
+    if !dangerously_enabled() {
+        return;
+    }
+    let Some(log) = host_event_log() else {
+        return;
+    };
+    let mut object = serde_json::Map::new();
+    object.insert("v".into(), serde_json::json!(1));
+    object.insert("side".into(), serde_json::json!("host"));
+    object.insert("event".into(), serde_json::json!(event));
+    object.insert("seq".into(), serde_json::json!(log.next_sequence()));
+    object.insert("tsMs".into(), serde_json::json!(epoch_ms()));
+    object.insert("monoMs".into(), serde_json::json!(monotonic_ms()));
+    if let serde_json::Value::Object(fields) = fields {
+        object.extend(fields);
+    }
+    let mut line = serde_json::to_string(&serde_json::Value::Object(object))
+        .unwrap_or_else(|_| "{\"event\":\"diagnostics.serialization-error\"}".into());
+    line.push('\n');
+    let _ = log.write(line.as_bytes());
+}
+
+/// Validates and appends a browser-uploaded NDJSON batch. The endpoint accepts
+/// only structured objects from the client side; arbitrary text cannot poison
+/// the machine-correlated log stream.
+pub fn append_client_ndjson(batch: &str) -> std::result::Result<usize, String> {
+    if !dangerously_enabled() {
+        return Err("dangerous logging is not enabled".into());
+    }
+    if batch.len() > MAX_CLIENT_LOG_BATCH_BYTES {
+        return Err(format!(
+            "client log batch exceeds {} bytes",
+            MAX_CLIENT_LOG_BATCH_BYTES
+        ));
+    }
+    let Some(log) = client_event_log() else {
+        return Err("client event log is unavailable".into());
+    };
+    let mut accepted = 0_usize;
+    let mut out = String::with_capacity(batch.len());
+    for line in batch.lines().filter(|line| !line.trim().is_empty()) {
+        if accepted >= MAX_CLIENT_LOG_LINES_PER_BATCH {
+            return Err("client log batch has too many lines".into());
+        }
+        if line.len() > MAX_CLIENT_LOG_LINE_BYTES {
+            return Err("client log line is too large".into());
+        }
+        let value: serde_json::Value = serde_json::from_str(line)
+            .map_err(|_| "client log line is not valid JSON".to_owned())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "client log line is not an object".to_owned())?;
+        if object.get("side").and_then(serde_json::Value::as_str) != Some("client")
+            || object
+                .get("event")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|event| event.is_empty() || event.len() > 128)
+        {
+            return Err("client log line is missing a valid side/event".into());
+        }
+        out.push_str(line);
+        out.push('\n');
+        accepted += 1;
+    }
+    log.write(out.as_bytes())
+        .map_err(|error| format!("cannot write client event log: {error}"))?;
+    Ok(accepted)
 }
 
 struct RotatingLog {
@@ -220,7 +457,7 @@ fn features() -> String {
 
 pub fn now() -> String {
     let mut time = String::new();
-    let _ = SystemTime.format_time(&mut Writer::new(&mut time));
+    let _ = TracingSystemTime.format_time(&mut Writer::new(&mut time));
     time
 }
 
@@ -279,6 +516,17 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
         "\n## Capabilities\n\n```json\n{}\n```",
         serde_json::to_string_pretty(&capabilities).unwrap_or_default()
     );
+
+    if dangerously_enabled() {
+        let _ = writeln!(out, "\n## Dangerous diagnostic logs\n");
+        for path in dangerous_log_paths() {
+            let _ = writeln!(out, "- `{}`", path.display());
+        }
+        let _ = writeln!(
+            out,
+            "\nZip these `.ndjson` files (including numbered rotations) for offline performance analysis.\n"
+        );
+    }
 
     let _ = writeln!(out, "\n## Configuration\n");
     if let Some(path) = config_path {
