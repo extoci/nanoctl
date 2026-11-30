@@ -14,7 +14,7 @@ Types and validators live in `packages/protocol`.
   {
     "hostName": "desktop",
     "platform": "linux",
-    "version": "3.0.0-alpha.36",
+    "version": "3.0.0-alpha.37",
     "displays": [
       {
         "id": "59",
