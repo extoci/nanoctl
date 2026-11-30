@@ -136,6 +136,21 @@ await runCommand([
   "crates/nanoctl-agent/Cargo.toml",
 ]);
 
+// simctl cannot rotate a Simulator directly. One Rotate Left command always
+// leaves it in some landscape orientation, including when it was already
+// landscape, which lets the 4:3 loopback host reach its full 1080p height.
+if (process.platform === "darwin") {
+  await runCommand([
+    "osascript",
+    "-e",
+    'tell application "Simulator" to activate',
+    "-e",
+    "delay 0.2",
+    "-e",
+    'tell application "System Events" to key code 123 using command down',
+  ]);
+}
+
 const markerBrowser = await chromium.launch({
   headless: false,
   executablePath:
@@ -151,8 +166,8 @@ try {
   );
   await marker.evaluate(() => {
     const canvas = document.querySelector("canvas")!;
-    canvas.width = 960;
-    canvas.height = 540;
+    canvas.width = 1440;
+    canvas.height = 1080;
     const context = canvas.getContext("2d")!;
     let paints = 0;
     const render = () => {

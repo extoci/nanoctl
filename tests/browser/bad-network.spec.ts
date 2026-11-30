@@ -2,6 +2,8 @@ import { chromium, expect, test } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+test.use({ viewport: { width: 1920, height: 1080 } });
+
 interface FrameEvent {
   time: number;
   presented: number;
@@ -45,8 +47,8 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
     );
     await marker.evaluate(() => {
       const canvas = document.querySelector("canvas")!;
-      canvas.width = 640;
-      canvas.height = 360;
+      canvas.width = 1440;
+      canvas.height = 1080;
       const context = canvas.getContext("2d")!;
       const state = { enabled: true, paints: 0 };
       (window as unknown as { badNetworkMotion: typeof state }).badNetworkMotion = state;
