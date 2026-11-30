@@ -20,6 +20,7 @@ use webrtc::data_channel::RTCDataChannel;
 #[cfg(feature = "media")]
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -43,6 +44,20 @@ use crate::adaptive::{LinkSample, VideoNetworkSample};
 
 fn websocket_ice_ip_allowed(ip: std::net::IpAddr, dev_loopback: bool) -> bool {
     (ip.is_ipv4() && crate::tailnet::is_tailnet_ip(ip)) || (dev_loopback && ip.is_loopback())
+}
+
+fn classify_candidate_address(address: &str) -> &'static str {
+    if address.ends_with(".local") {
+        return "mdns";
+    }
+    match address.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => "loopback",
+        Ok(ip) if ip.is_ipv4() && crate::tailnet::is_tailnet_ip(ip) => "tailnet-v4",
+        Ok(ip) if ip.is_ipv6() && crate::tailnet::is_tailnet_ip(ip) => "tailnet-v6",
+        Ok(std::net::IpAddr::V4(_)) => "v4",
+        Ok(std::net::IpAddr::V6(_)) => "v6",
+        Err(_) => "unknown",
+    }
 }
 
 fn reception_report_sample(
@@ -1057,13 +1072,53 @@ impl HostPeer {
         // ICE-state visibility host-side: the client log cannot distinguish
         // "host never saw the checks" from "host answered but the response
         // died", and these transitions are the only ground truth for that.
-        peer.on_ice_connection_state_change(Box::new(|state| {
-            tracing::info!(state = %state, "ice connection state");
-            crate::diagnostics::event(
-                "host.rtc.iceState",
-                serde_json::json!({"state": state.to_string()}),
-            );
-            Box::pin(async {})
+        let dtls_transport = peer.sctp().transport();
+        peer.on_ice_connection_state_change(Box::new(move |state| {
+            let dtls_transport = Arc::clone(&dtls_transport);
+            Box::pin(async move {
+                let pair = match state {
+                    RTCIceConnectionState::Connected
+                    | RTCIceConnectionState::Completed
+                    | RTCIceConnectionState::Disconnected
+                    | RTCIceConnectionState::Failed => {
+                        dtls_transport
+                            .ice_transport()
+                            .get_selected_candidate_pair()
+                            .await
+                    }
+                    _ => None,
+                };
+                if let Some(pair) = pair {
+                    let local_type = pair.local.typ.to_string();
+                    let local_class = classify_candidate_address(&pair.local.address);
+                    let remote_type = pair.remote.typ.to_string();
+                    let remote_class = classify_candidate_address(&pair.remote.address);
+                    tracing::info!(
+                        state = %state,
+                        local_type = %local_type,
+                        local_class,
+                        remote_type = %remote_type,
+                        remote_class,
+                        "ice connection state"
+                    );
+                    crate::diagnostics::event(
+                        "host.rtc.iceState",
+                        serde_json::json!({
+                            "state": state.to_string(),
+                            "localType": local_type,
+                            "localClass": local_class,
+                            "remoteType": remote_type,
+                            "remoteClass": remote_class,
+                        }),
+                    );
+                } else {
+                    tracing::info!(state = %state, "ice connection state");
+                    crate::diagnostics::event(
+                        "host.rtc.iceState",
+                        serde_json::json!({"state": state.to_string()}),
+                    );
+                }
+            })
         }));
         #[cfg(feature = "media")]
         let (connection_state, _) = tokio::sync::watch::channel(RTCPeerConnectionState::New);
@@ -2474,6 +2529,15 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             false
         ));
+        assert_eq!(classify_candidate_address("100.102.202.1"), "tailnet-v4");
+        assert_eq!(
+            classify_candidate_address("fd7a:115c:a1e0::6139:ca02"),
+            "tailnet-v6"
+        );
+        assert_eq!(classify_candidate_address("192.168.1.20"), "v4");
+        assert_eq!(classify_candidate_address("fe80::1"), "v6");
+        assert_eq!(classify_candidate_address("127.0.0.1"), "loopback");
+        assert_eq!(classify_candidate_address("host.local"), "mdns");
     }
 
     #[test]

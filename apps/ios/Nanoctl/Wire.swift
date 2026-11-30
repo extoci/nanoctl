@@ -55,6 +55,21 @@ struct HostEndpoint {
             octets[0] == 100 && (64...127).contains(octets[1])
     }
 
+    static func candidateAddressClass(_ sdp: String) -> String {
+        let fields = sdp.split(whereSeparator: \.isWhitespace)
+        guard fields.count > 5 else { return "unknown" }
+        let address = String(fields[4]).lowercased()
+        if address.hasSuffix(".local") { return "mdns" }
+        if isTailnetIPv4Candidate(sdp) { return "tailnet-v4" }
+        if address == "127.0.0.1" || address == "::1" || address.hasPrefix("127.") {
+            return "loopback"
+        }
+        if address.hasPrefix("fd7a:115c:a1e0:") { return "tailnet-v6" }
+        if address.contains(":") { return "v6" }
+        if address.split(separator: ".").count == 4 { return "v4" }
+        return "unknown"
+    }
+
     init(_ address: String, allowSimulatorLoopback: Bool = false) throws {
         let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var parts = URLComponents(string: text.contains("://") ? text : "https://\(text)"),
