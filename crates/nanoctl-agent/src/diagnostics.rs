@@ -122,8 +122,44 @@ impl EventLog {
         Ok(())
     }
 
-    fn next_sequence(&self) -> u64 {
-        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    /// Allocating a sequence and writing while holding the same mutex keeps
+    /// file order identical to sequence order even when several media/RTC
+    /// tasks emit diagnostics concurrently.
+    fn write_host_event(&self, event: &str, fields: serde_json::Value) -> std::io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut object = serde_json::Map::new();
+        object.insert("v".into(), serde_json::json!(1));
+        object.insert("side".into(), serde_json::json!("host"));
+        object.insert("event".into(), serde_json::json!(event));
+        object.insert(
+            "seq".into(),
+            serde_json::json!(self.sequence.fetch_add(1, Ordering::Relaxed) + 1),
+        );
+        object.insert("tsMs".into(), serde_json::json!(epoch_ms()));
+        object.insert("monoMs".into(), serde_json::json!(monotonic_ms()));
+        if let serde_json::Value::Object(fields) = fields {
+            object.extend(fields);
+        }
+        let mut line = serde_json::to_string(&serde_json::Value::Object(object))
+            .unwrap_or_else(|_| "{\"event\":\"diagnostics.serialization-error\"}".into());
+        line.push('\n');
+        let bytes = line.as_bytes();
+        if state
+            .as_ref()
+            .is_none_or(|(_, size)| *size + bytes.len() as u64 >= DANGEROUS_LOG_LIMIT)
+        {
+            if state.take().is_some() {
+                Self::rotate(&self.path);
+            }
+            *state = Some(Self::open(&self.path)?);
+        }
+        let (file, size) = state.as_mut().expect("event log opened");
+        file.write_all(bytes)?;
+        *size += bytes.len() as u64;
+        Ok(())
     }
 }
 
@@ -207,20 +243,7 @@ pub fn event(event: &str, fields: serde_json::Value) {
     let Some(log) = host_event_log() else {
         return;
     };
-    let mut object = serde_json::Map::new();
-    object.insert("v".into(), serde_json::json!(1));
-    object.insert("side".into(), serde_json::json!("host"));
-    object.insert("event".into(), serde_json::json!(event));
-    object.insert("seq".into(), serde_json::json!(log.next_sequence()));
-    object.insert("tsMs".into(), serde_json::json!(epoch_ms()));
-    object.insert("monoMs".into(), serde_json::json!(monotonic_ms()));
-    if let serde_json::Value::Object(fields) = fields {
-        object.extend(fields);
-    }
-    let mut line = serde_json::to_string(&serde_json::Value::Object(object))
-        .unwrap_or_else(|_| "{\"event\":\"diagnostics.serialization-error\"}".into());
-    line.push('\n');
-    let _ = log.write(line.as_bytes());
+    let _ = log.write_host_event(event, fields);
 }
 
 /// Validates and appends a browser-uploaded NDJSON batch. The endpoint accepts
