@@ -8,7 +8,7 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     ScrollWheelEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size, surface,
+    WindowOptions, div, prelude::*, px, rgb, rgba, size, surface,
 };
 use protocol::*;
 use session::{Event, SessionHandle};
@@ -179,7 +179,11 @@ impl Render for AppView {
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, e: &MouseDownEvent, _, _| this.mouse(e, true, 0)),
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.more_open = false;
+                        this.mouse(e, true, 0);
+                        cx.notify();
+                    }),
                 )
                 .on_mouse_up(
                     MouseButton::Left,
@@ -339,16 +343,33 @@ impl Render for AppView {
             ));
             area = area.child(chrome);
             if self.more_open && show_controls {
+                let output_label = self
+                    .audio_outputs
+                    .get(self.audio_output_index)
+                    .map(|o| o.name.clone())
+                    .unwrap_or_else(|| "System default".into());
+                let display_label = self
+                    .host
+                    .as_ref()
+                    .and_then(|h| h.display_list().get(self.display_index))
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "Automatic".into());
+                let preset_label = match self.preset {
+                    0 => "Performance",
+                    1 => "Balanced",
+                    _ => "Quality",
+                };
                 area = area.child(
                     div()
                         .absolute()
                         .top(px(66.))
                         .right(px(14.))
-                        .w(px(240.))
-                        .bg(rgb(0x24262a))
+                        .w(px(272.))
+                        .bg(rgb(0x2c3035))
                         .border_1()
-                        .border_color(rgb(0x383c42))
-                        .rounded(px(22.))
+                        .border_color(rgb(0x3f454c))
+                        .rounded(px(12.))
+                        .shadow_lg()
                         .py_1()
                         .flex()
                         .flex_col()
@@ -365,29 +386,40 @@ impl Render for AppView {
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
                         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                        .child(menu_label("Host"))
-                        .child(menu_row(cx, "Host output", "menu-output", |this, _, cx| {
-                            this.next_audio_output(cx)
-                        }))
+                        .child(menu_value_row(
+                            cx,
+                            "Host output",
+                            output_label,
+                            "menu-output",
+                            |this, _, cx| this.next_audio_output(cx),
+                        ))
                         .child(menu_row(
                             cx,
                             "Paste to host",
                             "menu-paste",
                             |this, _, cx| this.paste_host(cx),
                         ))
-                        .child(menu_row(cx, "Display", "menu-display", |this, _, cx| {
-                            this.next_display(cx)
-                        }))
-                        .child(menu_label("Stream"))
-                        .child(menu_row(cx, "Preset", "menu-preset", |this, _, cx| {
-                            this.next_preset(cx)
-                        }))
+                        .child(menu_value_row(
+                            cx,
+                            "Display",
+                            display_label,
+                            "menu-display",
+                            |this, _, cx| this.next_display(cx),
+                        ))
+                        .child(menu_separator())
+                        .child(menu_value_row(
+                            cx,
+                            "Preset",
+                            preset_label.to_string(),
+                            "menu-preset",
+                            |this, _, cx| this.next_preset(cx),
+                        ))
                         .child(menu_row(
                             cx,
                             if self.store.show_stats {
-                                "Hide stats"
+                                "✓ Stats"
                             } else {
-                                "Show stats"
+                                "  Stats"
                             },
                             "menu-stats",
                             |this, _, cx| {
@@ -396,11 +428,12 @@ impl Render for AppView {
                                 cx.notify()
                             },
                         ))
+                        .child(menu_separator())
                         .child(menu_row(cx, "Fullscreen", "menu-fullscreen", |_, w, cx| {
                             w.toggle_fullscreen();
                             cx.notify()
                         }))
-                        .child(menu_row(
+                        .child(menu_danger_row(
                             cx,
                             "Disconnect",
                             "menu-disconnect",
@@ -1073,6 +1106,9 @@ fn menu_label(t: &str) -> impl IntoElement {
         .text_color(rgb(0x8f969e))
         .child(t.to_string())
 }
+fn menu_separator() -> impl IntoElement {
+    div().h(px(1.)).mx_3().my_1().bg(rgb(0x41464d))
+}
 fn menu_row(
     cx: &Context<AppView>,
     t: &str,
@@ -1082,15 +1118,59 @@ fn menu_row(
     div()
         .id(SharedString::from(id.to_string()))
         .w_full()
-        .h(px(40.))
-        .px_3()
+        .h(px(30.))
+        .mx_1()
+        .px_4()
+        .rounded_md()
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
-        .hover(|d| d.bg(rgb(0x2e3237)))
+        .hover(|d| d.bg(rgb(0x57adff)))
         .text_sm()
         .child(t.to_string())
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.controls_touched = Instant::now();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.more_open = false;
+                this.controls_touched = Instant::now();
+                f(this, w, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
+fn menu_value_row(
+    cx: &Context<AppView>,
+    label: &str,
+    value: String,
+    id: &str,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .h(px(30.))
+        .mx_1()
+        .px_4()
+        .rounded_md()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .hover(|d| d.bg(rgb(0x57adff)))
+        .text_sm()
+        .child(label.to_string())
+        .child(div().text_xs().text_color(rgb(0x9aa1a9)).child(value))
         .on_mouse_move(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.controls_touched = Instant::now();
@@ -1120,12 +1200,14 @@ fn menu_danger_row(
     div()
         .id(SharedString::from(id.to_string()))
         .w_full()
-        .h(px(40.))
+        .h(px(28.))
+        .mx_1()
         .px_3()
+        .rounded_md()
         .cursor_pointer()
         .flex()
         .items_center()
-        .hover(|d| d.bg(rgb(0x2e3237)))
+        .hover(|d| d.bg(rgb(0x57adff)))
         .text_sm()
         .text_color(rgb(0xff6b62))
         .child(t.to_string())
@@ -1343,6 +1425,11 @@ impl AppView {
         }
     }
     fn key(&mut self, e: &KeyDownEvent, down: bool, cx: &mut Context<Self>) {
+        if self.more_open && e.keystroke.key == "escape" {
+            self.more_open = false;
+            cx.notify();
+            return;
+        }
         if self.session.is_none() {
             if self.editing {
                 if e.keystroke.key == "enter" {
