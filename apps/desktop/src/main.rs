@@ -1,6 +1,9 @@
 mod audio;
+mod controller_hub;
+mod controllers_view;
 #[cfg(target_os = "macos")]
 mod decoder;
+mod dualsense;
 mod gamepad;
 mod protocol;
 mod session;
@@ -54,6 +57,8 @@ struct AppView {
     more_open: bool,
     show_logs: bool,
     logs: Vec<String>,
+    show_controllers: bool,
+    controllers: controllers_view::ControllersUi,
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -517,6 +522,8 @@ impl Render for AppView {
                 )
             }
             root.child(area)
+        } else if self.show_controllers {
+            root.child(controllers_view::render_controllers_view(self, cx))
         } else {
             let accent = rgb(0x57adff);
             let glass = rgb(0x24262a);
@@ -833,39 +840,83 @@ impl Render for AppView {
                             .border_1()
                             .border_color(glass_border)
                             .rounded(px(22.))
-                            .h(px(56.))
-                            .px_3()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .child(
                                 div()
+                                    .h(px(56.))
+                                    .px_3()
+                                    .border_b_1()
+                                    .border_color(rgb(0x22262b))
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("Local sharing"),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("Local sharing"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(secondary)
+                                                    .child(self.agent_status.clone()),
+                                            ),
                                     )
+                                    .child(action_button(
+                                        cx,
+                                        if self.agent_child.is_some() {
+                                            "Stop"
+                                        } else {
+                                            "Start"
+                                        },
+                                        "agent",
+                                        |this, _, cx| this.toggle_agent(cx),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h(px(56.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(secondary)
-                                            .child(self.agent_status.clone()),
-                                    ),
-                            )
-                            .child(action_button(
-                                cx,
-                                if self.agent_child.is_some() {
-                                    "Stop"
-                                } else {
-                                    "Start"
-                                },
-                                "agent",
-                                |this, _, cx| this.toggle_agent(cx),
-                            )),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("Controllers"),
+                                            )
+                                            .child(
+                                                div().text_xs().text_color(secondary).child(
+                                                    "Test inputs, DualSense triggers & lights",
+                                                ),
+                                            ),
+                                    )
+                                    .child(action_button(
+                                        cx,
+                                        "Open",
+                                        "open-controllers",
+                                        |this, _, cx| {
+                                            this.show_controllers = true;
+                                            this.show_logs = false;
+                                            this.editing = false;
+                                            this.controllers.open();
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
                     ),
             );
             c = c.child(
@@ -1279,6 +1330,8 @@ impl AppView {
             return;
         };
         self.host_key = ep.key();
+        self.show_controllers = false;
+        self.controllers.close();
         self.store.remember(&self.address);
         self.connecting = true;
         self.status = "Connecting".into();
@@ -1431,6 +1484,15 @@ impl AppView {
             return;
         }
         if self.session.is_none() {
+            if self.show_controllers {
+                if e.keystroke.key == "escape" {
+                    self.show_controllers = false;
+                    self.controllers.close();
+                    self.editing = true;
+                    cx.notify();
+                }
+                return;
+            }
             if self.editing {
                 if e.keystroke.key == "enter" {
                     self.start(cx);
@@ -1629,6 +1691,7 @@ impl AppView {
 }
 impl Drop for AppView {
     fn drop(&mut self) {
+        self.controllers.close();
         if let Some(mut child) = self.agent_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1720,6 +1783,8 @@ fn main() {
                         more_open: false,
                         show_logs: false,
                         logs: vec![],
+                        show_controllers: false,
+                        controllers: controllers_view::ControllersUi::default(),
                     })
                 },
             )

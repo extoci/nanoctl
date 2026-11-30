@@ -1,0 +1,665 @@
+//! Background controller hub combining direct Sony HID (DualSense, DualSense Edge,
+//! DualShock 4) with `gilrs` for all other connected gamepads.
+
+use crate::dualsense::{
+    ButtonState, DualSenseOutput, ImuState, LightbarBrightness, MuteLedMode, SONY_VID,
+    SonyCalibration, SonyModel, TouchPoint, Transport, TriggerEffect, decode_sony_input,
+    encode_ds4_output, encode_dualsense_output, parse_sony_calibration,
+};
+use gilrs::{Axis, Button, Gamepad, Gilrs};
+use hidapi::{HidApi, HidDevice};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerKind {
+    DualSense,
+    DualSenseEdge,
+    DualShock4,
+    Generic,
+}
+
+impl ControllerKind {
+    pub fn from_sony(model: SonyModel) -> Self {
+        match model {
+            SonyModel::DualSense => Self::DualSense,
+            SonyModel::DualSenseEdge => Self::DualSenseEdge,
+            SonyModel::DualShock4 => Self::DualShock4,
+        }
+    }
+
+    pub fn is_playstation(self) -> bool {
+        !matches!(self, Self::Generic)
+    }
+
+    pub fn is_dualsense(self) -> bool {
+        matches!(self, Self::DualSense | Self::DualSenseEdge)
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::DualSense => "DualSense",
+            Self::DualSenseEdge => "DualSense Edge",
+            Self::DualShock4 => "DualShock 4",
+            Self::Generic => "Gamepad",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ControllerState {
+    pub id: String,
+    pub name: String,
+    pub kind: ControllerKind,
+    pub transport: Option<Transport>,
+    pub has_hid_output: bool,
+    pub has_adaptive_triggers: bool,
+    pub has_touchpad: bool,
+    pub has_imu: bool,
+    pub buttons: ButtonState,
+    pub left_stick: [f32; 2],
+    pub right_stick: [f32; 2],
+    pub l2_analog: u8,
+    pub r2_analog: u8,
+    pub touches: [TouchPoint; 2],
+    pub imu: ImuState,
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+    pub poll_hz: u32,
+    pub output: DualSenseOutput,
+    pub rainbow: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ControllerSnapshot {
+    pub controllers: Vec<ControllerState>,
+    pub hid_available: bool,
+    pub hid_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ControllerCommand {
+    SetOutput {
+        id: String,
+        output: DualSenseOutput,
+    },
+    PulseRumble {
+        id: String,
+        left: u8,
+        right: u8,
+        duration_ms: u64,
+    },
+    SetRainbow {
+        id: String,
+        enabled: bool,
+    },
+    ResetOutputs {
+        id: String,
+    },
+    Rescan,
+    Shutdown,
+}
+
+struct OpenSonyHid {
+    model: SonyModel,
+    device: HidDevice,
+    transport: Transport,
+    calibration: Option<SonyCalibration>,
+    state: ControllerState,
+    sequence: u8,
+    bt_fade_cleared: bool,
+    rumble_until: Option<Instant>,
+    reports_in_window: u32,
+    window_start: Instant,
+    rainbow_phase: f32,
+    last_rainbow_write: Instant,
+}
+
+impl OpenSonyHid {
+    fn write_output(&mut self) {
+        let report = if self.model.is_dualsense() {
+            let clear_fade = self.transport == Transport::Bluetooth && !self.bt_fade_cleared;
+            let bytes = encode_dualsense_output(
+                self.transport,
+                &self.state.output,
+                self.sequence,
+                clear_fade,
+            );
+            self.sequence = self.sequence.wrapping_add(1);
+            if clear_fade {
+                self.bt_fade_cleared = true;
+            }
+            bytes
+        } else {
+            encode_ds4_output(self.transport, &self.state.output)
+        };
+        match self.device.write(&report) {
+            Ok(_) => self.state.last_error = None,
+            Err(err) => self.state.last_error = Some(err.to_string()),
+        }
+    }
+
+    fn reset_and_flush(&mut self) {
+        self.state.rainbow = false;
+        self.rumble_until = None;
+        self.state.output = DualSenseOutput::default();
+        self.write_output();
+    }
+
+    fn stop_actuators_on_close(&mut self) {
+        self.state.output.rumble_left = 0;
+        self.state.output.rumble_right = 0;
+        self.state.output.left_trigger = TriggerEffect::Off;
+        self.state.output.right_trigger = TriggerEffect::Off;
+        self.write_output();
+    }
+}
+
+pub struct ControllerHub {
+    snapshot: Arc<Mutex<ControllerSnapshot>>,
+    cmd_tx: async_channel::Sender<ControllerCommand>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ControllerHub {
+    pub fn start() -> Self {
+        let snapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let snap_clone = Arc::clone(&snapshot);
+        let worker = thread::Builder::new()
+            .name("nanoctl-controller-hub".into())
+            .spawn(move || run_worker(snap_clone, cmd_rx))
+            .ok();
+        Self {
+            snapshot,
+            cmd_tx,
+            worker,
+        }
+    }
+
+    pub fn snapshot(&self) -> ControllerSnapshot {
+        self.snapshot
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn send(&self, cmd: ControllerCommand) {
+        let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.try_send(ControllerCommand::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ControllerHub {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_worker(
+    snapshot: Arc<Mutex<ControllerSnapshot>>,
+    cmd_rx: async_channel::Receiver<ControllerCommand>,
+) {
+    let mut hid_api = HidApi::new().ok();
+    let mut hid_error = if hid_api.is_none() {
+        Some("HID API unavailable".to_string())
+    } else {
+        None
+    };
+    let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
+    let mut gilrs = Gilrs::new().ok();
+    let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut buf = [0u8; 128];
+
+    loop {
+        // 1. Drain commands
+        let mut should_rescan = false;
+        let mut should_shutdown = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ControllerCommand::SetOutput { id, output } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.state.output = output;
+                        dev.rumble_until = None;
+                        dev.write_output();
+                    }
+                }
+                ControllerCommand::PulseRumble {
+                    id,
+                    left,
+                    right,
+                    duration_ms,
+                } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.state.output.rumble_left = left;
+                        dev.state.output.rumble_right = right;
+                        dev.rumble_until =
+                            Some(Instant::now() + Duration::from_millis(duration_ms.max(50)));
+                        dev.write_output();
+                    }
+                }
+                ControllerCommand::SetRainbow { id, enabled } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.state.rainbow = enabled;
+                        if !enabled {
+                            dev.write_output();
+                        }
+                    }
+                }
+                ControllerCommand::ResetOutputs { id } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.reset_and_flush();
+                    }
+                }
+                ControllerCommand::Rescan => {
+                    should_rescan = true;
+                }
+                ControllerCommand::Shutdown => {
+                    should_shutdown = true;
+                    break;
+                }
+            }
+        }
+        if should_shutdown {
+            for dev in sony_devices.values_mut() {
+                dev.stop_actuators_on_close();
+            }
+            break;
+        }
+
+        // 2. Periodically scan for new Sony HID devices
+        if should_rescan || last_scan.elapsed() >= Duration::from_secs(2) {
+            last_scan = Instant::now();
+            if hid_api.is_none() {
+                hid_api = HidApi::new().ok();
+            }
+            if let Some(api) = hid_api.as_mut() {
+                if let Err(err) = api.refresh_devices() {
+                    hid_error = Some(err.to_string());
+                } else {
+                    hid_error = None;
+                    let mut present_ids = Vec::new();
+                    for info in api.device_list() {
+                        if info.vendor_id() != SONY_VID {
+                            continue;
+                        }
+                        let Some(model) = SonyModel::from_product_id(info.product_id()) else {
+                            continue;
+                        };
+                        let path = info.path().to_string_lossy().into_owned();
+                        let id = format!("hid:{path}");
+                        present_ids.push(id.clone());
+                        if sony_devices.contains_key(&id) {
+                            continue;
+                        }
+                        if let Ok(device) = info.open_device(api) {
+                            let _ = device.set_blocking_mode(false);
+                            // Request calibration feature report (0x05 on DualSense / BT DS4).
+                            // On Bluetooth DualSense this also enables full 0x31 input reports.
+                            let mut cal_buf = [0u8; 64];
+                            cal_buf[0] = 0x05;
+                            let calibration =
+                                device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
+                                    parse_sony_calibration(&cal_buf[..n], model, false).or_else(
+                                        || parse_sony_calibration(&cal_buf[..n], model, true),
+                                    )
+                                });
+                            let product_name = info
+                                .product_string()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| model.display_name())
+                                .to_string();
+                            let output = DualSenseOutput::default();
+                            let state = ControllerState {
+                                id: id.clone(),
+                                name: product_name.clone(),
+                                kind: ControllerKind::from_sony(model),
+                                transport: Some(Transport::Usb),
+                                has_hid_output: true,
+                                has_adaptive_triggers: model.is_dualsense(),
+                                has_touchpad: true,
+                                has_imu: true,
+                                buttons: ButtonState::default(),
+                                left_stick: [0.0, 0.0],
+                                right_stick: [0.0, 0.0],
+                                l2_analog: 0,
+                                r2_analog: 0,
+                                touches: [TouchPoint::default(); 2],
+                                imu: ImuState::default(),
+                                battery_percent: None,
+                                charging: false,
+                                poll_hz: 0,
+                                output,
+                                rainbow: false,
+                                last_error: None,
+                            };
+                            sony_devices.insert(
+                                id,
+                                OpenSonyHid {
+                                    model,
+                                    device,
+                                    transport: Transport::Usb,
+                                    calibration,
+                                    state,
+                                    sequence: 0,
+                                    bt_fade_cleared: false,
+                                    rumble_until: None,
+                                    reports_in_window: 0,
+                                    window_start: Instant::now(),
+                                    rainbow_phase: 0.0,
+                                    last_rainbow_write: Instant::now(),
+                                },
+                            );
+                        }
+                    }
+                    sony_devices.retain(|k, _| present_ids.contains(k));
+                }
+            }
+        }
+
+        // 3. Poll open Sony HID devices (drain queued reports to stay low-latency)
+        let now = Instant::now();
+        let mut dead_ids = Vec::new();
+        for (id, dev) in sony_devices.iter_mut() {
+            let mut latest: Option<Vec<u8>> = None;
+            for _ in 0..16 {
+                match dev.device.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        dev.reports_in_window = dev.reports_in_window.saturating_add(1);
+                        latest = Some(buf[..n].to_vec());
+                    }
+                    Err(_) => {
+                        dead_ids.push(id.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(report) = latest {
+                if let Some(parsed) =
+                    decode_sony_input(&report, dev.model, dev.calibration.as_ref())
+                {
+                    dev.transport = parsed.transport;
+                    dev.state.transport = Some(parsed.transport);
+                    dev.state.buttons = parsed.buttons;
+                    dev.state.left_stick = parsed.left_stick;
+                    dev.state.right_stick = parsed.right_stick;
+                    dev.state.l2_analog = parsed.l2_analog;
+                    dev.state.r2_analog = parsed.r2_analog;
+                    dev.state.touches = parsed.touches;
+                    dev.state.imu = parsed.imu;
+                    if parsed.battery_percent.is_some() {
+                        dev.state.battery_percent = parsed.battery_percent;
+                    }
+                    dev.state.charging = parsed.charging;
+                }
+            }
+            let elapsed = now.duration_since(dev.window_start);
+            if elapsed >= Duration::from_millis(500) {
+                let secs = elapsed.as_secs_f32().max(0.001);
+                dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
+                dev.reports_in_window = 0;
+                dev.window_start = now;
+            }
+            if let Some(until) = dev.rumble_until {
+                if now >= until {
+                    dev.rumble_until = None;
+                    dev.state.output.rumble_left = 0;
+                    dev.state.output.rumble_right = 0;
+                    dev.write_output();
+                }
+            }
+            if dev.state.rainbow
+                && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
+            {
+                dev.last_rainbow_write = now;
+                dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
+                dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
+                dev.write_output();
+            }
+        }
+        for id in dead_ids {
+            sony_devices.remove(&id);
+        }
+
+        // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices)
+        let mut controllers: Vec<ControllerState> =
+            sony_devices.values().map(|d| d.state.clone()).collect();
+        controllers.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let has_sony_hid = !sony_devices.is_empty();
+        if let Some(g) = gilrs.as_mut() {
+            while g.next_event().is_some() {}
+            for (gid, pad) in g.gamepads() {
+                if !pad.is_connected() {
+                    continue;
+                }
+                if has_sony_hid && is_sony_gilrs_pad(&pad) {
+                    continue;
+                }
+                controllers.push(gilrs_to_state(gid, &pad));
+            }
+        }
+
+        if let Ok(mut guard) = snapshot.lock() {
+            guard.controllers = controllers;
+            guard.hid_available = hid_api.is_some();
+            guard.hid_error = hid_error.clone();
+        }
+
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn is_sony_gilrs_pad(pad: &Gamepad<'_>) -> bool {
+    if pad.vendor_id() == Some(SONY_VID) {
+        return true;
+    }
+    let name = pad.name().to_lowercase();
+    name.contains("dualsense") || name.contains("dualshock") || name.contains("wireless controller")
+}
+
+fn gilrs_trigger(pad: &Gamepad<'_>, btn: Button) -> u8 {
+    pad.button_data(btn)
+        .map(|d| (d.value().clamp(0.0, 1.0) * 255.0).round() as u8)
+        .unwrap_or(0)
+}
+
+fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
+    let kind = match pad.product_id() {
+        Some(pid) if pad.vendor_id() == Some(SONY_VID) => SonyModel::from_product_id(pid)
+            .map(ControllerKind::from_sony)
+            .unwrap_or(ControllerKind::Generic),
+        _ => ControllerKind::Generic,
+    };
+    let (battery_percent, charging) = match pad.power_info() {
+        gilrs::PowerInfo::Discharging(pct) => (Some(pct), false),
+        gilrs::PowerInfo::Charging(pct) => (Some(pct), true),
+        gilrs::PowerInfo::Charged => (Some(100), true),
+        gilrs::PowerInfo::Wired => (Some(100), true),
+        gilrs::PowerInfo::Unknown => (None, false),
+    };
+    let l2_analog = gilrs_trigger(pad, Button::LeftTrigger2);
+    let r2_analog = gilrs_trigger(pad, Button::RightTrigger2);
+    ControllerState {
+        id: format!("gilrs:{id:?}"),
+        name: pad.name().to_string(),
+        kind,
+        transport: None,
+        has_hid_output: false,
+        has_adaptive_triggers: false,
+        has_touchpad: false,
+        has_imu: false,
+        buttons: ButtonState {
+            cross: pad.is_pressed(Button::South),
+            circle: pad.is_pressed(Button::East),
+            square: pad.is_pressed(Button::West),
+            triangle: pad.is_pressed(Button::North),
+            dpad_up: pad.is_pressed(Button::DPadUp),
+            dpad_down: pad.is_pressed(Button::DPadDown),
+            dpad_left: pad.is_pressed(Button::DPadLeft),
+            dpad_right: pad.is_pressed(Button::DPadRight),
+            l1: pad.is_pressed(Button::LeftTrigger),
+            r1: pad.is_pressed(Button::RightTrigger),
+            l2: pad.is_pressed(Button::LeftTrigger2) || l2_analog > 20,
+            r2: pad.is_pressed(Button::RightTrigger2) || r2_analog > 20,
+            l3: pad.is_pressed(Button::LeftThumb),
+            r3: pad.is_pressed(Button::RightThumb),
+            create: pad.is_pressed(Button::Select),
+            options: pad.is_pressed(Button::Start),
+            ps: pad.is_pressed(Button::Mode),
+            touchpad: false,
+            mute: false,
+        },
+        left_stick: [
+            pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+            pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+        ],
+        right_stick: [
+            pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
+            pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
+        ],
+        l2_analog,
+        r2_analog,
+        touches: [TouchPoint::default(); 2],
+        imu: ImuState::default(),
+        battery_percent,
+        charging,
+        poll_hz: 125,
+        output: DualSenseOutput {
+            rumble_left: 0,
+            rumble_right: 0,
+            lightbar_rgb: [0x00, 0x66, 0xff],
+            lightbar_brightness: LightbarBrightness::High,
+            player_leds: 0x04,
+            mute_led: MuteLedMode::Off,
+            left_trigger: TriggerEffect::Off,
+            right_trigger: TriggerEffect::Off,
+        },
+        rainbow: false,
+        last_error: None,
+    }
+}
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h6 % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h6 as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r + m) * 255.0).round() as u8,
+        ((g + m) * 255.0).round() as u8,
+        ((b + m) * 255.0).round() as u8,
+    ]
+}
+
+/// Interactive preview DualSense state used only when the user explicitly toggles
+/// Preview mode (e.g. without a physical DualSense attached).
+pub fn preview_dualsense_state(
+    t: f32,
+    mut output: DualSenseOutput,
+    rainbow: bool,
+) -> ControllerState {
+    if rainbow {
+        output.lightbar_rgb = hsv_to_rgb((t * 0.25) % 1.0, 1.0, 1.0);
+    }
+    let lx = (t * 1.3).cos() * 0.72;
+    let ly = (t * 1.3).sin() * 0.72;
+    let rx = (t * 0.9 + 1.2).sin() * 0.65;
+    let ry = (t * 1.7).cos() * 0.55;
+    let l2 = (((t * 1.1).sin() * 0.5 + 0.5) * 255.0).round() as u8;
+    let r2 = (((t * 1.4 + 1.8).sin() * 0.5 + 0.5) * 255.0).round() as u8;
+    let phase = (t * 1.5) as usize % 8;
+    let tx0 = (((t * 0.8).sin() * 0.35 + 0.38) * 1919.0).round() as u16;
+    let ty0 = (((t * 1.1).cos() * 0.32 + 0.50) * 1079.0).round() as u16;
+    let tx1 = (((t * 0.65 + 2.0).cos() * 0.25 + 0.68) * 1919.0).round() as u16;
+    let ty1 = (((t * 0.95 + 1.0).sin() * 0.28 + 0.52) * 1079.0).round() as u16;
+    ControllerState {
+        id: "preview:dualsense".into(),
+        name: "DualSense Wireless Controller (Preview)".into(),
+        kind: ControllerKind::DualSense,
+        transport: Some(Transport::Usb),
+        has_hid_output: true,
+        has_adaptive_triggers: true,
+        has_touchpad: true,
+        has_imu: true,
+        buttons: ButtonState {
+            cross: phase == 0,
+            circle: phase == 1,
+            triangle: phase == 2,
+            square: phase == 3,
+            dpad_up: phase == 4,
+            dpad_right: phase == 5,
+            dpad_down: phase == 6,
+            dpad_left: phase == 7,
+            l1: l2 > 210,
+            r1: r2 > 210,
+            l2: l2 > 30,
+            r2: r2 > 30,
+            l3: false,
+            r3: false,
+            create: false,
+            options: false,
+            ps: false,
+            touchpad: phase == 2,
+            mute: output.mute_led != MuteLedMode::Off,
+        },
+        left_stick: [lx, ly],
+        right_stick: [rx, ry],
+        l2_analog: l2,
+        r2_analog: r2,
+        touches: [
+            TouchPoint {
+                id: 1,
+                active: true,
+                x: tx0,
+                y: ty0,
+                max_x: 1919,
+                max_y: 1079,
+            },
+            TouchPoint {
+                id: 2,
+                active: (t * 0.7).sin() > -0.2,
+                x: tx1,
+                y: ty1,
+                max_x: 1919,
+                max_y: 1079,
+            },
+        ],
+        imu: ImuState {
+            gyro: [
+                (t * 1.6).sin() * 1.8,
+                (t * 1.1).cos() * 1.4,
+                (t * 0.9).sin() * 1.1,
+            ],
+            accel: [
+                (t * 0.7).sin() * 0.35,
+                0.96 + (t * 1.2).cos() * 0.08,
+                (t * 0.85).cos() * 0.28,
+            ],
+        },
+        battery_percent: Some(85),
+        charging: true,
+        poll_hz: 250,
+        output,
+        rainbow,
+        last_error: None,
+    }
+}
