@@ -1017,6 +1017,7 @@ export function attachDataChannelVideo(
   // history as the missing-frame scan so expired complete frames stay received.
   const completedSequences = new Set<number>();
   const missingSequences = new Set<number>();
+  let lossScanSeq: number | null = null;
   const rememberSequence = (history: Set<number>, seq: number) => {
     if (history.has(seq)) return false;
     history.add(seq);
@@ -1036,20 +1037,23 @@ export function attachDataChannelVideo(
   // Otherwise one lost frame is amplified into a ~100% loss report while the
   // viewer waits for a keyframe, which keeps the host pinned at the bitrate
   // floor long after the actual network recovers.
-  const countMissingVideoFrames = () => {
-    if (expectedSeq === null || newestSeq === null) return;
-    const distance = (newestSeq - expectedSeq) | 0;
+  const countMissingVideoFrames = (before: number) => {
+    if (expectedSeq === null) return;
+    // Loss reporting advances independently of the decoder during keyframe repair.
+    const start =
+      lossScanSeq !== null && ((lossScanSeq - expectedSeq) | 0) > 0 ? lossScanSeq : expectedSeq;
+    const distance = (before - start) | 0;
     if (distance <= 0) return;
-    let seq = expectedSeq;
     // The window constants keep real reorder within tens of frames. The bound
     // only prevents a malformed sequence jump from making this loop unbounded.
-    for (let i = 0; i < distance && i < 256; i += 1) {
+    let seq = (before - Math.min(distance, 256)) >>> 0;
+    while (seq !== before) {
       if (!pending.has(seq)) countMissingVideoFrame(seq);
       seq = (seq + 1) >>> 0;
     }
+    lossScanSeq = before;
   };
   const noteReferenceChainLoss = () => {
-    countMissingVideoFrames();
     waitingForKey = true;
     dbg.waitingForKey = true;
     dbg.gaps = (dbg.gaps as number) + 1;
@@ -1061,6 +1065,8 @@ export function attachDataChannelVideo(
     const now = Date.now();
     let expired = false;
     for (const [seq, entry] of pending) {
+      if (entry.isKey && waitingForKey && now - entry.firstSeen < DC_KEYFRAME_REORDER_AGE_MS)
+        continue;
       // Partial fragments older than expectedSeq were already superseded by a
       // newer keyframe. Drop them silently so stale pre-recovery partials never
       // trigger a spurious reference-chain loss after recovery succeeds.
@@ -1080,6 +1086,7 @@ export function attachDataChannelVideo(
         // Count even the final incomplete AU before idle, when no newer
         // sequence exists for the hole scan. Sequence history prevents recounts.
         countMissingVideoFrame(seq);
+        countMissingVideoFrames(seq);
         expired = true;
       }
     }
@@ -1090,6 +1097,7 @@ export function attachDataChannelVideo(
       }
       if (now - entry.firstSeen >= DC_REORDER_AGE_MS) {
         reordered.delete(seq);
+        countMissingVideoFrames(seq);
         expired = true;
       }
     }
@@ -1189,8 +1197,9 @@ export function attachDataChannelVideo(
         if (data.length !== offset) return;
         if (expectedSeq === null) return;
         const heartbeatDiff = (seq - expectedSeq) | 0;
-        if (heartbeatDiff > 0 && !waitingForKey) {
-          noteReferenceChainLoss();
+        if (heartbeatDiff > 0) {
+          countMissingVideoFrames(seq);
+          if (!waitingForKey) noteReferenceChainLoss();
         }
         return;
       }
@@ -1198,11 +1207,11 @@ export function attachDataChannelVideo(
       expireReorderState();
       // SCTP duplicates may arrive after decode-buffer expiry. Do not let a
       // duplicate fragment recreate an incomplete frame and false loss event.
-      if (completedSequences.has(seq) || (!isKey && missingSequences.has(seq))) return;
+      if (completedSequences.has(seq)) return;
       // Drop fragments of already-delivered or superseded frames before
       // creating pending reassembly entries; otherwise reordered trailing
       // chunks from before an IDR linger in `pending` and fire a false gap.
-      if (expectedSeq !== null && ((seq - expectedSeq) | 0) < 0) {
+      if (!(isKey && waitingForKey) && expectedSeq !== null && ((seq - expectedSeq) | 0) < 0) {
         dbg.late = ((dbg.late as number) || 0) + 1;
         return;
       }
@@ -1243,23 +1252,28 @@ export function attachDataChannelVideo(
       if (expectedSeq === null) {
         expectedSeq = seq;
       }
-      const diff = (seq - expectedSeq) | 0;
+      let diff = (seq - expectedSeq) | 0;
+      if (diff < 0 && isKey && waitingForKey) {
+        expectedSeq = seq;
+        diff = 0;
+      }
       // Loss feedback needs a network-arrival denominator, not a decode
       // denominator. Complete access units still count as received while the
       // decoder waits for an IDR; only late duplicates are excluded.
-      if (diff >= 0 && rememberSequence(completedSequences, seq)) {
+      if (diff >= 0 && rememberSequence(completedSequences, seq) && !missingSequences.has(seq)) {
         dcReceived += 1;
       }
       if (diff < 0) {
         dbg.late = ((dbg.late as number) || 0) + 1;
         return; // Already delivered (or already declared lost).
       }
-      let deliverNow = diff === 0;
+      let deliverNow = diff === 0 && (isKey || !waitingForKey);
       if (diff > 0 && isKey) {
         // An IDR does not reference any missing predecessor, so it always
         // jumps the reorder window. Older reordered deltas and partial
         // fragments are both undecodable and temporally stale once this newer
         // keyframe exists.
+        countMissingVideoFrames(seq);
         deliverNow = true;
         for (const buffered of reordered.keys()) {
           if (((buffered - seq) | 0) < 0) reordered.delete(buffered);
@@ -1278,7 +1292,7 @@ export function attachDataChannelVideo(
             pending.delete(buffered);
           }
         }
-      } else if (diff > 0) {
+      } else if (diff > 0 || (waitingForKey && !isKey)) {
         // Unordered delivery reorders constantly; hold ahead-of-order frames
         // in a small reorder window instead of declaring a gap. Deltas are
         // worth holding even while waiting for a key: the IDR rides a separate
@@ -1290,14 +1304,12 @@ export function attachDataChannelVideo(
         if (reordered.size > DC_REORDER_WINDOW && !waitingForKey) {
           // Nothing can drain while the missing sequence is absent, so asking
           // here rather than in deliver() is what bounds recovery time.
+          if (newestSeq !== null) countMissingVideoFrames(newestSeq);
           noteReferenceChainLoss();
         }
       }
       // Drain the reorder window in sequence.
       const deliver = (s: number, a: Uint8Array, k: boolean) => {
-        if (expectedSeq !== null && ((s - expectedSeq) | 0) > 0 && !waitingForKey) {
-          countMissingVideoFrames();
-        }
         expectedSeq = (s + 1) >>> 0;
         if (waitingForKey) {
           if (!k) {
@@ -1318,7 +1330,7 @@ export function attachDataChannelVideo(
       if (deliverNow) {
         deliver(seq, au, isKey);
       }
-      while (expectedSeq !== null && reordered.has(expectedSeq)) {
+      while (!waitingForKey && expectedSeq !== null && reordered.has(expectedSeq)) {
         const e = reordered.get(expectedSeq)!;
         reordered.delete(expectedSeq);
         deliver(expectedSeq, e.au, e.isKey);
@@ -1343,13 +1355,7 @@ export function attachDataChannelVideo(
   const watchdog = window.setTimeout(() => {
     if (sink.stats().decoded > 0) return;
     dbg.watchdog = 1;
-    try {
-      channel.close();
-    } catch {}
-    try {
-      idrChannel?.close();
-    } catch {}
-    sink.teardown(true);
+    onClosed();
   }, 4000);
   let closed = false;
   const onClosed = () => {
@@ -1360,14 +1366,18 @@ export function attachDataChannelVideo(
     window.clearInterval(keyframeRetry);
     window.clearInterval(reorderExpiry);
     window.clearInterval(diagnosticsRollup);
+    for (const lane of [channel, idrChannel]) {
+      if (!lane || lane.readyState === "closing" || lane.readyState === "closed") continue;
+      try {
+        lane.close();
+      } catch {}
+    }
     sink.teardown(true);
   };
   channel.onclose = onClosed;
   if (idrChannel) idrChannel.onclose = onClosed;
-  let fallbackRequested = false;
   const fallbackToRtp = () => {
-    if (fallbackRequested || recoveryStopped) return;
-    fallbackRequested = true;
+    if (recoveryStopped) return;
     dbg.rtpFallback = 1;
     diagEvent("client.video.directFallback", {
       decoded: sink.stats().decoded,
@@ -1375,12 +1385,6 @@ export function attachDataChannelVideo(
       keyframes: dbg.keys ?? 0,
       packetsLost: dcLostTotal,
     });
-    try {
-      channel.close();
-    } catch {}
-    try {
-      idrChannel?.close();
-    } catch {}
     onClosed();
   };
   return {

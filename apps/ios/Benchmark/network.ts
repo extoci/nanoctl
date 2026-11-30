@@ -76,8 +76,9 @@ const selected = only ? [only] : Object.keys(scenarios);
 for (const name of selected) if (!scenarios[name]) throw new Error(`Unknown scenario ${name}`);
 
 type Report = {
+  startedAt: number;
   renders: number[];
-  renderedFrames: { at: number; width: number; height: number }[];
+  renderedFrames: { at: number; width: number; height: number; transport: string }[];
   states: { at: number; state: string }[];
   samples: {
     at: number;
@@ -314,10 +315,17 @@ try {
       } else {
         await Bun.sleep(scenario.durationMs);
       }
+      const measurementEndedAt = Date.now() / 1000;
       const report = await wait(
         async () => {
-          if (await Bun.file(reportPath).exists())
-            return Bun.file(reportPath).json() as Promise<Report>;
+          if (await Bun.file(reportPath).exists()) {
+            const report = (await Bun.file(reportPath).json()) as Report;
+            // The probe saves once per second. Wait for a sample after the
+            // measurement ends so unsaved final frames do not look like a stall.
+            const lastSampleAt = report.samples.at(-1)?.at;
+            if (lastSampleAt !== undefined && report.startedAt + lastSampleAt >= measurementEndedAt)
+              return report;
+          }
         },
         10,
         `${name} network probe`,
@@ -352,13 +360,23 @@ try {
       const firstLiveAt = report.states.find((state) => state.state.startsWith("Live"))?.at;
       const lastLiveAt = report.states.findLast((state) => state.state.startsWith("Live"))?.at;
       const connectMs = firstLiveAt === undefined ? undefined : (firstLiveAt - connectingAt) * 1000;
-      const analysisStart = Math.max(3, (lastLiveAt ?? 0) + 1);
-      const renders = report.renders.filter((at) => at >= analysisStart);
-      const elapsed = Math.max(1, scenario.durationMs / 1000 - analysisStart);
+      // Keep fallback stalls in the measured interval. Only an explicit service
+      // restart gets a new measurement window after reconnection.
+      const analysisStart = Math.max(
+        3,
+        ((scenario.restartAtMs ? lastLiveAt : firstLiveAt) ?? 0) + 1,
+      );
+      const analysisEnd = measurementEndedAt - report.startedAt;
+      const renderedSamples = report.renderedFrames
+        .filter((frame) => frame.at >= analysisStart && frame.at <= analysisEnd)
+        .sort((a, b) => a.at - b.at);
+      const renders = renderedSamples.map((frame) => frame.at);
+      const elapsed = Math.max(1, analysisEnd - analysisStart);
       let maxGapMs = renders.length ? (renders[0] - analysisStart) * 1000 : scenario.durationMs;
       for (let index = 1; index < renders.length; index += 1) {
         maxGapMs = Math.max(maxGapMs, (renders[index] - renders[index - 1]) * 1000);
       }
+      if (renders.length) maxGapMs = Math.max(maxGapMs, (analysisEnd - renders.at(-1)!) * 1000);
       const recoveryMs =
         scenario.restartAtMs && lastLiveAt !== undefined
           ? Math.max(0, lastLiveAt * 1000 - scenario.restartAtMs)
@@ -367,8 +385,13 @@ try {
         0,
         ...report.samples.map((sample) => sample.viewportHeight ?? 0),
       );
-      const renderedSamples = report.renderedFrames.filter((frame) => frame.at >= analysisStart);
       const minRenderedHeight = Math.min(...renderedSamples.map((frame) => frame.height));
+      const rtpRenders = renderedSamples.filter((frame) => frame.transport === "rtp");
+      const directRenders = report.renderedFrames.filter(
+        (frame) => frame.transport === "data-channel",
+      );
+      const rtpRenderSpanMs =
+        rtpRenders.length > 1 ? (rtpRenders.at(-1)!.at - rtpRenders[0]!.at) * 1000 : 0;
       const summary = {
         description: scenario.description,
         impairment: scenario.impairment,
@@ -378,6 +401,8 @@ try {
         renders: renders.length,
         fps: renders.length / elapsed,
         maxGapMs,
+        rtpRenders: rtpRenders.length,
+        rtpRenderSpanMs,
         state: last?.state,
         transport: last?.transport,
         codec: last?.codec,
@@ -408,6 +433,16 @@ try {
       if (maxGapMs > scenario.maxGapMs)
         failures.push(`${name}: max gap ${maxGapMs.toFixed(0)}ms > ${scenario.maxGapMs}ms`);
       if (!last?.inputReady) failures.push(`${name}: input channel is not ready`);
+      if (!last || !Number.isFinite(analysisEnd) || analysisEnd - last.at > 2)
+        failures.push(`${name}: network probe stopped before the measurement ended`);
+      if (name === "clean" && last?.transport !== "data-channel")
+        failures.push(`${name}: clean control did not retain direct video`);
+      if (
+        name === "congested" &&
+        (!directRenders.length || last?.transport !== "rtp" || rtpRenderSpanMs < 1_000)
+      )
+        failures.push(`${name}: no sustained RTP rendering after direct video fallback`);
+      if (elapsed < 5) failures.push(`${name}: less than 5 seconds of measured video`);
       const requiredHeight = scenario.av1Fixture ? 120 : 1080;
       if (!renderedSamples.length || minRenderedHeight < requiredHeight)
         failures.push(

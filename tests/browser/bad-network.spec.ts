@@ -29,6 +29,7 @@ function phaseStats(frames: FrameEvent[], phase: MotionPhase) {
   for (let index = 1; index < inside.length; index += 1) {
     maxGapMs = Math.max(maxGapMs, inside[index].time - inside[index - 1].time);
   }
+  if (inside.length) maxGapMs = Math.max(maxGapMs, phase.end - inside.at(-1)!.time);
   return {
     frames: inside.length,
     fps: inside.length / ((phase.end - phase.start) / 1000),

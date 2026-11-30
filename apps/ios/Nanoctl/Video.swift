@@ -187,6 +187,18 @@ final class VideoView: UIView {
         refresh = (link.targetTimestamp, max(link.duration, 0.001))
         if probe?.vsyncBaseline == true { drawFrame(fromRefresh: true) }
     }
+
+    private func recordNetworkFrame(_ command: MTLCommandBuffer, width: Int, height: Int,
+                                    transport: VideoTransport) {
+        guard let networkProbe else { return }
+        command.addCompletedHandler { [weak networkProbe] command in
+            guard command.status == .completed else { return }
+            let at = CACurrentMediaTime()
+            DispatchQueue.main.async {
+                networkProbe?.recordRender(at: at, width: width, height: height, transport: transport)
+            }
+        }
+    }
     #endif
 
     private func drawFrame(fromRefresh: Bool = false) {
@@ -206,7 +218,8 @@ final class VideoView: UIView {
             #endif
             if let buffer = entry.buffer {
                 #if DEBUG && targetEnvironment(simulator)
-                networkProbe?.recordRender(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+                recordNetworkFrame(command, width: CVPixelBufferGetWidth(buffer),
+                                   height: CVPixelBufferGetHeight(buffer), transport: .dataChannel)
                 #endif
                 let image = CIImage(cvPixelBuffer: buffer)
                 imageSize = image.extent.size
@@ -262,7 +275,7 @@ final class VideoView: UIView {
         #endif
         if let frame = entry.frame, let buffer = pixelBuffer(frame) {
             #if DEBUG && targetEnvironment(simulator)
-            networkProbe?.recordRender(width: Int(frame.width), height: Int(frame.height))
+            recordNetworkFrame(command, width: Int(frame.width), height: Int(frame.height), transport: .rtp)
             #endif
             let image = CIImage(cvPixelBuffer: buffer)
             imageSize = image.extent.size

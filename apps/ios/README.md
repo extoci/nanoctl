@@ -110,8 +110,10 @@ send boundary. It writes `network-probe.json` in the Simulator container and the
 runner scores frame continuity, decode progress, input readiness and final state:
 
 The captured scene combines dense scrolling text and moving panels. The report
-records each rendered frame's dimensions, and the runner checks the full measured
-interval for 1080p height. The small AV1 fixture has its own 120-pixel height check.
+records dimensions and transport after GPU completion. The runner checks the full
+measured interval for 1080p height, including the final gap. The congested case
+must render direct video, then continue to render over RTP for at least one second.
+The small AV1 fixture has its own 120-pixel height check.
 Impairment is applied only to data-channel sends. Once video falls back to RTP,
 that impairment no longer affects video. This harness validates the handoff and
 continued rendering, not RTP performance on an impaired WAN.

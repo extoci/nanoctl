@@ -86,6 +86,7 @@ final class DCVideoReceiver {
     private var completedOrder: [UInt32] = []
     private var missingSequences: Set<UInt32> = []
     private var missingOrder: [UInt32] = []
+    private var lossScanSeq: UInt32?
     private var decodedWidth = 0
     private var decodedHeight = 0
     private var newestSeq: UInt32?
@@ -179,15 +180,18 @@ final class DCVideoReceiver {
     // those dependent frames are not independent evidence of network loss.
     // Count only sequence holes inside the observed window; otherwise one lost
     // frame is amplified into a sustained congestion signal while repair waits.
-    private func countMissingVideoFrames() {
-        guard let expectedSeq, let newestSeq else { return }
-        let distance = Int32(bitPattern: newestSeq &- expectedSeq)
+    private func countMissingVideoFrames(before end: UInt32) {
+        guard let expectedSeq else { return }
+        // Loss reporting advances independently of the decoder during keyframe repair.
+        let start = lossScanSeq.flatMap { Int32(bitPattern: $0 &- expectedSeq) > 0 ? $0 : nil } ?? expectedSeq
+        let distance = Int32(bitPattern: end &- start)
         guard distance > 0 else { return }
-        var seq = expectedSeq
-        for _ in 0..<min(Int(distance), 256) {
+        var seq = end &- UInt32(min(distance, 256))
+        while seq != end {
             if pending[seq] == nil { countMissingVideoFrame(seq) }
             seq &+= 1
         }
+        lossScanSeq = end
     }
 
     private func countMissingVideoFrame(_ seq: UInt32) {
@@ -198,7 +202,6 @@ final class DCVideoReceiver {
     }
 
     private func noteReferenceChainLoss() {
-        countMissingVideoFrames()
         waitingForKey = true
         stats.gaps += 1
         reordered.removeAll()
@@ -244,6 +247,7 @@ final class DCVideoReceiver {
                 pending.removeValue(forKey: seq)
                 if entry.isKey { keyframeSeqsInFlight.remove(seq) }
                 countMissingVideoFrame(seq)
+                countMissingVideoFrames(before: seq)
                 expired = true
             }
         }
@@ -254,6 +258,7 @@ final class DCVideoReceiver {
             }
             if now - entry.firstSeen >= reorderAge {
                 reordered.removeValue(forKey: seq)
+                countMissingVideoFrames(before: seq)
                 expired = true
             }
         }
@@ -301,8 +306,9 @@ final class DCVideoReceiver {
             if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
             guard let expected = expectedSeq else { return }
             let diff = Int32(bitPattern: seq &- expected)
-            if diff > 0, !waitingForKey {
-                noteReferenceChainLoss()
+            if diff > 0 {
+                countMissingVideoFrames(before: seq)
+                if !waitingForKey { noteReferenceChainLoss() }
             }
             return
         }
@@ -312,7 +318,7 @@ final class DCVideoReceiver {
         if let transitMs { stats.transitMs = transitMs }
         if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
         expireReorderState()
-        if completedSequences.contains(seq) || (!isKey && missingSequences.contains(seq)) { return }
+        if completedSequences.contains(seq) { return }
         // Drop fragments of already-delivered or superseded frames before
         // creating pending reassembly entries; otherwise reordered trailing
         // chunks from before an IDR linger in `pending` and fire a false gap.
@@ -377,7 +383,7 @@ final class DCVideoReceiver {
         // denominator. Complete access units still count as received while the
         // decoder waits for an IDR; only late duplicates are excluded.
         if diff >= 0, completedSequences.insert(seq).inserted {
-            received += 1
+            if !missingSequences.contains(seq) { received += 1 }
             completedOrder.append(seq)
             if completedOrder.count > 256 {
                 completedSequences.remove(completedOrder.removeFirst())
@@ -388,6 +394,7 @@ final class DCVideoReceiver {
             return
         }
         if isKey {
+            countMissingVideoFrames(before: seq)
             let now = CFAbsoluteTimeGetCurrent()
             for (buffered, entry) in pending where Int32(bitPattern: buffered &- seq) < 0 {
                 if waitingForKey, !entry.isKey,
@@ -398,7 +405,7 @@ final class DCVideoReceiver {
                 pending.removeValue(forKey: buffered)
             }
         }
-        var deliverNow = diff == 0
+        var deliverNow = diff == 0 && (isKey || !waitingForKey)
         if diff > 0, isKey {
             // A keyframe never depends on the missing deltas before it, so it
             // jumps the reorder window in every state. Older buffered deltas
@@ -407,29 +414,26 @@ final class DCVideoReceiver {
             for buffered in reordered.keys.filter({ Int32(bitPattern: $0 &- seq) < 0 }) {
                 reordered.removeValue(forKey: buffered)
             }
-        } else if diff > 0 {
+        } else if diff > 0 || (waitingForKey && !isKey) {
             // Deltas are worth holding even while waiting for a key: the IDR
             // rides a separate reliable lane, so the first deltas encoded after
             // it can arrive before it. Discarding them creates a fresh gap
             // immediately after recovery and cascades into another request.
             reordered[seq] = (chunk, isKey, CFAbsoluteTimeGetCurrent())
             if reordered.count > window, !waitingForKey {
+                if let newestSeq { countMissingVideoFrames(before: newestSeq) }
                 noteReferenceChainLoss()
             }
         }
 
         if deliverNow { deliver(seq, au: chunk, isKey: isKey) }
-        while let expected = expectedSeq, let entry = reordered[expected] {
+        while !waitingForKey, let expected = expectedSeq, let entry = reordered[expected] {
             reordered.removeValue(forKey: expected)
             deliver(expected, au: entry.au, isKey: entry.isKey)
         }
     }
 
     private func deliver(_ seq: UInt32, au: Data, isKey: Bool) {
-        if let expected = expectedSeq {
-            let skipped = Int32(bitPattern: seq &- expected)
-            if skipped > 0, !waitingForKey { countMissingVideoFrames() }
-        }
         expectedSeq = seq &+ 1
         if waitingForKey {
             guard isKey else {

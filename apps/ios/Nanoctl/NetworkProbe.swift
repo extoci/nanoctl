@@ -33,6 +33,7 @@ final class NetworkProbe {
         let at: Double
         let width: Int
         let height: Int
+        let transport: String
     }
     struct Sample: Encodable {
         let at: Double
@@ -72,10 +73,7 @@ final class NetworkProbe {
     private weak var session: Session?
     private let started = CACurrentMediaTime()
     private let epochOffset = Date().timeIntervalSince1970 - CACurrentMediaTime()
-    private var renders: [Double] = []
     private var renderedFrames: [RenderedFrame] = []
-    private var renderedWidth = 0
-    private var renderedHeight = 0
     private var states: [StateChange] = []
     private var samples: [Sample] = []
     private var lastState: String?
@@ -93,13 +91,9 @@ final class NetworkProbe {
 
     deinit { task?.cancel() }
 
-    func recordRender(width: Int, height: Int) {
-        renderedWidth = width
-        renderedHeight = height
-        let at = CACurrentMediaTime() - started
-        renders.append(at)
-        renderedFrames.append(RenderedFrame(at: at, width: width, height: height))
-        if renders.count > 5000 { renders.removeFirst(renders.count - 5000) }
+    func recordRender(at: Double, width: Int, height: Int, transport: VideoTransport) {
+        renderedFrames.append(RenderedFrame(at: at - started, width: width, height: height,
+                                            transport: transport == .dataChannel ? "data-channel" : "rtp"))
         if renderedFrames.count > 5000 { renderedFrames.removeFirst(renderedFrames.count - 5000) }
     }
 
@@ -115,7 +109,8 @@ final class NetworkProbe {
             at: now, state: diagnostics.state, transport: diagnostics.transport, codec: diagnostics.codec,
             inputReady: diagnostics.inputReady, viewportWidth: diagnostics.viewportWidth,
             viewportHeight: diagnostics.viewportHeight,
-            renderedWidth: renderedWidth, renderedHeight: renderedHeight, renders: renders.count,
+            renderedWidth: renderedFrames.last?.width ?? 0, renderedHeight: renderedFrames.last?.height ?? 0,
+            renders: renderedFrames.count,
             dcMessages: diagnostics.dcMessages, dcFed: diagnostics.dcFed, dcDecoded: diagnostics.dcDecoded,
             dcDropped: diagnostics.dcDropped, dcGaps: diagnostics.dcGaps,
             dcKeyframeRequests: diagnostics.dcKeyframeRequests, dcFaulted: diagnostics.dcFaulted,
@@ -129,7 +124,8 @@ final class NetworkProbe {
 
     private func write() {
         let report = Report(schemaVersion: 1, startedAt: started + epochOffset,
-                            renders: renders, renderedFrames: renderedFrames, states: states, samples: samples)
+                            renders: renderedFrames.map(\.at), renderedFrames: renderedFrames,
+                            states: states, samples: samples)
         guard let data = try? JSONEncoder().encode(report) else { return }
         try? data.write(to: URL.documentsDirectory.appending(path: "network-probe.json"), options: .atomic)
     }
