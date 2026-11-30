@@ -207,6 +207,8 @@ final class Session {
             transport: transport == .dataChannel ? "data-channel" : "rtp",
             codec: dc?.codec?.rawValue ?? codec,
             inputReady: inputReady,
+            viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight,
             dcMessages: dc?.stats.msgs ?? 0,
             dcFed: dc?.stats.fed ?? 0,
             dcDecoded: dc?.decoded ?? 0,

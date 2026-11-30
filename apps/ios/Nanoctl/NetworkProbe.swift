@@ -7,6 +7,8 @@ struct SessionDiagnostics {
     let transport: String
     let codec: String?
     let inputReady: Bool
+    let viewportWidth: Int?
+    let viewportHeight: Int?
     let dcMessages: Int
     let dcFed: Int
     let dcDecoded: Int
@@ -33,6 +35,8 @@ final class NetworkProbe {
         let transport: String
         let codec: String?
         let inputReady: Bool
+        let viewportWidth: Int?
+        let viewportHeight: Int?
         let renders: Int
         let dcMessages: Int
         let dcFed: Int
@@ -93,7 +97,8 @@ final class NetworkProbe {
         }
         samples.append(Sample(
             at: now, state: diagnostics.state, transport: diagnostics.transport, codec: diagnostics.codec,
-            inputReady: diagnostics.inputReady, renders: renders.count,
+            inputReady: diagnostics.inputReady, viewportWidth: diagnostics.viewportWidth,
+            viewportHeight: diagnostics.viewportHeight, renders: renders.count,
             dcMessages: diagnostics.dcMessages, dcFed: diagnostics.dcFed, dcDecoded: diagnostics.dcDecoded,
             dcDropped: diagnostics.dcDropped, dcGaps: diagnostics.dcGaps,
             dcKeyframeRequests: diagnostics.dcKeyframeRequests, dcFaulted: diagnostics.dcFaulted,

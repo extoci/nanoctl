@@ -114,6 +114,7 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
         frames: probe.frames,
         dcv: { ...(window as unknown as { __dcv?: Record<string, number> }).__dcv },
         videoWidth: (document.querySelector("video") as HTMLVideoElement).videoWidth,
+        videoHeight: (document.querySelector("video") as HTMLVideoElement).videoHeight,
       };
     });
     const motion = phases.map((phase) => ({ ...phase, ...phaseStats(result.frames, phase) }));
@@ -133,6 +134,8 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
     const report = {
       schemaVersion: 1,
       durationMs: 60_000,
+      videoWidth: result.videoWidth,
+      videoHeight: result.videoHeight,
       impairment: {
         lossPercent: 5,
         reorderPercent: 20,
@@ -153,6 +156,10 @@ test("video survives 5% loss, 20% reorder, jitter, idle transitions, and 3 Mbps"
     );
 
     expect(result.videoWidth).toBeGreaterThan(0);
+    expect(
+      result.videoHeight,
+      "bad-network evidence must be at least 1080p-height",
+    ).toBeGreaterThanOrEqual(1080);
     expect(sourcePaints, "source must actually animate during the test").toBeGreaterThan(1000);
     expect(totals.decoded).toBeGreaterThan(0);
     expect(totals.decoderErrors).toBeLessThan(3);

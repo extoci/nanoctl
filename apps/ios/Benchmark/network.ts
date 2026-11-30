@@ -83,6 +83,8 @@ type Report = {
     transport: string;
     codec?: string;
     inputReady: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
     renders: number;
     dcMessages: number;
     dcFed: number;
@@ -356,6 +358,10 @@ try {
         scenario.restartAtMs && lastLiveAt !== undefined
           ? Math.max(0, lastLiveAt * 1000 - scenario.restartAtMs)
           : undefined;
+      const maxViewportHeight = Math.max(
+        0,
+        ...report.samples.map((sample) => sample.viewportHeight ?? 0),
+      );
       const summary = {
         description: scenario.description,
         impairment: scenario.impairment,
@@ -369,6 +375,7 @@ try {
         transport: last?.transport,
         codec: last?.codec,
         inputReady: last?.inputReady,
+        maxViewportHeight,
         dc: last && {
           messages: last.dcMessages,
           fed: last.dcFed,
@@ -393,6 +400,10 @@ try {
       if (maxGapMs > scenario.maxGapMs)
         failures.push(`${name}: max gap ${maxGapMs.toFixed(0)}ms > ${scenario.maxGapMs}ms`);
       if (!last?.inputReady) failures.push(`${name}: input channel is not ready`);
+      if (maxViewportHeight < 1080)
+        failures.push(
+          `${name}: viewport quality cap height ${maxViewportHeight} < 1080; rotate the Simulator landscape`,
+        );
       if (!last?.state.startsWith("Live")) failures.push(`${name}: final state is ${last?.state}`);
       if (scenario.restartAtMs && recoveryMs === undefined)
         failures.push(`${name}: did not return to live video after the service restart`);
