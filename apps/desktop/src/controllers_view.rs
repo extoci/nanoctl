@@ -11,7 +11,7 @@ use crate::dualsense::{
     TriggerEffect,
 };
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerTarget {
@@ -27,6 +27,7 @@ pub struct ControllersUi {
     pub preview_started: Instant,
     pub preview_output: DualSenseOutput,
     pub preview_rainbow: bool,
+    pub preview_pulse_until: Option<Instant>,
     pub trigger_target: TriggerTarget,
 }
 
@@ -39,6 +40,7 @@ impl Default for ControllersUi {
             preview_started: Instant::now(),
             preview_output: DualSenseOutput::default(),
             preview_rainbow: false,
+            preview_pulse_until: None,
             trigger_target: TriggerTarget::Both,
         }
     }
@@ -57,6 +59,7 @@ impl ControllersUi {
             hub.shutdown();
         }
         self.preview = false;
+        self.preview_pulse_until = None;
     }
 
     pub fn active_controller(&mut self) -> (Vec<ControllerState>, Option<ControllerState>) {
@@ -67,6 +70,13 @@ impl ControllersUi {
             .unwrap_or_default();
 
         if self.preview {
+            if let Some(until) = self.preview_pulse_until {
+                if Instant::now() >= until {
+                    self.preview_pulse_until = None;
+                    self.preview_output.rumble_left = 0;
+                    self.preview_output.rumble_right = 0;
+                }
+            }
             let t = self.preview_started.elapsed().as_secs_f32();
             let demo = preview_dualsense_state(t, self.preview_output, self.preview_rainbow);
             list.push(demo.clone());
@@ -93,6 +103,7 @@ impl ControllersUi {
 
     pub fn apply_output(&mut self, id: &str, output: DualSenseOutput) {
         if id == "preview:dualsense" {
+            self.preview_pulse_until = None;
             self.preview_output = output;
             return;
         }
@@ -108,6 +119,7 @@ impl ControllersUi {
         if id == "preview:dualsense" {
             self.preview_output.rumble_left = left;
             self.preview_output.rumble_right = right;
+            self.preview_pulse_until = Some(Instant::now() + Duration::from_millis(duration_ms));
             return;
         }
         if let Some(hub) = &self.hub {
@@ -135,6 +147,7 @@ impl ControllersUi {
 
     pub fn reset_outputs(&mut self, id: &str) {
         if id == "preview:dualsense" {
+            self.preview_pulse_until = None;
             self.preview_output = DualSenseOutput::default();
             self.preview_rainbow = false;
             return;
@@ -155,10 +168,19 @@ fn rgb_u32(c: [u8; 3]) -> u32 {
     ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32)
 }
 
+fn scaled_rgb_u32(c: [u8; 3], factor: f32) -> u32 {
+    let f = factor.clamp(0.0, 1.0);
+    let r = (c[0] as f32 * f).round() as u32;
+    let g = (c[1] as f32 * f).round() as u32;
+    let b = (c[2] as f32 * f).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
 pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> impl IntoElement {
     let (controllers, active) = app.controllers.active_controller();
     let preview_on = app.controllers.preview;
     let trigger_target = app.controllers.trigger_target;
+    let phase_secs = app.controllers.preview_started.elapsed().as_secs_f32();
 
     let canvas = rgb(0x050505);
     let card = rgb(0x16181c);
@@ -378,14 +400,20 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
             .flex()
             .flex_col()
             .gap_3()
-            .child(render_input_deck(&ctrl, card, card_border, secondary))
+            .child(render_input_deck(
+                &ctrl,
+                phase_secs,
+                card,
+                card_border,
+                secondary,
+            ))
             .child(render_imu_and_status(&ctrl, card, card_border, secondary));
 
         let right_col = div()
             .w(px(400.))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(render_lighting_card(
                 cx,
                 &ctrl,
@@ -540,13 +568,19 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
 
 fn render_input_deck(
     ctrl: &ControllerState,
+    phase_secs: f32,
     card: gpui::Rgba,
     card_border: gpui::Rgba,
     secondary: gpui::Rgba,
 ) -> impl IntoElement {
     let b = ctrl.buttons;
     let is_ps = ctrl.kind.is_playstation();
-    let lb_color = rgb(rgb_u32(ctrl.output.lightbar_rgb));
+    let brightness_scale = match ctrl.output.lightbar_brightness {
+        LightbarBrightness::High => 1.0,
+        LightbarBrightness::Medium => 0.56,
+        LightbarBrightness::Low => 0.25,
+    };
+    let lb_color = rgb(scaled_rgb_u32(ctrl.output.lightbar_rgb, brightness_scale));
 
     // Top row: L2 / L1 and R1 / R2
     let triggers_row = div()
@@ -586,7 +620,7 @@ fn render_input_deck(
 
     // Middle row: D-Pad | Touchpad + Center buttons | Face buttons
     let dpad = render_dpad(b);
-    let center = render_touchpad_cluster(ctrl, lb_color, secondary);
+    let center = render_touchpad_cluster(ctrl, lb_color, phase_secs, secondary);
     let face = render_face_buttons(b, is_ps);
 
     let middle_row = div()
@@ -911,6 +945,7 @@ fn small_pill(label: &str, pressed: bool) -> impl IntoElement {
 fn render_touchpad_cluster(
     ctrl: &ControllerState,
     lb_color: gpui::Rgba,
+    phase_secs: f32,
     secondary: gpui::Rgba,
 ) -> impl IntoElement {
     let b = ctrl.buttons;
@@ -1025,7 +1060,11 @@ fn render_touchpad_cluster(
 
     let mute_led_color = match ctrl.output.mute_led {
         MuteLedMode::Off => rgb(0x3a3f48),
-        MuteLedMode::Solid | MuteLedMode::Pulse => rgb(0xff9f43),
+        MuteLedMode::Solid => rgb(0xff9f43),
+        MuteLedMode::Pulse => {
+            let wave = 0.25 + 0.75 * (0.5 + 0.5 * (phase_secs * 5.0).sin());
+            rgb(scaled_rgb_u32([0xff, 0x9f, 0x43], wave))
+        }
     };
 
     div()
@@ -1431,7 +1470,7 @@ fn render_lighting_card(
         led_dots = led_dots.child(
             div()
                 .id(SharedString::from(format!("player-led-{i}")))
-                .size(px(22.))
+                .size(px(18.))
                 .rounded_full()
                 .bg(if on { rgb(0xffffff) } else { rgb(0x1f2228) })
                 .border_1()
@@ -1620,7 +1659,6 @@ fn render_lighting_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt_1()
                 .child(div().text_xs().text_color(secondary).child("Brightness"))
                 .child(brightness_row),
         )
@@ -1628,8 +1666,7 @@ fn render_lighting_card(
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pt_1()
+                .gap_1()
                 .child(
                     div()
                         .flex()
@@ -1645,7 +1682,6 @@ fn render_lighting_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .pt_1()
                 .child(div().text_xs().text_color(secondary).child("Mute LED"))
                 .child(mute_row),
         )
@@ -1674,7 +1710,7 @@ fn rgb_step_bar(
             div()
                 .id(SharedString::from(format!("rgb-{channel}-{s}")))
                 .flex_1()
-                .h(px(12.))
+                .h(px(9.))
                 .rounded(px(3.))
                 .bg(if filled { rgb(fill_hex) } else { rgb(0x1b1e24) })
                 .cursor_pointer()
@@ -2246,7 +2282,7 @@ fn param_step_bar(
             div()
                 .id(SharedString::from(format!("{id_prefix}-{v}")))
                 .flex_1()
-                .h(px(12.))
+                .h(px(9.))
                 .rounded(px(3.))
                 .bg(if filled { rgb(0x57adff) } else { rgb(0x1b1e24) })
                 .cursor_pointer()
@@ -2353,7 +2389,6 @@ fn render_haptics_card(
                 .flex()
                 .items_center()
                 .gap_2()
-                .pt_1()
                 .child(segment_pill(
                     cx,
                     "rumble-pulse-l",
@@ -2430,7 +2465,7 @@ fn rumble_bar(
                     if is_left { "l" } else { "r" }
                 )))
                 .flex_1()
-                .h(px(12.))
+                .h(px(9.))
                 .rounded(px(3.))
                 .bg(if filled { rgb(0x3ddb8a) } else { rgb(0x1b1e24) })
                 .cursor_pointer()
@@ -2478,7 +2513,7 @@ fn segment_pill(
     div()
         .id(id.into())
         .px_2()
-        .py_1()
+        .py(px(2.))
         .rounded_full()
         .bg(if active { rgb(0x57adff) } else { rgb(0x24262a) })
         .border_1()
