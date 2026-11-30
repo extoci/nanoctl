@@ -1,3 +1,4 @@
+import { startNetworkScene } from "../../../tests/browser/network-scene";
 import { chromium } from "@playwright/test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -75,7 +76,9 @@ const selected = only ? [only] : Object.keys(scenarios);
 for (const name of selected) if (!scenarios[name]) throw new Error(`Unknown scenario ${name}`);
 
 type Report = {
+  startedAt: number;
   renders: number[];
+  renderedFrames: { at: number; width: number; height: number; transport: string }[];
   states: { at: number; state: string }[];
   samples: {
     at: number;
@@ -83,6 +86,10 @@ type Report = {
     transport: string;
     codec?: string;
     inputReady: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    renderedWidth?: number;
+    renderedHeight?: number;
     renders: number;
     dcMessages: number;
     dcFed: number;
@@ -136,6 +143,41 @@ await runCommand([
   "crates/nanoctl-agent/Cargo.toml",
 ]);
 
+// Rotate only a portrait device. An unconditional quarter turn would put a
+// Simulator left in landscape by the previous run back into portrait.
+if (process.platform === "darwin") {
+  const orientationDirectory = await mkdtemp(join(tmpdir(), "nanoctl-orientation-"));
+  try {
+    const screenshot = join(orientationDirectory, "screen.png");
+    await sim("io", device, "screenshot", screenshot);
+    const dimensions = await runCommand([
+      "sips",
+      "-g",
+      "pixelWidth",
+      "-g",
+      "pixelHeight",
+      screenshot,
+    ]);
+    const width = Number(/pixelWidth: (\d+)/.exec(dimensions)?.[1]);
+    const height = Number(/pixelHeight: (\d+)/.exec(dimensions)?.[1]);
+    if (!(width > 0 && height > 0)) throw new Error("Could not read Simulator orientation");
+    if (height > width) {
+      await runCommand(["open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", device]);
+      await runCommand([
+        "osascript",
+        "-e",
+        'tell application "Simulator" to activate',
+        "-e",
+        "delay 0.2",
+        "-e",
+        'tell application "System Events" to key code 123 using command down',
+      ]);
+    }
+  } finally {
+    await rm(orientationDirectory, { recursive: true, force: true });
+  }
+}
+
 const markerBrowser = await chromium.launch({
   headless: false,
   executablePath:
@@ -149,26 +191,7 @@ try {
   await marker.setContent(
     '<body style="margin:0;background:black;overflow:hidden"><canvas style="display:block;width:100vw;height:100vh"></canvas></body>',
   );
-  await marker.evaluate(() => {
-    const canvas = document.querySelector("canvas")!;
-    canvas.width = 960;
-    canvas.height = 540;
-    const context = canvas.getContext("2d")!;
-    let paints = 0;
-    const render = () => {
-      paints += 1;
-      context.fillStyle = "black";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      for (let index = 0; index < 28; index += 1) {
-        const x = (paints * (4 + (index % 5)) + index * 173) % canvas.width;
-        const y = (paints * (3 + (index % 3)) + index * 97) % canvas.height;
-        context.fillStyle = `hsl(${(paints * 7 + index * 31) % 360} 90% 55%)`;
-        context.fillRect(x, y, 100 + (index % 4) * 30, 42 + (index % 3) * 24);
-      }
-      requestAnimationFrame(render);
-    };
-    requestAnimationFrame(render);
-  });
+  await marker.evaluate(startNetworkScene);
 
   for (const name of selected) {
     const scenario = scenarios[name];
@@ -176,7 +199,7 @@ try {
     const config = join(directory, "config.toml");
     await writeFile(
       config,
-      `[tailnet]\nport = 7337\ntls = "off"\nallow_users = ["dev@example.com"]\nserve_loopback = false\n[quality]\nencoder = "software"\nmax_width = 1280\nmax_height = 720\nmax_fps = 30\nmax_bitrate_kbps = 24000\n`,
+      `[tailnet]\nport = 7337\ntls = "off"\nallow_users = ["dev@example.com"]\nserve_loopback = false\n[quality]\nencoder = "software"\nmax_width = 1920\nmax_height = 1080\nmax_fps = 30\nmax_bitrate_kbps = 24000\n`,
     );
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -292,10 +315,17 @@ try {
       } else {
         await Bun.sleep(scenario.durationMs);
       }
+      const measurementEndedAt = Date.now() / 1000;
       const report = await wait(
         async () => {
-          if (await Bun.file(reportPath).exists())
-            return Bun.file(reportPath).json() as Promise<Report>;
+          if (await Bun.file(reportPath).exists()) {
+            const report = (await Bun.file(reportPath).json()) as Report;
+            // The probe saves once per second. Wait for a sample after the
+            // measurement ends so unsaved final frames do not look like a stall.
+            const lastSampleAt = report.samples.at(-1)?.at;
+            if (lastSampleAt !== undefined && report.startedAt + lastSampleAt >= measurementEndedAt)
+              return report;
+          }
         },
         10,
         `${name} network probe`,
@@ -330,17 +360,41 @@ try {
       const firstLiveAt = report.states.find((state) => state.state.startsWith("Live"))?.at;
       const lastLiveAt = report.states.findLast((state) => state.state.startsWith("Live"))?.at;
       const connectMs = firstLiveAt === undefined ? undefined : (firstLiveAt - connectingAt) * 1000;
-      const analysisStart = Math.max(3, (lastLiveAt ?? 0) + 1);
-      const renders = report.renders.filter((at) => at >= analysisStart);
-      const elapsed = Math.max(1, scenario.durationMs / 1000 - analysisStart);
+      // Keep fallback stalls in the measured interval. Only an explicit service
+      // restart gets a new measurement window after reconnection.
+      const analysisStart = Math.max(
+        3,
+        ((scenario.restartAtMs ? lastLiveAt : firstLiveAt) ?? 0) + 1,
+      );
+      const analysisEnd = measurementEndedAt - report.startedAt;
+      const renderedSamples = report.renderedFrames
+        .filter((frame) => frame.at >= analysisStart && frame.at <= analysisEnd)
+        .sort((a, b) => a.at - b.at);
+      const renders = renderedSamples.map((frame) => frame.at);
+      const elapsed = Math.max(1, analysisEnd - analysisStart);
       let maxGapMs = renders.length ? (renders[0] - analysisStart) * 1000 : scenario.durationMs;
       for (let index = 1; index < renders.length; index += 1) {
         maxGapMs = Math.max(maxGapMs, (renders[index] - renders[index - 1]) * 1000);
       }
+      if (renders.length) maxGapMs = Math.max(maxGapMs, (analysisEnd - renders.at(-1)!) * 1000);
       const recoveryMs =
         scenario.restartAtMs && lastLiveAt !== undefined
           ? Math.max(0, lastLiveAt * 1000 - scenario.restartAtMs)
           : undefined;
+      const maxViewportHeight = Math.max(
+        0,
+        ...report.samples.map((sample) => sample.viewportHeight ?? 0),
+      );
+      const minRenderedHeight = Math.min(...renderedSamples.map((frame) => frame.height));
+      const directRenders = report.renderedFrames.filter(
+        (frame) => frame.transport === "data-channel" && frame.at <= analysisEnd,
+      );
+      const lastDirectRenderAt = Math.max(-Infinity, ...directRenders.map((frame) => frame.at));
+      const rtpRenders = renderedSamples.filter(
+        (frame) => frame.transport === "rtp" && frame.at > lastDirectRenderAt,
+      );
+      const rtpRenderSpanMs =
+        rtpRenders.length > 1 ? (rtpRenders.at(-1)!.at - rtpRenders[0]!.at) * 1000 : 0;
       const summary = {
         description: scenario.description,
         impairment: scenario.impairment,
@@ -350,10 +404,14 @@ try {
         renders: renders.length,
         fps: renders.length / elapsed,
         maxGapMs,
+        rtpRenders: rtpRenders.length,
+        rtpRenderSpanMs,
         state: last?.state,
         transport: last?.transport,
         codec: last?.codec,
         inputReady: last?.inputReady,
+        maxViewportHeight,
+        minRenderedHeight: Number.isFinite(minRenderedHeight) ? minRenderedHeight : null,
         dc: last && {
           messages: last.dcMessages,
           fed: last.dcFed,
@@ -378,6 +436,21 @@ try {
       if (maxGapMs > scenario.maxGapMs)
         failures.push(`${name}: max gap ${maxGapMs.toFixed(0)}ms > ${scenario.maxGapMs}ms`);
       if (!last?.inputReady) failures.push(`${name}: input channel is not ready`);
+      if (!last || !Number.isFinite(analysisEnd) || analysisEnd - last.at > 2)
+        failures.push(`${name}: network probe stopped before the measurement ended`);
+      if (name === "clean" && last?.transport !== "data-channel")
+        failures.push(`${name}: clean control did not retain direct video`);
+      if (
+        name === "congested" &&
+        (!directRenders.length || last?.transport !== "rtp" || rtpRenderSpanMs < 1_000)
+      )
+        failures.push(`${name}: no sustained RTP rendering after direct video fallback`);
+      if (elapsed < 5) failures.push(`${name}: less than 5 seconds of measured video`);
+      const requiredHeight = scenario.av1Fixture ? 120 : 1080;
+      if (!renderedSamples.length || minRenderedHeight < requiredHeight)
+        failures.push(
+          `${name}: rendered video height ${summary.minRenderedHeight ?? "unknown"} < ${requiredHeight}`,
+        );
       if (!last?.state.startsWith("Live")) failures.push(`${name}: final state is ${last?.state}`);
       if (scenario.restartAtMs && recoveryMs === undefined)
         failures.push(`${name}: did not return to live video after the service restart`);

@@ -2,6 +2,54 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    func testLossEvidenceSurvivesExpiryRecoveryAndSequenceWrap() {
+        for start in [UInt32(0), UInt32.max - 1] {
+            let receiver = DCVideoReceiver()
+            receiver.receive(message(start, keyframe: true))
+            receiver.receive(message(start &+ 2))
+            receiver.receive(message(start &+ 3))
+            Thread.sleep(forTimeInterval: 0.6)
+            let stats = receiver.takeLinkStats()
+            XCTAssertEqual(stats.lost, 1)
+            XCTAssertEqual(stats.frames, 3)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(fragment(start &+ 2, keyframe: false, part: 0, parts: 2, payload: [1]))
+            receiver.receive(fragment(start &+ 1, keyframe: false, part: 1, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(message(start &+ 4, keyframe: true))
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(fragment(start &+ 5, keyframe: false, part: 0, parts: 2, payload: [1]))
+            receiver.receive(message(start &+ 6))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 1)
+            receiver.receive(fragment(start &+ 5, keyframe: false, part: 1, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+            receiver.receive(message(start &+ 7, keyframe: true))
+            _ = receiver.takeLinkStats()
+            receiver.receive(fragment(start &+ 8, keyframe: false, part: 0, parts: 2, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.6)
+            XCTAssertEqual(receiver.takeLinkStats().lost, 1)
+            receiver.receive(message(start &+ 10))
+            receiver.receive(message(start &+ 12))
+            Thread.sleep(forTimeInterval: 0.6)
+            let repairStats = receiver.takeLinkStats()
+            XCTAssertEqual(repairStats.lost, 2)
+            XCTAssertEqual(repairStats.frames, 2)
+            receiver.receive(message(start &+ 13, keyframe: true))
+            XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+
+            receiver.receive(message(start &+ 17))
+            receiver.receive(message(start &+ 15, keyframe: true))
+            receiver.receive(message(start &+ 16))
+            let reorderedStats = receiver.takeLinkStats()
+            XCTAssertEqual(reorderedStats.lost, 1)
+            XCTAssertEqual(reorderedStats.frames, 3)
+            XCTAssertEqual(receiver.statusSnapshot().expectedSeq, start &+ 18)
+        }
+    }
+
     private func message(_ seq: UInt32, keyframe: Bool = false, payload: [UInt8] = [1]) -> Data {
         var data = Data()
         var wireSeq = seq.littleEndian
@@ -60,6 +108,19 @@ final class DCVideoTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.55)
         let status = receiver.statusSnapshot()
         XCTAssertEqual(status.pendingCount, 1, "reliable IDR reassembly must outlive the lossy delta reorder window")
+    }
+
+    func testInitialKeyframePreservesOvertakingDeltas() {
+        let receiver = DCVideoReceiver()
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        receiver.receive(message(1))
+        receiver.receive(message(2))
+        receiver.receive(fragment(0, keyframe: true, part: 1, parts: 2, payload: [1]))
+        let status = receiver.statusSnapshot()
+        XCTAssertFalse(status.waitingForKey)
+        XCTAssertEqual(status.expectedSeq, 3)
+        XCTAssertEqual(status.stats.fed, 3)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
     }
 
     func testReferenceChainLossIsNotAmplifiedIntoEveryWaitingFrame() {

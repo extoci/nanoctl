@@ -283,6 +283,8 @@ export class RemoteSessionController {
   private previousDecode: { id: string; time: number; frames: number } | null = null;
   private previousLoss: { id: string; lost: number; received: number } | null = null;
   private lastIceRttMs: number | null = null;
+  private directVideoLossWindow: { at: number; lost: number; received: number }[] = [];
+  private directVideoFallbackRequested = false;
 
   private readonly onWindowBlur = () => {
     this.gamepad.release();
@@ -1135,7 +1137,24 @@ export class RemoteSessionController {
           } | null)
         : null;
     const restoreRemoteVideo = () => {
-      if (!this.isCurrent(lifecycle, peer) || !this.remoteVideoStream) return;
+      if (!this.isCurrent(lifecycle, peer)) return;
+      this.webCodecsVideo = null;
+      this.previousDirectVideoSample = null;
+      this.previousVideoSample = null;
+      this.previousDecode = null;
+      this.previousLoss = null;
+      // Creating insertable streams intercepts Chromium's RTP decoder input.
+      // If direct video opened first, no transform has consumed that input yet.
+      // Release it to the native decoder when returning to RTP.
+      const encoded = this.pendingEncodedStreams as {
+        readable: ReadableStream;
+        writable: WritableStream;
+      } | null;
+      this.pendingEncodedStreams = null;
+      if (encoded && !encoded.readable.locked) {
+        void encoded.readable.pipeTo(encoded.writable).catch(() => {});
+      }
+      if (!this.remoteVideoStream) return;
       if (this.options.video.srcObject !== this.remoteVideoStream) {
         this.options.video.srcObject = this.remoteVideoStream;
         void this.options.video.play().catch(() => {});
@@ -1174,6 +1193,8 @@ export class RemoteSessionController {
         }
         // The data-channel path beats the jitter-buffered transform tap.
         this.webCodecsVideo?.drop();
+        this.directVideoLossWindow = [];
+        this.directVideoFallbackRequested = false;
         this.webCodecsVideo = attachDataChannelVideo(
           videoChannel,
           idrChannel,
@@ -2138,6 +2159,44 @@ export class RemoteSessionController {
     });
   }
 
+  private considerDirectVideoRtpFallback(
+    sample: { lost: number; received: number } | undefined,
+    rttMs: number | null,
+  ): void {
+    const handle = this.webCodecsVideo;
+    if (!handle?.directDataChannel || !sample || this.directVideoFallbackRequested) return;
+    const now = performance.now();
+    this.directVideoLossWindow.push({ at: now, ...sample });
+    this.directVideoLossWindow = this.directVideoLossWindow.filter(
+      (entry) => now - entry.at <= 3_000,
+    );
+    let lost = 0;
+    let received = 0;
+    for (const entry of this.directVideoLossWindow) {
+      lost += entry.lost;
+      received += entry.received;
+    }
+    const total = lost + received;
+    // Require losses in separate reports over at least a second. A single
+    // startup burst must not permanently abandon the direct path.
+    const lossyReports = this.directVideoLossWindow.filter((entry) => entry.lost > 0);
+    if (total < 24 || lossyReports.length < 2 || now - lossyReports[0]!.at < 1_000) return;
+    const loss = lost / total;
+    const threshold = rttMs !== null && rttMs >= 50 ? 0.02 : 0.05;
+    if (loss < threshold) return;
+    this.directVideoFallbackRequested = true;
+    this.webCodecsVideo = null;
+    this.previousDirectVideoSample = null;
+    diagEvent("client.rtc.directVideoRtpFallback", {
+      loss,
+      lost,
+      received,
+      rttMs,
+      windowMs: now - (this.directVideoLossWindow[0]?.at ?? now),
+    });
+    handle.fallbackToRtp?.();
+  }
+
   private async collectStats(lifecycle: number): Promise<void> {
     // Receiver-measured data-channel loss is the host's only congestion
     // signal while video rides the data channel — RTP feedback describes the
@@ -2161,6 +2220,7 @@ export class RemoteSessionController {
     const peer = this.peer;
     if (!peer || !this.isCurrent(lifecycle, peer) || this.statsInFlight) {
       reportDcStats();
+      this.considerDirectVideoRtpFallback(dcStats, this.lastIceRttMs);
       return;
     }
     this.statsInFlight = true;
@@ -2221,6 +2281,7 @@ export class RemoteSessionController {
       const rttMs = rtt !== undefined && rtt > 0 ? Math.round(rtt * 1_000) : null;
       if (rttMs !== null) this.lastIceRttMs = rttMs;
       reportDcStats();
+      this.considerDirectVideoRtpFallback(dcStats, rttMs ?? this.lastIceRttMs);
       if (!inbound) {
         // Safari and direct-DC sessions can omit inbound RTP stats while the
         // thin RTP keepalive leg is suppressed. Direct data-channel video has

@@ -450,6 +450,12 @@ impl RateController {
             && previous.is_some_and(|(_, signal)| signal.trend.is_some_and(|slope| slope > 0.015));
         let queue_limit = (baseline / 4).max(Duration::from_millis(30));
         let effective_target = f64::from(self.reported.bitrate_kbps) * self.rate_scale;
+        // ICE RTT measures the whole path, not this stream's send queue. A
+        // latency plateau while video uses little of its budget is not enough
+        // evidence to cut video repeatedly. Receiver loss still cuts normally.
+        let carrying_video_budget = self
+            .send_kbps
+            .is_none_or(|sent| sent >= effective_target * 0.5);
         let sending_at_target = self.reported.bitrate_kbps >= MIN_BITRATE_KBPS * 2
             && self
                 .send_kbps
@@ -471,8 +477,8 @@ impl RateController {
             rtt: Some(filtered),
             baseline: Some(baseline),
             trend,
-            rising,
-            congested: congested || rising,
+            rising: rising && carrying_video_budget,
+            congested: (congested || rising) && carrying_video_budget,
             draining: (if sending_at_target { raw_trend } else { trend })
                 .is_some_and(|slope| slope < -0.005),
         };
@@ -1743,7 +1749,11 @@ mod tests {
         let mut controller = RateController::new(8_000, 60);
         for (second, rtt) in [160, 180, 197, 218, 300, 160].into_iter().enumerate() {
             let at = now + Duration::from_secs(second as u64);
-            controller.update_sender(400.0, false, at);
+            controller.update_sender(
+                f64::from(controller.decision().bitrate_kbps) * 0.7,
+                false,
+                at,
+            );
             let mut input = sample(at, 0.0);
             input.rtt = Some(Duration::from_millis(rtt));
             controller.observe(input);
@@ -1836,12 +1846,38 @@ mod tests {
     }
 
     #[test]
+    fn lossless_low_egress_recovers_despite_a_higher_ice_rtt_plateau() {
+        let now = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        for second in 0..=25 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(100.0, false, at);
+            let mut input = sample(at, 0.0);
+            input.unrecovered_video_loss = true;
+            input.loss_evidence = Some(30);
+            input.rtt = Some(Duration::from_millis(if second == 0 { 53 } else { 87 }));
+            controller.observe(input);
+        }
+        assert!(
+            controller.decision().bitrate_kbps >= 2_000,
+            "{:?}",
+            controller.decision()
+        );
+        assert_eq!(controller.decision().fps, 60);
+        assert!(controller.last_delay_cut.is_none());
+    }
+
+    #[test]
     fn persistent_delay_cuts_but_a_stale_minimum_eventually_expires() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
         for second in 0..=31 {
             let at = now + Duration::from_secs(second);
-            controller.update_sender(400.0, false, at);
+            controller.update_sender(
+                f64::from(controller.decision().bitrate_kbps) * 0.7,
+                false,
+                at,
+            );
             let mut input = sample(at, 0.0);
             input.rtt = Some(Duration::from_millis(if second == 0 { 40 } else { 120 }));
             controller.observe(input);

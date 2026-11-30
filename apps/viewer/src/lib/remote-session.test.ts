@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { encodeGamepadFeedback, decodeGamepadExtendedInput } from "@nanoctl/protocol";
 import { RemoteSessionController, wheelPixels, type HostSignalRow } from "./remote-session";
@@ -1307,6 +1307,146 @@ class FakePeer {
   }
 }
 
+describe("direct video RTP fallback", () => {
+  test("persistent loss on a high-RTT path abandons data-channel video once", () => {
+    installBrowserGlobals(() => 0);
+    const clock = spyOn(performance, "now").mockReturnValue(1_000);
+    const controller = new RemoteSessionController({
+      sessionId: "session",
+      controllerEpoch: "controller",
+      displays: [],
+      iceServers: [],
+      video: new FakeVideo() as unknown as HTMLVideoElement,
+      operations: { sendSignal: async () => null, endSession: async () => null },
+      peerFactory: () => new FakePeer() as unknown as RTCPeerConnection,
+      onSnapshot: () => {},
+    });
+    let fallbacks = 0;
+    (
+      controller as unknown as {
+        webCodecsVideo: { directDataChannel: boolean; fallbackToRtp(): void };
+      }
+    ).webCodecsVideo = {
+      directDataChannel: true,
+      fallbackToRtp: () => {
+        fallbacks += 1;
+      },
+    };
+    const privateController = controller as unknown as {
+      considerDirectVideoRtpFallback(
+        sample: { lost: number; received: number },
+        rttMs: number | null,
+      ): void;
+    };
+
+    privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
+    expect(fallbacks).toBe(0);
+    clock.mockReturnValue(2_000);
+    privateController.considerDirectVideoRtpFallback({ lost: 0, received: 20 }, 100);
+    expect(fallbacks).toBe(0);
+    clock.mockReturnValue(2_500);
+    privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
+    expect(fallbacks).toBe(1);
+    expect((controller as unknown as { webCodecsVideo: unknown }).webCodecsVideo).toBeNull();
+    privateController.considerDirectVideoRtpFallback({ lost: 20, received: 0 }, 100);
+    expect(fallbacks).toBe(1);
+    clock.mockRestore();
+  });
+
+  test.each(["loss fallback", "IDR channel closes"])(
+    "%s restores RTP rendering and metrics",
+    async (reason) => {
+      const intervals: (() => void)[] = [];
+      installBrowserGlobals((callback) => {
+        intervals.push(callback);
+        return intervals.length;
+      });
+      defineGlobal(
+        "VideoDecoder",
+        class {
+          close() {}
+        },
+      );
+      defineGlobal("EncodedVideoChunk", class {});
+      defineGlobal(
+        "MediaStreamTrackGenerator",
+        class {
+          track = { stop() {} };
+          writable = new WritableStream();
+        },
+      );
+      const peer = Object.assign(new FakePeer(), {
+        remoteDescription: {
+          sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
+        },
+      });
+      const encoded = { readable: new ReadableStream(), writable: new WritableStream() };
+      peer.addTransceiver = (kind: string, init: RTCRtpTransceiverInit) => {
+        peer.transceivers.push([kind, init.direction]);
+        return {
+          receiver: { createEncodedStreams: () => encoded },
+        } as unknown as RTCRtpTransceiver;
+      };
+      const video = Object.assign(new FakeVideo(), {
+        ownerDocument: { createElement: () => ({}) },
+      });
+      const controller = new RemoteSessionController({
+        sessionId: "fallback-session",
+        controllerEpoch: "controller",
+        displays: [],
+        iceServers: [],
+        video: video as unknown as HTMLVideoElement,
+        operations: { sendSignal: async () => null, endSession: async () => null },
+        peerFactory: () => peer as unknown as RTCPeerConnection,
+        onSnapshot: () => {},
+      });
+      await controller.start();
+      peer.channels.get("nanoctl.video.v1")!.onopen?.();
+      const stream = new FakeMediaStream();
+      peer.ontrack?.({
+        track: { kind: "video" },
+        receiver: {},
+        streams: [stream],
+      } as unknown as RTCTrackEvent);
+      const internals = controller as unknown as {
+        webCodecsVideo: { fallbackToRtp(): void } | null;
+      };
+      expect(internals.webCodecsVideo).not.toBeNull();
+      expect(encoded.readable.locked).toBe(false);
+      if (reason === "loss fallback") internals.webCodecsVideo!.fallbackToRtp();
+      else peer.channels.get("nanoctl.video-idr.v1")!.close();
+      expect(peer.channels.get("nanoctl.video.v1")!.readyState).toBe("closed");
+      expect(internals.webCodecsVideo).toBeNull();
+      expect(video.srcObject).toBe(stream);
+      expect(encoded.readable.locked).toBe(true);
+      for (const second of [1, 2]) {
+        peer.stats.set("video", {
+          id: "video",
+          type: "inbound-rtp",
+          kind: "video",
+          timestamp: second * 1000,
+          bytesReceived: second * 100_000,
+          framesDecoded: second * 60,
+          frameWidth: 1920,
+          frameHeight: 1080,
+          decoderImplementation: "native",
+        });
+        for (const callback of intervals) callback();
+        await flushSignals();
+      }
+      expect(controller.snapshot.metrics).toMatchObject({
+        fps: 60,
+        bitrateKbps: 800,
+        decoder: "native",
+      });
+      expect(
+        peer.sent.filter(([, message]) => message.includes('"type":"link-stats"')),
+      ).toHaveLength(0);
+      await controller.stop();
+    },
+  );
+});
+
 describe("webcodecs video gating and teardown", () => {
   test("creates WebCodecs encoded streams whenever the choice allows H.264", async () => {
     installBrowserGlobals(() => 0);
@@ -1720,10 +1860,10 @@ describe("webcodecs video gating and teardown", () => {
     for (let seq = 1; seq <= 10; seq += 1) receive(seq);
     expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 11 });
 
-    // Lose only sequence 11. Sequences 12-28 overflow the reorder window and
-    // sequence 40 is the recovery IDR; the 29 dependent frames skipped by that
-    // IDR must not be treated as independent network loss.
-    for (let seq = 12; seq <= 28; seq += 1) receive(seq);
+    // Lose only sequence 11. Complete successors overflow the reorder window
+    // and are discarded while waiting for IDR 40. All of them arrived, so only
+    // the actual hole may contribute loss evidence.
+    for (let seq = 12; seq < 40; seq += 1) receive(seq);
     expect(channel.sent).toContain("KF");
     receive(40, true);
 
@@ -1792,74 +1932,80 @@ describe("webcodecs video gating and teardown", () => {
     handle.drop();
   });
 
-  test("fragmented recovery keyframes survive delta reorder expiry", () => {
-    const intervals: (() => void)[] = [];
-    installBrowserGlobals((callback) => {
-      intervals.push(callback);
-      return intervals.length;
-    });
-    const decoded: number[] = [];
-    class FakeVideoDecoder {
-      decodeQueueSize = 0;
-      configure() {}
-      reset() {}
-      decode(chunk: { init: { timestamp: number } }) {
-        decoded.push(Math.round(chunk.init.timestamp / 16_000));
+  test.each(["startup", "recovery"])(
+    "fragmented %s keyframes preserve overtaking deltas",
+    (phase) => {
+      const intervals: (() => void)[] = [];
+      installBrowserGlobals((callback) => {
+        intervals.push(callback);
+        return intervals.length;
+      });
+      const decoded: number[] = [];
+      class FakeVideoDecoder {
+        decodeQueueSize = 0;
+        configure() {}
+        reset() {}
+        decode(chunk: { init: { timestamp: number } }) {
+          decoded.push(Math.round(chunk.init.timestamp / 16_000));
+        }
+        close() {}
       }
-      close() {}
-    }
-    class FakeEncodedVideoChunk {
-      constructor(public readonly init: unknown) {}
-    }
-    class FakeTrackGenerator {
-      track = { stop() {} };
-      writable = new WritableStream();
-    }
-    defineGlobal("VideoDecoder", FakeVideoDecoder);
-    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
-    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
-    const video = Object.assign(new FakeVideo(), {
-      ownerDocument: { createElement: () => ({}) },
-    });
-    const channel = new FakeDataChannel();
-    const handle = attachDataChannelVideo(
-      channel as unknown as RTCDataChannel,
-      null,
-      video as unknown as HTMLVideoElement,
-    );
-    const message = (seq: number, key: boolean, part = 0, parts = 1) => {
-      const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
-      const fragmented = parts > 1;
-      const bytes = new Uint8Array((fragmented ? 9 : 5) + au.length);
-      bytes[0] = seq;
-      bytes[4] = (key ? 1 : 0) | (fragmented ? 2 : 0);
-      let offset = 5;
-      if (fragmented) {
-        bytes[5] = part;
-        bytes[7] = parts;
-        offset = 9;
+      class FakeEncodedVideoChunk {
+        constructor(public readonly init: unknown) {}
       }
-      bytes.set(au, offset);
-      return bytes.buffer;
-    };
-    const receive = (seq: number, key = false, part = 0, parts = 1) =>
-      channel.onmessage?.({ data: message(seq, key, part, parts) } as MessageEvent);
+      class FakeTrackGenerator {
+        track = { stop() {} };
+        writable = new WritableStream();
+      }
+      defineGlobal("VideoDecoder", FakeVideoDecoder);
+      defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+      defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+      const video = Object.assign(new FakeVideo(), {
+        ownerDocument: { createElement: () => ({}) },
+      });
+      const channel = new FakeDataChannel();
+      const handle = attachDataChannelVideo(
+        channel as unknown as RTCDataChannel,
+        null,
+        video as unknown as HTMLVideoElement,
+      );
+      const message = (seq: number, key: boolean, part = 0, parts = 1) => {
+        const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
+        const fragmented = parts > 1;
+        const bytes = new Uint8Array((fragmented ? 9 : 5) + au.length);
+        bytes[0] = seq;
+        bytes[4] = (key ? 1 : 0) | (fragmented ? 2 : 0);
+        let offset = 5;
+        if (fragmented) {
+          bytes[5] = part;
+          bytes[7] = parts;
+          offset = 9;
+        }
+        bytes.set(au, offset);
+        return bytes.buffer;
+      };
+      const receive = (seq: number, key = false, part = 0, parts = 1) =>
+        channel.onmessage?.({ data: message(seq, key, part, parts) } as MessageEvent);
 
-    receive(0, true);
-    for (let seq = 2; seq <= 18; seq += 1) receive(seq);
-    expect(channel.sent).toContain("KF");
-    receive(30, true, 0, 2);
-    receive(31);
-    receive(32);
-    for (const callback of intervals) callback();
+      if (phase === "recovery") {
+        receive(0, true);
+        for (let seq = 2; seq <= 18; seq += 1) receive(seq);
+        expect(channel.sent).toContain("KF");
+      }
+      const key = phase === "startup" ? 0 : 30;
+      receive(key, true, 0, 2);
+      receive(key + 1);
+      receive(key + 2);
+      for (const callback of intervals) callback();
 
-    // A constrained reliable IDR lane may need longer than the lossy delta
-    // reorder window. The half-received keyframe must still accept its final
-    // fragment and drain the post-key deltas that overtook it.
-    receive(30, true, 1, 2);
-    expect(decoded).toEqual([0, 30, 31, 32]);
-    handle.drop();
-  });
+      // A constrained reliable IDR lane may need longer than the lossy delta
+      // reorder window. The half-received keyframe must still accept its final
+      // fragment and drain the post-key deltas that overtook it.
+      receive(key, true, 1, 2);
+      expect(decoded).toEqual(phase === "startup" ? [0, 1, 2] : [0, 30, 31, 32]);
+      handle.drop();
+    },
+  );
 
   test("stale pre-keyframe partial deltas and late fragments do not trigger follow-up keyframe requests", () => {
     const intervals: (() => void)[] = [];
@@ -2104,66 +2250,128 @@ describe("webcodecs video gating and teardown", () => {
     expect(channel.sent).toContain("KF");
   });
 
-  test("data-channel loss recovery does not wait for sixteen frames at low frame rates", () => {
-    const intervals: (() => void)[] = [];
-    installBrowserGlobals((callback) => {
-      intervals.push(callback);
-      return intervals.length;
-    });
-    class FakeVideoDecoder {
-      decodeQueueSize = 0;
-      configure() {}
-      reset() {}
-      decode() {}
-      close() {}
-    }
-    class FakeEncodedVideoChunk {
-      constructor(public readonly init: unknown) {}
-    }
-    class FakeTrackGenerator {
-      track = { stop() {} };
-      writable = new WritableStream();
-    }
-    defineGlobal("VideoDecoder", FakeVideoDecoder);
-    defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
-    defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
-    const video = Object.assign(new FakeVideo(), {
-      ownerDocument: { createElement: () => ({}) },
-    });
-    const channel = new FakeDataChannel();
-    const handle = attachDataChannelVideo(
-      channel as unknown as RTCDataChannel,
-      null,
-      video as unknown as HTMLVideoElement,
-    );
-    const message = (seq: number, key: boolean) => {
-      const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
-      const bytes = new Uint8Array(5 + au.length);
-      bytes[0] = seq;
-      bytes[4] = key ? 1 : 0;
-      bytes.set(au, 5);
-      return bytes.buffer;
-    };
-    const receive = (seq: number, key = false) =>
-      channel.onmessage?.({ data: message(seq, key) } as MessageEvent);
-    const originalNow = Date.now;
-    let now = 1_000;
-    Date.now = () => now;
-    try {
-      receive(0, true);
-      channel.sent = [];
-      now = 1_100;
-      receive(2);
-      receive(3);
-      expect(channel.sent).not.toContain("KF");
-      now = 1_501;
-      for (const callback of intervals) callback();
-      expect(channel.sent).toContain("KF");
-    } finally {
-      Date.now = originalNow;
-      handle.drop();
-    }
-  });
+  test.each([0, 0x7fff_ffff, 0xffff_fffe])(
+    "loss accounting survives expiry and recovery from sequence %i",
+    (start) => {
+      const intervals: (() => void)[] = [];
+      installBrowserGlobals((callback) => {
+        intervals.push(callback);
+        return intervals.length;
+      });
+      class FakeVideoDecoder {
+        decodeQueueSize = 0;
+        configure() {}
+        reset() {}
+        decode() {}
+        close() {}
+      }
+      class FakeEncodedVideoChunk {
+        constructor(public readonly init: unknown) {}
+      }
+      class FakeTrackGenerator {
+        track = { stop() {} };
+        writable = new WritableStream();
+      }
+      defineGlobal("VideoDecoder", FakeVideoDecoder);
+      defineGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+      defineGlobal("MediaStreamTrackGenerator", FakeTrackGenerator);
+      const video = Object.assign(new FakeVideo(), {
+        ownerDocument: { createElement: () => ({}) },
+      });
+      const channel = new FakeDataChannel();
+      const handle = attachDataChannelVideo(
+        channel as unknown as RTCDataChannel,
+        null,
+        video as unknown as HTMLVideoElement,
+      );
+      const message = (seq: number, key: boolean) => {
+        const au = key ? [0, 0, 0, 1, 0x65, 1] : [0, 0, 0, 1, 0x41, 1];
+        const bytes = new Uint8Array(5 + au.length);
+        new DataView(bytes.buffer).setUint32(0, seq >>> 0, true);
+        bytes[4] = key ? 1 : 0;
+        bytes.set(au, 5);
+        return bytes.buffer;
+      };
+      const receive = (seq: number, key = false) =>
+        channel.onmessage?.({ data: message((start + seq) >>> 0, key) } as MessageEvent);
+      const originalNow = Date.now;
+      let now = 1_000;
+      Date.now = () => now;
+      try {
+        receive(0, true);
+        channel.sent = [];
+        now = 1_100;
+        receive(2);
+        receive(3);
+        expect(channel.sent).not.toContain("KF");
+        now = 1_501;
+        for (const callback of intervals) callback();
+        expect(channel.sent).toContain("KF");
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        // A duplicate fragment must not recreate a partial AU for a frame that
+        // already arrived complete, even while reference repair is pending.
+        now = 1_600;
+        const partial = new Uint8Array([0, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
+        const partialHeader = new DataView(partial.buffer);
+        partialHeader.setUint32(0, (start + 2) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 2_101;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        now = 2_200;
+        partialHeader.setUint32(0, (start + 1) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 2_701;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        receive(4, true);
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });
+        // An incomplete frame still contributes exactly one loss, including
+        // after late fragments arrive in a later reporting window.
+        now = 2_800;
+        partialHeader.setUint32(0, (start + 5) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        receive(6);
+        now = 3_301;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.5, lost: 1, received: 1 });
+        now = 3_400;
+        partial[5] = 1;
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 3_901;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+        receive(7, true);
+        handle.takeLinkLoss?.();
+        now = 4_000;
+        partial[5] = 0;
+        partialHeader.setUint32(0, (start + 8) >>> 0, true);
+        channel.onmessage?.({ data: partial.buffer } as MessageEvent);
+        now = 4_501;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 1, lost: 1, received: 0 });
+        // Loss feedback continues while the decoder waits for a replacement IDR.
+        receive(10);
+        receive(12);
+        now = 5_002;
+        for (const callback of intervals) callback();
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.5, lost: 2, received: 2 });
+        receive(13, true);
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });
+
+        // A keyframe that skips an old hole cannot declare future deltas lost.
+        receive(17);
+        receive(15, true);
+        receive(16);
+        expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
+        expect((window as unknown as { __dcv: { fed: number } }).__dcv.fed).toBe(7);
+      } finally {
+        Date.now = originalNow;
+        handle.drop();
+      }
+    },
+  );
 
   test("data-channel reassembly tolerates fragmented frames interleaved with newer sequences", () => {
     installBrowserGlobals(() => 0);
