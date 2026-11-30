@@ -1059,6 +1059,10 @@ impl HostPeer {
         // died", and these transitions are the only ground truth for that.
         peer.on_ice_connection_state_change(Box::new(|state| {
             tracing::info!(state = %state, "ice connection state");
+            crate::diagnostics::event(
+                "host.rtc.iceState",
+                serde_json::json!({"state": state.to_string()}),
+            );
             Box::pin(async {})
         }));
         #[cfg(feature = "media")]
@@ -1070,11 +1074,19 @@ impl HostPeer {
                 #[cfg(feature = "media")]
                 connection_state.send_replace(state);
                 tracing::info!(state = %state, "peer connection state");
+                crate::diagnostics::event(
+                    "host.rtc.connectionState",
+                    serde_json::json!({"state": state.to_string()}),
+                );
                 Box::pin(async {})
             })
         });
         peer.sctp().transport().on_state_change(Box::new(|state| {
             tracing::info!(state = %state, "dtls transport state");
+            crate::diagnostics::event(
+                "host.rtc.dtlsState",
+                serde_json::json!({"state": state.to_string()}),
+            );
             Box::pin(async {})
         }));
         #[cfg(feature = "media")]
@@ -1227,6 +1239,10 @@ impl HostPeer {
                     }
                     let is_idr = channel.label() == "nanoctl.video-idr.v1";
                     tracing::info!(idr = is_idr, "video data channel opened");
+                    crate::diagnostics::event(
+                        "host.rtc.videoDataChannelOpen",
+                        serde_json::json!({"idr": is_idr, "codec": negotiated.codec.id()}),
+                    );
                     let slot = video_dc_for_channel.clone();
                     if is_idr {
                         *slot.idr_channel.lock().unwrap() = Some(channel.clone());
@@ -1241,11 +1257,19 @@ impl HostPeer {
                     channel.on_message(Box::new(move |message| {
                         if message.data.as_ref() == b"KF" {
                             tracing::info!("video data channel keyframe request received");
+                            crate::diagnostics::event(
+                                "host.video.keyframeRequest",
+                                serde_json::json!({"idr": is_idr}),
+                            );
                             kf.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                         }
                         Box::pin(async {})
                     }));
                     channel.on_close(Box::new(move || {
+                        crate::diagnostics::event(
+                            "host.rtc.videoDataChannelClose",
+                            serde_json::json!({"idr": is_idr}),
+                        );
                         if is_idr {
                             *slot.idr_channel.lock().unwrap() = None;
                         } else {
@@ -1293,12 +1317,30 @@ impl HostPeer {
                                     crate::adaptive::ViewerLimits::parse(&message.data)
                             {
                                 tracing::info!(?limits, "viewer quality limits received");
+                                crate::diagnostics::event(
+                                    "host.control.viewerLimits",
+                                    serde_json::json!({
+                                        "maxBitrateKbps": limits.max_bitrate_kbps,
+                                        "maxWidth": limits.max_width,
+                                        "maxHeight": limits.max_height,
+                                        "maxFps": limits.max_fps,
+                                    }),
+                                );
                                 viewer_limits.send_replace(limits);
                                 return Box::pin(async {});
                             }
                             if message.is_string
                                 && let Some(stats) = crate::adaptive::parse_link_stats(&message.data)
                             {
+                                crate::diagnostics::event(
+                                    "host.control.linkStats",
+                                    serde_json::json!({
+                                        "loss": stats.loss,
+                                        "lost": stats.lost,
+                                        "received": stats.received,
+                                        "rttMs": stats.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
+                                    }),
+                                );
                                 link_feedback.send_replace(Some(crate::adaptive::LinkSample {
                                     fraction_lost: stats.loss,
                                     rtt: stats.rtt,

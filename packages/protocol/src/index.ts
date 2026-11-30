@@ -266,6 +266,7 @@ export type HostInfo = {
   readonly remoteInput: boolean;
   readonly capabilities: DeviceCapabilities & { readonly encoderBackends?: readonly string[] };
   readonly benchMode?: BenchModeInfo;
+  readonly dangerouslyLogEverything?: boolean;
   readonly viewer: {
     readonly identity: {
       readonly login: string;

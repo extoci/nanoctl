@@ -14,6 +14,7 @@ import {
   type GamepadExtendedInput,
   GAMEPAD_CAPABILITY,
 } from "@nanoctl/protocol";
+import { diagEvent } from "./dangerous-diagnostics";
 import { recordDebugEvent } from "./debug-report";
 import { codecLabel, orderVideoCodecs, type CodecChoice } from "./video-codec";
 import { encodeBinaryInput, encodeGamepadHeartbeat, type GamepadStateInput } from "./binary-input";
@@ -274,6 +275,7 @@ export class RemoteSessionController {
   private metrics: RemoteSessionMetrics | null = null;
   private videoTransceiver: RTCRtpTransceiver | null = null;
   private qualityLimits: QualityLimits = {};
+  private statsRollupCounter = 0;
   private viewportObserver: ResizeObserver | null = null;
   private lastViewportQualityKey = "";
   private codecPreferencesApplied = false;
@@ -1224,8 +1226,23 @@ export class RemoteSessionController {
         void this.options.video.play().catch(() => {});
       }
     };
+    peer.oniceconnectionstatechange = () => {
+      if (!this.isCurrent(lifecycle, peer)) return;
+      diagEvent("client.rtc.iceState", {
+        state: peer.iceConnectionState,
+        connectionState: peer.connectionState,
+        signalingState: peer.signalingState,
+        iceGeneration: this.iceGeneration,
+      });
+    };
     peer.onconnectionstatechange = () => {
       if (!this.isCurrent(lifecycle, peer)) return;
+      diagEvent("client.rtc.connectionState", {
+        state: peer.connectionState,
+        iceState: peer.iceConnectionState,
+        signalingState: peer.signalingState,
+        iceGeneration: this.iceGeneration,
+      });
       recordDebugEvent(
         `peer ${peer.connectionState}`,
         `ice ${peer.iceConnectionState}; generation ${this.iceGeneration}`,
@@ -2095,6 +2112,29 @@ export class RemoteSessionController {
     };
   }
 
+  private logStatsRollup(
+    dcStats: { loss: number; lost: number; received: number } | undefined,
+    rttMs: number | null,
+    route: RemoteSessionMetrics["route"],
+  ): void {
+    this.statsRollupCounter = (this.statsRollupCounter + 1) % 4;
+    if (this.statsRollupCounter !== 0) return;
+    const direct = this.webCodecsVideo?.stats();
+    diagEvent("client.rtc.statsRollup", {
+      metrics: this.metrics,
+      route,
+      rttMs,
+      dcLoss: dcStats?.loss ?? null,
+      dcLost: dcStats?.lost ?? null,
+      dcReceived: dcStats?.received ?? null,
+      directDecoded: direct?.decoded ?? null,
+      directDropped: direct?.dropped ?? null,
+      directBytes: direct?.bytes ?? null,
+      directPacketsLost: direct?.packetsLost ?? null,
+      qualityLimits: this.qualityLimits,
+    });
+  }
+
   private async collectStats(lifecycle: number): Promise<void> {
     // Receiver-measured data-channel loss is the host's only congestion
     // signal while video rides the data channel — RTP feedback describes the
@@ -2176,6 +2216,7 @@ export class RemoteSessionController {
         // thin RTP keepalive leg is suppressed. Direct data-channel video has
         // its own byte/frame counters and must not depend on RTP stats existing.
         this.applyDirectVideoStats(dcStats?.loss ?? 0, rttMs, route);
+        this.logStatsRollup(dcStats, rttMs, route);
         this.publishSnapshot();
         return;
       }
@@ -2240,6 +2281,7 @@ export class RemoteSessionController {
         decodeMs: decodeMs !== null && decodeMs >= 0 ? Math.round(decodeMs * 10) / 10 : null,
       };
       this.applyDirectVideoStats(dcStats?.loss ?? 0, rttMs, route);
+      this.logStatsRollup(dcStats, rttMs, route);
       this.publishSnapshot();
     } catch {
       // Stats are advisory. A browser can reject the query while the media path is healthy.

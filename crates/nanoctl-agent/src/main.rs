@@ -168,6 +168,9 @@ enum Command {
         /// Show detailed diagnostics instead of the short run status.
         #[arg(short, long)]
         verbose: bool,
+        /// Write very large structured host+client diagnostic logs for offline performance analysis.
+        #[arg(long)]
+        dangerously_log_everything: bool,
     },
     /// Stop the running agent gracefully.
     Stop,
@@ -387,12 +390,26 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env().ok();
     if log_file.is_none()
         && env_filter.is_none()
-        && matches!(command, Command::Run { verbose: false })
+        && matches!(command, Command::Run { verbose: false, .. })
     {
         registry.with(quiet_layer(std::io::stdout)).init();
         return Ok(());
     }
-    let filter = env_filter.unwrap_or_else(|| EnvFilter::new("nanoctl=info"));
+    let filter = env_filter.unwrap_or_else(|| {
+        EnvFilter::new(
+            if matches!(
+                command,
+                Command::Run {
+                    dangerously_log_everything: true,
+                    ..
+                }
+            ) {
+                "nanoctl=debug"
+            } else {
+                "nanoctl=info"
+            },
+        )
+    });
     if let Some(path) = log_file {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -469,6 +486,15 @@ async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if matches!(
+        &cli.command,
+        Command::Run {
+            dangerously_log_everything: true,
+            ..
+        }
+    ) {
+        diagnostics::enable_dangerously_log_everything();
+    }
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("cannot install TLS provider"))?;
@@ -478,6 +504,20 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Run { .. } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             config.validate()?;
+            crate::diagnostics::event(
+                "host.process.start",
+                serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "platform": crate::platform::PLATFORM,
+                    "arch": crate::platform::ARCHITECTURE,
+                    "quality": serde_json::to_value(&config.quality).unwrap_or_default(),
+                    "features": {
+                        "remoteInput": config.features.remote_input,
+                        "clipboard": config.features.clipboard,
+                        "systemAudio": config.features.system_audio,
+                    },
+                }),
+            );
             #[cfg(windows)]
             if cli.supervised_worker {
                 return service::run_worker(config).await;
@@ -878,8 +918,16 @@ mod tests {
             (vec!["nanoctl", "run", "--verbose"], true),
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            assert!(matches!(cli.command, Command::Run { verbose: value } if value == verbose));
+            assert!(matches!(cli.command, Command::Run { verbose: value, .. } if value == verbose));
         }
+        let cli = Cli::try_parse_from(["nanoctl", "run", "--dangerously-log-everything"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                dangerously_log_everything: true,
+                ..
+            }
+        ));
     }
 
     #[test]
