@@ -206,7 +206,7 @@ final class VideoView: UIView {
             #endif
             if let buffer = entry.buffer {
                 #if DEBUG && targetEnvironment(simulator)
-                networkProbe?.recordRender()
+                networkProbe?.recordRender(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
                 #endif
                 let image = CIImage(cvPixelBuffer: buffer)
                 imageSize = image.extent.size
@@ -262,7 +262,7 @@ final class VideoView: UIView {
         #endif
         if let frame = entry.frame, let buffer = pixelBuffer(frame) {
             #if DEBUG && targetEnvironment(simulator)
-            networkProbe?.recordRender()
+            networkProbe?.recordRender(width: Int(frame.width), height: Int(frame.height))
             #endif
             let image = CIImage(cvPixelBuffer: buffer)
             imageSize = image.extent.size

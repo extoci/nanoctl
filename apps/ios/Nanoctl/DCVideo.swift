@@ -80,6 +80,10 @@ final class DCVideoReceiver {
     private var keyframeInFlightAt: CFAbsoluteTime = 0
     private var pending: [UInt32: (isKey: Bool, parts: Int, got: [Data?], n: Int, firstSeen: CFAbsoluteTime)] = [:]
     private var reordered: [UInt32: (au: Data, isKey: Bool, firstSeen: CFAbsoluteTime)] = [:]
+    // Preserve arrival evidence independently of decode-buffer expiration.
+    // This history is bounded to the missing-frame scan's maximum distance.
+    private var completedSequences: Set<UInt32> = []
+    private var completedOrder: [UInt32] = []
     private var decodedWidth = 0
     private var decodedHeight = 0
     private var newestSeq: UInt32?
@@ -180,7 +184,7 @@ final class DCVideoReceiver {
         var missing = 0
         var seq = expectedSeq
         for _ in 0..<min(Int(distance), 256) {
-            if pending[seq] == nil && reordered[seq] == nil { missing += 1 }
+            if pending[seq] == nil && !completedSequences.contains(seq) { missing += 1 }
             seq &+= 1
         }
         lost += missing
@@ -364,7 +368,13 @@ final class DCVideoReceiver {
         // Loss feedback needs a network-arrival denominator, not a decode
         // denominator. Complete access units still count as received while the
         // decoder waits for an IDR; only late duplicates are excluded.
-        if diff >= 0 { received += 1 }
+        if diff >= 0, completedSequences.insert(seq).inserted {
+            received += 1
+            completedOrder.append(seq)
+            if completedOrder.count > 256 {
+                completedSequences.remove(completedOrder.removeFirst())
+            }
+        }
         if diff < 0 {
             stats.late += 1
             return

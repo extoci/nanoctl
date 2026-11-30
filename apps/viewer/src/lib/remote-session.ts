@@ -1137,7 +1137,13 @@ export class RemoteSessionController {
           } | null)
         : null;
     const restoreRemoteVideo = () => {
-      if (!this.isCurrent(lifecycle, peer) || !this.remoteVideoStream) return;
+      if (!this.isCurrent(lifecycle, peer)) return;
+      this.webCodecsVideo = null;
+      this.previousDirectVideoSample = null;
+      this.previousVideoSample = null;
+      this.previousDecode = null;
+      this.previousLoss = null;
+      if (!this.remoteVideoStream) return;
       if (this.options.video.srcObject !== this.remoteVideoStream) {
         this.options.video.srcObject = this.remoteVideoStream;
         void this.options.video.play().catch(() => {});
@@ -2160,17 +2166,16 @@ export class RemoteSessionController {
       received += entry.received;
     }
     const total = lost + received;
-    // Wait for roughly a second of 30fps evidence so one loss burst does not
-    // permanently forfeit the zero-jitter-buffer path. Once loss persists for
-    // seconds, however, bounded SCTP retransmission has already failed to keep
-    // the reference chain alive; RTP's NACK/jitter machinery is the useful
-    // tailnet-only recovery path. High-RTT paths have even less time to repair
-    // loss inside the data channel's 160ms lifetime, so use a lower threshold.
-    if (total < 24) return;
+    // Require losses in separate reports over at least a second. A single
+    // startup burst must not permanently abandon the direct path.
+    const lossyReports = this.directVideoLossWindow.filter((entry) => entry.lost > 0);
+    if (total < 24 || lossyReports.length < 2 || now - lossyReports[0]!.at < 1_000) return;
     const loss = lost / total;
     const threshold = rttMs !== null && rttMs >= 50 ? 0.02 : 0.05;
     if (loss < threshold) return;
     this.directVideoFallbackRequested = true;
+    this.webCodecsVideo = null;
+    this.previousDirectVideoSample = null;
     diagEvent("client.rtc.directVideoRtpFallback", {
       loss,
       lost,

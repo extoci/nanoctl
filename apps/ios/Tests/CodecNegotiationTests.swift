@@ -5,6 +5,16 @@ import XCTest
 @testable import Nanoctl
 
 final class CodecNegotiationTests: XCTestCase {
+    func testRtpFallbackOverridesAnExplicitHevcPreference() {
+        let order = CodecPreference.orderedCodecs(
+            preference: .hevc,
+            hostCodecs: ["av1", "hevc", "h264"],
+            receivableCodecs: ["av1", "h264"],
+            forceH264: true
+        ) { _ in true }
+        XCTAssertEqual(order, ["h264"])
+    }
+
     func testAutoPrefersHardwareDecodeByEfficiencyAndFallsBackToH264() {
         let order = CodecPreference.orderedCodecs(
             preference: .auto,

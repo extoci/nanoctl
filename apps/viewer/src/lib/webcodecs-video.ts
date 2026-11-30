@@ -1013,6 +1013,9 @@ export function attachDataChannelVideo(
     { isKey: boolean; parts: number; got: Uint8Array[]; n: number; firstSeen: number }
   >();
   const reordered = new Map<number, { au: Uint8Array; isKey: boolean; firstSeen: number }>();
+  // Arrival evidence must outlive decode-buffer cleanup. Keep the same bounded
+  // history as the missing-frame scan so expired complete frames stay received.
+  const completedSequences = new Set<number>();
   let newestSeq: number | null = null;
   // A missing delta invalidates every dependent delta until the next IDR, but
   // those dependent frames are not independent evidence of network loss. When
@@ -1030,7 +1033,7 @@ export function attachDataChannelVideo(
     // The window constants keep real reorder within tens of frames. The bound
     // only prevents a malformed sequence jump from making this loop unbounded.
     for (let i = 0; i < distance && i < 256; i += 1) {
-      if (!pending.has(seq) && !reordered.has(seq)) missing += 1;
+      if (!pending.has(seq) && !completedSequences.has(seq)) missing += 1;
       seq = (seq + 1) >>> 0;
     }
     dcLost += missing;
@@ -1237,7 +1240,13 @@ export function attachDataChannelVideo(
       // Loss feedback needs a network-arrival denominator, not a decode
       // denominator. Complete access units still count as received while the
       // decoder waits for an IDR; only late duplicates are excluded.
-      if (diff >= 0) dcReceived += 1;
+      if (diff >= 0 && !completedSequences.has(seq)) {
+        dcReceived += 1;
+        completedSequences.add(seq);
+        if (completedSequences.size > 256) {
+          completedSequences.delete(completedSequences.values().next().value!);
+        }
+      }
       if (diff < 0) {
         dbg.late = ((dbg.late as number) || 0) + 1;
         return; // Already delivered (or already declared lost).

@@ -49,8 +49,10 @@ enum CodecPreference: String, CaseIterable {
         preference: CodecPreference,
         hostCodecs: [String],
         receivableCodecs: [String],
+        forceH264: Bool = false,
         hardwareDecode: (String) -> Bool = hardwareDecodes
     ) -> [String] {
+        if forceH264 { return ["h264"] }
         var host = Set(hostCodecs.map { $0.lowercased() })
         host.insert("h264") // The agent's software H.264 fallback is always available.
         let receivable = Set(receivableCodecs.map { $0.lowercased() })
@@ -135,6 +137,7 @@ final class Session {
     /// Session-local codec degradation. A persistent HEVC decode fault must not
     /// leave the app black or permanently overwrite the user's codec preference.
     private var forceH264 = false
+    private var forceRtp = false
     private var restoringStreamSettings = false
 
     private(set) var track: RTCVideoTrack?
@@ -274,6 +277,7 @@ final class Session {
         wantsConnection = true
         reconnectAttempts = 0
         forceH264 = false
+        forceRtp = false
         connect(endpoint)
     }
 
@@ -647,7 +651,7 @@ final class Session {
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
             if audioOutputs.isEmpty == false { _ = selectAudioOutput(nil) }
-            try await negotiate(current, injectHevc: codecPreference.injectHevc && !forceH264)
+            try await negotiate(current, injectHevc: codecPreference.injectHevc && !forceH264 && !forceRtp)
         case "signal":
             guard let id = current.id, let peer = current.peer, let signal = message.envelope,
                   signal.belongs(to: id, controller: current.epoch, generation: 0) else { return }
@@ -848,13 +852,13 @@ final class Session {
         // Low-latency raw-video data channels. H.264/HEVC ride as Annex-B
         // access units and AV1 as low-overhead OBU temporal units; all three
         // decode through VideoToolbox on hardware that supports them.
-        if codecPreference.dataChannelCapable {
+        if codecPreference.dataChannelCapable && !forceRtp {
             let videoConfig = RTCDataChannelConfiguration()
             videoConfig.isOrdered = false
             // Time-bounded retransmission repairs isolated SCTP loss for a
             // fraction of an IDR's cost; unordered delivery prevents head-of-line
-            // blocking, and 160ms matches the web viewer and host queue pacing.
-            videoConfig.maxPacketLifeTime = 160
+            // blocking. Allow WAN repair within the receiver's 400ms reorder window.
+            videoConfig.maxPacketLifeTime = 320
             current.video = peer.dataChannel(forLabel: "nanoctl.video.v1", configuration: videoConfig)
             current.videoIdr = peer.dataChannel(forLabel: "nanoctl.video-idr.v1",
                                                 configuration: RTCDataChannelConfiguration())
@@ -932,7 +936,8 @@ final class Session {
         return CodecPreference.orderedCodecs(
             preference: codecPreference,
             hostCodecs: host?.capabilities.codecs ?? ["h264"],
-            receivableCodecs: receivable
+            receivableCodecs: receivable,
+            forceH264: forceH264
         )
     }
 
@@ -945,7 +950,7 @@ final class Session {
             return name == "rtx" || name == "red" || name == "fec" || name == "ulpfec"
         }
         let media = caps.filter { cap in
-            !auxiliary.contains { $0.name == cap.name }
+            !auxiliary.contains { $0.name == cap.name } && (!forceH264 || cap.name.lowercased() == "h264")
         }
         let rank: (RTCRtpCodecCapability) -> Int = { cap in
             order.firstIndex(of: cap.name.lowercased()) ?? order.count
@@ -1013,6 +1018,7 @@ final class Session {
 
     func resetCodecFallback() {
         forceH264 = false
+        forceRtp = false
     }
 
     /// RTP frames share the thin keepalive leg while data-channel video is
@@ -1027,10 +1033,16 @@ final class Session {
     /// outcome is better than a trustworthy-looking black screen.
     private func dataChannelDecoderFailed(_ current: Connection) {
         guard connection === current else { return }
-        if codec == "hevc", !forceH264 {
+        fallbackToRtp(current)
+    }
+
+    private func fallbackToRtp(_ current: Connection) {
+        guard connection === current else { return }
+        forceRtp = true
+        if (current.dcVideo?.codec?.rawValue ?? codec) == "hevc", !forceH264 {
             forceH264 = true
-            sessionLog.error("HEVC decoder persistently faulted; retrying as H.264")
-            state = "HEVC decoder failed. Retrying with H.264…"
+            sessionLog.notice("Direct HEVC unavailable; reconnecting with H.264 over RTP")
+            state = "Reconnecting video…"
             if let endpoint { connect(endpoint) }
             return
         }
@@ -1059,8 +1071,7 @@ final class Session {
         statsTask = nil
         statsTask = Task { [weak self, weak current] in
             while !Task.isCancelled {
-                let interval: Duration = current?.dcVideo != nil ? .milliseconds(250) : .seconds(1)
-                try? await Task.sleep(for: interval)
+                try? await Task.sleep(for: .seconds(1))
                 guard let self, let current, self.connection === current else { return }
                 await self.collectStats(current)
             }
@@ -1159,7 +1170,8 @@ final class Session {
         // Receiver-measured loss plus frame counts and ICE RTT are the host's
         // congestion signals while video rides the data channel: RTP feedback
         // describes the thin keepalive leg, not real egress, so report them at
-        // 250ms cadence while keeping the HUD and liveness checks on a 1s window.
+        // one-second windows so an isolated missing frame is not amplified by
+        // draining a tiny arrival denominator every 250ms.
         var linkStats: [String: Any] = [
             "type": "link-stats",
             "loss": loss,
@@ -1176,21 +1188,23 @@ final class Session {
         // is not keeping the reference chain alive. RTP's NACK/jitter machinery
         // is the useful recovery path on lossy high-RTT tailnet routes; clean
         // links keep the zero-jitter data-channel path.
-        current.dcLossWindow.append((at: now, lost: lost, received: frames))
-        current.dcLossWindow = current.dcLossWindow.filter { now.timeIntervalSince($0.at) <= 3 }
+        let feedbackAt = ProcessInfo.processInfo.systemUptime
+        current.dcLossWindow.append((at: feedbackAt, lost: lost, received: frames))
+        current.dcLossWindow = current.dcLossWindow.filter { feedbackAt - $0.at <= 3 }
         let windowLost = current.dcLossWindow.reduce(0) { $0 + $1.lost }
         let windowReceived = current.dcLossWindow.reduce(0) { $0 + $1.received }
         let windowTotal = windowLost + windowReceived
-        if !current.dcRtpFallbackRequested, windowTotal >= 24 {
+        let lossyReports = current.dcLossWindow.filter { $0.lost > 0 }
+        if !current.dcRtpFallbackRequested, windowTotal >= 24,
+           lossyReports.count >= 2, let firstLoss = lossyReports.first,
+           feedbackAt - firstLoss.at >= 1 {
             let windowLoss = Double(windowLost) / Double(windowTotal)
             let fallbackRttMs = rttMs ?? current.lastIceRttMs
             let threshold = fallbackRttMs != nil && fallbackRttMs! >= 50 ? 0.02 : 0.05
             if windowLoss >= threshold {
                 current.dcRtpFallbackRequested = true
                 sessionLog.error("data-channel video loss persisted; falling back to RTP")
-                current.video?.close()
-                current.videoIdr?.close()
-                deactivateDataChannelVideo(current)
+                fallbackToRtp(current)
                 return
             }
         }
@@ -1376,7 +1390,7 @@ private final class Connection {
     var dcStatsBytes = 0
     var dcHudFrames = 0
     var dcHudLost = 0
-    var dcLossWindow: [(at: Date, lost: Int, received: Int)] = []
+    var dcLossWindow: [(at: TimeInterval, lost: Int, received: Int)] = []
     var dcRtpFallbackRequested = false
     var lastIceRttMs: Double?
     var videoSilentSeconds = 0

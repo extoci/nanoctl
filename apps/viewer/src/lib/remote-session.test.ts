@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { encodeGamepadFeedback, decodeGamepadExtendedInput } from "@nanoctl/protocol";
 import { RemoteSessionController, wheelPixels, type HostSignalRow } from "./remote-session";
@@ -1310,6 +1310,7 @@ class FakePeer {
 describe("direct video RTP fallback", () => {
   test("persistent loss on a high-RTT path abandons data-channel video once", () => {
     installBrowserGlobals(() => 0);
+    const clock = spyOn(performance, "now").mockReturnValue(1_000);
     const controller = new RemoteSessionController({
       sessionId: "session",
       controllerEpoch: "controller",
@@ -1340,10 +1341,90 @@ describe("direct video RTP fallback", () => {
 
     privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
     expect(fallbacks).toBe(0);
+    clock.mockReturnValue(2_000);
+    privateController.considerDirectVideoRtpFallback({ lost: 0, received: 20 }, 100);
+    expect(fallbacks).toBe(0);
+    clock.mockReturnValue(2_500);
     privateController.considerDirectVideoRtpFallback({ lost: 1, received: 19 }, 100);
     expect(fallbacks).toBe(1);
+    expect((controller as unknown as { webCodecsVideo: unknown }).webCodecsVideo).toBeNull();
     privateController.considerDirectVideoRtpFallback({ lost: 20, received: 0 }, 100);
     expect(fallbacks).toBe(1);
+    clock.mockRestore();
+  });
+
+  test("closing the direct path restores RTP rendering and live RTP metrics", async () => {
+    const intervals: (() => void)[] = [];
+    installBrowserGlobals((callback) => {
+      intervals.push(callback);
+      return intervals.length;
+    });
+    defineGlobal(
+      "VideoDecoder",
+      class {
+        close() {}
+      },
+    );
+    defineGlobal(
+      "MediaStreamTrackGenerator",
+      class {
+        track = { stop() {} };
+        writable = new WritableStream();
+      },
+    );
+    const peer = Object.assign(new FakePeer(), {
+      remoteDescription: {
+        sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
+      },
+    });
+    const video = Object.assign(new FakeVideo(), { ownerDocument: { createElement: () => ({}) } });
+    const controller = new RemoteSessionController({
+      sessionId: "fallback-session",
+      controllerEpoch: "controller",
+      displays: [],
+      iceServers: [],
+      video: video as unknown as HTMLVideoElement,
+      operations: { sendSignal: async () => null, endSession: async () => null },
+      peerFactory: () => peer as unknown as RTCPeerConnection,
+      onSnapshot: () => {},
+    });
+    await controller.start();
+    peer.channels.get("nanoctl.video.v1")!.onopen?.();
+    const stream = new FakeMediaStream();
+    peer.ontrack?.({
+      track: { kind: "video" },
+      receiver: {},
+      streams: [stream],
+    } as unknown as RTCTrackEvent);
+    const internals = controller as unknown as { webCodecsVideo: { fallbackToRtp(): void } | null };
+    expect(internals.webCodecsVideo).not.toBeNull();
+    internals.webCodecsVideo!.fallbackToRtp();
+    expect(internals.webCodecsVideo).toBeNull();
+    expect(video.srcObject).toBe(stream);
+    for (const second of [1, 2]) {
+      peer.stats.set("video", {
+        id: "video",
+        type: "inbound-rtp",
+        kind: "video",
+        timestamp: second * 1000,
+        bytesReceived: second * 100_000,
+        framesDecoded: second * 60,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        decoderImplementation: "native",
+      });
+      for (const callback of intervals) callback();
+      await flushSignals();
+    }
+    expect(controller.snapshot.metrics).toMatchObject({
+      fps: 60,
+      bitrateKbps: 800,
+      decoder: "native",
+    });
+    expect(peer.sent.filter(([, message]) => message.includes('"type":"link-stats"'))).toHaveLength(
+      0,
+    );
+    await controller.stop();
   });
 });
 
@@ -2199,6 +2280,10 @@ describe("webcodecs video gating and teardown", () => {
       now = 1_501;
       for (const callback of intervals) callback();
       expect(channel.sent).toContain("KF");
+      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0.25, lost: 1, received: 3 });
+      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 0 });
+      receive(4, true);
+      expect(handle.takeLinkLoss?.()).toEqual({ loss: 0, lost: 0, received: 1 });
     } finally {
       Date.now = originalNow;
       handle.drop();

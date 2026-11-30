@@ -2,6 +2,20 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    func testExpiredCompleteFramesAreNotCountedAsMissing() {
+        let receiver = DCVideoReceiver()
+        receiver.receive(message(0, keyframe: true, payload: [0, 0, 0, 1, 0x67]))
+        receiver.receive(message(2))
+        receiver.receive(message(3))
+        Thread.sleep(forTimeInterval: 0.6)
+        let stats = receiver.takeLinkStats()
+        XCTAssertEqual(stats.lost, 1)
+        XCTAssertEqual(stats.frames, 3)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+        receiver.receive(message(4, keyframe: true))
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+    }
+
     private func message(_ seq: UInt32, keyframe: Bool = false, payload: [UInt8] = [1]) -> Data {
         var data = Data()
         var wireSeq = seq.littleEndian

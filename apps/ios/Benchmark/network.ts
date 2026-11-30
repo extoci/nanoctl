@@ -85,6 +85,8 @@ type Report = {
     inputReady: boolean;
     viewportWidth?: number;
     viewportHeight?: number;
+    renderedWidth?: number;
+    renderedHeight?: number;
     renders: number;
     dcMessages: number;
     dcFed: number;
@@ -138,19 +140,39 @@ await runCommand([
   "crates/nanoctl-agent/Cargo.toml",
 ]);
 
-// simctl cannot rotate a Simulator directly. One Rotate Left command always
-// leaves it in some landscape orientation, including when it was already
-// landscape, which lets the 4:3 loopback host reach its full 1080p height.
+// Rotate only a portrait device. An unconditional quarter turn would put a
+// Simulator left in landscape by the previous run back into portrait.
 if (process.platform === "darwin") {
-  await runCommand([
-    "osascript",
-    "-e",
-    'tell application "Simulator" to activate',
-    "-e",
-    "delay 0.2",
-    "-e",
-    'tell application "System Events" to key code 123 using command down',
-  ]);
+  const orientationDirectory = await mkdtemp(join(tmpdir(), "nanoctl-orientation-"));
+  try {
+    const screenshot = join(orientationDirectory, "screen.png");
+    await sim("io", device, "screenshot", screenshot);
+    const dimensions = await runCommand([
+      "sips",
+      "-g",
+      "pixelWidth",
+      "-g",
+      "pixelHeight",
+      screenshot,
+    ]);
+    const width = Number(/pixelWidth: (\d+)/.exec(dimensions)?.[1]);
+    const height = Number(/pixelHeight: (\d+)/.exec(dimensions)?.[1]);
+    if (!(width > 0 && height > 0)) throw new Error("Could not read Simulator orientation");
+    if (height > width) {
+      await runCommand(["open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", device]);
+      await runCommand([
+        "osascript",
+        "-e",
+        'tell application "Simulator" to activate',
+        "-e",
+        "delay 0.2",
+        "-e",
+        'tell application "System Events" to key code 123 using command down',
+      ]);
+    }
+  } finally {
+    await rm(orientationDirectory, { recursive: true, force: true });
+  }
 }
 
 const markerBrowser = await chromium.launch({
@@ -362,6 +384,12 @@ try {
         0,
         ...report.samples.map((sample) => sample.viewportHeight ?? 0),
       );
+      const renderedSamples = report.samples.filter(
+        (sample) => sample.at >= analysisStart && (sample.renderedHeight ?? 0) > 0,
+      );
+      const minRenderedHeight = Math.min(
+        ...renderedSamples.map((sample) => sample.renderedHeight!),
+      );
       const summary = {
         description: scenario.description,
         impairment: scenario.impairment,
@@ -376,6 +404,7 @@ try {
         codec: last?.codec,
         inputReady: last?.inputReady,
         maxViewportHeight,
+        minRenderedHeight: Number.isFinite(minRenderedHeight) ? minRenderedHeight : null,
         dc: last && {
           messages: last.dcMessages,
           fed: last.dcFed,
@@ -400,9 +429,10 @@ try {
       if (maxGapMs > scenario.maxGapMs)
         failures.push(`${name}: max gap ${maxGapMs.toFixed(0)}ms > ${scenario.maxGapMs}ms`);
       if (!last?.inputReady) failures.push(`${name}: input channel is not ready`);
-      if (maxViewportHeight < 1080)
+      const requiredHeight = scenario.av1Fixture ? 120 : 1080;
+      if (!renderedSamples.length || minRenderedHeight < requiredHeight)
         failures.push(
-          `${name}: viewport quality cap height ${maxViewportHeight} < 1080; rotate the Simulator landscape`,
+          `${name}: rendered video height ${summary.minRenderedHeight ?? "unknown"} < ${requiredHeight}`,
         );
       if (!last?.state.startsWith("Live")) failures.push(`${name}: final state is ${last?.state}`);
       if (scenario.restartAtMs && recoveryMs === undefined)

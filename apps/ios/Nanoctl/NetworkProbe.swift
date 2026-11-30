@@ -37,6 +37,8 @@ final class NetworkProbe {
         let inputReady: Bool
         let viewportWidth: Int?
         let viewportHeight: Int?
+        let renderedWidth: Int
+        let renderedHeight: Int
         let renders: Int
         let dcMessages: Int
         let dcFed: Int
@@ -65,6 +67,8 @@ final class NetworkProbe {
     private let started = CACurrentMediaTime()
     private let epochOffset = Date().timeIntervalSince1970 - CACurrentMediaTime()
     private var renders: [Double] = []
+    private var renderedWidth = 0
+    private var renderedHeight = 0
     private var states: [StateChange] = []
     private var samples: [Sample] = []
     private var lastState: String?
@@ -82,7 +86,9 @@ final class NetworkProbe {
 
     deinit { task?.cancel() }
 
-    func recordRender() {
+    func recordRender(width: Int, height: Int) {
+        renderedWidth = width
+        renderedHeight = height
         renders.append(CACurrentMediaTime() - started)
         if renders.count > 5000 { renders.removeFirst(renders.count - 5000) }
     }
@@ -98,7 +104,8 @@ final class NetworkProbe {
         samples.append(Sample(
             at: now, state: diagnostics.state, transport: diagnostics.transport, codec: diagnostics.codec,
             inputReady: diagnostics.inputReady, viewportWidth: diagnostics.viewportWidth,
-            viewportHeight: diagnostics.viewportHeight, renders: renders.count,
+            viewportHeight: diagnostics.viewportHeight,
+            renderedWidth: renderedWidth, renderedHeight: renderedHeight, renders: renders.count,
             dcMessages: diagnostics.dcMessages, dcFed: diagnostics.dcFed, dcDecoded: diagnostics.dcDecoded,
             dcDropped: diagnostics.dcDropped, dcGaps: diagnostics.dcGaps,
             dcKeyframeRequests: diagnostics.dcKeyframeRequests, dcFaulted: diagnostics.dcFaulted,
