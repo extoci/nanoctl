@@ -7,8 +7,8 @@ mod session;
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    ScrollWheelEvent, SharedString, Subscription, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size, surface,
+    ScrollWheelEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size, surface,
 };
 use protocol::*;
 use session::{Event, SessionHandle};
@@ -50,6 +50,10 @@ struct AppView {
     focus_subscription: Option<Subscription>,
     window_active: bool,
     last_input: Instant,
+    controls_touched: Instant,
+    more_open: bool,
+    show_logs: bool,
+    logs: Vec<String>,
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -66,10 +70,14 @@ impl Render for AppView {
         self.window_active = active;
         while let Ok(e) = self.events.try_recv() {
             match e {
-                Event::Progress(s) => self.status = s.into(),
+                Event::Progress(s) => {
+                    self.status = s.into();
+                    push_log(&mut self.logs, self.status.clone());
+                }
                 Event::Host(h) => {
                     self.host = Some(*h);
                     self.status = "Connected".into();
+                    push_log(&mut self.logs, self.status.clone());
                     self.connecting = false
                 }
                 Event::Frame(f) => {
@@ -78,13 +86,16 @@ impl Render for AppView {
                     self.frame = Some(f.0)
                 }
                 Event::Stats(s) => self.stats = s,
-                Event::Log(s) => self.status = s,
-                Event::Error(s) => self.status = s,
+                Event::Log(s) | Event::Error(s) => {
+                    self.status = s;
+                    push_log(&mut self.logs, self.status.clone());
+                }
                 Event::Closed {
                     reason: s,
                     reconnecting: false,
                 } => {
                     self.status = s;
+                    push_log(&mut self.logs, self.status.clone());
                     self.session = None;
                     self.frame = None;
                     self.connecting = false
@@ -150,9 +161,14 @@ impl Render for AppView {
                 cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
             );
         if connected {
-            let show_controls = self.last_input.elapsed() < std::time::Duration::from_secs(4)
-                || self.clipboard_prompt
-                || self.frame.is_none();
+            if self.controls
+                && self.controls_touched.elapsed() >= std::time::Duration::from_secs(6)
+                && !self.clipboard_prompt
+            {
+                self.controls = false;
+                self.more_open = false;
+            }
+            let show_controls = self.controls || self.clipboard_prompt || self.frame.is_none();
             let mut area = div()
                 .size_full()
                 .flex()
@@ -173,121 +189,229 @@ impl Render for AppView {
             if let Some(f) = self.frame.clone() {
                 area = area.child(surface(f).size_full())
             } else {
+                let pending_host = self
+                    .host
+                    .as_ref()
+                    .map(|h| h.hostName.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| endpoint_label(&self.address));
+                let detail = if self.status.is_empty() {
+                    "Preparing your desktop".to_string()
+                } else {
+                    self.status.clone()
+                };
+                let lower = detail.to_lowercase();
+                let stage = if lower.contains("media") || lower.contains("video") {
+                    2
+                } else if lower.contains("network")
+                    || lower.contains("ice")
+                    || lower.contains("peer")
+                {
+                    1
+                } else {
+                    0
+                };
                 area = area.child(
                     div()
                         .size_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .flex_col()
-                        .gap_3()
                         .child(
                             div()
-                                .text_size(px(34.))
-                                .font_weight(FontWeight::BOLD)
-                                .child("Opening the machine"),
-                        )
-                        .child(div().text_sm().text_color(rgb(0x8d8d8d)).child(
-                            if self.status.is_empty() {
-                                "Negotiating media".into()
-                            } else {
-                                self.status.clone()
-                            },
-                        )),
+                                .w(px(342.))
+                                .bg(rgb(0x24262a))
+                                .border_1()
+                                .border_color(rgb(0x383c42))
+                                .rounded(px(34.))
+                                .p_5()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(pending_host),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(0x8f969e))
+                                                .child("Preparing your desktop"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(progress_step("Signaling", stage == 0, stage > 0))
+                                        .child(progress_line(stage > 0))
+                                        .child(progress_step("Network", stage == 1, stage > 1))
+                                        .child(progress_line(stage > 1))
+                                        .child(progress_step("Media", stage == 2, false)),
+                                )
+                                .child(div().text_sm().text_color(rgb(0x8f969e)).child(detail))
+                                .child(div().flex().justify_center().child(action_button(
+                                    cx,
+                                    "Cancel",
+                                    "cancel-connect",
+                                    |this, _, cx| {
+                                        if let Some(s) = this.session.take() {
+                                            s.disconnect()
+                                        }
+                                        this.status.clear();
+                                        this.connecting = false;
+                                        cx.notify()
+                                    },
+                                ))),
+                        ),
                 )
             }
-            area = area.child(
-                div()
-                    .absolute()
-                    .top(px(14.))
-                    .left(px(14.))
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(0x101010))
-                    .border_1()
-                    .border_color(rgb(0x282828))
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(7.)).rounded_md().bg(rgb(0x34d399)))
-                    .child(
-                        div().text_sm().child(
-                            self.host
-                                .as_ref()
-                                .map(|h| h.hostName.clone())
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| "nanoctl session".into()),
-                        ),
-                    ),
-            );
+            let mut chrome = div()
+                .absolute()
+                .top(px(14.))
+                .right(px(14.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.controls_touched = Instant::now();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
             if show_controls {
+                chrome = chrome
+                    .child(chrome_button(
+                        cx,
+                        "♪",
+                        "sound",
+                        self.audio_enabled,
+                        |this, _, cx| this.toggle_audio(cx),
+                    ))
+                    .child(chrome_button(cx, "⧉", "paste", false, |this, _, cx| {
+                        this.paste_host(cx)
+                    }))
+                    .child(chrome_button(cx, "▣", "display", false, |this, _, cx| {
+                        this.next_display(cx)
+                    }))
+                    .child(chrome_button(cx, "≡", "stream", false, |this, _, cx| {
+                        this.next_preset(cx)
+                    }))
+                    .child(chrome_button(
+                        cx,
+                        "…",
+                        "more",
+                        self.more_open,
+                        |this, _, cx| {
+                            this.more_open = !this.more_open;
+                            cx.notify()
+                        },
+                    ));
+            }
+            chrome = chrome.child(chrome_button(
+                cx,
+                if show_controls { "×" } else { "⌄" },
+                "toggle-controls",
+                false,
+                |this, _, cx| {
+                    this.controls = !this.controls;
+                    this.controls_touched = Instant::now();
+                    if !this.controls {
+                        this.more_open = false;
+                    }
+                    cx.notify()
+                },
+            ));
+            area = area.child(chrome);
+            if self.more_open && show_controls {
                 area = area.child(
                     div()
                         .absolute()
-                        .bottom(px(16.))
-                        .left(px(0.))
-                        .w_full()
-                        .h(px(52.))
+                        .top(px(66.))
+                        .right(px(14.))
+                        .w(px(240.))
+                        .bg(rgb(0x24262a))
+                        .border_1()
+                        .border_color(rgb(0x383c42))
+                        .rounded(px(22.))
+                        .py_1()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .bg(rgb(0x101010))
-                                .border_1()
-                                .border_color(rgb(0x2b2b2b))
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .on_mouse_move(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.last_input = Instant::now();
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                )
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                )
-                                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                                .child(action_button(cx, "Sound", "sound", |this, _, cx| {
-                                    this.toggle_audio(cx)
-                                }))
-                                .child(action_button(cx, "Output", "output", |this, _, cx| {
-                                    this.next_audio_output(cx)
-                                }))
-                                .child(action_button(cx, "Display", "display", |this, _, cx| {
-                                    this.next_display(cx)
-                                }))
-                                .child(action_button(cx, "Preset", "preset", |this, _, cx| {
-                                    this.next_preset(cx)
-                                }))
-                                .child(action_button(cx, "Stats", "stats", |this, _, cx| {
-                                    this.store.show_stats = !this.store.show_stats;
-                                    this.store.save();
-                                    cx.notify()
-                                }))
-                                .child(action_button(cx, "Full", "fullscreen", |_, w, cx| {
-                                    w.toggle_fullscreen();
-                                    cx.notify()
-                                }))
-                                .child(action_button(cx, "Paste", "paste", |this, _, cx| {
-                                    this.paste_host(cx)
-                                }))
-                                .child(action_button(cx, "End", "disconnect", |this, _, cx| {
-                                    if let Some(s) = this.session.take() {
-                                        s.disconnect()
-                                    }
-                                    this.status.clear();
-                                    cx.notify()
-                                })),
-                        ),
+                        .flex_col()
+                        .on_mouse_move(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.controls_touched = Instant::now();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(menu_label("Host"))
+                        .child(menu_row(cx, "Host output", "menu-output", |this, _, cx| {
+                            this.next_audio_output(cx)
+                        }))
+                        .child(menu_row(
+                            cx,
+                            "Paste to host",
+                            "menu-paste",
+                            |this, _, cx| this.paste_host(cx),
+                        ))
+                        .child(menu_row(cx, "Display", "menu-display", |this, _, cx| {
+                            this.next_display(cx)
+                        }))
+                        .child(menu_label("Stream"))
+                        .child(menu_row(cx, "Preset", "menu-preset", |this, _, cx| {
+                            this.next_preset(cx)
+                        }))
+                        .child(menu_row(
+                            cx,
+                            if self.store.show_stats {
+                                "Hide stats"
+                            } else {
+                                "Show stats"
+                            },
+                            "menu-stats",
+                            |this, _, cx| {
+                                this.store.show_stats = !this.store.show_stats;
+                                this.store.save();
+                                cx.notify()
+                            },
+                        ))
+                        .child(menu_row(cx, "Fullscreen", "menu-fullscreen", |_, w, cx| {
+                            w.toggle_fullscreen();
+                            cx.notify()
+                        }))
+                        .child(menu_row(
+                            cx,
+                            "Disconnect",
+                            "menu-disconnect",
+                            |this, _, cx| {
+                                if let Some(s) = this.session.take() {
+                                    s.disconnect()
+                                }
+                                this.status.clear();
+                                cx.notify()
+                            },
+                        )),
                 )
             }
             if self.clipboard_prompt {
@@ -304,10 +428,10 @@ impl Render for AppView {
                         .child(
                             div()
                                 .w(px(360.))
-                                .bg(rgb(0x101010))
+                                .bg(rgb(0x24262a))
                                 .border_1()
-                                .border_color(rgb(0x303030))
-                                .rounded_md()
+                                .border_color(rgb(0x383c42))
+                                .rounded(px(22.))
                                 .p_4()
                                 .flex()
                                 .flex_col()
@@ -342,12 +466,12 @@ impl Render for AppView {
                 area = area.child(
                     div()
                         .absolute()
-                        .top(px(14.))
-                        .right(px(14.))
-                        .bg(rgb(0x101010))
+                        .bottom(px(14.))
+                        .left(px(14.))
+                        .bg(rgb(0x24262a))
                         .border_1()
-                        .border_color(rgb(0x282828))
-                        .rounded_md()
+                        .border_color(rgb(0x383c42))
+                        .rounded(px(16.))
                         .px_3()
                         .py_2()
                         .text_xs()
@@ -362,8 +486,8 @@ impl Render for AppView {
             root.child(area)
         } else {
             let accent = rgb(0x57adff);
-            let glass = rgb(0x131518);
-            let glass_border = rgb(0x25292e);
+            let glass = rgb(0x24262a);
+            let glass_border = rgb(0x383c42);
             let secondary = rgb(0x8f969e);
             let tertiary = rgb(0x626972);
             let discovered_keys: Vec<String> = self
@@ -406,6 +530,7 @@ impl Render for AppView {
                                 .bg(glass)
                                 .border_1()
                                 .border_color(glass_border)
+                                .hover(|d| d.bg(rgb(0x292c31)))
                                 .px_4()
                                 .flex()
                                 .items_center()
@@ -436,8 +561,9 @@ impl Render for AppView {
                                             .id("clear-address")
                                             .size(px(24.))
                                             .rounded_full()
+                                            .bg(rgb(0x363a40))
                                             .cursor_pointer()
-                                            .text_color(tertiary)
+                                            .text_color(rgb(0xd8dce1))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -456,9 +582,10 @@ impl Render for AppView {
                             div()
                                 .id("connect")
                                 .w_full()
-                                .h(px(44.))
+                                .h(px(56.))
                                 .rounded_full()
                                 .bg(accent)
+                                .hover(|d| d.bg(rgb(0x69baff)))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -543,6 +670,7 @@ impl Render for AppView {
                                                 .h(px(56.))
                                                 .px_3()
                                                 .cursor_pointer()
+                                                .hover(|d| d.bg(rgb(0x2a2d32)))
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
@@ -630,6 +758,7 @@ impl Render for AppView {
                                                 .h(px(48.))
                                                 .px_3()
                                                 .cursor_pointer()
+                                                .hover(|d| d.bg(rgb(0x2a2d32)))
                                                 .flex()
                                                 .items_center()
                                                 .when(index + 1 < recent_count, |d| {
@@ -707,12 +836,87 @@ impl Render for AppView {
                     ),
             );
             c = c.child(
-                div()
-                    .w(px(420.))
-                    .flex()
-                    .justify_end()
-                    .child(div().text_xs().text_color(secondary).child("Logs")),
+                div().w(px(420.)).flex().justify_end().child(
+                    div()
+                        .id("open-logs")
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(secondary)
+                        .child("Logs")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_logs = true;
+                                this.editing = false;
+                                cx.notify()
+                            }),
+                        ),
+                ),
             );
+            if self.show_logs {
+                let log_text = if self.logs.is_empty() {
+                    "No log entries yet.".to_string()
+                } else {
+                    self.logs.join("\n")
+                };
+                c = c.child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(520.))
+                                .h(px(360.))
+                                .bg(glass)
+                                .border_1()
+                                .border_color(glass_border)
+                                .rounded(px(22.))
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("Debug logs"),
+                                        )
+                                        .child(action_button(
+                                            cx,
+                                            "Done",
+                                            "close-logs",
+                                            |this, _, cx| {
+                                                this.show_logs = false;
+                                                this.editing = true;
+                                                cx.notify()
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .id("logs-scroll")
+                                        .overflow_y_scroll()
+                                        .rounded(px(14.))
+                                        .bg(rgb(0x17191d))
+                                        .p_3()
+                                        .text_xs()
+                                        .text_color(secondary)
+                                        .child(log_text),
+                                ),
+                        ),
+                )
+            }
             if !self.status.is_empty() {
                 c = c.child(
                     div()
@@ -740,6 +944,15 @@ impl Render for AppView {
             root.child(c)
         }
     }
+}
+fn push_log(logs: &mut Vec<String>, line: String) {
+    if line.trim().is_empty() || logs.last() == Some(&line) {
+        return;
+    }
+    if logs.len() >= 200 {
+        logs.remove(0);
+    }
+    logs.push(line);
 }
 fn endpoint_label(url_text: &str) -> String {
     url::Url::parse(url_text)
@@ -776,6 +989,166 @@ fn ctrl(t: &str, id: &str) -> impl IntoElement {
         .cursor_pointer()
         .child(t.to_string())
 }
+fn progress_step(label: &str, active: bool, complete: bool) -> impl IntoElement {
+    let color = if complete {
+        rgb(0x3ddb8a)
+    } else if active {
+        rgb(0x57adff)
+    } else {
+        rgb(0x626972)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .child(div().size(px(10.)).rounded_full().bg(color))
+        .child(
+            div()
+                .text_xs()
+                .text_color(if active || complete {
+                    rgb(0xf2f2f2)
+                } else {
+                    rgb(0x626972)
+                })
+                .child(label.to_string()),
+        )
+}
+fn progress_line(complete: bool) -> impl IntoElement {
+    div().w(px(16.)).h(px(2.)).mb_4().bg(if complete {
+        rgb(0x3ddb8a)
+    } else {
+        rgb(0x383c42)
+    })
+}
+
+fn chrome_button(
+    cx: &Context<AppView>,
+    t: &str,
+    id: &str,
+    active: bool,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .size(px(44.))
+        .rounded_full()
+        .bg(if active { rgb(0x57adff) } else { rgb(0x24262a) })
+        .border_1()
+        .border_color(if active { rgb(0x57adff) } else { rgb(0x383c42) })
+        .hover(|d| d.bg(if active { rgb(0x69baff) } else { rgb(0x2d3035) }))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(0xffffff))
+        .text_size(px(17.))
+        .font_weight(FontWeight::BOLD)
+        .child(t.to_string())
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.controls_touched = Instant::now();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.controls_touched = Instant::now();
+                f(this, w, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+fn menu_label(t: &str) -> impl IntoElement {
+    div()
+        .px_3()
+        .pt_2()
+        .pb_1()
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(0x8f969e))
+        .child(t.to_string())
+}
+fn menu_row(
+    cx: &Context<AppView>,
+    t: &str,
+    id: &str,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .w_full()
+        .h(px(40.))
+        .px_3()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .hover(|d| d.bg(rgb(0x2e3237)))
+        .text_sm()
+        .child(t.to_string())
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.controls_touched = Instant::now();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.more_open = false;
+                this.controls_touched = Instant::now();
+                f(this, w, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
+fn menu_danger_row(
+    cx: &Context<AppView>,
+    t: &str,
+    id: &str,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .w_full()
+        .h(px(40.))
+        .px_3()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .hover(|d| d.bg(rgb(0x2e3237)))
+        .text_sm()
+        .text_color(rgb(0xff6b62))
+        .child(t.to_string())
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.controls_touched = Instant::now();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.more_open = false;
+                this.controls_touched = Instant::now();
+                f(this, w, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
 fn action_button(
     cx: &Context<AppView>,
     t: &str,
@@ -784,23 +1157,26 @@ fn action_button(
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(id.to_string()))
-        .px_3()
-        .py_1()
-        .bg(rgb(0x151515))
+        .px_4()
+        .py_2()
+        .bg(rgb(0x24262a))
         .border_1()
-        .border_color(rgb(0x2b2b2b))
-        .rounded_md()
+        .border_color(rgb(0x383c42))
+        .rounded_full()
+        .hover(|d| d.bg(rgb(0x2d3035)))
         .cursor_pointer()
-        .text_color(rgb(0xe8e8e8))
+        .text_color(rgb(0xf2f2f2))
         .child(t.to_string())
         .on_mouse_move(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.last_input = Instant::now();
+            this.controls_touched = Instant::now();
         }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
+                this.controls_touched = Instant::now();
                 f(this, w, cx)
             }),
         )
@@ -969,6 +1345,10 @@ impl AppView {
     fn key(&mut self, e: &KeyDownEvent, down: bool, cx: &mut Context<Self>) {
         if self.session.is_none() {
             if self.editing {
+                if e.keystroke.key == "enter" {
+                    self.start(cx);
+                    return;
+                }
                 if e.keystroke.key == "backspace" {
                     self.address.pop();
                 } else if let Some(c) = &e.keystroke.key_char {
@@ -1204,6 +1584,12 @@ fn main() {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("nanoctl".into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(560.), px(600.))),
                     ..Default::default()
                 },
                 |_, cx| {
@@ -1226,7 +1612,7 @@ fn main() {
                         status: String::new(),
                         stats: String::new(),
                         connecting: false,
-                        controls: true,
+                        controls: false,
                         view_w: 1120.0,
                         view_h: 760.0,
                         pending_clipboard: None,
@@ -1243,6 +1629,10 @@ fn main() {
                         focus_subscription: None,
                         window_active: true,
                         last_input: Instant::now(),
+                        controls_touched: Instant::now(),
+                        more_open: false,
+                        show_logs: false,
+                        logs: vec![],
                     })
                 },
             )
