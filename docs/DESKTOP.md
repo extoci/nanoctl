@@ -97,7 +97,7 @@ The CLI also checks app copies beside the current executable and the legacy `nan
 
 ## Implemented behavior in this PR
 
-- Native Rust/GPUI macOS window; no browser, Electron or embedded web viewer. The connect flow uses a minimal monochrome Hex-inspired layout with large typography, card rows, and a floating collapsible session control dock.
+- Native Rust/GPUI macOS window; no browser, Electron or embedded web viewer. The connect flow ports the iOS home layout to desktop: a centered nanoctl title, capsule address field, prominent accent Connect button, grouped tailnet and recent-host rows, and a small Settings section for desktop-only local sharing. Sessions use a floating collapsible control dock.
 - Manual address entry, persisted recents, and tailnet discovery seeded through `/v1/hosts` on recent agents.
 - Same-window connect/disconnect session flow.
 - WebSocket `/v1/connect` protocol v2 offer/answer and trickle ICE.

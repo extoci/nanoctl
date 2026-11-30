@@ -361,215 +361,411 @@ impl Render for AppView {
             }
             root.child(area)
         } else {
+            let accent = rgb(0x57adff);
+            let glass = rgb(0x131518);
+            let glass_border = rgb(0x25292e);
+            let secondary = rgb(0x8f969e);
+            let tertiary = rgb(0x626972);
+            let discovered_keys: Vec<String> = self
+                .discovered
+                .iter()
+                .map(|h| dedupe_host_key(&h.url))
+                .collect();
+            let visible_recents: Vec<String> = self
+                .store
+                .recents
+                .iter()
+                .filter(|host| !discovered_keys.contains(&dedupe_host_key(host)))
+                .cloned()
+                .collect();
             let mut c = div()
                 .size_full()
                 .relative()
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .gap_5()
+                .pt(px(72.))
+                .gap_6()
                 .child(
                     div()
-                        .absolute()
-                        .top(px(24.))
-                        .left(px(28.))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size(px(8.)).rounded_md().bg(rgb(0xffffff)))
-                        .child(div().text_sm().font_weight(FontWeight::BOLD).child("nanoctl")),
+                        .text_size(px(36.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("nanoctl"),
                 )
                 .child(
                     div()
+                        .w(px(420.))
                         .flex()
                         .flex_col()
-                        .items_center()
                         .gap_3()
                         .child(
                             div()
-                                .text_size(px(54.))
-                                .font_weight(FontWeight::BOLD)
-                                .child("Control any machine."),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(0x9a9a9a))
-                                .child("Native remote desktop for your tailnet. Fast video, precise input, no browser shell."),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(620.))
-                        .bg(rgb(0x101010))
-                        .border_1()
-                        .border_color(rgb(0x2a2a2a))
-                        .rounded_md()
-                        .p_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .px_3()
-                                .py_2()
-                                .text_color(if self.address.is_empty() {
-                                    rgb(0x686868)
-                                } else {
-                                    rgb(0xf0f0f0)
-                                })
-                                .child(if self.address.is_empty() {
-                                    "host.tailnet.ts.net".into()
-                                } else {
-                                    self.address.clone()
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, w, _| {
-                                        this.editing = true;
-                                        w.focus(&this.focus)
-                                    }),
-                                ),
+                                .w_full()
+                                .h(px(56.))
+                                .rounded_full()
+                                .bg(glass)
+                                .border_1()
+                                .border_color(glass_border)
+                                .px_4()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_color(if self.address.is_empty() {
+                                            tertiary
+                                        } else {
+                                            rgb(0xf2f2f2)
+                                        })
+                                        .child(if self.address.is_empty() {
+                                            "host.tailnet.ts.net".into()
+                                        } else {
+                                            self.address.clone()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, w, _| {
+                                                this.editing = true;
+                                                w.focus(&this.focus)
+                                            }),
+                                        ),
+                                )
+                                .when(self.editing && !self.address.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("clear-address")
+                                            .size(px(24.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .text_color(tertiary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child("×")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.address.clear();
+                                                    cx.notify()
+                                                }),
+                                            ),
+                                    )
+                                }),
                         )
                         .child(
                             div()
                                 .id("connect")
-                                .px_4()
-                                .py_2()
-                                .bg(rgb(0xf2f2f2))
-                                .rounded_md()
+                                .w_full()
+                                .h(px(44.))
+                                .rounded_full()
+                                .bg(accent)
                                 .cursor_pointer()
-                                .text_color(rgb(0x050505))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(0xffffff))
                                 .font_weight(FontWeight::BOLD)
-                                .child(if self.connecting { "Connecting" } else { "Connect" })
+                                .opacity(if self.address.trim().is_empty() {
+                                    0.55
+                                } else {
+                                    1.0
+                                })
+                                .child(if self.connecting {
+                                    "Connecting"
+                                } else {
+                                    "Connect"
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| this.start(cx)),
                                 ),
                         ),
                 );
-            if !self.status.is_empty() {
-                c = c.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0x9a9a9a))
-                        .child(self.status.clone()),
-                )
-            }
             if !self.discovered.is_empty() {
+                let host_count = self.discovered.len();
                 c = c.child(
                     div()
-                        .w(px(620.))
+                        .w(px(420.))
                         .flex()
                         .flex_col()
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(0x777777))
-                                .child("ON YOUR TAILNET"),
-                        )
-                        .children(
-                            self.discovered
-                                .clone()
-                                .into_iter()
-                                .take(3)
-                                .map(|h| {
-                                    let label =
-                                        format!("{}  {}", h.hostName, h.os.unwrap_or_default());
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
                                     div()
-                                        .bg(rgb(0x101010))
-                                        .border_1()
-                                        .border_color(rgb(0x242424))
-                                        .rounded_md()
-                                        .px_4()
-                                        .py_3()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(secondary)
+                                        .child("On your tailnet"),
+                                )
+                                .child(
+                                    div()
+                                        .id("refresh-hosts")
                                         .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(div().text_sm().child(label))
-                                        .child(div().text_color(rgb(0x777777)).child("→"))
+                                        .text_xs()
+                                        .text_color(secondary)
+                                        .child("Refresh")
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.address =
-                                                    h.url.trim_end_matches('/').to_string();
-                                                this.start(cx)
+                                            cx.listener(|this, _, _, _| {
+                                                let mut seeds = this.store.recents.clone();
+                                                if !this.address.trim().is_empty() {
+                                                    seeds.insert(0, this.address.clone());
+                                                }
+                                                discover_hosts(seeds, this.event_tx.clone());
                                             }),
-                                        )
-                                        .into_element()
-                                })
-                                .collect::<Vec<_>>(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .bg(glass)
+                                .border_1()
+                                .border_color(glass_border)
+                                .rounded(px(22.))
+                                .flex()
+                                .flex_col()
+                                .children(
+                                    self.discovered
+                                        .clone()
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, h)| {
+                                            let display = host_display_name(&h);
+                                            let endpoint = endpoint_label(&h.url);
+                                            let online = h.online;
+                                            div()
+                                                .h(px(56.))
+                                                .px_3()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .when(index + 1 < host_count, |d| {
+                                                    d.border_b_1().border_color(rgb(0x22262b))
+                                                })
+                                                .opacity(if online { 1.0 } else { 0.5 })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .child(display),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(secondary)
+                                                                .child(endpoint),
+                                                        ),
+                                                )
+                                                .when(!online, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(tertiary)
+                                                            .child("Offline"),
+                                                    )
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if h.online {
+                                                            this.address = h
+                                                                .url
+                                                                .trim_end_matches('/')
+                                                                .to_string();
+                                                            this.start(cx)
+                                                        }
+                                                    }),
+                                                )
+                                                .into_element()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
                         ),
                 )
             }
-            if !self.store.recents.is_empty() {
+            if !visible_recents.is_empty() {
+                let recent_count = visible_recents.len();
                 c = c.child(
                     div()
+                        .w(px(420.))
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(0x777777)).child("RECENT"))
-                        .children(
-                            self.store
-                                .recents
-                                .clone()
-                                .into_iter()
-                                .take(3)
-                                .map(|r| {
-                                    div()
-                                        .bg(rgb(0x101010))
-                                        .border_1()
-                                        .border_color(rgb(0x242424))
-                                        .rounded_md()
-                                        .px_3()
-                                        .py_1()
-                                        .cursor_pointer()
-                                        .text_sm()
-                                        .text_color(rgb(0xbdbdbd))
-                                        .child(r.clone())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.address = r.clone();
-                                                this.start(cx)
-                                            }),
-                                        )
-                                        .into_element()
-                                })
-                                .collect::<Vec<_>>(),
+                        .child(
+                            div()
+                                .px_2()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(secondary)
+                                .child("Recent"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .bg(glass)
+                                .border_1()
+                                .border_color(glass_border)
+                                .rounded(px(22.))
+                                .flex()
+                                .flex_col()
+                                .children(
+                                    visible_recents
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(index, r)| {
+                                            let label = endpoint_label(&r);
+                                            div()
+                                                .h(px(48.))
+                                                .px_3()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .when(index + 1 < recent_count, |d| {
+                                                    d.border_b_1().border_color(rgb(0x22262b))
+                                                })
+                                                .child(div().text_sm().child(label))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.address = r.clone();
+                                                        this.start(cx)
+                                                    }),
+                                                )
+                                                .into_element()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
                         ),
                 )
             }
             c = c.child(
                 div()
-                    .absolute()
-                    .bottom(px(24.))
-                    .left(px(28.))
+                    .w(px(420.))
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_sm().text_color(rgb(0x858585)).child(format!(
-                        "Local sharing {}",
-                        self.agent_status.to_lowercase()
-                    )))
-                    .child(action_button(
-                        cx,
-                        if self.agent_child.is_some() {
-                            "Stop sharing"
-                        } else {
-                            "Start sharing"
-                        },
-                        "agent",
-                        |this, _, cx| this.toggle_agent(cx),
-                    )),
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(secondary)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .bg(glass)
+                            .border_1()
+                            .border_color(glass_border)
+                            .rounded(px(22.))
+                            .h(px(56.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Local sharing"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(secondary)
+                                            .child(self.agent_status.clone()),
+                                    ),
+                            )
+                            .child(action_button(
+                                cx,
+                                if self.agent_child.is_some() {
+                                    "Stop"
+                                } else {
+                                    "Start"
+                                },
+                                "agent",
+                                |this, _, cx| this.toggle_agent(cx),
+                            )),
+                    ),
             );
+            c = c.child(
+                div()
+                    .w(px(420.))
+                    .flex()
+                    .justify_end()
+                    .child(div().text_xs().text_color(secondary).child("Logs")),
+            );
+            if !self.status.is_empty() {
+                c = c.child(
+                    div()
+                        .absolute()
+                        .bottom(px(24.))
+                        .left(px(0.))
+                        .w_full()
+                        .h(px(54.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(glass)
+                                .border_1()
+                                .border_color(glass_border)
+                                .text_sm()
+                                .child(self.status.clone()),
+                        ),
+                )
+            }
             root.child(c)
         }
     }
 }
+fn endpoint_label(url_text: &str) -> String {
+    url::Url::parse(url_text)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|host| {
+                u.port()
+                    .map(|port| format!("{host}:{port}"))
+                    .unwrap_or_else(|| host.to_string())
+            })
+        })
+        .unwrap_or_else(|| url_text.trim_end_matches('/').to_string())
+}
+fn host_display_name(h: &DiscoveredHost) -> String {
+    if !h.hostName.is_empty() {
+        h.hostName.clone()
+    } else if let Some(dns) = h.dnsName.as_ref().filter(|x| !x.is_empty()) {
+        dns.clone()
+    } else {
+        endpoint_label(&h.url)
+    }
+}
+fn dedupe_host_key(host: &str) -> String {
+    host.trim_end_matches('/').to_lowercase()
+}
+
 fn ctrl(t: &str, id: &str) -> impl IntoElement {
     div()
         .id(SharedString::from(id.to_string()))
