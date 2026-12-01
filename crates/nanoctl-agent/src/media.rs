@@ -4051,7 +4051,10 @@ fn spawn_video_inner(
         let mut seq = 0_u32;
         let mut stop_rx = stop_rx;
         let mut connection_state = connection_state;
-        let mut reference_recovery = ReferenceRecovery::new(quality.codec);
+        let mut reference_recovery = ReferenceRecovery {
+            codec: quality.codec,
+            pending: false,
+        };
         let mut heartbeat = tokio::time::interval(IDLE_KEEPALIVE);
         let mut last_activity = Instant::now();
         let mut failed_since = None;

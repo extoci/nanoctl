@@ -1,16 +1,10 @@
 import CoreVideo
 import Foundation
 
-/// Direct video delivery over `nanoctl.video.v1` / `nanoctl.video-idr.v1`:
-/// Annex-B access units with no jitter buffer. Mirrors
-/// `attachDataChannelVideo` in the browser viewer.
-///
-/// Wire format: `[u32 seq][u8 flags (bit0 keyframe, bit1 fragmented,
-/// bit2 timestamped, bit3 heartbeat)]`, then optional u16 part/parts and u64 sent_ms before the
-/// payload chunk, all little-endian. Deltas ride the unordered
-/// bounded-retransmit channel; keyframes ride the reliable IDR channel. A sequence gap
-/// breaks the reference chain: deltas after the gap are dropped and the viewer
-/// sends the text `KF` on the video channel until a keyframe arrives.
+/// Native UDP access-unit reassembly, packet repair, and decode ordering.
+/// H.264 and HEVC use Annex-B; AV1 uses low-overhead OBU temporal units.
+/// The wire header carries a sequence, flags, and optional fragment indices
+/// and send timestamp. Unrecoverable reference gaps request a fresh keyframe.
 final class DCVideoReceiver {
     struct Stats {
         var msgs = 0
@@ -65,10 +59,10 @@ final class DCVideoReceiver {
     var onBuffer: (CVPixelBuffer) -> Void = { _ in }
     /// Fires when the stream cannot be sniffed as H.264 or HEVC (e.g. AV1
     /// negotiated while the data channels are still up) — the caller should
-    /// close the channels and fall back to the RTP path.
+    /// try another native codec.
     var onUnsupported: () -> Void = {}
     /// Repeated decoder failure even across replacement keyframes; the caller
-    /// should close the channels and use the RTP video track instead.
+    /// should apply the native video recovery policy.
     var onPersistentFault: () -> Void = {}
 
     /// Only mutated on `queue`; read through `snapshot()` from other actors.
@@ -130,12 +124,6 @@ final class DCVideoReceiver {
         queue.async { self.process(data) }
     }
 
-    /// Handles text control signals on the video channels (such as `"KI<seq>"`
-    /// advising that a reliable recovery keyframe is already in flight).
-    func receiveControl(_ text: String) {
-        queue.async { self.processControl(text) }
-    }
-
     /// Rolling loss fraction plus the counters since the last call.
     func takeLinkStats() -> (fractionLost: Double, transitMs: Double, frames: Int, lost: Int) {
         var lost = 0
@@ -160,12 +148,6 @@ final class DCVideoReceiver {
                    reorderedCount: reordered.count, pendingCount: pending.count,
                    width: decodedWidth, height: decodedHeight)
         }
-    }
-
-    private func processControl(_ text: String) {
-        guard text.hasPrefix("KI"), let seq = UInt32(text.dropFirst(2)) else { return }
-        keyframeSeqsInFlight.insert(seq)
-        keyframeInFlightAt = CFAbsoluteTimeGetCurrent()
     }
 
     private func isKeyframeInFlight(now: CFAbsoluteTime) -> Bool {
