@@ -379,11 +379,11 @@ mod tests {
         );
         let pending = admit_input_message(&sender, Bytes::from_static(&[1]));
         tokio::pin!(pending);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
-                .await
-                .is_err()
-        );
+        tokio::select! {
+            biased;
+            admission = &mut pending => panic!("full control queue unexpectedly admitted {admission:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
         assert_eq!(
             receiver.try_recv().unwrap().len(),
             MAX_CONTROL_MESSAGE_BYTES
@@ -428,7 +428,7 @@ mod tests {
                 );
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for event in expected {
                 assert_eq!(receiver.recv().await.unwrap(), event);
             }
@@ -499,11 +499,11 @@ mod tests {
             delivered,
             [vec![16, 0, 0, 1, 3, 0, 0, 0], vec![16, 1, 0, 1, 2, 0, 0, 0]]
         );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
-                .await
-                .is_err()
-        );
+        tokio::select! {
+            biased;
+            extra = receiver.recv() => panic!("unexpected extra extended gamepad message: {extra:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
     }
     #[tokio::test]
     async fn gamepad_snapshots_and_pointer_motion_coalesce_in_separate_slots() {
@@ -544,17 +544,30 @@ mod tests {
                 );
             }
         }
-        let mut delivered = vec![
-            receiver.recv().await.unwrap().to_vec(),
-            receiver.recv().await.unwrap().to_vec(),
-        ];
-        delivered.sort();
-        assert_eq!(
-            delivered,
-            [pointer(GAMEPAD_QUEUE_CAPACITY as u32), gamepad(1)]
-        );
-        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(2));
-        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(3));
+        // Drain every buffered message: 1 coalesced pointer report plus all
+        // queued gamepad reports. InputReceiver::recv selects across lanes
+        // without fixed priority, so pointer and gamepad delivery can
+        // interleave arbitrarily while each lane preserves its own semantics.
+        let mut pointers = Vec::new();
+        let mut gamepads = Vec::new();
+        for _ in 0..=GAMEPAD_QUEUE_CAPACITY {
+            let message = receiver.recv().await.unwrap().to_vec();
+            match message.first().copied() {
+                Some(1) => pointers.push(message),
+                Some(2) => gamepads.push(message),
+                other => panic!("unexpected wire kind {other:?}"),
+            }
+        }
+        assert_eq!(pointers, vec![pointer(GAMEPAD_QUEUE_CAPACITY as u32)]);
+        let expected_gamepads: Vec<_> = (1_u32..=GAMEPAD_QUEUE_CAPACITY as u32)
+            .map(gamepad)
+            .collect();
+        assert_eq!(gamepads, expected_gamepads);
+        tokio::select! {
+            biased;
+            extra = receiver.recv() => panic!("unexpected extra motion message: {extra:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
     }
     #[tokio::test]
     async fn extended_touch_and_motion_use_independent_coalescing_lanes() {

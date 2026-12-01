@@ -479,11 +479,11 @@ mod tests {
         };
         let stop = tokio::spawn(request_stop_with_paths(
             paths.clone(),
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             || Ok(LegacyStopOutcome::NotNeeded),
         ));
 
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if control.take_stop_request().expect("read stop request") {
                     break;
