@@ -10,6 +10,7 @@ final class Stage: UIView {
     private weak var desktop: Desktop?
     private var external = false
     private var inputWasReady = false
+    private var mouseActive = false
     private var touchModeBeforeExternal: TouchMode?
     private var keyboardHideObserver: NSObjectProtocol?
     private(set) lazy var keyboardForwarder = KeyboardForwarder(
@@ -87,6 +88,20 @@ final class Stage: UIView {
             }
         }
         surface.gestures = gestures
+        surface.onTouchInput = { [weak self] in
+            guard let self, self.mouseActive else { return }
+            self.mouseActive = false
+            self.placeCursor()
+        }
+        surface.mouseGeometry = { [weak self] in self?.inputGeometry() }
+        surface.sendMouse = { [weak self] event in
+            guard let self else { return }
+            self.mouseActive = true
+            self.gestures.cursor = CGPoint(x: event.x, y: event.y)
+            self.placeCursor()
+            self.desktop?.session.sendPointer(x: event.x, y: event.y, action: event.action, button: event.button,
+                                              deltaX: event.deltaX, deltaY: event.deltaY)
+        }
         gestures.onCursor = { [weak self] _ in self?.placeCursor() }
         gestures.onContact = { [weak self] contacting in self?.setCursorContact(contacting) }
         gestures.onZoom = { [weak self] zoom in
@@ -140,6 +155,7 @@ final class Stage: UIView {
         surface.isUserInteractionEnabled = session.inputReady
         if !session.inputReady {
             gestures.reset()
+            surface.resetMouseInput()
             keyboardForwarder.releaseAll()
             setKeyboardVisible(false)
         }
@@ -222,7 +238,7 @@ final class Stage: UIView {
     }
 
     private func placeCursor() {
-        cursor.isHidden = gestures.mode != .trackpad || external || desktop?.hasVideo != true
+        cursor.isHidden = mouseActive || gestures.mode != .trackpad || external || desktop?.hasVideo != true
             || desktop?.session.inputReady != true
         guard !cursor.isHidden, let area = inputGeometry() else { return }
         cursor.center = surface.convert(CGPoint(x: area.minX + gestures.cursor.x * area.width,
@@ -261,12 +277,22 @@ final class Stage: UIView {
 
 /// Raw multi-touch feed for `TouchGestures`; UIKit recognizers would delay
 /// or swallow the taps and holds the trackpad needs.
-final class TouchSurface: UIView {
+final class TouchSurface: UIView, UIPointerInteractionDelegate {
     var gestures: TouchGestures?
+    var mouseGeometry: (() -> CGRect?)?
+    var sendMouse: ((PointerEvent) -> Void)?
+    var onTouchInput: (() -> Void)?
+    private var mouseButtonMask = 0
+    private var mousePosition: CGPoint?
+    private var lastContinuousScrollTranslation = CGPoint.zero
+    private var lastDiscreteScrollTranslation = CGPoint.zero
 
     init() {
         super.init(frame: .zero)
         isMultipleTouchEnabled = true
+        addInteraction(UIPointerInteraction(delegate: self))
+        addMouseWheelRecognizer(mask: .continuous, action: #selector(mouseWheelMovedContinuous(_:)))
+        addMouseWheelRecognizer(mask: .discrete, action: #selector(mouseWheelMovedDiscrete(_:)))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -279,6 +305,8 @@ final class TouchSurface: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if handleMouseButtonEvent(down: true, touches: touches, event: event) { return }
+        onTouchInput?()
         let touchSamples = samples(touches)
         touchSamples.forEach { gestures?.down($0) }
         if gestures?.mode == .direct {
@@ -304,14 +332,133 @@ final class TouchSurface: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let mouse = touches.first(where: { $0.type == .indirectPointer }) {
+            updateMousePosition(mouse.location(in: self))
+            return
+        }
         samples(touches).forEach { gestures?.move($0) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if handleMouseButtonEvent(down: false, touches: touches, event: event) { return }
         samples(touches).forEach { gestures?.up($0) }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        resetMouseInput()
         gestures?.cancel()
     }
+
+    private func normalizedMousePoint(_ point: CGPoint) -> CGPoint? {
+        guard let area = mouseGeometry?() else { return nil }
+        return MouseInput.normalizedPoint(point, in: area)
+    }
+
+    @discardableResult
+    func updateMousePosition(_ point: CGPoint) -> Bool {
+        guard let normalized = normalizedMousePoint(point) else { return false }
+        guard normalized != mousePosition else { return true }
+        mousePosition = normalized
+        emitMouse("move")
+        return true
+    }
+
+    private func emitMouse(_ action: String, button: Int = 0, deltaX: Double = 0, deltaY: Double = 0) {
+        guard let mousePosition else { return }
+        sendMouse?(PointerEvent(action: action, x: Double(mousePosition.x), y: Double(mousePosition.y),
+                                button: button, deltaX: deltaX, deltaY: deltaY))
+    }
+
+    private func handleMouseButtonEvent(down: Bool, touches: Set<UITouch>, event: UIEvent?) -> Bool {
+        guard let event, let mouse = touches.first(where: { $0.type == .indirectPointer }) else { return false }
+        handleMouseButton(down: down, eventMask: event.buttonMask.rawValue, at: mouse.location(in: self))
+        return true
+    }
+
+    func handleMouseButton(down: Bool, eventMask: Int, at point: CGPoint) {
+        if let normalized = normalizedMousePoint(point) {
+            mousePosition = normalized
+        }
+        let nextMask = MouseInput.normalizedButtonMask(eventMask: eventMask, releasing: !down, previous: mouseButtonMask)
+        let transitions = MouseInput.transitions(from: mouseButtonMask, to: nextMask)
+        mouseButtonMask = nextMask
+        for transition in transitions {
+            emitMouse(transition.down ? "down" : "up", button: transition.button)
+        }
+    }
+
+    func resetMouseInput() {
+        let transitions = MouseInput.transitions(from: mouseButtonMask, to: 0)
+        mouseButtonMask = 0
+        for transition in transitions {
+            emitMouse("up", button: transition.button)
+        }
+        mousePosition = nil
+        lastContinuousScrollTranslation = .zero
+        lastDiscreteScrollTranslation = .zero
+    }
+
+    private func addMouseWheelRecognizer(mask: UIScrollTypeMask, action: Selector) {
+        let recognizer = UIPanGestureRecognizer(target: self, action: action)
+        // Scroll events must not claim raw finger touches or held-button mouse drags.
+        recognizer.allowedTouchTypes = []
+        recognizer.allowedScrollTypesMask = mask
+        addGestureRecognizer(recognizer)
+    }
+
+    private func sendMouseWheel(deltaX: Double, deltaY: Double, gesture: UIPanGestureRecognizer) {
+        guard deltaX != 0 || deltaY != 0 else { return }
+        if let normalized = normalizedMousePoint(gesture.location(in: self)) {
+            mousePosition = normalized
+        }
+        emitMouse("wheel", deltaX: deltaX, deltaY: deltaY)
+    }
+
+    @objc private func mouseWheelMovedContinuous(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            break
+        default:
+            lastContinuousScrollTranslation = .zero
+            return
+        }
+        let current = gesture.translation(in: self)
+        let delta = CGPoint(x: current.x - lastContinuousScrollTranslation.x,
+                            y: current.y - lastContinuousScrollTranslation.y)
+        lastContinuousScrollTranslation = current
+        sendMouseWheel(deltaX: MouseInput.continuousScrollPixels(delta: delta.x, dimension: bounds.width),
+                       deltaY: MouseInput.continuousScrollPixels(delta: delta.y, dimension: bounds.height),
+                       gesture: gesture)
+    }
+
+    @objc private func mouseWheelMovedDiscrete(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began, .changed:
+            break
+        default:
+            lastDiscreteScrollTranslation = .zero
+            return
+        }
+        let current = gesture.translation(in: self)
+        let delta = CGPoint(x: current.x - lastDiscreteScrollTranslation.x,
+                            y: current.y - lastDiscreteScrollTranslation.y)
+        lastDiscreteScrollTranslation = current
+        sendMouseWheel(deltaX: MouseInput.discreteScrollPixels(delta: delta.x),
+                       deltaY: MouseInput.discreteScrollPixels(delta: delta.y),
+                       gesture: gesture)
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction,
+                            regionFor request: UIPointerRegionRequest,
+                            defaultRegion: UIPointerRegion) -> UIPointerRegion? {
+        if mouseButtonMask == 0 {
+            updateMousePosition(request.location)
+        }
+        guard let area = mouseGeometry?() else { return nil }
+        return UIPointerRegion(rect: area)
+    }
+
+    // Keep the system pointer visible. Moonlight can hide it because GameStream
+    // hosts render the remote cursor into the video; nanoctl does not yet do so
+    // consistently across capture backends.
 }
