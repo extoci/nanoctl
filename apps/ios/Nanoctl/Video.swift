@@ -43,10 +43,15 @@ final class VideoView: UIView {
     private let color = CGColorSpace(name: CGColorSpace.sRGB)!
     private let queue: MTLCommandQueue?
     private let context: CIContext?
+    private let nextDrawable: (CAMetalLayer) -> CAMetalDrawable?
     private let wakeup = DispatchSource.makeUserDataAddSource(queue: .main)
     private var busy = false
     private(set) var inBackground = false
-    private var pendingDrawableRetry = false
+    private static let maxDrawableRetries = 4
+    private var drawableRetries = 0
+    // Failed draws leave lastPixel unchanged, so track their frame number separately.
+    private var retryPixel = -1
+    private var pendingDrawableRetry: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
     private var imageSize = CGSize.zero
     private var pixels: PixelMailbox?
@@ -58,10 +63,11 @@ final class VideoView: UIView {
     private var refresh: (target: CFTimeInterval, interval: CFTimeInterval)?
     #endif
 
-    init() {
+    init(nextDrawable: @escaping (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
         let device = MTLCreateSystemDefaultDevice()
         queue = device?.makeCommandQueue()
         context = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
+        self.nextDrawable = nextDrawable
         super.init(frame: .zero)
         metal.device = device
         metal.pixelFormat = .bgra8Unorm
@@ -74,6 +80,7 @@ final class VideoView: UIView {
         observers = [
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.inBackground = true
+                self?.resetDrawableRetries()
             },
             center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.handleForeground()
@@ -89,6 +96,7 @@ final class VideoView: UIView {
     required init?(coder: NSCoder) { nil }
 
     deinit {
+        pendingDrawableRetry?.cancel()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         wakeup.cancel()
     }
@@ -97,12 +105,15 @@ final class VideoView: UIView {
         let wasBackground = inBackground
         inBackground = false
         if wasBackground {
+            resetDrawableRetries()
             wakeup.add(data: 1)
         }
     }
 
     func show(pixels source: PixelMailbox?) {
         guard pixels !== source else { return }
+        resetDrawableRetries()
+        retryPixel = -1
         pixels?.setWakeup(nil)
         pixels = source
         lastPixel = -1
@@ -116,6 +127,7 @@ final class VideoView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        resetDrawableRetries()
         #if DEBUG && targetEnvironment(simulator)
         updateLink()
         #endif
@@ -128,6 +140,7 @@ final class VideoView: UIView {
         let newSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
         guard metal.drawableSize != newSize else { return }
         metal.drawableSize = newSize
+        resetDrawableRetries()
         lastPixel = -1
         wakeup.add(data: 1)
     }
@@ -180,10 +193,14 @@ final class VideoView: UIView {
         let startedAt = CACurrentMediaTime()
         #endif
         guard !busy, !inBackground, UIApplication.shared.applicationState != .background,
-              window != nil, !bounds.isEmpty, let context else { return }
+              window != nil, !isHidden, !bounds.isEmpty, let context else { return }
         // Data-channel (VideoToolbox) path takes precedence over the RTP path.
         if let entry = pixels?.latest(after: lastPixel) {
-            guard let drawable = metal.nextDrawable() else {
+            if retryPixel != entry.number {
+                resetDrawableRetries()
+                retryPixel = entry.number
+            }
+            guard let drawable = nextDrawable(metal) else {
                 scheduleDrawableRetry()
                 return
             }
@@ -241,18 +258,27 @@ final class VideoView: UIView {
                 }
             }
             command.commit()
+            resetDrawableRetries()
             return
         }
     }
 
     private func scheduleDrawableRetry() {
-        guard !pendingDrawableRetry else { return }
-        pendingDrawableRetry = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+        guard pendingDrawableRetry == nil, drawableRetries < Self.maxDrawableRetries else { return }
+        drawableRetries += 1
+        let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.pendingDrawableRetry = false
-            guard !self.inBackground else { return }
+            self.pendingDrawableRetry = nil
+            guard !self.inBackground, self.window != nil, !self.isHidden else { return }
             self.wakeup.add(data: 1)
         }
+        pendingDrawableRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: retry)
+    }
+
+    private func resetDrawableRetries() {
+        pendingDrawableRetry?.cancel()
+        pendingDrawableRetry = nil
+        drawableRetries = 0
     }
 }
