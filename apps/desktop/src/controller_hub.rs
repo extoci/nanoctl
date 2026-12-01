@@ -108,6 +108,7 @@ pub enum ControllerCommand {
     ResetOutputs {
         id: String,
     },
+    StopActuators,
     Rescan,
     Shutdown,
 }
@@ -383,6 +384,12 @@ fn run_worker(
                         dev.reset_and_flush();
                     }
                 }
+                ControllerCommand::StopActuators => {
+                    for dev in sony_devices.values_mut() {
+                        dev.rumble_until = None;
+                        dev.stop_actuators_on_close();
+                    }
+                }
                 ControllerCommand::Rescan => {
                     should_rescan = true;
                 }
@@ -599,24 +606,29 @@ fn run_worker(
             sony_devices.remove(&id);
         }
 
-        // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices)
+        // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
         let mut controllers: Vec<ControllerState> =
             sony_devices.values().map(|d| d.state.clone()).collect();
-        controllers.sort_by(|a, b| a.id.cmp(&b.id));
+        let opened_sony_models: Vec<SonyModel> = sony_devices.values().map(|d| d.model).collect();
 
-        let has_sony_hid = !sony_devices.is_empty();
         if let Some(g) = gilrs.as_mut() {
             while g.next_event().is_some() {}
             for (gid, pad) in g.gamepads() {
                 if !pad.is_connected() {
                     continue;
                 }
-                if has_sony_hid && is_sony_gilrs_pad(&pad) {
+                if should_skip_gilrs_pad(
+                    &opened_sony_models,
+                    pad.vendor_id(),
+                    pad.product_id(),
+                    pad.name(),
+                ) {
                     continue;
                 }
                 controllers.push(gilrs_to_state(gid, &pad));
             }
         }
+        sort_controllers(&mut controllers);
 
         if let Ok(mut guard) = snapshot.lock() {
             guard.controllers = controllers;
@@ -628,18 +640,54 @@ fn run_worker(
     }
 }
 
-fn is_sony_gilrs_pad(pad: &Gamepad<'_>) -> bool {
-    if pad.vendor_id() == Some(SONY_VID) {
+fn should_skip_gilrs_pad(
+    opened_sony_models: &[SonyModel],
+    vendor_id: Option<u16>,
+    product_id: Option<u16>,
+    name: &str,
+) -> bool {
+    if opened_sony_models.is_empty() {
+        return false;
+    }
+    if let Some(vid) = vendor_id {
+        if vid != SONY_VID {
+            return false;
+        }
+        if let Some(model) = product_id.and_then(SonyModel::from_product_id) {
+            return opened_sony_models.contains(&model);
+        }
         return true;
     }
-    let name = pad.name().to_lowercase();
-    name.contains("dualsense") || name.contains("dualshock") || name.contains("wireless controller")
+    let lower = name.to_lowercase();
+    if lower.contains("dualsense") {
+        return opened_sony_models.iter().any(|m| m.is_dualsense());
+    }
+    if lower.contains("dualshock") {
+        return opened_sony_models.contains(&SonyModel::DualShock4);
+    }
+    lower.trim() == "wireless controller"
 }
 
-fn gilrs_trigger(pad: &Gamepad<'_>, btn: Button) -> u8 {
-    pad.button_data(btn)
-        .map(|d| (d.value().clamp(0.0, 1.0) * 255.0).round() as u8)
-        .unwrap_or(0)
+fn sort_controllers(controllers: &mut [ControllerState]) {
+    controllers.sort_by(|a, b| {
+        let a_hid = a.id.starts_with("hid:");
+        let b_hid = b.id.starts_with("hid:");
+        b_hid.cmp(&a_hid).then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn gilrs_trigger(pad: &Gamepad<'_>, btn: Button, z_axis: Axis) -> u8 {
+    if let Some(v) = pad.button_data(btn).map(|d| d.value())
+        && v.is_finite()
+        && v > 0.0
+    {
+        return (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    let z = pad.value(z_axis);
+    if z.is_finite() && z > 0.0 {
+        return (z.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    if pad.is_pressed(btn) { 255 } else { 0 }
 }
 
 fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
@@ -656,8 +704,8 @@ fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
         gilrs::PowerInfo::Wired => (Some(100), true),
         gilrs::PowerInfo::Unknown => (None, false),
     };
-    let l2_analog = gilrs_trigger(pad, Button::LeftTrigger2);
-    let r2_analog = gilrs_trigger(pad, Button::RightTrigger2);
+    let l2_analog = gilrs_trigger(pad, Button::LeftTrigger2, Axis::LeftZ);
+    let r2_analog = gilrs_trigger(pad, Button::RightTrigger2, Axis::RightZ);
     ControllerState {
         id: format!("gilrs:{id:?}"),
         name: pad.name().to_string(),
@@ -932,5 +980,81 @@ mod feedback_tests {
         );
         assert_eq!(output.lightbar_rgb, [1, 2, 3]);
         assert_eq!(feedback_duration(u16::MAX), Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sony_gilrs_dedup_matches_opened_model() {
+        assert!(!should_skip_gilrs_pad(
+            &[],
+            Some(SONY_VID),
+            Some(0x0ce6),
+            "DualSense Wireless Controller",
+        ));
+        assert!(should_skip_gilrs_pad(
+            &[SonyModel::DualSense],
+            Some(SONY_VID),
+            Some(0x0ce6),
+            "DualSense Wireless Controller",
+        ));
+        assert!(!should_skip_gilrs_pad(
+            &[SonyModel::DualSense],
+            Some(SONY_VID),
+            Some(0x09cc),
+            "DualShock 4",
+        ));
+        assert!(should_skip_gilrs_pad(
+            &[SonyModel::DualShock4],
+            None,
+            None,
+            "DualShock 4 Wireless Controller",
+        ));
+        assert!(!should_skip_gilrs_pad(
+            &[SonyModel::DualSense],
+            Some(0x045e),
+            Some(0x0b12),
+            "Xbox Wireless Controller",
+        ));
+    }
+
+    #[test]
+    fn sort_controllers_puts_hid_before_gilrs_deterministically() {
+        let mut list = vec![
+            preview_dualsense_state(
+                0.0,
+                DualSenseOutput::default(),
+                false,
+                DualSenseColorway::WHITE,
+            ),
+            preview_dualsense_state(
+                0.0,
+                DualSenseOutput::default(),
+                false,
+                DualSenseColorway::WHITE,
+            ),
+            preview_dualsense_state(
+                0.0,
+                DualSenseOutput::default(),
+                false,
+                DualSenseColorway::WHITE,
+            ),
+        ];
+        list[0].id = "gilrs:2".into();
+        list[1].id = "hid:b".into();
+        list[2].id = "hid:a".into();
+        sort_controllers(&mut list);
+        let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["hid:a", "hid:b", "gilrs:2"]);
+    }
+
+    #[test]
+    fn hsv_to_rgb_primary_colors() {
+        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(hsv_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
+        assert_eq!(hsv_to_rgb(2.0 / 3.0, 1.0, 1.0), [0, 0, 255]);
     }
 }
