@@ -368,6 +368,76 @@ fn delivery_failure_grace_elapsed(
     now.duration_since(*started) >= VIDEO_DELIVERY_FAILURE_GRACE
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoPacingPlan {
+    burst_size: usize,
+    interval: Duration,
+}
+
+impl VideoPacingPlan {
+    /// Compute deadline-based inter-burst pacing for a UDP video frame.
+    ///
+    /// Small frames (<= 4 datagrams) ship immediately with zero added delay.
+    /// Larger P-frames and IDR keyframes are spread across a bounded fraction
+    /// of the frame interval with >= 1 ms burst spacing so OS timer granularity
+    /// (especially Windows 1 ms ticks) never turns pacing into multi-frame
+    /// latency spikes while still preventing micro-burst Wi-Fi/Tailscale drops.
+    fn for_frame(packet_count: usize, is_idr: bool, target_fps: u16) -> Self {
+        const MIN_PACED_PACKETS: usize = 5;
+        const MIN_BURST_PACKETS: usize = 4;
+        const MIN_BURST_INTERVAL: Duration = Duration::from_millis(1);
+        const MAX_BURSTS: usize = 8;
+
+        if packet_count < MIN_PACED_PACKETS {
+            return Self {
+                burst_size: packet_count.max(1),
+                interval: Duration::ZERO,
+            };
+        }
+        let fps = u32::from(target_fps.clamp(15, 240));
+        let frame_period_us = 1_000_000_u64 / u64::from(fps);
+        let budget_us = if is_idr {
+            (frame_period_us * 60 / 100).clamp(2_000, 8_000)
+        } else {
+            (frame_period_us * 25 / 100).clamp(1_000, 4_000)
+        };
+        let budget = Duration::from_micros(budget_us);
+        let max_sleeps = ((budget_us / 1_000) as usize).clamp(1, MAX_BURSTS - 1);
+        let target_bursts = (max_sleeps + 1).min(packet_count.div_ceil(MIN_BURST_PACKETS));
+        if target_bursts <= 1 {
+            return Self {
+                burst_size: packet_count,
+                interval: Duration::ZERO,
+            };
+        }
+        let burst_size = packet_count.div_ceil(target_bursts).max(MIN_BURST_PACKETS);
+        let actual_bursts = packet_count.div_ceil(burst_size);
+        if actual_bursts <= 1 {
+            return Self {
+                burst_size: packet_count,
+                interval: Duration::ZERO,
+            };
+        }
+        let interval = (budget / (actual_bursts as u32 - 1)).max(MIN_BURST_INTERVAL);
+        Self {
+            burst_size,
+            interval,
+        }
+    }
+
+    /// Return the target elapsed offset from frame send start before sending `packet_index`.
+    fn delay_for_packet(self, packet_index: usize) -> Duration {
+        if self.interval.is_zero()
+            || packet_index == 0
+            || !packet_index.is_multiple_of(self.burst_size)
+        {
+            return Duration::ZERO;
+        }
+        let burst_index = (packet_index / self.burst_size) as u32;
+        self.interval.saturating_mul(burst_index)
+    }
+}
+
 async fn await_video_delivery<F>(delivery: F, timeout: Duration) -> Result<()>
 where
     F: Future<Output = Result<()>>,
@@ -4086,12 +4156,18 @@ fn spawn_video_inner(
                     let Some(sink) = &video_stream.udp_sink else { break; };
                     let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
                     seq = seq.wrapping_add(1);
+                    let target_fps = writer_stats.target_fps.load(Ordering::Relaxed);
+                    let pacing = VideoPacingPlan::for_frame(messages.len(), is_idr, target_fps);
                     let sent_at = Instant::now();
                     let mut sent = 0_u64;
                     let mut failed = false;
                     for (index, message) in messages.iter().enumerate() {
-                        if is_idr && index > 0 && index % 4 == 0 {
-                            tokio::time::sleep(Duration::from_micros(250)).await;
+                        let target_offset = pacing.delay_for_packet(index);
+                        if !target_offset.is_zero() {
+                            let remaining = (sent_at + target_offset).saturating_duration_since(Instant::now());
+                            if !remaining.is_zero() {
+                                tokio::time::sleep(remaining).await;
+                            }
                         }
                         match await_video_delivery(async {
                             if sink.send_video(message, is_idr).await? { Ok(()) } else { bail!("UDP peer is unavailable") }
@@ -6065,5 +6141,49 @@ mod tests {
                 prop_assert_eq!(recovery.pending, expected_pending);
             }
         }
+    }
+
+    #[test]
+    fn video_pacing_skips_small_frames_and_bounds_large_bursts() {
+        use super::VideoPacingPlan;
+
+        let tiny = VideoPacingPlan::for_frame(4, false, 60);
+        assert_eq!(tiny.interval, Duration::ZERO);
+        assert_eq!(tiny.delay_for_packet(0), Duration::ZERO);
+        assert_eq!(tiny.delay_for_packet(3), Duration::ZERO);
+
+        let p_frame_60 = VideoPacingPlan::for_frame(48, false, 60);
+        assert!(p_frame_60.interval >= Duration::from_millis(1));
+        let p_delays: Vec<Duration> = (0..48)
+            .map(|i| p_frame_60.delay_for_packet(i))
+            .filter(|d| !d.is_zero())
+            .collect();
+        assert!(!p_delays.is_empty(), "large P-frame should be paced");
+        assert!(
+            *p_delays.last().unwrap() <= Duration::from_millis(4) + Duration::from_millis(1),
+            "60 fps P-frame pacing must stay bounded, got {:?}",
+            p_delays.last()
+        );
+
+        let idr_60 = VideoPacingPlan::for_frame(120, true, 60);
+        assert!(idr_60.interval >= Duration::from_millis(1));
+        let idr_delays: Vec<Duration> = (0..120)
+            .map(|i| idr_60.delay_for_packet(i))
+            .filter(|d| !d.is_zero())
+            .collect();
+        assert!(idr_delays.len() <= 7);
+        assert!(
+            *idr_delays.last().unwrap() <= Duration::from_millis(9),
+            "60 fps IDR pacing must stay well under one frame period, got {:?}",
+            idr_delays.last()
+        );
+
+        let idr_120 = VideoPacingPlan::for_frame(120, true, 120);
+        let idr_120_last = (0..120).map(|i| idr_120.delay_for_packet(i)).max().unwrap();
+        assert!(
+            idr_120_last <= Duration::from_millis(6),
+            "120 fps IDR pacing must fit inside 8.33 ms frame period, got {:?}",
+            idr_120_last
+        );
     }
 }
