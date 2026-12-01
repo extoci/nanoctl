@@ -238,10 +238,14 @@ pub fn render_controllers_view(
     let trigger_target = app.controllers.trigger_target;
     let phase_secs = app.controllers.preview_started.elapsed().as_secs_f32();
 
-    let bg = rgb(0x050505);
-    let hairline = rgb(0x1a1d22);
-    let muted = rgb(0x7c838d);
-    let subtle = rgb(0x4c525c);
+    // Hex-inspired 4-tier dark neutral surface hierarchy:
+    // L0 window frame (#070709) -> L1 elevated panels (#111214) -> L2 grouped cards (#16171a) -> L3 controls (#1d1f25 / #282b33)
+    let bg = rgb(0x070709);
+    let panel_bg = rgb(0x111214);
+    let panel_border = rgb(0x1e2026);
+    let hairline = rgb(0x1f2128);
+    let muted = rgb(0x8b909a);
+    let subtle = rgb(0x5a606c);
 
     // Top bar — minimal, single line
     let mut top_left = div()
@@ -270,14 +274,28 @@ pub fn render_controllers_view(
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xf2f4f7))
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(active.as_ref(), |d, c| {
+                    let is_demo = c.id.starts_with("preview:");
+                    d.child(div().size(px(7.)).rounded_full().bg(if is_demo {
+                        rgb(0x60a5fa)
+                    } else {
+                        rgb(0x34d399)
+                    }))
+                })
                 .child(
-                    active
-                        .as_ref()
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "Controllers".into()),
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf3f4f6))
+                        .child(
+                            active
+                                .as_ref()
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| "Controllers".into()),
+                        ),
                 ),
         );
 
@@ -428,15 +446,13 @@ pub fn render_controllers_view(
 
     let top_bar = div()
         .w_full()
-        .px_6()
+        .px_4()
         .pt(if cfg!(target_os = "macos") {
             px(30.)
         } else {
             px(12.)
         })
-        .pb_3()
-        .border_b_1()
-        .border_color(hairline)
+        .pb_2()
         .flex()
         .items_center()
         .justify_between()
@@ -478,71 +494,110 @@ pub fn render_controllers_view(
         div()
             .flex_1()
             .w_full()
+            .px_3()
+            .pb_3()
             .flex()
             .flex_row()
+            .gap_3()
             .overflow_hidden()
-            .child(left_stage)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(12.))
+                    .bg(panel_bg)
+                    .border_1()
+                    .border_color(panel_border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(left_stage),
+            )
             .child(right_inspector)
             .into_any_element()
     } else {
         div()
             .flex_1()
             .w_full()
+            .px_3()
+            .pb_3()
             .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
             .child(
                 div()
-                    .text_base()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe8ecf2))
-                    .child("No controller connected"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Plug in or pair a DualSense, DualShock 4, or standard gamepad."),
-            )
-            .child(
-                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(12.))
+                    .bg(panel_bg)
+                    .border_1()
+                    .border_color(panel_border)
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap_2()
-                    .pt_2()
-                    .child(text_tab(cx, "empty-rescan", "Rescan", false, |this| {
-                        this.controllers.rescan();
-                    }))
-                    .child(text_tab(
-                        cx,
-                        "empty-preview-ps5",
-                        "Demo DualSense",
-                        true,
-                        |this| {
-                            this.controllers.preview = true;
-                            this.controllers.preview_model = PreviewModel::DualSense;
-                            this.controllers.preview_colorway_idx = 0;
-                            this.controllers.preview_started = Instant::now();
-                            this.controllers.selected_id =
-                                Some(PreviewModel::DualSense.id().into());
-                        },
-                    ))
-                    .child(text_tab(
-                        cx,
-                        "empty-preview-ps4",
-                        "Demo DualShock 4",
-                        true,
-                        |this| {
-                            this.controllers.preview = true;
-                            this.controllers.preview_model = PreviewModel::DualShock4;
-                            this.controllers.preview_colorway_idx = 0;
-                            this.controllers.preview_started = Instant::now();
-                            this.controllers.selected_id =
-                                Some(PreviewModel::DualShock4.id().into());
-                        },
-                    )),
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .px_5()
+                            .py_5()
+                            .rounded(px(10.))
+                            .bg(rgb(0x16171a))
+                            .border_1()
+                            .border_color(rgb(0x23252c))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf3f4f6))
+                                    .child("No controller connected"),
+                            )
+                            .child(div().text_xs().text_color(muted).child(
+                                "Plug in or pair a DualSense, DualShock 4, or standard gamepad.",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(text_tab(cx, "empty-rescan", "Rescan", false, |this| {
+                                        this.controllers.rescan();
+                                    }))
+                                    .child(text_tab(
+                                        cx,
+                                        "empty-preview-ps5",
+                                        "Demo DualSense",
+                                        true,
+                                        |this| {
+                                            this.controllers.preview = true;
+                                            this.controllers.preview_model =
+                                                PreviewModel::DualSense;
+                                            this.controllers.preview_colorway_idx = 0;
+                                            this.controllers.preview_started = Instant::now();
+                                            this.controllers.selected_id =
+                                                Some(PreviewModel::DualSense.id().into());
+                                        },
+                                    ))
+                                    .child(text_tab(
+                                        cx,
+                                        "empty-preview-ps4",
+                                        "Demo DualShock 4",
+                                        true,
+                                        |this| {
+                                            this.controllers.preview = true;
+                                            this.controllers.preview_model =
+                                                PreviewModel::DualShock4;
+                                            this.controllers.preview_colorway_idx = 0;
+                                            this.controllers.preview_started = Instant::now();
+                                            this.controllers.selected_id =
+                                                Some(PreviewModel::DualShock4.id().into());
+                                        },
+                                    )),
+                            ),
+                    ),
             )
             .into_any_element()
     };
@@ -836,31 +891,48 @@ fn render_inspector(
             LightbarBrightness::Low,
         ));
 
-    let mut lightbar_section = div()
+    let card_bg = rgb(0x16171a);
+    let card_border = rgb(0x23252c);
+    let row_divider = rgb(0x1f2128);
+
+    let mut lightbar_card = div()
         .w_full()
-        .pb_4()
-        .border_b_1()
-        .border_color(hairline)
-        .opacity(if hid { 1.0 } else { 0.4 })
+        .rounded(px(10.))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .opacity(if hid { 1.0 } else { 0.45 })
         .flex()
         .flex_col()
-        .gap_3()
         .child(
             div()
+                .px_3()
+                .py_3()
+                .border_b_1()
+                .border_color(row_divider)
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(section_title("Lightbar", muted))
-                .child(text_tab(cx, "lb-rainbow", "Rainbow", rb, move |this| {
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xe5e7eb))
+                        .child("Rainbow cycle"),
+                )
+                .child(toggle_switch(cx, "lb-rainbow", rb, move |this| {
                     if hid {
                         this.controllers.set_rainbow(&id_rb, !rb);
                     }
                 })),
         )
-        .child(swatches);
+        .child(div().px_3().py_3().child(swatches));
     if is_ds {
-        lightbar_section = lightbar_section.child(
+        lightbar_card = lightbar_card.child(
             div()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(row_divider)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -868,6 +940,13 @@ fn render_inspector(
                 .child(brightness),
         );
     }
+    let lightbar_section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(section_title("Lightbar", muted))
+        .child(lightbar_card);
 
     // 2. Player & Mute LEDs
     let mut led_dots = div().flex().items_center().gap_2();
@@ -882,7 +961,7 @@ fn render_inspector(
                 .id(SharedString::from(format!("pled-{i}")))
                 .size(px(16.))
                 .rounded_full()
-                .bg(if on { rgb(0xf2f4f7) } else { rgb(0x181b20) })
+                .bg(if on { rgb(0xf2f4f7) } else { rgb(0x272a33) })
                 .border_1()
                 .border_color(if on { rgb(0xffffff) } else { rgb(0x2c313a) })
                 .cursor_pointer()
@@ -929,28 +1008,47 @@ fn render_inspector(
 
     let leds_section = div()
         .w_full()
-        .py_4()
-        .border_b_1()
-        .border_color(hairline)
-        .opacity(if hid && is_ds { 1.0 } else { 0.4 })
+        .opacity(if hid && is_ds { 1.0 } else { 0.45 })
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
+        .child(section_title("Indicators", muted))
         .child(
             div()
+                .w_full()
+                .rounded(px(10.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
                 .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(muted).child("Player LEDs"))
-                .child(led_dots),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(muted).child("Mute LED"))
-                .child(mute_tabs),
+                .flex_col()
+                .child(
+                    div()
+                        .px_3()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(row_divider)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xe5e7eb))
+                                .child("Player LEDs"),
+                        )
+                        .child(led_dots),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(rgb(0xe5e7eb)).child("Mute LED"))
+                        .child(mute_tabs),
+                ),
         );
 
     // 3. Adaptive Triggers
@@ -1095,13 +1193,10 @@ fn render_inspector(
 
     let triggers_section = div()
         .w_full()
-        .py_4()
-        .border_b_1()
-        .border_color(hairline)
-        .opacity(if is_ds { 1.0 } else { 0.4 })
+        .opacity(if is_ds { 1.0 } else { 0.45 })
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .child(
             div()
                 .flex()
@@ -1110,8 +1205,23 @@ fn render_inspector(
                 .child(section_title("Adaptive Triggers", muted))
                 .child(target_tabs),
         )
-        .child(preset_tabs)
-        .when_some(params, |d, p| d.child(p));
+        .child(
+            div()
+                .w_full()
+                .rounded(px(10.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .px_3()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(preset_tabs)
+                .when_some(params, |d, p| {
+                    d.child(div().pt_2().border_t_1().border_color(row_divider).child(p))
+                }),
+        );
 
     // 4. Rumble
     let id_l = id.clone();
@@ -1124,81 +1234,127 @@ fn render_inspector(
 
     let rumble_section = div()
         .w_full()
-        .pt_4()
-        .opacity(if hid { 1.0 } else { 0.4 })
+        .opacity(if hid { 1.0 } else { 0.45 })
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .child(section_title("Rumble", muted))
         .child(
             div()
+                .w_full()
+                .rounded(px(10.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
                 .flex()
                 .flex_col()
-                .gap_2()
-                .child(rumble_bar(
-                    cx,
-                    "L",
-                    out.rumble_left,
-                    &id,
-                    out,
-                    hid,
-                    true,
-                    muted,
-                ))
-                .child(rumble_bar(
-                    cx,
-                    "R",
-                    out.rumble_right,
-                    &id,
-                    out,
-                    hid,
-                    false,
-                    muted,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(text_tab(cx, "rumble-pl", "Pulse L", false, move |this| {
-                    if hid {
-                        this.controllers.pulse_rumble(&id_l, 220, 0, 350);
-                    }
-                }))
-                .child(text_tab(cx, "rumble-pr", "Pulse R", false, move |this| {
-                    if hid {
-                        this.controllers.pulse_rumble(&id_r, 0, 220, 350);
-                    }
-                }))
-                .child(text_tab(cx, "rumble-pb", "Dual", false, move |this| {
-                    if hid {
-                        this.controllers.pulse_rumble(&id_b, 255, 255, 450);
-                    }
-                }))
-                .child(text_tab(cx, "rumble-stop", "Stop", false, move |this| {
-                    if hid {
-                        this.controllers.apply_output(&id_s, stop_out);
-                    }
-                })),
+                .child(
+                    div()
+                        .px_3()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(row_divider)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(rumble_bar(
+                            cx,
+                            "L",
+                            out.rumble_left,
+                            &id,
+                            out,
+                            hid,
+                            true,
+                            muted,
+                        ))
+                        .child(rumble_bar(
+                            cx,
+                            "R",
+                            out.rumble_right,
+                            &id,
+                            out,
+                            hid,
+                            false,
+                            muted,
+                        )),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(text_tab(cx, "rumble-pl", "Pulse L", false, move |this| {
+                            if hid {
+                                this.controllers.pulse_rumble(&id_l, 220, 0, 350);
+                            }
+                        }))
+                        .child(text_tab(cx, "rumble-pr", "Pulse R", false, move |this| {
+                            if hid {
+                                this.controllers.pulse_rumble(&id_r, 0, 220, 350);
+                            }
+                        }))
+                        .child(text_tab(cx, "rumble-pb", "Dual", false, move |this| {
+                            if hid {
+                                this.controllers.pulse_rumble(&id_b, 255, 255, 450);
+                            }
+                        }))
+                        .child(text_tab(cx, "rumble-stop", "Stop", false, move |this| {
+                            if hid {
+                                this.controllers.apply_output(&id_s, stop_out);
+                            }
+                        })),
+                ),
         );
 
     let mut inspector = div()
-        .w(px(320.))
+        .w(px(336.))
         .h_full()
         .id("ctrl-inspector")
         .overflow_y_scroll()
-        .border_l_1()
+        .rounded(px(12.))
+        .bg(rgb(0x111214))
+        .border_1()
         .border_color(hairline)
-        .px_5()
-        .py_5()
+        .px_4()
+        .py_4()
         .flex()
         .flex_col()
+        .gap_4()
         .child(lightbar_section);
     if is_ds {
         inspector = inspector.child(leds_section).child(triggers_section);
     }
     inspector.child(rumble_section)
+}
+
+fn toggle_switch(
+    cx: &Context<AppView>,
+    id: impl Into<SharedString>,
+    on: bool,
+    f: impl Fn(&mut AppView) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .w(px(34.))
+        .h(px(19.))
+        .p(px(2.))
+        .rounded_full()
+        .bg(if on { rgb(0x4f46e5) } else { rgb(0x272a32) })
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_end()
+        .when(!on, |d| d.justify_start())
+        .child(div().size(px(15.)).rounded_full().bg(rgb(0xf8fafc)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                f(this);
+                cx.notify();
+            }),
+        )
 }
 
 fn section_title(text: &str, muted: gpui::Rgba) -> impl IntoElement {
@@ -1219,10 +1375,12 @@ fn text_tab(
     div()
         .id(id.into())
         .px_2()
-        .py(px(3.))
+        .py(px(4.))
         .rounded(px(6.))
-        .bg(if active { rgb(0x232730) } else { rgb(0x050505) })
-        .hover(|d| d.bg(if active { rgb(0x2a2f3a) } else { rgb(0x14171c) }))
+        .bg(if active { rgb(0x272a32) } else { rgb(0x16171a) })
+        .border_1()
+        .border_color(if active { rgb(0x343843) } else { rgb(0x23252c) })
+        .hover(|d| d.bg(if active { rgb(0x2e323c) } else { rgb(0x1d1f25) }))
         .cursor_pointer()
         .text_xs()
         .font_weight(if active {
@@ -1230,7 +1388,7 @@ fn text_tab(
         } else {
             FontWeight::NORMAL
         })
-        .text_color(if active { rgb(0xf2f4f7) } else { rgb(0x7c838d) })
+        .text_color(if active { rgb(0xf3f4f6) } else { rgb(0x9ca3af) })
         .child(label.to_string())
         .on_mouse_down(
             MouseButton::Left,
@@ -1705,7 +1863,7 @@ fn step_bar(
                 .flex_1()
                 .h(px(6.))
                 .rounded(px(2.))
-                .bg(if filled { rgb(0x57adff) } else { rgb(0x181b20) })
+                .bg(if filled { rgb(0x57adff) } else { rgb(0x272a33) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1773,7 +1931,7 @@ fn rumble_bar(
                 .flex_1()
                 .h(px(6.))
                 .rounded(px(2.))
-                .bg(if filled { rgb(0xf2f4f7) } else { rgb(0x181b20) })
+                .bg(if filled { rgb(0xf2f4f7) } else { rgb(0x272a33) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,

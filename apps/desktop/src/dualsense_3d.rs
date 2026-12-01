@@ -309,9 +309,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let aa = max(fwidth(sd) * 1.25, 0.003);
         let mask = 1.0 - smoothstep(0.012 - aa, 0.012 + aa, sd);
         let base_gcol = select(frame.glyph_color_leds.rgb, ds4_col, is_ds4);
-        let gcol = mix(base_gcol, vec3<f32>(1.0, 1.0, 1.0), pressed);
-        albedo = mix(albedo, gcol, mask * 0.94);
-        emissive = mix(emissive, gcol * select(1.4, 0.55 + pressed * 1.1, is_ds4), mask * select(pressed, 1.0, is_ds4));
+        let pressed_gcol = select(vec3<f32>(0.05, 0.36, 0.95), vec3<f32>(1.0, 1.0, 1.0), is_ds4);
+        let gcol = mix(base_gcol, pressed_gcol, pressed);
+        albedo = mix(albedo, gcol, mask * 0.96);
+        emissive = mix(emissive, gcol * select(0.9, 0.45 + pressed * 0.9, is_ds4), mask * select(pressed, 1.0, is_ds4));
     }
 
     // DualShock 4 v2 glowing RGB lightbar slit on top of touchpad + top-edge lightbar prism
@@ -336,37 +337,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Per-pixel glowing 2-finger touch rings right on the 3D touchpad (part 3)
+    // Per-pixel high-contrast 2-finger touch markers on the 3D touchpad (part 3)
+    // Dark backing ring ensures crisp readability even on White / light touchpads.
     if (part_id == 3 && in.local_pos.z > 0.60) {
         if (frame.touch0.w > 0.5) {
             let d0 = length(in.local_pos.xy - frame.touch0.xy);
-            let ring0 = exp(-pow((d0 - 0.085) / 0.022, 2.0));
-            let dot0 = smoothstep(0.042, 0.012, d0);
-            let halo0 = exp(-d0 * 7.5) * 0.35;
-            let c0 = vec3<f32>(0.24, 0.56, 1.0);
-            emissive += c0 * (ring0 * 1.6 + halo0) + vec3<f32>(1.0) * dot0 * 1.5;
+            let dark_bg0 = smoothstep(0.135, 0.075, d0);
+            let ring0 = exp(-pow((d0 - 0.088) / 0.019, 2.0));
+            let dot0 = smoothstep(0.040, 0.014, d0);
+            let c0 = vec3<f32>(0.06, 0.46, 0.98);
+            albedo = mix(albedo, vec3<f32>(0.03, 0.05, 0.09), dark_bg0 * 0.72);
+            emissive += c0 * (ring0 * 1.35 + dot0 * 1.15) + vec3<f32>(0.85, 0.95, 1.0) * dot0 * 0.55;
         }
         if (frame.touch1.w > 0.5) {
             let d1 = length(in.local_pos.xy - frame.touch1.xy);
-            let ring1 = exp(-pow((d1 - 0.085) / 0.022, 2.0));
-            let dot1 = smoothstep(0.042, 0.012, d1);
-            let halo1 = exp(-d1 * 7.5) * 0.35;
-            let c1 = vec3<f32>(0.72, 0.34, 1.0);
-            emissive += c1 * (ring1 * 1.6 + halo1) + vec3<f32>(1.0) * dot1 * 1.5;
+            let dark_bg1 = smoothstep(0.135, 0.075, d1);
+            let ring1 = exp(-pow((d1 - 0.088) / 0.019, 2.0));
+            let dot1 = smoothstep(0.040, 0.014, d1);
+            let c1 = vec3<f32>(0.62, 0.16, 0.96);
+            albedo = mix(albedo, vec3<f32>(0.06, 0.03, 0.10), dark_bg1 * 0.72);
+            emissive += c1 * (ring1 * 1.35 + dot1 * 1.15) + vec3<f32>(0.96, 0.88, 1.0) * dot1 * 0.55;
         }
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
-    // 3-point studio lighting
+    // Balanced 3-point studio lighting (keeps white shells sculpted, never blown out)
     let key_l = normalize(vec3<f32>(-0.52, 0.64, 0.58));
     let fill_l = normalize(vec3<f32>(0.62, 0.25, 0.74));
     let rim_l = normalize(vec3<f32>(0.64, 0.54, -0.55));
 
     var lo = vec3<f32>(0.0);
-    lo += eval_light(n, v, key_l, vec3<f32>(2.45, 2.42, 2.38), albedo, metallic, rough, f0);
-    lo += eval_light(n, v, fill_l, vec3<f32>(0.78, 0.86, 1.02), albedo, metallic, rough, f0);
-    lo += eval_light(n, v, rim_l, vec3<f32>(1.15, 1.32, 1.65), albedo, metallic, rough, f0);
+    lo += eval_light(n, v, key_l, vec3<f32>(1.42, 1.40, 1.38), albedo, metallic, rough, f0);
+    lo += eval_light(n, v, fill_l, vec3<f32>(0.42, 0.47, 0.56), albedo, metallic, rough, f0);
+    lo += eval_light(n, v, rim_l, vec3<f32>(0.88, 1.02, 1.28), albedo, metallic, rough, f0);
 
     // Studio IBL diffuse + specular reflection
     let ndv = max(dot(n, v), 0.001);
@@ -375,7 +379,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let env_diff = sample_studio_env(n, 0.92);
     let fres = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
     let kd_env = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
-    var color = lo + kd_env * albedo * env_diff * 0.95 + fres * env_spec * 0.85;
+    var color = lo + kd_env * albedo * env_diff * 0.52 + fres * env_spec * 0.62;
 
     // Live RGB lightbar physical light spill onto touchpad & adjacent shell bevels
     if (!is_ds4 && part.offset_flags.w > 0.5 && frame.lightbar_rgb_br.w > 0.04) {
@@ -387,11 +391,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d_lb = min(d_side, d_bot);
         let d_z = abs(in.local_pos.z - 0.68);
         let atten = 1.0 / (1.0 + (d_lb * d_lb * 22.0 + d_z * d_z * 14.0));
-        color += lb_rgb * albedo * atten * 0.85 * lb_br;
+        color += lb_rgb * albedo * atten * 0.70 * lb_br;
     }
 
     color += emissive;
-    color = aces_filmic(color);
+    color = aces_filmic(color * 0.86);
     color = pow(color, vec3<f32>(1.0 / 2.2));
     return vec4<f32>(color, 1.0);
 }
@@ -1279,7 +1283,7 @@ pub fn render_dualsense_3d_image(
             label: Some("ds3d-enc"),
         });
     {
-        let bg_c = 5.0 / 255.0; // matches app `#050505` stage seamlessly
+        // Matches the Hex-inspired `#111214` elevated stage panel seamlessly
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ds3d-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1287,9 +1291,9 @@ pub fn render_dualsense_3d_image(
                 resolve_target: Some(&gpu.resolve_view),
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: bg_c,
-                        g: bg_c,
-                        b: bg_c,
+                        r: 17.0 / 255.0,
+                        g: 18.0 / 255.0,
+                        b: 20.0 / 255.0,
                         a: 1.0,
                     }),
                     store: wgpu::StoreOp::Discard,
