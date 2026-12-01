@@ -30,6 +30,7 @@ final class DCVideoReceiver {
         let pendingCount: Int
         let width: Int
         let height: Int
+        let maintenanceScheduled: Bool
     }
 
     // Match the browser viewer: unordered SCTP reorders neighboring access
@@ -42,7 +43,11 @@ final class DCVideoReceiver {
     private var keyframeReorderAge: CFAbsoluteTime { requestRepair == nil ? 10 : 1.2 }
     private let keyframeInflightRetryAge: CFAbsoluteTime = 1.2
     private let repairInitialDelay: CFAbsoluteTime = 0.008
-    private let repairRetryInterval: CFAbsoluteTime = 0.04
+    private var rttMs: Double?
+    private var repairRetryInterval: CFAbsoluteTime {
+        // Leave time for the retransmission to return before asking again.
+        rttMs.map { max(0.04, $0 / 1000 + 0.02) } ?? 0.08
+    }
     /// The codec SDP negotiation reported, used only when the stream itself
     /// carries no parameter sets to sniff. SDP can lie (the answer may merely
     /// mirror the offer's codec ordering); the bitstream does not.
@@ -55,7 +60,7 @@ final class DCVideoReceiver {
     /// Direct UDP can retransmit just the missing fragments. An empty list
     /// requests a whole frame whose first datagram never arrived.
     var requestRepair: ((UInt32, [UInt16]) -> Void)?
-    private var repairRequestedAt: [UInt32: CFAbsoluteTime] = [:]
+    private var repairRequests: [UInt32: (sentAt: CFAbsoluteTime, retryAt: CFAbsoluteTime, attempts: Int)] = [:]
     private var repairGap: (sequence: UInt32, since: CFAbsoluteTime)?
     /// Latest decoded frame.
     var onBuffer: (CVPixelBuffer) -> Void = { _ in }
@@ -92,6 +97,9 @@ final class DCVideoReceiver {
     private var decodedHeight = 0
     private var newestSeq: UInt32?
     private var maintenanceTimer: DispatchSourceTimer?
+    private var maintenanceDeadline: CFAbsoluteTime?
+    private var maintenanceGeneration: UInt64 = 0
+    private var stopped = false
     private var consecutiveFaults = 0
     private var unsupportedNotified = false
     private let maxConsecutiveFaults = 3
@@ -99,15 +107,6 @@ final class DCVideoReceiver {
 
     init(codec hint: VTDecoder.Codec? = nil) {
         codecHint = hint
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.expireReorderState()
-            if self.waitingForKey { self.requestKeyframeThrottled(respectInFlight: true) }
-        }
-        timer.resume()
-        maintenanceTimer = timer
     }
 
     deinit {
@@ -118,12 +117,48 @@ final class DCVideoReceiver {
     /// host there may otherwise be no frame that can expose the initial need
     /// for a keyframe.
     func begin() {
-        queue.async { self.requestKeyframeThrottled() }
+        queue.async {
+            guard !self.stopped else { return }
+            self.requestKeyframeThrottled()
+            self.scheduleMaintenance()
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.stopped = true
+            self.cancelMaintenance()
+            self.pending.removeAll()
+            self.reordered.removeAll()
+            self.repairRequests.removeAll()
+            self.repairGap = nil
+            self.keyframeSeqsInFlight.removeAll()
+        }
+    }
+
+    /// UDP pong samples arrive on the transport queue. All repair state stays
+    /// on the receiver queue, including changes to an outstanding retry.
+    func updateRttMs(_ value: Double?) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.rttMs = value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            // A faster new sample must not shorten the wait for a request
+            // already sent on the slower path.
+            for (seq, request) in self.repairRequests {
+                let retryAt = request.sentAt + self.repairRetryInterval * self.repairBackoff(request.attempts)
+                self.repairRequests[seq]?.retryAt = max(request.retryAt, retryAt)
+            }
+            self.scheduleMaintenance()
+        }
     }
 
     /// Queues a binary message from either video channel.
     func receive(_ data: Data) {
-        queue.async { self.process(data) }
+        queue.async {
+            guard !self.stopped else { return }
+            self.process(data)
+            self.scheduleMaintenance()
+        }
     }
 
     /// Rolling loss fraction plus the counters since the last call.
@@ -148,8 +183,105 @@ final class DCVideoReceiver {
                    dropped: decoder?.dropped ?? 0, faulted: (decoder?.faults ?? 0) > 0,
                    expectedSeq: expectedSeq, waitingForKey: waitingForKey,
                    reorderedCount: reordered.count, pendingCount: pending.count,
-                   width: decodedWidth, height: decodedHeight)
+                   width: decodedWidth, height: decodedHeight,
+                   maintenanceScheduled: maintenanceTimer != nil)
         }
+    }
+
+    private func cancelMaintenance() {
+        maintenanceGeneration &+= 1
+        maintenanceTimer?.cancel()
+        maintenanceTimer = nil
+        maintenanceDeadline = nil
+    }
+
+    private func refreshRepairState(at now: CFAbsoluteTime) {
+        repairRequests = repairRequests.filter { pending[$0.key] != nil || $0.key == expectedSeq }
+        guard requestRepair != nil, !waitingForKey,
+              let expected = expectedSeq, let newest = newestSeq,
+              Int32(bitPattern: newest &- expected) > 0 else { repairGap = nil; return }
+        if repairGap?.sequence != expected { repairGap = (expected, now) }
+    }
+
+    private func repairDeadline(for seq: UInt32, initial: CFAbsoluteTime) -> CFAbsoluteTime {
+        guard let request = repairRequests[seq] else { return initial }
+        return max(initial, request.retryAt)
+    }
+
+    private func repairBackoff(_ attempts: Int) -> Double {
+        // Double the wait after each lost response, up to four RTT windows.
+        Double(1 << min(attempts - 1, 2))
+    }
+
+    private func recordRepair(_ seq: UInt32, at now: CFAbsoluteTime) {
+        let attempts = min((repairRequests[seq]?.attempts ?? 0) + 1, 3)
+        repairRequests[seq] = (now, now + repairRetryInterval * repairBackoff(attempts), attempts)
+    }
+
+    /// No source is armed while the receiver is idle. Packet arrivals and
+    /// decoder faults move the next one-shot deadline as state changes.
+    private func scheduleMaintenance() {
+        guard !stopped else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        refreshRepairState(at: now)
+        var deadline: CFAbsoluteTime?
+        func include(_ candidate: CFAbsoluteTime) {
+            deadline = min(deadline ?? candidate, candidate)
+        }
+        for (seq, entry) in pending {
+            let stale = expectedSeq.map { Int32(bitPattern: seq &- $0) < 0 } ?? false
+            if stale && !(entry.isKey && waitingForKey) {
+                include(now)
+                continue
+            }
+            include(entry.firstSeen + (entry.isKey ? keyframeReorderAge : reorderAge))
+            if requestRepair != nil {
+                include(repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay))
+            }
+        }
+        let holdForKeyRepair = requestRepair != nil && waitingForKey && isKeyframeInFlight(now: now)
+        for (seq, entry) in reordered {
+            let stale = expectedSeq.map { Int32(bitPattern: seq &- $0) < 0 } ?? false
+            include(stale ? now : entry.firstSeen + (holdForKeyRepair ? keyframeReorderAge : reorderAge))
+        }
+        if let gap = repairGap {
+            include(gap.since + reorderAge)
+            if pending[gap.sequence] == nil {
+                include(repairDeadline(for: gap.sequence, initial: gap.since + repairInitialDelay))
+            }
+        }
+        if waitingForKey, kfRequestedAt > 0 || !pending.isEmpty || !reordered.isEmpty {
+            let retry = kfRequestedAt + 0.4
+            include(isKeyframeInFlight(now: now) ? max(retry, keyframeInFlightAt + keyframeInflightRetryAge) : retry)
+        }
+        guard let deadline else {
+            if maintenanceTimer != nil { cancelMaintenance() }
+            return
+        }
+        guard maintenanceDeadline != deadline else { return }
+        let dispatchDeadline = DispatchTime.now() + max(0, deadline - now)
+        if let timer = maintenanceTimer {
+            maintenanceDeadline = deadline
+            timer.schedule(deadline: dispatchDeadline, leeway: .milliseconds(1))
+            return
+        }
+        cancelMaintenance()
+        let generation = maintenanceGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: dispatchDeadline, leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.maintenanceGeneration == generation,
+                  let deadline = self.maintenanceDeadline else { return }
+            // An event can already be queued when a packet moves its deadline.
+            guard CFAbsoluteTimeGetCurrent() >= deadline else { return }
+            self.cancelMaintenance()
+            self.expireReorderState()
+            if self.waitingForKey { self.requestKeyframeThrottled(respectInFlight: true) }
+            self.scheduleMaintenance()
+        }
+        maintenanceTimer = timer
+        maintenanceDeadline = deadline
+        timer.resume()
     }
 
     private func isKeyframeInFlight(now: CFAbsoluteTime) -> Bool {
@@ -198,6 +330,7 @@ final class DCVideoReceiver {
     }
 
     private func onDecoderFault() {
+        guard !stopped else { return }
         waitingForKey = true
         reordered.removeAll()
         consecutiveFaults += 1
@@ -206,32 +339,30 @@ final class DCVideoReceiver {
             consecutiveFaults = 0
             onPersistentFault()
         }
+        scheduleMaintenance()
     }
 
     private func requestMissingParts(at now: CFAbsoluteTime) {
         guard let requestRepair else { return }
-        repairRequestedAt = repairRequestedAt.filter { pending[$0.key] != nil || $0.key == expectedSeq }
+        refreshRepairState(at: now)
         for (seq, entry) in pending {
             if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0,
                !(entry.isKey && waitingForKey) { continue }
-            guard now - entry.lastSeen >= repairInitialDelay,
-                  now - (repairRequestedAt[seq] ?? 0) >= repairRetryInterval else { continue }
+            guard now >= repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay) else { continue }
             let missing = entry.got.indices.filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
             if !missing.isEmpty {
-                repairRequestedAt[seq] = now
+                recordRepair(seq, at: now)
                 requestRepair(seq, missing)
             }
         }
-        guard !waitingForKey, let expected = expectedSeq, let newest = newestSeq,
-              Int32(bitPattern: newest &- expected) > 0 else { repairGap = nil; return }
-        if repairGap?.sequence != expected { repairGap = (expected, now) }
+        guard let gap = repairGap else { return }
+        let expected = gap.sequence
         if pending[expected] == nil,
-           now - repairGap!.since >= repairInitialDelay,
-           now - (repairRequestedAt[expected] ?? 0) >= repairRetryInterval {
-            repairRequestedAt[expected] = now
+           now >= repairDeadline(for: expected, initial: gap.since + repairInitialDelay) {
+            recordRepair(expected, at: now)
             requestRepair(expected, [])
         }
-        if now - repairGap!.since >= reorderAge {
+        if now - gap.since >= reorderAge {
             countMissingVideoFrame(expected)
             noteReferenceChainLoss()
             repairGap = nil

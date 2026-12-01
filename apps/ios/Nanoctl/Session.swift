@@ -356,6 +356,7 @@ final class Session {
         timeout = nil
         statsTask?.cancel()
         statsTask = nil
+        old?.dcVideo?.stop()
         old?.udp?.stop()
         old?.opusPlayer?.stop()
         old?.gamepadProbeTask?.cancel()
@@ -739,6 +740,9 @@ final class Session {
 
         udp.onVideo = { [weak receiver] data in
             receiver?.receive(data)
+        }
+        udp.onRttUpdate = { [weak receiver] rttMs in
+            receiver?.updateRttMs(rttMs)
         }
         udp.onAudio = { [weak opusPlayer] opus in
             opusPlayer?.receive(packet: opus)

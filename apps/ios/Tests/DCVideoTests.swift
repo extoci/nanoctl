@@ -2,6 +2,121 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    func testUdpWaitsForCellularRttBeforeRetryingRepair() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        let repaired = expectation(description: "repair arrives after 120 ms")
+        let duplicate = expectation(description: "no duplicate request before repair returns")
+        duplicate.isInverted = true
+        var requested = false // Accessed only by the receiver queue.
+        let repair = fragment(1, keyframe: false, part: 1, parts: 2, payload: [2])
+        receiver.requestRepair = { [weak receiver] seq, missing in
+            XCTAssertEqual(seq, 1)
+            XCTAssertEqual(missing, [1])
+            guard !requested else { duplicate.fulfill(); return }
+            requested = true
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) { [weak receiver] in
+                receiver?.receive(repair)
+                repaired.fulfill()
+            }
+        }
+        receiver.updateRttMs(120)
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1]))
+        receiver.receive(message(2))
+        wait(for: [repaired, duplicate], timeout: 0.3)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.expectedSeq, 3)
+        XCTAssertFalse(status.waitingForKey)
+        XCTAssertFalse(status.maintenanceScheduled)
+    }
+
+    func testUdpBacksOffWhenRepairResponsesAreLost() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        let retried = expectation(description: "three repair attempts")
+        retried.expectedFulfillmentCount = 3
+        let lock = NSLock()
+        var times: [TimeInterval] = []
+        receiver.requestRepair = { _, _ in
+            let count = lock.withLock {
+                times.append(ProcessInfo.processInfo.systemUptime)
+                return times.count
+            }
+            if count <= 3 { retried.fulfill() }
+        }
+        receiver.updateRttMs(120)
+        // A partial keyframe has a 1.2 s repair window.
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        wait(for: [retried], timeout: 1)
+        let attempts = lock.withLock { times }
+        guard attempts.count >= 3 else { return }
+        XCTAssertGreaterThanOrEqual(attempts[1] - attempts[0], 0.135)
+        XCTAssertGreaterThanOrEqual(attempts[2] - attempts[1], 0.275)
+    }
+
+    func testMaintenanceIsUnscheduledWhenEmptyAndAfterPromptRepair() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
+        receiver.receive(message(0, keyframe: true))
+        XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
+        let repaired = expectation(description: "tail fragment repaired without new video traffic")
+        let repair = fragment(1, keyframe: false, part: 1, parts: 2, payload: [2])
+        receiver.requestRepair = { [weak receiver] seq, missing in
+            XCTAssertEqual(seq, 1)
+            XCTAssertEqual(missing, [1])
+            receiver?.receive(repair)
+            repaired.fulfill()
+        }
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        receiver.receive(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1]))
+        wait(for: [repaired], timeout: 0.2)
+        let status = receiver.statusSnapshot()
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - startedAt, 0.1)
+        XCTAssertEqual(status.pendingCount, 0)
+        XCTAssertEqual(status.expectedSeq, 2)
+        XCTAssertFalse(status.maintenanceScheduled)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
+    }
+
+    func testMaintenanceExpiresPartialsAndRetriesKeyframesWithoutTraffic() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        let retried = expectation(description: "expiry requests a keyframe and retries it")
+        retried.expectedFulfillmentCount = 2
+        var requests = 0 // Accessed only by the receiver queue.
+        receiver.requestKeyframe = {
+            requests += 1
+            if requests == 2 || requests == 3 { retried.fulfill() }
+        }
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1]))
+        XCTAssertTrue(receiver.statusSnapshot().maintenanceScheduled)
+        wait(for: [retried], timeout: 1.5)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.pendingCount, 0)
+        XCTAssertTrue(status.waitingForKey)
+        XCTAssertTrue(status.maintenanceScheduled)
+    }
+
+    func testStopCancelsMaintenanceAndIgnoresLateCallbacks() {
+        let receiver = DCVideoReceiver()
+        receiver.requestRepair = { _, _ in XCTFail("repair after stop") }
+        receiver.begin()
+        XCTAssertTrue(receiver.statusSnapshot().maintenanceScheduled)
+        receiver.stop()
+        receiver.begin()
+        receiver.updateRttMs(120)
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        receiver.receive(message(0, keyframe: true))
+        XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
+        XCTAssertEqual(receiver.statusSnapshot().stats.fed, 0)
+    }
+
     func testLossEvidenceSurvivesExpiryRecoveryAndSequenceWrap() {
         for start in [UInt32(0), UInt32.max - 1] {
             let receiver = DCVideoReceiver()
