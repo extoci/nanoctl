@@ -7,7 +7,6 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 
 const SAMPLES: usize = 960 * 2;
-const FRAME_DURATION: Duration = Duration::from_millis(20);
 
 #[cfg(not(target_os = "windows"))]
 pub fn available() -> bool {

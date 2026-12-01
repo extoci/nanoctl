@@ -7,8 +7,6 @@ mod clipboard;
 #[cfg(feature = "udp")]
 mod codec;
 mod config;
-#[cfg(all(feature = "media", target_os = "windows"))]
-mod cursor;
 mod diagnostics;
 #[cfg(feature = "media")]
 mod gamepad;

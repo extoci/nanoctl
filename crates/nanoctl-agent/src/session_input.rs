@@ -358,7 +358,6 @@ fn spawn_input_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn parses_audio_enabled_control() {

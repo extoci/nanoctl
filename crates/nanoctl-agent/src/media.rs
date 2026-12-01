@@ -2019,6 +2019,7 @@ impl EncoderBackend {
         self.encode_format(image, PixelFormat::Rgba)
     }
 
+    #[cfg(test)]
     fn encode_format(
         &mut self,
         image: &xcap::image::ImageBuffer<

@@ -76,6 +76,7 @@ impl OutputPermit {
         }
     }
 
+    #[cfg(test)]
     fn try_acquire(h_monitor: HMONITOR) -> Result<Self> {
         let key = h_monitor.0 as usize;
         if lock_active_outputs().insert(key) {
@@ -164,10 +165,6 @@ fn create_device() -> Result<ID3D11Device> {
 impl Duplication {
     fn new(h_monitor: HMONITOR) -> Result<Self> {
         Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?)
-    }
-
-    fn try_new(h_monitor: HMONITOR) -> Result<Self> {
-        Self::with_permit(h_monitor, OutputPermit::try_acquire(h_monitor)?)
     }
 
     fn with_permit(h_monitor: HMONITOR, permit: OutputPermit) -> Result<Self> {
@@ -537,23 +534,6 @@ impl Duplication {
             Ok(logged)
         }
     }
-}
-
-/// Captures one full desktop frame through DXGI. This exists for startup
-/// warmup paths that must not instantiate xcap's Windows Graphics Capture:
-/// dropping a one-shot WGC session can let Windows unload GraphicsCapture.dll
-/// while its async teardown is still active, intermittently crashing the whole
-/// agent with 0xc0000005.
-pub(super) fn capture_once(monitor: &Monitor) -> Result<Frame> {
-    let h_monitor = HMONITOR(monitor.id()? as usize as *mut _);
-    let mut dup = Duplication::try_new(h_monitor)?;
-    let latest = Arc::new(LatestFrame::default());
-    for _ in 0..8 {
-        if let Some((frame, _)) = dup.acquire(125, &latest)? {
-            return Ok(frame);
-        }
-    }
-    bail!("DXGI duplication produced no initial frame")
 }
 
 /// Starts a DXGI duplication capture loop for `monitor`. Returns the latest
