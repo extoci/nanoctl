@@ -18,14 +18,10 @@ pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 pub struct LinkSample {
     pub fraction_lost: f64,
     pub rtt: Option<Duration>,
-    pub remb_kbps: Option<u32>,
     pub at: Instant,
-    pub receiver_report_at: Option<Instant>,
-    /// True when the receiver counted video frames that stayed missing after
-    /// transport repair, rather than RTP loss that may still be retransmitted.
-    pub unrecovered_video_loss: bool,
-    /// Number of viewer-observed arrivals behind `fraction_lost`, when known.
-    pub loss_evidence: Option<u64>,
+    /// Number of viewer-observed frames behind `fraction_lost`. Zero means the
+    /// receiver had an empty measurement window rather than evidence of a clean link.
+    pub loss_evidence: u64,
 }
 
 /// The video rate controller's current view of network pressure, shared with
@@ -128,10 +124,8 @@ pub struct RateController {
     last_local_backpressure_cut: Option<Instant>,
     send_kbps: Option<f64>,
     rate_scale: f64,
-    direct_video_feedback: bool,
     app_limited: bool,
     active_since: Option<Instant>,
-    last_remb: Option<u32>,
     last_loss_report: Option<Instant>,
     high_loss_reports: u8,
 }
@@ -166,10 +160,8 @@ impl RateController {
             last_local_backpressure_cut: None,
             send_kbps: None,
             rate_scale: 1.0,
-            direct_video_feedback: false,
             app_limited: false,
             active_since: None,
-            last_remb: None,
             last_loss_report: None,
             high_loss_reports: 0,
         }
@@ -369,13 +361,10 @@ impl RateController {
         }
     }
 
-    fn delay_signal(&mut self, sample: LinkSample, fresh_report: bool) -> DelaySignal {
+    fn delay_signal(&mut self, sample: LinkSample) -> DelaySignal {
         let previous = self
             .last_delay
             .filter(|(at, _)| sample.at.duration_since(*at) <= RTT_FILTER_WINDOW);
-        if !fresh_report {
-            return previous.map_or_else(DelaySignal::default, |(_, signal)| signal);
-        }
         let Some(rtt) = sample.rtt else {
             self.last_delay = None;
             return DelaySignal::default();
@@ -438,15 +427,14 @@ impl RateController {
                 });
             filtered.saturating_sub(baseline) > queue_limit.max(max - min)
         };
-        let direct_udp = sample.unrecovered_video_loss;
-        let standing_overload = direct_udp && filtered >= SEVERE_STANDING_RTT;
+        let standing_overload = filtered >= SEVERE_STANDING_RTT;
         let raw_excess = filtered.saturating_sub(baseline);
         let excess = if standing_overload {
             raw_excess.max(filtered.saturating_sub(Duration::from_millis(500)))
         } else {
             raw_excess
         };
-        let severe = direct_udp && excess > SEVERE_QUEUE_EXCESS;
+        let severe = excess > SEVERE_QUEUE_EXCESS;
         let draining = if severe {
             // Require a material decline before holding a cut on a deep queue.
             // Use the filtered trend to keep a single noisy Pong from hiding it.
@@ -477,41 +465,31 @@ impl RateController {
             .last_sample
             .map_or(0.0, |last| sample.at.duration_since(last).as_secs_f64());
         self.last_sample = Some(sample.at);
-        let new_remb = sample
-            .remb_kbps
-            .filter(|remb| Some(*remb) != self.last_remb);
-        self.last_remb = sample.remb_kbps.or(self.last_remb);
         let loss = sample.fraction_lost.clamp(0.0, 1.0);
+        let empty_video_window = sample.loss_evidence == 0;
         let previous_report = self.last_loss_report;
-        let fresh_report = sample
-            .receiver_report_at
-            .is_some_and(|at| previous_report.is_none_or(|last| at > last));
-        if fresh_report {
-            self.direct_video_feedback = sample.unrecovered_video_loss;
-        }
-        let empty_video_window = sample.unrecovered_video_loss && sample.loss_evidence == Some(0);
         let report_elapsed = previous_report
-            .zip(sample.receiver_report_at)
+            .zip(Some(sample.at))
             .map(|(previous, current)| current.saturating_duration_since(previous).as_secs_f64());
         // RTT-only reports can cut a queue sooner. Probing still uses the
         // interval between frame reports, which carry evidence of delivery.
-        let probe_elapsed = if fresh_report && sample.unrecovered_video_loss {
-            report_elapsed.unwrap_or(elapsed).min(2.0)
+        // Measured-RTT feedback remains capped per report, while sparse no-RTT
+        // feedback keeps its historical elapsed-time recovery.
+        let frame_elapsed = report_elapsed.unwrap_or(elapsed);
+        let probe_elapsed = if !empty_video_window && sample.rtt.is_some() {
+            frame_elapsed.min(2.0)
+        } else if !empty_video_window {
+            frame_elapsed
         } else {
             elapsed
         };
-        // RTP loss is often repairable and noisy at low rates. Direct-video loss
-        // is different: the viewer counts it only after bounded retransmission
+        // UDP loss feedback is counted only after bounded retransmission
         // failed, and one missing reference frame already forces an IDR. Treat
         // persistent low single-digit loss as congestion and severe loss as an
         // immediate cut rather than waiting a full extra feedback round.
-        let loss_threshold = if sample.unrecovered_video_loss {
-            0.02
-        } else {
-            0.1
-        };
-        if fresh_report && !empty_video_window {
-            self.last_loss_report = sample.receiver_report_at;
+        let loss_threshold = 0.02;
+        if !empty_video_window {
+            self.last_loss_report = Some(sample.at);
             self.high_loss_reports = if loss > loss_threshold && !self.app_limited {
                 self.high_loss_reports.saturating_add(1)
             } else {
@@ -519,22 +497,16 @@ impl RateController {
             };
         }
         let sustained_loss = self.high_loss_reports >= 2;
-        // Require known frame counts for a single-report severe cut; legacy
-        // loss-only reports and tiny windows still cut through sustained loss.
-        let enough_video_evidence =
-            !sample.unrecovered_video_loss || sample.loss_evidence.is_some_and(|total| total >= 10);
-        let severe_unrecovered =
-            sample.unrecovered_video_loss && loss >= 0.1 && enough_video_evidence;
-        let loss_cut = fresh_report
-            && !empty_video_window
-            && loss > loss_threshold
-            && (sustained_loss || severe_unrecovered);
+        // Require enough frame counts for a single-report severe cut; tiny
+        // windows still cut through sustained loss.
+        let enough_video_evidence = sample.loss_evidence >= 10;
+        let severe_unrecovered = loss >= 0.1 && enough_video_evidence;
+        let loss_cut =
+            !empty_video_window && loss > loss_threshold && (sustained_loss || severe_unrecovered);
         let previous_rate = self.rate;
-        let delay = self.delay_signal(sample, fresh_report);
+        let delay = self.delay_signal(sample);
         let delay_congested = delay.congested;
-        let mut remb_cut = false;
-        let delay_cut = fresh_report
-            && delay_congested
+        let delay_cut = delay_congested
             && !self.app_limited
             && !delay.draining
             && self
@@ -548,7 +520,7 @@ impl RateController {
             });
         if delay_cut {
             self.last_delay_cut = Some(sample.at);
-            if sample.unrecovered_video_loss && delay.excess > SEVERE_QUEUE_EXCESS {
+            if delay.excess > SEVERE_QUEUE_EXCESS {
                 // A report received before another round trip may still
                 // describe the queue from before this cut. Allow one report
                 // interval on top of the RTT for both old and new viewers.
@@ -557,12 +529,11 @@ impl RateController {
                     Some(sample.at + response_time + Duration::from_secs(1));
             }
         }
-        // On RTP, require a measured RTT before declaring the link clean for
-        // fast probes. On direct-video feedback, older viewers may omit RTT;
-        // still allow non-empty lossless reports to advance clean recovery with
-        // the conservative no-RTT probe gain so congestion memory can clear.
-        let clean_feedback =
-            delay.rtt.is_some() || (sample.unrecovered_video_loss && !empty_video_window);
+        // Prefer measured RTT before declaring the link clean for fast probes.
+        // Viewers may briefly omit RTT; still allow non-empty lossless reports
+        // to advance clean recovery with the conservative no-RTT probe gain so
+        // congestion memory can clear.
+        let clean_feedback = delay.rtt.is_some() || !empty_video_window;
         if !empty_video_window
             && loss < 0.02
             && !delay_congested
@@ -588,11 +559,7 @@ impl RateController {
             self.congestion_rate = Some(self.rate);
         }
         if loss_cut {
-            self.rate *= if sample.unrecovered_video_loss {
-                (0.82 - 0.35 * loss).clamp(0.55, 0.85)
-            } else {
-                1.0 - 0.5 * loss
-            };
+            self.rate *= (0.82 - 0.35 * loss).clamp(0.55, 0.85);
         } else if !empty_video_window && loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
@@ -623,8 +590,7 @@ impl RateController {
                     probe_elapsed
                 };
                 self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
-                if fresh_report
-                    && clean_for >= Duration::from_secs(3)
+                if clean_for >= Duration::from_secs(3)
                     && let Some(report_elapsed) = report_elapsed
                 {
                     let gain = Self::probe_gain(delay.rtt);
@@ -634,9 +600,7 @@ impl RateController {
             }
         }
         if delay_cut {
-            let factor = if !sample.unrecovered_video_loss {
-                0.85
-            } else if delay.excess >= Duration::from_secs(1) {
+            let factor = if delay.excess >= Duration::from_secs(1) {
                 0.55
             } else if delay.excess >= Duration::from_millis(500) {
                 0.65
@@ -653,34 +617,12 @@ impl RateController {
         // deadlock recovery after a transient cut.
         let effective_previous = previous_rate * self.rate_scale;
         if self.rate > previous_rate
-            && self.direct_video_feedback
             && self
                 .send_kbps
                 .is_some_and(|sent| sent < effective_previous * 0.5)
         {
             let cap = previous_rate.max(self.quality_recovery_floor());
             if self.rate > cap {
-                self.rate = cap;
-            }
-        }
-        let floor_probe = self.rate <= f64::from(MIN_BITRATE_KBPS * 2) && loss == 0.0;
-        let remb_corroborated =
-            sustained_loss || delay_congested || (sample.rtt.is_none() && !floor_probe);
-        if let Some(remb) = new_remb
-            && remb_corroborated
-            && self
-                .send_kbps
-                .is_some_and(|sent| f64::from(remb) < sent * 0.95)
-            && self.active_since.is_none_or(|since| {
-                sample.at.saturating_duration_since(since) >= Duration::from_secs(2)
-            })
-        {
-            let cap = f64::from(remb) * 0.95;
-            if cap < self.rate {
-                remb_cut = true;
-                self.last_congestion = Some(sample.at);
-                self.congestion_rate = Some(self.rate);
-                self.clean_since = None;
                 self.rate = cap;
             }
         }
@@ -696,10 +638,8 @@ impl RateController {
             || (decision.bitrate_kbps == self.ceiling
                 && self.reported.bitrate_kbps != self.ceiling)
             || delta >= (self.reported.bitrate_kbps as f64 * 0.1).max(1.0);
-        if changed || loss_cut || delay_cut || remb_cut {
-            let reason = if remb_cut {
-                "remb"
-            } else if loss_cut {
+        if changed || loss_cut || delay_cut {
+            let reason = if loss_cut {
                 "loss"
             } else if delay_cut && delay.rising {
                 "trend"
@@ -720,13 +660,10 @@ impl RateController {
                 loss_cut,
                 high_loss_reports = self.high_loss_reports,
                 delay_cut,
-                remb_cut,
-                remb_corroborated,
                 rtt_ms = sample.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
                 filtered_rtt_ms = delay.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
                 baseline_ms = delay.baseline.map(|rtt| rtt.as_secs_f64() * 1000.0),
                 trend_ms_per_s = delay.trend.map(|slope| slope * 1000.0),
-                remb_kbps = sample.remb_kbps,
                 send_kbps = self.send_kbps,
                 "video rate decision"
             );
@@ -742,20 +679,15 @@ impl RateController {
                     "lossCut": loss_cut,
                     "highLossReports": self.high_loss_reports,
                     "delayCut": delay_cut,
-                    "rembCut": remb_cut,
-                    "rembCorroborated": remb_corroborated,
                     "rttMs": sample.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
                     "filteredRttMs": delay.rtt.map(|rtt| rtt.as_secs_f64() * 1000.0),
                     "baselineMs": delay.baseline.map(|rtt| rtt.as_secs_f64() * 1000.0),
                     "trendMsPerS": delay.trend.map(|slope| slope * 1000.0),
-                    "rembKbps": sample.remb_kbps,
                     "sendKbps": self.send_kbps,
                     "ceilingKbps": self.ceiling,
                     "rateScale": self.rate_scale,
                     "appLimited": self.app_limited,
-                    "directVideoFeedback": self.direct_video_feedback,
                     "lossEvidence": sample.loss_evidence,
-                    "unrecoveredVideoLoss": sample.unrecovered_video_loss,
                 }),
             );
         }
@@ -933,35 +865,34 @@ mod tests {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
         let mut input = sample(now, 0.12);
-        input.unrecovered_video_loss = true;
-        input.loss_evidence = Some(20);
+        input.loss_evidence = 20;
         let decision = controller.observe(input).unwrap();
         assert!(decision.bitrate_kbps < 1_650, "{decision:?}");
     }
 
     #[test]
-    fn missing_or_sparse_evidence_requires_sustained_loss_before_cutting() {
+    fn empty_or_sparse_evidence_requires_sustained_loss_before_cutting() {
         let now = Instant::now();
-        for evidence in [None, Some(4)] {
-            let mut controller = RateController::new(8_000, 60);
-            let mut first = sample(now, 0.25);
-            first.unrecovered_video_loss = true;
-            first.loss_evidence = evidence;
-            assert!(
-                controller.observe(first).is_none(),
-                "single sparse/uncounted report must not cut immediately: evidence={evidence:?}"
-            );
-            assert_eq!(controller.decision().bitrate_kbps, 2_000);
-
-            let mut second = sample(now + Duration::from_secs(1), 0.25);
-            second.unrecovered_video_loss = true;
-            second.loss_evidence = evidence;
-            let decision = controller.observe(second).unwrap();
-            assert!(
-                decision.bitrate_kbps < 1_600,
-                "sustained loss must still cut: evidence={evidence:?} {decision:?}"
-            );
+        let mut empty = RateController::new(8_000, 60);
+        for offset in [0, 1] {
+            let mut input = sample(now + Duration::from_secs(offset), 0.25);
+            input.loss_evidence = 0;
+            assert_eq!(empty.observe(input), None);
         }
+        assert_eq!(empty.decision().bitrate_kbps, 2_000);
+
+        let mut sparse = RateController::new(8_000, 60);
+        let mut first = sample(now, 0.25);
+        first.loss_evidence = 4;
+        assert_eq!(sparse.observe(first), None);
+        assert_eq!(sparse.decision().bitrate_kbps, 2_000);
+        let mut second = sample(now + Duration::from_secs(1), 0.25);
+        second.loss_evidence = 4;
+        let decision = sparse.observe(second).unwrap();
+        assert!(
+            decision.bitrate_kbps < 1_600,
+            "sustained loss must still cut: {decision:?}"
+        );
     }
 
     #[test]
@@ -974,8 +905,7 @@ mod tests {
             let at = now + Duration::from_secs(offset);
             controller.update_sender(120.0, false, at);
             let mut loss = sample(at, 0.25);
-            loss.unrecovered_video_loss = true;
-            loss.loss_evidence = Some(20);
+            loss.loss_evidence = 20;
             loss.rtt = Some(Duration::from_millis(9));
             controller.observe(loss);
         }
@@ -988,8 +918,7 @@ mod tests {
             let at = now + Duration::from_secs(second);
             controller.update_sender(120.0, false, at);
             let mut clean = sample(at, 0.0);
-            clean.unrecovered_video_loss = true;
-            clean.loss_evidence = Some(30);
+            clean.loss_evidence = 30;
             clean.rtt = Some(Duration::from_millis(9));
             controller.observe(clean);
         }
@@ -1002,14 +931,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_direct_video_feedback_without_rtt_still_recovers_after_loss() {
+    fn loss_feedback_without_rtt_still_recovers_after_loss() {
         let now = Instant::now();
         let mut controller = RateController::new(20_000, 60);
         for offset in 0..=2 {
             let at = now + Duration::from_secs(offset);
             controller.update_sender(120.0, false, at);
-            let mut loss = sample(at, 0.25);
-            loss.unrecovered_video_loss = true;
+            let loss = sample(at, 0.25);
             controller.observe(loss);
         }
         assert!(controller.decision().bitrate_kbps < 1_500);
@@ -1017,14 +945,13 @@ mod tests {
         for second in 3..=25 {
             let at = now + Duration::from_secs(second);
             controller.update_sender(120.0, false, at);
-            let mut clean = sample(at, 0.0);
-            clean.unrecovered_video_loss = true;
+            let clean = sample(at, 0.0);
             controller.observe(clean);
         }
         let recovered = controller.decision();
         assert!(
             recovered.bitrate_kbps >= 2_400,
-            "legacy loss-only feedback must recover full res and 60fps, got {recovered:?}"
+            "loss-only feedback must recover full res and 60fps, got {recovered:?}"
         );
         assert_eq!(recovered.fps, 60);
     }
@@ -1040,8 +967,7 @@ mod tests {
             let at = now + Duration::from_secs(second);
             controller.update_sender(600.0, false, at);
             let mut clean = sample(at, 0.0);
-            clean.unrecovered_video_loss = true;
-            clean.loss_evidence = Some(60);
+            clean.loss_evidence = 60;
             clean.rtt = Some(Duration::from_millis(9));
             controller.observe(clean);
         }
@@ -1057,8 +983,7 @@ mod tests {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
         for offset in [0, 1] {
-            let mut input = sample(now + Duration::from_secs(offset), 0.03);
-            input.unrecovered_video_loss = true;
+            let input = sample(now + Duration::from_secs(offset), 0.03);
             controller.observe(input);
         }
         assert!(controller.decision().bitrate_kbps < 1_800);
@@ -1072,8 +997,7 @@ mod tests {
             let at = now + Duration::from_secs(second);
             controller.update_sender(500.0, false, at);
             let mut input = sample(at, 0.0);
-            input.unrecovered_video_loss = true;
-            input.loss_evidence = Some(60);
+            input.loss_evidence = 60;
             controller.observe(input);
         }
         assert_eq!(controller.decision().bitrate_kbps, 2_000);
@@ -1081,15 +1005,14 @@ mod tests {
             let at = now + Duration::from_secs(second);
             controller.update_sender(1_900.0, false, at);
             let mut input = sample(at, 0.0);
-            input.unrecovered_video_loss = true;
-            input.loss_evidence = Some(60);
+            input.loss_evidence = 60;
             controller.observe(input);
         }
         assert!(controller.decision().bitrate_kbps > 2_000);
     }
 
     #[test]
-    fn dc_loss_feedback_drives_the_rate_controller_down() {
+    fn udp_loss_feedback_drives_the_rate_controller_down() {
         let mut controller = RateController::new(24_000, 60);
         let start = controller.decision().bitrate_kbps;
         let mut at = Instant::now();
@@ -1099,11 +1022,8 @@ mod tests {
             if let Some(decision) = controller.observe(LinkSample {
                 fraction_lost: 0.25,
                 rtt: None,
-                remb_kbps: None,
                 at,
-                receiver_report_at: Some(at),
-                unrecovered_video_loss: false,
-                loss_evidence: None,
+                loss_evidence: 60,
             }) {
                 last = decision.bitrate_kbps;
             }
@@ -1198,11 +1118,8 @@ mod tests {
         LinkSample {
             fraction_lost: loss,
             rtt: None,
-            remb_kbps: None,
             at,
-            receiver_report_at: Some(at),
-            unrecovered_video_loss: false,
-            loss_evidence: None,
+            loss_evidence: 60,
         }
     }
 
@@ -1227,27 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn loss_cut_and_moderate_loss_hold() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        assert_eq!(
-            controller.observe(sample(now - Duration::from_secs(1), 0.2)),
-            None
-        );
-        assert_eq!(
-            controller.observe(sample(now, 0.2)).unwrap().bitrate_kbps,
-            1_800
-        );
-        let before = controller.decision().bitrate_kbps;
-        assert!(
-            controller
-                .observe(sample(now + Duration::from_secs(20), 0.05))
-                .is_none_or(|decision| decision.bitrate_kbps == before)
-        );
-        assert_eq!(controller.decision().bitrate_kbps, 1_800);
-    }
-
-    #[test]
     fn stable_measured_link_probes_quickly_after_congestion_clears() {
         let now = Instant::now();
         let mut clean = RateController::new(8_000, 60);
@@ -1263,27 +1159,6 @@ mod tests {
         assert_eq!(clean.decision().bitrate_kbps, 8_000);
         assert_eq!(clean.decision().fps, 60);
         assert_eq!(cut.decision().bitrate_kbps, 8_000);
-    }
-
-    #[test]
-    fn moderate_loss_or_missing_rtt_resets_fast_probe_eligibility() {
-        let now = Instant::now();
-        for missing_rtt in [false, true] {
-            let mut controller = RateController::new(8_000, 60);
-            for seconds in 0..=6 {
-                let mut input = sample(now + Duration::from_secs(seconds), 0.0);
-                input.rtt = Some(Duration::from_millis(1));
-                if seconds % 3 == 2 {
-                    if missing_rtt {
-                        input.rtt = None;
-                    } else {
-                        input.fraction_lost = 0.05;
-                    }
-                }
-                controller.observe(input);
-            }
-            assert!(controller.decision().bitrate_kbps < 3_500);
-        }
     }
 
     #[test]
@@ -1318,28 +1193,6 @@ mod tests {
             }
         }
         assert!(ceiling_at.is_some_and(|second| second <= 19));
-    }
-
-    #[test]
-    fn remb_copies_neither_accelerate_nor_starve_fresh_clean_probes() {
-        let now = Instant::now();
-        let mut fresh_only = RateController::new(24_000, 60);
-        let mut interleaved = RateController::new(24_000, 60);
-        for second in 0..=4 {
-            let mut input = sample(now + Duration::from_secs(second), 0.0);
-            input.rtt = Some(Duration::from_millis(20));
-            fresh_only.observe(input);
-            interleaved.observe(input);
-            assert_eq!(fresh_only.decision(), interleaved.decision());
-            if second < 4 {
-                let before = interleaved.decision().bitrate_kbps;
-                input.at += Duration::from_millis(500);
-                input.remb_kbps = Some(500 + second as u32);
-                interleaved.observe(input);
-                let after = interleaved.decision().bitrate_kbps;
-                assert!(f64::from(after) <= (f64::from(before) + 1.0) * SLOW_PROBE_GAIN.sqrt());
-            }
-        }
     }
 
     #[test]
@@ -1378,37 +1231,25 @@ mod tests {
     fn delay_cut_is_throttled_and_baseline_expires() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
-        let mut input = sample(now, 0.05);
+        let mut input = sample(now, 0.0);
+        input.loss_evidence = 0;
         input.rtt = Some(Duration::from_millis(40));
         controller.observe(input);
         input.at += Duration::from_millis(100);
-        input.receiver_report_at = Some(input.at);
         input.rtt = Some(Duration::from_millis(120));
         assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_700);
         input.at += Duration::from_millis(100);
-        input.receiver_report_at = Some(input.at);
         assert_eq!(controller.observe(input), None);
         input.at += Duration::from_millis(200);
-        input.receiver_report_at = Some(input.at);
         assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_445);
         input.at = now + Duration::from_secs(31);
-        input.receiver_report_at = Some(input.at);
         controller.observe(input);
         assert_eq!(controller.decision().bitrate_kbps, 1_445);
     }
 
     #[test]
-    fn remb_and_configured_bounds() {
+    fn configured_bounds() {
         let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(2_000.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.05);
-        input.remb_kbps = Some(1_001);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 950);
-        input.remb_kbps = Some(1_000);
-        assert_eq!(controller.observe(input), None);
-        input.remb_kbps = Some(0);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 250);
         let mut clean = RateController::new(8_000, 60);
         clean.observe(sample(now, 0.0));
         assert_eq!(
@@ -1435,9 +1276,9 @@ mod tests {
     fn fps_drop_requires_one_second_and_raise_requires_headroom() {
         let now = Instant::now();
         let mut controller = RateController::new(12_000, 60);
-        controller.update_sender(4_000.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.05);
-        input.remb_kbps = Some(400);
+        controller.rate = 400.0;
+        let mut input = sample(now, 0.0);
+        input.rtt = Some(Duration::from_millis(80));
         controller.observe(input);
         assert_eq!(controller.decision().fps, 60);
         input.at += Duration::from_millis(999);
@@ -1445,19 +1286,14 @@ mod tests {
         assert_eq!(controller.decision().fps, 60);
         input.at += Duration::from_millis(1);
         assert_eq!(controller.observe(input).unwrap().fps, 15);
-        input.remb_kbps = None;
-        input.fraction_lost = 0.0;
-        input.rtt = Some(Duration::from_millis(80));
         for second in 2..=8 {
             input.at = now + Duration::from_secs(second);
-            input.receiver_report_at = Some(input.at);
             controller.observe(input);
         }
         assert!(controller.decision().bitrate_kbps > 400);
         assert_eq!(controller.decision().fps, 15);
         for second in 9..=20 {
             input.at = now + Duration::from_secs(second);
-            input.receiver_report_at = Some(input.at);
             controller.observe(input);
         }
         assert_eq!(controller.decision().fps, 30);
@@ -1510,161 +1346,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_remb_and_stale_loss_preserve_pre_idle_rate_and_fps() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        for second in 0..=10 {
-            let mut input = sample(now + Duration::from_secs(second), 0.0);
-            input.rtt = Some(Duration::from_millis(1));
-            controller.observe(input);
-        }
-        let before = controller.decision();
-        assert_eq!(before.bitrate_kbps, 8_000);
-        for second in 11..=40 {
-            let at = now + Duration::from_secs(second);
-            controller.update_sender(1.3, true, at);
-            let mut input = sample(at, 0.5);
-            input.remb_kbps = Some(12);
-            input.rtt = Some(Duration::from_millis(100));
-            assert_eq!(controller.observe(input), None);
-            assert_eq!(controller.decision(), before);
-        }
-    }
-
-    #[test]
-    fn remb_only_binds_below_actual_sending_and_ignores_unknown_or_invalid_rates() {
-        let now = Instant::now();
-        for sent in [100.0, f64::NAN, -1.0, f64::INFINITY] {
-            let mut controller = RateController::new(8_000, 60);
-            controller.update_sender(sent, false, now - Duration::from_secs(3));
-            let mut input = sample(now, 0.05);
-            input.remb_kbps = Some(160);
-            assert_eq!(controller.observe(input), None);
-            assert_eq!(controller.decision().bitrate_kbps, 2_000);
-        }
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(1_800.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.05);
-        input.remb_kbps = Some(1_000);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 950);
-        assert_eq!(controller.last_congestion, Some(now));
-    }
-
-    #[test]
-    fn resumed_motion_ignores_stale_idle_remb_for_a_measurement_window() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(1.3, true, now);
-        controller.update_sender(1_800.0, false, now + Duration::from_secs(10));
-        let mut input = sample(now + Duration::from_secs(11), 0.05);
-        input.remb_kbps = Some(12);
-        assert_eq!(controller.observe(input), None);
-        assert_eq!(controller.decision().bitrate_kbps, 2_000);
-        input.at += Duration::from_secs(1);
-        assert_eq!(controller.observe(input), None);
-        input.remb_kbps = Some(13);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 250);
-    }
-
-    #[test]
-    fn old_remb_carried_by_receiver_reports_cannot_recap_a_clean_probe() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(1_000.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.0);
-        input.rtt = Some(Duration::from_millis(1));
-        input.remb_kbps = Some(1_510);
-        controller.observe(input);
-        for second in 1..=7 {
-            input.at = now + Duration::from_secs(second);
-            input.receiver_report_at = Some(input.at);
-            controller.update_sender(4_000.0, false, input.at);
-            controller.observe(input);
-        }
-        assert_eq!(controller.decision().bitrate_kbps, 8_000);
-        input.rtt = Some(Duration::from_millis(50));
-        for second in 8..=10 {
-            input.at = now + Duration::from_secs(second);
-            input.receiver_report_at = Some(input.at);
-            controller.observe(input);
-            assert_eq!(controller.decision().bitrate_kbps, 8_000);
-        }
-        input.remb_kbps = Some(1_500);
-        input.at += Duration::from_secs(1);
-        input.receiver_report_at = Some(input.at);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_425);
-    }
-
-    #[test]
-    fn clean_feedback_recovers_from_floor_with_chrome_remb_and_expires_congestion_memory() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(2_000.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.0);
-        input.remb_kbps = Some(100);
-        controller.observe(input);
-        assert_eq!(controller.decision().bitrate_kbps, 250);
-        for second in 1..=11 {
-            input.at = now + Duration::from_secs(second);
-            input.receiver_report_at = Some(input.at);
-            input.rtt = Some(Duration::from_millis(1));
-            let sent = f64::from(controller.decision().bitrate_kbps) * 0.7;
-            controller.update_sender(sent, false, input.at);
-            input.remb_kbps = Some((1.5 * sent + 10.0) as u32);
-            controller.observe(input);
-            if second == 10 {
-                assert!(controller.decision().bitrate_kbps >= 4_000);
-                assert_eq!(controller.decision().fps, 60);
-                assert!(controller.congestion_rate.is_some());
-            }
-        }
-        assert!(controller.last_congestion.is_none());
-        assert!(controller.congestion_rate.is_none());
-    }
-
-    #[test]
-    fn clean_loopback_rejects_chrome_remb_collapse_despite_sending_above_estimate() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(4_000.0, false, now - Duration::from_secs(3));
-        for second in 0..=20 {
-            let mut input = sample(now + Duration::from_secs(second), 0.0);
-            input.rtt = Some(Duration::from_micros(500 + second % 5 * 200));
-            input.remb_kbps = Some(740_u32.saturating_sub(second as u32 * 40).max(21));
-            controller.observe(input);
-            assert!(controller.decision().bitrate_kbps >= 2_000);
-        }
-        assert_eq!(controller.decision().bitrate_kbps, 8_000);
-        assert_eq!(controller.decision().fps, 60);
-    }
-
-    #[test]
-    fn loss_requires_two_fresh_receiver_reports_not_remb_copies() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        let mut input = sample(now, 0.2);
-        assert_eq!(controller.observe(input), None);
-        input.at += Duration::from_millis(500);
-        input.remb_kbps = Some(3_000);
-        assert_eq!(controller.observe(input), None);
-        assert_eq!(controller.high_loss_reports, 1);
-        assert_eq!(
-            controller
-                .observe(sample(now + Duration::from_secs(1), 0.2))
-                .unwrap()
-                .bitrate_kbps,
-            1_800
-        );
-        controller.observe(sample(now + Duration::from_secs(2), 0.0));
-        controller.observe(sample(now + Duration::from_secs(3), 0.2));
-        assert_eq!(controller.decision().bitrate_kbps, 1_800);
-        let mut no_report = sample(now + Duration::from_secs(4), 0.2);
-        no_report.receiver_report_at = None;
-        controller.observe(no_report);
-        assert_eq!(controller.decision().bitrate_kbps, 1_800);
-    }
-
-    #[test]
     fn low_rtt_trend_noise_has_an_absolute_queue_floor() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
@@ -1681,27 +1362,16 @@ mod tests {
     fn idle_breaks_loss_report_streak() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
-        controller.observe(sample(now, 0.2));
+        let mut first = sample(now, 0.2);
+        first.loss_evidence = 4;
+        controller.observe(first);
         controller.update_sender(1.0, true, now + Duration::from_secs(1));
         controller.update_sender(2_000.0, false, now + Duration::from_secs(10));
-        controller.observe(sample(now + Duration::from_secs(10), 0.2));
+        let mut second = sample(now + Duration::from_secs(10), 0.2);
+        second.loss_evidence = 4;
+        controller.observe(second);
         assert_eq!(controller.decision().bitrate_kbps, 2_000);
         assert_eq!(controller.high_loss_reports, 1);
-    }
-
-    #[test]
-    fn genuine_queue_growth_corroborates_remb() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(1_800.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.0);
-        input.rtt = Some(Duration::from_millis(1));
-        controller.observe(input);
-        input.at += Duration::from_secs(1);
-        input.receiver_report_at = Some(input.at);
-        input.rtt = Some(Duration::from_millis(50));
-        input.remb_kbps = Some(1_000);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 950);
     }
 
     #[test]
@@ -1725,11 +1395,9 @@ mod tests {
         input.rtt = Some(Duration::from_millis(40));
         controller.observe(input);
         input.at += Duration::from_secs(1);
-        input.receiver_report_at = Some(input.at);
         input.rtt = Some(Duration::from_millis(120));
         assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 1_700);
         input.at += Duration::from_millis(100);
-        input.receiver_report_at = Some(input.at);
         assert_eq!(controller.observe(input), None);
         assert_eq!(controller.decision().bitrate_kbps, 1_700);
     }
@@ -1762,25 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn recovery_holds_then_approaches_congestion_rate_cautiously_without_rtt() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.observe(sample(now - Duration::from_secs(1), 0.2));
-        controller.observe(sample(now, 0.2));
-        for second in 1..=2 {
-            controller.observe(sample(now + Duration::from_secs(second), 0.0));
-            assert_eq!(controller.decision().bitrate_kbps, 1_800);
-        }
-        for second in 3..=20 {
-            controller.observe(sample(now + Duration::from_secs(second), 0.0));
-        }
-        let recovered = controller.decision().bitrate_kbps;
-        assert!((1_800..2_000).contains(&recovered));
-        controller.observe(sample(now + Duration::from_secs(200), 0.0));
-        assert!(controller.decision().bitrate_kbps <= recovered + 20);
-    }
-
-    #[test]
     fn small_rtt_noise_does_not_trigger_delay_backoff() {
         let now = Instant::now();
         let mut controller = RateController::new(8_000, 60);
@@ -1793,50 +1442,6 @@ mod tests {
     }
 
     #[test]
-    fn lossless_safari_rtt_jitter_and_remb_recover_from_the_floor() {
-        let now = Instant::now();
-        let mut controller = RateController::new(50_000, 60);
-        controller.update_sender(4_000.0, false, now - Duration::from_secs(3));
-        let mut down = sample(now, 0.0);
-        down.remb_kbps = Some(182);
-        assert_eq!(controller.observe(down).unwrap().bitrate_kbps, 250);
-
-        let start = now + Duration::from_secs(1);
-        let mut baseline = sample(start, 0.0);
-        baseline.rtt = Some(Duration::from_micros(6_317));
-        controller.observe(baseline);
-        let trace = [
-            (157, 41, 194, 182),
-            (599, 279, 170, 182),
-            (1_023, 82, 147, 182),
-            (1_379, 23, 141, 186),
-            (2_301, 117, 125, 186),
-            (2_828, 44, 112, 186),
-            (3_204, 25, 97, 186),
-            (3_699, 106, 106, 186),
-            (4_462, 62, 94, 186),
-            (5_058, 79, 98, 186),
-            (5_460, 68, 102, 186),
-        ];
-        let mut applied = controller.decision();
-        for cycle in 0..7 {
-            for (offset, rtt, sent, remb) in trace {
-                let at = start + Duration::from_millis(cycle * 5_600 + offset);
-                controller.update_sender(f64::from(sent), false, at);
-                let mut input = sample(at, 0.0);
-                input.rtt = Some(Duration::from_millis(rtt));
-                input.remb_kbps = Some(remb);
-                if let Some(decision) = controller.observe(input) {
-                    applied = decision;
-                }
-            }
-        }
-        assert!(applied.bitrate_kbps >= 4_000, "{applied:?}");
-        assert_eq!(applied.fps, 60);
-        assert!(controller.last_delay_cut.is_none());
-    }
-
-    #[test]
     fn lossless_low_egress_recovers_despite_a_higher_ice_rtt_plateau() {
         let now = Instant::now();
         let mut controller = RateController::new(20_000, 60);
@@ -1844,8 +1449,7 @@ mod tests {
             let at = now + Duration::from_secs(second);
             controller.update_sender(100.0, false, at);
             let mut input = sample(at, 0.0);
-            input.unrecovered_video_loss = true;
-            input.loss_evidence = Some(30);
+            input.loss_evidence = 30;
             input.rtt = Some(Duration::from_millis(if second == 0 { 53 } else { 87 }));
             controller.observe(input);
         }
@@ -1886,24 +1490,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn uncorroborated_remb_does_not_hold_a_lossless_probe_at_the_floor() {
-        let now = Instant::now();
-        let mut controller = RateController::new(8_000, 60);
-        controller.update_sender(2_000.0, false, now - Duration::from_secs(3));
-        let mut input = sample(now, 0.0);
-        input.remb_kbps = Some(100);
-        assert_eq!(controller.observe(input).unwrap().bitrate_kbps, 250);
-        for seconds in 1..=20 {
-            let at = now + Duration::from_secs(seconds);
-            controller.update_sender(194.0, false, at);
-            let mut input = sample(at, 0.0);
-            input.remb_kbps = Some(182 + (seconds % 2) as u32);
-            controller.observe(input);
-        }
-        assert!(controller.decision().bitrate_kbps > 260);
-    }
-
     fn two_megabit_link(ceiling: u32, baseline_rtt: Duration) -> (f64, u32) {
         let now = Instant::now();
         let mut controller = RateController::new(ceiling, 60);
@@ -1938,8 +1524,7 @@ mod tests {
             let at = start + Duration::from_secs(second);
             let mut stats = sample(at, if second < 4 { 4.0 / 60.0 } else { 0.0 });
             stats.rtt = Some(Duration::from_millis(80));
-            stats.unrecovered_video_loss = true;
-            stats.loss_evidence = Some(60);
+            stats.loss_evidence = 60;
             legacy.observe(stats);
             interleaved.observe(stats);
             assert_eq!(interleaved.decision(), legacy.decision(), "second {second}");
@@ -1947,8 +1532,7 @@ mod tests {
             let half_second = at + Duration::from_millis(500);
             let mut rtt = sample(half_second, 0.0);
             rtt.rtt = stats.rtt;
-            rtt.unrecovered_video_loss = true;
-            rtt.loss_evidence = Some(0);
+            rtt.loss_evidence = 0;
             interleaved.observe(rtt);
             assert_eq!(
                 interleaved.decision(),
@@ -1972,7 +1556,6 @@ mod tests {
                 at,
             );
             let mut input = sample(at, 0.0);
-            input.unrecovered_video_loss = true;
             input.rtt = Some(Duration::from_millis(6_000 - second * 10));
             controller.observe(input);
             let (_, delay) = controller.last_delay.unwrap();
@@ -2011,8 +1594,7 @@ mod tests {
             }
             controller.update_sender(f64::from(applied), false, at);
             let mut input = sample(at, 0.0);
-            input.unrecovered_video_loss = true;
-            input.loss_evidence = Some(15);
+            input.loss_evidence = 15;
             input.rtt = Some(Duration::from_secs_f64(reported_rtt));
             if let Some(decision) = controller.observe(input) {
                 applied = decision.bitrate_kbps;
