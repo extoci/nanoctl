@@ -38,7 +38,6 @@ final class DCVideoReceiver {
     private var window: Int { requestRepair == nil ? 16 : 64 }
     private var partialWindow: Int { requestRepair == nil ? 16 : 64 }
     private let reorderAge: CFAbsoluteTime = 0.4
-    private let repairTailQuietAge: CFAbsoluteTime = 0.08
     private let prunedPartialLossAge: CFAbsoluteTime = 0.12
     private var keyframeReorderAge: CFAbsoluteTime { requestRepair == nil ? 10 : 1.2 }
     private let keyframeInflightRetryAge: CFAbsoluteTime = 1.2
@@ -215,13 +214,7 @@ final class DCVideoReceiver {
                !(entry.isKey && waitingForKey) { continue }
             guard now - entry.lastSeen >= 0.02,
                   now - (repairRequestedAt[seq] ?? 0) >= 0.08 else { continue }
-            // Later fragments expose holes immediately. Give the tail time to
-            // arrive at the sender's pacing rate before asking for a retransmit.
-            let newerFrameArrived = newestSeq.map { Int32(bitPattern: $0 &- seq) > 0 } ?? false
-            let mayStillBeSending = !newerFrameArrived && now - entry.lastSeen < repairTailQuietAge
-            let end = mayStillBeSending ? (entry.got.lastIndex(where: { $0 != nil }) ?? 0) : entry.parts
-            let missing = Array((0..<end).lazy.filter { entry.got[$0] == nil }
-                .prefix(256).map { UInt16($0) })
+            let missing = entry.got.indices.filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
             if !missing.isEmpty {
                 repairRequestedAt[seq] = now
                 requestRepair(seq, missing)

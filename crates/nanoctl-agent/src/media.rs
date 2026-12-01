@@ -4058,7 +4058,6 @@ fn spawn_video_inner(
         };
         let mut heartbeat = tokio::time::interval(IDLE_KEEPALIVE);
         let mut last_activity = Instant::now();
-        let mut udp_pacer = crate::udp_transport::UdpPacer::new(last_activity);
         let mut failed_since = None;
         let mut write_result = Ok(());
         'writer: loop {
@@ -4093,15 +4092,10 @@ fn spawn_video_inner(
                     let wire_bytes = messages.iter()
                         .map(|message| message.len() + crate::udp_transport::UDP_HEADER_LEN)
                         .sum();
-                    udp_pacer.start_frame(wire_bytes, pacing_kbps, is_idr, sent_at);
+                    sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
                         for message in &messages {
                             let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
-                            loop {
-                                let delay = udp_pacer.delay_for(datagram_len, Instant::now());
-                                if delay.is_zero() { break; }
-                                tokio::time::sleep(delay).await;
-                            }
                             if !sink.send_video(message, is_idr).await? {
                                 bail!("UDP peer is unavailable");
                             }
@@ -4111,9 +4105,11 @@ fn spawn_video_inner(
                     };
                     let result = tokio::select! {
                         biased;
-                        _ = stop_rx.changed() => break 'writer,
-                        result = await_video_delivery(delivery, VIDEO_SAMPLE_WRITE_TIMEOUT) => result,
+                        _ = stop_rx.changed() => None,
+                        result = await_video_delivery(delivery, VIDEO_SAMPLE_WRITE_TIMEOUT) => Some(result),
                     };
+                    sink.finish_video_frame();
+                    let Some(result) = result else { break 'writer; };
                     let failed = result.is_err();
                     if let Err(error) = result {
                         tracing::warn!(%error, "UDP video send failed");

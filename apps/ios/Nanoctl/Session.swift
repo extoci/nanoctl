@@ -808,7 +808,7 @@ final class Session {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self, let current, self.connection === current else { return }
-                await self.collectStats(current)
+                self.collectStats(current)
             }
         }
     }
@@ -821,19 +821,27 @@ final class Session {
     }
 
     /// Reports real UDP reception to the host without changing the codec for loss.
-    private func collectStats(_ current: Connection) async {
+    private func collectStats(_ current: Connection) {
         guard connection === current, let receiver = current.dcVideo, let udp = current.udp else { return }
+        let (_, transit, frames, lost) = receiver.takeLinkStats()
+        udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
+        current.statsFrames += frames
+        current.statsLost += lost
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - current.dcStatsAt
+        // The decoder watchdog needs a full second of video activity. Keep
+        // that window even though the host needs more frequent link reports.
+        guard elapsed >= 1 else { return }
         let status = receiver.statusSnapshot()
         recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
-        let (loss, transit, frames, lost) = receiver.takeLinkStats()
-        udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - current.dcStatsAt
-        let bitrateKbps = elapsed > 0
-            ? Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded()) : nil
-        let fps = elapsed > 0 ? Int((Double(frames) / elapsed).rounded()) : nil
+        let bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
+        let fps = Int((Double(current.statsFrames) / elapsed).rounded())
+        let total = current.statsFrames + current.statsLost
+        let loss = total > 0 ? Double(current.statsLost) / Double(total) : 0
+        current.statsFrames = 0
+        current.statsLost = 0
         current.dcStatsAt = now
         current.dcStatsBytes = wire.bytes
         var diagnostics = StreamDiagnostics(transport: "UDP", codec: status.codec?.rawValue ?? codec,
@@ -897,6 +905,8 @@ private final class Connection {
     var lastVideoDecoded = 0
     var dcStatsAt = ProcessInfo.processInfo.systemUptime
     var dcStatsBytes = 0
+    var statsFrames = 0
+    var statsLost = 0
     var videoSilentSeconds: TimeInterval = 0
     var decoderStallSeconds: TimeInterval = 0
     var lastProgress = Date()

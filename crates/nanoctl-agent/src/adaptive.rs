@@ -120,6 +120,7 @@ pub struct RateController {
     rtts: VecDeque<(Instant, Duration)>,
     last_delay: Option<(Instant, DelaySignal)>,
     last_delay_cut: Option<Instant>,
+    hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
     clean_since: Option<Instant>,
@@ -157,6 +158,7 @@ impl RateController {
             rtts: VecDeque::new(),
             last_delay: None,
             last_delay_cut: None,
+            hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
             clean_since: None,
@@ -525,6 +527,9 @@ impl RateController {
             && delay_congested
             && !self.app_limited
             && !delay.draining
+            && self
+                .hold_delay_cut_until
+                .is_none_or(|until| sample.at >= until)
             && delay.rtt.is_some_and(|rtt| {
                 self.last_delay_cut.is_none_or(|last| {
                     sample.at.duration_since(last)
@@ -533,6 +538,14 @@ impl RateController {
             });
         if delay_cut {
             self.last_delay_cut = Some(sample.at);
+            if sample.unrecovered_video_loss && delay.excess > SEVERE_QUEUE_EXCESS {
+                // A report received before another round trip may still
+                // describe the queue from before this cut. Allow one report
+                // interval on top of the RTT for both old and new viewers.
+                let response_time = delay.rtt.unwrap_or_default().min(Duration::from_secs(10));
+                self.hold_delay_cut_until =
+                    Some(sample.at + response_time + Duration::from_secs(1));
+            }
         }
         // On RTP, require a measured RTT before declaring the link clean for
         // fast probes. On direct-video feedback, older viewers may omit RTT;
@@ -1942,19 +1955,31 @@ mod tests {
         // 267ms of queued video per second. RTT begins at 5s including 80ms
         // of path latency. Feedback arrives every 500ms.
         let mut queue_kbits = (5.0 - 0.08) * 1_500.0;
+        let mut pongs = VecDeque::new();
+        let mut reported_rtt = 5.0;
         for tick in 0..120 {
             let at = now + Duration::from_millis(tick * 500);
             let rtt = 0.08 + queue_kbits / 1_500.0;
+            // A Ping enters the bottleneck ahead of its Pong. Its measured
+            // delay describes the queue at entry, and the sender learns it
+            // only after the Pong arrives and the viewer reports it.
+            pongs.push_back((at + Duration::from_secs_f64(rtt), rtt));
+            while pongs.front().is_some_and(|(arrives, _)| *arrives <= at) {
+                reported_rtt = pongs.pop_front().unwrap().1;
+            }
             controller.update_sender(f64::from(applied), false, at);
             let mut input = sample(at, 0.0);
             input.unrecovered_video_loss = true;
             input.loss_evidence = Some(15);
-            input.rtt = Some(Duration::from_secs_f64(rtt));
+            input.rtt = Some(Duration::from_secs_f64(reported_rtt));
             if let Some(decision) = controller.observe(input) {
                 applied = decision.bitrate_kbps;
             }
             if rtt >= 1.0 {
-                assert_eq!(applied, 1_100, "tick {tick}, RTT {rtt:.3}s");
+                assert_eq!(
+                    applied, 1_100,
+                    "tick {tick}, RTT {rtt:.3}s, reported {reported_rtt:.3}s"
+                );
             }
             queue_kbits = (queue_kbits + (f64::from(applied) - 1_500.0) * 0.5).max(0.0);
             if tick == 45 {
