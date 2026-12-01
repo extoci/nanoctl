@@ -17,7 +17,7 @@ use crate::config::TailnetConfig;
 
 pub const CAPABILITY: &str = "extoci.lol/cap/nanoctl";
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     pub ips: Vec<IpAddr>,

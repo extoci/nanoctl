@@ -409,6 +409,32 @@ impl Drop for MmcssGuard {
     }
 }
 
+/// Raises the Windows scheduler timer resolution to 1ms only while a media
+/// session is actively streaming, so an idle agent does not force 1,000 Hz
+/// system-wide timer interrupts.
+#[cfg(windows)]
+struct TimerResolutionGuard(bool);
+
+#[cfg(windows)]
+impl TimerResolutionGuard {
+    fn acquire() -> Self {
+        let acquired = unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0;
+        if !acquired {
+            tracing::warn!("Windows high-resolution timer request failed");
+        }
+        Self(acquired)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::Media::timeEndPeriod(1) };
+        }
+    }
+}
+
 /// Keeps Windows awake while an active stream exists. Without this, a host
 /// whose display power-save fires mid-session can stop producing meaningful
 /// frames exactly when the remote user is still watching.
@@ -3653,6 +3679,8 @@ fn spawn_video_inner(
         let producer_stats = writer_stats.clone();
         let producer_stream = video_stream.clone();
         let producer = tokio::task::spawn_blocking(move || -> Result<()> {
+            #[cfg(windows)]
+            let _timer_resolution = TimerResolutionGuard::acquire();
             #[cfg(windows)]
             let _mmcss = register_mmcss();
             #[cfg(windows)]

@@ -59,11 +59,6 @@ impl ServerState {
         }
         #[cfg(feature = "udp")]
         crate::codec::set_host_preference(config.quality.codec);
-        #[cfg(all(feature = "media", not(test)))]
-        {
-            let preference = config.quality.encoder;
-            std::thread::spawn(move || crate::media::ensure_codecs_probed(preference));
-        }
         Arc::new(Self {
             hosts: Mutex::new(None),
             config,
@@ -584,6 +579,14 @@ async fn session(
                             Err(error) => { tracing::warn!(%error, "UDP address unavailable"); break "udp-failed".into(); }
                         }
                     };
+                    #[cfg(feature = "media")]
+                    {
+                        let preference = state.config.quality.encoder;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::media::ensure_codecs_probed(preference)
+                        })
+                        .await;
+                    }
                     match crate::udp_transport::UdpHostSession::start(
                         bind_ip,
                         &codecs,
@@ -722,11 +725,11 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
     let mut announced_url = None;
     let mut waiting_for_tailscale = false;
     let mut waiting_for_listener = false;
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    const TAILNET_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+    const TAILNET_STEADY_INTERVAL: Duration = Duration::from_secs(30);
     loop {
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            _ = interval.tick() => {}
+        if *shutdown.borrow() {
+            break;
         }
         let mut wanted = HashSet::new();
         match state.tailnet.status().await {
@@ -764,7 +767,9 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     cert_node = node.dns_name.clone();
                     cert_checked = Some(tokio::time::Instant::now());
                 }
-                *state.node.write().await = node;
+                if *state.node.read().await != node {
+                    *state.node.write().await = node;
+                }
             }
             Err(error) => {
                 if waiting_for_tailscale {
@@ -773,7 +778,10 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     tracing::warn!(target: "nanoctl::status", %error, "Waiting for Tailscale");
                     waiting_for_tailscale = true;
                 }
-                *state.node.write().await = Node::default();
+                let default_node = Node::default();
+                if *state.node.read().await != default_node {
+                    *state.node.write().await = default_node;
+                }
             }
         }
         if state.config.tailnet.serve_loopback || dev_user().is_some() {
@@ -863,6 +871,16 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 tracing::info!(target: "nanoctl::status", "Open on a device connected to Tailscale: {url}");
             }
             announced_url = url;
+        }
+        let healthy = !waiting_for_tailscale && !waiting_for_listener && !listeners.is_empty();
+        let next_check = if healthy {
+            TAILNET_STEADY_INTERVAL
+        } else {
+            TAILNET_RETRY_INTERVAL
+        };
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(next_check) => {}
         }
     }
     for (_, (stop, task)) in listeners {
