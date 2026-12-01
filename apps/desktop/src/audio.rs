@@ -31,7 +31,9 @@ pub struct OpusAudioPlayout {
     pub queued_buffers: usize,
     pub is_playing: bool,
     pub expected_sequence: Option<u32>,
-    pub queued_until: Option<Instant>,
+    // Updated from the callback queue, not accumulated elapsed playback time.
+    queued_until: Option<Instant>,
+    callback_duration: Duration,
     pub pending: HashMap<u32, PendingAudioPacket>,
     priming_deadline: Option<Instant>,
     primed_duration: Duration,
@@ -60,6 +62,7 @@ impl OpusAudioPlayout {
             is_playing: false,
             expected_sequence: None,
             queued_until: None,
+            callback_duration: Duration::ZERO,
             pending: HashMap::new(),
             priming_deadline: None,
             primed_duration: Duration::ZERO,
@@ -73,6 +76,7 @@ impl OpusAudioPlayout {
         self.is_playing = false;
         self.expected_sequence = None;
         self.queued_until = None;
+        self.callback_duration = Duration::ZERO;
         self.pending.clear();
         self.priming_deadline = None;
         self.primed_duration = Duration::ZERO;
@@ -89,7 +93,7 @@ impl OpusAudioPlayout {
         }
         if let Some(expected) = self.expected_sequence {
             let distance = sequence.wrapping_sub(expected) as i32;
-            if distance < 0 {
+            if distance < 0 || self.pending.contains_key(&sequence) {
                 return;
             }
         } else {
@@ -189,7 +193,10 @@ impl OpusAudioPlayout {
             return None;
         }
         if let Some(until) = self.queued_until {
-            return Some(until.checked_sub(Self::SCHEDULING_MARGIN).unwrap_or(until));
+            // A callback can consume its whole chunk immediately after a poll.
+            // Keep enough samples for that chunk and the next polling interval.
+            let margin = self.callback_duration + Self::SCHEDULING_MARGIN;
+            return Some(until.checked_sub(margin).unwrap_or(until));
         }
         self.priming_deadline
     }
@@ -273,6 +280,95 @@ impl OpusAudioConcealer {
 struct SharedAudioBuffer {
     samples: VecDeque<f32>,
     playing: bool,
+    callback_samples: usize,
+    resume_on_refill: bool,
+}
+
+impl SharedAudioBuffer {
+    fn render(&mut self, data: &mut [f32]) {
+        self.callback_samples = self.callback_samples.max(data.len());
+        if !self.playing {
+            data.fill(0.0);
+            return;
+        }
+        for sample in data {
+            if let Some(value) = self.samples.pop_front() {
+                *sample = value;
+            } else {
+                *sample = 0.0;
+                self.playing = false;
+            }
+        }
+        if self.samples.is_empty() {
+            self.playing = false;
+            self.resume_on_refill = true;
+        }
+    }
+
+    fn sync_playout(
+        &self,
+        playout: &mut OpusAudioPlayout,
+        rate: u32,
+        channels: usize,
+        now: Instant,
+    ) {
+        let slot_samples =
+            ((OPUS_FRAME_SAMPLES * rate as usize) / INPUT_RATE as usize).max(1) * channels;
+        let remaining_buffers = self.samples.len().div_ceil(slot_samples);
+        while playout.queued_buffers > remaining_buffers {
+            playout.did_complete();
+        }
+        playout.queued_buffers = remaining_buffers;
+        playout.is_playing = self.playing && !self.samples.is_empty();
+        let duration = self.sample_duration(self.samples.len(), rate, channels);
+        // Before the first callback, allow for a 20 ms output chunk. Silent
+        // callbacks also report demand, so normal priming uses the device size.
+        playout.callback_duration = if self.callback_samples == 0 {
+            OpusAudioPlayout::FRAME_DURATION
+        } else {
+            self.sample_duration(self.callback_samples, rate, channels)
+        };
+        playout.queued_until = playout.is_playing.then_some(now + duration);
+        if !playout.is_playing {
+            playout.primed_duration = duration;
+            if self.samples.is_empty() {
+                playout.priming_deadline = None;
+            }
+        }
+    }
+
+    fn sample_duration(&self, samples: usize, rate: u32, channels: usize) -> Duration {
+        Duration::from_secs_f64(samples as f64 / (f64::from(rate) * channels as f64))
+    }
+
+    fn append(
+        &mut self,
+        playout: &mut OpusAudioPlayout,
+        samples: &[f32],
+        concealed: bool,
+        rate: u32,
+        channels: usize,
+        now: Instant,
+    ) {
+        // The callback may have drained the queue during decoding. Reconcile
+        // completion, priming, and restart while the caller holds its mutex.
+        self.sync_playout(playout, rate, channels, now);
+        let duration = self.sample_duration(samples.len(), rate, channels);
+        let should_start = playout.did_schedule(duration, concealed, now);
+        self.samples.extend(samples);
+        let cap_samples = ((rate as usize * 80) / 1000) * channels;
+        while self.samples.len() > cap_samples {
+            self.samples.pop_front();
+        }
+        if should_start || self.resume_on_refill {
+            // An underrun already interrupted output. Resume with this frame
+            // even if no later packet arrives to build another 40 ms reserve.
+            self.playing = true;
+            self.resume_on_refill = false;
+            playout.priming_deadline = None;
+        }
+        self.sync_playout(playout, rate, channels, now);
+    }
 }
 
 pub struct AudioPlayer {
@@ -307,6 +403,8 @@ impl AudioPlayer {
         let shared = Arc::new(Mutex::new(SharedAudioBuffer {
             samples: VecDeque::with_capacity(cap_samples),
             playing: false,
+            callback_samples: 0,
+            resume_on_refill: false,
         }));
         let reader = shared.clone();
         let stream = device.build_output_stream(
@@ -317,18 +415,7 @@ impl AudioPlayer {
                     data.fill(0.0);
                     return;
                 };
-                if !buf.playing {
-                    data.fill(0.0);
-                    return;
-                }
-                for sample in data.iter_mut() {
-                    if let Some(s) = buf.samples.pop_front() {
-                        *sample = s;
-                    } else {
-                        *sample = 0.0;
-                        buf.playing = false;
-                    }
-                }
+                buf.render(data);
             },
             |_| {},
             None,
@@ -384,29 +471,23 @@ impl AudioPlayer {
         if let Ok(mut buf) = self.shared.lock() {
             buf.samples.clear();
             buf.playing = false;
+            buf.resume_on_refill = false;
         }
     }
 
-    fn sync_completed_buffers(&mut self) {
-        let samples_per_frame_slot =
-            ((OPUS_FRAME_SAMPLES * self.output_rate as usize) / INPUT_RATE as usize).max(1)
-                * self.output_channels;
-        let remaining_buffers = if let Ok(buf) = self.shared.lock() {
-            if buf.samples.is_empty() {
-                0
-            } else {
-                buf.samples.len().div_ceil(samples_per_frame_slot)
-            }
-        } else {
-            return;
-        };
-        while self.playout.queued_buffers > remaining_buffers {
-            self.playout.did_complete();
+    fn sync_completed_buffers(&mut self, now: Instant) {
+        if let Ok(buf) = self.shared.lock() {
+            buf.sync_playout(
+                &mut self.playout,
+                self.output_rate,
+                self.output_channels,
+                now,
+            );
         }
     }
 
     fn drain_ready(&mut self, now: Instant) {
-        self.sync_completed_buffers();
+        self.sync_completed_buffers(now);
         while let Some(frame) = self.playout.next_frame(now) {
             let (decoded_frames, concealed) = match frame {
                 PlayoutFrame::Packet(pkt) => {
@@ -444,38 +525,29 @@ impl AudioPlayer {
             };
 
             let pcm_len = decoded_frames * INPUT_CHANNELS;
-            let duration = Duration::from_secs_f64(decoded_frames as f64 / f64::from(INPUT_RATE));
-            let should_start = self.playout.did_schedule(duration, concealed, now);
-
-            let cap_samples = ((self.output_rate as usize * 80) / 1000) * self.output_channels;
-            if self.output_rate == INPUT_RATE && self.output_channels == INPUT_CHANNELS {
-                if let Ok(mut buf) = self.shared.lock() {
-                    buf.samples.extend(&self.pcm_scratch[..pcm_len]);
-                    while buf.samples.len() > cap_samples {
-                        buf.samples.pop_front();
-                    }
-                    if should_start {
-                        buf.playing = true;
-                    }
-                }
-            } else {
-                resample_and_map(
-                    &self.pcm_scratch[..pcm_len],
-                    INPUT_RATE,
+            let samples =
+                if self.output_rate == INPUT_RATE && self.output_channels == INPUT_CHANNELS {
+                    &self.pcm_scratch[..pcm_len]
+                } else {
+                    resample_and_map(
+                        &self.pcm_scratch[..pcm_len],
+                        INPUT_RATE,
+                        self.output_rate,
+                        self.output_channels,
+                        &mut self.resample_scratch,
+                        &mut self.mapped_scratch,
+                    );
+                    &self.mapped_scratch
+                };
+            if let Ok(mut buf) = self.shared.lock() {
+                buf.append(
+                    &mut self.playout,
+                    samples,
+                    concealed,
                     self.output_rate,
                     self.output_channels,
-                    &mut self.resample_scratch,
-                    &mut self.mapped_scratch,
+                    now,
                 );
-                if let Ok(mut buf) = self.shared.lock() {
-                    buf.samples.extend(&self.mapped_scratch);
-                    while buf.samples.len() > cap_samples {
-                        buf.samples.pop_front();
-                    }
-                    if should_start {
-                        buf.playing = true;
-                    }
-                }
             }
         }
     }
@@ -539,6 +611,98 @@ unsafe impl Send for AudioPlayer {}
 mod tests {
     use super::*;
 
+    fn prime_buffer(now: Instant) -> (SharedAudioBuffer, OpusAudioPlayout) {
+        let mut buf = SharedAudioBuffer {
+            samples: VecDeque::new(),
+            playing: false,
+            callback_samples: 0,
+            resume_on_refill: false,
+        };
+        let mut playout = OpusAudioPlayout::new();
+        for sequence in 0..2 {
+            playout.receive(sequence, sequence * 960, vec![1], now);
+            assert!(matches!(
+                playout.next_frame(now),
+                Some(PlayoutFrame::Packet(_))
+            ));
+            buf.append(&mut playout, &vec![1.0; 960 * 2], false, 48_000, 2, now);
+        }
+        assert!(buf.playing);
+        (buf, playout)
+    }
+
+    #[test]
+    fn callback_underrun_between_accounting_and_append_recovers() {
+        let now = Instant::now();
+        let (mut buf, mut playout) = prime_buffer(now);
+        playout.receive(2, 1920, vec![2], now);
+        buf.sync_playout(&mut playout, 48_000, 2, now);
+        assert!(matches!(
+            playout.next_frame(now),
+            Some(PlayoutFrame::Packet(_))
+        ));
+
+        // The callback drains the queue while the selected packet is decoded.
+        buf.render(&mut vec![0.0; 2048 * 2]);
+        assert!(!buf.playing);
+        buf.append(&mut playout, &vec![0.5; 960 * 2], false, 48_000, 2, now);
+        assert!(buf.playing);
+        assert_eq!(playout.queued_buffers, 1);
+        assert_eq!(playout.is_playing, buf.playing);
+
+        // Further packets must continue with accurate queue accounting.
+        playout.receive(3, 2880, vec![3], now);
+        assert!(matches!(
+            playout.next_frame(now),
+            Some(PlayoutFrame::Packet(_))
+        ));
+        buf.append(&mut playout, &vec![0.5; 960 * 2], false, 48_000, 2, now);
+        assert!(buf.playing);
+        let mut output = vec![0.0; 256 * 2];
+        buf.render(&mut output);
+        assert!(output.iter().all(|&sample| sample == 0.5));
+    }
+
+    #[test]
+    fn lost_tail_is_concealed_before_callback_underrun() {
+        for callback_frames in [256, 512, 1024] {
+            for poll_phase_ms in 0..10 {
+                let t0 = Instant::now();
+                let (mut buf, mut playout) = prime_buffer(t0);
+                let mut next_callback = Duration::ZERO;
+                let callback_period = Duration::from_secs_f64(callback_frames as f64 / 48_000.0);
+                let mut next_poll = Duration::from_millis(poll_phase_ms);
+                let mut concealed = 0;
+                // No later packets arrive. Fill both permitted PLC frames before
+                // either callback can run past the previous frame's tail.
+                while concealed < OpusAudioPlayout::MAX_CONCEALED_FRAMES {
+                    if next_callback <= next_poll {
+                        assert!(
+                            buf.playing,
+                            "callback={callback_frames}, phase={poll_phase_ms}"
+                        );
+                        assert!(
+                            buf.samples.len() >= callback_frames * 2,
+                            "underrun before PLC: callback={callback_frames}, phase={poll_phase_ms}, time={next_callback:?}"
+                        );
+                        buf.render(&mut vec![0.0; callback_frames * 2]);
+                        next_callback += callback_period;
+                    } else {
+                        let now = t0 + next_poll;
+                        buf.sync_playout(&mut playout, 48_000, 2, now);
+                        while let Some(frame) = playout.next_frame(now) {
+                            assert_eq!(frame, PlayoutFrame::Concealment);
+                            buf.append(&mut playout, &vec![0.0; 960 * 2], true, 48_000, 2, now);
+                            concealed += 1;
+                        }
+                        next_poll += OpusAudioPlayout::SCHEDULING_MARGIN;
+                    }
+                }
+                assert_eq!(playout.expected_sequence, Some(4));
+            }
+        }
+    }
+
     #[test]
     fn playout_primes_40ms_reserve_and_reorders_packets() {
         let t0 = Instant::now();
@@ -555,6 +719,7 @@ mod tests {
 
         // Packet 2 arrives out of order before packet 1 -> held until packet 1 or deadline
         playout.receive(2, 1920, vec![5, 6], t0 + Duration::from_millis(5));
+        playout.receive(2, 1920, vec![99], t0 + Duration::from_millis(6));
         assert_eq!(playout.next_frame(t0 + Duration::from_millis(5)), None);
 
         // Packet 1 arrives -> drains 1 (starts playback at 40 ms reserve) then 2
@@ -640,6 +805,15 @@ mod tests {
         playout.receive(500, 48_000, vec![3], t0 + Duration::from_millis(250));
         assert_eq!(playout.expected_sequence, Some(500));
         assert_eq!(playout.pending.len(), 1);
+
+        // The replacement for AudioSequence must keep its bounded reorder window.
+        for seq in 501..1_000 {
+            playout.receive(seq, seq * 960, vec![4], t0 + Duration::from_millis(250));
+            assert!(playout.pending.len() <= OpusAudioPlayout::MAX_PENDING_PACKETS);
+        }
+        let pending = playout.pending.clone();
+        playout.receive(501, 0, vec![99], t0 + Duration::from_millis(251));
+        assert_eq!(playout.pending, pending);
     }
 
     #[test]
