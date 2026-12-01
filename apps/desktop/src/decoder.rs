@@ -1,22 +1,39 @@
 #![cfg(target_os = "macos")]
 use anyhow::{Result, bail};
 use core_foundation::{
-    base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString,
+    base::{CFType, TCFType},
+    boolean::CFBoolean,
+    dictionary::CFDictionary,
+    number::CFNumber,
+    string::CFString,
 };
 use core_video::pixel_buffer::{
-    CVPixelBuffer, CVPixelBufferRef, CVPixelBufferRetain, kCVPixelBufferPixelFormatTypeKey,
+    CVPixelBuffer, CVPixelBufferRef, CVPixelBufferRetain, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
-use std::{collections::HashSet, ffi::c_void, ptr, sync::mpsc};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+};
 
 type OSStatus = i32;
 type CFAllocatorRef = *const c_void;
 type CFDictionaryRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFTypeRef = *const c_void;
 type CMFormatDescriptionRef = *mut c_void;
 type CMBlockBufferRef = *mut c_void;
 type CMSampleBufferRef = *mut c_void;
 type VTDecompressionSessionRef = *mut c_void;
 type CMVideoCodecType = u32;
+
+// kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_1xRealTimePlayback
+const VT_DECODE_FLAGS_REALTIME_ASYNC: u32 = (1 << 0) | (1 << 2);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -99,12 +116,20 @@ unsafe extern "C" {
         output_callback: *const OutputCallbackRecord,
         decompression_session_out: *mut VTDecompressionSessionRef,
     ) -> OSStatus;
+    fn VTSessionSetProperty(
+        session: VTDecompressionSessionRef,
+        property_key: CFStringRef,
+        property_value: CFTypeRef,
+    ) -> OSStatus;
     fn VTDecompressionSessionDecodeFrame(
         session: VTDecompressionSessionRef,
         sample_buffer: CMSampleBufferRef,
         flags: u32,
         source_frame_refcon: *mut c_void,
         info_flags_out: *mut u32,
+    ) -> OSStatus;
+    fn VTDecompressionSessionWaitForAsynchronousFrames(
+        session: VTDecompressionSessionRef,
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     fn VTIsHardwareDecodeSupported(codec_type: CMVideoCodecType) -> bool;
@@ -137,6 +162,7 @@ impl Codec {
             })
         }
     }
+    #[allow(dead_code)]
     pub fn sdp_name(self) -> &'static str {
         match self {
             Self::H264 => "h264",
@@ -151,10 +177,11 @@ unsafe impl Send for SendFrame {}
 
 struct CallbackState {
     sender: mpsc::Sender<Result<SendFrame, String>>,
+    generation: AtomicU64,
 }
 extern "C" fn decoded(
     refcon: *mut c_void,
-    _source: *mut c_void,
+    source: *mut c_void,
     status: OSStatus,
     _flags: u32,
     image: CVPixelBufferRef,
@@ -165,6 +192,10 @@ extern "C" fn decoded(
         return;
     }
     let state = unsafe { &*(refcon as *const CallbackState) };
+    // Ignore stale callbacks from an invalidated or superseded session generation.
+    if (source as u64) != state.generation.load(Ordering::Acquire) {
+        return;
+    }
     if status != 0 {
         let _ = state
             .sender
@@ -181,11 +212,73 @@ extern "C" fn decoded(
     }
 }
 
+/// Tracks the active codec parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for HEVC)
+/// across access units so partial parameter updates never clobber existing sets and
+/// identical parameter sets on periodic keyframes do not trigger decoder recreation.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct ParameterSets {
+    vps: Option<Vec<u8>>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParameterSets {
+    fn update(&mut self, codec: Codec, nal: &[u8]) -> bool {
+        let Some(&first) = nal.first() else {
+            return false;
+        };
+        let slot = match codec {
+            Codec::H264 => match first & 0x1f {
+                7 => &mut self.sps,
+                8 => &mut self.pps,
+                _ => return false,
+            },
+            Codec::Hevc => match (first >> 1) & 0x3f {
+                32 => &mut self.vps,
+                33 => &mut self.sps,
+                34 => &mut self.pps,
+                _ => return false,
+            },
+        };
+        if slot.as_deref() == Some(nal) {
+            return false;
+        }
+        *slot = Some(nal.to_vec());
+        true
+    }
+
+    fn is_complete(&self, codec: Codec) -> bool {
+        match codec {
+            Codec::H264 => self.sps.is_some() && self.pps.is_some(),
+            Codec::Hevc => self.vps.is_some() && self.sps.is_some() && self.pps.is_some(),
+        }
+    }
+
+    fn ordered_slices(&self, codec: Codec) -> Vec<&[u8]> {
+        match codec {
+            Codec::H264 => [self.sps.as_deref(), self.pps.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            Codec::Hevc => [
+                self.vps.as_deref(),
+                self.sps.as_deref(),
+                self.pps.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
+}
+
 pub struct Decoder {
     codec: Codec,
     session: VTDecompressionSessionRef,
     format: CMFormatDescriptionRef,
-    parameters: Vec<Vec<u8>>,
+    parameters: ParameterSets,
+    awaiting_keyframe: bool,
+    avcc_scratch: Vec<u8>,
     state: Box<CallbackState>,
     callback_record: Box<OutputCallbackRecord>,
     pub decoded: usize,
@@ -195,13 +288,18 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn new(codec: Codec, sender: mpsc::Sender<Result<SendFrame, String>>) -> Self {
-        let state = Box::new(CallbackState { sender });
+        let state = Box::new(CallbackState {
+            sender,
+            generation: AtomicU64::new(1),
+        });
         let refcon = &*state as *const CallbackState as *mut c_void;
         Self {
             codec,
             session: ptr::null_mut(),
             format: ptr::null_mut(),
-            parameters: vec![],
+            parameters: ParameterSets::default(),
+            awaiting_keyframe: true,
+            avcc_scratch: Vec::with_capacity(64 * 1024),
             state,
             callback_record: Box::new(OutputCallbackRecord {
                 callback: Some(decoded),
@@ -213,14 +311,21 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
-        let mut found = Vec::new();
-        let Some(avcc) = avcc(au, self.codec, &mut found) else {
+        let params_changed =
+            avcc_into(au, self.codec, &mut self.parameters, &mut self.avcc_scratch);
+        if self.avcc_scratch.is_empty() {
             self.dropped += 1;
             bail!("empty or unsupported compressed frame")
-        };
-        if !found.is_empty() && !same_sets(&found, &self.parameters) {
+        }
+        if params_changed {
+            // Parameter sets changed (e.g. resolution or display switch): rebuild session cleanly
+            // and require a keyframe before submitting inter-predicted frames.
             self.invalidate();
-            self.parameters = found;
+            self.awaiting_keyframe = true;
+        }
+        if self.awaiting_keyframe && !key {
+            self.dropped += 1;
+            return Ok(());
         }
         if self.session.is_null() && !self.create_session()? {
             self.dropped += 1;
@@ -233,16 +338,17 @@ impl Decoder {
             self.dropped += 1;
             return Ok(());
         }
+        let avcc_len = self.avcc_scratch.len();
         let mut block: CMBlockBufferRef = ptr::null_mut();
         let status = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
                 ptr::null(),
                 ptr::null_mut(),
-                avcc.len(),
+                avcc_len,
                 ptr::null(),
                 ptr::null(),
                 0,
-                avcc.len(),
+                avcc_len,
                 0,
                 &mut block,
             )
@@ -250,8 +356,9 @@ impl Decoder {
         if status != 0 || block.is_null() {
             bail!("CMBlockBuffer creation failed ({status})")
         }
-        let status =
-            unsafe { CMBlockBufferReplaceDataBytes(avcc.as_ptr().cast(), block, 0, avcc.len()) };
+        let status = unsafe {
+            CMBlockBufferReplaceDataBytes(self.avcc_scratch.as_ptr().cast(), block, 0, avcc_len)
+        };
         if status != 0 {
             unsafe { CFRelease(block.cast()) };
             bail!("CMBlockBuffer copy failed ({status})")
@@ -266,7 +373,6 @@ impl Decoder {
             },
             decode_time_stamp: CMTime::default(),
         };
-        let size = avcc.len();
         let mut sample: CMSampleBufferRef = ptr::null_mut();
         let status = unsafe {
             CMSampleBufferCreate(
@@ -280,7 +386,7 @@ impl Decoder {
                 1,
                 &timing,
                 1,
-                &size,
+                &avcc_len,
                 &mut sample,
             )
         };
@@ -288,24 +394,35 @@ impl Decoder {
         if status != 0 || sample.is_null() {
             bail!("CMSampleBuffer creation failed ({status})")
         }
+        let generation = self.state.generation.load(Ordering::Acquire) as *mut c_void;
         let mut info = 0;
         let status = unsafe {
-            VTDecompressionSessionDecodeFrame(self.session, sample, 1, ptr::null_mut(), &mut info)
+            VTDecompressionSessionDecodeFrame(
+                self.session,
+                sample,
+                VT_DECODE_FLAGS_REALTIME_ASYNC,
+                generation,
+                &mut info,
+            )
         };
         unsafe { CFRelease(sample.cast()) };
         if status != 0 {
             self.invalidate();
+            self.awaiting_keyframe = true;
             bail!("VideoToolbox rejected a frame ({status})")
+        }
+        if key {
+            self.awaiting_keyframe = false;
         }
         self.decoded += 1;
         Ok(())
     }
 
     fn create_session(&mut self) -> Result<bool> {
-        if self.parameters.is_empty() {
+        if !self.parameters.is_complete(self.codec) {
             return Ok(false);
         }
-        let ordered = ordered_sets(&self.parameters, self.codec);
+        let ordered = self.parameters.ordered_slices(self.codec);
         let mut ptrs: Vec<*const u8> = ordered.iter().map(|x| x.as_ptr()).collect();
         let mut sizes: Vec<usize> = ordered.iter().map(|x| x.len()).collect();
         let mut format: CMFormatDescriptionRef = ptr::null_mut();
@@ -336,16 +453,30 @@ impl Decoder {
         }
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
         let record = &*self.callback_record as *const OutputCallbackRecord;
+        let decoder_spec = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("EnableHardwareAcceleratedVideoDecoder"),
+            CFBoolean::true_value().as_CFType(),
+        )]);
+        // Request IOSurface + Metal-compatible full-range NV12 buffers for zero-copy GPUI paint.
+        let empty_iosurface_props: CFDictionary<CFString, CFType> =
+            CFDictionary::from_CFType_pairs(&[]);
         let attributes = unsafe {
-            let key = CFString::wrap_under_get_rule(kCVPixelBufferPixelFormatTypeKey);
-            let value = CFNumber::from(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
-            CFDictionary::from_CFType_pairs(&[(key, value)])
+            let pixel_fmt_key = CFString::wrap_under_get_rule(kCVPixelBufferPixelFormatTypeKey);
+            let pixel_fmt_val =
+                CFNumber::from(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32).as_CFType();
+            let iosurface_key = CFString::wrap_under_get_rule(kCVPixelBufferIOSurfacePropertiesKey);
+            let metal_key = CFString::wrap_under_get_rule(kCVPixelBufferMetalCompatibilityKey);
+            CFDictionary::from_CFType_pairs(&[
+                (pixel_fmt_key, pixel_fmt_val),
+                (iosurface_key, empty_iosurface_props.as_CFType()),
+                (metal_key, CFBoolean::true_value().as_CFType()),
+            ])
         };
         let status = unsafe {
             VTDecompressionSessionCreate(
                 ptr::null(),
                 format,
-                ptr::null(),
+                decoder_spec.as_concrete_TypeRef().cast(),
                 attributes.as_concrete_TypeRef().cast(),
                 record,
                 &mut session,
@@ -355,14 +486,31 @@ impl Decoder {
             unsafe { CFRelease(format.cast()) };
             bail!("decoder creation failed ({status})")
         }
+        // Best-effort low-latency real-time hints on the VTDecompressionSession.
+        let realtime_key = CFString::new("RealTime");
+        let max_power_key = CFString::new("MaximizePowerEfficiency");
+        unsafe {
+            let _ = VTSessionSetProperty(
+                session,
+                realtime_key.as_concrete_TypeRef().cast(),
+                CFBoolean::true_value().as_concrete_TypeRef().cast(),
+            );
+            let _ = VTSessionSetProperty(
+                session,
+                max_power_key.as_concrete_TypeRef().cast(),
+                CFBoolean::false_value().as_concrete_TypeRef().cast(),
+            );
+        }
         self.format = format;
         self.session = session;
         Ok(true)
     }
 
     fn invalidate(&mut self) {
+        self.state.generation.fetch_add(1, Ordering::AcqRel);
         if !self.session.is_null() {
             unsafe {
+                let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session.cast())
             };
@@ -378,36 +526,6 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         self.invalidate()
     }
-}
-
-fn same_sets(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
-    let x: HashSet<_> = a.iter().collect();
-    let y: HashSet<_> = b.iter().collect();
-    x == y
-}
-fn rank(set: &[u8], codec: Codec) -> usize {
-    let Some(&first) = set.first() else {
-        return usize::MAX;
-    };
-    if codec == Codec::H264 {
-        match first & 0x1f {
-            7 => 0,
-            8 => 1,
-            _ => usize::MAX,
-        }
-    } else {
-        match (first >> 1) & 0x3f {
-            32 => 0,
-            33 => 1,
-            34 => 2,
-            _ => usize::MAX,
-        }
-    }
-}
-fn ordered_sets(sets: &[Vec<u8>], codec: Codec) -> Vec<Vec<u8>> {
-    let mut out = sets.to_vec();
-    out.sort_by_key(|x| rank(x, codec));
-    out
 }
 
 pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
@@ -439,67 +557,76 @@ pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-fn avcc(au: &[u8], codec: Codec, parameters: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> {
+fn is_parameter_nal(codec: Codec, first: u8) -> bool {
+    match codec {
+        Codec::H264 => matches!(first & 0x1f, 7 | 8),
+        Codec::Hevc => matches!((first >> 1) & 0x3f, 32..=34),
+    }
+}
+
+/// Converts an Annex-B access unit into length-prefixed AVCC/HVCC bytes in `out`
+/// (reusing its allocation) and updates `parameters`. Returns `true` if any active
+/// parameter set changed.
+fn avcc_into(au: &[u8], codec: Codec, parameters: &mut ParameterSets, out: &mut Vec<u8>) -> bool {
+    out.clear();
     let nals = annexb_nals(au);
     if nals.is_empty() {
-        return None;
+        return false;
     }
-    for nal in &nals {
-        let Some(&first) = nal.first() else { continue };
-        let ty = if codec == Codec::H264 {
-            first & 0x1f
-        } else {
-            (first >> 1) & 0x3f
-        };
-        let wanted = if codec == Codec::H264 {
-            ty == 7 || ty == 8
-        } else {
-            ty == 32 || ty == 33 || ty == 34
-        };
-        if wanted {
-            parameters.retain(|x| {
-                let t = if codec == Codec::H264 {
-                    x[0] & 0x1f
-                } else {
-                    (x[0] >> 1) & 0x3f
-                };
-                t != ty
-            });
-            parameters.push(nal.to_vec());
-        }
-    }
-    let mut out = Vec::with_capacity(au.len() + nals.len() * 4);
+    let mut changed = false;
     for nal in nals {
         let Some(&first) = nal.first() else { continue };
-        let ty = if codec == Codec::H264 {
-            first & 0x1f
-        } else {
-            (first >> 1) & 0x3f
-        };
-        let parameter = if codec == Codec::H264 {
-            ty == 7 || ty == 8
-        } else {
-            ty == 32 || ty == 33 || ty == 34
-        };
-        if parameter {
+        if is_parameter_nal(codec, first) {
+            changed |= parameters.update(codec, nal);
             continue;
         }
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
-    (!out.is_empty()).then_some(out)
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn nals_convert() {
-        let au = [0, 0, 1, 7, 1, 0, 0, 1, 5, 2];
-        assert_eq!(annexb_nals(&au).len(), 2);
-        let mut p: Vec<Vec<u8>> = vec![];
-        let out = avcc(&au, Codec::H264, &mut p).unwrap();
-        assert_eq!(&out[..4], &[0, 0, 0, 2]);
-        assert_eq!(p.len(), 1);
+    fn nals_convert_and_reuse_scratch_buffer() {
+        let au = [0, 0, 1, 7, 1, 0, 0, 0, 1, 8, 9, 0, 0, 1, 5, 2, 3];
+        assert_eq!(annexb_nals(&au).len(), 3);
+        let mut params = ParameterSets::default();
+        let mut out = Vec::with_capacity(64);
+        assert!(avcc_into(&au, Codec::H264, &mut params, &mut out));
+        assert!(params.is_complete(Codec::H264));
+        assert_eq!(&out, &[0, 0, 0, 3, 5, 2, 3]);
+
+        // Re-receiving identical SPS/PPS on a periodic keyframe does not trigger rebuild
+        assert!(!avcc_into(&au, Codec::H264, &mut params, &mut out));
+        assert_eq!(&out, &[0, 0, 0, 3, 5, 2, 3]);
+    }
+
+    #[test]
+    fn hevc_parameter_sets_merge_and_detect_resolution_change() {
+        // HEVC NAL types: VPS=32 (0x40), SPS=33 (0x42), PPS=34 (0x44), IDR=19 (0x26)
+        let mut params = ParameterSets::default();
+        let mut out = Vec::new();
+
+        // Partial update with VPS + SPS only is not yet complete
+        let partial = [0, 0, 0, 1, 0x40, 1, 10, 0, 0, 0, 1, 0x42, 1, 20];
+        assert!(avcc_into(&partial, Codec::Hevc, &mut params, &mut out));
+        assert!(!params.is_complete(Codec::Hevc));
+
+        // Adding PPS + IDR completes the parameter set without losing VPS/SPS
+        let idr = [0, 0, 0, 1, 0x44, 1, 30, 0, 0, 0, 1, 0x26, 1, 99, 98];
+        assert!(avcc_into(&idr, Codec::Hevc, &mut params, &mut out));
+        assert!(params.is_complete(Codec::Hevc));
+        assert_eq!(params.ordered_slices(Codec::Hevc).len(), 3);
+        assert_eq!(&out, &[0, 0, 0, 4, 0x26, 1, 99, 98]);
+
+        // Resolution change updates SPS while keeping VPS/PPS -> triggers rebuild
+        let res_change = [0, 0, 0, 1, 0x42, 1, 21, 0, 0, 0, 1, 0x26, 1, 77];
+        assert!(avcc_into(&res_change, Codec::Hevc, &mut params, &mut out));
+        assert!(params.is_complete(Codec::Hevc));
+        assert_eq!(params.sps.as_deref(), Some(&[0x42, 1, 21][..]));
     }
 }

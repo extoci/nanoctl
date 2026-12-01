@@ -7,12 +7,12 @@ This document is the implementation plan and capability checklist for the GPUI d
 - `apps/desktop`: Rust/GPUI macOS application. It owns UI, connection state, native media decode, input capture while focused, clipboard consent, stream settings, reconnection, and desktop-owned local-agent lifecycle.
 - `crates/nanoctl-agent`: remains the independent CLI/agent. It gains only a `nanoctl desktop` launcher subcommand; CLI-only builds do not depend on GPUI.
 - `packaging/macos`: builds a launchable `Nanoctl.app` bundle containing the desktop executable and the agent binary used when no independent CLI installation exists.
-- Signaling uses the existing `wss:/v1/connect` v2 envelope. Media uses the existing WebRTC peer connection and the low-latency `nanoctl.video.v1` plus `nanoctl.video-idr.v1` compressed-video data channels. H.264/HEVC/AV1 access units decode through VideoToolbox; decoded `CVPixelBuffer`s are painted through GPUI's native surface path.
-- Input uses the existing binary wire v3 lanes: reliable control, lossy pointer, bounded gamepad, clipboard, and cursor channels. No global hooks are used.
+- Signaling uses `wss:/v1/connect` (`hello` → `udp-start` → `udp-ready`, plus `udp-control`, `clipboard`, `audio-outputs`, and `udp-feedback`). Media and high-frequency input run over direct UDP using the 10-byte session-token framing (`Hello`/`HelloAck`, `Ping`/`Pong`, `Video`, `Audio`, `Input`, `KeyframeReq`, `LinkStats`, `GamepadFeedback`, `VideoRepair`, and `RttReport`). H.264/HEVC access units decode through real-time IOSurface-backed VideoToolbox sessions; decoded `CVPixelBuffer`s are painted through GPUI's native surface path.
+- Input uses binary wire v3: lossy pointer, wheel, and gamepad heartbeats over UDP `Input`; discrete controls, keyboard, and full gamepad snapshots over WebSocket `udp-control`. Sequenced gamepad rumble arrives over UDP `GamepadFeedback` (with WebSocket `udp-feedback` fallback). No global hooks are used.
 
 ## Implementation stages
 
-1. Native session path first: endpoint parsing, discovery, WebSocket signaling, WebRTC offer/answer, data-channel video receive/reorder/keyframe recovery, VideoToolbox decode, GPUI surface rendering.
+1. Native session path first: endpoint parsing, discovery, WebSocket signaling (`hello` / `udp-start` / `udp-ready`), direct-UDP handshake/RTT/liveness, video fragment reassembly with RTT-aware NACK repair and keyframe recovery, VideoToolbox decode, GPUI surface rendering.
 2. Input and session controls: pointer, wheel, keyboard including Command-to-Control policy for Windows hosts, focus-loss release, display selection, quality caps, audio toggle, host audio output selection, clipboard consent and explicit paste, reconnect/disconnect.
 3. Connect and settings UI matching iOS structure: address entry, tailnet discovery, recents, progress diagnostics, collapsing controls, stream presets/statistics/logs, local sharing settings.
 4. Packaging and CLI integration: `.app` bundle, bundled agent fallback, existing-agent detection, `nanoctl desktop` launcher, exact documentation.
@@ -30,10 +30,9 @@ This document is the implementation plan and capability checklist for the GPUI d
 | Aspect-preserving fit without host resolution changes | Required desktop adaptation.                                                                            |
 | Collapsing session controls                           | Port iOS chrome, adapted to pointer/keyboard.                                                           |
 | Video codecs automatic/HEVC/H.264/AV1                 | Use host capability intersection and honest decoder support.                                            |
-| Direct data-channel video                             | Primary low-latency path, matching iOS/web.                                                             |
-| RTP video fallback                                    | Implement when supported by native stack; otherwise document precisely.                                 |
-| Hardware video decode                                 | VideoToolbox where codec/session creation is supported.                                                 |
-| System audio receive                                  | Opus RTP receive and native output, default enabled.                                                    |
+| Direct UDP video                                      | Primary low-latency path with fragment reassembly and RTT-aware NACK repair, matching iOS.              |
+| Hardware video decode                                 | Real-time IOSurface-backed VideoToolbox with generation-safe recovery on parameter-set changes.         |
+| System audio receive                                  | Direct-UDP Opus receive with 40 ms reserve, bounded queue, and smooth fade PLC, default enabled.        |
 | Host audio output selection                           | Existing websocket selection message.                                                                   |
 | Keyboard input                                        | Binary KeyEx input with physical key identity where GPUI exposes it; release on focus loss/disconnect.  |
 | Command-to-Control on Windows hosts                   | Enabled by default, configurable per user.                                                              |
@@ -100,11 +99,12 @@ The CLI also checks app copies beside the current executable and the legacy `nan
 - Native Rust/GPUI macOS window; no browser, Electron or embedded web viewer. The connect flow ports the iOS home layout to desktop: a centered nanoctl title, capsule address field, prominent accent Connect button, grouped tailnet and recent-host rows, and a small Settings section for desktop-only local sharing. Sessions use the iOS pattern of a collapsed top-right glass control that expands into circular quick actions and a compact host/stream menu.
 - Manual address entry, persisted recents, and tailnet discovery seeded through `/v1/hosts` on recent agents.
 - Same-window connect/disconnect session flow.
-- WebSocket `/v1/connect` protocol v2 offer/answer and trickle ICE.
-- WebRTC data-channel video over `nanoctl.video.v1` and `nanoctl.video-idr.v1`, with fragmented-frame reassembly, bounded reorder handling, heartbeat gap detection, and throttled keyframe recovery on the reliable IDR channel.
-- H.264/HEVC VideoToolbox decode; decoded full-range `CVPixelBuffer`s render through GPUI's native surface element with aspect-preserving containment.
-- Opus RTP audio receive through the default macOS output device, enabled by default, with a session mute toggle.
-- Keyboard, pointer, buttons and wheel over binary input wire v3. Input is only sent from the focused session window, input release is sent on window deactivation and disconnect, and Command maps to Control by default on Windows hosts.
+- WebSocket `/v1/connect` direct-UDP negotiation (`hello` → `udp-start` → `udp-ready`) and reliable `udp-control` / `clipboard` / `audio-outputs` / `udp-feedback` messages (no `webrtc` dependency).
+- Direct-UDP media transport with 10-byte session-token headers, 50 ms `Hello`/`HelloAck` handshake, 250 ms `Ping`/`Pong` RTT tracking, 8 s liveness watchdog, `RttReport`, and 1 s `LinkStats`.
+- Direct-UDP video with fragmented-frame reassembly, bounded reorder handling, RTT-aware `VideoRepair` NACKs (missing part indices and whole-frame requests with exponential backoff), heartbeat gap detection, and throttled `KeyframeReq` recovery.
+- H.264/HEVC real-time IOSurface-backed VideoToolbox decode with reusable AVCC scratch buffers, merged VPS/SPS/PPS tracking, and generation-safe async callback invalidation on resolution/keyframe changes; decoded full-range `CVPixelBuffer`s render through GPUI's native surface element with aspect-preserving containment.
+- Direct-UDP Opus audio receive with a 40 ms primed reserve, 3-buffer bounded latency cap, wrapping-sequence reordering, DTX pause reset, and smooth fade-out/fade-in PLC through the default macOS output device, enabled by default, with a session mute toggle.
+- Keyboard, pointer, buttons, wheel, and sequenced gamepad rumble feedback over binary input wire v3. Input is only sent from the focused session window, input release is sent on window deactivation and disconnect, and Command maps to Control by default on Windows hosts.
 - Display cycling, audio-output cycling, quality presets, statistics overlay, native fullscreen and explicit paste-to-host.
 - Per-computer clipboard consent. Remote clipboard text is not written locally before consent, and consent decisions persist. There is no continuous local-to-remote synchronization.
 - Automatic bounded reconnect after unexpected signaling/transport failures; explicit disconnect cancels retries.
@@ -116,7 +116,7 @@ The CLI also checks app copies beside the current executable and the legacy `nan
 These are real limitations, not hidden deferrals:
 
 - AV1 receive is not implemented. The client does not advertise AV1 decode support.
-- Video uses the direct compressed data-channel path. RTP video receive is negotiated for keepalive/fallback shape, but RTP H.264/HEVC depacketization and rendering are not implemented, so persistent data-channel decoder failure currently means no video rather than RTP fallback.
+- Video uses the direct-UDP transport with RTT-aware NACK repair and keyframe recovery; there is no legacy WebRTC or RTP fallback.
 - Cursor-shape/position messages and relative mouse capture are not implemented.
 - Gamepad polling and wire snapshots exist, but controller behavior has not been validated on this VM and the full sparse repeat/refresh behavior from the web viewer is not implemented.
 - Keyboard key identity is approximate for punctuation and non-US layouts because GPUI exposes browser-like key text but not a complete native physical-scan-code map. Left/right modifier distinction is not preserved.
