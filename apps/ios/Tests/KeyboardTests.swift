@@ -105,6 +105,51 @@ final class KeyboardTests: XCTestCase {
         XCTAssertEqual(leftShift.binary(down: true, repeating: false), Data([5, 4, 30]))
     }
 
+    func testNumLockEncodesWithoutPrintableCharacters() throws {
+        for characters in ["", "\u{00}"] {
+            let key = try XCTUnwrap(RemoteKey(keyCode: .keypadNumLock, characters: characters,
+                                            charactersIgnoringModifiers: characters))
+            XCTAssertEqual(key.code, "NumLock")
+            XCTAssertEqual(key.value, "NumLock")
+            XCTAssertNil(key.named)
+            XCTAssertEqual(key.binary(down: true, repeating: false),
+                           Data([13, 0, 7, 7] + Array("NumLockNumLock".utf8)))
+            XCTAssertEqual(key.binary(down: false, repeating: false),
+                           Data([13, 1, 7, 7] + Array("NumLockNumLock".utf8)))
+        }
+    }
+
+    func testISOPoundKeyMapsToBackslash() throws {
+        let key = try XCTUnwrap(RemoteKey(keyCode: .keyboardNonUSPound, characters: "~",
+                                        charactersIgnoringModifiers: "#"))
+        XCTAssertEqual(key.code, "Backslash")
+        XCTAssertEqual(key.value, "~")
+        XCTAssertEqual(key.binary(down: true, repeating: false),
+                       Data([13, 0, 9, 1] + Array("Backslash~".utf8)))
+    }
+
+    func testKeypadEnterPreservesPhysicalCodeViaExtendedWire() throws {
+        let enter = try XCTUnwrap(RemoteKey(keyCode: .keyboardReturnOrEnter, characters: "\r",
+                                          charactersIgnoringModifiers: "\r"))
+        XCTAssertEqual(enter.code, "Enter")
+        XCTAssertEqual(enter.value, "Enter")
+        XCTAssertEqual(enter.named, 3)
+        XCTAssertEqual(enter.binary(down: true, repeating: false), Data([5, 4, 3]))
+        XCTAssertEqual(enter.binary(down: false, repeating: false), Data([5, 5, 3]))
+
+        let keypadEnter = try XCTUnwrap(RemoteKey(keyCode: .keypadEnter, characters: "\r",
+                                                charactersIgnoringModifiers: "\r"))
+        XCTAssertEqual(keypadEnter.code, "NumpadEnter")
+        XCTAssertEqual(keypadEnter.value, "Enter")
+        XCTAssertNil(keypadEnter.named)
+        XCTAssertEqual(keypadEnter.binary(down: true, repeating: false),
+                       Data([13, 0, 11, 5] + Array("NumpadEnterEnter".utf8)))
+        XCTAssertEqual(keypadEnter.binary(down: false, repeating: false),
+                       Data([13, 1, 11, 5] + Array("NumpadEnterEnter".utf8)))
+        XCTAssertEqual(keypadEnter.binary(down: true, repeating: true),
+                       Data([13, 2, 11, 5] + Array("NumpadEnterEnter".utf8)))
+    }
+
     func testStageReleasesHeldModifiersOnWillResignActive() {
         let desktop = Desktop()
         let stage = Stage(desktop: desktop)

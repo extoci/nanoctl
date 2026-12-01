@@ -25,8 +25,8 @@ struct RemoteKey: Equatable {
             self.init(code: named.code, value: named.value, named: named.id)
             return
         }
-        if let rightMod = Self.rightModifierKeys[keyCode] {
-            self.init(code: rightMod.code, value: rightMod.value)
+        if let extended = Self.extendedKeys[keyCode] {
+            self.init(code: extended.code, value: extended.value)
             return
         }
         let character = [characters, charactersIgnoringModifiers].first { candidate in
@@ -40,7 +40,6 @@ struct RemoteKey: Equatable {
         .keyboardDeleteOrBackspace: ("Backspace", "Backspace", 1),
         .keyboardDeleteForward: ("Delete", "Delete", 2),
         .keyboardReturnOrEnter: ("Enter", "Enter", 3),
-        .keypadEnter: ("NumpadEnter", "Enter", 3),
         .keyboardEscape: ("Escape", "Escape", 4),
         .keyboardTab: ("Tab", "Tab", 5),
         .keyboardSpacebar: ("Space", " ", 6),
@@ -73,7 +72,9 @@ struct RemoteKey: Equatable {
         .keyboardLeftGUI: ("MetaLeft", "Meta", 33),
     ]
 
-    private static let rightModifierKeys: [UIKeyboardHIDUsage: (code: String, value: String)] = [
+    private static let extendedKeys: [UIKeyboardHIDUsage: (code: String, value: String)] = [
+        .keypadEnter: ("NumpadEnter", "Enter"),
+        .keypadNumLock: ("NumLock", "NumLock"),
         .keyboardRightShift: ("ShiftRight", "Shift"),
         .keyboardRightControl: ("ControlRight", "Control"),
         .keyboardRightAlt: ("AltRight", "Alt"),
@@ -93,7 +94,8 @@ struct RemoteKey: Equatable {
         .keyboard8: "Digit8", .keyboard9: "Digit9",
         .keyboardHyphen: "Minus", .keyboardEqualSign: "Equal",
         .keyboardOpenBracket: "BracketLeft", .keyboardCloseBracket: "BracketRight",
-        .keyboardBackslash: "Backslash", .keyboardSemicolon: "Semicolon",
+        .keyboardBackslash: "Backslash", .keyboardNonUSPound: "Backslash",
+        .keyboardSemicolon: "Semicolon",
         .keyboardQuote: "Quote", .keyboardGraveAccentAndTilde: "Backquote",
         .keyboardComma: "Comma", .keyboardPeriod: "Period", .keyboardSlash: "Slash",
         .keyboardNonUSBackslash: "IntlBackslash",
@@ -102,7 +104,7 @@ struct RemoteKey: Equatable {
         .keypad8: "Numpad8", .keypad9: "Numpad9",
         .keypadPeriod: "NumpadDecimal", .keypadPlus: "NumpadAdd",
         .keypadHyphen: "NumpadSubtract", .keypadAsterisk: "NumpadMultiply",
-        .keypadSlash: "NumpadDivide", .keypadNumLock: "NumLock",
+        .keypadSlash: "NumpadDivide",
     ]
 
     static func special(_ name: String) -> RemoteKey? {
