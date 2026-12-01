@@ -26,7 +26,7 @@ final class ViewerModel {
     var selectedAudioOutput: String?
     var clipboard = false
     var displays: [DisplayInfo] = []
-    var toast: String?
+    var toast: ToastMessage?
     var touchMode = TouchMode.trackpad
     var mouseMode = MouseMode.desktop
     var pointerSensitivity = 1.0
@@ -66,7 +66,7 @@ final class Desktop {
     init() {
         session.onChange = { [weak self] in self?.update() }
         session.onClipboard = { [weak self] _ in
-            self?.show("Host clipboard copied to this device")
+            self?.show("Host clipboard copied to this device", tone: .success)
         }
         gamepad.onStatuses = { [weak self] statuses in
             self?.model.gamepads = statuses
@@ -143,7 +143,7 @@ final class Desktop {
             session.start(endpoint)
         } catch {
             NanoHaptics.notify(.warning)
-            show(error.localizedDescription)
+            show(error.localizedDescription, tone: .warning)
         }
     }
 
@@ -280,9 +280,9 @@ final class Desktop {
         update()
     }
 
-    func show(_ message: String) {
+    func show(_ message: String, tone: ToastTone = .info) {
         toastTask?.cancel()
-        model.toast = message
+        model.toast = ToastMessage(message, tone: tone)
         toastTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }

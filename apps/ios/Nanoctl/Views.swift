@@ -17,7 +17,7 @@ struct RootView: View {
         }
         .overlay(alignment: .bottom) {
             if let toast = model.toast {
-                NanoToast(message: toast)
+                NanoToast(toast: toast)
                     .padding(24)
                     .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
                     .allowsHitTesting(false)
@@ -613,7 +613,7 @@ struct SessionView: View {
                     Menu {
                         Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
                             if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
-                                desktop.show("Could not change the host audio output")
+                                desktop.show("Could not change the host audio output", tone: .warning)
                             }
                         })) {
                             Text("System default").tag("")
@@ -629,7 +629,7 @@ struct SessionView: View {
                 }
                 if model.clipboard {
                     Button("Paste to host", systemImage: "doc.on.clipboard") {
-                        if !desktop.session.sendClipboard() { desktop.show("Clipboard is empty") }
+                        if !desktop.session.sendClipboard() { desktop.show("Clipboard is empty", tone: .warning) }
                     }
                 }
                 if model.displays.count > 1 {

@@ -66,20 +66,47 @@ struct ConnectBackdrop: View {
     }
 }
 
-struct NanoToast: View {
-    let message: String
+enum ToastTone: Equatable {
+    case info
+    case success
+    case warning
 
-    private var warning: Bool {
-        let text = message.lowercased()
-        return text.contains("could not") || text.contains("error") || text.contains("failed") || text.contains("empty")
+    var symbolName: String {
+        switch self {
+        case .info: return "info.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        }
     }
+
+    var color: Color {
+        switch self {
+        case .info: return NanoTheme.accent
+        case .success: return NanoTheme.success
+        case .warning: return NanoTheme.warning
+        }
+    }
+}
+
+struct ToastMessage: Equatable {
+    let text: String
+    let tone: ToastTone
+
+    init(_ text: String, tone: ToastTone = .info) {
+        self.text = text
+        self.tone = tone
+    }
+}
+
+struct NanoToast: View {
+    let toast: ToastMessage
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: warning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+            Image(systemName: toast.tone.symbolName)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(warning ? NanoTheme.warning : NanoTheme.success)
-            Text(message)
+                .foregroundStyle(toast.tone.color)
+            Text(toast.text)
                 .font(.callout.weight(.medium))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -89,6 +116,6 @@ struct NanoToast: View {
         .glass(in: Capsule(), interactive: false)
         .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(message)
+        .accessibilityLabel(toast.text)
     }
 }
