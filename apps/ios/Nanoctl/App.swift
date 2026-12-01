@@ -98,6 +98,7 @@ final class Desktop {
     }
 
     func update() {
+        let previousActive = model.active
         let previousProgress = model.connectProgress
         stage.update(external: external != nil)
         let pixels = hasVideo ? session.pixelMailbox : nil
@@ -134,6 +135,10 @@ final class Desktop {
             NanoHaptics.notify(.success)
         } else if previousProgress.failure == nil, model.connectProgress.failure != nil {
             NanoHaptics.notify(.warning)
+        }
+        if previousActive, !model.active, !model.status.isEmpty, model.status != "Disconnected" {
+            NanoHaptics.notify(.warning)
+            show(model.status)
         }
     }
 

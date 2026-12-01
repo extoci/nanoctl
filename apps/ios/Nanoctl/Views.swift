@@ -102,7 +102,7 @@ struct ConnectView: View {
                     }
                     .frame(maxWidth: 420)
 
-                    if model.discoveringHosts || !model.discoveredHosts.isEmpty {
+                    if model.discoveringHosts || !model.discoveredHosts.isEmpty || model.discoveryNotice != nil {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 NanoSectionHeader("On your tailnet")
@@ -119,9 +119,17 @@ struct ConnectView: View {
                                     }
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                                    .contentShape(Rectangle())
                                     .buttonStyle(NanoPressButtonStyle(scale: 0.96))
                                     .padding(.trailing, 10)
                                 }
+                            }
+                            if let notice = model.discoveryNotice {
+                                Text(notice)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10)
                             }
                             if !model.discoveredHosts.isEmpty {
                                 VStack(spacing: 0) {
@@ -210,6 +218,8 @@ struct ConnectView: View {
                         } label: {
                             Text("Logs")
                                 .font(.caption.weight(.medium))
+                                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(NanoPressButtonStyle(scale: 0.94))
                         .foregroundStyle(.secondary)
