@@ -677,17 +677,26 @@ fn sort_controllers(controllers: &mut [ControllerState]) {
 }
 
 fn gilrs_trigger(pad: &Gamepad<'_>, btn: Button, z_axis: Axis) -> u8 {
-    if let Some(v) = pad.button_data(btn).map(|d| d.value())
+    trigger_value(
+        pad.button_data(btn).map(|d| d.value()),
+        pad.axis_data(z_axis).map(|d| d.value()),
+        pad.is_pressed(btn),
+    )
+}
+
+fn trigger_value(button: Option<f32>, z_axis: Option<f32>, pressed: bool) -> u8 {
+    if let Some(v) = button
         && v.is_finite()
         && v > 0.0
     {
         return (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
-    let z = pad.value(z_axis);
-    if z.is_finite() && z > 0.0 {
-        return (z.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if let Some(z) = z_axis
+        && z.is_finite()
+    {
+        return (((z + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
-    if pad.is_pressed(btn) { 255 } else { 0 }
+    if pressed { 255 } else { 0 }
 }
 
 fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
@@ -986,6 +995,37 @@ mod feedback_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_z_axis_uses_the_full_signed_range() {
+        for (z, expected) in [(-1.0, 0), (0.0, 128), (0.5, 191), (1.0, 255)] {
+            assert_eq!(trigger_value(None, Some(z), false), expected, "Z = {z}");
+            assert_eq!(trigger_value(Some(0.0), Some(z), false), expected);
+        }
+        assert_eq!(trigger_value(None, Some(-2.0), false), 0);
+        assert_eq!(trigger_value(None, Some(2.0), false), 255);
+    }
+
+    #[test]
+    fn trigger_missing_or_invalid_axis_uses_digital_fallback() {
+        for z in [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+        ] {
+            assert_eq!(trigger_value(None, z, false), 0);
+            assert_eq!(trigger_value(None, z, true), 255);
+        }
+    }
+
+    #[test]
+    fn trigger_analog_values_take_priority_over_digital_state() {
+        assert_eq!(trigger_value(Some(0.25), Some(1.0), true), 64);
+        assert_eq!(trigger_value(None, Some(0.0), true), 128);
+        assert_eq!(trigger_value(None, Some(-1.0), true), 0);
+        assert_eq!(trigger_value(Some(f32::NAN), Some(0.0), false), 128);
+    }
 
     #[test]
     fn sony_gilrs_dedup_matches_opened_model() {
