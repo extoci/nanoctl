@@ -174,6 +174,9 @@ pub struct PipelineStats {
     pub skipped_unchanged: AtomicU64,
     pub keepalives: AtomicU64,
     pub bytes_sent: AtomicU64,
+    /// First and last complete video frame sent by this pipeline. Heartbeats,
+    /// partial sends and repairs do not extend the healthy delivery window.
+    pub video_delivery: Mutex<Option<(Instant, Instant)>>,
     pub target_kbps: AtomicU32,
     pub target_fps: AtomicU16,
     pub encoded_width: AtomicU32,
@@ -4215,6 +4218,10 @@ fn spawn_video_inner(
                             }
                             sent += datagram_len as u64;
                         }
+                        let now = Instant::now();
+                        let mut delivery = writer_stats.video_delivery.lock().unwrap();
+                        let (first, _) = delivery.unwrap_or((now, now));
+                        *delivery = Some((first, now));
                         Ok(())
                     };
                     let result = tokio::select! {
