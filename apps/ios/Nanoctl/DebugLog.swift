@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import SwiftUI
+import UIKit
 
 /// In-memory ring buffer mirroring everything the app logs, so a user can
 /// read or export debug logs on-device without a Mac attached. Entries cover
@@ -82,6 +83,8 @@ struct AppLogger: Sendable {
 
 struct DebugLogView: View {
     @State private var text = ""
+    @State private var copied = false
+    @State private var resetCopyTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -90,12 +93,19 @@ struct DebugLogView: View {
                 FlightRecorderControlSection()
                 Divider()
                 ScrollView {
-                    Text(text.isEmpty ? "No log entries yet." : text)
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(BuildInfo.versionLine)
+                            .font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text(text.isEmpty ? "No log entries yet." : text)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding()
                 }
+                .defaultScrollAnchor(.bottom)
             }
             .navigationTitle("Debug logs")
             .navigationBarTitleDisplayMode(.inline)
@@ -106,17 +116,35 @@ struct DebugLogView: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     if !text.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = exportText()
+                            NanoHaptics.notify(.success)
+                            copied = true
+                            resetCopyTask?.cancel()
+                            resetCopyTask = Task {
+                                try? await Task.sleep(for: .seconds(2))
+                                guard !Task.isCancelled else { return }
+                                copied = false
+                            }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .accessibilityLabel(copied ? "Copied debug logs" : "Copy debug logs")
+
                         ShareLink(item: exportText()) {
                             Image(systemName: "square.and.arrow.up")
                         }
+                        .accessibilityLabel("Share debug logs")
                     }
                 }
             }
         }
         .presentationDragIndicator(.visible)
         .onAppear { text = AppLog.shared.text() }
+        .onDisappear { resetCopyTask?.cancel() }
     }
 
     private func exportText() -> String {
