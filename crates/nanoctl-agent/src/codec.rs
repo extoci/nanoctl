@@ -389,8 +389,8 @@ mod tests {
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features media codec::tests::benchmark_annex_b_scan -- --ignored --nocapture"]
     fn benchmark_annex_b_scan() {
-        // Realistic H.264 access units: emulation-prevention-safe entropy payload
-        // (no accidental 0x00 0x00 0x01 inside NAL payloads).
+        // Synthetic H.264 access units with full-range entropy bytes encoded as
+        // EBSP, so payload zeros and ones exercise the scanner's fallback path.
         for (label, payload_kb, keyframe) in [
             ("1080p P-frame (64 KB) ", 64usize, false),
             ("1080p IDR     (256 KB)", 256usize, true),
@@ -404,14 +404,47 @@ mod tests {
             } else {
                 au.extend_from_slice(&[0, 0, 0, 1, 0x41]);
             }
+            let payload_start = au.len();
             let mut state = 0x1234_5678_u32;
-            for _ in 0..payload_kb * 1024 {
+            let entropy = std::iter::from_fn(|| {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
-                let byte = (state as u8).max(2); // entropy bytes with EPB avoidance
+                Some(state as u8)
+            });
+            // Include an unescaped 0x00 0x01 pair and all four escape cases in
+            // every size, even when the random bytes contain no rare zero runs.
+            let prefix = [0, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3];
+            let mut zeros = 0;
+            for byte in prefix.into_iter().chain(entropy).take(payload_kb * 1024) {
+                if zeros == 2 && byte <= 3 {
+                    au.push(3);
+                    zeros = 0;
+                }
                 au.push(byte);
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
             }
+            let payload = &au[payload_start..];
+            assert!(payload.windows(2).any(|bytes| bytes == [0, 1]));
+            for byte in 0..=3 {
+                assert!(payload.windows(4).any(|bytes| bytes == [0, 0, 3, byte]));
+            }
+            assert!(
+                !payload
+                    .windows(3)
+                    .any(|bytes| { bytes[0] == 0 && bytes[1] == 0 && bytes[2] <= 2 })
+            );
+            let expected_headers = if keyframe {
+                vec![0x67, 0x68, 0x65]
+            } else {
+                vec![0x41]
+            };
+            assert_eq!(annex_b_nal_headers(&au).unwrap(), expected_headers);
+            assert_eq!(
+                reference_annex_b_nal_headers(&au).unwrap(),
+                expected_headers
+            );
+            assert_eq!(is_keyframe(VideoCodec::H264, &au), keyframe);
             let iters = 200;
             let mut ref_us = Vec::with_capacity(iters);
             for _ in 0..iters {
