@@ -10,6 +10,8 @@ mod config;
 mod diagnostics;
 #[cfg(feature = "media")]
 mod display;
+#[cfg(any(all(feature = "media", target_os = "windows"), test))]
+mod dxgi_recovery;
 #[cfg(feature = "media")]
 mod gamepad;
 #[allow(dead_code)]
