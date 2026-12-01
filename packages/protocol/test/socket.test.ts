@@ -42,7 +42,7 @@ test("accepts native UDP bootstrap and rejects an invalid endpoint", () => {
     type: "udp-ready",
     address: "100.100.1.1",
     port: 34567,
-    token: "0123456789abcdef",
+    token: "0000000000000001",
     codec: "av1",
     audio: true,
     mtu: 1160,

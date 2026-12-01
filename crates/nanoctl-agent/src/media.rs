@@ -4067,10 +4067,9 @@ fn spawn_video_inner(
                 }
                 _ = heartbeat.tick() => {
                     if last_activity.elapsed() < IDLE_KEEPALIVE { continue; }
-                    if let Some(sink) = &video_stream.udp_sink {
-                        if let Err(error) = sink.send_video(&video_heartbeat_message(seq), false).await {
-                            tracing::debug!(%error, "UDP heartbeat failed");
-                        }
+                    if let Some(sink) = &video_stream.udp_sink
+                        && let Err(error) = sink.send_video(&video_heartbeat_message(seq), false).await {
+                        tracing::debug!(%error, "UDP heartbeat failed");
                     }
                     last_activity = Instant::now();
                 }
