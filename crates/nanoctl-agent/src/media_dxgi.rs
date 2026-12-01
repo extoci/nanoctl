@@ -735,16 +735,25 @@ mod tests {
 
     #[test]
     fn output_permit_waits_for_release() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
         let monitor = test_monitor();
         let first = OutputPermit::try_acquire(monitor).expect("first permit");
-        std::thread::spawn(move || {
+        let released = Arc::new(AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
+        let started = Instant::now();
+        let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
+            released_flag.store(true, Ordering::Release);
             drop(first);
         });
-        let started = Instant::now();
         let second = OutputPermit::acquire(monitor).expect("second permit");
+        assert!(released.load(Ordering::Acquire));
         assert!(started.elapsed() >= Duration::from_millis(40));
         drop(second);
+        releaser.join().expect("releaser thread");
     }
 
     #[test]

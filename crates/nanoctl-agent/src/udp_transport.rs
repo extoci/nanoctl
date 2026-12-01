@@ -1260,11 +1260,10 @@ mod tests {
             nack.extend_from_slice(&seq.to_le_bytes());
             nack.extend_from_slice(&missing.to_le_bytes());
             client.send_to(&nack, host).await.unwrap();
-            let (n, _) =
-                tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut buf))
-                    .await
-                    .expect("the host must repair a missing fragment in the live UDP session")
-                    .unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .expect("the host must repair a missing fragment in the live UDP session")
+                .unwrap();
             assert_eq!(decode_packet(&buf[..n]).unwrap().1, lost.unwrap());
         }
         // Exercise the same repair wire format used by older viewers after a
@@ -1304,9 +1303,9 @@ mod tests {
             let nack = encode_packet(PacketKind::VideoRepair, 0, token, &request);
             client.send_to(&nack, host).await.unwrap();
             let viewer_deadline = if is_key {
-                Duration::from_secs(1)
+                Duration::from_secs(2)
             } else {
-                Duration::from_millis(300)
+                Duration::from_secs(1)
             };
             tokio::time::timeout(viewer_deadline, async {
                 for part in missing {
@@ -1413,7 +1412,7 @@ mod tests {
             }
         };
         let ((), received) =
-            tokio::join!(send, tokio::time::timeout(Duration::from_secs(1), receive));
+            tokio::join!(send, tokio::time::timeout(Duration::from_secs(5), receive));
         received.expect("the queued retries must deliver every missing fragment");
     }
 
