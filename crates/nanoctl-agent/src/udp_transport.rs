@@ -82,6 +82,30 @@ impl UdpPacer {
         self.tokens = self.tokens.min(self.burst());
     }
 
+    fn start_repair(
+        &mut self,
+        bytes: usize,
+        keyframe: bool,
+        arrival: Instant,
+        now: Instant,
+    ) -> Option<Instant> {
+        let budget = if keyframe {
+            KEYFRAME_REPAIR_BUDGET
+        } else {
+            DELTA_REPAIR_BUDGET
+        };
+        let deadline = arrival + budget;
+        if now >= deadline {
+            return None;
+        }
+        // Use the same byte budget as live video. Size this batch to leave
+        // room for scheduling and new packets before the request expires.
+        let remaining = deadline.duration_since(now);
+        let pacing_window = remaining.mul_f64(0.75).max(budget / 2);
+        self.set_repair_rate(bytes as f64 / pacing_window.as_secs_f64(), now);
+        Some(deadline)
+    }
+
     fn target_rate(kbps: u32) -> f64 {
         f64::from(kbps.max(Self::MIN_TARGET_KBPS)) * 125.0 * Self::HEADROOM
     }
@@ -424,28 +448,18 @@ impl UdpVideoSink {
             return;
         };
         let is_keyframe = first[4] & 1 != 0;
-        let budget = if is_keyframe {
-            KEYFRAME_REPAIR_BUDGET
-        } else {
-            DELTA_REPAIR_BUDGET
-        };
-        let deadline = arrival + budget;
-        if now >= deadline {
-            return;
-        }
         let bytes: usize = messages
             .iter()
             .map(|(_, message)| message.len() + UDP_HEADER_LEN)
             .sum();
-        // Use the same byte budget as live video. Size this batch to leave
-        // room for scheduling and new packets before the request expires.
-        let remaining = deadline.duration_since(now);
-        let pacing_window = remaining.mul_f64(0.75).max(budget / 2);
-        let bytes_per_second = bytes as f64 / pacing_window.as_secs_f64();
-        self.pacing
-            .lock()
-            .unwrap()
-            .set_repair_rate(bytes_per_second, now);
+        let Some(deadline) =
+            self.pacing
+                .lock()
+                .unwrap()
+                .start_repair(bytes, is_keyframe, arrival, now)
+        else {
+            return;
+        };
         let sequence = u32::from_le_bytes(request[..4].try_into().unwrap());
         let _ = tokio::time::timeout_at(deadline.into(), async {
             for (part, message) in messages {
@@ -1302,12 +1316,10 @@ mod tests {
             }
             let nack = encode_packet(PacketKind::VideoRepair, 0, token, &request);
             client.send_to(&nack, host).await.unwrap();
-            let viewer_deadline = if is_key {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(1)
-            };
-            tokio::time::timeout(viewer_deadline, async {
+            // This is a socket-receive watchdog for slow CI scheduling.
+            // repair_pacing_finishes_before_viewer_expiry checks the viewer
+            // deadlines with a simulated clock and the host's actual pacer.
+            tokio::time::timeout(Duration::from_secs(2), async {
                 for part in missing {
                     let (n, _) = client.recv_from(&mut buf).await.unwrap();
                     let (_, fragment) = decode_packet(&buf[..n]).unwrap();
@@ -1316,9 +1328,58 @@ mod tests {
                 }
             })
             .await
-            .expect("the host must complete repair before the viewer skips the frame");
+            .expect("the host must deliver all requested fragments in the live UDP session");
         }
         session.close().await;
+    }
+
+    #[test]
+    fn repair_pacing_finishes_before_viewer_expiry() {
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 9;
+        // Match DCVideoReceiver's UDP expiry windows in DCVideo.swift.
+        for (parts, keyframe, viewer_window) in [
+            (20, false, Duration::from_millis(400)),
+            (60, true, Duration::from_millis(1_200)),
+        ] {
+            let first_seen = Instant::now();
+            let mut now = first_seen;
+            let mut pacer = UdpPacer::new(now);
+            let send_parts = |pacer: &mut UdpPacer, now: &mut Instant| {
+                for _ in 0..parts {
+                    loop {
+                        let delay = pacer.delay_for(datagram, *now);
+                        if delay.is_zero() {
+                            break;
+                        }
+                        // Model coarse timer wakes without wall-clock sleeps.
+                        *now += delay.max(Duration::from_millis(16));
+                        assert!(*now - first_seen < viewer_window);
+                    }
+                }
+            };
+            // Repeat the live socket test's low-rate whole-frame losses.
+            pacer.start_frame(parts * datagram, 250, keyframe, now);
+            send_parts(&mut pacer, &mut now);
+            pacer.finish_frame(now);
+            // Allow 40ms to detect loss and send the NACK, then 20ms queued
+            // at the host and 20ms for the repaired packets to return.
+            let arrival = now + Duration::from_millis(40);
+            now = arrival + Duration::from_millis(20);
+            let deadline = pacer
+                .start_repair(parts * datagram, keyframe, arrival, now)
+                .unwrap();
+            let return_transit = Duration::from_millis(20);
+            assert!(deadline + return_transit - first_seen < viewer_window);
+            send_parts(&mut pacer, &mut now);
+            assert!(now < deadline, "every repair must fit the host budget");
+            assert!(now + return_transit - first_seen < viewer_window);
+            assert!(
+                pacer
+                    .start_repair(parts * datagram, keyframe, arrival, deadline)
+                    .is_none(),
+                "queued requests must expire at the original deadline"
+            );
+        }
     }
 
     #[tokio::test]
