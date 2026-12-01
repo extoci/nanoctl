@@ -30,7 +30,7 @@ replaces the old session and releases its held input.
 
 Reliable binary controls use `{"type":"udp-control","base64":"..."}`.
 Clipboard text uses `{"type":"clipboard","text":"..."}` in either direction.
-Host gamepad feedback uses `{"type":"udp-feedback","base64":"..."}`.
+Reliable host gamepad feedback uses `{"type":"udp-feedback","base64":"..."}`.
 Windows output selection uses `select-audio-output` with `outputId` or null;
 `audio-outputs` reports available outputs and `selectedId`.
 A client can send `{"type":"end"}`. The host sends `end` with a `reason` before
@@ -51,8 +51,9 @@ address avoids a DNS choice of IPv6 for an IPv4-only socket.
 Each UDP datagram starts with a ten-byte header: version `1` in the top two bits
 of byte zero, packet kind in its lower six bits, a flags byte, and a little-endian
 u64 session token. Kinds are `0x01` Hello, `0x02` HelloAck, `0x03` Ping, `0x04`
-Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, and `0x22`
-LinkStats. Kind `0x24` is VideoRepair when advertised. Kind `0x25` is RttReport.
+Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, `0x22`
+LinkStats, and `0x23` GamepadFeedback. Kind `0x24` is VideoRepair when advertised.
+Kind `0x25` is RttReport.
 A valid token is required. Production peers must use a Tailscale
 address. The token is sent over the authenticated WebSocket. Tailscale supplies
 the encryption and network access rules for these datagrams.
@@ -102,10 +103,19 @@ Pointer motion and repeatable gamepad state use UDP Input packets with wire v3
 payloads. Discrete input, display selection, audio enablement, and quality limits
 use `{"type":"udp-control","base64":"..."}` on the WebSocket. Clipboard text
 uses the plain `{"type":"clipboard","text":"..."}` message in both directions
-to preserve the existing 64 KiB limit without base64 expansion. Host gamepad
-feedback uses reliable WebSocket `udp-feedback` messages with a base64 wire v3
-payload, so rumble stops and sensor settings cannot disappear with a lost UDP
-packet. View-only sessions cannot inject input or access either clipboard direction.
+to preserve the existing 64 KiB limit without base64 expansion.
+
+Host gamepad feedback is split by state semantics. Rumble and trigger rumble are
+absolute transient motor states and use UDP GamepadFeedback packets. Their payload
+is a little-endian u32 sequence followed by the wire-v3 feedback encoding. Each
+slot has independent rumble and trigger-rumble sequence lanes; the viewer discards
+duplicates and older sequence numbers using wrapping serial comparison, so a
+delayed nonzero packet cannot restart motors after a stop. LED, sensor-rate,
+adaptive-trigger, and unknown future feedback are treated as configuration or
+device-state updates and use reliable WebSocket `udp-feedback` messages with a
+base64 wire-v3 payload. Transient haptics are dropped when the UDP lane is
+unavailable rather than reordered across the WebSocket and UDP lanes. View-only
+sessions cannot inject input or access either clipboard direction.
 
 ## Video framing
 

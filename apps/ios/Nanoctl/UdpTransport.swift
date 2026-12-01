@@ -64,6 +64,43 @@ enum UdpWire {
     }
 }
 
+/// Validates sequenced transient gamepad haptics. The UDP payload is
+/// `[u32 sequence LE][wire-v3 feedback]`; each slot has independent rumble
+/// and trigger-rumble lanes so a delayed packet cannot reapply older motor state.
+struct UdpGamepadFeedbackSequenceValidator {
+    private var lastSequences = [UInt32?](repeating: nil, count: 8)
+
+    mutating func accept(_ payload: Data) -> GamepadFeedbackMessage? {
+        guard payload.count >= 8 else { return nil }
+        let start = payload.startIndex
+        let sequence = UInt32(payload[start]) |
+            UInt32(payload[start + 1]) << 8 |
+            UInt32(payload[start + 2]) << 16 |
+            UInt32(payload[start + 3]) << 24
+        let wire = payload.subdata(in: (start + 4)..<payload.endIndex)
+        guard let feedback = GamepadExtendedWire.decodeFeedback(wire),
+              let lane = Self.lane(for: feedback) else { return nil }
+        if let last = lastSequences[lane], !Self.isNewer(sequence, than: last) { return nil }
+        lastSequences[lane] = sequence
+        return feedback
+    }
+
+    private static func lane(for feedback: GamepadFeedbackMessage) -> Int? {
+        switch feedback {
+        case let .rumble(slot, _, _, _):
+            return Int(slot) * 2
+        case let .triggerRumble(slot, _, _):
+            return Int(slot) * 2 + 1
+        default:
+            return nil
+        }
+    }
+
+    private static func isNewer(_ sequence: UInt32, than last: UInt32) -> Bool {
+        sequence != last && sequence &- last < 0x8000_0000
+    }
+}
+
 /// Direct UDP media and low-latency input transport over Tailscale (or loopback),
 /// replacing WebRTC ICE/DTLS/SCTP for native clients.
 final class UdpTransport {
@@ -75,6 +112,7 @@ final class UdpTransport {
     private var pingTimer: DispatchSourceTimer?
     private var connected = false
     private var stopped = false
+    private var feedbackSequenceValidator = UdpGamepadFeedbackSequenceValidator()
     private var startedAtMs: UInt64 = 0
     private var lastReceivedAtMs: UInt64 = 0
     private let rttLock = NSLock()
@@ -103,7 +141,7 @@ final class UdpTransport {
     var onDisconnected: ((String) -> Void)?
     var onVideo: ((Data) -> Void)?
     var onAudio: ((Data) -> Void)?
-    var onGamepadFeedback: ((Data) -> Void)?
+    var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
 
     init?(host: String, port: Int, tokenHex: String) {
         guard (1...65535).contains(port),
@@ -302,8 +340,10 @@ final class UdpTransport {
                 onAudio?(payload)
             }
         case .gamepadFeedback:
-            let cb = onGamepadFeedback
-            DispatchQueue.main.async { cb?(payload) }
+            if let feedback = feedbackSequenceValidator.accept(payload) {
+                let cb = onGamepadFeedback
+                DispatchQueue.main.async { cb?(feedback) }
+            }
         default:
             break
         }

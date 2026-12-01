@@ -743,9 +743,8 @@ final class Session {
         udp.onAudio = { [weak opusPlayer] opus in
             opusPlayer?.receive(packet: opus)
         }
-        udp.onGamepadFeedback = { [weak self, weak current] data in
-            guard let self, let current, self.connection === current,
-                  let feedback = GamepadExtendedWire.decodeFeedback(data) else { return }
+        udp.onGamepadFeedback = { [weak self, weak current] feedback in
+            guard let self, let current, self.connection === current else { return }
             self.onGamepadFeedback?(feedback)
         }
         udp.onConnected = { [weak self, weak current] in

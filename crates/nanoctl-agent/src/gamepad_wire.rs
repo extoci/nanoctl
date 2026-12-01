@@ -222,6 +222,15 @@ fn valid_slot(slot: u8) -> bool {
     slot <= 3
 }
 
+pub fn transient_feedback_lane(message: &FeedbackMessage) -> Option<usize> {
+    let (slot, family) = match message {
+        FeedbackMessage::Rumble { slot, .. } => (*slot, 0),
+        FeedbackMessage::TriggerRumble { slot, .. } => (*slot, 1),
+        _ => return None,
+    };
+    valid_slot(slot).then_some(usize::from(slot) * 2 + family)
+}
+
 fn valid_battery_percent(percent: u8) -> bool {
     percent <= 100 || percent == 255
 }
@@ -679,6 +688,53 @@ mod tests {
             let message = feedback_value(&vector["value"]);
             assert_eq!(encode_feedback(&message).unwrap(), bytes);
             assert_eq!(parse_feedback(&bytes).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn transient_feedback_lanes_cover_only_absolute_haptics() {
+        let rumble = FeedbackMessage::Rumble {
+            slot: 2,
+            low_frequency: 1,
+            high_frequency: 2,
+            duration_ms: 0,
+        };
+        let trigger = FeedbackMessage::TriggerRumble {
+            slot: 2,
+            left: 1,
+            right: 2,
+        };
+        assert_eq!(transient_feedback_lane(&rumble), Some(4));
+        assert_eq!(transient_feedback_lane(&trigger), Some(5));
+        for message in [
+            FeedbackMessage::Led {
+                slot: 2,
+                red: 1,
+                green: 2,
+                blue: 3,
+            },
+            FeedbackMessage::SensorRate {
+                slot: 2,
+                sensor: SensorKind::Gyro,
+                rate_hz: 100,
+            },
+            FeedbackMessage::AdaptiveTriggers {
+                slot: 2,
+                payload: vec![1],
+            },
+            FeedbackMessage::Unknown {
+                tag: 99,
+                slot: 2,
+                payload: vec![1],
+            },
+            FeedbackMessage::Rumble {
+                slot: 4,
+                low_frequency: 1,
+                high_frequency: 2,
+                duration_ms: 0,
+            },
+        ] {
+            assert_eq!(transient_feedback_lane(&message), None);
         }
     }
 

@@ -13,6 +13,7 @@ use tokio::sync::watch;
 
 #[cfg(feature = "udp")]
 use crate::codec::VideoCodec;
+use crate::gamepad_wire::{FeedbackMessage, encode_feedback, transient_feedback_lane};
 
 /// Wire protocol version encoded in the top 2 bits of byte 0.
 pub const UDP_PROTO_VERSION: u8 = 1;
@@ -22,6 +23,8 @@ pub const UDP_HEADER_LEN: usize = 10;
 /// datagram (`10B UDP header + <=17B DCVideo header + 1160B payload = 1187B`)
 /// stays below Tailscale's 1280-byte WireGuard MTU with zero IP fragmentation.
 pub const UDP_VIDEO_CHUNK: usize = 1160;
+const UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN: usize = 4;
+const UDP_GAMEPAD_FEEDBACK_LANES: usize = 8;
 /// Shares one byte budget across new video and repairs.
 struct UdpPacer {
     target_bytes_per_second: f64,
@@ -341,6 +344,7 @@ pub struct UdpVideoSink {
     pacing: Mutex<UdpPacer>,
     repair: Mutex<VideoRepairCache>,
     repair_bytes: AtomicU64,
+    gamepad_feedback_sequences: Mutex<[u32; UDP_GAMEPAD_FEEDBACK_LANES]>,
 }
 
 impl UdpVideoSink {
@@ -357,6 +361,7 @@ impl UdpVideoSink {
             pacing: Mutex::new(UdpPacer::new(Instant::now())),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
+            gamepad_feedback_sequences: Mutex::new([0; UDP_GAMEPAD_FEEDBACK_LANES]),
         }
     }
 
@@ -480,14 +485,89 @@ impl UdpVideoSink {
         self.socket.send_to(&datagram, peer).await?;
         Ok(true)
     }
+
+    pub async fn send_gamepad_feedback(&self, feedback: &FeedbackMessage) -> std::io::Result<bool> {
+        let Some(lane) = transient_feedback_lane(feedback) else {
+            return Ok(false);
+        };
+        if !self.is_connected() {
+            return Ok(false);
+        }
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(false);
+        };
+        let feedback = encode_feedback(feedback).map_err(std::io::Error::other)?;
+        let sequence = {
+            let mut sequences = self.gamepad_feedback_sequences.lock().unwrap();
+            sequences[lane] = sequences[lane].wrapping_add(1);
+            sequences[lane]
+        };
+        let mut payload = Vec::with_capacity(UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + feedback.len());
+        payload.extend_from_slice(&sequence.to_le_bytes());
+        payload.extend_from_slice(&feedback);
+        let datagram = encode_packet(PacketKind::GamepadFeedback, 0, self.token, &payload);
+        self.socket.send_to(&datagram, peer).await?;
+        Ok(true)
+    }
+}
+
+/// Desired UDP socket buffer sizes for bursty video keyframes and audio/input
+/// traffic. macOS defaults UDP SO_SNDBUF to 9 KiB and Windows to 64 KiB, which
+/// silently drops datagrams on large IDR frames before they reach the wire.
+const UDP_SEND_BUF_TIERS: [usize; 3] = [2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+const UDP_RECV_BUF_TIERS: [usize; 2] = [512 * 1024, 256 * 1024];
+/// DSCP CS4 (32 << 2 = 0x80): interactive multimedia / WMM AC_VI.
+#[cfg(unix)]
+const UDP_DSCP_CS4_TOS: u32 = 0x80;
+
+fn tune_udp_socket(socket: &socket2::Socket, bind_ip: IpAddr) {
+    for size in UDP_SEND_BUF_TIERS {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in UDP_RECV_BUF_TIERS {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    set_udp_traffic_class(socket, bind_ip);
+}
+
+#[cfg(unix)]
+fn set_udp_traffic_class(socket: &socket2::Socket, bind_ip: IpAddr) {
+    if bind_ip.is_ipv4() {
+        let _ = socket.set_tos_v4(UDP_DSCP_CS4_TOS);
+    } else {
+        let _ = socket.set_tclass_v6(UDP_DSCP_CS4_TOS);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_udp_traffic_class(_socket: &socket2::Socket, _bind_ip: IpAddr) {
+    // Windows ignores IP_TOS/IPV6_TCLASS unless a qWave QoS policy applies.
+    // Leave packets unmarked there rather than claiming unsupported DSCP behavior.
 }
 
 /// Bind a UDP socket on the Tailscale IPv4 address (or loopback in dev mode).
 pub async fn bind_udp_socket(bind_ip: IpAddr) -> Result<UdpSocket> {
     let addr = SocketAddr::new(bind_ip, 0);
-    UdpSocket::bind(addr)
-        .await
-        .with_context(|| format!("cannot bind UDP socket on {addr}"))
+    let domain = if bind_ip.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .with_context(|| format!("cannot create UDP socket for {addr}"))?;
+    socket
+        .set_nonblocking(true)
+        .with_context(|| format!("cannot configure nonblocking UDP socket for {addr}"))?;
+    tune_udp_socket(&socket, bind_ip);
+    socket
+        .bind(&addr.into())
+        .with_context(|| format!("cannot bind UDP socket on {addr}"))?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket).with_context(|| format!("cannot register UDP socket on {addr}"))
 }
 
 pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> Result<IpAddr> {
@@ -726,6 +806,7 @@ impl UdpHostSession {
             let revoked = controls.revoked.clone();
             let mut stop = shutdown_rx.clone();
             let outgoing = outgoing.clone();
+            let feedback_sink = udp_sink.clone();
             tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 loop {
@@ -739,9 +820,16 @@ impl UdpHostSession {
                                 guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
                                 guard.take_gamepad_feedback()
                             };
-                            for fb in feedbacks {
+                            for feedback in feedbacks {
+                                if transient_feedback_lane(&feedback).is_some() {
+                                    let _ = feedback_sink.send_gamepad_feedback(&feedback).await;
+                                    continue;
+                                }
+                                let Ok(encoded) = encode_feedback(&feedback) else {
+                                    continue;
+                                };
                                 use base64::Engine as _;
-                                let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(fb)});
+                                let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(encoded)});
                                 tokio::select! {
                                     _ = stop.changed() => return,
                                     result = outgoing.send(message) => if result.is_err() { return; },
@@ -1644,6 +1732,104 @@ mod tests {
                 now - due < Duration::from_millis(budget),
                 "frame {frame}: {:?}",
                 now - due
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_udp_socket_enlarges_kernel_buffers() {
+        let socket = bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("tuned UDP socket should bind");
+        let sock_ref = socket2::SockRef::from(&socket);
+        let send_size = sock_ref.send_buffer_size().unwrap();
+        let recv_size = sock_ref.recv_buffer_size().unwrap();
+        assert!(
+            send_size >= 64 * 1024,
+            "expected enlarged UDP send buffer, got {send_size}"
+        );
+        assert!(
+            recv_size >= 64 * 1024,
+            "expected enlarged UDP recv buffer, got {recv_size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_sink_sequences_transient_gamepad_feedback_by_lane() {
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let token = 0xfeed_face_cafe_beef_u64;
+        let sink = UdpVideoSink::new(host, peer_addr, token);
+        let rumble = FeedbackMessage::Rumble {
+            slot: 2,
+            low_frequency: 10_000,
+            high_frequency: 20_000,
+            duration_ms: 250,
+        };
+        let stop = FeedbackMessage::Rumble {
+            slot: 2,
+            low_frequency: 0,
+            high_frequency: 0,
+            duration_ms: 0,
+        };
+        let trigger = FeedbackMessage::TriggerRumble {
+            slot: 2,
+            left: 4_660,
+            right: 22_136,
+        };
+
+        assert!(!sink.send_gamepad_feedback(&rumble).await.unwrap());
+        sink.mark_connected();
+        assert!(
+            !sink
+                .send_gamepad_feedback(&FeedbackMessage::Led {
+                    slot: 2,
+                    red: 255,
+                    green: 128,
+                    blue: 0,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            !sink
+                .send_gamepad_feedback(&FeedbackMessage::SensorRate {
+                    slot: 2,
+                    sensor: crate::gamepad_wire::SensorKind::Gyro,
+                    rate_hz: 100,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(sink.send_gamepad_feedback(&rumble).await.unwrap());
+        assert!(sink.send_gamepad_feedback(&stop).await.unwrap());
+        assert!(sink.send_gamepad_feedback(&trigger).await.unwrap());
+
+        let mut buf = [0_u8; 64];
+        for (sequence, message) in [(1, &rumble), (2, &stop), (1, &trigger)] {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .expect("UDP gamepad feedback should arrive")
+                .unwrap();
+            let (hdr, body) = decode_packet(&buf[..n]).unwrap();
+            assert_eq!(hdr.kind, PacketKind::GamepadFeedback);
+            assert_eq!(hdr.token, token);
+            assert_eq!(
+                u32::from_le_bytes(
+                    body[..UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN]
+                        .try_into()
+                        .unwrap()
+                ),
+                sequence
+            );
+            assert_eq!(
+                &body[UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN..],
+                encode_feedback(message).unwrap().as_slice()
             );
         }
     }
