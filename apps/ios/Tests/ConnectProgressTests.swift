@@ -34,4 +34,35 @@ final class ConnectProgressTests: XCTestCase {
         )
         XCTAssertTrue(ConnectProgress.hint(for: "Connection lost.").contains("network path"))
     }
+
+    func testFailureHintsCoverTailscaleDnsTlsAuthOfflineAndUdpUpgrade() {
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "A server with the specified hostname could not be found.")
+                .contains("Tailscale is connected")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "An SSL error has occurred and a secure connection to the server cannot be made.")
+                .contains("HTTPS certificate")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "The Internet connection appears to be offline.")
+                .contains("Wi-Fi or cellular")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "The request timed out.")
+                .contains("Wi-Fi or cellular")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "HTTP 403 Forbidden")
+                .contains("tailnet ACLs")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "Update the host to a version that supports native UDP streaming.")
+                .contains("native UDP")
+        )
+        XCTAssertTrue(
+            ConnectProgress.hint(for: "The network connection was lost.")
+                .contains("network path")
+        )
+    }
 }
