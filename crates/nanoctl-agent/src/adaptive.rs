@@ -557,9 +557,30 @@ impl RateController {
         if loss_cut || delay_cut {
             self.last_congestion = Some(sample.at);
             self.congestion_rate = Some(self.rate);
+            // A loss cut and a delay cut on the same congestion event should
+            // not double-cut in one sample or immediately stack within one RTT
+            // response window.
+            self.last_delay_cut = Some(sample.at);
         }
-        if loss_cut {
-            self.rate *= (0.82 - 0.35 * loss).clamp(0.55, 0.85);
+        let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
+        let delay_factor = delay_cut.then(|| {
+            if delay.excess >= Duration::from_secs(1) {
+                0.55
+            } else if delay.excess >= Duration::from_millis(500) {
+                0.65
+            } else if delay.excess > SEVERE_QUEUE_EXCESS {
+                0.75
+            } else {
+                0.85
+            }
+        });
+        if let Some(factor) = match (loss_factor, delay_factor) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        } {
+            self.rate *= factor;
         } else if !empty_video_window && loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
@@ -598,18 +619,6 @@ impl RateController {
                     self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed.min(2.0));
                 }
             }
-        }
-        if delay_cut {
-            let factor = if delay.excess >= Duration::from_secs(1) {
-                0.55
-            } else if delay.excess >= Duration::from_millis(500) {
-                0.65
-            } else if delay.excess > SEVERE_QUEUE_EXCESS {
-                0.75
-            } else {
-                0.85
-            };
-            self.rate *= factor;
         }
         // Never probe far above a target the encoder is not approaching once
         // full resolution and frame rate have been restored. Below that floor,
@@ -1852,6 +1861,116 @@ mod tests {
         assert_eq!(
             pacer.on_capture_frame(start + Duration::from_millis(546), true, false),
             PaceAction::Encode
+        );
+    }
+
+    #[test]
+    fn simultaneous_loss_and_delay_applies_single_stricter_cut_without_compounding() {
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        // Prime steady 20 Mbps at 20 ms baseline RTT.
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        controller.update_sender(18_500.0, false, start);
+        controller.observe(LinkSample {
+            fraction_lost: 0.0,
+            rtt: Some(Duration::from_millis(20)),
+            at: start,
+            loss_evidence: 30,
+        });
+
+        // Advance past the 2s RTT filter window so `filtered` sees the full 600 ms
+        // queue excess (`delay_factor = 0.65`) alongside severe loss (`loss_factor = 0.778`).
+        // Single stricter cut should give 20_000 * 0.65 = 13_000 kbps (not 10_114 kbps).
+        let t1 = start + Duration::from_secs(3);
+        let decision = controller
+            .observe(LinkSample {
+                fraction_lost: 0.12,
+                rtt: Some(Duration::from_millis(620)),
+                at: t1,
+                loss_evidence: 30,
+            })
+            .expect("congestion spike should trigger a cut");
+        assert!(
+            decision.bitrate_kbps >= 12_900 && decision.bitrate_kbps <= 13_100,
+            "expected single stricter cut near 13000 kbps, got {} kbps",
+            decision.bitrate_kbps
+        );
+
+        // An RTT-only report 150 ms later from the same in-flight queue must not
+        // stack another delay cut inside the RTT response window.
+        let t2 = t1 + Duration::from_millis(150);
+        assert!(
+            controller
+                .observe(LinkSample {
+                    fraction_lost: 0.0,
+                    rtt: Some(Duration::from_millis(620)),
+                    at: t2,
+                    loss_evidence: 0,
+                })
+                .is_none(),
+            "follow-up RTT report inside response window should not stack a second cut"
+        );
+    }
+
+    #[test]
+    fn benchmark_gaming_wifi_congestion_spike_avoids_bitrate_collapse() {
+        // 20 Mbps 60 fps gaming stream over Wi-Fi (25 ms baseline RTT):
+        // - 2s transient contention burst (12% loss + 550 ms RTT)
+        // - 8s clean recovery
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        controller.update_sender(19_000.0, false, start);
+        controller.observe(LinkSample {
+            fraction_lost: 0.0,
+            rtt: Some(Duration::from_millis(25)),
+            at: start,
+            loss_evidence: 30,
+        });
+
+        // 2s contention burst (2 feedback reports at 1s intervals).
+        let mut t = start;
+        let mut min_bitrate = 20_000_u32;
+        for _ in 0..2 {
+            t += Duration::from_secs(1);
+            controller.update_sender(f64::from(controller.decision().bitrate_kbps) * 0.9, false, t);
+            controller.observe(LinkSample {
+                fraction_lost: 0.12,
+                rtt: Some(Duration::from_millis(575)),
+                at: t,
+                loss_evidence: 30,
+            });
+            min_bitrate = min_bitrate.min(controller.decision().bitrate_kbps);
+        }
+
+        // 8s clean recovery.
+        for _ in 0..8 {
+            t += Duration::from_secs(1);
+            controller.update_sender(f64::from(controller.decision().bitrate_kbps) * 0.9, false, t);
+            controller.observe(LinkSample {
+                fraction_lost: 0.0,
+                rtt: Some(Duration::from_millis(25)),
+                at: t,
+                loss_evidence: 30,
+            });
+        }
+        let recovered = controller.decision().bitrate_kbps;
+        eprintln!(
+            "[bench] 20Mbps gaming Wi-Fi 2s contention spike (12% loss + 550ms RTT): \
+             trough={min_bitrate} kbps (compound baseline would be ~5120 kbps), \
+             recovered after 8s={recovered} kbps"
+        );
+        // Without compounding: 20_000 * 0.65 * 0.778 = ~10_114 kbps (or 20_000 * 0.65 * 0.65 = 8_450 kbps)
+        // vs compound cutting: 20_000 * (0.778 * 0.65)^2 = ~5_115 kbps.
+        assert!(
+            min_bitrate >= 8_000,
+            "expected non-compounded trough >= 8000 kbps, got {min_bitrate} kbps"
+        );
+        assert!(
+            recovered >= 15_000,
+            "expected clean recovery >= 15000 kbps after 8s, got {recovered} kbps"
         );
     }
 }
