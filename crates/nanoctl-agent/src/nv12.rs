@@ -1,6 +1,7 @@
 //! BT.601 limited-range RGBA/BGRA to NV12 conversion for encoders that take system-memory NV12.
-//! Uses the `yuv` crate's runtime-dispatched SIMD: one SIMD thread is both faster and
-//! many core-seconds cheaper than the previous multi-threaded scalar conversion.
+//! Uses the `yuv` crate's runtime-dispatched SIMD, with persistent workers for large frames.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Context, Result, bail};
 
@@ -37,6 +38,212 @@ pub fn pixels_to_nv12(
 
 const PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
 const MAX_CONVERT_THREADS: usize = 4;
+static BAND_POOL: OnceLock<BandPool> = OnceLock::new();
+
+struct BandJob {
+    rgba: *const [u8],
+    luma: *mut [u8],
+    chroma: *mut [u8],
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    #[cfg(test)]
+    panic: bool,
+}
+
+// SAFETY: BandPool::convert creates jobs from disjoint, even-row slices. Its
+// BandFrame guard waits for every job before those slices can expire or be reused.
+unsafe impl Send for BandJob {}
+
+impl BandJob {
+    // SAFETY: The caller must keep these buffers live and exclusively reserve
+    // the output band until this method returns. Each job is consumed only once.
+    unsafe fn convert(self) -> Result<()> {
+        // SAFETY: These pointers retain the original slices' lengths. The output
+        // bands are disjoint, and BandFrame keeps their buffers live until completion.
+        let (rgba, luma, chroma) = unsafe { (&*self.rgba, &mut *self.luma, &mut *self.chroma) };
+        convert_nv12_band(rgba, luma, chroma, self.width, self.height, self.format)
+    }
+}
+
+#[derive(Default)]
+struct BandState {
+    jobs: [Option<BandJob>; MAX_CONVERT_THREADS - 1],
+    pending: usize,
+    error: Option<anyhow::Error>,
+}
+
+#[derive(Default)]
+struct BandWorkers {
+    state: Mutex<BandState>,
+    ready: Condvar,
+    done: Condvar,
+}
+
+struct BandPool {
+    caller: Mutex<()>,
+    shared: Arc<BandWorkers>,
+    workers: usize,
+}
+
+impl BandPool {
+    fn new() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |count| count.get().min(MAX_CONVERT_THREADS));
+        Self::with_threads(threads)
+    }
+
+    fn with_threads(threads: usize) -> Self {
+        let mut pool = Self {
+            caller: Mutex::new(()),
+            shared: Arc::default(),
+            workers: 0,
+        };
+        for index in 0..threads.clamp(1, MAX_CONVERT_THREADS) - 1 {
+            let shared = Arc::clone(&pool.shared);
+            if std::thread::Builder::new()
+                .name(format!("nv12-band-{index}"))
+                .spawn(move || band_worker(&shared, index))
+                .is_err()
+            {
+                // Keep any workers already started, or fall back to the caller.
+                break;
+            }
+            pool.workers += 1;
+        }
+        pool
+    }
+
+    fn convert(
+        &self,
+        rgba: &[u8],
+        luma: &mut [u8],
+        chroma: &mut [u8],
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+    ) -> Result<()> {
+        // Serialize frames so no call can overwrite another call's jobs/results.
+        // Keep this guard alive through conversion and every error/unwind path.
+        let mut frame = BandFrame {
+            shared: &self.shared,
+            _caller: self.caller.lock().unwrap_or_else(PoisonError::into_inner),
+            complete: false,
+        };
+        let pairs_per_band = (height / 2).div_ceil(self.workers + 1);
+        let mut bands = rgba
+            .chunks(pairs_per_band * 2 * width * 4)
+            .zip(luma.chunks_mut(pairs_per_band * 2 * width))
+            .zip(chroma.chunks_mut(pairs_per_band * width));
+        let ((first_rgba, first_luma), first_chroma) = bands.next().expect("non-empty frame");
+        let mut jobs = [const { None }; MAX_CONVERT_THREADS - 1];
+        let mut pending = 0;
+        for (index, ((rgba, luma), chroma)) in bands.enumerate() {
+            jobs[index] = Some(BandJob {
+                rgba: rgba as *const [u8],
+                luma: luma as *mut [u8],
+                chroma: chroma as *mut [u8],
+                width,
+                height: luma.len() / width,
+                format,
+                #[cfg(test)]
+                panic: false,
+            });
+            pending += 1;
+        }
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.jobs = jobs;
+            state.pending = pending;
+            state.error = None;
+        }
+        self.shared.ready.notify_all();
+        let first_height = first_luma.len() / width;
+        let result = convert_nv12_band(
+            first_rgba,
+            first_luma,
+            first_chroma,
+            width,
+            first_height,
+            format,
+        );
+        // Wait even when band 0 failed. Drop also waits if band 0 panics.
+        let worker_error = frame.wait();
+        result?;
+        match worker_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct BandFrame<'a> {
+    shared: &'a BandWorkers,
+    _caller: MutexGuard<'a, ()>,
+    complete: bool,
+}
+
+impl BandFrame<'_> {
+    fn wait(&mut self) -> Option<anyhow::Error> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .shared
+            .done
+            .wait_while(state, |state| state.pending != 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        self.complete = true;
+        state.error.take()
+    }
+}
+
+impl Drop for BandFrame<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            drop(self.wait());
+        }
+    }
+}
+
+fn band_worker(shared: &BandWorkers, index: usize) {
+    loop {
+        let job = {
+            let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = shared
+                .ready
+                .wait_while(state, |state| state.jobs[index].is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            state.jobs[index].take().expect("worker has a job")
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if job.panic {
+                panic!("injected NV12 worker panic");
+            }
+            // SAFETY: The publishing caller holds BandFrame until all jobs finish.
+            unsafe { job.convert() }
+        }))
+        .unwrap_or_else(|payload| {
+            // A custom panic payload could panic again in Drop. Do not let it
+            // kill a persistent worker and strand this or a later frame.
+            std::mem::forget(payload);
+            Err(anyhow::anyhow!("NV12 worker panicked"))
+        });
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = result {
+            state.error = Some(error);
+        }
+        state.pending -= 1;
+        shared.done.notify_one();
+    }
+}
 
 fn convert_nv12_band(
     rgba: &[u8],
@@ -102,65 +309,16 @@ pub fn pixels_to_nv12_slice(
         bail!("NV12 output length does not match its dimensions");
     }
     let (luma, chroma) = output.split_at_mut(pixels);
-    let threads = if pixels >= PARALLEL_PIXEL_THRESHOLD && height >= 64 {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_CONVERT_THREADS))
-    } else {
-        1
-    };
-    if threads <= 1 {
+    if pixels < PARALLEL_PIXEL_THRESHOLD || height < 64 {
         return convert_nv12_band(rgba, luma, chroma, width, height, format);
     }
-
-    // Split along even-row boundaries (2-row chroma pairs) so every band is
-    // bit-identical to single-threaded SIMD conversion.
-    let row_pairs = height / 2;
-    let pairs_per_band = row_pairs.div_ceil(threads);
-    let mut bands = rgba
-        .chunks(pairs_per_band * 2 * width * 4)
-        .zip(luma.chunks_mut(pairs_per_band * 2 * width))
-        .zip(chroma.chunks_mut(pairs_per_band * width));
-    let Some(((first_rgba, first_luma), first_chroma)) = bands.next() else {
-        return Ok(());
-    };
-    let first_height = first_luma.len() / width;
-
-    let results: Vec<Result<()>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads - 1);
-        for ((band_rgba, band_luma), band_chroma) in bands {
-            let band_height = band_luma.len() / width;
-            handles.push(scope.spawn(move || {
-                convert_nv12_band(
-                    band_rgba,
-                    band_luma,
-                    band_chroma,
-                    width,
-                    band_height,
-                    format,
-                )
-            }));
-        }
-        let mut out = Vec::with_capacity(threads);
-        out.push(convert_nv12_band(
-            first_rgba,
-            first_luma,
-            first_chroma,
-            width,
-            first_height,
-            format,
-        ));
-        for handle in handles {
-            out.push(
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("NV12 worker panicked"))),
-            );
-        }
-        out
-    });
-    for res in results {
-        res?;
+    let pool = BAND_POOL.get_or_init(BandPool::new);
+    if pool.workers == 0 {
+        return convert_nv12_band(rgba, luma, chroma, width, height, format);
     }
-    Ok(())
+    // Even-row boundaries keep every 2x2 chroma block in one band, preserving
+    // byte-for-byte equality with single-threaded SIMD conversion.
+    pool.convert(rgba, luma, chroma, width, height, format)
 }
 
 /// Converts one even-aligned rectangle inside a persistent full-frame NV12 image.
@@ -428,8 +586,8 @@ fn luma_of(pixel: &[u8], ri: usize, gi: usize, bi: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        PixelFormat, convert_band, pixels_to_nv12, pixels_to_nv12_constant_mb_slice, rgba_to_nv12,
-        sparse_constant_mb,
+        PixelFormat, PoisonError, convert_band, pixels_to_nv12, pixels_to_nv12_constant_mb_slice,
+        rgba_to_nv12, sparse_constant_mb,
     };
     use proptest::prelude::*;
 
@@ -891,10 +1049,111 @@ mod tests {
         }
     }
 
+    fn persistent_test_pool() -> &'static super::BandPool {
+        static POOL: std::sync::OnceLock<super::BandPool> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(|| super::BandPool::with_threads(super::MAX_CONVERT_THREADS));
+        // Exercise all three workers even on test runners with only one CPU.
+        assert_eq!(pool.workers, super::MAX_CONVERT_THREADS - 1);
+        pool
+    }
+
+    #[test]
+    fn persistent_pool_handles_repeated_frames_and_concurrent_callers() {
+        let pool = persistent_test_pool();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for caller in 0..3 {
+                let start = &start;
+                scope.spawn(move || {
+                    let mut output = Vec::new();
+                    start.wait();
+                    for frame in 0..6 {
+                        let (width, height) =
+                            [(1_280, 720), (1_922, 1_082), (2_560, 1_440), (18, 66)]
+                                [(caller + frame) % 4];
+                        let format = if (caller + frame + frame / 4) % 2 == 0 {
+                            PixelFormat::Rgba
+                        } else {
+                            PixelFormat::Bgra
+                        };
+                        let pixels = width * height;
+                        let mut input = noise(pixels * 4);
+                        change_pixels(&mut input, width, caller, frame, width, height);
+                        let mut expected = vec![0; pixels + pixels / 2];
+                        let (luma, chroma) = expected.split_at_mut(pixels);
+                        super::convert_nv12_band(&input, luma, chroma, width, height, format)
+                            .unwrap();
+                        output.resize(expected.len(), 0);
+                        output.fill(0xa5);
+                        let (luma, chroma) = output.split_at_mut(pixels);
+                        pool.convert(&input, luma, chroma, width, height, format)
+                            .unwrap();
+                        assert_eq!(
+                            output, expected,
+                            "caller {caller}, frame {frame}, {format:?}"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn persistent_pool_finishes_jobs_on_worker_and_caller_panics() {
+        let pool = persistent_test_pool();
+        let (width, height) = (1_280, 720);
+        let pixels = width * height;
+        let input = noise(pixels * 4);
+        let mut output = vec![0; pixels + pixels / 2];
+        let mut expected = output.clone();
+        let (luma, chroma) = expected.split_at_mut(pixels);
+        super::convert_nv12_band(&input, luma, chroma, width, height, PixelFormat::Bgra).unwrap();
+        for worker_panics in [true, false] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut frame = super::BandFrame {
+                    shared: &pool.shared,
+                    _caller: pool.caller.lock().unwrap_or_else(PoisonError::into_inner),
+                    complete: false,
+                };
+                let (luma, chroma) = output.split_at_mut(pixels);
+                {
+                    let mut state = pool.shared.state.lock().unwrap();
+                    state.jobs[0] = Some(super::BandJob {
+                        rgba: input.as_slice() as *const [u8],
+                        luma: luma as *mut [u8],
+                        chroma: chroma as *mut [u8],
+                        width,
+                        height,
+                        format: PixelFormat::Bgra,
+                        panic: worker_panics,
+                    });
+                    state.pending = 1;
+                }
+                pool.shared.ready.notify_all();
+                if worker_panics {
+                    assert_eq!(frame.wait().unwrap().to_string(), "NV12 worker panicked");
+                } else {
+                    panic!("injected NV12 caller panic");
+                }
+            }));
+            assert_eq!(result.is_err(), !worker_panics);
+            if !worker_panics {
+                // The caller's unwind must wait until the worker has written every byte.
+                assert_eq!(output, expected);
+            }
+            output.fill(0xa5);
+            let (luma, chroma) = output.split_at_mut(pixels);
+            pool.convert(&input, luma, chroma, width, height, PixelFormat::Bgra)
+                .unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features media nv12::tests::benchmark_realistic_sizes -- --ignored --nocapture"]
     fn benchmark_realistic_sizes() {
         for (label, width, height) in [
+            ("720p ", 1_280_usize, 720_usize),
             ("1080p", 1_920_usize, 1_080_usize),
             ("1440p", 2_560_usize, 1_440_usize),
             ("4K   ", 3_840_usize, 2_160_usize),
