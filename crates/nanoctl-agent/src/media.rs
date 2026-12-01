@@ -1403,6 +1403,52 @@ struct I420Frame {
     bytes: Vec<u8>,
 }
 
+const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+const I420_MAX_CONVERT_THREADS: usize = 4;
+
+fn convert_i420_band(
+    pixels_in: &[u8],
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    band_height: usize,
+    format: PixelFormat,
+) -> Result<()> {
+    let chroma_stride = width / 2;
+    let mut planar = yuv::YuvPlanarImageMut {
+        y_plane: yuv::BufferStoreMut::Borrowed(y),
+        y_stride: width as u32,
+        u_plane: yuv::BufferStoreMut::Borrowed(u),
+        u_stride: chroma_stride as u32,
+        v_plane: yuv::BufferStoreMut::Borrowed(v),
+        v_stride: chroma_stride as u32,
+        width: width as u32,
+        height: band_height as u32,
+    };
+    let stride = (width * 4) as u32;
+    let result = match format {
+        PixelFormat::Rgba => yuv::rgba_to_yuv420(
+            &mut planar,
+            pixels_in,
+            stride,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+        PixelFormat::Bgra => yuv::bgra_to_yuv420(
+            &mut planar,
+            pixels_in,
+            stride,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+    };
+    result.map_err(|error| anyhow!("pixel input to I420 conversion failed: {error}"))?;
+    Ok(())
+}
+
 impl I420Frame {
     fn new(width: usize, height: usize) -> Result<Self> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -1427,7 +1473,69 @@ impl I420Frame {
     }
 
     fn read_pixels(&mut self, pixels_in: &[u8], format: PixelFormat) -> Result<()> {
-        self.read_pixels_rect(pixels_in, format, 0, 0, self.width, self.height)
+        let pixels = self.width * self.height;
+        if Some(pixels_in.len()) != pixels.checked_mul(4) {
+            bail!("pixel buffer does not match I420 dimensions");
+        }
+        let threads = if pixels >= I420_PARALLEL_PIXEL_THRESHOLD && self.height >= 64 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(I420_MAX_CONVERT_THREADS))
+        } else {
+            1
+        };
+        if threads <= 1 {
+            return self.read_pixels_rect(pixels_in, format, 0, 0, self.width, self.height);
+        }
+
+        // Split along even-row boundaries (2-row chroma pairs) so every band is
+        // bit-identical to single-threaded SIMD conversion.
+        let width = self.width;
+        let chroma_stride = width / 2;
+        let row_pairs = self.height / 2;
+        let pairs_per_band = row_pairs.div_ceil(threads);
+        let (y, uv) = self.bytes.split_at_mut(pixels);
+        let (u, v) = uv.split_at_mut(pixels / 4);
+        let mut bands = pixels_in
+            .chunks(pairs_per_band * 2 * width * 4)
+            .zip(y.chunks_mut(pairs_per_band * 2 * width))
+            .zip(u.chunks_mut(pairs_per_band * chroma_stride))
+            .zip(v.chunks_mut(pairs_per_band * chroma_stride));
+        let Some((((first_in, first_y), first_u), first_v)) = bands.next() else {
+            return Ok(());
+        };
+        let first_height = first_y.len() / width;
+
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads - 1);
+            for (((band_in, band_y), band_u), band_v) in bands {
+                let band_height = band_y.len() / width;
+                handles.push(scope.spawn(move || {
+                    convert_i420_band(band_in, band_y, band_u, band_v, width, band_height, format)
+                }));
+            }
+            let mut out = Vec::with_capacity(threads);
+            out.push(convert_i420_band(
+                first_in,
+                first_y,
+                first_u,
+                first_v,
+                width,
+                first_height,
+                format,
+            ));
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("I420 worker panicked"))),
+                );
+            }
+            out
+        });
+        for res in results {
+            res?;
+        }
+        Ok(())
     }
 
     /// Converts one even-aligned rectangle while preserving the rest of the
@@ -1462,8 +1570,14 @@ impl I420Frame {
         // the final row to exist in the slice, even though it converts only
         // `right - left` pixels. For a rectangle ending at the bottom edge
         // that padding is outside the frame unless the slice starts at the
-        // left edge. Widening the rectangle leftward is exact: converting
-        // unchanged extra pixels produces the same I420 bytes.
+        // left edge. Convert the preceding rows at their original width so
+        // tall damage strips only widen for their final two rows.
+        let top = if bottom == self.height && left != 0 && bottom - top > 2 {
+            self.read_pixels_rect(pixels_in, format, left, top, right, bottom - 2)?;
+            bottom - 2
+        } else {
+            top
+        };
         let left = if bottom == self.height { 0 } else { left };
         let (y, uv) = self.bytes.split_at_mut(pixels);
         let (u, v) = uv.split_at_mut(pixels / 4);
@@ -5065,6 +5179,150 @@ mod tests {
                 *v = (((112 * r - 18 * b - 94 * g + ROUND as i16) >> 8) + 128) as u8;
             }
         }
+    }
+
+    #[test]
+    fn i420_parallel_bands_and_tall_bottom_strip_are_bit_exact() {
+        for (width, height) in [(1_280_usize, 720_usize), (1_920, 1_080), (2_560, 1_440)] {
+            let mut state = 0x2545_f491_u32;
+            let input: Vec<u8> = (0..width * height * 4)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                let mut single = super::I420Frame::new(width, height).unwrap();
+                single
+                    .read_pixels_rect(&input, format, 0, 0, width, height)
+                    .unwrap();
+                let mut parallel = super::I420Frame::new(width, height).unwrap();
+                parallel.read_pixels(&input, format).unwrap();
+                assert_eq!(parallel.bytes, single.bytes, "{width}x{height} {format:?}");
+            }
+        }
+        // Tall bottom-edge scrolling strip must match full-frame conversion bit-for-bit.
+        let (width, height) = (1_920_usize, 1_080_usize);
+        let mut state = 0x9e37_79b9_u32;
+        let before: Vec<u8> = (0..width * height * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut after = before.clone();
+        for y in 0..height {
+            for x in 1760..1920 {
+                let off = (y * width + x) * 4;
+                after[off] = after[off].wrapping_add(73);
+                after[off + 1] = after[off + 1].wrapping_add(29);
+                after[off + 2] = after[off + 2].wrapping_add(11);
+            }
+        }
+        let mut sparse = super::I420Frame::new(width, height).unwrap();
+        sparse.read_pixels(&before, PixelFormat::Bgra).unwrap();
+        sparse
+            .read_pixels_rect(&after, PixelFormat::Bgra, 1760, 0, 1920, height)
+            .unwrap();
+        let mut full = super::I420Frame::new(width, height).unwrap();
+        full.read_pixels(&after, PixelFormat::Bgra).unwrap();
+        assert_eq!(sparse.bytes, full.bytes);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_i420_realistic -- --ignored --nocapture"]
+    fn benchmark_i420_realistic() {
+        for (label, width, height) in [
+            ("1080p", 1_920_usize, 1_080_usize),
+            ("1440p", 2_560_usize, 1_440_usize),
+            ("4K   ", 3_840_usize, 2_160_usize),
+        ] {
+            let mut state = 0x2545_f491_u32;
+            let input: Vec<u8> = (0..width * height * 4)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            let mut single = super::I420Frame::new(width, height).unwrap();
+            let mut parallel = super::I420Frame::new(width, height).unwrap();
+            for _ in 0..5 {
+                single
+                    .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+                    .unwrap();
+                parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
+            }
+            assert_eq!(parallel.bytes, single.bytes);
+            let iters = 40;
+            let mut single_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = Instant::now();
+                single
+                    .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+                    .unwrap();
+                std::hint::black_box(&single.bytes);
+                single_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+            }
+            let mut par_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = Instant::now();
+                parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
+                std::hint::black_box(&parallel.bytes);
+                par_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+            }
+            single_ms.sort_by(|a, b| a.total_cmp(b));
+            par_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "{label} BGRA->I420 | single-SIMD P50={:.3}ms P95={:.3}ms | band-parallel SIMD P50={:.3}ms P95={:.3}ms ({:.2}x)",
+                single_ms[iters / 2],
+                single_ms[(iters * 95) / 100],
+                par_ms[iters / 2],
+                par_ms[(iters * 95) / 100],
+                single_ms[iters / 2] / par_ms[iters / 2],
+            );
+        }
+        // Tall bottom-edge right-hand scrolling column (160x1080) on 1080p:
+        let (width, height) = (1_920_usize, 1_080_usize);
+        let input = vec![128_u8; width * height * 4];
+        let mut frame = super::I420Frame::new(width, height).unwrap();
+        for _ in 0..5 {
+            frame
+                .read_pixels_rect(&input, PixelFormat::Bgra, 1760, 0, 1920, height)
+                .unwrap();
+        }
+        let iters = 60;
+        let mut strip_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            frame
+                .read_pixels_rect(&input, PixelFormat::Bgra, 1760, 0, 1920, height)
+                .unwrap();
+            std::hint::black_box(&frame.bytes);
+            strip_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let mut wide_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            frame
+                .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, 1920, height)
+                .unwrap();
+            std::hint::black_box(&frame.bytes);
+            wide_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+        }
+        strip_ms.sort_by(|a, b| a.total_cmp(b));
+        wide_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "1080p right-edge 160x1080 strip | old full-width P50={:.3}ms | split-bottom P50={:.3}ms ({:.2}x)",
+            wide_ms[iters / 2],
+            strip_ms[iters / 2],
+            wide_ms[iters / 2] / strip_ms[iters / 2],
+        );
     }
 
     #[test]
