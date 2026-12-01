@@ -188,69 +188,6 @@ impl RgbaImage {
     }
 }
 
-/// Bilinear RGBA8 resizer used on non-Windows platforms when downscaling frames.
-#[cfg(not(target_os = "windows"))]
-pub fn resize_bilinear(source: &RgbaFrame<'_>, target_width: u32, target_height: u32) -> RgbaImage {
-    let sw = source.width() as usize;
-    let sh = source.height() as usize;
-    let tw = target_width as usize;
-    let th = target_height as usize;
-    let src = source.as_raw();
-    let mut out = vec![0u8; tw * th * 4];
-    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
-        return RgbaImage {
-            width: target_width,
-            height: target_height,
-            raw: out,
-        };
-    }
-
-    let x_scale = sw as f32 / tw as f32;
-    let y_scale = sh as f32 / th as f32;
-    let x_samples: Vec<(usize, usize, f32)> = (0..tw)
-        .map(|tx| {
-            let sx = ((tx as f32 + 0.5) * x_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            (x0, x1, sx - x0 as f32)
-        })
-        .collect();
-
-    for ty in 0..th {
-        let sy = ((ty as f32 + 0.5) * y_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy - y0 as f32;
-        let row0 = y0 * sw * 4;
-        let row1 = y1 * sw * 4;
-        let dst_row = ty * tw * 4;
-        for (tx, &(x0, x1, fx)) in x_samples.iter().enumerate() {
-            let i00 = row0 + x0 * 4;
-            let i10 = row0 + x1 * 4;
-            let i01 = row1 + x0 * 4;
-            let i11 = row1 + x1 * 4;
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w10 = fx * (1.0 - fy);
-            let w01 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
-            let dst = dst_row + tx * 4;
-            for c in 0..4 {
-                let v = src[i00 + c] as f32 * w00
-                    + src[i10 + c] as f32 * w10
-                    + src[i01 + c] as f32 * w01
-                    + src[i11 + c] as f32 * w11;
-                out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    RgbaImage {
-        width: target_width,
-        height: target_height,
-        raw: out,
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[derive(Clone, Debug)]
 pub struct Monitor {
