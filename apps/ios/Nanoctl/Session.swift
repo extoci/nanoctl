@@ -803,12 +803,12 @@ final class Session {
         }
         guard statsTask == nil else { return }
         if maxFps != nil || maxBitrateKbps != nil { _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps) }
-        statsTask = nil
+        current.dcStatsAt = ProcessInfo.processInfo.systemUptime
         statsTask = Task { [weak self, weak current] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, let current, self.connection === current else { return }
-                await self.collectStats(current)
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self, let current, self.connection === current else { return }
+                self.collectStats(current)
             }
         }
     }
@@ -821,24 +821,23 @@ final class Session {
     }
 
     /// Reports real UDP reception to the host without changing the codec for loss.
-    private func collectStats(_ current: Connection) async {
+    private func collectStats(_ current: Connection) {
         guard connection === current, let receiver = current.dcVideo, let udp = current.udp else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - current.dcStatsAt
+        // Keep the frame loss and decoder watchdog windows at one second.
+        guard elapsed >= 1 else {
+            udp.sendRttReport()
+            return
+        }
         let status = receiver.statusSnapshot()
         recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
         let (loss, transit, frames, lost) = receiver.takeLinkStats()
         udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
-        let now = Date()
-        var bitrateKbps: Int?
-        var fps: Int?
-        if let before = current.dcStatsAt {
-            let elapsed = now.timeIntervalSince(before)
-            if elapsed > 0 {
-                bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
-                fps = Int((Double(frames) / elapsed).rounded())
-            }
-        }
+        let bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
+        let fps = Int((Double(frames) / elapsed).rounded())
         current.dcStatsAt = now
         current.dcStatsBytes = wire.bytes
         var diagnostics = StreamDiagnostics(transport: "UDP", codec: status.codec?.rawValue ?? codec,
@@ -859,16 +858,17 @@ final class Session {
         current.lastVideoMessages = wire.msgs
         current.lastVideoFed = wire.fed
         current.lastVideoDecoded = status.decoded
-        current.videoSilentSeconds = messagesDelta == 0 ? current.videoSilentSeconds + 1 : 0
-        current.decoderStallSeconds = decodedDelta == 0 && (fedDelta > 0 || messagesDelta > 20)
-            ? current.decoderStallSeconds + 1 : 0
-        if current.videoSilentSeconds >= 8 {
+        current.videoSilentSeconds = messagesDelta == 0 ? current.videoSilentSeconds + elapsed : 0
+        let receivingVideo = fedDelta > 0 || Double(messagesDelta) > 20 * elapsed
+        current.decoderStallSeconds = decodedDelta == 0 && receivingVideo
+            ? current.decoderStallSeconds + elapsed : 0
+        if current.videoSilentSeconds >= 8.0 {
             recoverUdpVideo(current, event: .mediaStalled)
         } else if udpRecovery.awaitingDecoderRecovery {
             recoverUdpVideo(current, event: .decoderFault)
-        } else if current.decoderStallSeconds >= 8
+        } else if current.decoderStallSeconds >= 8.0
             || (status.decoded == 0 && current.udpMediaStartedAt.map {
-                ProcessInfo.processInfo.systemUptime - $0 >= 8
+                now - $0 >= 8
             } == true) {
             recoverUdpVideo(current, event: .mediaStalled)
         }
@@ -899,10 +899,10 @@ private final class Connection {
     var lastVideoMessages = 0
     var lastVideoFed = 0
     var lastVideoDecoded = 0
-    var dcStatsAt: Date?
+    var dcStatsAt = ProcessInfo.processInfo.systemUptime
     var dcStatsBytes = 0
-    var videoSilentSeconds = 0
-    var decoderStallSeconds = 0
+    var videoSilentSeconds: TimeInterval = 0
+    var decoderStallSeconds: TimeInterval = 0
     var lastProgress = Date()
     init(socket: URLSessionWebSocketTask) { self.socket = socket }
 }
