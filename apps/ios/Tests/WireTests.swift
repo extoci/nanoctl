@@ -1,26 +1,25 @@
 import AVFoundation
 import CoreVideo
 import Foundation
-import WebRTC
 import XCTest
 @testable import Nanoctl
 
 final class WireTests: XCTestCase {
     func testMailboxOnlyReturnsTheMostRecentFrame() throws {
-        let mailbox = FrameMailbox()
+        let mailbox = PixelMailbox()
         let previous = try XCTUnwrap(mailbox.latest(after: -1)).number
         var created: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(kCFAllocatorDefault, 2, 2, kCVPixelFormatType_32BGRA,
                                            nil, &created), kCVReturnSuccess)
-        let buffer = RTCCVPixelBuffer(pixelBuffer: try XCTUnwrap(created))
-        mailbox.renderFrame(RTCVideoFrame(buffer: buffer, rotation: ._0, timeStampNs: 1))
-        mailbox.renderFrame(RTCVideoFrame(buffer: buffer, rotation: ._0, timeStampNs: 2))
+        let buffer = try XCTUnwrap(created)
+        mailbox.put(buffer)
+        mailbox.put(buffer)
         let latest = try XCTUnwrap(mailbox.latest(after: previous))
-        XCTAssertEqual(latest.frame?.timeStampNs, 2)
+        XCTAssertEqual(latest.number, previous + 2)
+        XCTAssertTrue(latest.buffer === buffer)
         XCTAssertNil(mailbox.latest(after: latest.number))
-        mailbox.renderFrame(nil)
-        let cleared = try XCTUnwrap(mailbox.latest(after: latest.number))
-        XCTAssertNil(cleared.frame)
+        mailbox.put(nil)
+        XCTAssertNil(try XCTUnwrap(mailbox.latest(after: latest.number)).buffer)
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -88,38 +87,7 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(endpoint.socket.absoluteString, "ws://[::1]:7777/v1/connect")
     }
 
-    func testTailnetCandidateFilterKeepsOnlyCgnatIPv4() {
-        XCTAssertTrue(HostEndpoint.isTailnetIPv4Candidate(
-            "candidate:842163049 1 udp 1677729535 100.102.202.1 62641 typ host generation 0 ufrag abcd network-id 1"
-        ))
-        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
-            "candidate:842163049 1 udp 1677729535 fd7a:115c:a1e0::6139:ca02 62641 typ host generation 0 ufrag abcd network-id 1"
-        ))
-        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
-            "candidate:842163049 1 udp 1677729535 192.168.1.20 62641 typ host generation 0 ufrag abcd network-id 1"
-        ))
-        XCTAssertFalse(HostEndpoint.isTailnetIPv4Candidate(
-            "candidate:842163049 1 udp 1677729535 host.local 62641 typ host generation 0 ufrag abcd network-id 1"
-        ))
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 100.102.202.1 62641 typ host"
-        ), "tailnet-v4")
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 fd7a:115c:a1e0::6139:ca02 62641 typ host"
-        ), "tailnet-v6")
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 192.168.1.20 62641 typ host"
-        ), "v4")
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 fe80::1 62641 typ host"
-        ), "v6")
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 127.0.0.1 62641 typ host"
-        ), "loopback")
-        XCTAssertEqual(HostEndpoint.candidateAddressClass(
-            "candidate:1 1 udp 1 host.local 62641 typ host"
-        ), "mdns")
-    }
+
 
     func testNativeOpusDecoderAcceptsRawTwentyMillisecondPackets() throws {
         let decoder = try XCTUnwrap(OpusPacketDecoder())
@@ -168,15 +136,7 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try HostEndpoint("http://100.100.100.100:7337", allowSimulatorLoopback: true))
     }
 
-    func testSignalVersionAndEpochIsolation() {
-        let signal = SignalEnvelope(version: 2, sessionId: "s", controllerEpoch: "c", hostEpoch: "h",
-                                    generation: 0, sequence: 0, sender: "host", sentAt: 1,
-                                    payload: SignalPayload(type: "ice-complete"))
-        XCTAssertTrue(signal.belongs(to: "s", controller: "c", generation: 0))
-        XCTAssertFalse(signal.belongs(to: "new", controller: "c", generation: 0))
-        XCTAssertFalse(signal.belongs(to: "s", controller: "new", generation: 0))
-        XCTAssertFalse(signal.belongs(to: "s", controller: "c", generation: 1))
-    }
+
 
     func testGamepadUsesHostCompatibleRangesAndOptionalExtension() throws {
         XCTAssertEqual(GamepadMessage.axis(-1), -32768)

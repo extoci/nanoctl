@@ -14,7 +14,8 @@ struct UdpVideoRecovery {
     enum Action: Equatable {
         case keepStreaming
         case retryUdp([String])
-        case useRtp
+        case stop
+        case reconnect
     }
 
     private(set) var failedCodecs: Set<String> = []
@@ -67,12 +68,12 @@ struct UdpVideoRecovery {
             // codec once, then use the other transport if it still has no video.
             healthySince = nil
             lastDecodedAt = nil
-            return restartedCodecs.insert(codec).inserted ? .retryUdp([codec]) : .useRtp
+            return restartedCodecs.insert(codec).inserted ? .retryUdp([codec]) : .stop
         case .transportFailed:
-            return .useRtp
+            return .reconnect
         }
         failedCodecs.insert(codec)
         let remaining = candidates.filter { !failedCodecs.contains($0) }
-        return remaining.isEmpty ? .useRtp : .retryUdp(remaining)
+        return remaining.isEmpty ? .stop : .retryUdp(remaining)
     }
 }

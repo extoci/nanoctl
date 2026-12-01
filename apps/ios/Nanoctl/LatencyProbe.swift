@@ -1,7 +1,6 @@
 #if DEBUG && targetEnvironment(simulator)
 import CoreVideo
 import QuartzCore
-import WebRTC
 
 final class DecoderTimings {
     struct Sample: Encodable {
@@ -29,43 +28,6 @@ final class DecoderTimings {
     }
 
     func timing(for rtp: UInt32) -> Sample? { lock.withLock { samples[rtp] } }
-}
-
-final class TimedDecoderFactory: NSObject, RTCVideoDecoderFactory {
-    private let factory = NanoctlDecoderFactory()
-
-    func supportedCodecs() -> [RTCVideoCodecInfo] { factory.supportedCodecs() }
-
-    func createDecoder(_ info: RTCVideoCodecInfo) -> RTCVideoDecoder? {
-        factory.createDecoder(info).map(TimedDecoder.init)
-    }
-}
-
-private final class TimedDecoder: NSObject, RTCVideoDecoder {
-    private let decoder: RTCVideoDecoder
-
-    init(_ decoder: RTCVideoDecoder) { self.decoder = decoder }
-
-    func setCallback(_ callback: @escaping RTCVideoDecoderCallback) {
-        decoder.setCallback { frame in
-            DecoderTimings.shared.end(UInt32(bitPattern: frame.timeStamp))
-            callback(frame)
-        }
-    }
-
-    func startDecode(withNumberOfCores numberOfCores: Int32) -> Int {
-        decoder.startDecode(withNumberOfCores: numberOfCores)
-    }
-
-    func release() -> Int { decoder.release() }
-
-    func implementationName() -> String { decoder.implementationName() }
-
-    func decode(_ image: RTCEncodedImage, missingFrames: Bool, codecSpecificInfo info: RTCCodecSpecificInfo?,
-                renderTimeMs: Int64) -> Int {
-        DecoderTimings.shared.start(image.timeStamp)
-        return decoder.decode(image, missingFrames: missingFrames, codecSpecificInfo: info, renderTimeMs: renderTimeMs)
-    }
 }
 
 struct FrameMarker {

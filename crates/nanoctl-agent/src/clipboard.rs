@@ -16,7 +16,7 @@ pub fn backend() -> Option<Backend> {
 }
 
 pub fn parse(bytes: &[u8]) -> Option<String> {
-    if bytes.len() >= crate::rtc::MAX_CONTROL_MESSAGE_BYTES {
+    if bytes.len() >= crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
@@ -26,7 +26,7 @@ pub fn parse(bytes: &[u8]) -> Option<String> {
 
 pub fn encode(text: &str) -> Option<String> {
     let message = serde_json::json!({"type":"clipboard", "text":text}).to_string();
-    (message.len() < crate::rtc::MAX_CONTROL_MESSAGE_BYTES).then_some(message)
+    (message.len() < crate::session_input::MAX_CONTROL_MESSAGE_BYTES).then_some(message)
 }
 
 #[derive(Default)]

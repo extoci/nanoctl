@@ -9,14 +9,8 @@ use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::{RwLock, watch};
 
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 use crate::codec::VideoCodec;
-#[cfg(feature = "media")]
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-#[cfg(feature = "media")]
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-#[cfg(feature = "media")]
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 /// Wire protocol version encoded in the top 2 bits of byte 0.
 pub const UDP_PROTO_VERSION: u8 = 1;
@@ -323,7 +317,7 @@ pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> Result<IpAddr> 
         .context("no Tailscale IPv4 address is available for UDP")
 }
 
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 pub fn negotiate_codec(requested: &[String]) -> Result<VideoCodec> {
     let host_codecs = crate::codec::host_codecs();
     let parsed: Vec<VideoCodec> = requested
@@ -358,7 +352,7 @@ pub fn negotiate_codec(requested: &[String]) -> Result<VideoCodec> {
     anyhow::bail!("no mutually supported UDP video codec")
 }
 
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 pub struct UdpHostSession {
     port: u16,
     token: u64,
@@ -368,9 +362,7 @@ pub struct UdpHostSession {
     started_at: Instant,
     shutdown: watch::Sender<bool>,
     #[cfg(feature = "media")]
-    video_track: Arc<TrackLocalStaticSample>,
-    #[cfg(feature = "media")]
-    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    video_stream: Arc<VideoStream>,
     #[cfg(feature = "media")]
     keyframe_requests: watch::Sender<u64>,
     link_feedback: watch::Sender<Option<crate::adaptive::LinkSample>>,
@@ -382,7 +374,7 @@ pub struct UdpHostSession {
     #[cfg(feature = "media")]
     display_selection_feedback: watch::Sender<String>,
     #[cfg(feature = "media")]
-    connection_state: watch::Sender<RTCPeerConnectionState>,
+    connection_state: watch::Sender<ConnectionState>,
     #[cfg(feature = "media")]
     input: Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
     #[cfg(feature = "media")]
@@ -392,7 +384,7 @@ pub struct UdpHostSession {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 impl UdpHostSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -426,35 +418,16 @@ impl UdpHostSession {
         #[cfg(feature = "media")]
         let (display_selection_feedback, _) = watch::channel(String::new());
         #[cfg(feature = "media")]
-        let (connection_state, _) = watch::channel(RTCPeerConnectionState::Connecting);
+        let (connection_state, _) = watch::channel(ConnectionState::Connecting);
         #[cfg(feature = "media")]
         let (audio_enabled, _) = watch::channel(client_wants_audio);
 
         #[cfg(feature = "media")]
-        let video_track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: match codec {
-                    VideoCodec::H264 => webrtc::api::media_engine::MIME_TYPE_H264,
-                    VideoCodec::Hevc => webrtc::api::media_engine::MIME_TYPE_HEVC,
-                    VideoCodec::Av1 => webrtc::api::media_engine::MIME_TYPE_AV1,
-                }
-                .to_owned(),
-                ..Default::default()
-            },
-            "udp-video".into(),
-            "nanoctl".into(),
-        ));
-
-        #[cfg(feature = "media")]
-        let video_data_channel = Arc::new(crate::rtc::DataChannelVideo {
-            channel: std::sync::Mutex::new(None),
-            idr_channel: std::sync::Mutex::new(None),
+        let video_stream = Arc::new(VideoStream {
             udp_sink: Some(udp_sink.clone()),
             keyframe_requests: AtomicU64::new(0),
             needs_keyframe: AtomicBool::new(true),
-            replay: crate::rtc::video_replay(),
         });
-
         #[cfg(feature = "media")]
         let input = if allow_remote_input {
             match crate::input::InputController::new() {
@@ -475,7 +448,7 @@ impl UdpHostSession {
         let revoked = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "media")]
         let input_queue = input.as_ref().map(|input| {
-            let (queue, workers) = crate::rtc::SessionInput::start(
+            let (queue, workers) = crate::session_input::SessionInput::start(
                 input.clone(),
                 display_selection.clone(),
                 display_selection_feedback.subscribe(),
@@ -611,7 +584,7 @@ impl UdpHostSession {
             #[cfg(feature = "media")]
             let keyframe_requests = keyframe_requests.clone();
             #[cfg(feature = "media")]
-            let video_data_channel = video_data_channel.clone();
+            let video_stream = video_stream.clone();
             #[cfg(feature = "media")]
             let controls = controls.clone();
 
@@ -645,8 +618,11 @@ impl UdpHostSession {
                         let mut guard = peer_addr.write().await;
                         if *guard != Some(from) {
                             tracing::info!(
-                                peer_class =
-                                    crate::rtc::classify_candidate_address(&from.ip().to_string()),
+                                peer_class = if from.ip().is_loopback() {
+                                    "loopback"
+                                } else {
+                                    "tailnet"
+                                },
                                 "UDP peer endpoint locked"
                             );
                             *guard = Some(from);
@@ -661,12 +637,9 @@ impl UdpHostSession {
                                 udp_sink.mark_connected();
                                 #[cfg(feature = "media")]
                                 {
-                                    connection_state
-                                        .send_replace(RTCPeerConnectionState::Connected);
-                                    video_data_channel
-                                        .needs_keyframe
-                                        .store(true, Ordering::Release);
-                                    video_data_channel
+                                    connection_state.send_replace(ConnectionState::Connected);
+                                    video_stream.needs_keyframe.store(true, Ordering::Release);
+                                    video_stream
                                         .keyframe_requests
                                         .fetch_add(1, Ordering::AcqRel);
                                     keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
@@ -681,10 +654,8 @@ impl UdpHostSession {
                         PacketKind::KeyframeReq => {
                             #[cfg(feature = "media")]
                             {
-                                video_data_channel
-                                    .needs_keyframe
-                                    .store(true, Ordering::Release);
-                                video_data_channel
+                                video_stream.needs_keyframe.store(true, Ordering::Release);
+                                video_stream
                                     .keyframe_requests
                                     .fetch_add(1, Ordering::AcqRel);
                                 keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
@@ -742,9 +713,7 @@ impl UdpHostSession {
             started_at,
             shutdown,
             #[cfg(feature = "media")]
-            video_track,
-            #[cfg(feature = "media")]
-            video_data_channel,
+            video_stream,
             #[cfg(feature = "media")]
             keyframe_requests,
             link_feedback,
@@ -809,13 +778,8 @@ impl UdpHostSession {
     }
 
     #[cfg(feature = "media")]
-    pub fn video_track(&self) -> Arc<TrackLocalStaticSample> {
-        self.video_track.clone()
-    }
-
-    #[cfg(feature = "media")]
-    pub fn video_data_channel(&self) -> Arc<crate::rtc::DataChannelVideo> {
-        self.video_data_channel.clone()
+    pub fn video_stream(&self) -> Arc<VideoStream> {
+        self.video_stream.clone()
     }
 
     #[cfg(feature = "media")]
@@ -849,7 +813,7 @@ impl UdpHostSession {
     }
 
     #[cfg(feature = "media")]
-    pub fn connection_state(&self) -> watch::Receiver<RTCPeerConnectionState> {
+    pub fn connection_state(&self) -> watch::Receiver<ConnectionState> {
         self.connection_state.subscribe()
     }
 
@@ -867,8 +831,7 @@ impl UdpHostSession {
         let _ = self.shutdown.send(true);
         #[cfg(feature = "media")]
         {
-            self.connection_state
-                .send_replace(RTCPeerConnectionState::Closed);
+            self.connection_state.send_replace(ConnectionState::Closed);
             self.revoke_input();
         }
         for task in self.tasks.drain(..) {
@@ -878,7 +841,7 @@ impl UdpHostSession {
     }
 }
 
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 impl Drop for UdpHostSession {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
@@ -893,7 +856,7 @@ impl Drop for UdpHostSession {
 #[cfg(feature = "media")]
 #[derive(Clone)]
 struct UdpControls {
-    input: Option<crate::rtc::SessionInput>,
+    input: Option<crate::session_input::SessionInput>,
     clipboard: Option<crate::clipboard::Backend>,
     viewer_limits: watch::Sender<crate::adaptive::ViewerLimits>,
     display_selection: watch::Sender<String>,
@@ -908,7 +871,7 @@ impl UdpControls {
             return;
         }
         if reliable {
-            if let Some(enabled) = crate::rtc::parse_audio_enabled(bytes) {
+            if let Some(enabled) = crate::session_input::parse_audio_enabled(bytes) {
                 self.audio_enabled.send_replace(enabled);
                 return;
             }
@@ -941,7 +904,7 @@ impl UdpControls {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn repairs_a_lost_udp_video_fragment_without_replacing_the_session() {
         let session = UdpHostSession::start(
@@ -1091,14 +1054,14 @@ mod tests {
     fn refuses_wildcard_bind_and_unsupported_codec() {
         assert!(select_bind_ip(&[], false).is_err());
         assert!(select_bind_ip(&["192.168.1.1".parse().unwrap()], false).is_err());
-        #[cfg(feature = "rtc")]
+        #[cfg(feature = "udp")]
         {
             assert!(negotiate_codec(&[]).is_err());
             assert!(negotiate_codec(&["vp9".into()]).is_err());
         }
     }
 
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn udp_reports_cut_congested_video_and_probe_back_to_the_ceiling() {
         let session = UdpHostSession::start(
@@ -1180,7 +1143,7 @@ mod tests {
         assert_eq!(parse_link_stats(&buf[..9]), None);
     }
 
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     #[tokio::test]
     async fn udp_host_session_completes_hello_and_ping_over_loopback() {
         let session = UdpHostSession::start(
@@ -1224,4 +1187,19 @@ mod tests {
 
         session.close().await;
     }
+}
+
+#[cfg(feature = "media")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionState {
+    Connecting,
+    Connected,
+    Closed,
+}
+
+#[cfg(feature = "media")]
+pub(crate) struct VideoStream {
+    pub udp_sink: Option<Arc<UdpVideoSink>>,
+    pub keyframe_requests: AtomicU64,
+    pub needs_keyframe: AtomicBool,
 }

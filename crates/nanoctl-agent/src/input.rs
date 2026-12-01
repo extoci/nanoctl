@@ -594,7 +594,7 @@ impl InputController {
     }
 
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
-        if bytes.len() > crate::rtc::MAX_CONTROL_MESSAGE_BYTES {
+        if bytes.len() > crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
             anyhow::bail!("control message exceeds maximum size");
         }
         let message: ControlMessage = if is_binary_input_message(bytes) {
@@ -1213,7 +1213,7 @@ mod tests {
         assert!(!repeatable_key(Key::Shift));
         assert!(!repeatable_key(Key::Control));
     }
-    use crate::rtc::MAX_CONTROL_MESSAGE_BYTES;
+    use crate::session_input::MAX_CONTROL_MESSAGE_BYTES;
     use proptest::prelude::*;
 
     #[test]

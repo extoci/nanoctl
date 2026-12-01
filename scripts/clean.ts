@@ -1,7 +1,6 @@
 import { rm } from "node:fs/promises";
 
 const generatedPaths = [
-  "apps/viewer/dist",
   "packages/protocol/dist",
   "target",
   "coverage",

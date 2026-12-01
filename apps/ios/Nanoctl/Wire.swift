@@ -188,38 +188,10 @@ struct HostInfo: Decodable {
     var audioAvailable: Bool { capabilities.systemAudio == true || capabilities.audioOutputs != nil }
 }
 
-struct SignalPayload: Codable {
-    let type: String
-    var sdp: String? = nil
-    var candidate: String? = nil
-    var sdpMid: String? = nil
-    var sdpMLineIndex: Int32? = nil
-    var reason: String? = nil
-}
-
-struct SignalEnvelope: Codable {
-    static let wireVersion = 2
-    let version: Int
-    let sessionId: String
-    let controllerEpoch: String
-    let hostEpoch: String
-    let generation: Int
-    let sequence: Int
-    let sender: String
-    let sentAt: Int64
-    let payload: SignalPayload
-
-    func belongs(to session: String, controller: String, generation: Int) -> Bool {
-        version == Self.wireVersion && sender == "host" && !hostEpoch.isEmpty &&
-        sessionId == session && controllerEpoch == controller && self.generation == generation
-    }
-}
-
 struct ServerMessage: Decodable {
     let type: String
     let sessionId: String?
     let host: HostInfo?
-    let envelope: SignalEnvelope?
     let reason: String?
     let outputs: [AudioOutput]?
     let selectedId: String?
@@ -232,11 +204,6 @@ struct ServerMessage: Decodable {
     let address: String?
     let base64: String?
     let text: String?
-}
-
-struct ClientSignal: Encodable {
-    let type = "signal"
-    let envelope: SignalEnvelope
 }
 
 enum GamepadControllerKind: String, Equatable {

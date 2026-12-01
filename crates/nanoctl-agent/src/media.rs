@@ -1,6 +1,6 @@
 //! Cross-platform capture and baseline H.264 encoding.
 //!
-//! Platform release builds enable the `media` feature. The queue between this producer and WebRTC
+//! Platform release builds enable the `media` feature. The queue between this producer and UDP
 //! is deliberately capacity one: a remote desktop should drop an obsolete frame under load rather
 //! than preserve it and grow latency.
 
@@ -26,9 +26,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
-use webrtc::media::Sample;
-use webrtc::rtp::extension::{HeaderExtension, playout_delay_extension::PlayoutDelayExtension};
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 #[cfg(target_os = "linux")]
 #[path = "linux_damage.rs"]
@@ -64,230 +61,15 @@ const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(20);
 
-// SCTP caps a message at ~64KiB, so large access units are chunked. The compact
-// wire header is [u32 seq][u8 flags]; fragmented messages add u16 part/parts
-// and timestamped messages add u64 sent_ms. Most delta frames therefore cost
-// five header bytes instead of the original seventeen.
-const VIDEO_DC_CHUNK: usize = 1200;
-// Lossy deltas benefit from MTU-sized application messages, but reliable IDR
-// traffic does not: splitting a keyframe into dozens of chunks can keep it
-// incomplete longer than the viewer's bounded partial-frame window even on a
-// healthy link. Keep keyframe application messages large enough to reassemble
-// quickly; SCTP still fragments them on the wire as needed.
-const VIDEO_DC_KEYFRAME_CHUNK: usize = 24 * 1024;
+// Video packets carry a compact sequence/flags header and optional fragment indices.
 const VIDEO_FLAG_KEYFRAME: u8 = 1;
 const VIDEO_FLAG_FRAGMENTED: u8 = 2;
 const VIDEO_FLAG_TIMESTAMP: u8 = 4;
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
-const MIN_RELIABLE_IDR_INFLIGHT: Duration = Duration::from_millis(500);
-const MAX_RELIABLE_IDR_INFLIGHT: Duration = Duration::from_secs(2);
 
-fn reliable_idr_inflight_window(target_kbps: u32, wire_bytes: u32) -> Duration {
-    if wire_bytes == 0 {
-        return Duration::from_millis(750);
-    }
-    // bytes * 8 / kbps is milliseconds. Add a small transport/encode margin;
-    // cap the estimate because congestion feedback should shrink the target
-    // rather than keep recovery waiting forever on an optimistic one.
-    let serialization_ms = u64::from(wire_bytes) * 8 / u64::from(target_kbps.max(1));
-    Duration::from_millis((serialization_ms + 150).clamp(
-        MIN_RELIABLE_IDR_INFLIGHT.as_millis() as u64,
-        MAX_RELIABLE_IDR_INFLIGHT.as_millis() as u64,
-    ))
-}
-
-fn direct_recovery_request_covered(
-    last_forced_idr: Option<Instant>,
-    now: Instant,
-    target_kbps: u32,
-    last_idr_wire_bytes: u32,
-    reliable_idr_present: bool,
-) -> bool {
-    reliable_idr_present
-        && last_forced_idr.is_some_and(|at| {
-            now.saturating_duration_since(at)
-                < reliable_idr_inflight_window(target_kbps, last_idr_wire_bytes)
-        })
-}
-
-fn note_direct_recovery_request(
-    forced_keyframe: &mut bool,
-    last_forced_idr: Option<Instant>,
-    reliable_idr_present: bool,
-    stats: &PipelineStats,
-) {
-    let now = Instant::now();
-    if direct_recovery_request_covered(
-        last_forced_idr,
-        now,
-        stats.target_kbps.load(Ordering::Relaxed),
-        stats.last_idr_wire_bytes.load(Ordering::Relaxed),
-        reliable_idr_present,
-    ) {
-        return;
-    }
-    *forced_keyframe = true;
-}
-
-/// Bounded-retransmit deltas expire after 160ms at the receiver. Keep the local
-/// SCTP queue well below that lifetime at the current target rate so frames are
-/// not discarded before they ever reach the wire. The floor keeps one or two
-/// low-bitrate frames admissible; the cap preserves the previous LAN behavior.
-fn video_delta_queue_budget(target_kbps: u32) -> usize {
-    // kbps * 1000/8 bytes/s * 0.064s == kbps * 8 bytes.
-    (target_kbps as usize * 8).clamp(4 * 1024, 64 * 1024)
-}
-
-/// Reliable keyframes must finish once started, but their local queue still
-/// needs a bounded shape: a 150KB recovery burst otherwise monopolizes the
-/// association long enough to expire every sibling delta. Keep roughly two
-/// delta budgets of reliable keyframe data in flight.
-fn video_keyframe_queue_budget(target_kbps: u32) -> usize {
-    video_delta_queue_budget(target_kbps)
-        .saturating_mul(2)
-        .clamp(16 * 1024, 96 * 1024)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoImpairmentPlan {
-    SendNow,
-    Drop,
-    Delay(Duration),
-}
-
-/// Deterministic test-only impairment applied at the real SCTP send boundary.
-/// Browser loopback otherwise has no packet loss, so bad-network regression
-/// tests use environment variables to drop, delay and reorder actual wire
-/// messages while keeping the encoder, SCTP transport and browser decoder real.
-struct VideoNetworkImpairment {
-    loss_ppm: u32,
-    reorder_ppm: u32,
-    jitter_ms: u64,
-    bytes_per_second: u64,
-    tokens: f64,
-    token_at: Instant,
-    random: u64,
-}
-
-impl VideoNetworkImpairment {
-    fn from_env() -> Option<Self> {
-        let parse = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        let loss_ppm = parse("NANOCTL_TEST_VIDEO_LOSS_PPM") as u32;
-        let reorder_ppm = parse("NANOCTL_TEST_VIDEO_REORDER_PPM") as u32;
-        let jitter_ms = parse("NANOCTL_TEST_VIDEO_JITTER_MS");
-        let bandwidth_kbps = parse("NANOCTL_TEST_VIDEO_BANDWIDTH_KBPS");
-        if loss_ppm == 0 && reorder_ppm == 0 && jitter_ms == 0 && bandwidth_kbps == 0 {
-            return None;
-        }
-        let bytes_per_second = bandwidth_kbps.saturating_mul(1000) / 8;
-        Some(Self {
-            loss_ppm,
-            reorder_ppm,
-            jitter_ms,
-            bytes_per_second,
-            tokens: bytes_per_second as f64 / 4.0,
-            token_at: Instant::now(),
-            random: 0x9e37_79b9_7f4a_7c15,
-        })
-    }
-
-    fn next_random(&mut self) -> u32 {
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 7;
-        self.random ^= self.random << 17;
-        (self.random >> 32) as u32
-    }
-
-    fn chance(&mut self, ppm: u32) -> bool {
-        ppm != 0 && self.next_random() % 1_000_000 < ppm
-    }
-
-    fn plan(&mut self, len: usize, reliable: bool) -> VideoImpairmentPlan {
-        let mut delay = Duration::ZERO;
-        if self.bytes_per_second != 0 {
-            let now = Instant::now();
-            let elapsed = now.saturating_duration_since(self.token_at).as_secs_f64();
-            self.token_at = now;
-            let capacity = self.bytes_per_second as f64 / 4.0;
-            self.tokens = (self.tokens + elapsed * self.bytes_per_second as f64).min(capacity);
-            let len = len as f64;
-            if self.tokens >= len {
-                self.tokens -= len;
-            } else if reliable {
-                let deficit = len - self.tokens;
-                self.tokens = 0.0;
-                delay += Duration::from_secs_f64(deficit / self.bytes_per_second as f64);
-            } else {
-                return VideoImpairmentPlan::Drop;
-            }
-        }
-        // Reliable SCTP retransmission hides ordinary packet loss, so message
-        // deletion is only applied to the bounded-retransmit delta lane. The
-        // reliable IDR lane still receives bandwidth delay and jitter.
-        if !reliable && self.chance(self.loss_ppm) {
-            return VideoImpairmentPlan::Drop;
-        }
-        if self.jitter_ms != 0 {
-            delay += Duration::from_millis(self.next_random() as u64 % (self.jitter_ms + 1));
-        }
-        if !reliable && self.chance(self.reorder_ppm) {
-            // A long tail is what exercises the reorder window. Ordinary
-            // jitter alone often preserves order on a single-core loopback.
-            delay += Duration::from_millis(40 + self.next_random() as u64 % 40);
-        }
-        if delay.is_zero() {
-            VideoImpairmentPlan::SendNow
-        } else {
-            VideoImpairmentPlan::Delay(delay)
-        }
-    }
-}
-
-fn spawn_delayed_video_send(
-    channel: &Arc<webrtc::data_channel::RTCDataChannel>,
-    message: &Bytes,
-    delay: Duration,
-) {
-    let channel = channel.clone();
-    let message = message.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        if let Err(error) = channel.send(&message).await {
-            tracing::debug!(%error, "delayed impaired video data channel send failed");
-        }
-    });
-}
-
-async fn send_video_data_message(
-    channel: &Arc<webrtc::data_channel::RTCDataChannel>,
-    message: &Bytes,
-    reliable: bool,
-    impairment: &mut Option<VideoNetworkImpairment>,
-) -> std::result::Result<bool, webrtc::Error> {
-    if let Some(impairment) = impairment {
-        match impairment.plan(message.len(), reliable) {
-            VideoImpairmentPlan::Drop => return Ok(false),
-            VideoImpairmentPlan::Delay(delay) => {
-                spawn_delayed_video_send(channel, message, delay);
-                return Ok(true);
-            }
-            VideoImpairmentPlan::SendNow => {}
-        }
-    }
-    channel.send(message).await.map(|_| true)
-}
-
+#[cfg(test)]
 fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
-    let chunk = if is_keyframe {
-        VIDEO_DC_KEYFRAME_CHUNK
-    } else {
-        VIDEO_DC_CHUNK
-    };
+    let chunk = crate::udp_transport::UDP_VIDEO_CHUNK;
     video_data_messages_with_chunk(seq, is_keyframe, data, chunk)
 }
 
@@ -345,18 +127,6 @@ fn video_heartbeat_message(next_seq: u32) -> Bytes {
     Bytes::from(msg)
 }
 
-fn video_playout_delay(mode: LatencyMode) -> HeaderExtension {
-    HeaderExtension::PlayoutDelay(PlayoutDelayExtension {
-        min_delay: 0,
-        max_delay: if matches!(mode, LatencyMode::Quality) {
-            10
-        } else {
-            0
-        },
-    })
-}
-
-#[derive(Default)]
 struct SendRateWindow {
     writes: VecDeque<(Instant, usize)>,
 }
@@ -569,16 +339,6 @@ fn viewport_scaled_rate(bitrate_kbps: u32, ceiling_kbps: u32, pixel_ratio: f64) 
     )
 }
 
-fn sample_duration(previous: Option<Instant>, now: Instant, fps: u16) -> Duration {
-    previous
-        .map_or_else(
-            || Duration::from_secs_f64(1.0 / f64::from(fps.max(1))),
-            |previous| now.saturating_duration_since(previous),
-        )
-        .clamp(Duration::from_millis(1), Duration::from_secs(5))
-}
-
-#[derive(Debug)]
 struct VideoDeliveryUnavailable;
 
 impl std::fmt::Display for VideoDeliveryUnavailable {
@@ -3207,81 +2967,6 @@ impl ReferenceRecovery {
     }
 }
 
-/// Exact one-second egress accounting for the data-channel writer. This is
-/// deliberately aggregated instead of one noisy line per frame: every byte and
-/// skip is counted, while rare transitions still get their own events.
-#[derive(Default)]
-struct VideoEgressRollup {
-    access_units: u64,
-    keyframes: u64,
-    deltas: u64,
-    au_bytes: u64,
-    wire_bytes: u64,
-    sent_wire_bytes: u64,
-    parts: u64,
-    max_au_bytes: usize,
-    max_wire_bytes: usize,
-    max_buffered_amount: usize,
-    buffered_amount_sum: u64,
-    buffered_samples: u64,
-    delta_budget_skips: u64,
-    send_errors: u64,
-    rtp_writes: u64,
-    rtp_bytes: u64,
-    dc_send_ns: u64,
-    idr_pace_wait_ns: u64,
-}
-
-impl VideoEgressRollup {
-    fn observe_au(
-        &mut self,
-        is_keyframe: bool,
-        au_bytes: usize,
-        wire_bytes: usize,
-        parts: u16,
-        buffered_amount: usize,
-    ) {
-        self.access_units += 1;
-        if is_keyframe {
-            self.keyframes += 1;
-        } else {
-            self.deltas += 1;
-        }
-        self.au_bytes += au_bytes as u64;
-        self.wire_bytes += wire_bytes as u64;
-        self.parts += u64::from(parts);
-        self.max_au_bytes = self.max_au_bytes.max(au_bytes);
-        self.max_wire_bytes = self.max_wire_bytes.max(wire_bytes);
-        self.max_buffered_amount = self.max_buffered_amount.max(buffered_amount);
-        self.buffered_amount_sum += buffered_amount as u64;
-        self.buffered_samples += 1;
-    }
-
-    fn take(&mut self) -> serde_json::Value {
-        let out = serde_json::json!({
-            "accessUnits": self.access_units,
-            "keyframes": self.keyframes,
-            "deltas": self.deltas,
-            "auBytes": self.au_bytes,
-            "wireBytes": self.wire_bytes,
-            "sentWireBytes": self.sent_wire_bytes,
-            "parts": self.parts,
-            "maxAuBytes": self.max_au_bytes,
-            "maxWireBytes": self.max_wire_bytes,
-            "maxBufferedAmount": self.max_buffered_amount,
-            "avgBufferedAmount": if self.buffered_samples == 0 { 0.0 } else { self.buffered_amount_sum as f64 / self.buffered_samples as f64 },
-            "deltaBudgetSkips": self.delta_budget_skips,
-            "sendErrors": self.send_errors,
-            "rtpWrites": self.rtp_writes,
-            "rtpBytes": self.rtp_bytes,
-            "dcSendMs": self.dc_send_ns as f64 / 1e6,
-            "idrPaceWaitMs": self.idr_pace_wait_ns as f64 / 1e6,
-        });
-        *self = Self::default();
-        out
-    }
-}
-
 struct TimingSample {
     capture_to_encode: Duration,
     encode: Duration,
@@ -3789,132 +3474,19 @@ pub(crate) async fn release_session_memory() {
 /// of waiting for the new pipeline's first keyframe (~100ms cold). Runs on a
 /// blocking thread; a no-op once any stream has warmed the window.
 #[cfg(feature = "media")]
-pub fn prime_replay(
-    max_bitrate_kbps: u32,
-    max_fps: u16,
-    max_width: u32,
-    max_height: u32,
-    latency_mode: LatencyMode,
-    encoder_preference: EncoderPreference,
-) -> Result<()> {
-    let replay = crate::rtc::video_replay();
-    if replay
-        .lock()
-        .unwrap()
-        .snapshot(crate::codec::VideoCodec::H264)
-        .is_some()
-    {
-        return Ok(());
-    }
-    let monitor = Monitor::all()
-        .context("screen capture is unavailable")?
-        .into_iter()
-        .find(|monitor| monitor.is_primary().unwrap_or(false))
-        .context("no display is available")?;
-    // A single-shot grab, not a recorder: a second capture session starves
-    // the real pipeline's recorder (its first-frame wait timed out at 5s).
-    // On Windows this must use DXGI rather than xcap/WGC: one-shot WGC teardown
-    // intermittently unloads GraphicsCapture.dll beneath its own async cleanup.
-    #[cfg(target_os = "windows")]
-    let captured = media_dxgi::capture_once(&monitor)?;
-    #[cfg(not(target_os = "windows"))]
-    let captured = {
-        let image = monitor.capture_image()?;
-        let (width, height) = image.dimensions();
-        xcap::Frame::new(width, height, image.into_raw())
-    };
-    #[cfg(target_os = "windows")]
-    let pixel_format = PixelFormat::Bgra;
-    #[cfg(not(target_os = "windows"))]
-    let pixel_format = PixelFormat::Rgba;
-    let (source_width, source_height) = (captured.width, captured.height);
-    let (target_width, target_height) =
-        fit_dimensions(source_width, source_height, max_width, max_height);
-    let resized = if target_width == source_width && target_height == source_height {
-        None
-    } else {
-        let source = rgba_view(&captured)?;
-        Some(xcap::image::imageops::resize(
-            &source,
-            target_width,
-            target_height,
-            xcap::image::imageops::FilterType::Triangle,
-        ))
-    };
-    let (width, height) = resized
-        .as_ref()
-        .map(|image| image.dimensions())
-        .unwrap_or((source_width, source_height));
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        bail!("captured display dimensions must be non-zero and even");
-    }
-    // The data-channel path only carries H.264 (rtc.rs gates the channels on
-    // the negotiated codec), so the warm keyframe is always baseline H.264.
-    let mut backend = EncoderBackend::new_for_codec(
-        EncoderSettings {
-            codec: VideoCodec::H264,
-            h264_high: false,
-            h264_cabac: false,
-            bitrate_kbps: max_bitrate_kbps,
-            max_fps,
-            latency_mode,
-        },
-        encoder_preference,
-        (width, height),
-    )?;
-    let frame = if let Some(resized) = &resized {
-        let view = xcap::image::ImageBuffer::from_raw(width, height, resized.as_raw().as_slice())
-            .context("resized display capture is invalid")?;
-        backend.encode_format(&view, pixel_format)?
-    } else {
-        backend.encode_format(&rgba_view(&captured)?, pixel_format)?
-    };
-    replay
-        .lock()
-        .unwrap()
-        .seed(VideoCodec::H264, video_data_messages(0, true, &frame.bytes));
-    Ok(())
-}
-
-/// Pushes synthetic or replayed RGBA frames into the production video pipeline
-/// without touching OS display capture. Used by `replay-bench`.
-pub(crate) struct FrameFeeder {
-    latest_frame: Arc<LatestFrame>,
-}
-
-impl FrameFeeder {
-    pub(crate) fn push_rgba(&self, width: u32, height: u32, raw: Vec<u8>) -> bool {
-        if self.latest_frame.stopped.load(Ordering::Acquire) {
-            return false;
-        }
-        self.latest_frame
-            .replace(xcap::Frame::new(width, height, raw))
-    }
-
-    pub(crate) fn finish(&self) {
-        self.latest_frame.finished.store(true, Ordering::Release);
-        self.latest_frame.ready.notify_all();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_video(
-    track: Arc<TrackLocalStaticSample>,
-    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    video_stream: Arc<crate::udp_transport::VideoStream>,
     keyframe_requests: tokio::sync::watch::Receiver<u64>,
     link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
     display_selection_feedback: tokio::sync::watch::Sender<String>,
-    connection_state: tokio::sync::watch::Receiver<
-        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-    >,
+    connection_state: tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
     quality: VideoQuality,
 ) -> VideoPipeline {
     spawn_video_inner(
-        track,
-        video_data_channel,
+        video_stream,
         keyframe_requests,
         link_feedback,
         video_network,
@@ -3923,72 +3495,24 @@ pub fn spawn_video(
         display_selection_feedback,
         connection_state,
         quality,
-        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_video_injected(
-    track: Arc<TrackLocalStaticSample>,
-    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
-    keyframe_requests: tokio::sync::watch::Receiver<u64>,
-    link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
-    video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
-    viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
-    display_selection: tokio::sync::watch::Receiver<String>,
-    display_selection_feedback: tokio::sync::watch::Sender<String>,
-    connection_state: tokio::sync::watch::Receiver<
-        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-    >,
-    quality: VideoQuality,
-    source_width: u32,
-    source_height: u32,
-) -> (VideoPipeline, FrameFeeder) {
-    let stats = Arc::new(PipelineStats::default());
-    let latest_frame = Arc::new(LatestFrame {
-        stats: stats.clone(),
-        ..Default::default()
-    });
-    let feeder = FrameFeeder {
-        latest_frame: latest_frame.clone(),
-    };
-    let pipeline = spawn_video_inner(
-        track,
-        video_data_channel,
-        keyframe_requests,
-        link_feedback,
-        video_network,
-        viewer_limits,
-        display_selection,
-        display_selection_feedback,
-        connection_state,
-        quality,
-        Some((source_width, source_height, latest_frame, stats)),
-    );
-    (pipeline, feeder)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn spawn_video_inner(
-    track: Arc<TrackLocalStaticSample>,
-    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    video_stream: Arc<crate::udp_transport::VideoStream>,
     keyframe_requests: tokio::sync::watch::Receiver<u64>,
     link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
     display_selection_feedback: tokio::sync::watch::Sender<String>,
-    connection_state: tokio::sync::watch::Receiver<
-        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-    >,
+    connection_state: tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
     quality: VideoQuality,
-    injected: Option<(u32, u32, Arc<LatestFrame>, Arc<PipelineStats>)>,
 ) -> VideoPipeline {
     let stopped = Arc::new(AtomicBool::new(false));
-    let (injected_source, stats) = match injected {
-        Some((width, height, latest_frame, stats)) => (Some((width, height, latest_frame)), stats),
-        None => (None, Arc::new(PipelineStats::default())),
-    };
+    let injected_source: Option<(u32, u32, Arc<LatestFrame>)> = None;
+    let stats = Arc::new(PipelineStats::default());
     let controller = RateController::new(quality.max_bitrate_kbps, quality.max_fps);
     let initial = controller.decision();
     stats
@@ -4005,7 +3529,7 @@ fn spawn_video_inner(
         let producer_slot = EncodedFrameProducer(encoded_slot.clone());
         let producer_stopped = worker_stopped.clone();
         let producer_stats = writer_stats.clone();
-        let producer_video_channel = video_data_channel.clone();
+        let producer_stream = video_stream.clone();
         let producer = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(windows)]
             let _mmcss = register_mmcss();
@@ -4093,9 +3617,8 @@ fn spawn_video_inner(
                 let mut damage_since_encode: Option<Vec<DirtyRect>> = None;
                 let mut forced_keyframe = false;
                 let mut last_forced_idr: Option<Instant> = None;
-                let mut dc_keyframes_seen = producer_video_channel
-                    .keyframe_requests
-                    .load(Ordering::Relaxed);
+                let mut dc_keyframes_seen =
+                    producer_stream.keyframe_requests.load(Ordering::Relaxed);
                 let mut dc_backpressure_seen = 0_u64;
                 // Explicit requests are the low-latency repair path. A bounded
                 // periodic IDR remains the last-resort safety net only for
@@ -4131,31 +3654,16 @@ fn spawn_video_inner(
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
-                    let reliable_idr_present =
-                        producer_video_channel.idr_channel.lock().unwrap().is_some();
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
-                        note_direct_recovery_request(
-                            &mut forced_keyframe,
-                            last_forced_idr,
-                            reliable_idr_present,
-                            &producer_stats,
-                        );
+                        forced_keyframe = true;
                     }
-                    let dc_keyframes = producer_video_channel
-                        .keyframe_requests
-                        .load(Ordering::Relaxed);
+                    let dc_keyframes = producer_stream.keyframe_requests.load(Ordering::Relaxed);
                     if dc_keyframes != dc_keyframes_seen {
                         dc_keyframes_seen = dc_keyframes;
-                        note_direct_recovery_request(
-                            &mut forced_keyframe,
-                            last_forced_idr,
-                            reliable_idr_present,
-                            &producer_stats,
-                        );
+                        forced_keyframe = true;
                     }
-                    let reliable_idr_missing = !reliable_idr_present;
-                    if reliable_idr_missing && last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
+                    if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
@@ -4194,35 +3702,20 @@ fn spawn_video_inner(
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
-                    let reliable_idr_present =
-                        producer_video_channel.idr_channel.lock().unwrap().is_some();
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
-                        note_direct_recovery_request(
-                            &mut forced_keyframe,
-                            last_forced_idr,
-                            reliable_idr_present,
-                            &producer_stats,
-                        );
+                        forced_keyframe = true;
                     }
-                    let dc_keyframes = producer_video_channel
-                        .keyframe_requests
-                        .load(Ordering::Relaxed);
+                    let dc_keyframes = producer_stream.keyframe_requests.load(Ordering::Relaxed);
                     if dc_keyframes != dc_keyframes_seen {
                         dc_keyframes_seen = dc_keyframes;
-                        note_direct_recovery_request(
-                            &mut forced_keyframe,
-                            last_forced_idr,
-                            reliable_idr_present,
-                            &producer_stats,
-                        );
+                        forced_keyframe = true;
                     }
-                    let reliable_idr_missing = !reliable_idr_present;
-                    if reliable_idr_missing && last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
+                    if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
-                    if let Some(sink) = &producer_video_channel.udp_sink {
+                    if let Some(sink) = &producer_stream.udp_sink {
                         let repaired = sink.take_repair_bytes();
                         if repaired > 0 {
                             producer_stats
@@ -4273,9 +3766,7 @@ fn spawn_video_inner(
                         // sends sparse IDRs — the browser's REMB describes
                         // that thin stream, not real egress, so it must not
                         // bind the encoder rate.
-                        if producer_video_channel.channel.lock().unwrap().is_some()
-                            || producer_video_channel.udp_sink.is_some()
-                        {
+                        if producer_stream.udp_sink.is_some() {
                             sample.remb_kbps = None;
                         }
                         if let Some(decision) = controller.observe(sample) {
@@ -4436,10 +3927,7 @@ fn spawn_video_inner(
                     // by the writer. Encoding the unchanged desktop again only
                     // paid for loss detection, not new image data. RTP fallback
                     // still needs a real frame because it has no such watermark.
-                    if keepalive
-                        && (producer_video_channel.channel.lock().unwrap().is_some()
-                            || producer_video_channel.udp_sink.is_some())
-                    {
+                    if keepalive && (producer_stream.udp_sink.is_some()) {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -4563,532 +4051,70 @@ fn spawn_video_inner(
         let mut delivery_interrupted_since: Option<Instant> = None;
         let mut delivery_error_count = 0_u64;
         let mut recovery_keyframe_requested = false;
-        let mut dc_backed_up = false;
-        let mut dc_seq = 0_u32;
-        let mut dc_had_channel = false;
-        let mut dc_replay: Option<std::collections::VecDeque<Bytes>> = None;
-        let mut replay_last_orig: Option<u32> = None;
-        let mut replay_last_new = 0_u32;
-        let mut dc_was_live = false;
-        let mut dc_skips = 0_u64;
-        let mut egress_rollup = VideoEgressRollup::default();
-        let mut dc_impairment = VideoNetworkImpairment::from_env();
-        if dc_impairment.is_some() {
-            tracing::info!("test video network impairment enabled");
-        }
-        let mut reference_recovery = ReferenceRecovery {
-            codec: quality.codec,
-            ..ReferenceRecovery::default()
-        };
-        let mut write_result = Ok(());
+        let mut seq = 0_u32;
+        let mut stop_rx = stop_rx;
         let mut connection_state = connection_state;
-        let mut transport_recovery_wait = false;
-        let mut transport_recovery_requested = false;
-        let mut attach_poll = tokio::time::interval(Duration::from_millis(5));
-        attach_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut heartbeat_poll = tokio::time::interval(Duration::from_millis(100));
-        heartbeat_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_dc_activity: Option<Instant> = None;
+        let mut reference_recovery = ReferenceRecovery::new(quality.codec);
+        let mut heartbeat = tokio::time::interval(IDLE_KEEPALIVE);
+        let mut last_activity = Instant::now();
+        let mut failed_since = None;
+        let mut write_result = Ok(());
         loop {
             tokio::select! {
-                _ = stats_tick.tick() => {
-                    writer_stats.log();
-                    crate::diagnostics::event("host.video.egressRollup", egress_rollup.take());
-                },
-                _ = heartbeat_poll.tick() => {
-                    let now = Instant::now();
-                    if last_dc_activity.is_some_and(|last| {
-                        now.saturating_duration_since(last) >= IDLE_KEEPALIVE
-                    }) {
-                        // Heartbeats do not consume a video sequence number.
-                        // Their header carries the next live sequence as a
-                        // watermark, letting the viewer detect a lost final
-                        // delta without reordering hazards or a redundant AU.
-                        last_dc_activity = Some(now);
-                        if let Some(udp_sink) = &video_data_channel.udp_sink {
-                            let msg = video_heartbeat_message(dc_seq);
-                            match udp_sink.send_video(&msg, false).await {
-                                Ok(true) => {
-                                    writer_stats.bytes_sent.fetch_add(msg.len() as u64, Ordering::Relaxed);
-                                    writer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
-                                    writer_stats.send_window.lock().unwrap().writes.push_back((now, msg.len()));
-                                }
-                                Ok(false) => {}
-                                Err(error) => {
-                                    tracing::warn!(%error, "UDP video heartbeat failed");
-                                }
-                            }
-                        } else {
-                            let channel = video_data_channel.channel.lock().unwrap().clone();
-                            if let Some(channel) = channel
-                                && channel.buffered_amount().await <= 64 * 1024
-                            {
-                                let msg = video_heartbeat_message(dc_seq);
-                                match send_video_data_message(&channel, &msg, false, &mut dc_impairment).await {
-                                    Ok(true) => {
-                                        writer_stats.bytes_sent.fetch_add(msg.len() as u64, Ordering::Relaxed);
-                                        writer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
-                                        writer_stats.send_window.lock().unwrap().writes.push_back((now, msg.len()));
-                                    }
-                                    Ok(false) => {}
-                                    Err(error) => {
-                                        tracing::warn!(%error, "video data channel heartbeat failed")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                _ = attach_poll.tick() => {
-                    let video_channel = video_data_channel.channel.lock().unwrap().clone();
-                    let idr_channel = video_data_channel.idr_channel.lock().unwrap().clone();
-                    let has_channel = video_channel.is_some() || idr_channel.is_some();
-                    if has_channel && !dc_had_channel {
-                        // Show the most recent keyframe immediately, but do not
-                        // replay the delta tail: catching up can burst megabytes
-                        // into SCTP and make the viewer decode dozens of stale
-                        // frames before it reaches the present. The viewer's
-                        // attach-time KF produces a fresh IDR instead, while
-                        // live deltas are suppressed until it arrives.
-                        let replayed = video_data_channel
-                            .replay
-                            .lock()
-                            .unwrap()
-                            .snapshot(quality.codec)
-                            .map(|idr| {
-                                let mut queue = std::collections::VecDeque::new();
-                                queue.extend(idr);
-                                queue
-                            });
-                        if replayed.is_some() {
-                            tracing::info!("video data channel replaying keyframe to new viewer");
-                        }
-                        dc_replay = replayed;
-                    }
-                    dc_had_channel = has_channel;
-                    if let Some(queue) = dc_replay.as_mut() {
-                        while let Some(msg) = queue.pop_front() {
-                            // Replay uses the reliable channel so the keyframe
-                            // cannot be overtaken by unordered live traffic.
-                            let replay_channel =
-                                idr_channel.as_ref().or(video_channel.as_ref());
-                            let Some(channel) = replay_channel else {
-                                queue.clear();
-                                break;
-                            };
-                            for _ in 0..30 {
-                                if channel.buffered_amount().await <= 128 * 1024 {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(1)).await;
-                            }
-                            // Renumber into the live sequence and restamp the
-                            // send time so the warm keyframe flows straight
-                            // into the fresh keyframe that follows it. All
-                            // parts of a chunked access unit share one sequence
-                            // number.
-                            let orig_seq = u32::from_le_bytes(msg[0..4].try_into().unwrap());
-                            let new_seq = if Some(orig_seq) == replay_last_orig {
-                                replay_last_new
-                            } else {
-                                let allocated = dc_seq;
-                                dc_seq = dc_seq.wrapping_add(1);
-                                replay_last_orig = Some(orig_seq);
-                                replay_last_new = allocated;
-                                allocated
-                            };
-                            // Replay is the rare path, so only here pay for a
-                            // mutable copy with a renumbered/restamped header;
-                            // steady-state replay buffering shares the live
-                            // message allocation instead of copying it.
-                            let mut replay_msg = msg.to_vec();
-                            replay_msg[0..4].copy_from_slice(&new_seq.to_le_bytes());
-                            let replay_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or_default();
-                            // The timestamp offset depends on the fragmentation
-                            // flag: chunked messages carry part/parts u16s before
-                            // it (offset 9), whole ones do not (offset 5). A fixed
-                            // offset clobbered the first payload bytes — the
-                            // Annex-B start code — of every unfragmented replayed
-                            // keyframe, which is why first-frame decodes failed
-                            // with a garbage head until the next natural keyframe.
-                            let ts_offset = if replay_msg[4] & 0x02 != 0 { 9 } else { 5 };
-                            replay_msg[ts_offset..ts_offset + 8]
-                                .copy_from_slice(&replay_ms.to_le_bytes());
-                            let replay_msg = Bytes::from(replay_msg);
-                            match send_video_data_message(channel, &replay_msg, true, &mut dc_impairment).await {
-                                Ok(_) => last_dc_activity = Some(Instant::now()),
-                                Err(error) => {
-                                    tracing::warn!(%error, "video data channel replay failed");
-                                    queue.clear();
-                                    break;
-                                }
-                            }
-                        }
-                        if queue.is_empty() {
-                            dc_replay = None;
-                        }
-                    }
-                }
                 changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        break;
+                    if changed.is_err() || *stop_rx.borrow() { break; }
+                }
+                _ = heartbeat.tick() => {
+                    if last_activity.elapsed() < IDLE_KEEPALIVE { continue; }
+                    if let Some(sink) = &video_stream.udp_sink {
+                        if let Err(error) = sink.send_video(&video_heartbeat_message(seq), false).await {
+                            tracing::debug!(%error, "UDP heartbeat failed");
+                        }
                     }
+                    last_activity = Instant::now();
                 }
                 frame = encoded_slot.take() => {
-                    let Some((frame, dropped)) = frame else { break };
-                    // RTP writes before SRTP is established are silently
-                    // discarded. Do not let those discarded frames advance the
-                    // encoder reference chain: otherwise the first packets that
-                    // do reach the viewer can be undecodable deltas. Discard
-                    // frames until the peer is connected, then resume on a
-                    // keyframe because the skipped deltas invalidate the chain.
-                    let peer_connected = *connection_state.borrow_and_update()
-                        == webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected;
-                    if !peer_connected {
-                        if !transport_recovery_requested {
-                            transport_recovery_requested = true;
-                            delivery_recovery.send_modify(|generation| {
-                                *generation = generation.wrapping_add(1);
-                            });
-                            tracing::info!("video egress waiting for peer connection");
-                        }
-                        transport_recovery_wait = true;
+                    let Some((frame, dropped)) = frame else { break; };
+                    if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
+                        delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
                         continue;
                     }
-                    if transport_recovery_wait {
-                        if !crate::codec::is_keyframe(quality.codec, &frame.bytes) {
-                            continue;
+                    if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) { continue; }
+                    let is_idr = is_keyframe(quality.codec, &frame.bytes);
+                    if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr { continue; }
+                    let Some(sink) = &video_stream.udp_sink else { break; };
+                    let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
+                    seq = seq.wrapping_add(1);
+                    let sent_at = Instant::now();
+                    let mut sent = 0_u64;
+                    let mut failed = false;
+                    for (index, message) in messages.iter().enumerate() {
+                        if is_idr && index > 0 && index % 4 == 0 {
+                            tokio::time::sleep(Duration::from_micros(250)).await;
                         }
-                        transport_recovery_wait = false;
-                        transport_recovery_requested = false;
-                    }
-                    if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) {
-                        continue;
-                    }
-                    // A replaced encoded frame is a local latency policy, not RTP packet loss.
-                    // Passing that count as prev_dropped_packets corrupts packet sequencing.
-                    let written_at = Instant::now();
-                    #[cfg(target_os = "linux")]
-                    let trace_started = trace::now();
-                    let sample = Sample {
-                        data: frame.bytes.into(),
-                        duration: sample_duration(previous_written, written_at, writer_stats.target_fps.load(Ordering::Relaxed)),
-                        ..Default::default()
-                    };
-                    // A broken transport must not hold capture/encoder teardown hostage forever.
-                    // Cancelling the packetizer future is safe; the next successful delivery is
-                    // followed by a forced recovery keyframe.
-                    // Low-latency path: also ship the same compressed access unit
-                    // over the viewer's unreliable data channel when present,
-                    // skipping it while its SCTP buffer backs up. Skipped
-                    // deltas would wedge the decoder, so a stall requests a
-                    // fresh keyframe once throughput recovers.
-                    let is_idr = is_keyframe(quality.codec, &sample.data);
-                    let video_channel = video_data_channel.channel.lock().unwrap().clone();
-                    let idr_channel = video_data_channel.idr_channel.lock().unwrap().clone();
-                    let udp_sink = video_data_channel.udp_sink.as_ref();
-                    let dc_live = video_channel.is_some() || udp_sink.is_some();
-                    if dc_live != dc_was_live {
-                        dc_was_live = dc_live;
-                        if !dc_live {
-                            // The unreliable video channel just went away and
-                            // RTP is the primary path again — the decoder's
-                            // reference chain is stale, so force a keyframe
-                            // for the resumed track.
-                            delivery_recovery.send_modify(|generation| {
-                                *generation = generation.wrapping_add(1);
-                            });
+                        match await_video_delivery(async {
+                            if sink.send_video(message, is_idr).await? { Ok(()) } else { bail!("UDP peer is unavailable") }
+                        }, VIDEO_SAMPLE_WRITE_TIMEOUT).await {
+                            Ok(()) => sent += (message.len() + crate::udp_transport::UDP_HEADER_LEN) as u64,
+                            Err(error) => { tracing::warn!(%error, "UDP video send failed"); failed = true; break; }
                         }
                     }
-                    // [u32 seq][u8 flags][access unit]; the viewer drops
-                    // post-gap deltas and asks for a keyframe on "KF".
-                    // Keyframes go over the reliable channel: they are
-                    // large and cannot survive partial reliability.
-                    let parts = sample
-                        .data
-                        .len()
-                        .div_ceil(if is_idr {
-                            VIDEO_DC_KEYFRAME_CHUNK
-                        } else {
-                            VIDEO_DC_CHUNK
-                        })
-                        .max(1) as u16;
-                    if is_idr {
-                        tracing::info!(
-                            dc_skips,
-                            "video data channel sending IDR seq={dc_seq} parts={parts}"
-                        );
+                    writer_stats.send_ns.fetch_add(sent_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    writer_stats.sample_writes.fetch_add(1, Ordering::Relaxed);
+                    if sent > 0 {
+                        writer_stats.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                        writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sent as usize));
+                        last_activity = Instant::now();
                     }
-                    let seq = dc_seq;
-                    dc_seq = dc_seq.wrapping_add(1);
-                    // Messages are built even without an attached viewer so the
-                    // replay window stays warm for the next attach.
-                    let messages = if udp_sink.is_some() {
-                        video_data_messages_with_chunk(
-                            seq,
-                            is_idr,
-                            &sample.data,
-                            crate::udp_transport::UDP_VIDEO_CHUNK,
-                        )
-                    } else {
-                        video_data_messages(seq, is_idr, &sample.data)
-                    };
-                    let target = if is_idr {
-                        idr_channel.as_ref().or(video_channel.as_ref())
-                    } else {
-                        video_channel.as_ref()
-                    };
-                    let skip_live_delta =
-                        video_data_channel.needs_keyframe.load(Ordering::Acquire) && !is_idr;
-                    if let Some(udp_sink) = udp_sink {
-                        if !skip_live_delta {
-                            let udp_send_started = Instant::now();
-                            let mut sent_wire_len = 0_u64;
-                            let mut udp_failed = false;
-                            for (index, msg) in messages.iter().enumerate() {
-                                if is_idr && index > 0 && index % 4 == 0 {
-                                    tokio::time::sleep(Duration::from_micros(250)).await;
-                                }
-                                match udp_sink.send_video(msg, is_idr).await {
-                                    Ok(true) => {
-                                        sent_wire_len += (msg.len() + crate::udp_transport::UDP_HEADER_LEN) as u64;
-                                    }
-                                    Ok(false) => {
-                                        udp_failed = true;
-                                        break;
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(%error, "UDP video send failed");
-                                        udp_failed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if sent_wire_len > 0 {
-                                let send_ns = udp_send_started.elapsed().as_nanos() as u64;
-                                writer_stats.send_ns.fetch_add(send_ns, Ordering::Relaxed);
-                                writer_stats.bytes_sent.fetch_add(sent_wire_len, Ordering::Relaxed);
-                                writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sent_wire_len as usize));
-                                last_dc_activity = Some(Instant::now());
-                            }
-                            if is_idr && !udp_failed {
-                                video_data_channel.needs_keyframe.store(false, Ordering::Release);
-                            }
-                        }
-                    } else if let Some(channel) = target {
-                        if !skip_live_delta {
-                            if is_idr {
-                                // Advise the viewer before the first byte arrives.
-                                // Even an unfragmented IDR can spend hundreds of
-                                // milliseconds behind SCTP congestion on a WAN;
-                                // this tiny ordered reliable message lets the
-                                // receiver stop duplicate KF retries during that
-                                // flight time without changing the frame format.
-                                if let Err(error) = channel.send_text(format!("KI{seq}")).await {
-                                    tracing::debug!(%error, "video keyframe in-flight signal failed");
-                                }
-                            }
-                            let dc_send_started = Instant::now();
-                            let wire_len = messages.iter().map(|msg| msg.len()).sum::<usize>();
-                            if is_idr {
-                                writer_stats
-                                    .last_idr_wire_bytes
-                                    .store(wire_len.min(u32::MAX as usize) as u32, Ordering::Relaxed);
-                            }
-                            // Local backpressure is access-unit atomic. Sending only the
-                            // parts that fit before the queue fills wastes constrained
-                            // bandwidth on a frame the decoder can never complete.
-                            let buffered_amount = channel.buffered_amount().await;
-                            egress_rollup.observe_au(
-                                is_idr,
-                                sample.data.len(),
-                                wire_len,
-                                parts,
-                                buffered_amount,
-                            );
-                            let queue_budget =
-                                video_delta_queue_budget(writer_stats.target_kbps.load(Ordering::Relaxed));
-                            // Always admit one delta to an empty queue; otherwise
-                            // a scene-change delta larger than the budget would
-                            // be skipped forever and replaced by an even larger IDR.
-                            let delta_has_budget = is_idr
-                                || buffered_amount == 0
-                                || buffered_amount + wire_len <= queue_budget;
-                            let mut sent_wire_len = 0_u64;
-                            for msg in &messages {
-                                if is_idr {
-                                    // Pace IDR parts: bursting ~150KB into the
-                                    // association starves the congestion window
-                                    // and drops deltas on the sibling channel,
-                                    // which re-triggers keyframe requests. The
-                                    // 250ms bound prevents a dead-but-open peer
-                                    // from pinning the encoder writer forever;
-                                    // normal WAN drain times stay far below it.
-                                    let keyframe_budget = video_keyframe_queue_budget(
-                                        writer_stats.target_kbps.load(Ordering::Relaxed),
-                                    );
-                                    let pace_started = Instant::now();
-                                    for _ in 0..125 {
-                                        let buffered = channel.buffered_amount().await;
-                                        if buffered == 0 || buffered + msg.len() <= keyframe_budget {
-                                            break;
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(2)).await;
-                                    }
-                                    egress_rollup.idr_pace_wait_ns += pace_started.elapsed().as_nanos() as u64;
-                                    match send_video_data_message(channel, msg, true, &mut dc_impairment).await {
-                                        Ok(sent) => {
-                                            dc_backed_up = false;
-                                            sent_wire_len += u64::from(sent) * msg.len() as u64;
-                                        }
-                                        Err(error) => {
-                                            egress_rollup.send_errors += 1;
-                                            tracing::warn!(%error, "video data channel send failed");
-                                            dc_backed_up = true;
-                                            break;
-                                        }
-                                    }
-                                } else if delta_has_budget {
-                                    match send_video_data_message(channel, msg, false, &mut dc_impairment).await {
-                                        Ok(sent) => {
-                                            dc_backed_up = false;
-                                            sent_wire_len += u64::from(sent) * msg.len() as u64;
-                                        }
-                                        Err(error) => {
-                                            egress_rollup.send_errors += 1;
-                                            tracing::warn!(%error, "video data channel send failed");
-                                            dc_backed_up = true;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    dc_skips += 1;
-                                    egress_rollup.delta_budget_skips += 1;
-                                    if !dc_backed_up {
-                                        dc_backed_up = true;
-                                        writer_stats
-                                            .dc_backpressure_events
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        delivery_recovery.send_modify(|generation| {
-                                            *generation = generation.wrapping_add(1);
-                                        });
-                                    }
-                                    break;
-                                }
-                            }
-                            if sent_wire_len > 0 {
-                                let dc_send_ns = dc_send_started.elapsed().as_nanos() as u64;
-                                writer_stats.send_ns.fetch_add(dc_send_ns, Ordering::Relaxed);
-                                egress_rollup.sent_wire_bytes += sent_wire_len;
-                                egress_rollup.dc_send_ns += dc_send_ns;
-                            }
-                            if is_idr && !dc_backed_up {
-                                video_data_channel.needs_keyframe.store(false, Ordering::Release);
-                            }
-                            if !dc_backed_up {
-                                // Count the data-channel egress too: the rate
-                                // controller measures real wire bytes, not
-                                // just the RTP share.
-                                writer_stats.bytes_sent.fetch_add(sent_wire_len, Ordering::Relaxed);
-                                writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sent_wire_len as usize));
-                                last_dc_activity = Some(Instant::now());
-                            }
-                        }
-                    } else if dc_backed_up {
-                        dc_backed_up = false;
+                    if failed {
+                        video_stream.needs_keyframe.store(true, Ordering::Release);
+                        delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
+                    } else if is_idr {
+                        video_stream.needs_keyframe.store(false, Ordering::Release);
                     }
-                    // Move the exact wire messages into the replay window after
-                    // sending. The transport borrows them while sending, so the
-                    // cache no longer clones/copies every access-unit part just
-                    // to keep reattach warmup data.
-                    {
-                        let mut replay = video_data_channel.replay.lock().unwrap();
-                        for (part, msg) in messages.into_iter().enumerate() {
-                            replay.push(quality.codec, is_idr, part as u16, parts, msg);
-                        }
-                    }
-                    // While the data-channel path is live it carries every AU
-                    // and the viewer drops the RTP copy, so RTP video is pure
-                    // duplicate bandwidth. That cost is worst exactly during
-                    // recovery, when IDRs are largest and the link is already
-                    // degraded; duplicating them also makes the rate controller
-                    // overcount egress. Channel teardown forces a fresh IDR
-                    // before RTP resumes, so no periodic copy is needed for
-                    // fallback continuity.
-                    if !dc_live {
-                        let result = await_video_delivery(
-                            async {
-                                track
-                                    .write_sample_with_extensions(&sample, &extensions)
-                                    .await
-                                    .map_err(anyhow::Error::from)
-                            },
-                            VIDEO_SAMPLE_WRITE_TIMEOUT,
-                        )
-                        .await;
-                        writer_stats.send_ns.fetch_add(written_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        writer_stats.sample_writes.fetch_add(1, Ordering::Relaxed);
-                        if result.is_ok() {
-                            #[cfg(target_os = "linux")]
-                            trace::sent(&sample.data, trace_started, trace::now());
-                            previous_written = Some(written_at);
-                            writer_stats.bytes_sent.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
-                            egress_rollup.rtp_writes += 1;
-                            egress_rollup.rtp_bytes += sample.data.len() as u64;
-                            writer_stats.send_window.lock().unwrap().writes.push_back((Instant::now(), sample.data.len()));
-                        }
-                        match result {
-                        Ok(()) if delivery_interrupted_since.is_some() => {
-                            let outage = delivery_interrupted_since
-                                .map_or(Duration::ZERO, |started| started.elapsed());
-                            delivery_failure_grace_elapsed(
-                                false,
-                                &mut delivery_interrupted_since,
-                                Instant::now(),
-                            );
-                            delivery_recovery.send_modify(|generation| {
-                                *generation = generation.wrapping_add(1);
-                            });
-                            tracing::info!(
-                                outage_milliseconds = outage.as_millis(),
-                                delivery_errors = delivery_error_count,
-                                "video sample delivery recovered; keyframe requested"
-                            );
-                            delivery_error_count = 0;
-                            recovery_keyframe_requested = false;
-                        }
-                        Ok(()) => {}
-                        Err(error) => {
-                            delivery_error_count = delivery_error_count.saturating_add(1);
-                            if !recovery_keyframe_requested {
-                                delivery_recovery.send_modify(|generation| {
-                                    *generation = generation.wrapping_add(1);
-                                });
-                                recovery_keyframe_requested = true;
-                            }
-                            if delivery_interrupted_since.is_none() {
-                                // RTP/SRTP writes can fail while ICE reconnects or a browser peer is
-                                // closing. Capture and encoding remain healthy, so restarting native
-                                // resources here only creates encoder contention and guarantees the
-                                // same closed peer rejects the replacement pipeline too.
-                                tracing::warn!(
-                                    error = %error,
-                                    "video sample delivery interrupted; retaining media pipeline"
-                                );
-                            }
-                            if delivery_failure_grace_elapsed(
-                                true,
-                                &mut delivery_interrupted_since,
-                                Instant::now(),
-                            ) {
-                                write_result = Err(anyhow!(VideoDeliveryUnavailable));
-                                break;
-                            }
-                        }
-                        }
+                    if delivery_failure_grace_elapsed(failed, &mut failed_since, Instant::now()) {
+                        write_result = Err(anyhow!(VideoDeliveryUnavailable));
+                        break;
                     }
                 }
             }
@@ -5172,13 +4198,12 @@ mod tests {
     use super::{
         EncodedFrame, EncodedFrameSlot, EncoderBackend, EncoderSettings, FrameEncoder,
         HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat, ReferenceRecovery,
-        SoftwareEncoder, TimingSample, TimingSamples, VIDEO_DC_CHUNK, VIDEO_DC_KEYFRAME_CHUNK,
-        VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
-        bitrate_target, delivery_failure_grace_elapsed, direct_recovery_request_covered,
-        fit_dimensions, reliable_idr_inflight_window, video_data_messages,
-        video_delta_queue_budget, video_heartbeat_message, video_keyframe_queue_budget,
-        viewport_scaled_rate,
+        SoftwareEncoder, TimingSample, TimingSamples, VIDEO_DELIVERY_FAILURE_GRACE,
+        annex_b_nal_types, avcc_to_annex_b, await_video_delivery, bitrate_target,
+        delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
+        video_heartbeat_message, viewport_scaled_rate,
     };
+    const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
     use crate::config::{EncoderPreference, LatencyMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSource};
@@ -5196,83 +4221,25 @@ mod tests {
         assert_eq!(timestamped[0].len(), 23);
 
         let keyframe = video_data_messages(32, true, &vec![9; 100_000]);
-        let expected_parts = 100_000_usize.div_ceil(VIDEO_DC_KEYFRAME_CHUNK);
+        let expected_parts = 100_000_usize.div_ceil(VIDEO_CHUNK);
         assert_eq!(keyframe.len(), expected_parts);
         assert_eq!(keyframe[0][4], 7);
         assert_eq!(
             &keyframe[0][5..9],
             &[0, 0, expected_parts as u8, (expected_parts >> 8) as u8]
         );
-        assert_eq!(keyframe[0].len(), 17 + VIDEO_DC_KEYFRAME_CHUNK);
+        assert_eq!(keyframe[0].len(), 17 + VIDEO_CHUNK);
         assert_eq!(
             keyframe[expected_parts - 1].len(),
-            17 + (100_000 - (expected_parts - 1) * VIDEO_DC_KEYFRAME_CHUNK)
+            17 + (100_000 - (expected_parts - 1) * VIDEO_CHUNK)
         );
 
         let fragmented_delta = video_data_messages(33, false, &vec![8; 10_000]);
-        assert_eq!(
-            fragmented_delta.len(),
-            10_000_usize.div_ceil(VIDEO_DC_CHUNK)
-        );
-        assert_eq!(fragmented_delta[0].len(), 9 + VIDEO_DC_CHUNK);
+        assert_eq!(fragmented_delta.len(), 10_000_usize.div_ceil(VIDEO_CHUNK));
+        assert_eq!(fragmented_delta[0].len(), 9 + VIDEO_CHUNK);
 
         let heartbeat = video_heartbeat_message(0x0102_0304);
         assert_eq!(&heartbeat[..], &[4, 3, 2, 1, 8]);
-    }
-
-    #[test]
-    fn video_delta_queue_budget_scales_with_target_rate() {
-        assert_eq!(video_delta_queue_budget(250), 4 * 1024);
-        assert_eq!(video_delta_queue_budget(2_000), 16_000);
-        assert_eq!(video_delta_queue_budget(50_000), 64 * 1024);
-        assert_eq!(video_keyframe_queue_budget(250), 16 * 1024);
-        assert_eq!(video_keyframe_queue_budget(2_000), 32_000);
-        assert_eq!(video_keyframe_queue_budget(50_000), 96 * 1024);
-    }
-
-    #[test]
-    fn reliable_idr_inflight_window_tracks_keyframe_serialization() {
-        assert_eq!(
-            reliable_idr_inflight_window(2_000, 100_000),
-            Duration::from_millis(550)
-        );
-        assert_eq!(
-            reliable_idr_inflight_window(2_000, 20_000),
-            Duration::from_millis(500)
-        );
-        assert_eq!(
-            reliable_idr_inflight_window(500, 150_000),
-            Duration::from_secs(2)
-        );
-    }
-
-    #[test]
-    fn direct_recovery_requests_are_covered_only_while_reliable_idr_is_inflight() {
-        let now = Instant::now();
-        assert!(direct_recovery_request_covered(
-            Some(now - Duration::from_millis(300)),
-            now,
-            2_000,
-            100_000,
-            true,
-        ));
-        assert!(!direct_recovery_request_covered(
-            Some(now - Duration::from_millis(300)),
-            now,
-            2_000,
-            100_000,
-            false,
-        ));
-        assert!(!direct_recovery_request_covered(
-            Some(now - Duration::from_millis(700)),
-            now,
-            2_000,
-            100_000,
-            true,
-        ));
-        assert!(!direct_recovery_request_covered(
-            None, now, 2_000, 100_000, true
-        ));
     }
 
     #[test]
@@ -5364,49 +4331,6 @@ mod tests {
         assert!(scale.update(1_900));
         assert_eq!(scale.limits(1920, 1080), (1920, 1080));
         assert_eq!(super::EncodeScale::new(0).limits(0, 1), (2, 2));
-    }
-
-    #[test]
-    fn sample_durations_use_elapsed_wall_time_and_are_bounded() {
-        let now = Instant::now();
-        assert_eq!(
-            super::sample_duration(None, now, 20),
-            Duration::from_millis(50)
-        );
-        assert_eq!(super::sample_duration(None, now, 0), Duration::from_secs(1));
-        assert_eq!(
-            super::sample_duration(Some(now), now + Duration::from_secs(2), 60),
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            super::sample_duration(Some(now), now + Duration::from_secs(10), 60),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            super::sample_duration(Some(now), now, 60),
-            Duration::from_millis(1)
-        );
-        assert_eq!(
-            super::sample_duration(Some(now), now - Duration::from_secs(1), 60),
-            Duration::from_millis(1)
-        );
-    }
-
-    #[test]
-    fn desktop_playout_is_immediate_except_when_quality_buffering_is_requested() {
-        for (mode, max_delay) in [
-            (LatencyMode::Responsiveness, 0),
-            (LatencyMode::Balanced, 0),
-            (LatencyMode::Quality, 10),
-        ] {
-            let webrtc::rtp::extension::HeaderExtension::PlayoutDelay(delay) =
-                super::video_playout_delay(mode)
-            else {
-                panic!("Expected playout delay")
-            };
-            assert_eq!(delay.min_delay, 0);
-            assert_eq!(delay.max_delay, max_delay);
-        }
     }
 
     #[test]

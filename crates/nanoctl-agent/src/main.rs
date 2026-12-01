@@ -2,10 +2,9 @@
 mod adaptive;
 #[cfg(feature = "media")]
 mod audio;
-mod bench_host;
 #[cfg(feature = "media")]
 mod clipboard;
-#[cfg(feature = "rtc")]
+#[cfg(feature = "udp")]
 mod codec;
 mod config;
 #[cfg(all(feature = "media", target_os = "windows"))]
@@ -24,8 +23,6 @@ mod linux_encoder;
 mod macos_encoder;
 #[cfg(feature = "media")]
 mod media;
-#[cfg(all(feature = "media", target_os = "linux"))]
-mod media_bench;
 #[cfg(any(
     all(feature = "media", any(target_os = "linux", target_os = "windows")),
     test
@@ -36,13 +33,11 @@ mod nvenc_encoder;
 #[cfg(any(feature = "media", test))]
 mod pixel_format;
 mod platform;
-#[cfg(any(feature = "media", all(feature = "rtc", test)))]
-mod replay_bench;
-#[cfg(feature = "rtc")]
-mod rtc;
 mod server;
 mod service;
 mod service_control;
+#[cfg(feature = "media")]
+mod session_input;
 #[cfg(any(windows, test))]
 mod supervisor;
 mod tailnet;
@@ -105,65 +100,6 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
-    /// Measure the real video pipeline over an in-process loopback WebRTC connection.
-    #[cfg(all(feature = "media", target_os = "linux"))]
-    #[command(hide = true)]
-    MediaBench {
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        seconds: u64,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Replay synthetic scenes or streaming Y4M clips through the real encode + transport pipeline.
-    #[cfg(feature = "media")]
-    #[command(hide = true)]
-    ReplayBench {
-        /// Built-in deterministic synthetic scene (ignored when --input is set).
-        #[arg(long, default_value = "scroll-grid")]
-        scene: String,
-        /// YUV4MPEG2 (.y4m) input path or "-" to stream from stdin (0 temp disk space).
-        #[arg(long)]
-        input: Option<PathBuf>,
-        /// Frame width for synthetic scenes (must be even, >= 160).
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Frame height for synthetic scenes (must be even, >= 64).
-        #[arg(long, default_value_t = 720)]
-        height: u32,
-        /// Target frame cadence in frames per second.
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=240))]
-        fps: u16,
-        /// Measured duration in seconds (excludes warmup).
-        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=3600))]
-        seconds: u64,
-        /// Warmup seconds excluded from measurements.
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(0..=60))]
-        warmup_seconds: u64,
-        /// Maximum video bitrate ceiling in kbps.
-        #[arg(long, default_value_t = 12_000)]
-        bitrate_kbps: u32,
-        /// Encoder preference: auto, hardware, or software.
-        #[arg(long, default_value = "auto")]
-        encoder: String,
-        /// Video codec: h264, hevc, or av1.
-        #[arg(long, default_value = "h264")]
-        codec: String,
-        /// Latency mode: responsiveness, balanced, or quality.
-        #[arg(long, default_value = "responsiveness")]
-        latency_mode: String,
-        /// Transport path: dc (low-latency data channels) or rtp.
-        #[arg(long, default_value = "dc")]
-        transport: String,
-        /// Skip post-run decode and PSNR/SSIM quality evaluation.
-        #[arg(long)]
-        no_quality: bool,
-        /// Maximum source reference frames retained in RAM for quality scoring.
-        #[arg(long, default_value_t = 48)]
-        max_ref_frames: usize,
-        /// Print machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
     /// Start the agent in this terminal, or show the viewer URL if it is already running.
     Run {
         /// Show detailed diagnostics instead of the short run status.
@@ -197,10 +133,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print a paste-ready debug report, or run built-in benchmark tools (`nanoctl debug bench`).
+    /// Print a paste-ready debug report.
     Debug {
-        #[command(subcommand)]
-        action: Option<DebugCommand>,
         /// Recent agent log lines to include.
         #[arg(long, default_value_t = diagnostics::REPORT_LOG_LINES)]
         lines: usize,
@@ -246,114 +180,6 @@ enum Command {
     RollbackUpdate,
     /// Commit a healthy update and delete retained rollback binaries.
     CommitUpdate,
-}
-
-#[derive(Debug, Subcommand)]
-enum DebugCommand {
-    /// Run built-in local or multi-host encode/transfer benchmarks (no Rust/Bun needed).
-    Bench {
-        #[command(subcommand)]
-        command: BenchCommand,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-#[allow(clippy::large_enum_variant)]
-enum BenchCommand {
-    /// Run the deterministic loopback benchmark suite directly from this executable.
-    #[cfg(feature = "media")]
-    Run {
-        /// Suite preset: quick, full, or stress.
-        #[arg(long, default_value = "quick")]
-        suite: String,
-        /// Comma-separated network profiles: lan,wifi,constrained,burst-loss.
-        #[arg(long)]
-        profiles: Option<String>,
-        /// Comma-separated synthetic scenes (overrides suite scene list).
-        #[arg(long)]
-        scenes: Option<String>,
-        /// Single local clip (.y4m or ffmpeg-supported video) to benchmark.
-        #[arg(long)]
-        input: Option<PathBuf>,
-        /// Local folder of clips (scanned recursively, or set NANOCTL_BENCH_CORPUS).
-        #[arg(long)]
-        corpus: Option<PathBuf>,
-        /// Maximum clips auto-discovered from --corpus (default 256; 0 = unlimited).
-        #[arg(long)]
-        max_clips: Option<usize>,
-        /// Skip synthetic scenes and run only --corpus clips.
-        #[arg(long)]
-        clips_only: bool,
-        /// Measured duration per case in seconds.
-        #[arg(long)]
-        seconds: Option<u64>,
-        /// Warmup seconds excluded from measurements.
-        #[arg(long, default_value_t = 2)]
-        warmup_seconds: u64,
-        /// Frame width (must be even, >= 160).
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Frame height (must be even, >= 64).
-        #[arg(long, default_value_t = 720)]
-        height: u32,
-        /// Target FPS.
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=240))]
-        fps: u16,
-        /// Encoder preference: auto, hardware, or software.
-        #[arg(long, default_value = "auto")]
-        encoder: String,
-        /// Video codec: h264, hevc, or av1.
-        #[arg(long, default_value = "h264")]
-        codec: String,
-        /// Latency mode: responsiveness, balanced, or quality.
-        #[arg(long, default_value = "responsiveness")]
-        latency_mode: String,
-        /// Transport path: dc or rtp.
-        #[arg(long, default_value = "dc")]
-        transport: String,
-        /// Skip post-run decode and PSNR/SSIM scoring.
-        #[arg(long)]
-        no_quality: bool,
-        /// Label saved in the JSON report.
-        #[arg(long, default_value = "current")]
-        label: String,
-        /// Write the full SuiteRunReport JSON to this file.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Print full JSON to stdout instead of a Markdown table.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run the real nanoctl server in bench mode for multi-host WebUI benchmarking.
-    Host {
-        /// Initial synthetic scene (scroll-grid, code-scroll, static-burst, noise, gradient).
-        #[arg(long, default_value = "scroll-grid")]
-        scene: String,
-        /// Optional single local clip (.y4m or ffmpeg-supported video).
-        #[arg(long)]
-        input: Option<PathBuf>,
-        /// Local folder of clips exposed to the WebUI bench picker (scanned recursively, or NANOCTL_BENCH_CORPUS).
-        #[arg(long)]
-        corpus: Option<PathBuf>,
-        /// Maximum clips auto-discovered from --corpus (default 256; 0 = unlimited).
-        #[arg(long)]
-        max_clips: Option<usize>,
-        /// Directory where host+client benchmark reports and summaries are saved.
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-        /// Stream width (must be even, >= 160).
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Stream height (must be even, >= 64).
-        #[arg(long, default_value_t = 720)]
-        height: u32,
-        /// Stream FPS.
-        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u16).range(1..=240))]
-        fps: u16,
-        /// Port to bind on the tailnet (defaults to 7339 so it can run alongside normal nanoctl).
-        #[arg(long, default_value_t = 7339)]
-        port: u16,
-    },
 }
 
 #[cfg(test)]
@@ -588,152 +414,7 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(2);
             }
         }
-        #[cfg(all(feature = "media", target_os = "linux"))]
-        Command::MediaBench { seconds, json } => {
-            let report = media_bench::run(seconds).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("{report}");
-            }
-        }
-        #[cfg(feature = "media")]
-        Command::ReplayBench {
-            scene,
-            input,
-            width,
-            height,
-            fps,
-            seconds,
-            warmup_seconds,
-            bitrate_kbps,
-            encoder,
-            codec,
-            latency_mode,
-            transport,
-            no_quality,
-            max_ref_frames,
-            json,
-        } => {
-            let options = replay_bench::ReplayOptions::parse(
-                &scene,
-                input,
-                width,
-                height,
-                fps,
-                seconds,
-                warmup_seconds,
-                bitrate_kbps,
-                &encoder,
-                &codec,
-                &latency_mode,
-                &transport,
-                !no_quality,
-                max_ref_frames,
-            )?;
-            let report = replay_bench::run(options).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                replay_bench::print_summary(&report);
-            }
-        }
-        Command::Debug {
-            action: Some(DebugCommand::Bench { command }),
-            ..
-        } => match command {
-            #[cfg(feature = "media")]
-            BenchCommand::Run {
-                suite,
-                profiles,
-                scenes,
-                input,
-                corpus,
-                max_clips,
-                clips_only,
-                seconds,
-                warmup_seconds,
-                width,
-                height,
-                fps,
-                encoder,
-                codec,
-                latency_mode,
-                transport,
-                no_quality,
-                label,
-                out,
-                json,
-            } => {
-                let corpus_path =
-                    corpus.or_else(|| std::env::var_os("NANOCTL_BENCH_CORPUS").map(PathBuf::from));
-                bench_host::run_standalone_suite(
-                    &suite,
-                    profiles.as_deref(),
-                    scenes.as_deref(),
-                    input.as_deref(),
-                    corpus_path.as_deref(),
-                    max_clips,
-                    clips_only,
-                    seconds,
-                    warmup_seconds,
-                    width,
-                    height,
-                    fps,
-                    &encoder,
-                    &codec,
-                    &latency_mode,
-                    &transport,
-                    no_quality,
-                    &label,
-                    out.as_deref(),
-                    json,
-                )?;
-            }
-            BenchCommand::Host {
-                scene,
-                input,
-                corpus,
-                max_clips,
-                out_dir,
-                width,
-                height,
-                fps,
-                port,
-            } => {
-                let mut config = AgentConfig::load_or_default(&config_path)?;
-                config.tailnet.port = port;
-                config.validate()?;
-                let corpus_path =
-                    corpus.or_else(|| std::env::var_os("NANOCTL_BENCH_CORPUS").map(PathBuf::from));
-                let bench = bench_host::BenchHostState::new(
-                    &scene,
-                    corpus_path.as_deref(),
-                    input.as_deref(),
-                    out_dir.as_deref(),
-                    max_clips,
-                    width,
-                    height,
-                    fps,
-                )?;
-                tracing::info!(
-                    target: "nanoctl::status",
-                    port,
-                    width,
-                    height,
-                    fps,
-                    clips = bench.clip_count(),
-                    out_dir = %bench.out_dir().display(),
-                    "nanoctl bench host starting — connect via the WebUI to start a multi-host benchmark"
-                );
-                service::run_bench_host(config, bench).await?;
-            }
-        },
-        Command::Debug {
-            action: None,
-            lines,
-            output,
-        } => {
+        Command::Debug { lines, output } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             let report = diagnostics::report(&config, Some(&config_path), lines).await;
             print!("{report}");

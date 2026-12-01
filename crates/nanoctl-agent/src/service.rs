@@ -17,32 +17,6 @@ pub async fn run(
     .await
 }
 
-/// Runs the real nanoctl server in benchmark mode (injected synthetic/clip video
-/// instead of desktop capture) without touching the background service lock.
-pub async fn run_bench_host(
-    config: AgentConfig,
-    bench: std::sync::Arc<crate::bench_host::BenchHostState>,
-) -> Result<()> {
-    #[cfg(all(feature = "media", windows))]
-    let _timer_resolution = TimerResolutionGuard::acquire();
-    let state = crate::server::ServerState::new_bench_host(
-        config.clone(),
-        crate::tailnet::real(&config.tailnet),
-        bench,
-    );
-    let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
-    let reason = tokio::signal::ctrl_c()
-        .await
-        .context("cannot listen for Ctrl+C")
-        .map(|()| "Ctrl+C")?;
-    tracing::info!(target: "nanoctl::status", reason, "Bench host shutting down");
-    shutdown.send_replace(true);
-    state.stop().await;
-    server.await??;
-    Ok(())
-}
-
 pub(crate) async fn wait_for_stop_request(control: &ServiceControl) -> Result<&'static str> {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     loop {
@@ -105,26 +79,6 @@ async fn run_until(
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
-    #[cfg(feature = "media")]
-    {
-        // Warm the stream replay window at boot so even a first-ever attach
-        // replays a tail instead of waiting for a pipeline cold start.
-        let (bitrate, fps, width, height, mode, encoder) = (
-            config.quality.max_bitrate_kbps,
-            crate::media::effective_max_fps(config.quality.max_fps),
-            config.quality.max_width,
-            config.quality.max_height,
-            config.quality.latency_mode,
-            config.quality.encoder,
-        );
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) =
-                crate::media::prime_replay(bitrate, fps, width, height, mode, encoder)
-            {
-                tracing::debug!(%error, "video replay warmup failed");
-            }
-        });
-    }
     let _ready = ready_file
         .map(|path| ReadyFile::create(path, ready_token.as_deref()))
         .transpose()?;
@@ -176,42 +130,12 @@ impl Drop for ReadyFile {
 }
 
 #[cfg(feature = "media")]
-pub(crate) fn spawn_media(
-    peer: &crate::rtc::HostPeer,
-    config: &AgentConfig,
-) -> crate::media::VideoPipeline {
-    crate::media::spawn_video(
-        peer.video_track(),
-        peer.video_data_channel(),
-        peer.keyframe_requests(),
-        peer.link_feedback(),
-        peer.video_network_sender(),
-        peer.viewer_limits(),
-        peer.display_selection(),
-        peer.display_selection_feedback_sender(),
-        peer.connection_state(),
-        crate::media::VideoQuality {
-            max_bitrate_kbps: config.quality.max_bitrate_kbps,
-            max_fps: crate::media::effective_max_fps(config.quality.max_fps),
-            max_width: config.quality.max_width,
-            max_height: config.quality.max_height,
-            latency_mode: config.quality.latency_mode,
-            encoder_preference: config.quality.encoder,
-            codec: peer.video_codec(),
-            h264_high: peer.h264_high(),
-            h264_cabac: peer.h264_cabac(),
-        },
-    )
-}
-
-#[cfg(feature = "media")]
 pub(crate) fn spawn_media_udp(
     session: &crate::udp_transport::UdpHostSession,
     config: &AgentConfig,
 ) -> crate::media::VideoPipeline {
     crate::media::spawn_video(
-        session.video_track(),
-        session.video_data_channel(),
+        session.video_stream(),
         session.keyframe_requests(),
         session.link_feedback(),
         session.video_network_sender(),
