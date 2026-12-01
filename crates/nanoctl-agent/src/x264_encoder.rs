@@ -675,6 +675,10 @@ struct Parameters {
 }
 
 #[cfg(test)]
+#[path = "x264_bench.rs"]
+mod x264_bench;
+
+#[cfg(test)]
 mod tests {
     const PIXELS: f64 = 1280.0 * 720.0;
 

@@ -139,6 +139,9 @@ static int fill_params(NanoX264 *context, x264_param_t *p) {
         p->rc.i_aq_mode = atoi(aq);
         if (colon && atof(colon + 1) > 0.0f)
             p->rc.f_aq_strength = (float)atof(colon + 1);
+    } else {
+        p->rc.i_aq_mode = X264_AQ_AUTOVARIANCE;
+        p->rc.f_aq_strength = 0.9f;
     }
     p->i_sync_lookahead = 0;
     p->rc.i_lookahead = 0;
