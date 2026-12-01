@@ -242,43 +242,9 @@ final class DCVideoTests: XCTestCase {
         XCTAssertGreaterThan(stats.lost, 0)
     }
 
-    func testInFlightKeyframeControlSignalDoesNotPoisonSequenceOrTriggerBogusLoss() {
-        let receiver = DCVideoReceiver()
-        receiver.receive(message(99, keyframe: true, payload: [0, 0, 0, 1, 0x67]))
-        receiver.receiveControl("KI100")
-        receiver.receiveControl("KI1000")
-        // Defense in depth: even raw ASCII text bytes must be rejected by
-        // header validation before touching sequence watermarks.
-        receiver.receive(Data("KI1000".utf8))
-        receiver.receive(fragment(100, keyframe: false, part: 0, parts: 2, payload: [0, 0, 0, 1, 0x41]))
-        Thread.sleep(forTimeInterval: 0.15)
-        receiver.receive(fragment(100, keyframe: false, part: 1, parts: 2, payload: [1, 2, 3]))
-        let status = receiver.statusSnapshot()
-        let stats = receiver.takeLinkStats()
-        XCTAssertEqual(status.expectedSeq, 101)
-        XCTAssertEqual(status.stats.gaps, 0)
-        XCTAssertEqual(stats.lost, 0)
-        XCTAssertEqual(stats.frames, 2)
-    }
 
-    func testInFlightKeyframeControlSignalPausesKeyframeRetries() {
-        let receiver = DCVideoReceiver()
-        let lock = NSLock()
-        var requests = 0
-        receiver.requestKeyframe = {
-            lock.lock()
-            requests += 1
-            lock.unlock()
-        }
-        receiver.begin()
-        Thread.sleep(forTimeInterval: 0.05)
-        receiver.receiveControl("KI42")
-        Thread.sleep(forTimeInterval: 0.55)
-        lock.lock()
-        let total = requests
-        lock.unlock()
-        XCTAssertEqual(total, 1, "in-flight keyframe signal must pause duplicate KF retries")
-    }
+
+
 
     func testStalePartialDeltaAfterSinglePartKeyframeDoesNotTriggerGap() {
         let receiver = DCVideoReceiver()

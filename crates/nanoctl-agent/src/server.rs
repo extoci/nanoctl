@@ -27,8 +27,6 @@ use crate::{
     tailnet::{self, Identity, Node, Tailnet},
 };
 
-include!(concat!(env!("OUT_DIR"), "/viewer.rs"));
-
 type ActiveSession = (watch::Sender<String>, tokio::task::JoinHandle<()>);
 
 async fn stop_session((stop, task): ActiveSession, reason: &'static str) {
@@ -47,33 +45,20 @@ pub struct ServerState {
     node: RwLock<Node>,
     active: Mutex<Option<ActiveSession>>,
     stopping: std::sync::atomic::AtomicBool,
-    pub bench_host: Option<Arc<crate::bench_host::BenchHostState>>,
 }
 
 impl ServerState {
     pub fn new(config: AgentConfig, tailnet: Arc<dyn Tailnet>) -> Arc<Self> {
-        Self::new_with_bench_host(config, tailnet, None)
+        Self::new_with_bench_host(config, tailnet)
     }
 
-    pub fn new_bench_host(
-        config: AgentConfig,
-        tailnet: Arc<dyn Tailnet>,
-        bench_host: Arc<crate::bench_host::BenchHostState>,
-    ) -> Arc<Self> {
-        Self::new_with_bench_host(config, tailnet, Some(bench_host))
-    }
-
-    fn new_with_bench_host(
-        config: AgentConfig,
-        tailnet: Arc<dyn Tailnet>,
-        bench_host: Option<Arc<crate::bench_host::BenchHostState>>,
-    ) -> Arc<Self> {
+    fn new_with_bench_host(config: AgentConfig, tailnet: Arc<dyn Tailnet>) -> Arc<Self> {
         if dev_user().is_some() {
             tracing::warn!(target: "nanoctl::status",
                 "DANGER: NANOCTL_DEV_LOOPBACK_USER enabled: loopback authentication and loopback ICE are trusted. DEVELOPMENT ONLY."
             );
         }
-        #[cfg(feature = "rtc")]
+        #[cfg(feature = "udp")]
         crate::codec::set_host_preference(config.quality.codec);
         #[cfg(all(feature = "media", not(test)))]
         {
@@ -87,7 +72,6 @@ impl ServerState {
             node: RwLock::new(Node::default()),
             active: Mutex::new(None),
             stopping: std::sync::atomic::AtomicBool::new(false),
-            bench_host,
         })
     }
 
@@ -108,7 +92,7 @@ impl ServerState {
             self.config.quality.encoder,
         ))
         .unwrap();
-        let mut payload = json!({
+        let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
             "version":env!("CARGO_PKG_VERSION"), "displays":capabilities["displays"],
             "remoteInput": capabilities["remoteInput"], "capabilities":capabilities,
@@ -116,9 +100,6 @@ impl ServerState {
             "dangerouslyLogEverything": crate::diagnostics::dangerously_enabled(),
             "viewer":{"identity":identity,"mayControl":control}
         });
-        if let Some(bench) = &self.bench_host {
-            payload["benchMode"] = bench.info_json();
-        }
         payload
     }
 
@@ -237,14 +218,8 @@ pub fn router(state: Arc<ServerState>, tls: bool) -> Router {
             "/v1/diagnostics/client-log",
             axum::routing::post(client_log),
         )
-        .route("/v1/bench/status", get(bench_status))
-        .route("/v1/bench/start", axum::routing::post(bench_start))
-        .route("/v1/bench/stop", axum::routing::post(bench_stop))
-        .route("/v1/bench/report", axum::routing::post(bench_report))
-        .route("/v1/bench/corpus", axum::routing::post(bench_corpus))
         .route("/v1/hosts", get(hosts))
         .route("/v1/connect", get(connect))
-        .fallback(get(asset))
         .with_state(state)
         .layer(Extension(tls))
         .layer(middleware::from_fn(security_headers))
@@ -437,149 +412,6 @@ async fn client_log(
     }
 }
 
-async fn bench_status(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(bench) = &state.bench_host else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => axum::Json(bench.status_json()).into_response(),
-        Ok((identity, false)) => forbidden(anyhow::anyhow!(
-            "identity={}: benchmark mode requires control permission",
-            identity.login
-        )),
-        Err(error) => forbidden(error),
-    }
-}
-
-async fn bench_start(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-    axum::Json(request): axum::Json<crate::bench_host::StartBenchRequest>,
-) -> Response {
-    let Some(bench) = &state.bench_host else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => match bench.start_and_wait(request).await {
-            Ok(payload) => axum::Json(payload).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, format!("{error}\n")).into_response(),
-        },
-        Ok((identity, false)) => forbidden(anyhow::anyhow!(
-            "identity={}: benchmark mode requires control permission",
-            identity.login
-        )),
-        Err(error) => forbidden(error),
-    }
-}
-
-async fn bench_stop(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(bench) = &state.bench_host else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => axum::Json(bench.stop()).into_response(),
-        Ok((identity, false)) => forbidden(anyhow::anyhow!(
-            "identity={}: benchmark mode requires control permission",
-            identity.login
-        )),
-        Err(error) => forbidden(error),
-    }
-}
-
-async fn bench_report(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-    axum::Json(request): axum::Json<crate::bench_host::SaveBenchReportRequest>,
-) -> Response {
-    let Some(bench) = &state.bench_host else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => match bench.save_report(request) {
-            Ok(payload) => axum::Json(payload).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, format!("{error}\n")).into_response(),
-        },
-        Ok((identity, false)) => forbidden(anyhow::anyhow!(
-            "identity={}: benchmark mode requires control permission",
-            identity.login
-        )),
-        Err(error) => forbidden(error),
-    }
-}
-
-async fn bench_corpus(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-    axum::Json(request): axum::Json<crate::bench_host::LoadCorpusRequest>,
-) -> Response {
-    let Some(bench) = &state.bench_host else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => match bench.load_corpus(request) {
-            Ok(payload) => axum::Json(payload).into_response(),
-            Err(error) => (StatusCode::BAD_REQUEST, format!("{error}\n")).into_response(),
-        },
-        Ok((identity, false)) => forbidden(anyhow::anyhow!(
-            "identity={}: benchmark mode requires control permission",
-            identity.login
-        )),
-        Err(error) => forbidden(error),
-    }
-}
-
-async fn asset(
-    State(state): State<Arc<ServerState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Extension(tls): Extension<bool>,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    if let Err(error) = state.authenticate(peer, &headers, false, tls).await {
-        return forbidden(error);
-    }
-    let path = if uri.path() == "/" {
-        "/index.html"
-    } else {
-        uri.path()
-    };
-    if let Some((_, bytes)) = ASSETS.iter().find(|(name, _)| *name == path) {
-        let mime = match path.rsplit('.').next() {
-            Some("html") => "text/html; charset=utf-8",
-            Some("js") => "text/javascript",
-            Some("css") => "text/css",
-            Some("svg") => "image/svg+xml",
-            Some("png") => "image/png",
-            Some("ico") => "image/x-icon",
-            Some("json") => "application/json",
-            Some("webmanifest") => "application/manifest+json",
-            Some("woff2") => "font/woff2",
-            _ => "application/octet-stream",
-        };
-        return ([(header::CONTENT_TYPE, mime)], *bytes).into_response();
-    }
-    if path == "/index.html" {
-        return axum::response::Html("<!doctype html><title>nanoctl</title><h1>nanoctl</h1><p>The viewer wasn't built. Build apps/viewer/dist and rebuild the agent.</p>").into_response();
-    }
-    StatusCode::NOT_FOUND.into_response()
-}
-
 async fn connect(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -647,28 +479,8 @@ async fn session(
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
-    #[cfg(feature = "media")]
-    {
-        // Seed the replay window while signaling runs: when it wins the race
-        // to the channel attach the very first join is as fast as a rejoin.
-        let (bitrate, fps, width, height, mode, encoder) = (
-            state.config.quality.max_bitrate_kbps,
-            crate::media::effective_max_fps(state.config.quality.max_fps),
-            state.config.quality.max_width,
-            state.config.quality.max_height,
-            state.config.quality.latency_mode,
-            state.config.quality.encoder,
-        );
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) =
-                crate::media::prime_replay(bitrate, fps, width, height, mode, encoder)
-            {
-                tracing::debug!(%error, "video replay warmup failed");
-            }
-        });
-    }
     let (outgoing, mut messages) = tokio::sync::mpsc::channel::<Value>(64);
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     let (audio_output, _) = watch::channel(None);
     #[cfg(all(feature = "media", target_os = "windows"))]
     let mut audio_selection = state
@@ -680,18 +492,14 @@ async fn session(
     let mut last_audio_message = None;
     #[cfg(all(feature = "media", target_os = "windows"))]
     let mut reports_audio_outputs = false;
-    #[cfg(feature = "rtc")]
-    let mut peer: Option<crate::rtc::HostPeer> = None;
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     let mut udp_session: Option<crate::udp_transport::UdpHostSession> = None;
     #[cfg(feature = "media")]
     let mut media: Option<crate::media::VideoPipeline> = None;
     #[cfg(feature = "media")]
     let mut media_restarts = 0;
-    #[cfg(feature = "rtc")]
-    let mut last_sequence = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     let mut failed_since: Option<tokio::time::Instant> = None;
     let reason = loop {
         tokio::select! {
@@ -716,16 +524,11 @@ async fn session(
                         tracing::warn!(%error, "media pipeline failed");
                     }
                     if media_restarts >= 2 { break "media-failed".into(); }
-                    if let Some(peer) = &peer { media = Some(crate::service::spawn_media(peer, &state.config)); }
-                    else if let Some(udp) = &udp_session { media = Some(crate::service::spawn_media_udp(udp, &state.config)); }
+                    if let Some(udp) = &udp_session { media = Some(crate::service::spawn_media_udp(udp, &state.config)); }
                     media_restarts += 1;
                 }
-                #[cfg(feature = "rtc")]
-                if let Some(peer) = &peer {
-                    if peer.connection_failed() {
-                        if failed_since.get_or_insert_with(tokio::time::Instant::now).elapsed() >= Duration::from_secs(15) { break "connection-failed".into(); }
-                    } else { failed_since = None; }
-                } else if let Some(udp) = &udp_session {
+                #[cfg(feature = "udp")]
+                if let Some(udp) = &udp_session {
                     if udp.connection_failed() {
                         if failed_since.get_or_insert_with(tokio::time::Instant::now).elapsed() >= Duration::from_secs(15) { break "connection-failed".into(); }
                     } else { failed_since = None; }
@@ -756,9 +559,9 @@ async fn session(
                     }
                     continue;
                 }
-                #[cfg(feature = "rtc")]
+                #[cfg(feature = "udp")]
                 if message["type"] == "udp-start" {
-                    if peer.is_some() || udp_session.is_some() {
+                    if udp_session.is_some() {
                         break "invalid-message".into();
                     }
                     let codecs: Vec<String> = message
@@ -820,14 +623,14 @@ async fn session(
                         }
                     }
                 }
-                #[cfg(feature = "rtc")]
+                #[cfg(feature = "udp")]
                 if message["type"] == "clipboard" {
                     if let Some(udp) = &udp_session {
                         udp.handle_reliable_control(text.as_bytes()).await;
                     }
                     continue;
                 }
-                #[cfg(feature = "rtc")]
+                #[cfg(feature = "udp")]
                 if message["type"] == "udp-control" {
                     if let Some(udp) = &udp_session {
                         if let Some(encoded) = message.get("base64").and_then(|v| v.as_str()) {
@@ -841,56 +644,12 @@ async fn session(
                     }
                     continue;
                 }
-                #[cfg(feature = "rtc")]
+                #[cfg(feature = "udp")]
                 if udp_session.is_some() { break "invalid-message".into(); }
-                if message["type"] != "signal" || !message["envelope"].is_object() { break "invalid-message".into(); }
-                #[cfg(not(feature = "rtc"))]
-                { let _ = &outgoing; break "rtc-unavailable".into(); }
-                #[cfg(feature = "rtc")]
-                {
-                    let envelope = &message["envelope"];
-                    let Some(sequence) = envelope["sequence"].as_u64() else { break "invalid-signal".into(); };
-                    if last_sequence.is_some_and(|last| sequence <= last) { continue; }
-                    let serialized = envelope.to_string();
-                    let result = if let Some(peer) = &peer {
-                        peer.add_signal(&serialized, &id, sequence).await
-                    } else if crate::rtc::is_offer_for_session(&serialized, &id) {
-                        match crate::rtc::HostPeer::answer_with_host_epoch(
-                            outgoing.clone(), id.clone(), &serialized, Vec::new(),
-                            webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::All,
-                            crate::rtc::host_epoch_seed(), state.config.features.remote_input && control,
-                            state.config.features.clipboard && state.config.features.remote_input && control,
-                            state.config.features.system_audio.then(|| audio_output.subscribe())).await {
-                            Ok(new_peer) => {
-                                #[cfg(feature = "media")]
-                                {
-                                    media = Some(if let Some(bench) = &state.bench_host {
-                                        crate::bench_host::spawn_host_media(
-                                            &new_peer,
-                                            &state.config,
-                                            bench.clone(),
-                                        )
-                                    } else {
-                                        crate::service::spawn_media(&new_peer, &state.config)
-                                    });
-                                }
-                                peer = Some(new_peer);
-                                Ok(true)
-                            }
-                            Err(error) => Err(error)
-                        }
-                    } else { Err(anyhow::anyhow!("first signal must be an offer")) };
-                    match result { Ok(true) => { last_sequence = Some(sequence); }, Ok(false) => break "viewer-ended".into(), Err(error) => {
-                        tracing::warn!(%error, "signaling failed"); break "invalid-signal".into();
-                    }}
-                }
+                break "invalid-message".into();
             }
         }
     };
-    #[cfg(feature = "media")]
-    if let Some(peer) = &peer {
-        peer.revoke_input();
-    }
     #[cfg(feature = "media")]
     if let Some(udp) = &udp_session {
         udp.revoke_input();
@@ -899,21 +658,9 @@ async fn session(
     if let Some(media) = media {
         media.stop().await;
     }
-    #[cfg(feature = "rtc")]
+    #[cfg(feature = "udp")]
     if let Some(udp) = udp_session {
         udp.close().await;
-        #[cfg(feature = "media")]
-        crate::media::release_session_memory().await;
-    }
-    #[cfg(feature = "rtc")]
-    if let Some(peer) = peer {
-        if reason == "connection-failed" || reason == "media-failed" {
-            let _ = peer.fail(&reason).await;
-        }
-        if let Err(error) = peer.close().await {
-            tracing::warn!(%error, reason, "WebRTC peer teardown failed");
-        }
-        drop(peer);
         #[cfg(feature = "media")]
         crate::media::release_session_memory().await;
     }
@@ -1226,203 +973,6 @@ mod tests {
             assert_eq!(info["capabilities"]["clipboard"], false);
             assert_eq!(info["remoteInput"], false);
         }
-    }
-
-    #[cfg(feature = "rtc")]
-    #[tokio::test]
-    async fn websocket_offer_answer_and_replacement() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
-        use webrtc::{
-            api::{APIBuilder, media_engine::MediaEngine},
-            peer_connection::{
-                configuration::RTCConfiguration, sdp::session_description::RTCSessionDescription,
-            },
-            rtp_transceiver::{
-                RTCRtpTransceiverInit, rtp_codec::RTPCodecType,
-                rtp_transceiver_direction::RTCRtpTransceiverDirection,
-            },
-        };
-        let node = Node {
-            ips: vec!["100.64.1.2".parse().unwrap()],
-            owner: "owner@example.com".into(),
-            ..Default::default()
-        };
-        let fake = Arc::new(crate::tailnet::FakeTailnet {
-            node: node.clone(),
-            identity: Identity {
-                login: node.owner.clone(),
-                ..Default::default()
-            },
-        });
-        let mut config = AgentConfig::default();
-        config.tailnet.serve_loopback = true;
-        let state = ServerState::new(config, fake);
-        *state.node.write().await = state.tailnet.status().await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = router(state.clone(), false);
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
-        let client = reqwest::Client::new();
-        let denied = client
-            .get(format!("http://{addr}/v1/info"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        assert!(denied.text().await.unwrap().contains("identity=anonymous"));
-        let info: Value = client
-            .get(format!("http://{addr}/v1/info"))
-            .header("Tailscale-User-Login", "owner@example.com")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(info["viewer"]["mayControl"], true);
-        let denied = client
-            .get(format!("http://{addr}/v1/hosts"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let hosts: Value = client
-            .get(format!("http://{addr}/v1/hosts"))
-            .header("Tailscale-User-Login", "owner@example.com")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(hosts["hosts"], json!([]));
-        assert_eq!(hosts["self"]["url"], "http://100.64.1.2:7337/");
-        assert_eq!(hosts["self"]["online"], true);
-        assert_eq!(hosts["self"]["os"], crate::platform::PLATFORM);
-        assert!(hosts["self"]["hostName"].is_string());
-        let request = || {
-            let mut request = format!("ws://{addr}/v1/connect")
-                .into_client_request()
-                .unwrap();
-            request
-                .headers_mut()
-                .insert("Origin", format!("http://{addr}").parse().unwrap());
-            request
-                .headers_mut()
-                .insert("Tailscale-User-Login", "owner@example.com".parse().unwrap());
-            request
-        };
-        let (mut socket, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
-        let hello: Value =
-            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(hello["type"], "hello");
-        let id = hello["sessionId"].as_str().unwrap();
-        let mut engine = MediaEngine::default();
-        engine.register_default_codecs().unwrap();
-        let controller = APIBuilder::new()
-            .with_media_engine(engine)
-            .build()
-            .new_peer_connection(RTCConfiguration::default())
-            .await
-            .unwrap();
-        controller
-            .add_transceiver_from_kind(
-                RTPCodecType::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    send_encodings: vec![],
-                }),
-            )
-            .await
-            .unwrap();
-        let offer = controller.create_offer(None).await.unwrap();
-        controller
-            .set_local_description(offer.clone())
-            .await
-            .unwrap();
-        socket.send(WsMessage::Text(json!({"type":"signal","envelope":{
-            "version":2,"sessionId":id,"controllerEpoch":"browser-epoch","hostEpoch":"","generation":0,
-            "sequence":1,"sender":"controller","sentAt":1,"payload":{"type":"offer","sdp":offer.sdp}
-        }}).to_string().into())).await.unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let message: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if message["envelope"]["payload"]["type"] == "answer" {
-                    break message;
-                }
-                assert_ne!(message["type"], "end", "{message}");
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(answer["envelope"]["sessionId"], id);
-        controller
-            .set_remote_description(
-                RTCSessionDescription::answer(
-                    answer["envelope"]["payload"]["sdp"]
-                        .as_str()
-                        .unwrap()
-                        .into(),
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let (mut second, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let message: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if message["type"] == "end" {
-                    assert_eq!(message["reason"], "replaced");
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(second.next().await.unwrap().unwrap().to_text().unwrap())
-                .unwrap()["type"],
-            "hello"
-        );
-        {
-            let mut active = state.active.lock().await;
-            let (stop, task) = active.take().unwrap();
-            *active = Some((
-                stop,
-                tokio::spawn(async move {
-                    task.await.unwrap();
-                    panic!("injected viewer teardown panic");
-                }),
-            ));
-        }
-        second.close(None).await.unwrap();
-        let (mut third, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
-        let hello = tokio::time::timeout(Duration::from_secs(10), third.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["type"],
-            "hello"
-        );
-        state.stop().await;
-        controller.close().await.unwrap();
-        server.abort();
     }
 
     #[test]

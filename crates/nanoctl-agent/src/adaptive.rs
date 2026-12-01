@@ -104,49 +104,6 @@ impl ViewerLimits {
     }
 }
 
-/// Viewer-measured data-channel link quality, sent as JSON on the reliable
-/// control channel. RTP feedback is blind while video rides the data channel,
-/// so this is the signal that lets the rate controller adapt to congestion.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ViewerLinkStats {
-    pub loss: f64,
-    pub rtt: Option<Duration>,
-    pub lost: Option<u64>,
-    pub received: Option<u64>,
-}
-
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
-pub fn parse_link_stats(data: &[u8]) -> Option<ViewerLinkStats> {
-    #[derive(serde::Deserialize)]
-    struct Envelope {
-        #[serde(rename = "type")]
-        kind: String,
-        loss: Option<f64>,
-        #[serde(rename = "rttMs")]
-        rtt_ms: Option<f64>,
-        lost: Option<u64>,
-        received: Option<u64>,
-    }
-    if !data.windows(12).any(|window| window == b"\"link-stats\"") {
-        return None;
-    }
-    let envelope: Envelope = serde_json::from_slice(data).ok()?;
-    if envelope.kind != "link-stats" {
-        return None;
-    }
-    let rtt = envelope
-        .rtt_ms
-        .filter(|ms| ms.is_finite() && *ms >= 0.0)
-        .map(|ms| Duration::from_secs_f64(ms / 1_000.0));
-    Some(ViewerLinkStats {
-        loss: envelope.loss?,
-        rtt,
-        lost: envelope.lost,
-        received: envelope.received,
-    })
-}
-
 pub struct RateController {
     ceiling: u32,
     max_fps: u16,
@@ -870,31 +827,6 @@ pub fn frame_changed(prev: &[u8], next: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn link_stats_parse_loss_reports() {
-        assert_eq!(
-            parse_link_stats(br#"{"type":"link-stats","loss":0.25,"rttMs":47}"#),
-            Some(ViewerLinkStats {
-                loss: 0.25,
-                rtt: Some(Duration::from_millis(47)),
-                lost: None,
-                received: None,
-            })
-        );
-        assert_eq!(
-            parse_link_stats(br#"{"type":"link-stats","loss":0.25}"#),
-            Some(ViewerLinkStats {
-                loss: 0.25,
-                rtt: None,
-                lost: None,
-                received: None,
-            })
-        );
-        assert_eq!(parse_link_stats(br#"{"type":"link-stats"}"#), None);
-        assert_eq!(parse_link_stats(br#"{"type":"quality","loss":0.5}"#), None);
-        assert_eq!(parse_link_stats(b"binary"), None);
-    }
 
     #[test]
     fn local_backpressure_cut_is_immediate_and_rate_limited() {

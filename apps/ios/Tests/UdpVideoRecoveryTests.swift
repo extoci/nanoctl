@@ -28,7 +28,7 @@ final class UdpVideoRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "hevc", candidates: codecs, now: 9), .retryUdp(["h264"]))
         XCTAssertEqual(codecs.filter { !recovery.failedCodecs.contains($0) }, ["h264"])
         recovery.beginAttempt()
-        XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "h264", candidates: codecs, now: 10), .useRtp)
+        XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "h264", candidates: codecs, now: 10), .stop)
     }
 
     func testDecodedOutputClearsThePendingCodecFailure() {
@@ -45,13 +45,13 @@ final class UdpVideoRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 8), .retryUdp(["av1"]))
         recovery.beginAttempt()
         XCTAssertTrue(recovery.failedCodecs.isEmpty)
-        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 16), .useRtp)
+        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 16), .stop)
         XCTAssertTrue(recovery.failedCodecs.isEmpty)
     }
 
     func testDeadUdpTransportDoesNotCycleThroughCodecs() {
         var recovery = UdpVideoRecovery()
-        XCTAssertEqual(recovery.handle(.transportFailed, codec: "av1", candidates: codecs, now: 0), .useRtp)
+        XCTAssertEqual(recovery.handle(.transportFailed, codec: "av1", candidates: codecs, now: 0), .reconnect)
         XCTAssertTrue(recovery.failedCodecs.isEmpty)
     }
 
@@ -72,7 +72,7 @@ final class UdpVideoRecoveryTests: XCTestCase {
         recovery.beginAttempt()
         _ = recovery.handle(.decodedFrames(1), codec: "av1", candidates: codecs, now: 9)
         _ = recovery.handle(.decodedFrames(2), codec: "av1", candidates: codecs, now: 10)
-        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 18), .useRtp)
+        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 18), .stop)
     }
 
     func testHostWithdrawalOfThePinnedEncoderStillOffersWorkingCodecs() {

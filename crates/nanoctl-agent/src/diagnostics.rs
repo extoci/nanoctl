@@ -465,7 +465,7 @@ fn os_version() -> String {
 fn features() -> String {
     let features: Vec<&str> = [
         ("media", cfg!(feature = "media")),
-        ("rtc", cfg!(feature = "rtc")),
+        ("udp", cfg!(feature = "udp")),
         ("x264", cfg!(feature = "x264")),
     ]
     .into_iter()

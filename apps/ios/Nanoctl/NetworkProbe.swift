@@ -93,7 +93,7 @@ final class NetworkProbe {
 
     func recordRender(at: Double, width: Int, height: Int, transport: VideoTransport) {
         renderedFrames.append(RenderedFrame(at: at - started, width: width, height: height,
-                                            transport: transport == .dataChannel ? "data-channel" : "rtp"))
+                                            transport: "UDP"))
         if renderedFrames.count > 5000 { renderedFrames.removeFirst(renderedFrames.count - 5000) }
     }
 

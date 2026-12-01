@@ -3,7 +3,6 @@ import CoreVideo
 import Foundation
 import OSLog
 import VideoToolbox
-import WebRTC
 
 private let av1Log = AppLogger(subsystem: "ai.nanoctl.viewer", category: "vtav1")
 
@@ -244,70 +243,3 @@ final class VTAV1CoreDecoder {
 /// stasel's bundled AV1 decoder is dav1d (software); on devices with an AV1
 /// decoder block this keeps AV1 viable without paying the CPU and latency cost
 /// of software 4K decode.
-final class VTAV1Decoder: NSObject, RTCVideoDecoder {
-    private let core = VTAV1CoreDecoder()
-    private var callback: RTCVideoDecoderCallback?
-
-    override init() {
-        super.init()
-        core.onFrame = { [weak self] imageBuffer, presentation in
-            guard let self else { return }
-            let frameBuffer = RTCCVPixelBuffer(pixelBuffer: imageBuffer)
-            let seconds = CMTimeGetSeconds(presentation)
-            let frame = RTCVideoFrame(
-                buffer: frameBuffer,
-                rotation: ._0,
-                timeStampNs: Int64(seconds * 1_000_000_000)
-            )
-            frame.timeStamp = Int32(bitPattern: UInt32(truncatingIfNeeded: presentation.value))
-            self.callback?(frame)
-        }
-    }
-
-    func setCallback(_ callback: @escaping RTCVideoDecoderCallback) {
-        self.callback = callback
-    }
-
-    func startDecode(withNumberOfCores numberOfCores: Int32) -> Int { 0 }
-
-    func release() -> Int {
-        core.invalidate()
-        return 0
-    }
-
-    func implementationName() -> String { "VideoToolbox-AV1" }
-
-    func decode(
-        _ image: RTCEncodedImage,
-        missingFrames: Bool,
-        codecSpecificInfo info: RTCCodecSpecificInfo?,
-        renderTimeMs: Int64
-    ) -> Int {
-        core.decode(
-            image.buffer,
-            timestamp: Int64(image.timeStamp),
-            timescale: 90_000,
-            isKey: image.frameType == .videoFrameKey
-        ) ? 0 : -1
-    }
-}
-
-/// Uses VideoToolbox for AV1 only when decoder creation actually succeeds and
-/// the bundled WebRTC factory for every other codec/fallback case.
-final class NanoctlDecoderFactory: NSObject, RTCVideoDecoderFactory {
-    private let fallback = RTCDefaultVideoDecoderFactory()
-
-    func supportedCodecs() -> [RTCVideoCodecInfo] { fallback.supportedCodecs() }
-
-    func createDecoder(_ info: RTCVideoCodecInfo) -> RTCVideoDecoder? {
-        if info.name.lowercased() == "av1" {
-            if #available(iOS 26.2, *) {
-                VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
-            }
-        }
-        if info.name.lowercased() == "av1", VTAV1CoreDecoder.videoToolboxAvailable {
-            return VTAV1Decoder()
-        }
-        return fallback.createDecoder(info)
-    }
-}

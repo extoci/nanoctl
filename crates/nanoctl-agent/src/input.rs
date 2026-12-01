@@ -562,11 +562,6 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
 }
 
 impl InputController {
-    #[cfg(target_os = "windows")]
-    pub(crate) fn display_geometry(&self) -> (i32, i32, u32, u32) {
-        (self.origin_x, self.origin_y, self.width, self.height)
-    }
-
     pub fn new() -> Result<Self> {
         let monitors = Monitor::all().context("cannot enumerate displays for input")?;
         let monitor = monitors
@@ -594,7 +589,7 @@ impl InputController {
     }
 
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
-        if bytes.len() > crate::rtc::MAX_CONTROL_MESSAGE_BYTES {
+        if bytes.len() > crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
             anyhow::bail!("control message exceeds maximum size");
         }
         let message: ControlMessage = if is_binary_input_message(bytes) {
@@ -890,13 +885,6 @@ impl InputController {
         {
             self.release_all();
         }
-    }
-
-    /// Idle every emulated pad without unplugging it: the right response to a
-    /// transient control-channel loss, as opposed to `revoke_gamepads` which
-    /// detaches the virtual controllers for good.
-    pub fn neutralize_gamepads(&mut self) {
-        self.gamepads.neutralize();
     }
 
     pub fn take_gamepad_feedback(&mut self) -> Vec<Vec<u8>> {
@@ -1213,7 +1201,7 @@ mod tests {
         assert!(!repeatable_key(Key::Shift));
         assert!(!repeatable_key(Key::Control));
     }
-    use crate::rtc::MAX_CONTROL_MESSAGE_BYTES;
+    use crate::session_input::MAX_CONTROL_MESSAGE_BYTES;
     use proptest::prelude::*;
 
     #[test]

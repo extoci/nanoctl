@@ -2,7 +2,6 @@ import AVFoundation
 import Observation
 import SwiftUI
 import UIKit
-import WebRTC
 
 @main
 @MainActor
@@ -51,12 +50,10 @@ final class ViewerModel {
 @MainActor
 final class Desktop {
     let session = Session()
-    let mailbox = FrameMailbox()
     let model = ViewerModel()
     lazy var gamepad = Gamepad(session: session)
     lazy var stage = Stage(desktop: self)
     weak var external: VideoView?
-    private var track: RTCVideoTrack?
     private var toastTask: Task<Void, Never>?
     private var airPlayCheck: Task<Void, Never>?
     private var discoveryTask: Task<Void, Never>?
@@ -66,9 +63,6 @@ final class Desktop {
     #endif
 
     init() {
-        mailbox.onFrame = { [weak self] in
-            Task { @MainActor in self?.session.markRtpMediaLive() }
-        }
         session.onChange = { [weak self] in self?.update() }
         session.onClipboard = { [weak self] _ in
             self?.show("Host clipboard copied to this device")
@@ -85,7 +79,7 @@ final class Desktop {
         }
     }
 
-    var hasVideo: Bool { session.track != nil || session.transport == .dataChannel }
+    var hasVideo: Bool { session.hasVideo }
 
     /// `@Observable` emits a mutation even when a setter receives the same
     /// value. The session stats loop calls `update()` every second, so
@@ -98,15 +92,8 @@ final class Desktop {
 
     func update() {
         let previousProgress = model.connectProgress
-        if track !== session.track {
-            track?.remove(mailbox)
-            mailbox.renderFrame(nil)
-            track = session.track
-            track?.add(mailbox)
-        }
         stage.update(external: external != nil)
-        let pixels = session.transport == .dataChannel ? session.pixelMailbox : nil
-        external?.show(track == nil ? nil : mailbox)
+        let pixels = hasVideo ? session.pixelMailbox : nil
         external?.show(pixels: pixels)
         UIApplication.shared.isIdleTimerDisabled = hasVideo
 
@@ -371,7 +358,7 @@ final class ExternalScene: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidDisconnect(_ scene: UIScene) {
         let video = window?.rootViewController?.view as? VideoView
-        video?.show(nil)
+        video?.show(pixels: nil)
         if desktop.external === video {
             desktop.external = nil
             desktop.update()

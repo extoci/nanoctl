@@ -1,10 +1,4 @@
 {
-  "ignorePatterns": [
-    "apps/viewer/dist/**",
-    "target/**",
-    "playwright-report/**",
-    "test-results/**",
-    "bun.lock"
-  ],
+  "ignorePatterns": ["target/**", "bun.lock", "artifacts/**"],
   "sortPackageJson": true
 }

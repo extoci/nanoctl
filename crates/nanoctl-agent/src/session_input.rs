@@ -1,0 +1,583 @@
+use bytes::Bytes;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
+const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
+
+#[derive(Clone)]
+enum InputSender {
+    Reliable(tokio::sync::mpsc::Sender<Bytes>),
+    Motion(Box<MotionSenders>),
+}
+
+enum InputReceiver {
+    Reliable(tokio::sync::mpsc::Receiver<Bytes>),
+    Motion(Box<MotionReceivers>),
+}
+
+type LatestReport = Option<Bytes>;
+
+const GAMEPAD_QUEUE_CAPACITY: usize = 32;
+
+/// The pointer lane keeps the latest report per kind. Gamepads cannot use one
+/// coalescing slot because button press/release transitions are events, not
+/// steady state; they use a small bounded queue instead. Touch contacts and
+/// motion sensors each get their own coalescing watch lane so independent
+/// reports cannot overwrite one another.
+#[derive(Clone)]
+struct MotionSenders {
+    pointer: tokio::sync::watch::Sender<LatestReport>,
+    gamepad: tokio::sync::mpsc::Sender<Bytes>,
+    extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
+}
+
+struct MotionReceivers {
+    pointer: tokio::sync::watch::Receiver<LatestReport>,
+    gamepad: tokio::sync::mpsc::Receiver<Bytes>,
+    extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
+}
+
+fn extended_lane(slot: usize, sublane: usize) -> usize {
+    slot * 4 + sublane
+}
+
+fn motion_channel() -> (MotionSenders, MotionReceivers) {
+    let (pointer, pointer_receiver) = tokio::sync::watch::channel(None);
+    let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
+    let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
+    let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
+    (
+        MotionSenders {
+            pointer,
+            gamepad,
+            extended_gamepads: extended_senders
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        },
+        MotionReceivers {
+            pointer: pointer_receiver,
+            gamepad: gamepad_receiver,
+            extended_gamepads: extended_receivers
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        },
+    )
+}
+
+fn is_gamepad_report(bytes: &[u8]) -> bool {
+    // Input wire v3: byte zero is the kind; kinds 2/12 are gamepad reports
+    // and kind 11 their heartbeat. Keep this local because the input module exists
+    // only with the media feature.
+    matches!(bytes.first().copied(), Some(2 | 11 | 12))
+}
+
+fn extended_gamepad_lane_index(bytes: &[u8]) -> Option<usize> {
+    let slot = usize::from(*bytes.get(1)?);
+    if slot >= 4 {
+        return None;
+    }
+    match bytes.first().copied() {
+        Some(16) => {
+            (bytes.get(2).copied()? < 2).then(|| extended_lane(slot, usize::from(bytes[2])))
+        }
+        Some(17) => match bytes.get(2).copied()? {
+            0 => Some(extended_lane(slot, 2)),
+            1 => Some(extended_lane(slot, 3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl InputReceiver {
+    async fn recv(&mut self) -> Option<Bytes> {
+        match self {
+            Self::Reliable(receiver) => receiver.recv().await,
+            Self::Motion(slots) => {
+                enum Lane {
+                    Pointer,
+                    Gamepad(Bytes),
+                    Extended(usize),
+                }
+                let [
+                    e0,
+                    e1,
+                    e2,
+                    e3,
+                    e4,
+                    e5,
+                    e6,
+                    e7,
+                    e8,
+                    e9,
+                    e10,
+                    e11,
+                    e12,
+                    e13,
+                    e14,
+                    e15,
+                ] = &mut slots.extended_gamepads;
+                let lane = tokio::select! {
+                    changed = slots.pointer.changed() => changed.ok().map(|()| Lane::Pointer),
+                    report = slots.gamepad.recv() => report.map(Lane::Gamepad),
+                    changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
+                    changed = e1.changed() => changed.ok().map(|()| Lane::Extended(1)),
+                    changed = e2.changed() => changed.ok().map(|()| Lane::Extended(2)),
+                    changed = e3.changed() => changed.ok().map(|()| Lane::Extended(3)),
+                    changed = e4.changed() => changed.ok().map(|()| Lane::Extended(4)),
+                    changed = e5.changed() => changed.ok().map(|()| Lane::Extended(5)),
+                    changed = e6.changed() => changed.ok().map(|()| Lane::Extended(6)),
+                    changed = e7.changed() => changed.ok().map(|()| Lane::Extended(7)),
+                    changed = e8.changed() => changed.ok().map(|()| Lane::Extended(8)),
+                    changed = e9.changed() => changed.ok().map(|()| Lane::Extended(9)),
+                    changed = e10.changed() => changed.ok().map(|()| Lane::Extended(10)),
+                    changed = e11.changed() => changed.ok().map(|()| Lane::Extended(11)),
+                    changed = e12.changed() => changed.ok().map(|()| Lane::Extended(12)),
+                    changed = e13.changed() => changed.ok().map(|()| Lane::Extended(13)),
+                    changed = e14.changed() => changed.ok().map(|()| Lane::Extended(14)),
+                    changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
+                }?;
+                match lane {
+                    Lane::Gamepad(report) => Some(report),
+                    Lane::Pointer => slots.pointer.borrow_and_update().clone(),
+                    Lane::Extended(index) => {
+                        slots.extended_gamepads[index].borrow_and_update().clone()
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputAdmission {
+    Accepted,
+    Oversized,
+    Closed,
+}
+
+pub(crate) fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
+    (bytes.len() == 2 && bytes[0] == 9).then(|| bytes[1] != 0)
+}
+
+async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmission {
+    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return InputAdmission::Oversized;
+    }
+    let accepted = match sender {
+        InputSender::Reliable(sender) => sender.send(bytes).await.is_ok(),
+        InputSender::Motion(slots) => {
+            if let Some(index) = extended_gamepad_lane_index(&bytes) {
+                slots.extended_gamepads[index].send(Some(bytes)).is_ok()
+            } else if is_gamepad_report(&bytes) {
+                slots.gamepad.send(bytes).await.is_ok()
+            } else {
+                slots.pointer.send(Some(bytes)).is_ok()
+            }
+        }
+    };
+    if accepted {
+        InputAdmission::Accepted
+    } else {
+        InputAdmission::Closed
+    }
+}
+/// Input queues and OS workers for native UDP sessions.
+#[cfg(feature = "media")]
+#[derive(Clone)]
+pub(crate) struct SessionInput {
+    reliable: InputSender,
+    motion: InputSender,
+}
+
+#[cfg(feature = "media")]
+impl SessionInput {
+    pub(crate) fn start(
+        input: Arc<std::sync::Mutex<crate::input::InputController>>,
+        display: tokio::sync::watch::Sender<String>,
+        feedback: tokio::sync::watch::Receiver<String>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        revoked: Arc<AtomicBool>,
+    ) -> (Self, Vec<tokio::task::JoinHandle<()>>) {
+        let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion, motion_receiver) = motion_channel();
+        let tasks = vec![
+            spawn_input_worker(
+                InputReceiver::Reliable(receiver),
+                input.clone(),
+                crate::input::InputLane::Reliable,
+                Some(display),
+                Some(feedback),
+                shutdown.clone(),
+                revoked.clone(),
+            ),
+            spawn_input_worker(
+                InputReceiver::Motion(Box::new(motion_receiver)),
+                input,
+                crate::input::InputLane::PointerMotion,
+                None,
+                None,
+                shutdown,
+                revoked,
+            ),
+        ];
+        (
+            Self {
+                reliable: InputSender::Reliable(reliable),
+                motion: InputSender::Motion(Box::new(motion)),
+            },
+            tasks,
+        )
+    }
+
+    pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
+        let sender = if reliable {
+            &self.reliable
+        } else {
+            &self.motion
+        };
+        let _ = admit_input_message(sender, bytes).await;
+    }
+}
+
+#[cfg(feature = "media")]
+#[allow(clippy::too_many_arguments)]
+fn spawn_input_worker(
+    mut receiver: InputReceiver,
+    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    lane: crate::input::InputLane,
+    display_selection: Option<tokio::sync::watch::Sender<String>>,
+    mut display_selection_feedback: Option<tokio::sync::watch::Receiver<String>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    input_revoked: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                feedback = async {
+                    match display_selection_feedback.as_mut() {
+                        Some(receiver) => receiver.changed().await.ok(),
+                        None => std::future::pending::<Option<()>>().await,
+                    }
+                } => {
+                    let Some(()) = feedback else {
+                        display_selection_feedback = None;
+                        continue;
+                    };
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    let Some(receiver) = display_selection_feedback.as_ref() else {
+                        continue;
+                    };
+                    let display_id = receiver.borrow().clone();
+                    if display_id.is_empty() {
+                        continue;
+                    }
+                    let input = input.clone();
+                    let input_revoked = input_revoked.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        if input_revoked.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let mut input = input
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
+                        if input_revoked.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        input.select_display(&display_id)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(error = %error, "display feedback rejected"),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "display feedback worker stopped unexpectedly");
+                            break;
+                        }
+                    }
+                }
+                bytes = receiver.recv() => {
+                    let Some(bytes) = bytes else {
+                        break;
+                    };
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    let input = input.clone();
+                    let input_revoked = input_revoked.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut input = input
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
+                        if input_revoked.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        #[cfg(target_os = "linux")]
+                        crate::media::trace::input(1, &bytes);
+                        let result = input.dispatch(&bytes, lane);
+                        #[cfg(target_os = "linux")]
+                        crate::media::trace::input(2, &bytes);
+                        result
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(Some(display_id))) => {
+                            if let Some(selection) = &display_selection {
+                                selection.send_replace(display_id);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(error = %error, "control message rejected");
+                            if error.downcast_ref::<enigo::InputError>().is_some() {
+                                tracing::warn!("host OS blocked remote input");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "input worker stopped unexpectedly");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(lane, crate::input::InputLane::Reliable)
+            && let Ok(mut input) = input.lock()
+        {
+            input.revoke_gamepads();
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_audio_enabled_control() {
+        assert_eq!(parse_audio_enabled(&[9, 0]), Some(false));
+        assert_eq!(parse_audio_enabled(&[9, 1]), Some(true));
+        assert_eq!(
+            parse_audio_enabled(br#"{"type":"audio","enabled":true}"#),
+            None
+        );
+        assert_eq!(parse_audio_enabled(&[9]), None);
+    }
+    #[tokio::test]
+    async fn bounds_control_queue_memory_and_work() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let sender = InputSender::Reliable(sender);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES])).await,
+            InputAdmission::Accepted
+        );
+        let pending = admit_input_message(&sender, Bytes::from_static(&[1]));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap().len(),
+            MAX_CONTROL_MESSAGE_BYTES
+        );
+        assert_eq!(pending.await, InputAdmission::Accepted);
+        assert_eq!(receiver.recv().await.unwrap(), vec![1]);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES + 1])).await,
+            InputAdmission::Oversized
+        );
+        drop(receiver);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from_static(&[0])).await,
+            InputAdmission::Closed
+        );
+    }
+    #[tokio::test]
+    async fn reliable_key_and_text_bursts_arrive_in_order_without_pacing() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let sender = InputSender::Reliable(sender);
+        let mut receiver = InputReceiver::Reliable(receiver);
+        let events: Vec<_> = (0..3000).map(|index| {
+            let event = match index % 3 {
+                0 => serde_json::json!({"type":"key", "action":"down", "code":"KeyA", "key":"a", "repeat":false, "sequence":index}),
+                1 => serde_json::json!({"type":"key", "action":"up", "code":"KeyA", "key":"a", "repeat":false, "sequence":index}),
+                _ => serde_json::json!({"type":"text", "text":format!("commit-{index}-日本語"), "sequence":index}),
+            };
+            serde_json::to_vec(&event).unwrap()
+        }).collect();
+        for event in &events[..1000] {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from(event.clone())).await,
+                InputAdmission::Accepted
+            );
+        }
+        let expected = events.clone();
+        let producer = tokio::spawn(async move {
+            for event in &events[1000..] {
+                assert_eq!(
+                    admit_input_message(&sender, Bytes::from(event.clone())).await,
+                    InputAdmission::Accepted
+                );
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for event in expected {
+                assert_eq!(receiver.recv().await.unwrap(), event);
+            }
+            producer.await.unwrap();
+            assert!(receiver.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn saturated_gamepad_queue_delivers_the_final_release() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for _ in 0..GAMEPAD_QUEUE_CAPACITY {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from_static(&[12, 1])).await,
+                InputAdmission::Accepted
+            );
+        }
+        let (admission, reports) = tokio::join!(
+            admit_input_message(&sender, Bytes::from_static(&[12, 0])),
+            async {
+                let mut reports = Vec::new();
+                for _ in 0..=GAMEPAD_QUEUE_CAPACITY {
+                    reports.push(receiver.recv().await.unwrap());
+                }
+                reports
+            }
+        );
+        assert_eq!(admission, InputAdmission::Accepted);
+        assert_eq!(reports.last().unwrap().as_ref(), &[12, 0]);
+    }
+    #[tokio::test]
+    async fn pointer_motion_is_coalesced_to_the_latest_event() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for index in 0_u32..500 {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from(index.to_be_bytes().to_vec())).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(
+            receiver.recv().await.unwrap().as_ref(),
+            499_u32.to_be_bytes()
+        );
+    }
+    #[tokio::test]
+    async fn extended_gamepad_motion_coalesces_per_controller_slot() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch = |slot: u8, x: u8| Bytes::from(vec![16, slot, 0, 1, x, 0, 0, 0]);
+        for message in [touch(0, 1), touch(1, 2), touch(0, 3)] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = [
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [vec![16, 0, 0, 1, 3, 0, 0, 0], vec![16, 1, 0, 1, 2, 0, 0, 0]]
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn gamepad_snapshots_and_pointer_motion_coalesce_in_separate_slots() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let pointer = |x: u32| {
+            let x = x.min(65535) as u16;
+            vec![1, x as u8, (x >> 8) as u8, 0, 0]
+        };
+        let gamepad = |x: u32| {
+            let x = x.min(32767) as u16;
+            vec![
+                2,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                x as u8,
+                (x >> 8) as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        };
+        // Each viewer frame sends its pointer move just before the frame's gamepad poll.
+        for frame in 1_u32..=GAMEPAD_QUEUE_CAPACITY as u32 {
+            for message in [pointer(frame), gamepad(frame)] {
+                assert_eq!(
+                    admit_input_message(&sender, Bytes::from(message)).await,
+                    InputAdmission::Accepted
+                );
+            }
+        }
+        let mut delivered = vec![
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [pointer(GAMEPAD_QUEUE_CAPACITY as u32), gamepad(1)]
+        );
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(2));
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(3));
+    }
+    #[tokio::test]
+    async fn extended_touch_and_motion_use_independent_coalescing_lanes() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch0 = Bytes::from_static(&[16, 0, 0, 1, 0, 2, 0]);
+        let touch1 = Bytes::from_static(&[16, 0, 1, 3, 0, 4, 0]);
+        let gyro = Bytes::from_static(&[17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let accel = Bytes::from_static(&[17, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for message in [touch0.clone(), touch1.clone(), gyro.clone(), accel.clone()] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = Vec::new();
+        for _ in 0..4 {
+            delivered.push(receiver.recv().await.unwrap());
+        }
+        delivered.sort();
+        let mut expected = vec![touch0, touch1, gyro, accel];
+        expected.sort();
+        assert_eq!(delivered, expected);
+    }
+}

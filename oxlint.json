@@ -5,5 +5,5 @@
     "suspicious": "error",
     "perf": "warn"
   },
-  "ignorePatterns": ["apps/viewer/dist/**", "target/**"]
+  "ignorePatterns": ["target/**", "artifacts/**"]
 }
