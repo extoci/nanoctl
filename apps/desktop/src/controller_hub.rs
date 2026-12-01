@@ -7,6 +7,8 @@ use crate::dualsense::{
     build_serial_info_request, colorway_from_serial, decode_sony_input, encode_ds4_output,
     encode_dualsense_output, parse_serial_from_system_info_report, parse_sony_calibration,
 };
+use crate::protocol::GamepadFeedback;
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Gamepad, Gilrs};
 use hidapi::{HidApi, HidDevice};
 use std::collections::HashMap;
@@ -85,6 +87,10 @@ pub struct ControllerSnapshot {
 
 #[derive(Debug, Clone)]
 pub enum ControllerCommand {
+    HostFeedback {
+        id: String,
+        feedback: GamepadFeedback,
+    },
     SetOutput {
         id: String,
         output: DualSenseOutput,
@@ -115,6 +121,7 @@ struct OpenSonyHid {
     sequence: u8,
     bt_fade_cleared: bool,
     rumble_until: Option<Instant>,
+    trigger_until: Option<Instant>,
     reports_in_window: u32,
     window_start: Instant,
     rainbow_phase: f32,
@@ -148,6 +155,7 @@ impl OpenSonyHid {
     fn reset_and_flush(&mut self) {
         self.state.rainbow = false;
         self.rumble_until = None;
+        self.trigger_until = None;
         self.state.output = DualSenseOutput::default();
         self.write_output();
     }
@@ -208,6 +216,50 @@ impl Drop for ControllerHub {
     }
 }
 
+fn feedback_duration(duration_ms: u16) -> Duration {
+    Duration::from_millis(if duration_ms == 0 {
+        500
+    } else {
+        u64::from(duration_ms).clamp(50, 2_000)
+    })
+}
+
+fn apply_host_feedback(output: &mut DualSenseOutput, feedback: &GamepadFeedback) -> bool {
+    match feedback {
+        GamepadFeedback::Rumble {
+            low_frequency,
+            high_frequency,
+            ..
+        } => {
+            output.rumble_left = (u32::from(*low_frequency) * 255 / 65_535) as u8;
+            output.rumble_right = (u32::from(*high_frequency) * 255 / 65_535) as u8;
+        }
+        GamepadFeedback::TriggerRumble { left, right, .. } => {
+            let vibration = |value: u16| {
+                if value == 0 {
+                    TriggerEffect::Off
+                } else {
+                    TriggerEffect::Vibration {
+                        position: 0,
+                        amplitude: ((u32::from(value) * 7 / 65_535) + 1) as u8,
+                        frequency: 60,
+                    }
+                }
+            };
+            output.left_trigger = vibration(*left);
+            output.right_trigger = vibration(*right);
+        }
+        GamepadFeedback::Led {
+            red, green, blue, ..
+        } => output.lightbar_rgb = [*red, *green, *blue],
+        // Legacy snapshots do not advertise sensor streaming or adaptive trigger commands.
+        GamepadFeedback::SensorRate { .. }
+        | GamepadFeedback::AdaptiveTriggers { .. }
+        | GamepadFeedback::Unknown { .. } => return false,
+    }
+    true
+}
+
 fn run_worker(
     snapshot: Arc<Mutex<ControllerSnapshot>>,
     cmd_rx: async_channel::Receiver<ControllerCommand>,
@@ -220,6 +272,7 @@ fn run_worker(
     };
     let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
     let mut gilrs = Gilrs::new().ok();
+    let mut effects: HashMap<String, Effect> = HashMap::new();
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut buf = [0u8; 128];
 
@@ -229,6 +282,73 @@ fn run_worker(
         let mut should_shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
+                ControllerCommand::HostFeedback { id, feedback } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        if apply_host_feedback(&mut dev.state.output, &feedback) {
+                            match &feedback {
+                                GamepadFeedback::Rumble { duration_ms, .. } => {
+                                    dev.rumble_until =
+                                        Some(Instant::now() + feedback_duration(*duration_ms));
+                                }
+                                GamepadFeedback::TriggerRumble { .. } => {
+                                    dev.trigger_until = Some(Instant::now() + feedback_duration(0));
+                                }
+                                _ => {}
+                            }
+                            dev.write_output();
+                        }
+                    } else if let (
+                        Some(g),
+                        GamepadFeedback::Rumble {
+                            low_frequency,
+                            high_frequency,
+                            duration_ms,
+                            ..
+                        },
+                    ) = (gilrs.as_mut(), feedback)
+                    {
+                        if let Some(old) = effects.remove(&id) {
+                            let _ = old.stop();
+                        }
+                        if low_frequency != 0 || high_frequency != 0 {
+                            let gid = g
+                                .gamepads()
+                                .find(|(gid, _)| format!("gilrs:{gid:?}") == id)
+                                .map(|(gid, _)| gid);
+                            if let Some(gid) = gid {
+                                let duration = Ticks::from(feedback_duration(duration_ms));
+                                if let Ok(effect) = EffectBuilder::new()
+                                    .add_effect(BaseEffect {
+                                        kind: BaseEffectType::Strong {
+                                            magnitude: low_frequency,
+                                        },
+                                        scheduling: Replay {
+                                            play_for: duration,
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    })
+                                    .add_effect(BaseEffect {
+                                        kind: BaseEffectType::Weak {
+                                            magnitude: high_frequency,
+                                        },
+                                        scheduling: Replay {
+                                            play_for: duration,
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    })
+                                    .gamepads(&[gid])
+                                    .repeat(Repeat::For(duration))
+                                    .finish(g)
+                                {
+                                    let _ = effect.play();
+                                    effects.insert(id, effect);
+                                }
+                            }
+                        }
+                    }
+                }
                 ControllerCommand::SetOutput { id, output } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
                         dev.state.output = output;
@@ -273,6 +393,10 @@ fn run_worker(
             }
         }
         if should_shutdown {
+            for effect in effects.values() {
+                let _ = effect.stop();
+            }
+            effects.clear();
             for dev in sony_devices.values_mut() {
                 dev.stop_actuators_on_close();
             }
@@ -390,6 +514,7 @@ fn run_worker(
                                     sequence: 0,
                                     bt_fade_cleared: false,
                                     rumble_until: None,
+                                    trigger_until: None,
                                     reports_in_window: 0,
                                     window_start: Instant::now(),
                                     rainbow_phase: 0.0,
@@ -446,6 +571,12 @@ fn run_worker(
                 dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
                 dev.reports_in_window = 0;
                 dev.window_start = now;
+            }
+            if dev.trigger_until.is_some_and(|until| now >= until) {
+                dev.trigger_until = None;
+                dev.state.output.left_trigger = TriggerEffect::Off;
+                dev.state.output.right_trigger = TriggerEffect::Off;
+                dev.write_output();
             }
             if let Some(until) = dev.rumble_until {
                 if now >= until {
@@ -746,4 +877,60 @@ pub fn preview_dualshock4_state(
     s.battery_percent = Some(72);
     s.charging = false;
     s
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    use crate::protocol::UdpGamepadFeedbackSequenceValidator;
+
+    #[test]
+    fn accepted_feedback_updates_outputs_and_a_stale_packet_cannot_restart_rumble() {
+        let rumble = |seq: u32, low: u16, high: u16| {
+            let mut payload = seq.to_le_bytes().to_vec();
+            payload.extend_from_slice(&[19, 1, 0, 6]);
+            payload.extend_from_slice(&low.to_le_bytes());
+            payload.extend_from_slice(&high.to_le_bytes());
+            payload.extend_from_slice(&500_u16.to_le_bytes());
+            payload
+        };
+        let mut validator = UdpGamepadFeedbackSequenceValidator::default();
+        let mut output = DualSenseOutput::default();
+        let start = rumble(10, u16::MAX, 0);
+        assert!(apply_host_feedback(
+            &mut output,
+            &validator.accept(&start).unwrap()
+        ));
+        assert_eq!((output.rumble_left, output.rumble_right), (255, 0));
+        assert!(apply_host_feedback(
+            &mut output,
+            &validator.accept(&rumble(11, 0, 0)).unwrap()
+        ));
+        assert!(validator.accept(&start).is_none());
+        assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
+        apply_host_feedback(
+            &mut output,
+            &GamepadFeedback::TriggerRumble {
+                slot: 0,
+                left: u16::MAX,
+                right: 0,
+            },
+        );
+        assert!(matches!(
+            output.left_trigger,
+            TriggerEffect::Vibration { .. }
+        ));
+        assert_eq!(output.right_trigger, TriggerEffect::Off);
+        apply_host_feedback(
+            &mut output,
+            &GamepadFeedback::Led {
+                slot: 0,
+                red: 1,
+                green: 2,
+                blue: 3,
+            },
+        );
+        assert_eq!(output.lightbar_rgb, [1, 2, 3]);
+        assert_eq!(feedback_duration(u16::MAX), Duration::from_secs(2));
+    }
 }

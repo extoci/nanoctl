@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::PathBuf};
 use url::Url;
@@ -132,6 +133,8 @@ pub struct HostInfo {
     #[serde(default)]
     pub displays: Option<Vec<DisplayInfo>>,
     pub remoteInput: bool,
+    #[serde(default, rename = "udpTransport")]
+    pub udp_transport: Option<bool>,
     pub viewer: ViewerInfo,
     pub capabilities: Capabilities,
 }
@@ -147,6 +150,9 @@ impl HostInfo {
     pub fn audio_available(&self) -> bool {
         self.capabilities.systemAudio == Some(true) || self.capabilities.audioOutputs.is_some()
     }
+    pub fn supports_udp(&self) -> bool {
+        self.udp_transport == Some(true)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,8 +160,22 @@ impl HostInfo {
 pub enum ServerMessage {
     #[serde(rename = "hello")]
     Hello { sessionId: String, host: HostInfo },
-    #[serde(rename = "signal")]
-    Signal { envelope: SignalEnvelope },
+    #[serde(rename = "udp-ready")]
+    UdpReady {
+        address: String,
+        port: u16,
+        token: String,
+        codec: String,
+        audio: bool,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default, rename = "videoRepair")]
+        video_repair: Option<bool>,
+    },
+    #[serde(rename = "clipboard")]
+    Clipboard { text: String },
+    #[serde(rename = "udp-feedback")]
+    UdpFeedback { base64: String },
     #[serde(rename = "end")]
     End { reason: String },
     #[serde(rename = "audio-outputs")]
@@ -165,97 +185,285 @@ pub enum ServerMessage {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignalPayload {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sdp: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sdpMid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sdpMLineIndex: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usernameFragment: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+pub fn encode_udp_start_json(codecs: &[&str], audio: bool) -> String {
+    serde_json::json!({
+        "type": "udp-start",
+        "codecs": codecs,
+        "audio": audio,
+    })
+    .to_string()
 }
-impl SignalPayload {
-    pub fn offer(sdp: String) -> Self {
-        Self {
-            kind: "offer".into(),
-            sdp: Some(sdp),
-            candidate: None,
-            sdpMid: None,
-            sdpMLineIndex: None,
-            usernameFragment: None,
-            reason: None,
+
+pub fn encode_udp_control_json(bytes: &[u8]) -> String {
+    serde_json::json!({
+        "type": "udp-control",
+        "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+    .to_string()
+}
+
+pub fn encode_clipboard_json(text: &str) -> String {
+    serde_json::json!({
+        "type": "clipboard",
+        "text": text,
+    })
+    .to_string()
+}
+
+pub fn encode_select_audio_output_json(output_id: Option<&str>) -> String {
+    serde_json::json!({
+        "type": "select-audio-output",
+        "outputId": output_id,
+    })
+    .to_string()
+}
+
+pub fn encode_end_json() -> String {
+    serde_json::json!({ "type": "end" }).to_string()
+}
+
+pub const UDP_PROTO_VERSION: u8 = 1;
+pub const UDP_HEADER_LEN: usize = 10;
+pub const UDP_VIDEO_CHUNK: usize = 1160;
+pub const UDP_REPAIR_MAX_PARTS: usize = 256;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpPacketKind {
+    Hello = 0x01,
+    HelloAck = 0x02,
+    Ping = 0x03,
+    Pong = 0x04,
+    Video = 0x10,
+    Audio = 0x11,
+    Input = 0x20,
+    KeyframeReq = 0x21,
+    LinkStats = 0x22,
+    GamepadFeedback = 0x23,
+    VideoRepair = 0x24,
+    RttReport = 0x25,
+}
+
+impl UdpPacketKind {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x01 => Some(Self::Hello),
+            0x02 => Some(Self::HelloAck),
+            0x03 => Some(Self::Ping),
+            0x04 => Some(Self::Pong),
+            0x10 => Some(Self::Video),
+            0x11 => Some(Self::Audio),
+            0x20 => Some(Self::Input),
+            0x21 => Some(Self::KeyframeReq),
+            0x22 => Some(Self::LinkStats),
+            0x23 => Some(Self::GamepadFeedback),
+            0x24 => Some(Self::VideoRepair),
+            0x25 => Some(Self::RttReport),
+            _ => None,
         }
     }
-    pub fn candidate(
-        candidate: String,
-        mid: Option<String>,
-        index: Option<u16>,
-        ufrag: Option<String>,
-    ) -> Self {
-        Self {
-            kind: "ice-candidate".into(),
-            sdp: None,
-            candidate: Some(candidate),
-            sdpMid: mid,
-            sdpMLineIndex: index,
-            usernameFragment: ufrag,
-            reason: None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpPacketHeader {
+    pub kind: UdpPacketKind,
+    pub flags: u8,
+    pub token: u64,
+}
+
+pub fn parse_udp_token(token_hex: &str) -> Result<u64> {
+    if token_hex.is_empty() || token_hex.len() > 16 {
+        bail!("Invalid UDP session token length");
+    }
+    u64::from_str_radix(token_hex, 16).context("Invalid UDP session token")
+}
+
+pub fn encode_udp_packet(kind: UdpPacketKind, flags: u8, token: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+    out.push((UDP_PROTO_VERSION << 6) | (kind as u8 & 0x3F));
+    out.push(flags);
+    out.extend_from_slice(&token.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_udp_packet(bytes: &[u8]) -> Option<(UdpPacketHeader, &[u8])> {
+    if bytes.len() < UDP_HEADER_LEN {
+        return None;
+    }
+    if (bytes[0] >> 6) != UDP_PROTO_VERSION {
+        return None;
+    }
+    let kind = UdpPacketKind::from_u8(bytes[0] & 0x3F)?;
+    let flags = bytes[1];
+    let token = u64::from_le_bytes(bytes[2..10].try_into().ok()?);
+    Some((
+        UdpPacketHeader { kind, flags, token },
+        &bytes[UDP_HEADER_LEN..],
+    ))
+}
+
+pub fn encode_link_stats(received: u32, lost: u32, rtt_ms: u16) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    out[0..4].copy_from_slice(&received.to_le_bytes());
+    out[4..8].copy_from_slice(&lost.to_le_bytes());
+    out[8..10].copy_from_slice(&rtt_ms.to_le_bytes());
+    out
+}
+
+pub fn encode_rtt_report(rtt_ms: u16) -> [u8; 2] {
+    rtt_ms.to_le_bytes()
+}
+
+pub fn encode_video_repair(seq: u32, missing_parts: &[u16]) -> Vec<u8> {
+    let count = missing_parts.len().min(UDP_REPAIR_MAX_PARTS);
+    let mut out = Vec::with_capacity(4 + count * 2);
+    out.extend_from_slice(&seq.to_le_bytes());
+    for &part in &missing_parts[..count] {
+        out.extend_from_slice(&part.to_le_bytes());
+    }
+    out
+}
+
+pub fn decode_audio_payload(payload: &[u8]) -> Option<(u32, u32, &[u8])> {
+    if payload.len() <= 8 {
+        return None;
+    }
+    let seq = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+    let timestamp = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    Some((seq, timestamp, &payload[8..]))
+}
+
+pub const GAMEPAD_FEEDBACK_KIND: u8 = 19;
+pub const GAMEPAD_FEEDBACK_MAX_PAYLOAD: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GamepadFeedback {
+    Rumble {
+        slot: u8,
+        low_frequency: u16,
+        high_frequency: u16,
+        duration_ms: u16,
+    },
+    TriggerRumble {
+        slot: u8,
+        left: u16,
+        right: u16,
+    },
+    Led {
+        slot: u8,
+        red: u8,
+        green: u8,
+        blue: u8,
+    },
+    SensorRate {
+        slot: u8,
+        sensor: u8,
+        rate_hz: u16,
+    },
+    AdaptiveTriggers {
+        slot: u8,
+        payload: Vec<u8>,
+    },
+    Unknown {
+        tag: u8,
+        slot: u8,
+        payload: Vec<u8>,
+    },
+}
+
+pub fn decode_gamepad_feedback(data: &[u8]) -> Option<GamepadFeedback> {
+    if data.len() < 4 || data[0] != GAMEPAD_FEEDBACK_KIND {
+        return None;
+    }
+    let tag = data[1];
+    let slot = data[2];
+    let len = usize::from(data[3]);
+    if slot > 3 || len > GAMEPAD_FEEDBACK_MAX_PAYLOAD || data.len() != 4 + len {
+        return None;
+    }
+    let payload = &data[4..];
+    match tag {
+        1 if len == 6 => Some(GamepadFeedback::Rumble {
+            slot,
+            low_frequency: u16::from_le_bytes([payload[0], payload[1]]),
+            high_frequency: u16::from_le_bytes([payload[2], payload[3]]),
+            duration_ms: u16::from_le_bytes([payload[4], payload[5]]),
+        }),
+        2 if len == 4 => Some(GamepadFeedback::TriggerRumble {
+            slot,
+            left: u16::from_le_bytes([payload[0], payload[1]]),
+            right: u16::from_le_bytes([payload[2], payload[3]]),
+        }),
+        3 if len == 3 => Some(GamepadFeedback::Led {
+            slot,
+            red: payload[0],
+            green: payload[1],
+            blue: payload[2],
+        }),
+        4 if len == 3 => {
+            let sensor = payload[0];
+            if sensor > 1 {
+                return None;
+            }
+            Some(GamepadFeedback::SensorRate {
+                slot,
+                sensor,
+                rate_hz: u16::from_le_bytes([payload[1], payload[2]]),
+            })
+        }
+        5 if (1..=22).contains(&len) => Some(GamepadFeedback::AdaptiveTriggers {
+            slot,
+            payload: payload.to_vec(),
+        }),
+        6..=255 => Some(GamepadFeedback::Unknown {
+            tag,
+            slot,
+            payload: payload.to_vec(),
+        }),
+        _ => None,
+    }
+}
+
+/// Validates sequenced transient gamepad haptics delivered over UDP.
+/// Payload format: `[u32 sequence LE][wire-v3 feedback]`.
+/// Each slot has independent rumble and trigger-rumble lanes using wrapping
+/// serial comparison so a delayed nonzero packet cannot restart motors after a stop.
+#[derive(Default)]
+pub struct UdpGamepadFeedbackSequenceValidator {
+    last_sequences: [Option<u32>; 8],
+}
+
+impl UdpGamepadFeedbackSequenceValidator {
+    pub fn accept(&mut self, payload: &[u8]) -> Option<GamepadFeedback> {
+        if payload.len() < 8 {
+            return None;
+        }
+        let sequence = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+        let feedback = decode_gamepad_feedback(&payload[4..])?;
+        let lane = Self::lane(&feedback)?;
+        if let Some(last) = self.last_sequences[lane] {
+            if !Self::is_newer(sequence, last) {
+                return None;
+            }
+        }
+        self.last_sequences[lane] = Some(sequence);
+        Some(feedback)
+    }
+
+    fn lane(feedback: &GamepadFeedback) -> Option<usize> {
+        match feedback {
+            GamepadFeedback::Rumble { slot, .. } if *slot <= 3 => Some(usize::from(*slot) * 2),
+            GamepadFeedback::TriggerRumble { slot, .. } if *slot <= 3 => {
+                Some(usize::from(*slot) * 2 + 1)
+            }
+            _ => None,
         }
     }
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SignalEnvelope {
-    pub version: u8,
-    pub sessionId: String,
-    pub controllerEpoch: String,
-    pub hostEpoch: String,
-    pub generation: u64,
-    pub sequence: u64,
-    pub sender: String,
-    pub sentAt: u64,
-    pub payload: SignalPayload,
-}
-impl SignalEnvelope {
-    pub fn controller(
-        session_id: &str,
-        epoch: &str,
-        sequence: u64,
-        payload: SignalPayload,
-    ) -> Self {
-        Self {
-            version: 2,
-            sessionId: session_id.into(),
-            controllerEpoch: epoch.into(),
-            hostEpoch: String::new(),
-            generation: 0,
-            sequence,
-            sender: "controller".into(),
-            sentAt: now_ms(),
-            payload,
-        }
+
+    fn is_newer(sequence: u32, last: u32) -> bool {
+        sequence != last && sequence.wrapping_sub(last) < 0x8000_0000
     }
-    pub fn belongs(&self, session: &str, controller: &str) -> bool {
-        self.version == 2
-            && self.sender == "host"
-            && !self.hostEpoch.is_empty()
-            && self.sessionId == session
-            && self.controllerEpoch == controller
-            && self.generation == 0
-    }
-}
-#[derive(Serialize)]
-pub struct ClientSignal<'a> {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub envelope: &'a SignalEnvelope,
 }
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -441,28 +649,243 @@ pub fn encode_quality(
     v.to_string().into_bytes()
 }
 
-pub fn tailnet_ipv4_candidate(sdp: &str) -> bool {
-    let f: Vec<&str> = sdp.split_whitespace().collect();
-    if f.len() <= 5 {
-        return false;
-    }
-    let o: Vec<u8> = f[4].split('.').filter_map(|x| x.parse().ok()).collect();
-    o.len() == 4 && o[0] == 100 && (64..=127).contains(&o[1])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sequenced_rumble(seq: u32, slot: u8, low: u16, high: u16, duration_ms: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&[GAMEPAD_FEEDBACK_KIND, 1, slot, 6]);
+        out.extend_from_slice(&low.to_le_bytes());
+        out.extend_from_slice(&high.to_le_bytes());
+        out.extend_from_slice(&duration_ms.to_le_bytes());
+        out
+    }
+
+    fn sequenced_trigger_rumble(seq: u32, slot: u8, left: u16, right: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&[GAMEPAD_FEEDBACK_KIND, 2, slot, 4]);
+        out.extend_from_slice(&left.to_le_bytes());
+        out.extend_from_slice(&right.to_le_bytes());
+        out
+    }
+
     #[test]
     fn endpoint_defaults() {
         let e = Endpoint::parse("host.tailnet.ts.net", false).unwrap();
         assert_eq!(e.base.port(), Some(7337));
         assert_eq!(e.socket.path(), "/v1/connect");
     }
+
     #[test]
     fn input_wire() {
         assert_eq!(encode_release(), [7]);
         assert_eq!(encode_audio(true), [9, 1]);
         assert_eq!(&encode_pointer_move(0.5, 1.0), &[1, 0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn udp_packet_round_trip_and_rejections() {
+        let token = 42_u64;
+        for kind in [
+            UdpPacketKind::Hello,
+            UdpPacketKind::HelloAck,
+            UdpPacketKind::Ping,
+            UdpPacketKind::Pong,
+            UdpPacketKind::Video,
+            UdpPacketKind::Audio,
+            UdpPacketKind::Input,
+            UdpPacketKind::KeyframeReq,
+            UdpPacketKind::LinkStats,
+            UdpPacketKind::GamepadFeedback,
+            UdpPacketKind::VideoRepair,
+            UdpPacketKind::RttReport,
+        ] {
+            let encoded = encode_udp_packet(kind, 0x05, token, b"payload");
+            let (header, payload) = decode_udp_packet(&encoded).expect("valid packet");
+            assert_eq!(
+                header,
+                UdpPacketHeader {
+                    kind,
+                    flags: 0x05,
+                    token,
+                }
+            );
+            assert_eq!(payload, b"payload");
+        }
+
+        // Too short
+        assert!(decode_udp_packet(&[0x41; 9]).is_none());
+        // Wrong protocol version (0 and 2)
+        let mut bad_ver = encode_udp_packet(UdpPacketKind::Hello, 0, token, &[]);
+        bad_ver[0] = 0x01;
+        assert!(decode_udp_packet(&bad_ver).is_none());
+        bad_ver[0] = (2 << 6) | 0x01;
+        assert!(decode_udp_packet(&bad_ver).is_none());
+        // Unknown packet kind
+        let mut bad_kind = encode_udp_packet(UdpPacketKind::Hello, 0, token, &[]);
+        bad_kind[0] = (UDP_PROTO_VERSION << 6) | 0x3f;
+        assert!(decode_udp_packet(&bad_kind).is_none());
+    }
+
+    #[test]
+    fn udp_payload_helpers() {
+        assert_eq!(parse_udp_token("000000000000002a").unwrap(), 42);
+        assert!(parse_udp_token("").is_err());
+        assert!(parse_udp_token("zzzz").is_err());
+
+        let stats = encode_link_stats(120, 3, 18);
+        assert_eq!(u32::from_le_bytes(stats[0..4].try_into().unwrap()), 120);
+        assert_eq!(u32::from_le_bytes(stats[4..8].try_into().unwrap()), 3);
+        assert_eq!(u16::from_le_bytes(stats[8..10].try_into().unwrap()), 18);
+
+        assert_eq!(encode_rtt_report(42), 42u16.to_le_bytes());
+
+        let repair = encode_video_repair(99, &[1, 4, 7]);
+        assert_eq!(u32::from_le_bytes(repair[0..4].try_into().unwrap()), 99);
+        assert_eq!(u16::from_le_bytes(repair[4..6].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(repair[6..8].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(repair[8..10].try_into().unwrap()), 7);
+
+        let whole_frame = encode_video_repair(100, &[]);
+        assert_eq!(whole_frame.len(), 4);
+
+        let too_many: Vec<u16> = (0..300).collect();
+        let capped = encode_video_repair(101, &too_many);
+        assert_eq!(capped.len(), 4 + UDP_REPAIR_MAX_PARTS * 2);
+
+        let mut audio_pkt = Vec::new();
+        audio_pkt.extend_from_slice(&7u32.to_le_bytes());
+        audio_pkt.extend_from_slice(&6720u32.to_le_bytes());
+        audio_pkt.extend_from_slice(&[0xfc, 0x01, 0x02]);
+        let (seq, ts, opus) = decode_audio_payload(&audio_pkt).unwrap();
+        assert_eq!((seq, ts, opus), (7, 6720, &[0xfc, 0x01, 0x02][..]));
+        assert!(decode_audio_payload(&audio_pkt[..8]).is_none());
+    }
+
+    #[test]
+    fn signaling_messages_parse_and_encode() {
+        let ready: ServerMessage = serde_json::from_str(
+            r#"{"type":"udp-ready","address":"100.64.0.2","port":49152,"token":"000000000000002a","codec":"hevc","audio":true,"mtu":1160,"videoRepair":true}"#,
+        )
+        .unwrap();
+        match ready {
+            ServerMessage::UdpReady {
+                address,
+                port,
+                token,
+                codec,
+                audio,
+                mtu,
+                video_repair,
+            } => {
+                assert_eq!(address, "100.64.0.2");
+                assert_eq!(port, 49152);
+                assert_eq!(parse_udp_token(&token).unwrap(), 42);
+                assert_eq!(codec, "hevc");
+                assert!(audio);
+                assert_eq!(mtu, Some(1160));
+                assert_eq!(video_repair, Some(true));
+            }
+            _ => panic!("expected UdpReady"),
+        }
+
+        let start: serde_json::Value =
+            serde_json::from_str(&encode_udp_start_json(&["hevc", "h264"], true)).unwrap();
+        assert_eq!(start["type"], "udp-start");
+        assert_eq!(start["codecs"], serde_json::json!(["hevc", "h264"]));
+        assert_eq!(start["audio"], true);
+
+        let ctrl: serde_json::Value = serde_json::from_str(&encode_udp_control_json(&[7])).unwrap();
+        assert_eq!(ctrl["type"], "udp-control");
+        assert_eq!(ctrl["base64"], "Bw==");
+    }
+
+    #[test]
+    fn sequenced_rumble_rejects_stale_duplicates_and_wraps() {
+        let mut validator = UdpGamepadFeedbackSequenceValidator::default();
+
+        // First rumble accepted
+        assert_eq!(
+            validator.accept(&sequenced_rumble(10, 0, 5000, 1000, 100)),
+            Some(GamepadFeedback::Rumble {
+                slot: 0,
+                low_frequency: 5000,
+                high_frequency: 1000,
+                duration_ms: 100,
+            })
+        );
+        // Stop packet with newer sequence accepted
+        assert_eq!(
+            validator.accept(&sequenced_rumble(11, 0, 0, 0, 0)),
+            Some(GamepadFeedback::Rumble {
+                slot: 0,
+                low_frequency: 0,
+                high_frequency: 0,
+                duration_ms: 0,
+            })
+        );
+        // Delayed nonzero packet and duplicate stop are rejected
+        assert_eq!(
+            validator.accept(&sequenced_rumble(10, 0, 5000, 1000, 100)),
+            None
+        );
+        assert_eq!(validator.accept(&sequenced_rumble(11, 0, 0, 0, 0)), None);
+
+        // Trigger rumble on same slot uses independent lane
+        assert_eq!(
+            validator.accept(&sequenced_trigger_rumble(1, 0, 1200, 3400)),
+            Some(GamepadFeedback::TriggerRumble {
+                slot: 0,
+                left: 1200,
+                right: 3400,
+            })
+        );
+        assert_eq!(
+            validator.accept(&sequenced_trigger_rumble(1, 0, 1200, 3400)),
+            None
+        );
+
+        // Slot 1 rumble is independent from slot 0
+        assert_eq!(
+            validator.accept(&sequenced_rumble(1, 1, 800, 900, 50)),
+            Some(GamepadFeedback::Rumble {
+                slot: 1,
+                low_frequency: 800,
+                high_frequency: 900,
+                duration_ms: 50,
+            })
+        );
+
+        // Wrapping u32 sequence comparison around u32::MAX -> 0
+        assert!(
+            validator
+                .accept(&sequenced_rumble(u32::MAX, 2, 100, 200, 0))
+                .is_some()
+        );
+        assert!(validator.accept(&sequenced_rumble(0, 2, 0, 0, 0)).is_some());
+        assert!(
+            validator
+                .accept(&sequenced_rumble(u32::MAX, 2, 100, 200, 0))
+                .is_none()
+        );
+
+        // Non-transient feedback (LED) is rejected on the UDP lane
+        let mut led = Vec::new();
+        led.extend_from_slice(&1u32.to_le_bytes());
+        led.extend_from_slice(&[GAMEPAD_FEEDBACK_KIND, 3, 0, 3, 255, 0, 128]);
+        assert!(validator.accept(&led).is_none());
+        // But decodes fine on the reliable WebSocket feedback lane
+        assert_eq!(
+            decode_gamepad_feedback(&led[4..]),
+            Some(GamepadFeedback::Led {
+                slot: 0,
+                red: 255,
+                green: 0,
+                blue: 128,
+            })
+        );
     }
 }
