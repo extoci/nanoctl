@@ -12,7 +12,6 @@ mod diagnostics;
 mod display;
 #[cfg(feature = "media")]
 mod gamepad;
-#[cfg(feature = "media")]
 #[allow(dead_code)]
 mod gamepad_wire;
 #[cfg(feature = "media")]
