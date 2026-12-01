@@ -311,20 +311,27 @@ final class VTDecoder {
         return status == noErr ? format : nil
     }
 
-    /// Splits an Annex-B access unit into its NAL units.
-    static func annexBNals(_ au: Data) -> [Data] {
-        var nals: [Data] = []
+    /// Locates the byte ranges of NAL units in an Annex-B access unit without
+    /// allocating per-NAL `Data` copies.
+    static func annexBNalRanges(_ au: Data) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
         au.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var i = 0
             var start: Int?
-            while i + 3 < bytes.count {
-                let isStart = bytes[i] == 0 && bytes[i + 1] == 0 &&
-                    (bytes[i + 2] == 1 || (bytes[i + 2] == 0 && i + 3 < bytes.count && bytes[i + 3] == 1))
-                if isStart {
-                    let head = bytes[i + 2] == 1 ? 3 : 4
+            while i + 2 < bytes.count {
+                if bytes[i] == 0 && bytes[i + 1] == 0 {
+                    let head: Int
+                    if bytes[i + 2] == 1 {
+                        head = 3
+                    } else if bytes[i + 2] == 0 && i + 3 < bytes.count && bytes[i + 3] == 1 {
+                        head = 4
+                    } else {
+                        i += 1
+                        continue
+                    }
                     if let from = start, i > from {
-                        nals.append(Data(bytes[from..<i]))
+                        ranges.append(from..<i)
                     }
                     start = i + head
                     i += head
@@ -333,10 +340,20 @@ final class VTDecoder {
                 }
             }
             if let from = start, bytes.count > from {
-                nals.append(Data(bytes[from..<bytes.count]))
+                ranges.append(from..<bytes.count)
             }
         }
-        return nals
+        return ranges
+    }
+
+    /// Splits an Annex-B access unit into its NAL units.
+    static func annexBNals(_ au: Data) -> [Data] {
+        let ranges = annexBNalRanges(au)
+        guard !ranges.isEmpty else { return [] }
+        return au.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return ranges.map { Data(bytes[$0]) }
+        }
     }
 
     /// Sniffs the codec from an access unit's own parameter-set NAL headers.
@@ -346,15 +363,19 @@ final class VTDecoder {
     static func detectCodec(_ au: Data) -> Codec? {
         var h264 = false
         var hevc = false
-        for nal in annexBNals(au) where !nal.isEmpty {
-            let header = nal[nal.startIndex]
-            switch header & 0x1f {
-            case 7, 8: h264 = true // H.264 SPS/PPS
-            default: break
-            }
-            switch (header >> 1) & 0x3f {
-            case 32, 33, 34: hevc = true // HEVC VPS/SPS/PPS
-            default: break
+        let ranges = annexBNalRanges(au)
+        au.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for range in ranges where !range.isEmpty {
+                let header = bytes[range.lowerBound]
+                switch header & 0x1f {
+                case 7, 8: h264 = true // H.264 SPS/PPS
+                default: break
+                }
+                switch (header >> 1) & 0x3f {
+                case 32, 33, 34: hevc = true // HEVC VPS/SPS/PPS
+                default: break
+                }
             }
         }
         // AV1 low-overhead OBUs tile the temporal unit exactly with explicit
@@ -375,30 +396,31 @@ final class VTDecoder {
     /// VTDecompressionSession consumes, collecting parameter-set NAL units.
     static func avcc(_ au: Data, codec: Codec, parameters: inout [Data]) -> Data? {
         guard codec != .av1 else { return nil }
-        let nals = annexBNals(au)
-        guard !nals.isEmpty else { return nil }
-        for nal in nals where !nal.isEmpty {
-            let type = codec == .h264 ? nal[nal.startIndex] & 0x1f : (nal[nal.startIndex] >> 1) & 0x3f
-            let wanted = codec == .h264 ? type == 7 || type == 8 : type == 32 || type == 33 || type == 34
-            if wanted {
-                parameters.removeAll { existing in
-                    codec == .h264 ? existing[existing.startIndex] & 0x1f == type
-                        : (existing[existing.startIndex] >> 1) & 0x3f == type
-                }
-                parameters.append(nal)
-            }
-        }
+        let ranges = annexBNalRanges(au)
+        guard !ranges.isEmpty else { return nil }
         var out = Data()
-        out.reserveCapacity(au.count + nals.count)
-        var length: UInt32 = 0
-        for nal in nals where !nal.isEmpty {
-            let type = codec == .h264 ? nal[nal.startIndex] & 0x1f : (nal[nal.startIndex] >> 1) & 0x3f
-            let parameterSet = codec == .h264 ? type == 7 || type == 8 : type == 32 || type == 33 || type == 34
-            // Parameter sets belong in the format description, not in an AVCC sample.
-            if parameterSet { continue }
-            length = UInt32(nal.count).bigEndian
-            withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
-            out.append(nal)
+        out.reserveCapacity(au.count + ranges.count)
+        au.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let base = bytes.baseAddress else { return }
+            var length: UInt32 = 0
+            for range in ranges where !range.isEmpty {
+                let header = bytes[range.lowerBound]
+                let type = codec == .h264 ? header & 0x1f : (header >> 1) & 0x3f
+                let parameterSet = codec == .h264 ? (type == 7 || type == 8) : (type == 32 || type == 33 || type == 34)
+                if parameterSet {
+                    // Parameter sets belong in the format description, not in an AVCC sample.
+                    parameters.removeAll { existing in
+                        codec == .h264 ? existing[existing.startIndex] & 0x1f == type
+                            : (existing[existing.startIndex] >> 1) & 0x3f == type
+                    }
+                    parameters.append(Data(bytes[range]))
+                    continue
+                }
+                length = UInt32(range.count).bigEndian
+                withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+                out.append(base.advanced(by: range.lowerBound), count: range.count)
+            }
         }
         return out.isEmpty ? nil : out
     }

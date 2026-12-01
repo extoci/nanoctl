@@ -140,6 +140,8 @@ final class UdpTransport {
     var onConnected: (() -> Void)?
     var onDisconnected: ((String) -> Void)?
     var onVideo: ((Data) -> Void)?
+    /// Accepted pong samples, delivered on the transport queue like video.
+    var onRttUpdate: ((Double) -> Void)?
     var onAudio: ((Data) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
 
@@ -186,6 +188,7 @@ final class UdpTransport {
             self.connection.stateUpdateHandler = nil
             self.connection.cancel()
             self.onVideo = nil
+            self.onRttUpdate = nil
             self.onAudio = nil
             self.onConnected = nil
             self.onDisconnected = nil
@@ -325,11 +328,12 @@ final class UdpTransport {
                 }
                 let sentMs = UInt64(littleEndian: rawTs)
                 if let sampleMs = Self.computeRttMs(sentMs: sentMs, nowMs: arrivedAtMs) {
-                    rttLock.withLock {
-                        if latestPong.map({ sentMs > $0.sentMs }) ?? true {
-                            latestPong = (sentMs, arrivedAtMs, sampleMs)
-                        }
+                    let updated = rttLock.withLock {
+                        guard latestPong.map({ sentMs > $0.sentMs }) ?? true else { return false }
+                        latestPong = (sentMs, arrivedAtMs, sampleMs)
+                        return true
                     }
+                    if updated { onRttUpdate?(sampleMs) }
                 }
             }
         case .video:
