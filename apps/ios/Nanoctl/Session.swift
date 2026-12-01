@@ -125,6 +125,8 @@ final class Session {
     }
     private var viewportWidth: Int?
     private var viewportHeight: Int?
+    private var lastSentDisplayMaxFps: Int?
+    private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSequence: UInt8 = 0
     /// Viewer caps below the host's maximums; nil means the maximum.
     var maxFps: Int? {
@@ -148,11 +150,38 @@ final class Session {
 
     var host: HostInfo? { connection?.host }
     var hasVideo: Bool { connection?.udpConnected == true }
-    var displayMaxFps: Int {
-        let maximums = UIApplication.shared.connectedScenes.compactMap {
-            ($0 as? UIWindowScene)?.screen.maximumFramesPerSecond
+    struct DisplaySceneInfo: Equatable {
+        let isExternal: Bool
+        let isForeground: Bool
+        let maxFps: Int
+    }
+
+    static func activeDisplayMaxFps(scenes: [DisplaySceneInfo]) -> Int {
+        // When an external display scene (AirPlay/HDMI) is connected, video renders
+        // exclusively there rather than on the internal display.
+        let valid = scenes.filter { $0.maxFps > 0 }
+        if let external = valid.filter(\.isExternal).map(\.maxFps).max() {
+            return external
         }
-        return max(60, maximums.max() ?? 60)
+        if let foreground = valid.filter(\.isForeground).map(\.maxFps).max() {
+            return foreground
+        }
+        return valid.map(\.maxFps).max() ?? 60
+    }
+
+    var displayMaxFps: Int {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { scene -> DisplaySceneInfo? in
+            guard let windowScene = scene as? UIWindowScene else { return nil }
+            let isExternal = windowScene.session.role != .windowApplication
+            let state = windowScene.activationState
+            let isForeground = state == .foregroundActive || state == .foregroundInactive
+            return DisplaySceneInfo(
+                isExternal: isExternal,
+                isForeground: isForeground,
+                maxFps: windowScene.screen.maximumFramesPerSecond
+            )
+        }
+        return Self.activeDisplayMaxFps(scenes: scenes)
     }
     var gamepadAllowed: Bool { connection?.host?.capabilities.gamepad == true }
     var gamepadNotice: String? {
@@ -210,6 +239,30 @@ final class Session {
         configuration.timeoutIntervalForRequest = 15
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         network = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIScene.willConnectNotification,
+            UIScene.didDisconnectNotification,
+            UIScene.didActivateNotification,
+        ]
+        sceneObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshDisplayMaxFpsIfNeeded()
+                }
+            }
+        }
+    }
+
+    deinit {
+        for observer in sceneObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func refreshDisplayMaxFpsIfNeeded() {
+        guard connection?.udpConnected == true, displayMaxFps != lastSentDisplayMaxFps else { return }
+        _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps)
     }
 
     private func restoreStreamSettings(for endpoint: HostEndpoint) {
@@ -507,7 +560,7 @@ final class Session {
     /// Reports the physical pixels visible to the rendered video. Nil restores
     /// the host's configured dimensions while zoomed or using external output.
     func setViewportSize(width: Int?, height: Int?) {
-        guard width != viewportWidth || height != viewportHeight else { return }
+        guard width != viewportWidth || height != viewportHeight || displayMaxFps != lastSentDisplayMaxFps else { return }
         viewportWidth = width
         viewportHeight = height
         _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps)
@@ -538,16 +591,19 @@ final class Session {
 
     @discardableResult
     func setQuality(maxFps: Int?, maxBitrateKbps: Int?) -> Bool {
+        let currentDisplayMaxFps = displayMaxFps
         let value = Self.qualityPayload(
             maxFps: maxFps,
-            displayMaxFps: displayMaxFps,
+            displayMaxFps: currentDisplayMaxFps,
             maxBitrateKbps: maxBitrateKbps,
             viewportWidth: viewportWidth,
             viewportHeight: viewportHeight
         )
         // Viewer quality limits are view-only safe on the host; they must not
         // depend on input admission.
-        return sendControlFree(value)
+        let sent = sendControlFree(value)
+        if sent { lastSentDisplayMaxFps = currentDisplayMaxFps }
+        return sent
     }
 
     @discardableResult

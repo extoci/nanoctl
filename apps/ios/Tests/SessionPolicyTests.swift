@@ -48,4 +48,33 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertNil(payload["maxWidth"])
         XCTAssertNil(payload["maxHeight"])
     }
+
+    @MainActor
+    func testActiveDisplayMaxFpsPrefersExternalScreenOverInternalProMotion() {
+        let scenes = [
+            Session.DisplaySceneInfo(isExternal: false, isForeground: true, maxFps: 120),
+            Session.DisplaySceneInfo(isExternal: true, isForeground: true, maxFps: 60),
+        ]
+        XCTAssertEqual(Session.activeDisplayMaxFps(scenes: scenes), 60)
+    }
+
+    @MainActor
+    func testActiveDisplayMaxFpsPrefersForegroundApplicationSceneWhenNoExternal() {
+        let scenes = [
+            Session.DisplaySceneInfo(isExternal: false, isForeground: false, maxFps: 120),
+            Session.DisplaySceneInfo(isExternal: false, isForeground: true, maxFps: 60),
+        ]
+        XCTAssertEqual(Session.activeDisplayMaxFps(scenes: scenes), 60)
+    }
+
+    @MainActor
+    func testActiveDisplayMaxFpsFallsBackTo60WhenScenesAreEmptyOrInvalid() {
+        XCTAssertEqual(Session.activeDisplayMaxFps(scenes: []), 60)
+        XCTAssertEqual(
+            Session.activeDisplayMaxFps(scenes: [
+                Session.DisplaySceneInfo(isExternal: true, isForeground: true, maxFps: 0)
+            ]),
+            60
+        )
+    }
 }
