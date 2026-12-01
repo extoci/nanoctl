@@ -824,6 +824,10 @@ struct LatestFrame {
     ready: Condvar,
     stopped: AtomicBool,
     finished: AtomicBool,
+    /// Set when the active encoder cannot consume GPU-resident DXGI frames;
+    /// capture then returns to the cheaper direct CPU path instead of adding
+    /// a GPU copy before every compatibility readback.
+    gpu_capture_disabled: AtomicBool,
     stats: Arc<PipelineStats>,
     /// Pixel buffers released by fully-dropped `CapturedFrame`s, tagged with
     /// the emit generation they last carried. The capture thread reuses them
@@ -2342,10 +2346,15 @@ impl CaptureEncoder {
                 .encode_attempts
                 .fetch_add(1, Ordering::Relaxed);
             let color_before = self.encoder.color_convert_ns();
-            if let Some(encoded) = self
+            let direct = self
                 .encoder
-                .encode_d3d11(gpu, target_width, target_height)?
-            {
+                .encode_d3d11(gpu, target_width, target_height)?;
+            if direct.is_none() {
+                self.latest_frame
+                    .gpu_capture_disabled
+                    .store(true, Ordering::Release);
+            }
+            if let Some(encoded) = direct {
                 let encoded_at = Instant::now();
                 self.latest_frame.stats.backend_ns.fetch_add(
                     encoded_at.duration_since(encode_started).as_nanos() as u64,

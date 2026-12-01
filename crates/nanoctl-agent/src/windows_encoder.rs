@@ -452,7 +452,10 @@ impl WindowsEncoder {
             .gpu
             .as_mut()
             .context("GPU encoder state is unavailable")?;
-        if state.nv12_ring.len() < 8 {
+        // Output is drained before the next input is submitted, and the ring adds
+        // slack for vendor MFTs that briefly retain input samples after producing
+        // their low-latency output.
+        if state.nv12_ring.len() < 4 {
             let surface = device.create_texture(
                 width,
                 height,

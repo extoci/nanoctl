@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-const MAX_GPU_FRAME_TEXTURES: usize = 8;
+const MAX_GPU_FRAME_TEXTURES: usize = 4;
 
 pub struct GpuDevice {
     device: ID3D11Device,

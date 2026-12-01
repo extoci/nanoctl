@@ -286,7 +286,7 @@ impl Duplication {
                 }];
             }
             let dirty = clip_dirty_rects(self.width, self.height, &rects);
-            if self.gpu_active {
+            if self.gpu_active && !latest.gpu_capture_disabled.load(Ordering::Acquire) {
                 let copy_started = Instant::now();
                 match self.copy_gpu_frame(&texture) {
                     Ok(gpu) => {
