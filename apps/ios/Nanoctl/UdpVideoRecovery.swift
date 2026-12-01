@@ -13,7 +13,7 @@ struct UdpVideoRecovery {
 
     enum Action: Equatable {
         case keepStreaming
-        case retryUdp
+        case retryUdp([String])
         case useRtp
     }
 
@@ -21,11 +21,15 @@ struct UdpVideoRecovery {
     private var restartedCodecs: Set<String> = []
     private var faultSince: Double?
     private var decodedFrames = 0
+    private var healthySince: Double?
+    private var lastDecodedAt: Double?
     var awaitingDecoderRecovery: Bool { faultSince != nil }
 
     mutating func beginAttempt() {
         faultSince = nil
         decodedFrames = 0
+        healthySince = nil
+        lastDecodedAt = nil
     }
 
     mutating func handle(_ event: Event, codec: String, candidates: [String], now: Double) -> Action {
@@ -34,11 +38,16 @@ struct UdpVideoRecovery {
             return .keepStreaming
         case .decodedFrames(let count):
             if count > decodedFrames {
+                if lastDecodedAt.map({ now - $0 <= 2 }) != true { healthySince = now }
+                lastDecodedAt = now
+                if let healthySince, now - healthySince >= 10 { restartedCodecs.remove(codec) }
                 decodedFrames = count
                 faultSince = nil
             }
             return .keepStreaming
         case .decoderFault:
+            healthySince = nil
+            lastDecodedAt = nil
             if faultSince == nil { faultSince = now }
             // Replacement keyframes and encoder reconfiguration get time to
             // recover. A few faults in one burst do not condemn the codec.
@@ -48,11 +57,14 @@ struct UdpVideoRecovery {
         case .mediaStalled:
             // A stall alone does not prove codec failure. Restart the same
             // codec once, then use the other transport if it still has no video.
-            return restartedCodecs.insert(codec).inserted ? .retryUdp : .useRtp
+            healthySince = nil
+            lastDecodedAt = nil
+            return restartedCodecs.insert(codec).inserted ? .retryUdp([codec]) : .useRtp
         case .transportFailed:
             return .useRtp
         }
         failedCodecs.insert(codec)
-        return candidates.contains { !failedCodecs.contains($0) } ? .retryUdp : .useRtp
+        let remaining = candidates.filter { !failedCodecs.contains($0) }
+        return remaining.isEmpty ? .useRtp : .retryUdp(remaining)
     }
 }

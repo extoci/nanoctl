@@ -20,12 +20,12 @@ final class UdpVideoRecoveryTests: XCTestCase {
         var recovery = UdpVideoRecovery()
         XCTAssertEqual(recovery.handle(.decoderFault, codec: "av1", candidates: codecs, now: 0), .keepStreaming)
         XCTAssertEqual(recovery.handle(.decoderFault, codec: "av1", candidates: codecs, now: 7.9), .keepStreaming)
-        XCTAssertEqual(recovery.handle(.decoderFault, codec: "av1", candidates: codecs, now: 8), .retryUdp)
+        XCTAssertEqual(recovery.handle(.decoderFault, codec: "av1", candidates: codecs, now: 8), .retryUdp(["hevc", "h264"]))
         XCTAssertEqual(codecs.filter { !recovery.failedCodecs.contains($0) }, ["hevc", "h264"])
 
         recovery.beginAttempt()
         XCTAssertFalse(recovery.awaitingDecoderRecovery)
-        XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "hevc", candidates: codecs, now: 9), .retryUdp)
+        XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "hevc", candidates: codecs, now: 9), .retryUdp(["h264"]))
         XCTAssertEqual(codecs.filter { !recovery.failedCodecs.contains($0) }, ["h264"])
         recovery.beginAttempt()
         XCTAssertEqual(recovery.handle(.unsupportedCodec, codec: "h264", candidates: codecs, now: 10), .useRtp)
@@ -42,7 +42,7 @@ final class UdpVideoRecoveryTests: XCTestCase {
 
     func testUnexplainedStallRetriesTheSameCodecOnceWithoutCallingItBad() {
         var recovery = UdpVideoRecovery()
-        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 8), .retryUdp)
+        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 8), .retryUdp(["av1"]))
         recovery.beginAttempt()
         XCTAssertTrue(recovery.failedCodecs.isEmpty)
         XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 16), .useRtp)
@@ -53,5 +53,25 @@ final class UdpVideoRecoveryTests: XCTestCase {
         var recovery = UdpVideoRecovery()
         XCTAssertEqual(recovery.handle(.transportFailed, codec: "av1", candidates: codecs, now: 0), .useRtp)
         XCTAssertTrue(recovery.failedCodecs.isEmpty)
+    }
+
+    func testHealthyOutputRestoresTheRetryForALaterIndependentStall() {
+        var recovery = UdpVideoRecovery()
+        _ = recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 8)
+        recovery.beginAttempt()
+        for second in 0...10 {
+            _ = recovery.handle(.decodedFrames((second + 1) * 90), codec: "av1", candidates: codecs, now: Double(9 + second))
+        }
+        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 100), .retryUdp(["av1"]))
+        XCTAssertTrue(recovery.failedCodecs.isEmpty)
+    }
+
+    func testBriefOutputDoesNotAllowAnEndlessUdpRestartLoop() {
+        var recovery = UdpVideoRecovery()
+        _ = recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 8)
+        recovery.beginAttempt()
+        _ = recovery.handle(.decodedFrames(1), codec: "av1", candidates: codecs, now: 9)
+        _ = recovery.handle(.decodedFrames(2), codec: "av1", candidates: codecs, now: 10)
+        XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 18), .useRtp)
     }
 }

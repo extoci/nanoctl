@@ -139,7 +139,7 @@ final class Session {
     private var forceH264 = false
     private var forceRtp = false
     private var udpRecovery = UdpVideoRecovery()
-    private var udpRetryCodec: String?
+    private var udpRecoveryCodecs: [String]?
     private var restoringStreamSettings = false
 
     private(set) var track: RTCVideoTrack?
@@ -293,7 +293,7 @@ final class Session {
         forceH264 = false
         forceRtp = false
         udpRecovery = UdpVideoRecovery()
-        udpRetryCodec = nil
+        udpRecoveryCodecs = nil
         connect(endpoint)
     }
 
@@ -1080,7 +1080,9 @@ final class Session {
 
     private func preferredUdpCodecs() -> [String] {
         let candidates = compatibleUdpCodecs()
-        if let udpRetryCodec, candidates.contains(udpRetryCodec) { return [udpRetryCodec] }
+        if let udpRecoveryCodecs {
+            return udpRecoveryCodecs.filter { candidates.contains($0) }
+        }
         return candidates
     }
 
@@ -1240,7 +1242,7 @@ final class Session {
         forceH264 = false
         forceRtp = false
         udpRecovery = UdpVideoRecovery()
-        udpRetryCodec = nil
+        udpRecoveryCodecs = nil
     }
 
     /// RTP frames share the thin keepalive leg while data-channel video is
@@ -1268,9 +1270,8 @@ final class Session {
         switch action {
         case .keepStreaming:
             return
-        case .retryUdp:
-            if case .mediaStalled = event { udpRetryCodec = codec }
-            else { udpRetryCodec = nil }
+        case .retryUdp(let codecs):
+            udpRecoveryCodecs = codecs
             sessionLog.notice("recovering UDP video: previous codec=\(codec) offered=\(self.preferredUdpCodecs().joined(separator: ","))")
             state = "Recovering video…"
             if let endpoint { connect(endpoint) }
