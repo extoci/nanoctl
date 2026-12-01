@@ -5,6 +5,7 @@ mod controller_hub;
 mod controllers_view;
 #[cfg(target_os = "macos")]
 mod decoder;
+mod dualsense_3d;
 mod dualsense_paths;
 mod dualsense_svg;
 #[cfg(not(target_os = "macos"))]
@@ -584,7 +585,7 @@ impl Render for AppView {
             }
             root.child(area)
         } else if self.show_controllers {
-            root.child(controllers_view::render_controllers_view(self, cx))
+            root.child(controllers_view::render_controllers_view(self, window, cx))
         } else {
             let accent = rgb(0x57adff);
             let glass = rgb(0x24262a);

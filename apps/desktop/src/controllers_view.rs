@@ -8,8 +8,13 @@ use crate::controller_hub::{
 use crate::dualsense::{
     DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS, TriggerEffect,
 };
+use crate::dualsense_3d::render_dualsense_3d_image;
 use crate::dualsense_svg::render_dualsense_canvas;
-use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FontWeight, MouseButton, ObjectFit, RenderImage, SharedString, Window, div, img,
+    prelude::*, px, rgb,
+};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +34,13 @@ pub struct ControllersUi {
     pub preview_pulse_until: Option<Instant>,
     pub preview_colorway_idx: usize,
     pub trigger_target: TriggerTarget,
+    pub view_3d: bool,
+    pub use_imu: bool,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
+    pub dragging_3d: bool,
+    pub last_drag_pos: Option<(f32, f32)>,
+    pub prev_3d_frame: Option<Arc<RenderImage>>,
 }
 
 impl Default for ControllersUi {
@@ -43,6 +55,13 @@ impl Default for ControllersUi {
             preview_pulse_until: None,
             preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
+            view_3d: true,
+            use_imu: true,
+            orbit_yaw: -0.26,
+            orbit_pitch: 0.30,
+            dragging_3d: false,
+            last_drag_pos: None,
+            prev_3d_frame: None,
         }
     }
 }
@@ -174,9 +193,15 @@ fn scaled_rgb_u32(c: [u8; 3], factor: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> impl IntoElement {
+pub fn render_controllers_view(
+    app: &mut AppView,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> impl IntoElement {
     let (controllers, active) = app.controllers.active_controller();
     let preview_on = app.controllers.preview;
+    let view_3d = app.controllers.view_3d;
+    let use_imu = app.controllers.use_imu;
     let trigger_target = app.controllers.trigger_target;
     let phase_secs = app.controllers.preview_started.elapsed().as_secs_f32();
 
@@ -257,10 +282,21 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
         top_left = top_left.child(switcher);
     }
 
-    let mut top_right = div()
-        .flex()
-        .items_center()
-        .gap_2()
+    let mut top_right = div().flex().items_center().gap_2().child(text_tab(
+        cx,
+        "ctrl-view-mode",
+        if view_3d { "3D" } else { "2D" },
+        view_3d,
+        |this| {
+            this.controllers.view_3d = !this.controllers.view_3d;
+        },
+    ));
+    if view_3d {
+        top_right = top_right.child(text_tab(cx, "ctrl-imu-toggle", "IMU", use_imu, |this| {
+            this.controllers.use_imu = !this.controllers.use_imu;
+        }));
+    }
+    top_right = top_right
         .child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
             this.controllers.rescan()
         }))
@@ -307,10 +343,27 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
         .child(top_right);
 
     let body = if let Some(ctrl) = active {
+        let frame_3d = if view_3d {
+            if let Some(old) = app.controllers.prev_3d_frame.take() {
+                let _ = window.drop_image(old);
+            }
+            let next = render_dualsense_3d_image(
+                &ctrl,
+                phase_secs,
+                app.controllers.orbit_yaw,
+                app.controllers.orbit_pitch,
+                use_imu,
+            );
+            app.controllers.prev_3d_frame = Some(next.clone());
+            Some(next)
+        } else {
+            None
+        };
         let left_stage = render_input_stage(
             cx,
             &ctrl,
             phase_secs,
+            frame_3d,
             ctrl.id == "preview:dualsense",
             app.controllers.preview_colorway_idx,
             muted,
@@ -386,6 +439,7 @@ fn render_input_stage(
     cx: &Context<AppView>,
     ctrl: &ControllerState,
     phase_secs: f32,
+    frame_3d: Option<Arc<RenderImage>>,
     is_preview: bool,
     preview_colorway_idx: usize,
     muted: gpui::Rgba,
@@ -456,13 +510,70 @@ fn render_input_stage(
         .items_center()
         .justify_between()
         .gap_3()
-        .child(
+        .child(if let Some(render_img) = frame_3d {
+            div()
+                .id("ctrl-3d-stage")
+                .flex_1()
+                .w_full()
+                .min_h(px(320.))
+                .cursor_grab()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        if ev.click_count >= 2 {
+                            this.controllers.orbit_yaw = -0.26;
+                            this.controllers.orbit_pitch = 0.30;
+                            this.controllers.dragging_3d = false;
+                            this.controllers.last_drag_pos = None;
+                        } else {
+                            this.controllers.dragging_3d = true;
+                            this.controllers.last_drag_pos =
+                                Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if !this.controllers.dragging_3d {
+                        return;
+                    }
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
+                    if let Some((lx, ly)) = this.controllers.last_drag_pos {
+                        this.controllers.orbit_yaw += (x - lx) * 0.009;
+                        this.controllers.orbit_pitch =
+                            (this.controllers.orbit_pitch + (y - ly) * 0.009).clamp(-1.45, 1.45);
+                    }
+                    this.controllers.last_drag_pos = Some((x, y));
+                    cx.notify();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.controllers.dragging_3d = false;
+                        this.controllers.last_drag_pos = None;
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.controllers.dragging_3d = false;
+                        this.controllers.last_drag_pos = None;
+                    }),
+                )
+                .child(img(render_img).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        } else {
             div()
                 .flex_1()
                 .w_full()
                 .min_h(px(320.))
-                .child(render_dualsense_canvas(ctrl, phase_secs)),
-        );
+                .child(render_dualsense_canvas(ctrl, phase_secs))
+                .into_any_element()
+        });
 
     // In Preview mode, show minimal clickable colorway dots so the user can test
     // all official DualSense shells (connected controllers auto-detect from serial).
