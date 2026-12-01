@@ -1,32 +1,341 @@
 import XCTest
+import os
 @testable import Nanoctl
 
+@MainActor
 final class GamepadHapticsTests: XCTestCase {
-    func testHapticEngineStateRecoversAfterBackgroundStopOrReset() {
-        var state = HapticEngineState()
-        XCTAssertTrue(state.needsStart)
-        XCTAssertFalse(state.hasPlayer)
+    func testInitialRumbleStartsEngineAndUpdatesTheSamePlayer() throws {
+        let engine = FakeHapticEngine()
+        let lane = HapticLane(engine: engine)
+        defer { lane.stop() }
+        XCTAssertEqual(engine.startCount, 1)
+        XCTAssertTrue(engine.players.isEmpty)
 
-        state.started()
-        state.playerCreated()
-        XCTAssertFalse(state.needsStart)
-        XCTAssertTrue(state.hasPlayer)
+        lane.update(intensity: 0.75, sharpness: 0.25)
+        let player = try XCTUnwrap(engine.players.first)
+        XCTAssertEqual(player.startCount, 1)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.updates, [.init(intensity: 0.75, sharpness: 0.25)])
 
-        // App backgrounding or audio interruption stops/resets CHHapticEngine;
-        // both the engine and active continuous player must be marked for rebuild.
-        state.stoppedOrReset()
-        XCTAssertTrue(state.needsStart)
-        XCTAssertFalse(state.hasPlayer)
+        lane.update(intensity: 0.5, sharpness: 1)
+        XCTAssertEqual(engine.startCount, 1)
+        XCTAssertEqual(engine.players.count, 1)
+        XCTAssertEqual(player.updates.last, HapticUpdate(intensity: 0.5, sharpness: 1))
+    }
 
-        // Subsequent rumble restarts the engine and recreates the player.
-        state.started()
-        state.playerCreated()
-        XCTAssertFalse(state.needsStart)
-        XCTAssertTrue(state.hasPlayer)
+    func testBackgroundStopAndResetCleanUpAndRecoverOnNextFeedback() async throws {
+        for callback in FakeHapticCallback.allCases {
+            let engine = FakeHapticEngine()
+            let cleanups = HapticCleanupQueue()
+            let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+            defer { lane.stop() }
+            lane.update(intensity: 1, sharpness: 0)
+            let oldPlayer = try XCTUnwrap(engine.players.first)
 
-        // Stopping rumble keeps the engine running while releasing the player.
-        state.clearedPlayer()
-        XCTAssertFalse(state.needsStart)
-        XCTAssertFalse(state.hasPlayer)
+            await Task.detached { engine.fire(callback) }.value
+            XCTAssertEqual(cleanups.count, 1)
+            cleanups.runAll()
+            XCTAssertEqual(oldPlayer.stopCount, 1)
+            XCTAssertFalse(oldPlayer.isPlaying)
+
+            lane.update(intensity: 0.5, sharpness: 0.75)
+            XCTAssertEqual(engine.startCount, 2)
+            XCTAssertEqual(engine.players.count, 2)
+            let replacement = try XCTUnwrap(engine.players.last)
+            XCTAssertFalse(oldPlayer === replacement)
+            XCTAssertTrue(replacement.isPlaying)
+            XCTAssertEqual(replacement.updates, [.init(intensity: 0.5, sharpness: 0.75)])
+        }
+    }
+
+    func testFeedbackConsumesPendingInvalidationBeforeDelayedCleanup() throws {
+        for callback in FakeHapticCallback.allCases {
+            let engine = FakeHapticEngine()
+            let cleanups = HapticCleanupQueue()
+            let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+            defer { lane.stop() }
+            lane.update(intensity: 1, sharpness: 0)
+            let oldPlayer = try XCTUnwrap(engine.players.first)
+
+            // The callback returns synchronously, but its main-actor cleanup is
+            // held until feedback has restarted the engine and created a player.
+            engine.fire(callback)
+            XCTAssertEqual(cleanups.count, 1)
+            XCTAssertEqual(oldPlayer.stopCount, 0)
+            lane.update(intensity: 0.5, sharpness: 0.25)
+            XCTAssertEqual(engine.startCount, 2)
+            XCTAssertEqual(engine.players.count, 2)
+            XCTAssertEqual(oldPlayer.stopCount, 1)
+            XCTAssertFalse(oldPlayer.isPlaying)
+            let replacement = try XCTUnwrap(engine.players.last)
+            XCTAssertFalse(oldPlayer === replacement)
+
+            cleanups.runAll()
+            XCTAssertEqual(replacement.stopCount, 0)
+            lane.update(intensity: 0.75, sharpness: 0.5)
+            XCTAssertEqual(engine.startCount, 2)
+            XCTAssertEqual(engine.players.count, 2)
+            XCTAssertEqual(replacement.updates.last, HapticUpdate(intensity: 0.75, sharpness: 0.5))
+            XCTAssertTrue(replacement.isPlaying)
+
+            // Feedback deadlines send zero intensity through this same path.
+            lane.update(intensity: 0, sharpness: 0)
+            XCTAssertEqual(replacement.stopCount, 1)
+            XCTAssertFalse(replacement.isPlaying)
+        }
+    }
+
+    func testDelayedCallbacksAfterAPlayerErrorLeaveRecoveryPlayerControllable() throws {
+        let engine = FakeHapticEngine()
+        let cleanups = HapticCleanupQueue()
+        let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+        defer { lane.stop() }
+        lane.update(intensity: 1, sharpness: 0)
+        let oldPlayer = try XCTUnwrap(engine.players.first)
+        oldPlayer.failNextSend()
+        lane.update(intensity: 0.75, sharpness: 0)
+        XCTAssertEqual(oldPlayer.stopCount, 1)
+
+        engine.fire(.stopped)
+        engine.fire(.reset)
+        lane.update(intensity: 0.5, sharpness: 1)
+        XCTAssertEqual(engine.players.count, 2)
+        let replacement = try XCTUnwrap(engine.players.last)
+        cleanups.runAll()
+        XCTAssertEqual(replacement.stopCount, 0)
+        XCTAssertTrue(replacement.isPlaying)
+
+        lane.stop()
+        XCTAssertEqual(replacement.stopCount, 1)
+        XCTAssertFalse(replacement.isPlaying)
+    }
+
+    func testStopAndZeroIntensityReleasePlayerWithoutRestartingEngine() throws {
+        let engine = FakeHapticEngine()
+        let lane = HapticLane(engine: engine)
+        defer { lane.stop() }
+        for zeroIntensity in [false, true] {
+            lane.update(intensity: 1, sharpness: 0)
+            let player = try XCTUnwrap(engine.players.last)
+            if zeroIntensity {
+                lane.update(intensity: 0, sharpness: 0)
+            } else {
+                lane.stop()
+            }
+            XCTAssertEqual(player.stopCount, 1)
+            XCTAssertFalse(player.isPlaying)
+            lane.stop()
+            XCTAssertEqual(player.stopCount, 1)
+        }
+        XCTAssertEqual(engine.startCount, 1)
+        XCTAssertEqual(engine.players.count, 2)
+    }
+
+    func testPlayerStartAndParameterErrorsStopPlayerAndRecover() throws {
+        for failStart in [false, true] {
+            let engine = FakeHapticEngine()
+            if failStart { engine.failNextPlayerStart() }
+            let lane = HapticLane(engine: engine)
+            defer { lane.stop() }
+            lane.update(intensity: 1, sharpness: 0)
+            let failedPlayer = try XCTUnwrap(engine.players.first)
+            if !failStart {
+                failedPlayer.failNextSend()
+                lane.update(intensity: 0.75, sharpness: 0)
+            }
+            XCTAssertEqual(failedPlayer.stopCount, 1)
+            XCTAssertFalse(failedPlayer.isPlaying)
+
+            lane.update(intensity: 0.5, sharpness: 0.25)
+            XCTAssertEqual(engine.startCount, 2)
+            XCTAssertEqual(engine.players.count, 2)
+            let replacement = try XCTUnwrap(engine.players.last)
+            XCTAssertTrue(replacement.isPlaying)
+            XCTAssertEqual(replacement.updates, [.init(intensity: 0.5, sharpness: 0.25)])
+        }
+    }
+
+    func testEngineStartErrorRetriesOnNextFeedback() throws {
+        let engine = FakeHapticEngine()
+        let cleanups = HapticCleanupQueue()
+        let lane = HapticLane(engine: engine, scheduleCleanup: { cleanups.enqueue($0) })
+        defer { lane.stop() }
+        lane.update(intensity: 1, sharpness: 0)
+        let oldPlayer = try XCTUnwrap(engine.players.first)
+        engine.fire(.reset)
+        engine.failNextStart()
+        lane.update(intensity: 0.75, sharpness: 0)
+        XCTAssertEqual(oldPlayer.stopCount, 1)
+        XCTAssertFalse(oldPlayer.isPlaying)
+        XCTAssertEqual(engine.startCount, 2)
+        XCTAssertEqual(engine.players.count, 1)
+
+        lane.update(intensity: 0.5, sharpness: 0.25)
+        cleanups.runAll()
+        XCTAssertEqual(engine.startCount, 3)
+        XCTAssertEqual(engine.players.count, 2)
+        let replacement = try XCTUnwrap(engine.players.last)
+        XCTAssertTrue(replacement.isPlaying)
+        XCTAssertEqual(replacement.stopCount, 0)
+    }
+
+    func testDeinitStopsActivePlayerAndEngine() throws {
+        let engine = FakeHapticEngine()
+        var lane: HapticLane? = HapticLane(engine: engine)
+        lane?.update(intensity: 1, sharpness: 0)
+        let player = try XCTUnwrap(engine.players.first)
+        weak var weakLane = lane
+        lane = nil
+        XCTAssertNil(weakLane)
+        XCTAssertEqual(player.stopCount, 1)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(engine.stopCount, 1)
+    }
+}
+
+private typealias HapticCleanup = @MainActor @Sendable () -> Void
+
+private final class HapticCleanupQueue: Sendable {
+    private let pending = OSAllocatedUnfairLock(initialState: [HapticCleanup]())
+
+    var count: Int { pending.withLock { $0.count } }
+
+    func enqueue(_ cleanup: @escaping HapticCleanup) {
+        pending.withLock { $0.append(cleanup) }
+    }
+
+    @MainActor
+    func runAll() {
+        let cleanups = pending.withLock { pending in
+            let cleanups = pending
+            pending.removeAll()
+            return cleanups
+        }
+        for cleanup in cleanups { cleanup() }
+    }
+}
+
+private enum FakeHapticCallback: CaseIterable, Equatable, Sendable {
+    case stopped, reset
+}
+
+private enum FakeHapticError: Error {
+    case expected
+}
+
+private struct HapticUpdate: Equatable {
+    let intensity: Float
+    let sharpness: Float
+}
+
+private final class FakeHapticEngine: HapticEngineControlling {
+    private struct State {
+        var stopped: (@Sendable () -> Void)?
+        var reset: (@Sendable () -> Void)?
+        var startCount = 0
+        var stopCount = 0
+        var players: [FakeHapticPlayer] = []
+        var failStart = false
+        var failPlayerStart = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var startCount: Int { state.withLock { $0.startCount } }
+    var stopCount: Int { state.withLock { $0.stopCount } }
+    var players: [FakeHapticPlayer] { state.withLock { $0.players } }
+
+    func setHandlers(stopped: @escaping @Sendable () -> Void, reset: @escaping @Sendable () -> Void) {
+        state.withLock {
+            $0.stopped = stopped
+            $0.reset = reset
+        }
+    }
+
+    func fire(_ callback: FakeHapticCallback) {
+        let handler = state.withLock { callback == .stopped ? $0.stopped : $0.reset }
+        handler?()
+    }
+
+    func failNextStart() {
+        state.withLock { $0.failStart = true }
+    }
+
+    func failNextPlayerStart() {
+        state.withLock { $0.failPlayerStart = true }
+    }
+
+    func start() throws {
+        try state.withLock {
+            $0.startCount += 1
+            if $0.failStart {
+                $0.failStart = false
+                throw FakeHapticError.expected
+            }
+        }
+    }
+
+    func makePlayer() throws -> any HapticPlayerControlling {
+        state.withLock {
+            let player = FakeHapticPlayer(failStart: $0.failPlayerStart)
+            $0.failPlayerStart = false
+            $0.players.append(player)
+            return player
+        }
+    }
+
+    func stop() {
+        state.withLock { $0.stopCount += 1 }
+    }
+}
+
+private final class FakeHapticPlayer: HapticPlayerControlling {
+    private struct State {
+        var startCount = 0
+        var stopCount = 0
+        var isPlaying = false
+        var updates: [HapticUpdate] = []
+        var failStart: Bool
+        var failSend = false
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(failStart: Bool) {
+        state = OSAllocatedUnfairLock(initialState: State(failStart: failStart))
+    }
+
+    var startCount: Int { state.withLock { $0.startCount } }
+    var stopCount: Int { state.withLock { $0.stopCount } }
+    var isPlaying: Bool { state.withLock { $0.isPlaying } }
+    var updates: [HapticUpdate] { state.withLock { $0.updates } }
+
+    func failNextSend() {
+        state.withLock { $0.failSend = true }
+    }
+
+    func start() throws {
+        try state.withLock {
+            $0.startCount += 1
+            $0.isPlaying = true
+            if $0.failStart { throw FakeHapticError.expected }
+        }
+    }
+
+    func send(intensity: Float, sharpness: Float) throws {
+        try state.withLock {
+            if $0.failSend {
+                $0.failSend = false
+                throw FakeHapticError.expected
+            }
+            $0.updates.append(.init(intensity: intensity, sharpness: sharpness))
+        }
+    }
+
+    func stop() {
+        state.withLock {
+            $0.stopCount += 1
+            $0.isPlaying = false
+        }
     }
 }
