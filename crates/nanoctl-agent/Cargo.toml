@@ -57,16 +57,20 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 bytes = "1"
-clap = { version = "4.5", default-features = false, features = ["std", "help", "usage", "error-context", "color", "derive"] }
+clap = { version = "4.5", default-features = false, features = [
+  "std",
+  "help",
+  "usage",
+  "error-context",
+  "color",
+  "derive",
+] }
 directories = "6.0"
 ed25519-dalek = "3.0"
 enigo = { version = "0.6.1", optional = true }
 hostname = "0.4"
 nanoctl-update = { path = "../nanoctl-update" }
-reqwest = { version = "0.13", default-features = false, features = [
-  "json",
-  "rustls-no-provider",
-] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -81,7 +85,11 @@ tokio = { version = "1.49", features = [
 ] }
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+  "ansi",
+  "std",
+] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.24", default-features = false, features = ["v4"] }
 openh264 = { version = "0.9.7", optional = true }
@@ -101,7 +109,9 @@ cros-codecs = { version = "0.0.6", features = ["vaapi"], optional = true }
 cros-libva = { version = "0.0.12", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-cf = { version = "0.9.3", default-features = false, features = ["iosurface"], optional = true }
+apple-cf = { version = "0.9.3", default-features = false, features = [
+  "iosurface",
+], optional = true }
 block2 = { version = "0.6.2", optional = true }
 dispatch2 = { version = "0.3.1", optional = true }
 objc2 = { version = "0.6.4", optional = true }
