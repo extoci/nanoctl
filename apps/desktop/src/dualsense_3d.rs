@@ -115,6 +115,7 @@ struct VsOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_nrm: vec3<f32>,
     @location(2) local_pos: vec3<f32>,
+    @location(3) local_nrm: vec3<f32>,
 };
 
 @vertex
@@ -132,6 +133,7 @@ fn vs_main(v: VsIn) -> VsOut {
     out.world_pos = wp;
     out.world_nrm = wn;
     out.local_pos = lp;
+    out.local_nrm = ln;
     return out;
 }
 
@@ -261,32 +263,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Per-pixel anti-aliased PlayStation face button SDF glyphs (parts 12..15)
-    let face_z_min = select(0.42, 0.88, is_ds4);
-    if (part_id >= 12 && part_id <= 15 && in.local_pos.z > face_z_min) {
+    // Use local_nrm.z > 0.72 so glyphs stay cleanly on the top cap even when depressed
+    // or tilted on the curved DualSense faceplate (avoids clipping Circle on press).
+    if (part_id >= 12 && part_id <= 15 && normalize(in.local_nrm).z > 0.72) {
         var sd = 1.0;
         var pressed = 0.0;
         var ds4_col = frame.glyph_color_leds.rgb;
         if (part_id == 12) {
-            // Triangle
-            let center = select(vec2<f32>(1.716, 1.322), vec2<f32>(1.831, 1.158), is_ds4);
+            // Triangle (optically centered inside the circular cap)
+            let center = select(vec2<f32>(1.7235, 1.3311), vec2<f32>(1.8308, 1.1577), is_ds4);
             let p = in.local_pos.xy - center;
             let r = select(0.095, 0.098, is_ds4);
-            let p0 = vec2<f32>(0.0, r);
-            let p1 = vec2<f32>(r * 0.866, -r * 0.58);
-            let p2 = vec2<f32>(-r * 0.866, -r * 0.58);
+            let p0 = vec2<f32>(0.0, r * 0.84);
+            let p1 = vec2<f32>(r * 0.84, -r * 0.62);
+            let p2 = vec2<f32>(-r * 0.84, -r * 0.62);
             sd = min(min(sd_segment(p, p0, p1), sd_segment(p, p1, p2)), sd_segment(p, p2, p0));
             pressed = frame.btn_pressed.x;
             ds4_col = vec3<f32>(0.10, 0.76, 0.45);
         } else if (part_id == 13) {
             // Circle
-            let center = select(vec2<f32>(2.103, 0.890), vec2<f32>(2.249, 0.739), is_ds4);
+            let center = select(vec2<f32>(2.1151, 0.8957), vec2<f32>(2.2492, 0.7393), is_ds4);
             let p = in.local_pos.xy - center;
             sd = abs(length(p) - select(0.088, 0.092, is_ds4));
             pressed = frame.btn_pressed.y;
             ds4_col = vec3<f32>(0.92, 0.24, 0.24);
         } else if (part_id == 14) {
             // Cross
-            let center = select(vec2<f32>(1.724, 0.501), vec2<f32>(1.831, 0.321), is_ds4);
+            let center = select(vec2<f32>(1.7326, 0.5046), vec2<f32>(1.8308, 0.3208), is_ds4);
             let p = in.local_pos.xy - center;
             let r = select(0.078, 0.082, is_ds4);
             sd = min(
@@ -297,7 +300,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             ds4_col = vec3<f32>(0.24, 0.54, 0.98);
         } else {
             // Square
-            let center = select(vec2<f32>(1.392, 0.902), vec2<f32>(1.412, 0.739), is_ds4);
+            let center = select(vec2<f32>(1.3971, 0.9108), vec2<f32>(1.4124, 0.7393), is_ds4);
             let p = in.local_pos.xy - center;
             let r = select(0.076, 0.080, is_ds4);
             let a = vec2<f32>(-r, -r);

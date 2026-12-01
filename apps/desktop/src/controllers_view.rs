@@ -44,6 +44,7 @@ impl PreviewModel {
 pub struct ControllersUi {
     pub hub: Option<ControllerHub>,
     pub selected_id: Option<String>,
+    pub allow_preview: bool,
     pub preview: bool,
     pub preview_model: PreviewModel,
     pub preview_started: Instant,
@@ -63,9 +64,11 @@ pub struct ControllersUi {
 
 impl Default for ControllersUi {
     fn default() -> Self {
+        let allow_preview = std::env::args().any(|a| a == "--controller-preview");
         Self {
             hub: None,
             selected_id: None,
+            allow_preview,
             preview: false,
             preview_model: PreviewModel::DualSense,
             preview_started: Instant::now(),
@@ -108,7 +111,7 @@ impl ControllersUi {
             .map(|h| h.snapshot().controllers)
             .unwrap_or_default();
 
-        if self.preview {
+        if self.allow_preview && self.preview {
             if let Some(until) = self.preview_pulse_until {
                 if Instant::now() >= until {
                     self.preview_pulse_until = None;
@@ -369,60 +372,62 @@ pub fn render_controllers_view(
         top_right = top_right.child(sep());
     }
 
-    if preview_on {
-        let demo_seg = div()
-            .flex()
-            .items_center()
-            .p(px(2.))
-            .rounded(px(7.))
-            .bg(rgb(0x111318))
-            .border_1()
-            .border_color(hairline)
-            .child(text_tab(
+    if app.controllers.allow_preview {
+        if preview_on {
+            let demo_seg = div()
+                .flex()
+                .items_center()
+                .p(px(2.))
+                .rounded(px(7.))
+                .bg(rgb(0x111318))
+                .border_1()
+                .border_color(hairline)
+                .child(text_tab(
+                    cx,
+                    "ctrl-demo-ps5",
+                    "PS5",
+                    preview_model == PreviewModel::DualSense,
+                    |this| {
+                        this.controllers.preview_model = PreviewModel::DualSense;
+                        this.controllers.preview_colorway_idx = 0;
+                        this.controllers.selected_id = Some(PreviewModel::DualSense.id().into());
+                    },
+                ))
+                .child(text_tab(
+                    cx,
+                    "ctrl-demo-ps4",
+                    "PS4",
+                    preview_model == PreviewModel::DualShock4,
+                    |this| {
+                        this.controllers.preview_model = PreviewModel::DualShock4;
+                        this.controllers.preview_colorway_idx = 0;
+                        this.controllers.selected_id = Some(PreviewModel::DualShock4.id().into());
+                    },
+                ));
+            top_right = top_right.child(demo_seg).child(text_tab(
                 cx,
-                "ctrl-demo-ps5",
-                "PS5",
-                preview_model == PreviewModel::DualSense,
+                "ctrl-preview-exit",
+                "Exit Demo",
+                false,
                 |this| {
-                    this.controllers.preview_model = PreviewModel::DualSense;
-                    this.controllers.preview_colorway_idx = 0;
-                    this.controllers.selected_id = Some(PreviewModel::DualSense.id().into());
-                },
-            ))
-            .child(text_tab(
-                cx,
-                "ctrl-demo-ps4",
-                "PS4",
-                preview_model == PreviewModel::DualShock4,
-                |this| {
-                    this.controllers.preview_model = PreviewModel::DualShock4;
-                    this.controllers.preview_colorway_idx = 0;
-                    this.controllers.selected_id = Some(PreviewModel::DualShock4.id().into());
+                    this.controllers.preview = false;
+                    if this
+                        .controllers
+                        .selected_id
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("preview:"))
+                    {
+                        this.controllers.selected_id = None;
+                    }
                 },
             ));
-        top_right = top_right.child(demo_seg).child(text_tab(
-            cx,
-            "ctrl-preview-exit",
-            "Exit Demo",
-            false,
-            |this| {
-                this.controllers.preview = false;
-                if this
-                    .controllers
-                    .selected_id
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with("preview:"))
-                {
-                    this.controllers.selected_id = None;
-                }
-            },
-        ));
-    } else {
-        top_right = top_right.child(text_tab(cx, "ctrl-preview", "Demo", false, |this| {
-            this.controllers.preview = true;
-            this.controllers.preview_started = Instant::now();
-            this.controllers.selected_id = Some(this.controllers.preview_model.id().into());
-        }));
+        } else {
+            top_right = top_right.child(text_tab(cx, "ctrl-preview", "Demo", false, |this| {
+                this.controllers.preview = true;
+                this.controllers.preview_started = Instant::now();
+                this.controllers.selected_id = Some(this.controllers.preview_model.id().into());
+            }));
+        }
     }
 
     top_right = top_right.child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
@@ -557,46 +562,51 @@ pub fn render_controllers_view(
                             .child(div().text_xs().text_color(muted).child(
                                 "Plug in or pair a DualSense, DualShock 4, or standard gamepad.",
                             ))
-                            .child(
-                                div()
+                            .child({
+                                let mut row = div()
                                     .flex()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
                                     .pt_1()
                                     .child(text_tab(cx, "empty-rescan", "Rescan", false, |this| {
                                         this.controllers.rescan();
-                                    }))
-                                    .child(text_tab(
-                                        cx,
-                                        "empty-preview-ps5",
-                                        "Demo DualSense",
-                                        true,
-                                        |this| {
-                                            this.controllers.preview = true;
-                                            this.controllers.preview_model =
-                                                PreviewModel::DualSense;
-                                            this.controllers.preview_colorway_idx = 0;
-                                            this.controllers.preview_started = Instant::now();
-                                            this.controllers.selected_id =
-                                                Some(PreviewModel::DualSense.id().into());
-                                        },
-                                    ))
-                                    .child(text_tab(
-                                        cx,
-                                        "empty-preview-ps4",
-                                        "Demo DualShock 4",
-                                        true,
-                                        |this| {
-                                            this.controllers.preview = true;
-                                            this.controllers.preview_model =
-                                                PreviewModel::DualShock4;
-                                            this.controllers.preview_colorway_idx = 0;
-                                            this.controllers.preview_started = Instant::now();
-                                            this.controllers.selected_id =
-                                                Some(PreviewModel::DualShock4.id().into());
-                                        },
-                                    )),
-                            ),
+                                    }));
+                                if app.controllers.allow_preview {
+                                    row = row
+                                        .child(text_tab(
+                                            cx,
+                                            "empty-preview-ps5",
+                                            "Demo DualSense",
+                                            true,
+                                            |this| {
+                                                this.controllers.preview = true;
+                                                this.controllers.preview_model =
+                                                    PreviewModel::DualSense;
+                                                this.controllers.preview_colorway_idx = 0;
+                                                this.controllers.preview_started = Instant::now();
+                                                this.controllers.selected_id =
+                                                    Some(PreviewModel::DualSense.id().into());
+                                            },
+                                        ))
+                                        .child(text_tab(
+                                            cx,
+                                            "empty-preview-ps4",
+                                            "Demo DualShock 4",
+                                            true,
+                                            |this| {
+                                                this.controllers.preview = true;
+                                                this.controllers.preview_model =
+                                                    PreviewModel::DualShock4;
+                                                this.controllers.preview_colorway_idx = 0;
+                                                this.controllers.preview_started = Instant::now();
+                                                this.controllers.selected_id =
+                                                    Some(PreviewModel::DualShock4.id().into());
+                                            },
+                                        ));
+                                }
+                                row
+                            }),
                     ),
             )
             .into_any_element()
@@ -1374,6 +1384,9 @@ fn text_tab(
 ) -> impl IntoElement {
     div()
         .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
         .px_2()
         .py(px(4.))
         .rounded(px(6.))
