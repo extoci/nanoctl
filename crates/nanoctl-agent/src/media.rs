@@ -3481,7 +3481,7 @@ pub(crate) async fn release_session_memory() {
 pub fn spawn_video(
     video_stream: Arc<crate::udp_transport::VideoStream>,
     keyframe_requests: tokio::sync::watch::Receiver<u64>,
-    link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
+    link_feedback: tokio::sync::watch::Receiver<crate::udp_transport::LinkFeedback>,
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
@@ -3506,7 +3506,7 @@ pub fn spawn_video(
 fn spawn_video_inner(
     video_stream: Arc<crate::udp_transport::VideoStream>,
     keyframe_requests: tokio::sync::watch::Receiver<u64>,
-    link_feedback: tokio::sync::watch::Receiver<Option<crate::adaptive::LinkSample>>,
+    link_feedback: tokio::sync::watch::Receiver<crate::udp_transport::LinkFeedback>,
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
@@ -3555,6 +3555,7 @@ fn spawn_video_inner(
             (|| -> Result<()> {
                 let mut keyframe_requests = keyframe_requests;
                 let mut link_feedback = link_feedback;
+                let mut last_feedback_at = None;
                 let mut viewer_limits = viewer_limits;
                 // A control channel can send viewport limits before this producer
                 // subscribes. watch::subscribe starts at the current version, so
@@ -3763,41 +3764,38 @@ fn spawn_video_inner(
                             producer_stats.target_fps.store(fps, Ordering::Relaxed);
                         }
                     }
-                    if link_feedback.has_changed().unwrap_or(false)
-                        && let Some(mut sample) = *link_feedback.borrow_and_update()
-                    {
-                        // While the data channel carries video, RTP only
-                        // sends sparse IDRs — the browser's REMB describes
-                        // that thin stream, not real egress, so it must not
-                        // bind the encoder rate.
-                        if producer_stream.udp_sink.is_some() {
-                            sample.remb_kbps = None;
+                    if link_feedback.has_changed().unwrap_or(false) {
+                        let reports = link_feedback
+                            .borrow_and_update()
+                            .reports_after(last_feedback_at);
+                        for sample in reports.into_iter().flatten() {
+                            last_feedback_at = Some(sample.at);
+                            if let Some(decision) = controller.observe(sample) {
+                                let (target_kbps, target_ceiling) = viewport_scaled_rate(
+                                    decision.bitrate_kbps,
+                                    bitrate_ceiling,
+                                    viewport_bitrate_scale,
+                                );
+                                encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
+                                fps = decision.fps;
+                                pacer.set_fps(fps);
+                                forced_keyframe |= scale.changed_limits(
+                                    decision.bitrate_kbps,
+                                    quality.max_width,
+                                    quality.max_height,
+                                );
+                                producer_stats
+                                    .target_kbps
+                                    .store(target_kbps, Ordering::Relaxed);
+                                producer_stats.target_fps.store(fps, Ordering::Relaxed);
+                            }
+                            let video_decision = controller.decision();
+                            let _ = video_network.send(Some(crate::adaptive::VideoNetworkSample {
+                                video_kbps: video_decision.bitrate_kbps,
+                                constrained: controller.network_constrained(),
+                                at: now,
+                            }));
                         }
-                        if let Some(decision) = controller.observe(sample) {
-                            let (target_kbps, target_ceiling) = viewport_scaled_rate(
-                                decision.bitrate_kbps,
-                                bitrate_ceiling,
-                                viewport_bitrate_scale,
-                            );
-                            encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
-                            fps = decision.fps;
-                            pacer.set_fps(fps);
-                            forced_keyframe |= scale.changed_limits(
-                                decision.bitrate_kbps,
-                                quality.max_width,
-                                quality.max_height,
-                            );
-                            producer_stats
-                                .target_kbps
-                                .store(target_kbps, Ordering::Relaxed);
-                            producer_stats.target_fps.store(fps, Ordering::Relaxed);
-                        }
-                        let video_decision = controller.decision();
-                        let _ = video_network.send(Some(crate::adaptive::VideoNetworkSample {
-                            video_kbps: video_decision.bitrate_kbps,
-                            constrained: controller.network_constrained(),
-                            at: now,
-                        }));
                     }
                     if viewer_limits.has_changed().unwrap_or(false) {
                         let limits = *viewer_limits.borrow_and_update();
