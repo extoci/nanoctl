@@ -4058,6 +4058,7 @@ fn spawn_video_inner(
         };
         let mut heartbeat = tokio::time::interval(IDLE_KEEPALIVE);
         let mut last_activity = Instant::now();
+        let mut udp_pacer = crate::udp_transport::UdpPacer::new(last_activity);
         let mut failed_since = None;
         let mut write_result = Ok(());
         loop {
@@ -4088,15 +4089,28 @@ fn spawn_video_inner(
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
                     let mut sent = 0_u64;
+                    let mut paced_delay = Duration::ZERO;
                     let mut failed = false;
-                    for (index, message) in messages.iter().enumerate() {
-                        if is_idr && index > 0 && index % 4 == 0 {
-                            tokio::time::sleep(Duration::from_micros(250)).await;
+                    let pacing_kbps = match writer_stats.target_kbps.load(Ordering::Relaxed) {
+                        0 => quality.max_bitrate_kbps,
+                        kbps => kbps,
+                    };
+                    for message in &messages {
+                        let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
+                        let delay = udp_pacer.delay_for(datagram_len, pacing_kbps, Instant::now());
+                        if !delay.is_zero() {
+                            let budget = crate::udp_transport::UDP_PACER_MAX_FRAME_DELAY
+                                .saturating_sub(paced_delay);
+                            let sleep = delay.min(budget);
+                            if !sleep.is_zero() {
+                                tokio::time::sleep(sleep).await;
+                                paced_delay += sleep;
+                            }
                         }
                         match await_video_delivery(async {
                             if sink.send_video(message, is_idr).await? { Ok(()) } else { bail!("UDP peer is unavailable") }
                         }, VIDEO_SAMPLE_WRITE_TIMEOUT).await {
-                            Ok(()) => sent += (message.len() + crate::udp_transport::UDP_HEADER_LEN) as u64,
+                            Ok(()) => sent += datagram_len as u64,
                             Err(error) => { tracing::warn!(%error, "UDP video send failed"); failed = true; break; }
                         }
                     }

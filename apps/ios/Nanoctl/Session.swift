@@ -806,7 +806,7 @@ final class Session {
         statsTask = nil
         statsTask = Task { [weak self, weak current] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .milliseconds(500))
                 guard let self, let current, self.connection === current else { return }
                 await self.collectStats(current)
             }
@@ -832,12 +832,16 @@ final class Session {
         let now = Date()
         var bitrateKbps: Int?
         var fps: Int?
+        let tickSeconds: TimeInterval
         if let before = current.dcStatsAt {
             let elapsed = now.timeIntervalSince(before)
+            tickSeconds = max(elapsed, 0)
             if elapsed > 0 {
                 bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
                 fps = Int((Double(frames) / elapsed).rounded())
             }
+        } else {
+            tickSeconds = 0.5
         }
         current.dcStatsAt = now
         current.dcStatsBytes = wire.bytes
@@ -859,14 +863,14 @@ final class Session {
         current.lastVideoMessages = wire.msgs
         current.lastVideoFed = wire.fed
         current.lastVideoDecoded = status.decoded
-        current.videoSilentSeconds = messagesDelta == 0 ? current.videoSilentSeconds + 1 : 0
+        current.videoSilentSeconds = messagesDelta == 0 ? current.videoSilentSeconds + tickSeconds : 0
         current.decoderStallSeconds = decodedDelta == 0 && (fedDelta > 0 || messagesDelta > 20)
-            ? current.decoderStallSeconds + 1 : 0
-        if current.videoSilentSeconds >= 8 {
+            ? current.decoderStallSeconds + tickSeconds : 0
+        if current.videoSilentSeconds >= 8.0 {
             recoverUdpVideo(current, event: .mediaStalled)
         } else if udpRecovery.awaitingDecoderRecovery {
             recoverUdpVideo(current, event: .decoderFault)
-        } else if current.decoderStallSeconds >= 8
+        } else if current.decoderStallSeconds >= 8.0
             || (status.decoded == 0 && current.udpMediaStartedAt.map {
                 ProcessInfo.processInfo.systemUptime - $0 >= 8
             } == true) {
@@ -901,8 +905,8 @@ private final class Connection {
     var lastVideoDecoded = 0
     var dcStatsAt: Date?
     var dcStatsBytes = 0
-    var videoSilentSeconds = 0
-    var decoderStallSeconds = 0
+    var videoSilentSeconds: TimeInterval = 0
+    var decoderStallSeconds: TimeInterval = 0
     var lastProgress = Date()
     init(socket: URLSessionWebSocketTask) { self.socket = socket }
 }

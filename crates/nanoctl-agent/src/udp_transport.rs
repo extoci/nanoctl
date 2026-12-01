@@ -20,6 +20,58 @@ pub const UDP_HEADER_LEN: usize = 10;
 /// datagram (`10B UDP header + <=17B DCVideo header + 1160B payload = 1187B`)
 /// stays below Tailscale's 1280-byte WireGuard MTU with zero IP fragmentation.
 pub const UDP_VIDEO_CHUNK: usize = 1160;
+const UDP_PACER_HEADROOM: f64 = 1.5;
+const UDP_PACER_MIN_KBPS: u32 = 250;
+const UDP_PACER_BURST_BYTES: f64 = (UDP_VIDEO_CHUNK * 4) as f64;
+const UDP_PACER_MIN_SLEEP: Duration = Duration::from_millis(1);
+/// Cap cumulative pacing sleep per single frame so a large IDR after a steep
+/// bitrate cut never stalls the UDP writer loop indefinitely.
+pub const UDP_PACER_MAX_FRAME_DELAY: Duration = Duration::from_millis(150);
+
+/// Token-bucket pacer for direct-UDP video datagrams.
+///
+/// Smooths frame and keyframe bursts to a multiple of the active target bitrate
+/// so cellular radio buffers and Tailscale relays are not flooded with multi-
+/// megabit micro-bursts while keeping small delta frames at zero added delay.
+pub struct UdpPacer {
+    burst_bytes: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl UdpPacer {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            burst_bytes: UDP_PACER_BURST_BYTES,
+            tokens: UDP_PACER_BURST_BYTES,
+            last_refill: now,
+        }
+    }
+
+    pub fn delay_for(&mut self, bytes: usize, target_kbps: u32, now: Instant) -> Duration {
+        let rate_bps =
+            f64::from(target_kbps.max(UDP_PACER_MIN_KBPS)) * 1_000.0 * UDP_PACER_HEADROOM / 8.0;
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * rate_bps).min(self.burst_bytes);
+        self.last_refill = now;
+        self.tokens -= bytes as f64;
+        if self.tokens >= 0.0 {
+            return Duration::ZERO;
+        }
+        let max_deficit = rate_bps * UDP_PACER_MAX_FRAME_DELAY.as_secs_f64();
+        if self.tokens < -max_deficit {
+            self.tokens = -max_deficit;
+        }
+        let delay = Duration::from_secs_f64(-self.tokens / rate_bps);
+        if delay >= UDP_PACER_MIN_SLEEP {
+            delay
+        } else {
+            Duration::ZERO
+        }
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1186,6 +1238,39 @@ mod tests {
         assert_eq!(payload, &ts.to_le_bytes());
 
         session.close().await;
+    }
+
+    #[test]
+    fn udp_pacer_allows_small_burst_then_paces_to_target_bitrate() {
+        let start = Instant::now();
+        let mut pacer = UdpPacer::new(start);
+
+        // First 4 chunks fit within the burst allowance with zero added delay.
+        for _ in 0..4 {
+            assert_eq!(
+                pacer.delay_for(UDP_VIDEO_CHUNK, 2_000, start),
+                Duration::ZERO
+            );
+        }
+
+        // Subsequent packets at 2 Mbps (3 Mbps pacing rate = 375 B/ms) require pacing.
+        let delay = pacer.delay_for(UDP_VIDEO_CHUNK, 2_000, start);
+        assert!(
+            delay >= Duration::from_millis(2) && delay <= Duration::from_millis(5),
+            "expected ~3ms pacing delay at 2 Mbps, got {delay:?}"
+        );
+
+        // After advancing by the requested delay, the next packet can send immediately.
+        let after = start + delay;
+        assert_eq!(pacer.delay_for(0, 2_000, after), Duration::ZERO);
+    }
+
+    #[test]
+    fn udp_pacer_caps_deficit_at_max_frame_delay() {
+        let start = Instant::now();
+        let mut pacer = UdpPacer::new(start);
+        let delay = pacer.delay_for(1_000_000, 250, start);
+        assert_eq!(delay, UDP_PACER_MAX_FRAME_DELAY);
     }
 }
 

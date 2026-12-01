@@ -128,6 +128,14 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(stats.count, 10)
     }
 
+    func testUdpRttCalculationUsesBoundedMonotonicDelta() {
+        XCTAssertEqual(UdpTransport.computeRttMs(sentMs: 1_000, nowMs: 1_042), 42)
+        XCTAssertEqual(UdpTransport.computeRttMs(sentMs: 1_000, nowMs: 1_000), 0)
+        XCTAssertNil(UdpTransport.computeRttMs(sentMs: 1_050, nowMs: 1_000))
+        XCTAssertNil(UdpTransport.computeRttMs(sentMs: 1_000, nowMs: 11_000))
+        XCTAssertGreaterThan(UdpTransport.monotonicNowMs(), 0)
+    }
+
     func testRejectsInsecureNonLoopbackAndAmbiguousURLs() {
         for url in ["http://127.0.0.1", "https://name:pass@host", "https://host/path", "https://host?x=1",
                     "https://host:0"] {

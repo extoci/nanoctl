@@ -77,8 +77,19 @@ final class UdpTransport {
     private var startedAt = CFAbsoluteTimeGetCurrent()
     private var lastReceivedAt: CFAbsoluteTime = 0
     private let rttLock = NSLock()
-    private var measuredRttMs: Double = 0
-    var rttMs: Double { rttLock.withLock { measuredRttMs } }
+    private var measuredRttMs: Double?
+    var rttMs: Double? { rttLock.withLock { measuredRttMs } }
+
+    static func monotonicNowMs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000_000
+    }
+
+    static func computeRttMs(sentMs: UInt64, nowMs: UInt64) -> Double? {
+        guard nowMs >= sentMs else { return nil }
+        let delta = nowMs - sentMs
+        guard delta < 10_000 else { return nil }
+        return Double(delta)
+    }
 
     var onConnected: (() -> Void)?
     var onDisconnected: ((String) -> Void)?
@@ -170,7 +181,7 @@ final class UdpTransport {
     func sendLinkStats(received: UInt32, lost: UInt32) {
         queue.async {
             guard !self.stopped, self.connected else { return }
-            let rtt = UInt16(clamping: Int(self.rttMs.rounded()))
+            let rtt = UInt16(clamping: Int((self.rttMs ?? 0).rounded()))
             let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: rtt)
             let packet = UdpWire.encode(kind: .linkStats, token: self.token, payload: payload)
             self.connection.send(content: packet, completion: .idempotent)
@@ -202,7 +213,7 @@ final class UdpTransport {
     private func startPingLoop() {
         pingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(250))
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped, self.connected else { return }
             let now = CFAbsoluteTimeGetCurrent()
@@ -210,7 +221,7 @@ final class UdpTransport {
                 self.handleFailure("UDP connection lost.")
                 return
             }
-            var ts = UInt64(Date().timeIntervalSince1970 * 1000).littleEndian
+            var ts = Self.monotonicNowMs().littleEndian
             let payload = withUnsafeBytes(of: &ts) { Data($0) }
             let ping = UdpWire.encode(kind: .ping, token: self.token, payload: payload)
             self.connection.send(content: ping, completion: .idempotent)
@@ -257,9 +268,8 @@ final class UdpTransport {
                     payload.copyBytes(to: dst, from: payload.startIndex..<(payload.startIndex + 8))
                 }
                 let sentMs = UInt64(littleEndian: rawTs)
-                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-                if nowMs >= sentMs && nowMs - sentMs < 10_000 {
-                    rttLock.withLock { measuredRttMs = Double(nowMs - sentMs) }
+                if let sampleMs = Self.computeRttMs(sentMs: sentMs, nowMs: Self.monotonicNowMs()) {
+                    rttLock.withLock { measuredRttMs = sampleMs }
                 }
             }
         case .video:

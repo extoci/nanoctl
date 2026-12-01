@@ -4,6 +4,13 @@ use std::time::{Duration, Instant};
 const RTT_WINDOW: Duration = Duration::from_secs(30);
 const RTT_FILTER_WINDOW: Duration = Duration::from_millis(1_500);
 const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
+/// Any filtered RTT at or above 1s is an unambiguous standing queue (well above
+/// terrestrial/satellite propagation), so it must never be treated as a clean
+/// baseline even if it persists past `RTT_WINDOW`.
+const SEVERE_STANDING_RTT: Duration = Duration::from_millis(1_000);
+/// Excess queue delay above baseline where gentle -15% cuts are too slow to
+/// drain multi-second cellular or relay buffers.
+const SEVERE_QUEUE_EXCESS: Duration = Duration::from_millis(250);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
 const SLOW_PROBE_GAIN: f64 = 1.08;
@@ -44,9 +51,11 @@ pub struct RateDecision {
 struct DelaySignal {
     rtt: Option<Duration>,
     baseline: Option<Duration>,
+    excess: Duration,
     trend: Option<f64>,
     rising: bool,
     congested: bool,
+    severe: bool,
     draining: bool,
 }
 
@@ -430,12 +439,22 @@ impl RateController {
                 });
             filtered.saturating_sub(baseline) > queue_limit.max(max - min)
         };
+        let standing_overload = filtered >= SEVERE_STANDING_RTT;
+        let raw_excess = filtered.saturating_sub(baseline);
+        let excess = if standing_overload {
+            raw_excess.max(filtered.saturating_sub(Duration::from_millis(500)))
+        } else {
+            raw_excess
+        };
+        let severe = standing_overload || excess > SEVERE_QUEUE_EXCESS;
         let signal = DelaySignal {
             rtt: Some(filtered),
             baseline: Some(baseline),
+            excess,
             trend,
             rising: rising && carrying_video_budget,
-            congested: (congested || rising) && carrying_video_budget,
+            congested: (congested || rising || standing_overload) && carrying_video_budget,
+            severe: severe && carrying_video_budget,
             draining: (if sending_at_target { raw_trend } else { trend })
                 .is_some_and(|slope| slope < -0.005),
         };
@@ -502,7 +521,7 @@ impl RateController {
         let delay_cut = fresh_report
             && delay_congested
             && !self.app_limited
-            && !delay.draining
+            && (!delay.draining || delay.severe)
             && delay.rtt.is_some_and(|rtt| {
                 self.last_delay_cut.is_none_or(|last| {
                     sample.at.duration_since(last)
@@ -586,7 +605,16 @@ impl RateController {
             }
         }
         if delay_cut {
-            self.rate *= 0.85;
+            let factor = if delay.excess >= Duration::from_millis(1_000) {
+                0.55
+            } else if delay.excess >= Duration::from_millis(500) {
+                0.65
+            } else if delay.excess > SEVERE_QUEUE_EXCESS {
+                0.75
+            } else {
+                0.85
+            };
+            self.rate *= factor;
         }
         // Never probe far above a target the encoder is not approaching once
         // full resolution and frame rate have been restored. Below that floor,
@@ -1868,6 +1896,35 @@ mod tests {
         let (max_queue, applied) = two_megabit_link(8_000, Duration::from_millis(80));
         assert!(max_queue < 0.5);
         assert!((1_000..=2_200).contains(&applied));
+    }
+
+    #[test]
+    fn severe_standing_queue_cuts_aggressively_and_never_poisons_baseline() {
+        let now = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        // Start with a 6s cellular standing queue that persists past RTT_WINDOW (30s)
+        // and even ticks down slightly (draining jitter) while still severely bloated.
+        for second in 0..=35 {
+            let at = now + Duration::from_secs(second);
+            controller.update_sender(
+                f64::from(controller.decision().bitrate_kbps) * 0.9,
+                false,
+                at,
+            );
+            let mut input = sample(at, 0.0);
+            input.rtt = Some(Duration::from_millis(6_000 - second * 10));
+            controller.observe(input);
+            let (_, delay) = controller.last_delay.unwrap();
+            assert!(
+                delay.congested && delay.severe,
+                "second {second}: 6s standing queue must stay congested even past RTT_WINDOW"
+            );
+        }
+        assert_eq!(
+            controller.decision().bitrate_kbps,
+            MIN_BITRATE_KBPS,
+            "multi-second standing queue should rapidly back off to the floor"
+        );
     }
 
     #[test]
