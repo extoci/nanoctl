@@ -762,8 +762,13 @@ final class Session {
         send(Data([7]), binary: true)
     }
 
+    func sendRelativePointerMove(dx: Int, dy: Int) {
+        guard let data = MouseInput.encodeRelativeMove(dx: dx, dy: dy) else { return }
+        _ = send(data, pointer: true, limitBacklog: false, binary: true)
+    }
+
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,
-                     deltaX: Double = 0, deltaY: Double = 0) {
+                     deltaX: Double = 0, deltaY: Double = 0, relative: Bool = false) {
         var data = Data()
         if action == "move" {
             data.append(contentsOf: [1])
@@ -772,16 +777,15 @@ final class Session {
             let xBytes = compactF64Bytes(deltaX)
             let yBytes = compactF64Bytes(deltaY)
             data.append(contentsOf: [4])
-            appendPosition(&data, x: x, y: y)
+            appendPosition(&data, x: relative ? 0.5 : x, y: relative ? 0.5 : y)
             data.append(contentsOf: [UInt8(xBytes.count | (yBytes.count << 4))])
             data.append(contentsOf: xBytes)
             data.append(contentsOf: yBytes)
         } else {
-            guard action == "down" || action == "up", (0...2).contains(button) else { return }
-            data.append(contentsOf: [3])
-            let flags = UInt8(action == "up" ? 0x80 : 0) | UInt8(button)
-            data.append(contentsOf: [flags])
-            appendPosition(&data, x: x, y: y)
+            guard action == "down" || action == "up",
+                  let encoded = MouseInput.encodeButton(down: action == "down", button: button,
+                                                        x: x, y: y, relative: relative) else { return }
+            data = encoded
         }
         _ = send(data, pointer: action == "move", limitBacklog: action == "move", binary: true)
     }

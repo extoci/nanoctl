@@ -108,5 +108,53 @@ final class MouseInputTests: XCTestCase {
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: 8), -100)
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: -8), 100)
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: 0), 0)
+        let (gx, gy) = MouseInput.gcScrollPixels(deltaX: 0.5, deltaY: 1.0)
+        XCTAssertEqual(gx, 50)
+        XCTAssertEqual(gy, -100)
+    }
+
+    func testRelativeMouseAccumulatorInvertsYAndRetainsFractionalMotion() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertNil(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4))
+        XCTAssertEqual(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4), nil)
+        XCTAssertEqual(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4), RelativeMouseDelta(dx: 1, dy: -1))
+        XCTAssertEqual(acc.add(rawDeltaX: -2.0, rawDeltaY: -3.0, sensitivity: 1.5), RelativeMouseDelta(dx: -2, dy: 4))
+        XCTAssertNil(acc.add(rawDeltaX: .nan, rawDeltaY: 1.0))
+        acc.reset()
+        XCTAssertEqual(acc.remainderX, 0)
+        XCTAssertEqual(acc.remainderY, 0)
+    }
+
+    func testRelativePointerWireEncodingMatchesHostProtocol() {
+        XCTAssertNil(MouseInput.encodeRelativeMove(dx: 0, dy: 0))
+        XCTAssertEqual(
+            MouseInput.encodeRelativeMove(dx: -12, dy: 300),
+            Data([14, 0xf4, 0xff, 0x2c, 0x01])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeButton(down: true, button: 0, relative: true),
+            Data([3, 0x40, 0, 0, 0, 0])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeButton(down: false, button: 2, relative: true),
+            Data([3, 0xc2, 0, 0, 0, 0])
+        )
+        XCTAssertNil(MouseInput.encodeButton(down: true, button: 3, relative: true))
+    }
+
+    @MainActor
+    func testTouchSurfaceIgnoresIndirectPointerWhilePointerLocked() {
+        let surface = TouchSurface()
+        surface.mouseGeometry = { CGRect(x: 0, y: 0, width: 200, height: 100) }
+        var events: [PointerEvent] = []
+        surface.sendMouse = { events.append($0) }
+        surface.pointerLocked = true
+
+        XCTAssertNil(surface.pointerInteraction(
+            UIPointerInteraction(delegate: surface),
+            regionFor: UIPointerRegionRequest(),
+            defaultRegion: UIPointerRegion(rect: .zero)
+        ))
+        XCTAssertTrue(events.isEmpty)
     }
 }
