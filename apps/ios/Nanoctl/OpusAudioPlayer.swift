@@ -26,6 +26,12 @@ final class OpusAudioPlayer {
     private var playoutTimer: DispatchSourceTimer?
     private var timerRevision = 0
     private var lastTimestamp: UInt32?
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var interrupted = false
+
+    deinit {
+        removeSessionObservers()
+    }
 
     func start(enabled: Bool = true) {
         queue.async {
@@ -46,6 +52,8 @@ final class OpusAudioPlayer {
     func stop() {
         queue.async {
             self.running = false
+            self.interrupted = false
+            self.removeSessionObservers()
             self.resetPlayout()
             self.player?.stop()
             self.engine?.stop()
@@ -104,7 +112,7 @@ final class OpusAudioPlayer {
     }
 
     private func drainReady() {
-        guard running, enabled, let player, let engine, let decoder, let format = pcmFormat else { return }
+        guard running, enabled, !interrupted, let player, let engine, let decoder, let format = pcmFormat else { return }
         if !engine.isRunning {
             do { try engine.start() } catch { return }
         }
@@ -183,9 +191,138 @@ final class OpusAudioPlayer {
             self.player = node
             self.playout = OpusAudioPlayout()
             self.running = true
+            self.interrupted = false
+            self.installSessionObservers(for: eng)
             log.info("UDP Opus audio player started (48kHz stereo)")
         } catch {
             log.error("UDP audio engine start failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func removeSessionObservers() {
+        let center = NotificationCenter.default
+        for observer in sessionObservers {
+            center.removeObserver(observer)
+        }
+        sessionObservers.removeAll(keepingCapacity: true)
+    }
+
+    private func installSessionObservers(for engine: AVAudioEngine) {
+        removeSessionObservers()
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        sessionObservers.append(
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] note in
+                let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+                let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
+                self?.queue.async {
+                    self?.handleRouteChange(reason)
+                }
+            }
+        )
+        sessionObservers.append(
+            center.addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] note in
+                let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+                let type = AVAudioSession.InterruptionType(rawValue: rawType)
+                self?.queue.async {
+                    self?.handleInterruption(type)
+                }
+            }
+        )
+        sessionObservers.append(
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async {
+                    guard let self, self.running else { return }
+                    self.log.warning("Audio media services reset; rebuilding UDP Opus player")
+                    self.resetPlayout()
+                    self.player?.stop()
+                    self.engine?.stop()
+                    self.player = nil
+                    self.engine = nil
+                    self.decoder = nil
+                    self.setupAndStart()
+                }
+            }
+        )
+        sessionObservers.append(
+            center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async {
+                    self?.handleEngineConfigurationChange()
+                }
+            }
+        )
+    }
+
+    private func handleRouteChange(_ reason: AVAudioSession.RouteChangeReason?) {
+        guard running else { return }
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .wakeFromSleep:
+            log.info("Audio route changed (\(reason?.rawValue ?? 0)); restarting UDP audio engine")
+            restartEngineAfterRouteOrConfigChange()
+        default:
+            break
+        }
+    }
+
+    private func handleInterruption(_ type: AVAudioSession.InterruptionType?) {
+        guard running else { return }
+        switch type {
+        case .began:
+            interrupted = true
+            resetPlayout()
+            engine?.pause()
+            log.info("Audio session interrupted; paused UDP audio")
+        case .ended:
+            interrupted = false
+            restartEngineAfterRouteOrConfigChange()
+            log.info("Audio session interruption ended; resumed UDP audio")
+        default:
+            break
+        }
+    }
+
+    private func handleEngineConfigurationChange() {
+        guard running, !interrupted else { return }
+        log.info("Audio engine configuration changed; re-priming UDP audio")
+        restartEngineAfterRouteOrConfigChange()
+    }
+
+    private func restartEngineAfterRouteOrConfigChange() {
+        guard running, !interrupted else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setPreferredSampleRate(Self.sampleRate)
+        try? session.setPreferredIOBufferDuration(Self.preferredIOBufferDuration)
+        try? session.setActive(true)
+
+        resetPlayout()
+        if let engine, let player, let pcmFormat {
+            if !engine.isRunning {
+                engine.disconnectNodeOutput(player)
+                engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
+                do {
+                    try engine.start()
+                } catch {
+                    log.error("UDP audio engine restart failed: \(error.localizedDescription)")
+                }
+            }
+            drainReady()
         }
     }
 }
