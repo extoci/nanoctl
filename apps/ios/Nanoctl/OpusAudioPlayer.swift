@@ -10,9 +10,10 @@ final class OpusAudioPlayer {
     private static let sampleRate: Double = 48_000
     private static let channels: AVAudioChannelCount = 2
     private static let frameCount: AVAudioFrameCount = 960
-    private static let maxQueuedBuffers = 4
-    private static let preferredIOBufferDuration: TimeInterval = 0.01
-    private static let initialPlayoutDelayMs = 20
+    private static let maxQueuedBuffers = 2
+    private static let maxReorderGap: Int32 = 2
+    private static let reorderWaitMs = 15
+    private static let preferredIOBufferDuration: TimeInterval = 0.005
 
     private let log = Logger(subsystem: "ai.nanoctl.viewer", category: "udp-audio")
     private let queue = DispatchQueue(label: "nanoctl.udp.audio", qos: .userInteractive)
@@ -25,7 +26,7 @@ final class OpusAudioPlayer {
     private var enabled = true
     private var running = false
     private var generation = 0
-    private var playoutTimer: DispatchSourceTimer?
+    private var reorderTimer: DispatchSourceTimer?
     private var pending: [UInt32: (timestamp: UInt32, opus: Data)] = [:]
     private var expectedSequence: UInt32?
     private var lastTimestamp: UInt32?
@@ -60,7 +61,11 @@ final class OpusAudioPlayer {
         }
     }
 
-    /// Keep at most 80 ms of packets and wait 20 ms for network reordering.
+    /// Arrival-driven playout: in-order packets decode and schedule onto
+    /// `AVAudioPlayerNode` immediately (zero timer delay) with at most 2
+    /// buffers in flight (20–40 ms) to prevent clock-drift buildup. Short
+    /// 1–2 packet gaps wait up to 15 ms via a one-shot reorder timer before
+    /// emitting a smooth concealed frame and draining queued successors.
     func receive(packet: Data) {
         guard packet.count > 8 else { return }
         let arrived = ProcessInfo.processInfo.systemUptime
@@ -69,36 +74,61 @@ final class OpusAudioPlayer {
         let opus = packet.subdata(in: 8..<packet.count)
         queue.async {
             guard self.running, self.enabled,
-                  ProcessInfo.processInfo.systemUptime - arrived < 0.1 else { return }
-            if arrived - self.lastArrival > 0.1 { self.resetPlayout() }
+                  ProcessInfo.processInfo.systemUptime - arrived < 0.08 else { return }
+            if arrived - self.lastArrival > 0.15 {
+                // Resuming after a silence/DTX pause: resync sequence without
+                // stopping AVAudioPlayerNode (avoids cold-start audio stalls).
+                self.cancelReorderTimer()
+                self.pending.removeAll(keepingCapacity: true)
+                self.expectedSequence = nil
+            }
             self.lastArrival = arrived
+
             if let expected = self.expectedSequence {
                 let distance = Int32(bitPattern: sequence &- expected)
                 guard distance >= 0 else { return }
-                if distance >= Int32(Self.maxQueuedBuffers) {
-                    self.resetPlayout()
+                if distance > Self.maxReorderGap {
+                    // Large jump (DTX/pause or burst loss): jump directly to
+                    // the live sequence without tearing down the player node.
+                    self.cancelReorderTimer()
+                    self.pending.removeAll(keepingCapacity: true)
+                    self.expectedSequence = sequence
                 }
+            } else {
+                self.expectedSequence = sequence
             }
-            if self.expectedSequence == nil { self.expectedSequence = sequence }
+
             self.pending[sequence] = (timestamp, opus)
-            if self.playoutTimer == nil {
-                let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                timer.schedule(
-                    deadline: .now() + .milliseconds(Self.initialPlayoutDelayMs),
-                    repeating: .milliseconds(20),
-                    leeway: .milliseconds(2)
-                )
-                timer.setEventHandler { [weak self] in self?.playNext() }
-                timer.resume()
-                self.playoutTimer = timer
+            self.drainReady()
+            if !self.pending.isEmpty {
+                self.armReorderTimer()
+            } else {
+                self.cancelReorderTimer()
             }
         }
     }
 
+    private func cancelReorderTimer() {
+        reorderTimer?.cancel()
+        reorderTimer = nil
+    }
+
+    private func armReorderTimer() {
+        guard reorderTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(Self.reorderWaitMs), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.reorderTimer = nil
+            self.handleReorderTimeout()
+        }
+        timer.resume()
+        reorderTimer = timer
+    }
+
     private func resetPlayout() {
         generation &+= 1
-        playoutTimer?.cancel()
-        playoutTimer = nil
+        cancelReorderTimer()
         pending.removeAll(keepingCapacity: true)
         expectedSequence = nil
         lastTimestamp = nil
@@ -108,26 +138,35 @@ final class OpusAudioPlayer {
         queuedBuffers = 0
     }
 
-    private func playNext() {
-        guard running, enabled, let sequence = expectedSequence else { return }
-        if let packet = pending.removeValue(forKey: sequence) {
+    private func drainReady() {
+        guard running, enabled, var sequence = expectedSequence else { return }
+        while let packet = pending.removeValue(forKey: sequence) {
             if let last = lastTimestamp, packet.timestamp &- last > Self.frameCount * 4 {
                 decoder?.reset()
                 concealer.reset()
             }
             lastTimestamp = packet.timestamp
             decode(opusPacket: packet.opus)
-        } else if !pending.isEmpty {
+            sequence = sequence &+ 1
+        }
+        expectedSequence = sequence
+    }
+
+    private func handleReorderTimeout() {
+        guard running, enabled, let sequence = expectedSequence, !pending.isEmpty else { return }
+        if pending[sequence] == nil {
             // A missing packet consumes one 20 ms slot with a smooth fade-out
             // instead of a hard zero jump that causes audible pops/clicks.
             if let format = pcmFormat,
                let concealed = concealer.makeConcealedBuffer(format: format, frameCount: Self.frameCount) {
                 schedule(concealed)
             }
-        } else {
-            return
+            expectedSequence = sequence &+ 1
         }
-        expectedSequence = sequence &+ 1
+        drainReady()
+        if !pending.isEmpty {
+            armReorderTimer()
+        }
     }
 
     private func schedule(_ pcm: AVAudioPCMBuffer) {
