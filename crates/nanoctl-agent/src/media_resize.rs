@@ -1,3 +1,10 @@
+use std::{
+    marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread::{self, JoinHandle},
+};
+
 use anyhow::{Context, Result, ensure};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
@@ -7,12 +14,185 @@ use fast_image_resize::{
 #[derive(Default)]
 pub(super) struct RgbaResizer {
     resizer: Resizer,
-    workers: Vec<Resizer>,
+    workers: Vec<ResizeWorker>,
+    thread_limit: Option<usize>,
     output: Vec<u8>,
 }
 
 const PARALLEL_PIXEL_THRESHOLD: usize = 1280 * 720;
 const MAX_RESIZE_THREADS: usize = 4;
+
+/// A job borrows the full source and one disjoint destination band.
+struct BandJob<'a> {
+    source: &'a [u8],
+    output: &'a mut [u8],
+    width: u32,
+    height: u32,
+    target_width: u32,
+    band_height: u32,
+    crop_top: f64,
+    crop_height: f64,
+    #[cfg(test)]
+    panic: bool,
+}
+
+impl BandJob<'_> {
+    fn resize(self, resizer: &mut Resizer) -> Result<()> {
+        #[cfg(test)]
+        assert!(!self.panic, "injected resize worker panic");
+        let source = ImageRef::new(self.width, self.height, self.source, PixelType::U8x4)?;
+        let mut output = Image::from_slice_u8(
+            self.target_width,
+            self.band_height,
+            self.output,
+            PixelType::U8x4,
+        )?;
+        resizer.resize(
+            &source,
+            &mut output,
+            &ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                .use_alpha(false)
+                .crop(0.0, self.crop_top, f64::from(self.width), self.crop_height),
+        )?;
+        Ok(())
+    }
+}
+
+// Only the worker reads these pointers. PendingBand keeps the source and output
+// borrowed until completion, including when the calling thread unwinds.
+struct RawBandJob {
+    source: *const u8,
+    source_len: usize,
+    output: *mut u8,
+    output_len: usize,
+    width: u32,
+    height: u32,
+    target_width: u32,
+    band_height: u32,
+    crop_top: f64,
+    crop_height: f64,
+    #[cfg(test)]
+    panic: bool,
+}
+
+// SAFETY: submit's caller retains the borrows until PendingBand waits for the
+// worker. Source access is shared; output bands are split with split_at_mut.
+unsafe impl Send for RawBandJob {}
+
+impl RawBandJob {
+    unsafe fn resize(self, resizer: &mut Resizer) -> Result<()> {
+        // SAFETY: submit's caller keeps these slices alive and prevents other
+        // access to this output band until the completion message is received.
+        let source = unsafe { std::slice::from_raw_parts(self.source, self.source_len) };
+        let output = unsafe { std::slice::from_raw_parts_mut(self.output, self.output_len) };
+        BandJob {
+            source,
+            output,
+            width: self.width,
+            height: self.height,
+            target_width: self.target_width,
+            band_height: self.band_height,
+            crop_top: self.crop_top,
+            crop_height: self.crop_height,
+            #[cfg(test)]
+            panic: self.panic,
+        }
+        .resize(resizer)
+    }
+}
+
+struct ResizeWorker {
+    jobs: SyncSender<Option<RawBandJob>>,
+    completed: Receiver<Result<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ResizeWorker {
+    fn new() -> Result<Self> {
+        let (jobs, incoming) = sync_channel::<Option<RawBandJob>>(1);
+        let (finished, completed) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("resize-band".into())
+            .spawn(move || {
+                let mut resizer = Resizer::new();
+                while let Ok(Some(job)) = incoming.recv() {
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: PendingBand waits before the buffers can be
+                        // released. The worker completes all access before send.
+                        unsafe { job.resize(&mut resizer) }
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("resize worker panicked")));
+                    if finished.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("start resize worker")?;
+        Ok(Self {
+            jobs,
+            completed,
+            thread: Some(thread),
+        })
+    }
+
+    /// The returned guard must be joined or dropped, never forgotten. Its
+    /// borrows must remain valid until then, even if the caller panics.
+    unsafe fn submit<'a>(&'a mut self, job: BandJob<'a>) -> Result<PendingBand<'a>> {
+        self.jobs
+            .send(Some(RawBandJob {
+                source: job.source.as_ptr(),
+                source_len: job.source.len(),
+                output: job.output.as_mut_ptr(),
+                output_len: job.output.len(),
+                width: job.width,
+                height: job.height,
+                target_width: job.target_width,
+                band_height: job.band_height,
+                crop_top: job.crop_top,
+                crop_height: job.crop_height,
+                #[cfg(test)]
+                panic: job.panic,
+            }))
+            .map_err(|_| anyhow::anyhow!("resize worker stopped"))?;
+        Ok(PendingBand {
+            worker: self,
+            pending: true,
+            borrow: PhantomData,
+        })
+    }
+}
+
+impl Drop for ResizeWorker {
+    fn drop(&mut self) {
+        let _ = self.jobs.send(None);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct PendingBand<'a> {
+    worker: &'a mut ResizeWorker,
+    pending: bool,
+    borrow: PhantomData<BandJob<'a>>,
+}
+
+impl PendingBand<'_> {
+    fn join(mut self) -> Result<()> {
+        let result = self.worker.completed.recv();
+        self.pending = false;
+        result.context("resize worker stopped")?
+    }
+}
+
+impl Drop for PendingBand<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            let _ = self.worker.completed.recv();
+        }
+    }
+}
 
 impl RgbaResizer {
     /// Resizes packed 8-bit RGBA/BGRA pixels into a persistent output buffer,
@@ -25,6 +205,26 @@ impl RgbaResizer {
         height: u32,
         target_width: u32,
         target_height: u32,
+    ) -> Result<&[u8]> {
+        self.resize_into_with_threshold(
+            pixels,
+            width,
+            height,
+            target_width,
+            target_height,
+            PARALLEL_PIXEL_THRESHOLD,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resize_into_with_threshold(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+        parallel_threshold: usize,
     ) -> Result<&[u8]> {
         ensure!(
             width > 0 && height > 0 && target_width > 0 && target_height > 0,
@@ -47,8 +247,10 @@ impl RgbaResizer {
             self.output.resize(output_len, 0);
         }
         let source = ImageRef::new(width, height, pixels, PixelType::U8x4)?;
-        let threads = if target_pixels >= PARALLEL_PIXEL_THRESHOLD && target_height >= 64 {
-            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_RESIZE_THREADS))
+        let threads = if target_pixels >= parallel_threshold && target_height >= 64 {
+            *self.thread_limit.get_or_insert_with(|| {
+                thread::available_parallelism().map_or(1, |n| n.get().min(MAX_RESIZE_THREADS))
+            })
         } else {
             1
         };
@@ -69,66 +271,62 @@ impl RgbaResizer {
             return Ok(&self.output);
         }
 
-        if self.workers.len() < threads - 1 {
-            self.workers.resize_with(threads - 1, Resizer::new);
+        while self.workers.len() < threads - 1 {
+            self.workers.push(ResizeWorker::new()?);
         }
         let rows_per_band = (target_height as usize).div_ceil(threads);
         let row_bytes = target_width as usize * 4;
-        let y_scale = f64::from(height) / f64::from(target_height);
-        let src_w = f64::from(width);
-
-        let mut dst_bands: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(threads);
-        let mut rest = self.output.as_mut_slice();
-        let mut y0 = 0usize;
-        while y0 < target_height as usize {
-            let y1 = (y0 + rows_per_band).min(target_height as usize);
-            let band_bytes = (y1 - y0) * row_bytes;
-            let (band_slice, remaining) = rest.split_at_mut(band_bytes);
-            dst_bands.push((y0, y1, band_slice));
-            rest = remaining;
-            y0 = y1;
-        }
-
-        let resize_band =
-            |resizer: &mut Resizer, y0: usize, y1: usize, dst_slice: &mut [u8]| -> Result<()> {
-                let band_h = (y1 - y0) as u32;
-                let mut dst =
-                    Image::from_slice_u8(target_width, band_h, dst_slice, PixelType::U8x4)?;
-                let crop_top = y0 as f64 * y_scale;
-                let crop_h = (y1 - y0) as f64 * y_scale;
-                let options = ResizeOptions::new()
-                    .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-                    .use_alpha(false)
-                    .crop(0.0, crop_top, src_w, crop_h);
-                resizer.resize(&source, &mut dst, &options)?;
-                Ok(())
-            };
-
-        let mut bands_iter = dst_bands.into_iter();
-        let Some((first_y0, first_y1, first_slice)) = bands_iter.next() else {
-            return Ok(&self.output);
-        };
-        let worker_slice = &mut self.workers[..threads - 1];
-        let mut results: Vec<Result<()>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads - 1);
-            for ((y0, y1, slice), worker) in bands_iter.zip(worker_slice.iter_mut()) {
-                handles.push(scope.spawn(move || resize_band(worker, y0, y1, slice)));
+        let src_height = f64::from(height);
+        // Shared boundaries prevent independently rounded starts and heights
+        // from extending a crop beyond the image. Endpoints are exact.
+        let boundaries: [f64; MAX_RESIZE_THREADS + 1] = std::array::from_fn(|i| {
+            let row = (i * rows_per_band).min(target_height as usize);
+            if row == target_height as usize {
+                src_height
+            } else {
+                row as f64 * src_height / f64::from(target_height)
             }
-            let first_res = resize_band(&mut self.resizer, first_y0, first_y1, first_slice);
-            let mut out = Vec::with_capacity(threads);
-            out.push(first_res);
-            for handle in handles {
-                out.push(
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("resize worker panicked"))),
-                );
-            }
-            out
         });
-        for res in results.drain(..) {
-            res?;
+        let mut rest = self.output.as_mut_slice();
+        let mut first = None;
+        let mut pending: [Option<PendingBand<'_>>; MAX_RESIZE_THREADS - 1] =
+            std::array::from_fn(|_| None);
+        let mut workers = self.workers.iter_mut();
+        for band in 0..threads {
+            let y0 = band * rows_per_band;
+            let y1 = (y0 + rows_per_band).min(target_height as usize);
+            let (output, remaining) = rest.split_at_mut((y1 - y0) * row_bytes);
+            rest = remaining;
+            let crop_top = boundaries[band];
+            let crop_height = (boundaries[band + 1] - crop_top).min(src_height - crop_top);
+            let job = BandJob {
+                source: pixels,
+                output,
+                width,
+                height,
+                target_width,
+                band_height: (y1 - y0) as u32,
+                crop_top,
+                crop_height,
+                #[cfg(test)]
+                panic: false,
+            };
+            if band == 0 {
+                first = Some(job);
+            } else {
+                // SAFETY: guards stay local and always join or drop before this
+                // function returns or unwinds. Source is shared and each output
+                // slice is disjoint. No buffer is resized while guards exist.
+                pending[band - 1] = Some(unsafe { workers.next().unwrap().submit(job)? });
+            }
         }
+        // Do not return an error until every worker has finished. The guards
+        // also wait if band zero panics or a later submission fails.
+        let result = first.unwrap().resize(&mut self.resizer);
+        for band in pending.into_iter().flatten() {
+            band.join()?;
+        }
+        result?;
         Ok(&self.output)
     }
 
@@ -282,7 +480,21 @@ mod tests {
         for (sw, sh, tw, th) in [
             (2560u32, 1440u32, 1920u32, 1080u32),
             (1920, 1080, 1280, 720),
-        ] {
+            (1920, 1080, 1890, 1064),
+            (1919, 1079, 1889, 1063),
+            (1921, 1081, 1277, 719),
+            (2573, 1447, 1913, 1073),
+            (1081, 1921, 721, 1279),
+            (853, 479, 641, 359),
+            (127, 97, 83, 67),
+            (83, 67, 127, 97),
+            (541, 3, 193, 67),
+            (17, 199, 103, 131),
+            (1, 1, 7, 67),
+        ]
+        .into_iter()
+        .chain((0..12).map(|i| (1913 + 2 * i, 1073 + 2 * i, 1877 + 2 * i, 1049 + i)))
+        {
             let mut src = vec![0u8; sw as usize * sh as usize * 4];
             let mut state = 0x1234_5678_u32;
             for b in &mut src {
@@ -304,19 +516,117 @@ mod tests {
                 )
                 .unwrap();
 
-            let mut parallel = RgbaResizer::default();
-            let actual = parallel.resize_into(&src, sw, sh, tw, th).unwrap();
-            let max_diff = actual
-                .iter()
-                .zip(expected.buffer())
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
+            for threads in 2..=MAX_RESIZE_THREADS {
+                let mut parallel = RgbaResizer {
+                    thread_limit: Some(threads),
+                    ..RgbaResizer::default()
+                };
+                // Force the parallel path even for small frames and on one CPU.
+                let actual = parallel
+                    .resize_into_with_threshold(&src, sw, sh, tw, th, 0)
+                    .unwrap();
+                assert_eq!(actual.len(), expected.buffer().len());
+                let max_diff = actual
+                    .iter()
+                    .zip(expected.buffer())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    max_diff <= 1,
+                    "{sw}x{sh}->{tw}x{th}, {threads} threads: drifted by {max_diff}"
+                );
+                assert_eq!(parallel.workers.len(), threads - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn workers_and_buffers_survive_frame_changes_errors_and_panics() {
+        let source = vec![73; 127 * 97 * 4];
+        let mut resizer = RgbaResizer {
+            thread_limit: Some(4),
+            ..RgbaResizer::default()
+        };
+        let first = resizer
+            .resize_into_with_threshold(&source, 127, 97, 83, 67, 0)
+            .unwrap()
+            .as_ptr();
+        let worker_ids: Vec<_> = resizer
+            .workers
+            .iter()
+            .map(|w| w.thread.as_ref().unwrap().thread().id())
+            .collect();
+        for value in [19, 201, 53] {
+            let frame = vec![value; source.len()];
+            let output = resizer
+                .resize_into_with_threshold(&frame, 127, 97, 83, 67, 0)
                 .unwrap();
-            assert!(
-                max_diff <= 1,
-                "{sw}x{sh}->{tw}x{th}: parallel band resize drifted by {max_diff}"
+            assert_eq!(output.as_ptr(), first);
+            assert!(output.iter().all(|&b| b == value));
+            assert_eq!(
+                resizer
+                    .workers
+                    .iter()
+                    .map(|w| w.thread.as_ref().unwrap().thread().id())
+                    .collect::<Vec<_>>(),
+                worker_ids
             );
         }
+
+        let worker = &mut resizer.workers[0];
+        let mut output = vec![0; 83 * 67 * 4];
+        for (crop_height, panic) in [(200.0, false), (97.0, true)] {
+            // SAFETY: the guard is joined before either local buffer is used.
+            let pending = unsafe {
+                worker.submit(BandJob {
+                    source: &source,
+                    output: &mut output,
+                    width: 127,
+                    height: 97,
+                    target_width: 83,
+                    band_height: 67,
+                    crop_top: 0.0,
+                    crop_height,
+                    panic,
+                })
+            }
+            .unwrap();
+            assert!(pending.join().is_err());
+        }
+        let caller_panic = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the guard is dropped during unwinding, before buffers.
+            let _pending = unsafe {
+                worker.submit(BandJob {
+                    source: &source,
+                    output: &mut output,
+                    width: 127,
+                    height: 97,
+                    target_width: 83,
+                    band_height: 67,
+                    crop_top: 0.0,
+                    crop_height: 97.0,
+                    panic: false,
+                })
+            }
+            .unwrap();
+            panic!("injected caller panic");
+        }));
+        assert!(caller_panic.is_err());
+        assert!(output.iter().all(|&b| b == 73));
+        // A new frame must still use all three original workers after both
+        // worker and caller panics. Dropping the resizer then joins each worker.
+        resizer
+            .resize_into_with_threshold(&source, 127, 97, 83, 67, 0)
+            .unwrap();
+        assert_eq!(
+            resizer
+                .workers
+                .iter()
+                .map(|w| w.thread.as_ref().unwrap().thread().id())
+                .collect::<Vec<_>>(),
+            worker_ids
+        );
     }
 
     #[test]
@@ -395,16 +705,16 @@ mod tests {
             out
         }
 
-        fn measure(mut f: impl FnMut(), trials: usize, iters: usize) -> (f64, f64, f64) {
-            for _ in 0..3 {
-                f();
+        fn measure(mut f: impl FnMut(usize), trials: usize, iters: usize) -> (f64, f64, f64) {
+            for frame in 0..3 {
+                f(frame);
             }
             let (mut p50s, mut p95s, mut p99s) = (Vec::new(), Vec::new(), Vec::new());
-            for _ in 0..trials {
+            for trial in 0..trials {
                 let mut s = Vec::with_capacity(iters);
-                for _ in 0..iters {
+                for frame in 0..iters {
                     let t0 = std::time::Instant::now();
-                    f();
+                    f(3 + trial * iters + frame);
                     s.push(t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 s.sort_by(|a, b| a.total_cmp(b));
@@ -423,11 +733,14 @@ mod tests {
             ("1440p->1080p", 2560, 1440, 1920, 1080),
             ("4K->1440p", 3840, 2160, 2560, 1440),
         ] {
-            let src = gaming_frame(sw as usize, sh as usize, 1);
+            // Generate motion before timing so only resize work is measured.
+            let frames: Vec<_> = (0..16)
+                .map(|i| gaming_frame(sw as usize, sh as usize, i))
+                .collect();
             let scalar = measure(
-                || {
+                |frame| {
                     std::hint::black_box(scalar_bilinear(
-                        &src,
+                        &frames[frame % frames.len()],
                         sw as usize,
                         sh as usize,
                         tw as usize,
@@ -435,12 +748,13 @@ mod tests {
                     ));
                 },
                 3,
-                15,
+                40,
             );
             let mut alloc_resizer = Resizer::new();
             let simd_alloc = measure(
-                || {
-                    let s = ImageRef::new(sw, sh, &src, PixelType::U8x4).unwrap();
+                |frame| {
+                    let s = ImageRef::new(sw, sh, &frames[frame % frames.len()], PixelType::U8x4)
+                        .unwrap();
                     let mut out = Image::new(tw, th, PixelType::U8x4);
                     alloc_resizer
                         .resize(
@@ -458,8 +772,10 @@ mod tests {
             );
             let mut reuse_resizer = RgbaResizer::default();
             let simd_reuse = measure(
-                || {
-                    let out = reuse_resizer.resize_into(&src, sw, sh, tw, th).unwrap();
+                |frame| {
+                    let out = reuse_resizer
+                        .resize_into(&frames[frame % frames.len()], sw, sh, tw, th)
+                        .unwrap();
                     std::hint::black_box(out);
                 },
                 3,
