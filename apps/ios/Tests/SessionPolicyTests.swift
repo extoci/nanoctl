@@ -119,4 +119,14 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertFalse(session.selectDisplay("d2"))
         XCTAssertNil(session.selectedDisplayId)
     }
+
+    @MainActor
+    func testClipboardValidationDistinguishesEmptyOversizedAndValid() {
+        XCTAssertEqual(Session.validateClipboardPayload(nil), .empty)
+        XCTAssertEqual(Session.validateClipboardPayload(""), .empty)
+        XCTAssertNil(Session.validateClipboardPayload("hello"))
+        XCTAssertEqual(Session.validateClipboardPayload(String(repeating: "a", count: 70_000)), .tooLarge)
+        XCTAssertEqual(ClipboardSendResult.sent.message, "Sent clipboard to host")
+        XCTAssertEqual(ClipboardSendResult.tooLarge.message, "Clipboard is too large to send")
+    }
 }

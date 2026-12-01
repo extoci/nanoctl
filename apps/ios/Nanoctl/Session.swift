@@ -77,6 +77,22 @@ enum CodecPreference: String, CaseIterable {
     }
 }
 
+enum ClipboardSendResult: Equatable {
+    case sent
+    case empty
+    case tooLarge
+    case unavailable
+
+    var message: String {
+        switch self {
+        case .sent: return "Sent clipboard to host"
+        case .empty: return "Clipboard is empty"
+        case .tooLarge: return "Clipboard is too large to send"
+        case .unavailable: return "Could not send clipboard to host"
+        }
+    }
+}
+
 enum VideoTransport {
     case udp
 }
@@ -890,13 +906,22 @@ final class Session {
         return sent
     }
 
+    static func validateClipboardPayload(_ text: String?) -> ClipboardSendResult? {
+        guard let text, !text.isEmpty else { return .empty }
+        guard let data = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": text]),
+              data.count < 64 * 1024 else { return .tooLarge }
+        return nil
+    }
+
     @discardableResult
-    func sendClipboard() -> Bool {
-        guard let text = UIPasteboard.general.string, !text.isEmpty,
+    func sendClipboard() -> ClipboardSendResult {
+        let text = UIPasteboard.general.string
+        if let invalid = Self.validateClipboardPayload(text) { return invalid }
+        guard let text,
               connection?.host?.canControl == true,
               connection?.host?.capabilities.clipboard == true,
-              connection?.udpConnected == true else { return false }
-        return sendClipboardText(text)
+              connection?.udpConnected == true else { return .unavailable }
+        return sendClipboardText(text) ? .sent : .unavailable
     }
 
     private func sendUdpReliableControl(_ data: Data) -> Bool {
