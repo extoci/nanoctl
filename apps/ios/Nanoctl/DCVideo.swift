@@ -41,6 +41,8 @@ final class DCVideoReceiver {
     private let prunedPartialLossAge: CFAbsoluteTime = 0.12
     private var keyframeReorderAge: CFAbsoluteTime { requestRepair == nil ? 10 : 1.2 }
     private let keyframeInflightRetryAge: CFAbsoluteTime = 1.2
+    private let repairInitialDelay: CFAbsoluteTime = 0.008
+    private let repairRetryInterval: CFAbsoluteTime = 0.04
     /// The codec SDP negotiation reported, used only when the stream itself
     /// carries no parameter sets to sniff. SDP can lie (the answer may merely
     /// mirror the offer's codec ordering); the bitstream does not.
@@ -98,7 +100,7 @@ final class DCVideoReceiver {
     init(codec hint: VTDecoder.Codec? = nil) {
         codecHint = hint
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.expireReorderState()
@@ -212,8 +214,8 @@ final class DCVideoReceiver {
         for (seq, entry) in pending {
             if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0,
                !(entry.isKey && waitingForKey) { continue }
-            guard now - entry.lastSeen >= 0.02,
-                  now - (repairRequestedAt[seq] ?? 0) >= 0.08 else { continue }
+            guard now - entry.lastSeen >= repairInitialDelay,
+                  now - (repairRequestedAt[seq] ?? 0) >= repairRetryInterval else { continue }
             let missing = entry.got.indices.filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
             if !missing.isEmpty {
                 repairRequestedAt[seq] = now
@@ -224,8 +226,8 @@ final class DCVideoReceiver {
               Int32(bitPattern: newest &- expected) > 0 else { repairGap = nil; return }
         if repairGap?.sequence != expected { repairGap = (expected, now) }
         if pending[expected] == nil,
-           now - repairGap!.since >= 0.02,
-           now - (repairRequestedAt[expected] ?? 0) >= 0.08 {
+           now - repairGap!.since >= repairInitialDelay,
+           now - (repairRequestedAt[expected] ?? 0) >= repairRetryInterval {
             repairRequestedAt[expected] = now
             requestRepair(expected, [])
         }

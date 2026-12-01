@@ -25,6 +25,27 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertEqual(parameters.count, 2)
     }
 
+    func testAnnexBNalRangesHandlesMixedStartCodesAndHEVCParameterSets() {
+        let vps: [UInt8] = [0x40, 0x01, 0x0c]
+        let sps: [UInt8] = [0x42, 0x01, 0x01]
+        let pps: [UInt8] = [0x44, 0x01, 0xc1]
+        let idr: [UInt8] = [0x26, 0x01, 0xaf, 0x00]
+        var au = Data()
+        au.append(contentsOf: [0, 0, 0, 1] + vps)
+        au.append(contentsOf: [0, 0, 1] + sps)
+        au.append(contentsOf: [0, 0, 0, 1] + pps)
+        au.append(contentsOf: [0, 0, 1] + idr)
+
+        let ranges = VTDecoder.annexBNalRanges(au)
+        XCTAssertEqual(ranges.count, 4)
+        XCTAssertEqual(VTDecoder.detectCodec(au), .hevc)
+
+        var parameters: [Data] = []
+        let converted = VTDecoder.avcc(au, codec: .hevc, parameters: &parameters)
+        XCTAssertEqual(parameters, [Data(vps), Data(sps), Data(pps)])
+        XCTAssertEqual(converted, avcc(idr))
+    }
+
     private func annexB(_ nals: [UInt8]...) -> Data {
         var out = Data()
         for nal in nals {
