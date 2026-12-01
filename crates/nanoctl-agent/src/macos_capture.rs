@@ -11,7 +11,7 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::CGRect;
-use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
+use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize,
@@ -23,9 +23,9 @@ use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSValue,
 };
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus, SCStreamOutput,
-    SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent,
+    SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 use std::{
     ptr::NonNull,
@@ -34,6 +34,9 @@ use std::{
 };
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const DISPLAY_LOOKUP_ATTEMPTS: usize = 2;
+const DISPLAY_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(50);
+const CAPTURE_QUEUE_DEPTH: isize = 8;
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -288,10 +291,19 @@ impl ScreenRecorder {
                 config.setWidth(width);
                 config.setHeight(height);
                 config.setPixelFormat(kCVPixelFormatType_32BGRA);
+                // Normalize wide-gamut displays (Display P3) to sRGB so the BT.709 encoder
+                // receives consistent color coordinates without oversaturation.
+                if config.respondsToSelector(sel!(setColorSpaceName:)) {
+                    let _: () = msg_send![&config, setColorSpaceName: kCGColorSpaceSRGB];
+                }
+                config.setPreservesAspectRatio(true);
+                if config.respondsToSelector(sel!(setCaptureResolution:)) {
+                    config.setCaptureResolution(SCCaptureResolutionType::Best);
+                }
                 // Deliver at the display's refresh rate (ProMotion and high-refresh external
                 // displays); the encode pacer applies quality.max_fps.
                 config.setMinimumFrameInterval(CMTime::new(1, 240));
-                config.setQueueDepth(3);
+                config.setQueueDepth(CAPTURE_QUEUE_DEPTH);
                 config.setShowsCursor(true);
                 config.setShowMouseClicks(true);
                 let this = ScreenOutput::alloc().set_ivars(Arc::downgrade(latest));
@@ -362,6 +374,33 @@ struct ShareableDisplay(Retained<SCDisplay>);
 unsafe impl Send for ShareableDisplay {}
 
 fn find_display(display_id: u32) -> Result<ShareableDisplay> {
+    retry_display_lookup(DISPLAY_LOOKUP_ATTEMPTS, DISPLAY_LOOKUP_RETRY_DELAY, || {
+        find_display_once(display_id)
+    })
+}
+
+fn retry_display_lookup<T>(
+    attempts: usize,
+    retry_delay: Duration,
+    mut lookup: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let attempts = attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match lookup() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < attempts && !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("ScreenCaptureKit display lookup failed")))
+}
+
+fn find_display_once(display_id: u32) -> Result<ShareableDisplay> {
     let (ready, result) = mpsc::channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -463,5 +502,31 @@ mod tests {
                 bottom: 25,
             })
         );
+    }
+
+    #[test]
+    fn retry_display_lookup_recovers_after_transient_miss() {
+        let mut attempts = 0;
+        let result = super::retry_display_lookup(2, std::time::Duration::ZERO, || {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("transient miss");
+            }
+            Ok(42_u32)
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn retry_display_lookup_returns_last_error_when_exhausted() {
+        let mut attempts = 0;
+        let err = super::retry_display_lookup::<u32>(2, std::time::Duration::ZERO, || {
+            attempts += 1;
+            anyhow::bail!("miss #{attempts}");
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert!(err.to_string().contains("miss #2"));
     }
 }

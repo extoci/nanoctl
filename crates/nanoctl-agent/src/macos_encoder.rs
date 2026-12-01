@@ -1,11 +1,15 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use apple_cf::cf::{CFArray, CFNumber};
 use apple_cf::iosurface::IOSurface;
+use objc2_core_video::{
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+};
 use videotoolbox::ffi;
 use videotoolbox::session::Codec;
 
@@ -16,6 +20,7 @@ use crate::media::{EncodedFrame, FrameEncoder, PixelFormat, avcc_to_annex_b};
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const PTS_TIMESCALE: i32 = 1_000_000_000;
 const MAX_KEYFRAME_MISSES: u8 = 3;
+const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PresentationClock {
     started: Instant,
@@ -347,10 +352,8 @@ impl VtSession {
                 &mut session,
             )
         };
-        if !encoder_spec.is_null() {
-            // SAFETY: the dictionary was created above and VideoToolbox copies session creation input.
-            unsafe { ffi::CFRelease(encoder_spec.cast()) };
-        }
+        // SAFETY: the dictionary was created above and VideoToolbox copies session creation input.
+        unsafe { ffi::CFRelease(encoder_spec.cast()) };
         if status != 0 || session.is_null() {
             // SAFETY: this is the Arc passed above; creation failed before VideoToolbox could own it.
             unsafe { drop(Arc::from_raw(callback_ref_con.cast::<EncoderState>())) };
@@ -422,6 +425,29 @@ impl VtSession {
                 limits.as_ptr().cast(),
             )
         }?;
+        // Tag BT.709 colorimetry in SPS VUI so receivers decode sRGB desktop frames
+        // with deterministic primaries, transfer, and YCbCr matrix instead of guessing.
+        // SAFETY: all keys and CVImageBuffer constants are process-lifetime CFStrings.
+        unsafe {
+            self.set_property(
+                ffi::kVTCompressionPropertyKey_ColorPrimaries,
+                ptr::from_ref(kCVImageBufferColorPrimaries_ITU_R_709_2).cast(),
+            )?;
+            self.set_property(
+                ffi::kVTCompressionPropertyKey_TransferFunction,
+                ptr::from_ref(kCVImageBufferTransferFunction_ITU_R_709_2).cast(),
+            )?;
+            self.set_property(
+                ffi::kVTCompressionPropertyKey_YCbCrMatrix,
+                ptr::from_ref(kCVImageBufferYCbCrMatrix_ITU_R_709_2).cast(),
+            )?;
+        }
+        if codec == VideoCodec::H264
+            && let Err(err) =
+                self.set_bool(unsafe { ffi::kVTCompressionPropertyKey_EnableLTR }, false)
+        {
+            tracing::debug!(%err, "VideoToolbox did not accept EnableLTR=false");
+        }
         let profile = match codec {
             VideoCodec::H264 if h264_high => unsafe {
                 ffi::kVTProfileLevel_H264_ConstrainedHigh_AutoLevel
@@ -483,8 +509,8 @@ impl VtSession {
             bail!("VideoToolbox could not complete frames ({complete_status})");
         }
         self.out_rx
-            .recv()
-            .context("VideoToolbox encoder callback stopped")?
+            .recv_timeout(ENCODE_TIMEOUT)
+            .context("VideoToolbox encoder callback timed out or stopped")?
             .map_err(anyhow::Error::msg)
     }
 
@@ -1000,6 +1026,24 @@ mod tests {
         let mut clock = PresentationClock::new(started);
         assert_eq!(clock.timestamp(started).0, 0);
         assert_eq!(clock.timestamp(started).0, 1);
+    }
+
+    #[test]
+    fn hardware_encoder_accepts_bt709_colorimetry_and_encodes_keyframe() {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            let Ok(mut encoder) =
+                MacOsEncoder::with_codec(codec, true, 4_000, 60, LatencyMode::Balanced, (64, 64))
+            else {
+                // Virtualized CI runners may lack hardware VideoToolbox acceleration.
+                return;
+            };
+            let pixels = vec![0x7f_u8; 64 * 64 * 4];
+            let image = crate::media::RgbaFrame::from_raw(64, 64, &pixels).unwrap();
+            let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
+            assert!(!encoded.bytes.is_empty());
+            assert!(crate::codec::is_keyframe(codec, &encoded.bytes));
+            crate::codec::validate_initial_access_unit(codec, &encoded.bytes).unwrap();
+        }
     }
 
     fn encoded_nals(nals: &[&[u8]], parameter_sets: &[&[u8]]) -> VtEncoded {
