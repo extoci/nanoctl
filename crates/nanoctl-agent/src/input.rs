@@ -12,6 +12,97 @@ use serde::Deserialize;
 #[path = "x11_text.rs"]
 mod x11_text;
 
+#[cfg(target_os = "macos")]
+mod mac_send {
+    //! Raw `CGEvent` relative mouse motion. `enigo`'s relative move only shifts
+    //! the cursor position without setting `kCGMouseEventDeltaX`/`Y`, which 3D
+    //! and FPS games read when the cursor is dissociated/locked, and it always
+    //! emits `kCGEventMouseMoved` even while a mouse button is held (e.g.
+    //! aiming/shooting while turning).
+
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+
+    use anyhow::Result;
+    use enigo::Button;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    pub const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    pub const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    pub const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    pub const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    pub const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub fn event_type_and_button(held_buttons: &HashSet<Button>) -> (u32, u32) {
+        if held_buttons.contains(&Button::Left) {
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+        } else if held_buttons.contains(&Button::Right) {
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+        } else if held_buttons.contains(&Button::Middle) {
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+        } else {
+            (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+        }
+    }
+
+    pub fn move_rel(dx: i32, dy: i32, held_buttons: &HashSet<Button>) -> Result<()> {
+        let current = unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            anyhow::ensure!(!ev.is_null(), "CGEventCreate returned null");
+            let loc = CGEventGetLocation(ev);
+            CFRelease(ev);
+            loc
+        };
+        let target = CGPoint {
+            x: current.x + f64::from(dx),
+            y: current.y + f64::from(dy),
+        };
+        let (event_type, button) = event_type_and_button(held_buttons);
+        unsafe {
+            let ev = CGEventCreateMouseEvent(std::ptr::null(), event_type, target, button);
+            anyhow::ensure!(!ev.is_null(), "CGEventCreateMouseEvent returned null");
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_send {
     //! Raw `SendInput` for absolute moves and wheel deltas. enigo 0.6 maps
@@ -792,11 +883,18 @@ impl InputController {
     fn move_by(&mut self, dx: f64, dy: f64) -> Result<()> {
         let dx = dx.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
         let dy = dy.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
         {
             win_send::move_rel(dx, dy)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_send::move_rel(dx, dy, &self.held_buttons)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Ok(self.enigo.move_mouse(dx, dy, Coordinate::Rel)?)
         }
@@ -1223,7 +1321,56 @@ mod tests {
                 ..
             }
         ));
+        let button_up = parse_binary_control(&[BINARY_POINTER_BUTTON, 0xc2, 0, 0, 0, 0]).unwrap();
+        assert!(matches!(
+            button_up,
+            ControlMessage::Pointer {
+                action: PointerAction::Up,
+                button: Some(2),
+                delta_x: Some(0.0),
+                delta_y: Some(0.0),
+                ..
+            }
+        ));
         assert!(parse_binary_control(&[BINARY_POINTER_RELATIVE, 0, 0, 0, 0]).is_err());
+        assert!(parse_binary_control(&[BINARY_POINTER_RELATIVE, 1, 0, 0]).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_relative_event_type_tracks_held_buttons() {
+        let mut held = HashSet::new();
+        assert_eq!(
+            mac_send::event_type_and_button(&held),
+            (
+                mac_send::K_CG_EVENT_MOUSE_MOVED,
+                mac_send::K_CG_MOUSE_BUTTON_LEFT
+            )
+        );
+        held.insert(Button::Middle);
+        assert_eq!(
+            mac_send::event_type_and_button(&held),
+            (
+                mac_send::K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                mac_send::K_CG_MOUSE_BUTTON_CENTER
+            )
+        );
+        held.insert(Button::Right);
+        assert_eq!(
+            mac_send::event_type_and_button(&held),
+            (
+                mac_send::K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                mac_send::K_CG_MOUSE_BUTTON_RIGHT
+            )
+        );
+        held.insert(Button::Left);
+        assert_eq!(
+            mac_send::event_type_and_button(&held),
+            (
+                mac_send::K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                mac_send::K_CG_MOUSE_BUTTON_LEFT
+            )
+        );
     }
 
     #[test]
