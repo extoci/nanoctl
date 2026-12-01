@@ -4,12 +4,10 @@ use std::time::{Duration, Instant};
 const RTT_WINDOW: Duration = Duration::from_secs(30);
 const RTT_FILTER_WINDOW: Duration = Duration::from_millis(1_500);
 const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
-/// Any filtered RTT at or above 1s is an unambiguous standing queue (well above
-/// terrestrial/satellite propagation), so it must never be treated as a clean
-/// baseline even if it persists past `RTT_WINDOW`.
-const SEVERE_STANDING_RTT: Duration = Duration::from_millis(1_000);
-/// Excess queue delay above baseline where gentle -15% cuts are too slow to
-/// drain multi-second cellular or relay buffers.
+// Direct UDP needs a fallback when a standing queue predates the first RTT
+// report or outlives the rolling minimum. Use the filtered RTT so a brief
+// spike alone does not count as a standing queue.
+const SEVERE_STANDING_RTT: Duration = Duration::from_secs(1);
 const SEVERE_QUEUE_EXCESS: Duration = Duration::from_millis(250);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
@@ -55,7 +53,6 @@ struct DelaySignal {
     trend: Option<f64>,
     rising: bool,
     congested: bool,
-    severe: bool,
     draining: bool,
 }
 
@@ -439,14 +436,22 @@ impl RateController {
                 });
             filtered.saturating_sub(baseline) > queue_limit.max(max - min)
         };
-        let standing_overload = filtered >= SEVERE_STANDING_RTT;
+        let direct_udp = sample.unrecovered_video_loss;
+        let standing_overload = direct_udp && filtered >= SEVERE_STANDING_RTT;
         let raw_excess = filtered.saturating_sub(baseline);
         let excess = if standing_overload {
-            raw_excess.max(filtered.saturating_sub(Duration::from_millis(500)))
+            raw_excess.max(filtered.saturating_sub(SEVERE_STANDING_RTT / 2))
         } else {
             raw_excess
         };
-        let severe = standing_overload || excess > SEVERE_QUEUE_EXCESS;
+        let severe = direct_udp && excess > SEVERE_QUEUE_EXCESS;
+        let draining = if severe {
+            // Require a material decline before holding a cut on a deep queue.
+            // Use the filtered trend to keep a single noisy Pong from hiding it.
+            trend.is_some_and(|slope| slope < -(excess.as_secs_f64() * 0.05).max(0.05))
+        } else {
+            (if sending_at_target { raw_trend } else { trend }).is_some_and(|slope| slope < -0.005)
+        };
         let signal = DelaySignal {
             rtt: Some(filtered),
             baseline: Some(baseline),
@@ -454,9 +459,7 @@ impl RateController {
             trend,
             rising: rising && carrying_video_budget,
             congested: (congested || rising || standing_overload) && carrying_video_budget,
-            severe: severe && carrying_video_budget,
-            draining: (if sending_at_target { raw_trend } else { trend })
-                .is_some_and(|slope| slope < -0.005),
+            draining,
         };
         self.last_delay = Some((sample.at, signal));
         signal
@@ -521,7 +524,7 @@ impl RateController {
         let delay_cut = fresh_report
             && delay_congested
             && !self.app_limited
-            && (!delay.draining || delay.severe)
+            && !delay.draining
             && delay.rtt.is_some_and(|rtt| {
                 self.last_delay_cut.is_none_or(|last| {
                     sample.at.duration_since(last)
@@ -539,7 +542,7 @@ impl RateController {
             delay.rtt.is_some() || (sample.unrecovered_video_loss && !empty_video_window);
         if loss < 0.02 && !delay_congested && clean_feedback && !self.app_limited {
             self.clean_since.get_or_insert(sample.at);
-        } else if !empty_video_window {
+        } else if delay_congested || !empty_video_window {
             self.clean_since = None;
         }
         if self.app_limited {
@@ -605,7 +608,9 @@ impl RateController {
             }
         }
         if delay_cut {
-            let factor = if delay.excess >= Duration::from_millis(1_000) {
+            let factor = if !sample.unrecovered_video_loss {
+                0.85
+            } else if delay.excess >= Duration::from_secs(1) {
                 0.55
             } else if delay.excess >= Duration::from_millis(500) {
                 0.65
@@ -1899,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn severe_standing_queue_cuts_aggressively_and_never_poisons_baseline() {
+    fn severe_standing_queue_keeps_cutting_after_the_baseline_expires() {
         let now = Instant::now();
         let mut controller = RateController::new(20_000, 60);
         // Start with a 6s cellular standing queue that persists past RTT_WINDOW (30s)
@@ -1912,11 +1917,12 @@ mod tests {
                 at,
             );
             let mut input = sample(at, 0.0);
+            input.unrecovered_video_loss = true;
             input.rtt = Some(Duration::from_millis(6_000 - second * 10));
             controller.observe(input);
             let (_, delay) = controller.last_delay.unwrap();
             assert!(
-                delay.congested && delay.severe,
+                delay.congested && !delay.draining,
                 "second {second}: 6s standing queue must stay congested even past RTT_WINDOW"
             );
         }
@@ -1924,6 +1930,40 @@ mod tests {
             controller.decision().bitrate_kbps,
             MIN_BITRATE_KBPS,
             "multi-second standing queue should rapidly back off to the floor"
+        );
+    }
+
+    #[test]
+    fn severe_udp_queue_holds_while_draining_and_recovers_when_clear() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        let mut applied = controller.decision().bitrate_kbps;
+        // At a 1.5 Mbps bottleneck a cut from 2 Mbps to 1.1 Mbps drains about
+        // 267ms of queued video per second. RTT begins at 5s including 80ms
+        // of path latency. Feedback arrives every 500ms.
+        let mut queue_kbits = (5.0 - 0.08) * 1_500.0;
+        for tick in 0..120 {
+            let at = now + Duration::from_millis(tick * 500);
+            let rtt = 0.08 + queue_kbits / 1_500.0;
+            controller.update_sender(f64::from(applied), false, at);
+            let mut input = sample(at, 0.0);
+            input.unrecovered_video_loss = true;
+            input.loss_evidence = Some(15);
+            input.rtt = Some(Duration::from_secs_f64(rtt));
+            if let Some(decision) = controller.observe(input) {
+                applied = decision.bitrate_kbps;
+            }
+            if rtt >= 1.0 {
+                assert_eq!(applied, 1_100, "tick {tick}, RTT {rtt:.3}s");
+            }
+            queue_kbits = (queue_kbits + (f64::from(applied) - 1_500.0) * 0.5).max(0.0);
+            if tick == 45 {
+                assert!(rtt < 0.4, "RTT {rtt:.3}s after 22.5s");
+            }
+        }
+        assert!(
+            (1_000..=1_900).contains(&applied),
+            "{applied} kbps after recovery"
         );
     }
 

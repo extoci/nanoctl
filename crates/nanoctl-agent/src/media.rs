@@ -4061,7 +4061,7 @@ fn spawn_video_inner(
         let mut udp_pacer = crate::udp_transport::UdpPacer::new(last_activity);
         let mut failed_since = None;
         let mut write_result = Ok(());
-        loop {
+        'writer: loop {
             tokio::select! {
                 _ = stats_tick.tick() => writer_stats.log(),
                 changed = stop_rx.changed() => {
@@ -4089,30 +4089,34 @@ fn spawn_video_inner(
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
                     let mut sent = 0_u64;
-                    let mut paced_delay = Duration::ZERO;
-                    let mut failed = false;
-                    let pacing_kbps = match writer_stats.target_kbps.load(Ordering::Relaxed) {
-                        0 => quality.max_bitrate_kbps,
-                        kbps => kbps,
-                    };
-                    for message in &messages {
-                        let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
-                        let delay = udp_pacer.delay_for(datagram_len, pacing_kbps, Instant::now());
-                        if !delay.is_zero() {
-                            let budget = crate::udp_transport::UDP_PACER_MAX_FRAME_DELAY
-                                .saturating_sub(paced_delay);
-                            let sleep = delay.min(budget);
-                            if !sleep.is_zero() {
-                                tokio::time::sleep(sleep).await;
-                                paced_delay += sleep;
+                    let pacing_kbps = writer_stats.target_kbps.load(Ordering::Relaxed);
+                    let wire_bytes = messages.iter()
+                        .map(|message| message.len() + crate::udp_transport::UDP_HEADER_LEN)
+                        .sum();
+                    udp_pacer.start_frame(wire_bytes, pacing_kbps, is_idr, sent_at);
+                    let delivery = async {
+                        for message in &messages {
+                            let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
+                            loop {
+                                let delay = udp_pacer.delay_for(datagram_len, Instant::now());
+                                if delay.is_zero() { break; }
+                                tokio::time::sleep(delay).await;
                             }
+                            if !sink.send_video(message, is_idr).await? {
+                                bail!("UDP peer is unavailable");
+                            }
+                            sent += datagram_len as u64;
                         }
-                        match await_video_delivery(async {
-                            if sink.send_video(message, is_idr).await? { Ok(()) } else { bail!("UDP peer is unavailable") }
-                        }, VIDEO_SAMPLE_WRITE_TIMEOUT).await {
-                            Ok(()) => sent += datagram_len as u64,
-                            Err(error) => { tracing::warn!(%error, "UDP video send failed"); failed = true; break; }
-                        }
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => break 'writer,
+                        result = await_video_delivery(delivery, VIDEO_SAMPLE_WRITE_TIMEOUT) => result,
+                    };
+                    let failed = result.is_err();
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "UDP video send failed");
                     }
                     writer_stats.send_ns.fetch_add(sent_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     writer_stats.sample_writes.fetch_add(1, Ordering::Relaxed);

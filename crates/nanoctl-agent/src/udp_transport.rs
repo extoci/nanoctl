@@ -20,56 +20,77 @@ pub const UDP_HEADER_LEN: usize = 10;
 /// datagram (`10B UDP header + <=17B DCVideo header + 1160B payload = 1187B`)
 /// stays below Tailscale's 1280-byte WireGuard MTU with zero IP fragmentation.
 pub const UDP_VIDEO_CHUNK: usize = 1160;
-const UDP_PACER_HEADROOM: f64 = 1.5;
-const UDP_PACER_MIN_KBPS: u32 = 250;
-const UDP_PACER_BURST_BYTES: f64 = (UDP_VIDEO_CHUNK * 4) as f64;
-const UDP_PACER_MIN_SLEEP: Duration = Duration::from_millis(1);
-/// Cap cumulative pacing sleep per single frame so a large IDR after a steep
-/// bitrate cut never stalls the UDP writer loop indefinitely.
-pub const UDP_PACER_MAX_FRAME_DELAY: Duration = Duration::from_millis(150);
-
-/// Token-bucket pacer for direct-UDP video datagrams.
-///
-/// Smooths frame and keyframe bursts to a multiple of the active target bitrate
-/// so cellular radio buffers and Tailscale relays are not flooded with multi-
-/// megabit micro-bursts while keeping small delta frames at zero added delay.
-pub struct UdpPacer {
-    burst_bytes: f64,
+/// Shapes video bursts without releasing an unpaced tail after a large frame.
+#[cfg(any(feature = "media", test))]
+pub(crate) struct UdpPacer {
+    bytes_per_second: f64,
     tokens: f64,
     last_refill: Instant,
 }
 
+#[cfg(any(feature = "media", test))]
 impl UdpPacer {
-    pub fn new(now: Instant) -> Self {
+    const HEADROOM: f64 = 1.5;
+    const MIN_TARGET_KBPS: u32 = 250;
+    const BURST_BYTES: f64 = (4 * (UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17)) as f64;
+    const TIMER_CREDIT: Duration = Duration::from_millis(3);
+    const MIN_SLEEP: Duration = Duration::from_millis(1);
+    // Leave time for network jitter and repair within the viewer's 400ms delta
+    // and 1.2s keyframe assembly windows, including on older viewers.
+    const DELTA_PACING_BUDGET: Duration = Duration::from_millis(100);
+    const KEYFRAME_PACING_BUDGET: Duration = Duration::from_millis(600);
+
+    pub(crate) fn new(now: Instant) -> Self {
         Self {
-            burst_bytes: UDP_PACER_BURST_BYTES,
-            tokens: UDP_PACER_BURST_BYTES,
+            bytes_per_second: 0.0,
+            tokens: Self::BURST_BYTES,
             last_refill: now,
         }
     }
 
-    pub fn delay_for(&mut self, bytes: usize, target_kbps: u32, now: Instant) -> Duration {
-        let rate_bps =
-            f64::from(target_kbps.max(UDP_PACER_MIN_KBPS)) * 1_000.0 * UDP_PACER_HEADROOM / 8.0;
+    pub(crate) fn start_frame(
+        &mut self,
+        wire_bytes: usize,
+        target_kbps: u32,
+        keyframe: bool,
+        now: Instant,
+    ) {
+        self.refill(now);
+        let budget = if keyframe {
+            Self::KEYFRAME_PACING_BUDGET
+        } else {
+            Self::DELTA_PACING_BUDGET
+        };
+        let target = f64::from(target_kbps.max(Self::MIN_TARGET_KBPS)) * 125.0 * Self::HEADROOM;
+        // A scene change can exceed the encoder's average bitrate. Spread
+        // that frame over its budget when the ordinary rate would take longer.
+        self.bytes_per_second = target.max(wire_bytes as f64 / budget.as_secs_f64());
+        self.tokens = self.tokens.min(self.burst());
+    }
+
+    /// Charges bytes only when the caller can send them. A caller that sleeps
+    /// must check again with the actual wake time before sending.
+    pub(crate) fn delay_for(&mut self, bytes: usize, now: Instant) -> Duration {
+        self.refill(now);
+        if self.tokens >= bytes as f64 {
+            self.tokens -= bytes as f64;
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64((bytes as f64 - self.tokens) / self.bytes_per_second)
+            .max(Self::MIN_SLEEP)
+    }
+
+    fn refill(&mut self, now: Instant) {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * rate_bps).min(self.burst_bytes);
+        self.tokens = (self.tokens + elapsed * self.bytes_per_second).min(self.burst());
         self.last_refill = now;
-        self.tokens -= bytes as f64;
-        if self.tokens >= 0.0 {
-            return Duration::ZERO;
-        }
-        let max_deficit = rate_bps * UDP_PACER_MAX_FRAME_DELAY.as_secs_f64();
-        if self.tokens < -max_deficit {
-            self.tokens = -max_deficit;
-        }
-        let delay = Duration::from_secs_f64(-self.tokens / rate_bps);
-        if delay >= UDP_PACER_MIN_SLEEP {
-            delay
-        } else {
-            Duration::ZERO
-        }
+    }
+
+    fn burst(&self) -> f64 {
+        // Preserve throughput when packet spacing is below timer resolution.
+        Self::BURST_BYTES.max(self.bytes_per_second * Self::TIMER_CREDIT.as_secs_f64())
     }
 }
 
@@ -1241,36 +1262,67 @@ mod tests {
     }
 
     #[test]
-    fn udp_pacer_allows_small_burst_then_paces_to_target_bitrate() {
+    fn udp_pacer_spreads_a_large_recovery_frame_after_a_rate_cut() {
         let start = Instant::now();
         let mut pacer = UdpPacer::new(start);
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let bytes = 175 * datagram;
+        pacer.start_frame(bytes, 250, true, start);
 
-        // First 4 chunks fit within the burst allowance with zero added delay.
-        for _ in 0..4 {
-            assert_eq!(
-                pacer.delay_for(UDP_VIDEO_CHUNK, 2_000, start),
-                Duration::ZERO
-            );
+        let mut now = start;
+        let mut queued = 0.0_f64;
+        let mut peak_queue = 0.0_f64;
+        // A 200 KiB recovery frame on a 2 Mbps link with 2ms timer ticks.
+        for _ in 0..175 {
+            loop {
+                let delay = pacer.delay_for(datagram, now);
+                if delay.is_zero() {
+                    break;
+                }
+                let wait = Duration::from_millis(delay.as_nanos().div_ceil(2_000_000) as u64 * 2);
+                queued = (queued - wait.as_secs_f64() * 250_000.0).max(0.0);
+                now += wait;
+            }
+            queued += datagram as f64;
+            peak_queue = peak_queue.max(queued);
         }
-
-        // Subsequent packets at 2 Mbps (3 Mbps pacing rate = 375 B/ms) require pacing.
-        let delay = pacer.delay_for(UDP_VIDEO_CHUNK, 2_000, start);
         assert!(
-            delay >= Duration::from_millis(2) && delay <= Duration::from_millis(5),
-            "expected ~3ms pacing delay at 2 Mbps, got {delay:?}"
+            (Duration::from_millis(550)..=UdpPacer::KEYFRAME_PACING_BUDGET)
+                .contains(&(now - start))
         );
-
-        // After advancing by the requested delay, the next packet can send immediately.
-        let after = start + delay;
-        assert_eq!(pacer.delay_for(0, 2_000, after), Duration::ZERO);
+        assert!(
+            peak_queue / 250_000.0 < 0.25,
+            "peak queued bytes: {peak_queue}"
+        );
     }
 
     #[test]
-    fn udp_pacer_caps_deficit_at_max_frame_delay() {
+    fn udp_pacer_preserves_high_rate_throughput_with_coarse_timer_ticks() {
         let start = Instant::now();
         let mut pacer = UdpPacer::new(start);
-        let delay = pacer.delay_for(1_000_000, 250, start);
-        assert_eq!(delay, UDP_PACER_MAX_FRAME_DELAY);
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let mut now = start;
+        // Roughly 100 Mbps at 60 fps, with a large opening keyframe.
+        for frame in 0..60 {
+            let due = start + Duration::from_secs_f64(f64::from(frame) / 60.0);
+            let packets = if frame == 0 { 180 } else { 175 };
+            now = now.max(due);
+            pacer.start_frame(packets * datagram, 100_000, frame == 0, now);
+            for _ in 0..packets {
+                loop {
+                    let delay = pacer.delay_for(datagram, now);
+                    if delay.is_zero() {
+                        break;
+                    }
+                    now += Duration::from_millis(2);
+                }
+            }
+            assert!(
+                now - due < Duration::from_millis(16),
+                "frame {frame}: {:?}",
+                now - due
+            );
+        }
     }
 }
 
