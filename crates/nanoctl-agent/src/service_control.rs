@@ -824,26 +824,79 @@ mod tests {
         else {
             panic!("service should start");
         };
-        let stop = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            request_stop_with_paths(paths, Duration::from_secs(5), || {
-                Ok(LegacyStopOutcome::NotNeeded)
-            })
-            .await
-        });
+        let (woke, (created, request)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    control
+                        .wait_for_stop_request()
+                        .await
+                        .expect("stop watcher should succeed");
+                    std::time::Instant::now()
+                },
+                async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let created = std::time::Instant::now();
+                    let request = paths
+                        .create_stop_request(Duration::from_secs(5))
+                        .expect("publish stop request");
+                    (created, request)
+                }
+            )
+        })
+        .await
+        .expect("stop watcher should wake");
 
-        tokio::time::timeout(Duration::from_secs(5), control.wait_for_stop_request())
-            .await
-            .expect("stop watcher should wake promptly")
-            .expect("stop watcher should succeed");
-        drop(control);
-
-        assert_eq!(
-            stop.await
-                .expect("stop task should finish")
-                .expect("stop request should succeed"),
-            StopOutcome::Stopped
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(
+            woke.duration_since(created) < Duration::from_millis(500),
+            "native watcher took {:?} to wake after stop-file creation",
+            woke.duration_since(created)
         );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (woke, created);
+        assert!(request.acknowledged());
+        request.remove().expect("remove stop request");
+    }
+
+    #[test]
+    fn cancelling_stop_watcher_releases_service_and_runtime() {
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let temporary = tempfile::tempdir().expect("temporary service directory");
+            let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+            let StartOutcome::Acquired(control) =
+                ServiceControl::acquire_with_paths(paths.clone()).expect("running service lock")
+            else {
+                panic!("service should start");
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("watcher runtime");
+            runtime.block_on(async {
+                // Poll each watcher before dropping it so native resources have been armed.
+                for _ in 0..3 {
+                    let mut wait = Box::pin(control.wait_for_stop_request());
+                    tokio::select! {
+                        biased;
+                        result = &mut wait => panic!("watcher exited before cancellation: {result:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    drop(wait);
+                }
+            });
+            drop(control);
+            // Runtime shutdown waits for blocking tasks. On Windows this only completes if
+            // cancellation wakes WaitForMultipleObjects and releases the native handles.
+            drop(runtime);
+            assert!(!super::service_is_running(&paths).expect("service lock released"));
+            drop(temporary);
+            finished.send(()).expect("report completed shutdown");
+        });
+        completion
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled watchers must not hold the runtime open");
+        worker.join().expect("watcher cancellation thread");
     }
 
     #[tokio::test]
