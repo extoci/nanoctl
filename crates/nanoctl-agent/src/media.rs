@@ -52,7 +52,6 @@ use crate::codec::{VideoCodec, is_keyframe};
 use crate::config::QualityConfig;
 use crate::config::{EncoderPreference, LatencyMode};
 
-#[cfg(target_os = "windows")]
 #[path = "media_resize.rs"]
 mod resize;
 
@@ -854,7 +853,6 @@ pub struct CaptureEncoder {
     encoder: EncoderBackend,
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
-    #[cfg(target_os = "windows")]
     resizer: resize::RgbaResizer,
 }
 
@@ -1509,7 +1507,6 @@ impl CaptureEncoder {
             display_id,
             encoder,
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: resize::RgbaResizer::default(),
         })
     }
@@ -1550,7 +1547,6 @@ impl CaptureEncoder {
             display_id: "injected".to_owned(),
             encoder,
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: resize::RgbaResizer::default(),
         })
     }
@@ -1674,27 +1670,17 @@ impl CaptureEncoder {
         let (source_width, source_height) = source.dimensions();
         let (target_width, target_height) =
             fit_dimensions(source_width, source_height, max_width, max_height);
-        let resized;
         let image = if target_width == source_width && target_height == source_height {
             source
         } else {
-            resized = {
-                #[cfg(target_os = "windows")]
-                {
-                    self.resizer.resize(
-                        source.as_raw(),
-                        source_width,
-                        source_height,
-                        target_width,
-                        target_height,
-                    )?
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    crate::display::resize_bilinear(&source, target_width, target_height)
-                }
-            };
-            ImageBuffer::from_raw(target_width, target_height, resized.as_raw())
+            let resized = self.resizer.resize_into(
+                source.as_raw(),
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+            )?;
+            ImageBuffer::from_raw(target_width, target_height, resized)
                 .context("resized capture returned an invalid RGBA frame")?
         };
         let (width, height) = image.dimensions();
@@ -4822,7 +4808,6 @@ mod tests {
             )
             .unwrap(),
             psnr: None,
-            #[cfg(target_os = "windows")]
             resizer: super::resize::RgbaResizer::default(),
         };
         let mut captured = super::CapturedFrame {

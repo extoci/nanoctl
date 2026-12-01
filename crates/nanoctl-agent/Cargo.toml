@@ -97,6 +97,10 @@ openh264 = { version = "0.9.7", optional = true }
 openh264-sys2 = { version = "0.9.7", optional = true }
 opus = { version = "0.4", optional = true }
 yuv = { version = "0.8.21", optional = true }
+fast_image_resize = { version = "6.2", default-features = false, features = [
+  "std",
+  "only_u8x4",
+], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 xcap = { version = "0.9.7", optional = true }
@@ -158,10 +162,6 @@ videotoolbox = { version = "0.18.1", default-features = false, features = [
 libloading = { version = "0.8", optional = true }
 anstyle-query = "1.1.5"
 cpal = { version = "0.18", optional = true }
-fast_image_resize = { version = "6.2", default-features = false, features = [
-  "std",
-  "only_u8x4",
-], optional = true }
 vigem-client = { version = "0.1.4", features = [
   "unstable_ds4",
   "unstable_xtarget_notification",
