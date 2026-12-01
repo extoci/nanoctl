@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::display::{Frame, Monitor};
+use crate::dxgi_recovery::DxgiRecoveryBudget;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -594,22 +595,28 @@ fn is_recoverable_dxgi_error(code: HRESULT) -> bool {
     )
 }
 
-fn recreate(h_monitor: HMONITOR, dup: &mut Option<Duplication>) -> bool {
+fn recreate_bounded(
+    h_monitor: HMONITOR,
+    dup: &mut Option<Duplication>,
+    budget: &mut DxgiRecoveryBudget,
+) -> bool {
     // Windows allows only one duplication of an output. Release the stale COM
     // objects before opening their replacement; creating the replacement first
     // makes every recovery fail with DuplicateOutput/access-denied.
     drop(dup.take());
+    let Some(delay) = budget.next_recovery_delay() else {
+        return false;
+    };
+    std::thread::sleep(delay);
     match Duplication::new(h_monitor) {
         Ok(next) => {
             *dup = Some(next);
-            true
         }
         Err(recreate_error) => {
             tracing::warn!("DXGI duplication recreate failed: {recreate_error:#}");
-            std::thread::sleep(Duration::from_secs(1));
-            false
         }
     }
+    true
 }
 
 fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
@@ -629,19 +636,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     // discards — cheap insurance against a permanently black stream.
     let mut previous_loop = Instant::now();
     let mut starvation_since: Option<Instant> = None;
-    let mut recreate_failures = 0_u8;
-    let mut recreate_bounded = |dup: &mut Option<Duplication>| {
-        if recreate(h_monitor, dup) {
-            recreate_failures = 0;
-            true
-        } else {
-            recreate_failures += 1;
-            // A permanently unavailable duplication session must not leave the
-            // stream on indefinite keepalives. Exit so the caller can rebuild
-            // the pipeline and fall back to the continuous capture backend.
-            recreate_failures < 5
-        }
-    };
+    let mut recovery_budget = DxgiRecoveryBudget::default();
     loop {
         let Some(latest) = slot.upgrade() else {
             return;
@@ -652,7 +647,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let loop_started = Instant::now();
         let resumed = capture_loop_resumed(previous_loop, loop_started);
         previous_loop = loop_started;
-        if dup.is_none() && !recreate_bounded(&mut dup) {
+        if dup.is_none() && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
             tracing::warn!("DXGI duplication recovery failed repeatedly; capture thread exiting");
             return;
         }
@@ -663,7 +658,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
             // Display topology, mode, or HDR state changed: rebuild immediately
             // rather than waiting for AcquireNextFrame starvation.
             starvation_since = None;
-            if !recreate_bounded(&mut dup) {
+            if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
                 tracing::warn!(
                     "DXGI duplication recovery failed repeatedly after factory invalidation; capture thread exiting"
                 );
@@ -680,6 +675,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
             Ok(Some((frame, dirty))) => {
+                recovery_budget.record_healthy_capture();
                 starvation_since = None;
                 // Backend-verified change: producer skips the memcmp.
                 if !latest.replace_hint(
@@ -693,6 +689,11 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 }
             }
             Ok(None) => {
+                // A static desktop need not produce frames. A clean timeout
+                // proves health only while the factory is still current.
+                if dup.as_ref().is_some_and(Duplication::is_current) {
+                    recovery_budget.record_healthy_capture();
+                }
                 let starved = match starvation_since {
                     Some(since) => since.elapsed() >= Duration::from_secs(3),
                     None => {
@@ -707,7 +708,9 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // signal to replace it. Sustained starvation is treated the
                 // same way: a live session on a changing desktop never goes
                 // seconds without a frame.
-                if (resumed || starved) && !recreate_bounded(&mut dup) {
+                if (resumed || starved)
+                    && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget)
+                {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
                     );
@@ -731,7 +734,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // Desktop switch, UAC/secure desktop, mode change, or GPU TDR:
                 // rebuild the duplication and D3D11 device.
                 starvation_since = None;
-                if !recreate_bounded(&mut dup) {
+                if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
                     );
