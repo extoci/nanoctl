@@ -97,10 +97,8 @@ openh264-sys2 = { version = "0.9.7", optional = true }
 opus = { version = "0.4", optional = true }
 yuv = { version = "0.8.21", optional = true }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-xcap = { version = "0.9.7", features = ["wgc"], optional = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
+xcap = { version = "0.9.7", optional = true }
 xcb = { version = "1.7", features = ["damage", "randr"], optional = true }
 libc = { version = "0.2", optional = true }
 x11rb = { version = "0.13", features = ["xkb", "xtest"], optional = true }
@@ -158,7 +156,7 @@ videotoolbox = { version = "0.18.1", default-features = false, features = [
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = { version = "0.8", optional = true }
 anstyle-query = "1.1.5"
-cpal = { version = "0.16", optional = true }
+cpal = { version = "0.18", optional = true }
 fast_image_resize = { version = "6.2", default-features = false, features = [
   "std",
   "only_u8x4",
@@ -184,8 +182,6 @@ windows = { version = "0.62.2", features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_System_Threading",
-  "Win32_System_ProcessStatus",
-  "Win32_UI_WindowsAndMessaging",
   "Win32_System_Power",
   "Win32_NetworkManagement_WiFi",
   "Win32_Media",

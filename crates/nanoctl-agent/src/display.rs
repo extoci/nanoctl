@@ -1,9 +1,9 @@
 //! Lightweight RGBA image buffers, captured frames, and display enumeration.
 //!
-//! On macOS, displays are enumerated directly through CoreGraphics so the build
-//! does not pull in `xcap` (which activates all of `objc2-app-kit`,
-//! `objc2-av-foundation`, `objc2-foundation`, and the `image` codec tree).
-//! On other targets, `Monitor` wraps `xcap::Monitor`.
+//! On macOS, displays are enumerated directly through CoreGraphics. On Windows,
+//! displays are enumerated and fallback-captured directly through Win32 GDI so
+//! neither target pulls in `xcap` (and its `image`/codec/WinRT trees).
+//! On Linux, `Monitor` wraps `xcap::Monitor`.
 
 use std::ops::Deref;
 
@@ -40,7 +40,7 @@ impl Frame {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl From<xcap::Frame> for Frame {
     fn from(frame: xcap::Frame) -> Self {
         Self {
@@ -371,11 +371,361 @@ impl Monitor {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    id: u32,
+    name: String,
+    friendly_name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    frequency: f32,
+    primary: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn utf16_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(target_os = "windows")]
+impl Monitor {
+    pub fn all() -> Result<Vec<Self>> {
+        use std::mem::size_of;
+        use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
+        use windows::Win32::Graphics::Gdi::{
+            CreateDCW, DESKTOPHORZRES, DEVMODEW, DISPLAY_DEVICEW, DeleteDC, ENUM_CURRENT_SETTINGS,
+            EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetDeviceCaps,
+            GetMonitorInfoW, HDC, HMONITOR, HORZRES, LOGPIXELSX, MONITORINFO, MONITORINFOEXW,
+        };
+        use windows::core::{BOOL, PCWSTR};
+
+        const MONITORINFOF_PRIMARY: u32 = 1;
+
+        unsafe extern "system" fn enum_proc(
+            h_monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            state: LPARAM,
+        ) -> BOOL {
+            // SAFETY: `state` points to the `Vec<HMONITOR>` owned by `Monitor::all`.
+            let list = unsafe { &mut *(state.0 as *mut Vec<HMONITOR>) };
+            list.push(h_monitor);
+            TRUE
+        }
+
+        let mut handles: Vec<HMONITOR> = Vec::new();
+        // SAFETY: `enum_proc` only appends to `handles` while `EnumDisplayMonitors` runs synchronously.
+        unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_proc),
+                LPARAM(std::ptr::from_mut(&mut handles) as isize),
+            )
+            .ok()?;
+        }
+
+        let mut monitors = Vec::with_capacity(handles.len());
+        for h_monitor in handles {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: `info` is properly initialized with `cbSize = size_of::<MONITORINFOEXW>()`.
+            let ok = unsafe {
+                GetMonitorInfoW(
+                    h_monitor,
+                    std::ptr::from_mut(&mut info).cast::<MONITORINFO>(),
+                )
+                .as_bool()
+            };
+            if !ok {
+                continue;
+            }
+
+            let id = h_monitor.0 as usize as u32;
+            let name = utf16_z_to_string(&info.szDevice);
+            let primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+            let mut dev_mode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            // SAFETY: `info.szDevice` is null-terminated UTF-16.
+            let has_mode = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR(info.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dev_mode,
+                )
+                .as_bool()
+            };
+            let (x, y, width, height, frequency) = if has_mode {
+                // SAFETY: `EnumDisplaySettingsW` populates the display position variant.
+                let pos = unsafe { dev_mode.Anonymous1.Anonymous2.dmPosition };
+                let freq = if dev_mode.dmDisplayFrequency > 0 {
+                    dev_mode.dmDisplayFrequency as f32
+                } else {
+                    60.0
+                };
+                (
+                    pos.x,
+                    pos.y,
+                    dev_mode.dmPelsWidth,
+                    dev_mode.dmPelsHeight,
+                    freq,
+                )
+            } else {
+                let rc = info.monitorInfo.rcMonitor;
+                (
+                    rc.left,
+                    rc.top,
+                    rc.right.saturating_sub(rc.left).max(0) as u32,
+                    rc.bottom.saturating_sub(rc.top).max(0) as u32,
+                    60.0,
+                )
+            };
+
+            let mut display_device = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info.szDevice` is null-terminated UTF-16 and `cb` is set.
+            let friendly_name = if unsafe {
+                EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut display_device, 0)
+                    .as_bool()
+            } {
+                let dev_str = utf16_z_to_string(&display_device.DeviceString);
+                if dev_str.is_empty() {
+                    name.clone()
+                } else {
+                    dev_str
+                }
+            } else {
+                name.clone()
+            };
+
+            let scale_factor = unsafe {
+                let hdc = CreateDCW(
+                    PCWSTR(info.szDevice.as_ptr()),
+                    PCWSTR(info.szDevice.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                );
+                if hdc.is_invalid() {
+                    1.0
+                } else {
+                    let physical = GetDeviceCaps(Some(hdc), DESKTOPHORZRES);
+                    let logical = GetDeviceCaps(Some(hdc), HORZRES);
+                    let log_dpi = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+                    let _ = DeleteDC(hdc);
+                    if logical > 0 && physical > 0 && physical != logical {
+                        physical as f32 / logical as f32
+                    } else if log_dpi > 0 {
+                        log_dpi as f32 / 96.0
+                    } else {
+                        1.0
+                    }
+                }
+            };
+
+            monitors.push(Self {
+                id,
+                name,
+                friendly_name,
+                x,
+                y,
+                width,
+                height,
+                scale_factor,
+                frequency,
+                primary,
+            });
+        }
+
+        Ok(monitors)
+    }
+
+    pub fn id(&self) -> Result<u32> {
+        Ok(self.id)
+    }
+
+    pub fn name(&self) -> Result<String> {
+        Ok(self.name.clone())
+    }
+
+    pub fn friendly_name(&self) -> Result<String> {
+        Ok(self.friendly_name.clone())
+    }
+
+    pub fn x(&self) -> Result<i32> {
+        Ok(self.x)
+    }
+
+    pub fn y(&self) -> Result<i32> {
+        Ok(self.y)
+    }
+
+    pub fn width(&self) -> Result<u32> {
+        Ok(self.width)
+    }
+
+    pub fn height(&self) -> Result<u32> {
+        Ok(self.height)
+    }
+
+    pub fn scale_factor(&self) -> Result<f32> {
+        Ok(self.scale_factor)
+    }
+
+    pub fn frequency(&self) -> Result<f32> {
+        Ok(self.frequency)
+    }
+
+    pub fn is_primary(&self) -> Result<bool> {
+        Ok(self.primary)
+    }
+}
+
+/// Lightweight Win32 GDI desktop capturer used as the Windows fallback when
+/// DXGI Desktop Duplication is unavailable or disabled via `NANOCTL_DXGI_CAPTURE=0`.
+#[cfg(target_os = "windows")]
+pub struct GdiCapture {
+    screen_dc: windows::Win32::Graphics::Gdi::HDC,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl GdiCapture {
+    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Result<Self> {
+        use anyhow::ensure;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+            SelectObject,
+        };
+
+        ensure!(
+            width > 0 && height > 0,
+            "GDI capture requires non-zero monitor dimensions"
+        );
+        // SAFETY: standard Win32 GDI handle creation with cleanup on failure.
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                anyhow::bail!("GetDC(NULL) failed");
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                anyhow::bail!("CreateCompatibleDC failed");
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                anyhow::bail!("CreateCompatibleBitmap failed");
+            }
+            let old_obj = SelectObject(mem_dc, bitmap.into());
+            if old_obj.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                anyhow::bail!("SelectObject failed");
+            }
+            Ok(Self {
+                screen_dc,
+                mem_dc,
+                bitmap,
+                old_obj,
+                x,
+                y,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Captures the monitor region into a top-down 32-bit BGRA frame.
+    pub fn capture_bgra(&self, out: &mut Vec<u8>) -> Result<()> {
+        use std::mem::size_of;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, DIB_RGB_COLORS, GetDIBits, SRCCOPY,
+        };
+
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        out.resize(len, 0);
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width as i32,
+                biHeight: -(self.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // SAFETY: `mem_dc` and `bitmap` are valid handles owned by `self`, and `out` has `len` bytes.
+        unsafe {
+            BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                Some(self.screen_dc),
+                self.x,
+                self.y,
+                SRCCOPY,
+            )?;
+            let lines = GetDIBits(
+                self.mem_dc,
+                self.bitmap,
+                0,
+                self.height,
+                Some(out.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if lines == 0 {
+                anyhow::bail!("GetDIBits failed");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for GdiCapture {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC, SelectObject};
+        // SAFETY: restore original bitmap and release all GDI handles once.
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct Monitor(xcap::Monitor);
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl Monitor {
     pub fn all() -> Result<Vec<Self>> {
         Ok(xcap::Monitor::all()?.into_iter().map(Self).collect())

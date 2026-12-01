@@ -714,7 +714,7 @@ impl CapturedFrame {
 }
 
 impl LatestFrame {
-    #[cfg(any(not(target_os = "macos"), test))]
+    #[cfg(any(target_os = "linux", test))]
     fn replace(&self, frame: Frame) -> bool {
         self.replace_hint(frame, PixelFormat::Rgba, None, 0, None)
     }
@@ -856,7 +856,7 @@ pub struct CaptureEncoder {
 }
 
 enum CaptureRecorder {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Xcap(xcap::VideoRecorder),
     #[cfg(target_os = "macos")]
     ScreenCaptureKit(macos_capture::ScreenRecorder),
@@ -865,7 +865,7 @@ enum CaptureRecorder {
 impl CaptureRecorder {
     fn stop(self) {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             Self::Xcap(recorder) => {
                 let _ = recorder.stop();
             }
@@ -1712,21 +1712,9 @@ impl CaptureEncoder {
                         for pixel in rgba.chunks_exact_mut(4) {
                             pixel.swap(0, 2);
                         }
-                        if let Some(debug_image) = xcap::image::ImageBuffer::<
-                            xcap::image::Rgba<u8>,
-                            _,
-                        >::from_raw(
-                            width, height, rgba.as_slice()
-                        ) {
-                            let _ = debug_image.save(&p);
-                        }
-                    } else if let Some(debug_image) = xcap::image::ImageBuffer::<
-                        xcap::image::Rgba<u8>,
-                        _,
-                    >::from_raw(
-                        width, height, image.as_raw()
-                    ) {
-                        let _ = debug_image.save(&p);
+                        let _ = write_rgba_png(&p, width, height, &rgba);
+                    } else {
+                        let _ = write_rgba_png(&p, width, height, image.as_raw());
                     }
                 }
             }
@@ -2370,13 +2358,16 @@ type StartedCapture = (
 
 fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<StartedCapture> {
     #[cfg(target_os = "windows")]
-    if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
-        match media_dxgi::start(monitor, stats.clone()) {
-            Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
-            Err(error) => {
-                tracing::debug!(%error, "DXGI duplication unavailable; retaining continuous capture")
+    {
+        if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
+            match media_dxgi::start(monitor, stats.clone()) {
+                Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
+                Err(error) => {
+                    tracing::debug!(%error, "DXGI duplication unavailable; falling back to GDI capture")
+                }
             }
         }
+        start_windows_gdi_capture(monitor, stats)
     }
     #[cfg(target_os = "linux")]
     match linux_damage::start(monitor, stats.clone()) {
@@ -2406,7 +2397,7 @@ fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<Started
             None,
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let (recorder, native_frames) = monitor
             .video_recorder()
@@ -2419,8 +2410,6 @@ fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<Started
         let forwarder = std::thread::Builder::new()
             .name("nanoctl-capture".to_owned())
             .spawn(move || {
-                #[cfg(windows)]
-                let _mmcss = register_mmcss();
                 while let Some(latest_frame) = forwarding_slot.upgrade() {
                     if latest_frame.stopped.load(Ordering::Acquire) {
                         break;
@@ -2453,6 +2442,153 @@ fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<Started
             Some(forwarder),
         ))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn start_windows_gdi_capture(
+    monitor: &Monitor,
+    stats: Arc<PipelineStats>,
+) -> Result<StartedCapture> {
+    let x = monitor.x()?;
+    let y = monitor.y()?;
+    let width = monitor.width()?;
+    let height = monitor.height()?;
+    let freq = monitor.frequency().unwrap_or(60.0).clamp(30.0, 120.0);
+    let interval = Duration::from_secs_f32(1.0 / freq);
+    // Validate GDI capture works on this thread before spawning so errors surface immediately.
+    let mut initial_buf = Vec::new();
+    let probe = crate::display::GdiCapture::new(x, y, width, height)
+        .context("GDI display capture is unavailable")?;
+    probe
+        .capture_bgra(&mut initial_buf)
+        .context("GDI initial frame capture failed")?;
+    drop(probe);
+
+    let latest_frame = Arc::new(LatestFrame {
+        stats,
+        ..Default::default()
+    });
+    latest_frame.replace_hint(
+        Frame::new(width, height, initial_buf),
+        PixelFormat::Bgra,
+        None,
+        0,
+        None,
+    );
+    let slot = Arc::downgrade(&latest_frame);
+    let thread = std::thread::Builder::new()
+        .name("nanoctl-gdi-capture".to_owned())
+        .spawn(move || {
+            let _mmcss = register_mmcss();
+            let Ok(capture) = crate::display::GdiCapture::new(x, y, width, height) else {
+                if let Some(latest) = slot.upgrade() {
+                    latest.finished.store(true, Ordering::Release);
+                    latest.ready.notify_one();
+                }
+                return;
+            };
+            while let Some(latest) = slot.upgrade() {
+                if latest.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let tick = Instant::now();
+                let mut raw = Vec::new();
+                if capture.capture_bgra(&mut raw).is_err() {
+                    break;
+                }
+                if !latest.replace_hint(
+                    Frame::new(width, height, raw),
+                    PixelFormat::Bgra,
+                    None,
+                    0,
+                    None,
+                ) {
+                    break;
+                }
+                if let Some(remaining) = interval.checked_sub(tick.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
+            }
+            if let Some(latest) = slot.upgrade() {
+                latest.finished.store(true, Ordering::Release);
+                latest.ready.notify_one();
+            }
+        })
+        .context("GDI capture thread could not start")?;
+    Ok((None, latest_frame, Some(thread)))
+}
+
+#[cfg(target_os = "windows")]
+fn write_rgba_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+            }
+        }
+        !crc
+    }
+
+    fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let row_bytes = (width as usize) * 4;
+    if rgba.len() != row_bytes * (height as usize) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid RGBA buffer length",
+        ));
+    }
+
+    // Build uncompressed zlib stream (RFC 1950 + stored DEFLATE blocks) over PNG scanlines.
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for row in rgba.chunks_exact(row_bytes) {
+        raw_scanlines.push(0); // filter type 0 (None)
+        raw_scanlines.extend_from_slice(row);
+    }
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &raw_scanlines {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    let adler32 = (s2 << 16) | s1;
+
+    let mut zlib =
+        Vec::with_capacity(raw_scanlines.len() + (raw_scanlines.len() / 65_535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw_scanlines.len() {
+        let len = (raw_scanlines.len() - offset).min(65_535);
+        let is_final = u8::from(offset + len == raw_scanlines.len());
+        zlib.push(is_final);
+        let len16 = len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &zlib);
+    write_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
 }
 
 // Slice-parallel OpenH264: encode latency dominates the software path, and
