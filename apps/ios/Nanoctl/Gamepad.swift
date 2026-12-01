@@ -1,6 +1,7 @@
 import CoreHaptics
 import GameController
 import UIKit
+import os
 
 struct RepeatAnchorPolicy: Equatable {
     static let delay: TimeInterval = 0.018
@@ -126,15 +127,134 @@ private struct SlotRuntime {
     var triggerRumbleDeadline: TimeInterval?
 }
 
-@MainActor
-private final class HapticLane {
-    private let engine: CHHapticEngine
-    private var player: (any CHHapticAdvancedPatternPlayer)?
+protocol HapticPlayerControlling: AnyObject, Sendable {
+    func start() throws
+    func send(intensity: Float, sharpness: Float) throws
+    func stop()
+}
 
-    init?(controller: GCController, locality: GCHapticsLocality) {
-        guard let engine = controller.haptics?.createEngine(withLocality: locality) else { return nil }
+protocol HapticEngineControlling: AnyObject, Sendable {
+    func setHandlers(stopped: @escaping @Sendable () -> Void, reset: @escaping @Sendable () -> Void)
+    func start() throws
+    func makePlayer() throws -> any HapticPlayerControlling
+    func stop()
+}
+
+// Core Haptics supports calls from any thread. The wrappers keep their references
+// immutable so lane deinitialization can also stop playback off the main actor.
+private final class CoreHapticPlayer: HapticPlayerControlling, @unchecked Sendable {
+    private let player: any CHHapticAdvancedPatternPlayer
+
+    init(_ player: any CHHapticAdvancedPatternPlayer) {
+        self.player = player
+    }
+
+    func start() throws {
+        try player.start(atTime: CHHapticTimeImmediate)
+    }
+
+    func send(intensity: Float, sharpness: Float) throws {
+        try player.sendParameters([
+            CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0),
+            CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: sharpness, relativeTime: 0),
+        ], atTime: CHHapticTimeImmediate)
+    }
+
+    func stop() {
+        try? player.stop(atTime: CHHapticTimeImmediate)
+    }
+}
+
+private final class CoreHapticEngine: HapticEngineControlling, @unchecked Sendable {
+    private let engine: CHHapticEngine
+
+    init(_ engine: CHHapticEngine) {
         self.engine = engine
-        try? engine.start()
+        engine.isAutoShutdownEnabled = false
+    }
+
+    func setHandlers(stopped: @escaping @Sendable () -> Void, reset: @escaping @Sendable () -> Void) {
+        engine.stoppedHandler = { _ in stopped() }
+        engine.resetHandler = reset
+    }
+
+    func start() throws {
+        try engine.start()
+    }
+
+    func makePlayer() throws -> any HapticPlayerControlling {
+        let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
+        ], relativeTime: 0, duration: 3600)
+        let pattern = try CHHapticPattern(events: [event], parameters: [])
+        return CoreHapticPlayer(try engine.makeAdvancedPlayer(with: pattern))
+    }
+
+    func stop() {
+        engine.stop(completionHandler: nil)
+    }
+}
+
+@MainActor
+final class HapticLane {
+    private let engine: any HapticEngineControlling
+    private var player: (any HapticPlayerControlling)?
+    private let invalidations = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private var handledGeneration: UInt64 = 0
+    private var needsStart = true
+
+    convenience init?(controller: GCController, locality: GCHapticsLocality) {
+        guard let engine = controller.haptics?.createEngine(withLocality: locality) else { return nil }
+        self.init(engine: CoreHapticEngine(engine))
+    }
+
+    init(engine: any HapticEngineControlling,
+         scheduleCleanup: @escaping @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void = { cleanup in
+             Task { @MainActor in cleanup() }
+         }) {
+        self.engine = engine
+        let invalidate: @Sendable () -> Void = { [weak self, invalidations] in
+            // Record the callback before returning to Core Haptics. Feedback may
+            // arrive on the main actor before the queued cleanup gets to run.
+            let generation = invalidations.withLock { generation in
+                generation += 1
+                return generation
+            }
+            scheduleCleanup { [weak self] in
+                self?.handleInvalidation(generation)
+            }
+        }
+        engine.setHandlers(stopped: invalidate, reset: invalidate)
+        _ = ensureEngineRunning()
+    }
+
+    deinit {
+        player?.stop()
+        engine.stop()
+    }
+
+    private func handleInvalidation(_ generation: UInt64) {
+        guard generation > handledGeneration else { return }
+        handledGeneration = generation
+        stop()
+        needsStart = true
+    }
+
+    private func ensureEngineRunning() -> Bool {
+        // Consume pending callbacks before reusing a player or restarting. A
+        // delayed cleanup for this generation must leave its replacement alone.
+        handleInvalidation(invalidations.withLock { $0 })
+        guard needsStart else { return true }
+        do {
+            try engine.start()
+            needsStart = false
+            return true
+        } catch {
+            stop()
+            needsStart = true
+            return false
+        }
     }
 
     func update(intensity: Float, sharpness: Float) {
@@ -142,24 +262,24 @@ private final class HapticLane {
             stop()
             return
         }
-        if player == nil {
-            let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
-                CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
-                CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
-            ], relativeTime: 0, duration: 3600)
-            guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
-                  let player = try? engine.makeAdvancedPlayer(with: pattern) else { return }
-            self.player = player
-            try? player.start(atTime: 0)
+        guard ensureEngineRunning() else { return }
+        do {
+            if player == nil {
+                let nextPlayer = try engine.makePlayer()
+                // Keep the reference before start, which can partially succeed
+                // and then throw. The catch must attempt to stop that player.
+                player = nextPlayer
+                try nextPlayer.start()
+            }
+            try player?.send(intensity: intensity, sharpness: sharpness)
+        } catch {
+            stop()
+            needsStart = true
         }
-        try? player?.sendParameters([
-            CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0),
-            CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: sharpness, relativeTime: 0),
-        ], atTime: 0)
     }
 
     func stop() {
-        try? player?.stop(atTime: 0)
+        player?.stop()
         player = nil
     }
 }

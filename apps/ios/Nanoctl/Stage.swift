@@ -11,6 +11,7 @@ final class Stage: UIView {
     private var external = false
     private var inputWasReady = false
     private var touchModeBeforeExternal: TouchMode?
+    private var keyboardHideObserver: NSObjectProtocol?
     private(set) lazy var keyboardForwarder = KeyboardForwarder(
         sendKey: { [weak self] down, key, repeating in
             self?.desktop?.session.sendKey(down, key: key, repeating: repeating) ?? false
@@ -75,8 +76,11 @@ final class Stage: UIView {
         }
         keyboardInput.center = CGPoint(x: 0.5, y: 0.5)
         addSubview(keyboardInput)
-        NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil,
-                                               queue: .main) { [weak self] _ in
+        keyboardHideObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardDidHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.keyboardInput.isFirstResponder else { return }
                 self.onKeyboardVisible?(false)
@@ -110,6 +114,12 @@ final class Stage: UIView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    deinit {
+        if let keyboardHideObserver {
+            NotificationCenter.default.removeObserver(keyboardHideObserver)
+        }
+    }
 
     func update(external: Bool) {
         guard let desktop else { return }
