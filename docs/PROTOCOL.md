@@ -130,9 +130,13 @@ address. The token is sent over the authenticated WebSocket. Tailscale supplies
 the encryption and network access rules for these datagrams.
 
 The viewer repeats Hello until HelloAck arrives and sends a Ping each second.
-Pong echoes the Ping's eight-byte timestamp for RTT measurement. UDP failure or
-eight seconds without a first decoded frame causes iOS to reconnect through the
-WebRTC H.264 path. Persistent video loss and decoder faults use that fallback too.
+Pong echoes the Ping's eight-byte timestamp for RTT measurement. A failed UDP
+connection causes iOS to reconnect through WebRTC H.264. Packet loss does not change the UDP
+codec or transport. Persistent decoder faults first get an eight-second
+keyframe recovery window with no decoded output, then try another supported
+UDP codec before WebRTC. An eight-second media stall without evidence of codec
+failure retries the same UDP codec once before WebRTC. A codec is never changed
+to reduce bandwidth.
 A session uses either UDP or WebRTC. WebSocket closure ends the session and
 releases input.
 
@@ -147,8 +151,8 @@ retains at most 64 frames and 16 MiB for 1.5 seconds, bounds and paces repairs o
 a separate worker, and includes repair traffic in measured egress. The viewer
 retries gaps before requesting a replacement keyframe. UDP loss feedback drives
 bitrate adaptation without reconnecting through the SCTP loss fallback. Decoder
-and transport failure watchdogs remain active. Older UDP hosts retain the
-previous recovery behavior.
+and transport failure watchdogs remain active. Older UDP hosts use replacement
+keyframes without selective retransmission.
 
 Audio payloads contain little-endian u32 sequence and 48 kHz timestamp fields,
 then one raw 20 ms stereo Opus packet. Sequence numbers remain monotonic within

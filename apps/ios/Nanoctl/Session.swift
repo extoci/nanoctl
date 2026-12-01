@@ -138,6 +138,8 @@ final class Session {
     /// leave the app black or permanently overwrite the user's codec preference.
     private var forceH264 = false
     private var forceRtp = false
+    private var udpRecovery = UdpVideoRecovery()
+    private var udpRetryCodec: String?
     private var restoringStreamSettings = false
 
     private(set) var track: RTCVideoTrack?
@@ -290,6 +292,8 @@ final class Session {
         reconnectAttempts = 0
         forceH264 = false
         forceRtp = false
+        udpRecovery = UdpVideoRecovery()
+        udpRetryCodec = nil
         connect(endpoint)
     }
 
@@ -1075,10 +1079,26 @@ final class Session {
     }
 
     private func preferredUdpCodecs() -> [String] {
-        if forceH264 || codecPreference == .h264 { return ["h264"] }
+        let candidates = compatibleUdpCodecs()
+        if let udpRetryCodec, candidates.contains(udpRetryCodec) { return [udpRetryCodec] }
+        return candidates
+    }
+
+    private func compatibleUdpCodecs() -> [String] {
+        let order: [String]
         let supportsAv1 = CodecPreference.hardwareDecodes("av1")
-        if codecPreference == .av1 && supportsAv1 { return ["av1", "hevc", "h264"] }
-        return supportsAv1 ? ["hevc", "h264", "av1"] : ["hevc", "h264"]
+        if forceH264 || codecPreference == .h264 {
+            order = ["h264"]
+        } else if codecPreference == .av1 && supportsAv1 {
+            order = ["av1", "hevc", "h264"]
+        } else {
+            order = supportsAv1 ? ["hevc", "h264", "av1"] : ["hevc", "h264"]
+        }
+        let hostCodecs = connection?.host?.capabilities.codecs.map { Set($0) }
+        return order.filter { codec in
+            !udpRecovery.failedCodecs.contains(codec)
+                && ((hostCodecs?.contains(codec) ?? true) || codec == "h264")
+        }
     }
 
     private func startUdpSession(_ current: Connection, host: HostInfo) throws {
@@ -1100,6 +1120,7 @@ final class Session {
             throw ViewerError("Invalid UDP transport configuration from host.")
         }
         codec = negotiatedCodec
+        udpRecovery.beginAttempt()
         let receiver = DCVideoReceiver(codec: VTDecoder.Codec(rawValue: negotiatedCodec))
         receiver.requestKeyframe = { [weak udp] in
             udp?.sendKeyframeRequest()
@@ -1120,13 +1141,13 @@ final class Session {
         receiver.onPersistentFault = { [weak self, weak current] in
             Task { @MainActor in
                 guard let self, let current, self.connection === current else { return }
-                self.fallbackToRtp(current)
+                self.recoverUdpVideo(current, event: .decoderFault)
             }
         }
         receiver.onUnsupported = { [weak self, weak current] in
             Task { @MainActor in
                 guard let self, let current, self.connection === current else { return }
-                self.fallbackToRtp(current)
+                self.recoverUdpVideo(current, event: .unsupportedCodec)
             }
         }
         current.dcVideo = receiver
@@ -1154,7 +1175,7 @@ final class Session {
             self.transport = .dataChannel
             current.udpMediaStartedAt = ProcessInfo.processInfo.systemUptime
             self.connectProgress.advance(to: .media, detail: "Direct UDP connected. Waiting for first frame…")
-            sessionLog.info("direct UDP active: codec=\(negotiatedCodec) audio=\(message.audio == true)")
+            sessionLog.info("direct UDP active: codec=\(negotiatedCodec) audio=\(message.audio == true) repair=\(current.udpRepairEnabled)")
             receiver.begin()
             opusPlayer?.start(enabled: self.audioEnabled)
             self.onControlOpen(current)
@@ -1163,7 +1184,7 @@ final class Session {
         udp.onDisconnected = { [weak self, weak current] reason in
             guard let self, let current, self.connection === current else { return }
             sessionLog.error("direct UDP failed: \(reason)")
-            self.fallbackToRtp(current)
+            self.recoverUdpVideo(current, event: .transportFailed)
         }
         udp.start()
     }
@@ -1218,6 +1239,8 @@ final class Session {
     func resetCodecFallback() {
         forceH264 = false
         forceRtp = false
+        udpRecovery = UdpVideoRecovery()
+        udpRetryCodec = nil
     }
 
     /// RTP frames share the thin keepalive leg while data-channel video is
@@ -1227,12 +1250,33 @@ final class Session {
         markMediaLive(connection, decodedFrames: 1)
     }
 
-    /// Decoder failure is not a terminal UX state. If HEVC itself is the
-    /// suspect, retry once as H.264; otherwise reanimate the RTP leg. Either
-    /// outcome is better than a trustworthy-looking black screen.
+    /// UDP faults get a keyframe recovery window before retrying another UDP
+    /// codec. The WebRTC data-channel path uses its existing RTP recovery.
     private func dataChannelDecoderFailed(_ current: Connection) {
         guard connection === current else { return }
+        if current.udp != nil {
+            recoverUdpVideo(current, event: .decoderFault)
+            return
+        }
         fallbackToRtp(current)
+    }
+
+    private func recoverUdpVideo(_ current: Connection, event: UdpVideoRecovery.Event) {
+        guard connection === current, current.udp != nil, let codec else { return }
+        let action = udpRecovery.handle(event, codec: codec, candidates: compatibleUdpCodecs(),
+                                        now: ProcessInfo.processInfo.systemUptime)
+        switch action {
+        case .keepStreaming:
+            return
+        case .retryUdp:
+            if case .mediaStalled = event { udpRetryCodec = codec }
+            else { udpRetryCodec = nil }
+            sessionLog.notice("recovering UDP video: previous codec=\(codec) offered=\(self.preferredUdpCodecs().joined(separator: ","))")
+            state = "Recovering video…"
+            if let endpoint { connect(endpoint) }
+        case .useRtp:
+            fallbackToRtp(current)
+        }
     }
 
     private func fallbackToRtp(_ current: Connection) {
@@ -1369,10 +1413,8 @@ final class Session {
 
         if let udp = current.udp { rttMs = udp.rttMs }
         let status = receiver.statusSnapshot()
-        if status.decoded == 0, let began = current.udpMediaStartedAt,
-           ProcessInfo.processInfo.systemUptime - began >= 8 {
-            fallbackToRtp(current)
-            return
+        if current.udp != nil {
+            recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         }
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
@@ -1410,17 +1452,21 @@ final class Session {
         let windowReceived = current.dcLossWindow.reduce(0) { $0 + $1.received }
         let windowTotal = windowLost + windowReceived
         let lossyReports = current.dcLossWindow.filter { $0.lost > 0 }
-        if (current.udp == nil || !current.udpRepairEnabled), !current.dcRtpFallbackRequested, windowTotal >= 24,
+        if !current.dcRtpFallbackRequested, windowTotal >= 24,
            lossyReports.count >= 2, let firstLoss = lossyReports.first,
            feedbackAt - firstLoss.at >= 1 {
             let windowLoss = Double(windowLost) / Double(windowTotal)
             let fallbackRttMs = rttMs ?? current.lastIceRttMs
             let threshold = fallbackRttMs != nil && fallbackRttMs! >= 50 ? 0.02 : 0.05
             if windowLoss >= threshold {
-                current.dcRtpFallbackRequested = true
-                sessionLog.error("data-channel video loss persisted; falling back to RTP")
-                fallbackToRtp(current)
-                return
+                if current.udp != nil {
+                    recoverUdpVideo(current, event: .packetLoss)
+                } else {
+                    current.dcRtpFallbackRequested = true
+                    sessionLog.error("data-channel video loss persisted; falling back to RTP")
+                    fallbackToRtp(current)
+                    return
+                }
             }
         }
 
@@ -1485,8 +1531,20 @@ final class Session {
             ? current.decoderStallSeconds + 1
             : 0
         if current.videoSilentSeconds >= 8 {
-            sessionLog.error("data-channel video silent for 8s; falling back to RTP")
-            fallbackToRtp(current)
+            sessionLog.error("direct video silent for 8s; recovering video")
+            if current.udp != nil { recoverUdpVideo(current, event: .mediaStalled) }
+            else { fallbackToRtp(current) }
+            return
+        }
+        if current.udp != nil {
+            if udpRecovery.awaitingDecoderRecovery {
+                recoverUdpVideo(current, event: .decoderFault)
+            } else if current.decoderStallSeconds >= 8
+                || (status.decoded == 0 && current.udpMediaStartedAt.map {
+                    ProcessInfo.processInfo.systemUptime - $0 >= 8
+                } == true) {
+                recoverUdpVideo(current, event: .mediaStalled)
+            }
             return
         }
         if current.decoderStallSeconds >= 3 || (status.decoded == 0 && wire.msgs > 90 && status.faulted) {
