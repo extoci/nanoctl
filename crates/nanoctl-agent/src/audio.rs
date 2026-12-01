@@ -8,6 +8,15 @@ use tokio::sync::{mpsc, watch};
 
 const SAMPLES: usize = 960 * 2;
 
+// At 20 ms per frame, these bounded handoffs can hold at most 80 ms of
+// queued audio: two unencoded PCM frames plus two encoded packets. That
+// total excludes work in progress (a frame actively being encoded or sent).
+// The second encoded slot lets the UDP sender lag the encoder through normal
+// scheduling jitter without dropping real-time audio.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const PCM_QUEUE_CAPACITY: usize = 2;
+const ENCODED_QUEUE_CAPACITY: usize = 2;
+
 #[cfg(not(target_os = "windows"))]
 pub fn available() -> bool {
     #[cfg(target_os = "linux")]
@@ -94,10 +103,11 @@ fn encoder_with_bitrate(kbps: u32) -> Result<opus::Encoder> {
     let mut encoder =
         opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::LowDelay)?;
     encoder.set_bitrate(opus::Bitrate::Bits(kbps.saturating_mul(1_000) as i32))?;
-    // Discontinuous transmission: silence sends a tiny comfort-noise frame
-    // instead of a full 128kbps encode. A muted desktop stops paying for
-    // audio it never had.
-    encoder.set_dtx(true)?;
+    // Keep DTX off over direct UDP: skipping silence packets creates sequence
+    // gaps that look like packet loss to low-latency receivers and trigger
+    // playout stalls/resets. Without DTX, Opus compresses digital silence into
+    // tiny frames.
+    encoder.set_dtx(false)?;
     Ok(encoder)
 }
 
@@ -219,7 +229,7 @@ fn capture() -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
         .spawn()
         .context("starting parec")?;
     let mut stdout = child.stdout.take().context("parec stdout")?;
-    let (sender, receiver) = mpsc::channel(3);
+    let (sender, receiver) = mpsc::channel(PCM_QUEUE_CAPACITY);
     let reader = tokio::spawn(async move {
         let mut bytes = [0; SAMPLES * 2];
         let mut framer = PcmFramer::default();
@@ -396,7 +406,7 @@ impl WindowsOutputs {
 #[cfg(target_os = "windows")]
 fn capture(output: &str) -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
     let worker = windows_worker().context("cannot initialize audio worker")?;
-    let (pcm, receiver) = mpsc::channel(3);
+    let (pcm, receiver) = mpsc::channel(PCM_QUEUE_CAPACITY);
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     let (failed, failure) = tokio::sync::oneshot::channel();
     worker.commands.send(WindowsCommand::Start {
@@ -523,7 +533,7 @@ fn encode_audio(
     clock: Arc<AudioClock>,
 ) -> Result<mpsc::Receiver<EncodedAudio>> {
     let mut encoder = encoder()?;
-    let (encoded, packets) = mpsc::channel(2);
+    let (encoded, packets) = mpsc::channel(ENCODED_QUEUE_CAPACITY);
     let encode_enabled = enabled.clone();
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -654,9 +664,9 @@ async fn stream_udp(
         }
     };
     while let Some(packet) = packets.recv().await {
-        // Sequence and capture time remain monotonic across mute, DTX, dropped
+        // Sequence and capture time remain monotonic across mute, dropped
         // encode work, and output-device changes within the UDP session.
-        if *enabled.borrow() && packet.data.len() > 2 {
+        if *enabled.borrow() && !packet.data.is_empty() {
             let _ = sink
                 .send_audio(packet.sequence, packet.timestamp, &packet.data)
                 .await;
@@ -699,6 +709,54 @@ mod tests {
             }
             previous = Some((packet.sequence, packet.timestamp));
         }
+    }
+
+    #[tokio::test]
+    async fn sustained_silence_encoder_output_stays_continuous_without_dtx() {
+        const SILENCE_FRAMES: usize = 50;
+
+        // Prove that this is long enough to expose the regression: libopus
+        // waits through the first 200 ms (10 frames) of inactivity, then emits
+        // one-byte DTX updates when DTX is enabled.
+        let silence = vec![0_i16; SAMPLES];
+        let mut regression_control = encoder().unwrap();
+        regression_control.set_dtx(true).unwrap();
+        let mut output = [0; 4000];
+        let dtx_sizes: Vec<usize> = (0..SILENCE_FRAMES)
+            .map(|_| regression_control.encode(&silence, &mut output).unwrap())
+            .collect();
+        assert!(
+            dtx_sizes[..10].iter().all(|&size| size > 2),
+            "the first 200 ms should remain before the DTX threshold; sizes: {dtx_sizes:?}"
+        );
+        assert!(
+            dtx_sizes[10..].iter().any(|&size| size <= 2),
+            "control encoder must enter DTX within {SILENCE_FRAMES} frames; sizes: {dtx_sizes:?}"
+        );
+
+        let clock = Arc::new(AudioClock::default());
+        let (_, enabled) = watch::channel(true);
+        let (_, network) = watch::channel(None);
+        let (capture, pcm) = mpsc::channel(PCM_QUEUE_CAPACITY);
+        let mut packets = encode_audio(pcm, enabled, network, clock).unwrap();
+
+        let mut sequences = Vec::new();
+        for frame in 0..SILENCE_FRAMES {
+            capture.send(silence.clone()).await.unwrap();
+            let packet = packets.recv().await.unwrap();
+            let len = packet.data.len();
+            assert!(
+                len > 2,
+                "silence frame {frame} used DTX despite set_dtx(false): {len} bytes"
+            );
+            sequences.push(packet.sequence);
+        }
+        assert_eq!(
+            sequences,
+            (0..SILENCE_FRAMES)
+                .map(|frame| frame as u32)
+                .collect::<Vec<u32>>()
+        );
     }
 
     #[cfg(target_os = "windows")]
