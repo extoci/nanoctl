@@ -142,6 +142,7 @@ static int fill_params(NanoX264 *context, x264_param_t *p) {
     }
     p->i_sync_lookahead = 0;
     p->rc.i_lookahead = 0;
+    p->analyse.i_weighted_pred = 0;
     p->rc.i_rc_method = X264_RC_CRF;
     const char *crf = getenv("NANOCTL_X264_CRF");
     p->rc.f_rf_constant = crf && crf[0] ? (float)atof(crf) : 18.0f;
@@ -161,7 +162,7 @@ static int fill_params(NanoX264 *context, x264_param_t *p) {
     p->i_log_level = X264_LOG_WARNING;
     const char *profile = getenv("NANOCTL_X264_PROFILE");
     if (!profile || !profile[0])
-        profile = context->want_high ? "high" : "baseline";
+        profile = context->want_high ? "high" : "main";
     return context->param_apply_profile(p, profile);
 }
 
@@ -256,10 +257,11 @@ int nano_x264_adapt(NanoX264 *context, int tier) {
     const char *preset;
     int high, me, subme, threads, refs, trellis = 0;
     int realtime_high = uses_realtime_high_tier(context);
+    int tier12_threads = realtime_high ? realtime_high_tier_threads() : 2;
     switch (tier) {
     case 0: preset = "veryfast"; high = 0; me = X264_ME_HEX; subme = 2; threads = 0; refs = 1; break;
-    case 1: preset = "veryfast"; high = 1; me = X264_ME_HEX; subme = 2; threads = 2; refs = 1; break;
-    case 2: preset = "veryfast"; high = 1; me = X264_ME_UMH; subme = 2; threads = 2; refs = 1; break;
+    case 1: preset = "veryfast"; high = 1; me = X264_ME_HEX; subme = 2; threads = tier12_threads; refs = 1; break;
+    case 2: preset = "veryfast"; high = 1; me = X264_ME_UMH; subme = 2; threads = tier12_threads; refs = 1; break;
     case 3:
         preset = realtime_high ? "veryfast" : "fast";
         high = 1;
