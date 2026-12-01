@@ -291,7 +291,7 @@ impl ScreenRecorder {
                 config.setWidth(width);
                 config.setHeight(height);
                 config.setPixelFormat(kCVPixelFormatType_32BGRA);
-                // Normalize wide-gamut displays (Display P3) to sRGB so the BT.709 encoder
+                // Normalize wide-gamut displays (Display P3) to sRGB so the encoder
                 // receives consistent color coordinates without oversaturation.
                 if config.respondsToSelector(sel!(setColorSpaceName:)) {
                     let _: () = msg_send![&config, setColorSpaceName: kCGColorSpaceSRGB];

@@ -1,14 +1,16 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use apple_cf::cf::{CFArray, CFNumber};
 use apple_cf::iosurface::IOSurface;
 use objc2_core_video::{
-    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    CVAttachmentMode, CVBuffer, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_sRGB,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey,
 };
 use videotoolbox::ffi;
 use videotoolbox::session::Codec;
@@ -20,7 +22,6 @@ use crate::media::{EncodedFrame, FrameEncoder, PixelFormat, avcc_to_annex_b};
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const PTS_TIMESCALE: i32 = 1_000_000_000;
 const MAX_KEYFRAME_MISSES: u8 = 3;
-const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PresentationClock {
     started: Instant,
@@ -425,8 +426,8 @@ impl VtSession {
                 limits.as_ptr().cast(),
             )
         }?;
-        // Tag BT.709 colorimetry in SPS VUI so receivers decode sRGB desktop frames
-        // with deterministic primaries, transfer, and YCbCr matrix instead of guessing.
+        // ScreenCaptureKit supplies nonlinear sRGB pixels. sRGB uses BT.709 primaries
+        // but a different transfer function. Use BT.709 for the RGB-to-YCbCr matrix.
         // SAFETY: all keys and CVImageBuffer constants are process-lifetime CFStrings.
         unsafe {
             self.set_property(
@@ -435,7 +436,7 @@ impl VtSession {
             )?;
             self.set_property(
                 ffi::kVTCompressionPropertyKey_TransferFunction,
-                ptr::from_ref(kCVImageBufferTransferFunction_ITU_R_709_2).cast(),
+                ptr::from_ref(kCVImageBufferTransferFunction_sRGB).cast(),
             )?;
             self.set_property(
                 ffi::kVTCompressionPropertyKey_YCbCrMatrix,
@@ -498,6 +499,8 @@ impl VtSession {
             }
             bail!("VideoToolbox rejected an encode frame ({status})");
         }
+        // CompleteFrames blocks until pending callbacks finish. Keep this synchronous
+        // so the caller can reuse the IOSurface after return. It has no timeout.
         // SAFETY: this is a live compression session; invalid timestamp means all pending frames.
         let complete_status =
             unsafe { ffi::VTCompressionSessionCompleteFrames(self.session, ffi::CMTime::INVALID) };
@@ -508,9 +511,11 @@ impl VtSession {
         if complete_status != 0 {
             bail!("VideoToolbox could not complete frames ({complete_status})");
         }
+        // Completion already ran the callback. A missing result is an error, not
+        // something another channel wait can recover from or put a deadline on.
         self.out_rx
-            .recv_timeout(ENCODE_TIMEOUT)
-            .context("VideoToolbox encoder callback timed out or stopped")?
+            .try_recv()
+            .context("VideoToolbox completed encoding without a callback result")?
             .map_err(anyhow::Error::msg)
     }
 
@@ -699,6 +704,30 @@ fn wrap_iosurface(surface: &IOSurface) -> Result<ffi::CVPixelBufferRef> {
     if status != 0 || pixel_buffer.is_null() {
         bail!("cannot wrap VideoToolbox IOSurface ({status})");
     }
+    // Raw BGRA bytes carry no color metadata from ScreenCaptureKit. Describe the
+    // input as sRGB as well as tagging the compressed output, so VideoToolbox's
+    // conversion uses the same primaries, transfer function and YCbCr matrix.
+    // SAFETY: CVPixelBuffer is a CVBuffer. The new buffer is valid and all keys
+    // and values are process-lifetime CFStrings of the types CoreVideo expects.
+    unsafe {
+        let buffer = &*pixel_buffer.cast::<CVBuffer>();
+        for (key, value) in [
+            (
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+            ),
+            (
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_sRGB,
+            ),
+            (
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            ),
+        ] {
+            buffer.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
+        }
+    }
     Ok(pixel_buffer)
 }
 
@@ -736,7 +765,7 @@ unsafe extern "C" fn encode_callback(
     });
     if result.is_err() {
         // Rust panics cannot cross this C boundary. There is no safe way to recover the
-        // callback payload here; the synchronous encoder caller will fail when its channel closes.
+        // callback payload here; the synchronous encoder caller will find no result after completion.
     }
 }
 
@@ -1029,14 +1058,102 @@ mod tests {
     }
 
     #[test]
-    fn hardware_encoder_accepts_bt709_colorimetry_and_encodes_keyframe() {
+    fn wrapped_bgra_surface_has_srgb_color_attachments() {
+        let surface = IOSurface::create(64, 64, BGRA, 4).unwrap();
+        let pixel_buffer = wrap_iosurface(&surface).unwrap();
+        // SAFETY: wrap_iosurface returned an owned CVPixelBuffer, which is a CVBuffer.
+        let buffer = unsafe {
+            objc2_core_foundation::CFRetained::from_raw(
+                std::ptr::NonNull::new(pixel_buffer.cast::<CVBuffer>()).unwrap(),
+            )
+        };
+        // SAFETY: these are framework-owned CFStrings.
+        let colors = unsafe {
+            [
+                (
+                    kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_sRGB,
+                ),
+                (
+                    kCVImageBufferYCbCrMatrixKey,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ),
+            ]
+        };
+        for (key, expected) in colors {
+            let mut mode = CVAttachmentMode::ShouldNotPropagate;
+            // SAFETY: mode points to a live attachment-mode value.
+            let value = unsafe { buffer.attachment(key, &mut mode) }.unwrap();
+            let expected: &objc2_core_foundation::CFType = expected;
+            assert_eq!(&*value, expected);
+            assert_eq!(mode, CVAttachmentMode::ShouldPropagate);
+        }
+    }
+
+    #[test]
+    fn hardware_encoder_accepts_srgb_colorimetry_and_encodes_keyframe() {
         for codec in [VideoCodec::H264, VideoCodec::Hevc] {
-            let Ok(mut encoder) =
-                MacOsEncoder::with_codec(codec, true, 4_000, 60, LatencyMode::Balanced, (64, 64))
-            else {
+            let mut encoder = match MacOsEncoder::with_codec(
+                codec,
+                true,
+                4_000,
+                60,
+                LatencyMode::Balanced,
+                (64, 64),
+            ) {
+                Ok(encoder) => encoder,
                 // Virtualized CI runners may lack hardware VideoToolbox acceleration.
-                return;
+                Err(error)
+                    if error
+                        .to_string()
+                        .starts_with("cannot create VideoToolbox compression session") =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("cannot configure {codec:?} encoder: {error:#}"),
             };
+            // SAFETY: keys and expected values are framework-owned CFStrings.
+            let colors = unsafe {
+                [
+                    (
+                        ffi::kVTCompressionPropertyKey_ColorPrimaries,
+                        kCVImageBufferColorPrimaries_ITU_R_709_2,
+                    ),
+                    (
+                        ffi::kVTCompressionPropertyKey_TransferFunction,
+                        kCVImageBufferTransferFunction_sRGB,
+                    ),
+                    (
+                        ffi::kVTCompressionPropertyKey_YCbCrMatrix,
+                        kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                    ),
+                ]
+            };
+            for (key, expected) in colors {
+                let mut value: ffi::CFStringRef = ptr::null();
+                // SAFETY: the session and key are valid, and value receives an owned CFString.
+                let status = unsafe {
+                    ffi::VTSessionCopyProperty(
+                        encoder.session.as_ref().unwrap().session,
+                        key,
+                        ffi::kCFAllocatorDefault,
+                        ptr::from_mut(&mut value).cast(),
+                    )
+                };
+                assert_eq!(status, 0);
+                assert!(!value.is_null());
+                let actual = cf_string_description(value);
+                // SAFETY: VTSessionCopyProperty returned this owned CFString.
+                unsafe { ffi::CFRelease(value.cast()) };
+                assert_eq!(
+                    actual,
+                    cf_string_description(ptr::from_ref(expected).cast())
+                );
+            }
             let pixels = vec![0x7f_u8; 64 * 64 * 4];
             let image = crate::media::RgbaFrame::from_raw(64, 64, &pixels).unwrap();
             let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
