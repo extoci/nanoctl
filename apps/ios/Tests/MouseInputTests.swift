@@ -1,7 +1,70 @@
+import UIKit
 import XCTest
 @testable import Nanoctl
 
 final class MouseInputTests: XCTestCase {
+    @MainActor
+    func testWheelRecognizersAcceptOnlyScrollEvents() {
+        let surface = TouchSurface()
+        let recognizers = (surface.gestureRecognizers ?? []).compactMap { $0 as? UIPanGestureRecognizer }
+
+        XCTAssertEqual(recognizers.count, 2)
+        XCTAssertEqual(recognizers.filter { $0.allowedScrollTypesMask == .continuous }.count, 1)
+        XCTAssertEqual(recognizers.filter { $0.allowedScrollTypesMask == .discrete }.count, 1)
+        for recognizer in recognizers {
+            XCTAssertTrue(recognizer.allowedTouchTypes.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testMouseDragKeepsButtonHeldUntilRelease() {
+        let surface = TouchSurface()
+        surface.mouseGeometry = { CGRect(x: 0, y: 0, width: 200, height: 100) }
+        var events: [PointerEvent] = []
+        surface.sendMouse = { events.append($0) }
+
+        surface.handleMouseButton(down: true, eventMask: 1, at: CGPoint(x: 50, y: 50))
+        surface.updateMousePosition(CGPoint(x: 100, y: 50))
+        surface.updateMousePosition(CGPoint(x: 150, y: 50))
+        surface.handleMouseButton(down: false, eventMask: 1, at: CGPoint(x: 150, y: 50))
+        surface.resetMouseInput()
+
+        XCTAssertEqual(events, [
+            PointerEvent(action: "down", x: 0.25, y: 0.5),
+            PointerEvent(action: "move", x: 0.5, y: 0.5),
+            PointerEvent(action: "move", x: 0.75, y: 0.5),
+            PointerEvent(action: "up", x: 0.75, y: 0.5),
+        ])
+    }
+
+    @MainActor
+    func testMouseCancellationReleasesRemainingButtonsAndClearsPosition() {
+        let surface = TouchSurface()
+        surface.mouseGeometry = { CGRect(x: 0, y: 0, width: 200, height: 100) }
+        var events: [PointerEvent] = []
+        surface.sendMouse = { events.append($0) }
+        let point = CGPoint(x: 100, y: 50)
+
+        surface.handleMouseButton(down: true, eventMask: 1, at: point)
+        surface.handleMouseButton(down: true, eventMask: 3, at: point)
+        surface.handleMouseButton(down: false, eventMask: 2, at: point)
+        surface.touchesCancelled([], with: nil)
+        surface.resetMouseInput()
+        surface.updateMousePosition(point)
+        surface.handleMouseButton(down: true, eventMask: 1, at: point)
+        surface.resetMouseInput()
+
+        XCTAssertEqual(events, [
+            PointerEvent(action: "down", x: 0.5, y: 0.5),
+            PointerEvent(action: "down", x: 0.5, y: 0.5, button: 2),
+            PointerEvent(action: "up", x: 0.5, y: 0.5, button: 2),
+            PointerEvent(action: "up", x: 0.5, y: 0.5),
+            PointerEvent(action: "move", x: 0.5, y: 0.5),
+            PointerEvent(action: "down", x: 0.5, y: 0.5),
+            PointerEvent(action: "up", x: 0.5, y: 0.5),
+        ])
+    }
+
     func testButtonMasksMapIosNumberingToHostButtons() {
         XCTAssertEqual(
             MouseInput.transitions(from: 0, to: 1),

@@ -155,6 +155,7 @@ final class Stage: UIView {
         surface.isUserInteractionEnabled = session.inputReady
         if !session.inputReady {
             gestures.reset()
+            surface.resetMouseInput()
             keyboardForwarder.releaseAll()
             setKeyboardVisible(false)
         }
@@ -344,7 +345,7 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        releaseMouseButtons()
+        resetMouseInput()
         gestures?.cancel()
     }
 
@@ -354,7 +355,7 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
     }
 
     @discardableResult
-    private func updateMousePosition(_ point: CGPoint) -> Bool {
+    func updateMousePosition(_ point: CGPoint) -> Bool {
         guard let normalized = normalizedMousePoint(point) else { return false }
         guard normalized != mousePosition else { return true }
         mousePosition = normalized
@@ -370,31 +371,37 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
 
     private func handleMouseButtonEvent(down: Bool, touches: Set<UITouch>, event: UIEvent?) -> Bool {
         guard let event, let mouse = touches.first(where: { $0.type == .indirectPointer }) else { return false }
-        if let normalized = normalizedMousePoint(mouse.location(in: self)) {
+        handleMouseButton(down: down, eventMask: event.buttonMask.rawValue, at: mouse.location(in: self))
+        return true
+    }
+
+    func handleMouseButton(down: Bool, eventMask: Int, at point: CGPoint) {
+        if let normalized = normalizedMousePoint(point) {
             mousePosition = normalized
         }
-        let eventMask = event.buttonMask.rawValue
         let nextMask = MouseInput.normalizedButtonMask(eventMask: eventMask, releasing: !down, previous: mouseButtonMask)
         let transitions = MouseInput.transitions(from: mouseButtonMask, to: nextMask)
         mouseButtonMask = nextMask
         for transition in transitions {
             emitMouse(transition.down ? "down" : "up", button: transition.button)
         }
-        return true
     }
 
-    private func releaseMouseButtons() {
-        guard mouseButtonMask != 0 else { return }
+    func resetMouseInput() {
         let transitions = MouseInput.transitions(from: mouseButtonMask, to: 0)
         mouseButtonMask = 0
         for transition in transitions {
             emitMouse("up", button: transition.button)
         }
+        mousePosition = nil
+        lastContinuousScrollTranslation = .zero
+        lastDiscreteScrollTranslation = .zero
     }
 
     private func addMouseWheelRecognizer(mask: UIScrollTypeMask, action: Selector) {
         let recognizer = UIPanGestureRecognizer(target: self, action: action)
-        recognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        // Scroll events must not claim raw finger touches or held-button mouse drags.
+        recognizer.allowedTouchTypes = []
         recognizer.allowedScrollTypesMask = mask
         addGestureRecognizer(recognizer)
     }
