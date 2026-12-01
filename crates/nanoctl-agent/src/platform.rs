@@ -205,7 +205,7 @@ fn input_available() -> bool {
 fn display_capabilities() -> Vec<DisplayCapability> {
     #[cfg(feature = "media")]
     {
-        xcap::Monitor::all()
+        crate::display::Monitor::all()
             .unwrap_or_default()
             .into_iter()
             .take(16)
@@ -311,7 +311,7 @@ impl DoctorReport {
 fn capture_check() -> DoctorCheck {
     #[cfg(feature = "media")]
     {
-        let result = xcap::Monitor::all();
+        let result = crate::display::Monitor::all();
         DoctorCheck {
             name: "capture",
             ok: result.as_ref().is_ok_and(|monitors| !monitors.is_empty()),

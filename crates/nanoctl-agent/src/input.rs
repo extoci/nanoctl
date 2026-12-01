@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use crate::display::Monitor;
 use anyhow::{Context, Result};
 #[cfg(not(target_os = "windows"))]
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
-use xcap::Monitor;
 
 #[cfg(target_os = "linux")]
 #[path = "x11_text.rs"]

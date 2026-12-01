@@ -14,7 +14,8 @@ use std::{
 
 use directories::ProjectDirs;
 use tracing_subscriber::{
-    EnvFilter, Layer,
+    Layer,
+    filter::{LevelFilter, Targets},
     fmt::{
         format::Writer,
         time::{FormatTime, SystemTime as TracingSystemTime},
@@ -371,8 +372,10 @@ where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
     let log = rotating_log(log_path()?)?;
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("nanoctl=info"));
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_target("nanoctl", LevelFilter::INFO));
     Some(
         tracing_subscriber::fmt::layer()
             .with_ansi(false)

@@ -422,20 +422,14 @@ impl X264Encoder {
 
     pub(super) fn encode(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &crate::display::ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {
         self.encode_format(image, PixelFormat::Rgba)
     }
 
     pub(super) fn encode_format(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &crate::display::ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
         format: PixelFormat,
     ) -> Result<EncodedFrame> {
         self.encode_format_with_constant_mb(image, format, None)
@@ -443,10 +437,7 @@ impl X264Encoder {
 
     pub(super) fn encode_format_with_constant_mb(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &crate::display::ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
         format: PixelFormat,
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
@@ -689,8 +680,12 @@ mod tests {
 
     use super::*;
 
-    fn image(width: u32, height: u32) -> xcap::image::RgbaImage {
-        xcap::image::RgbaImage::from_pixel(width, height, xcap::image::Rgba([64, 128, 192, 255]))
+    fn image(width: u32, height: u32) -> crate::display::RgbaImage {
+        crate::display::RgbaImage::from_pixel(
+            width,
+            height,
+            crate::display::Rgba([64, 128, 192, 255]),
+        )
     }
 
     fn nals(bytes: &[u8]) -> Vec<&[u8]> {
@@ -1344,7 +1339,7 @@ mod tests {
                 input.read_exact(&mut frame).unwrap();
                 let rgba = rgba_from_i420(width, height, &frame);
                 let image =
-                    xcap::image::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap();
+                    crate::display::RgbaImage::from_raw(width as u32, height as u32, rgba).unwrap();
                 let encode_started = Instant::now();
                 let encoded = encoder.encode(&image).unwrap();
                 encode_times.push(encode_started.elapsed().as_nanos() as u64);
@@ -1407,10 +1402,10 @@ mod tests {
 
         let mut encoder = X264Encoder::new(4_000, 60, LatencyMode::Balanced, (128, 96)).unwrap();
         let moving = |offset| {
-            xcap::image::RgbaImage::from_fn(128, 96, |x, y| {
+            crate::display::RgbaImage::from_fn(128, 96, |x, y| {
                 let x = (x + offset) % 128;
                 let v = ((x * 53 + y * 97 + x * y) % 256) as u8;
-                xcap::image::Rgba([v, v, v, 255])
+                crate::display::Rgba([v, v, v, 255])
             })
         };
         let first = encoder.encode(&moving(0)).unwrap();

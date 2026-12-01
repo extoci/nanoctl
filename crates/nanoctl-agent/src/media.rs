@@ -4,6 +4,7 @@
 //! is deliberately capacity one: a remote desktop should drop an obsolete frame under load rather
 //! than preserve it and grow latency.
 
+use crate::display::{Frame, ImageBuffer, Monitor};
 use anyhow::{Context, Result, anyhow, bail};
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -16,7 +17,6 @@ use openh264_sys2::{
     ENCODER_OPTION_BITRATE, ENCODER_OPTION_GET_STATISTICS, ENCODER_OPTION_MAX_BITRATE,
     SBitrateInfo, SEncoderStatistics, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL,
 };
-use xcap::Monitor;
 
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -667,7 +667,7 @@ struct LatestFrame {
 
 #[derive(Clone)]
 struct CapturedFrame {
-    frame: xcap::Frame,
+    frame: Frame,
     format: PixelFormat,
     captured_at: Instant,
     /// `Some(true)`/`Some(false)` when the capture backend itself knows whether
@@ -714,7 +714,8 @@ impl CapturedFrame {
 }
 
 impl LatestFrame {
-    fn replace(&self, frame: xcap::Frame) -> bool {
+    #[cfg(any(not(target_os = "macos"), test))]
+    fn replace(&self, frame: Frame) -> bool {
         self.replace_hint(frame, PixelFormat::Rgba, None, 0, None)
     }
 
@@ -730,7 +731,7 @@ impl LatestFrame {
 
     fn replace_hint(
         &self,
-        frame: xcap::Frame,
+        frame: Frame,
         format: PixelFormat,
         backend_changed: Option<bool>,
         emit_gen: u64,
@@ -855,6 +856,7 @@ pub struct CaptureEncoder {
 }
 
 enum CaptureRecorder {
+    #[cfg(not(target_os = "macos"))]
     Xcap(xcap::VideoRecorder),
     #[cfg(target_os = "macos")]
     ScreenCaptureKit(macos_capture::ScreenRecorder),
@@ -863,6 +865,7 @@ enum CaptureRecorder {
 impl CaptureRecorder {
     fn stop(self) {
         match self {
+            #[cfg(not(target_os = "macos"))]
             Self::Xcap(recorder) => {
                 let _ = recorder.stop();
             }
@@ -874,7 +877,7 @@ impl CaptureRecorder {
 
 pub(crate) use crate::pixel_format::PixelFormat;
 
-pub(crate) type RgbaFrame<'a> = xcap::image::ImageBuffer<xcap::image::Rgba<u8>, &'a [u8]>;
+pub(crate) type RgbaFrame<'a> = crate::display::RgbaFrame<'a>;
 
 pub(crate) trait FrameEncoder {
     fn force_keyframe(&mut self);
@@ -1685,20 +1688,11 @@ impl CaptureEncoder {
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    xcap::image::imageops::resize(
-                        &source,
-                        target_width,
-                        target_height,
-                        xcap::image::imageops::FilterType::Triangle,
-                    )
+                    crate::display::resize_bilinear(&source, target_width, target_height)
                 }
             };
-            xcap::image::ImageBuffer::from_raw(
-                target_width,
-                target_height,
-                resized.as_raw().as_slice(),
-            )
-            .context("resized capture returned an invalid RGBA frame")?
+            ImageBuffer::from_raw(target_width, target_height, resized.as_raw())
+                .context("resized capture returned an invalid RGBA frame")?
         };
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
@@ -1718,11 +1712,21 @@ impl CaptureEncoder {
                         for pixel in rgba.chunks_exact_mut(4) {
                             pixel.swap(0, 2);
                         }
-                        if let Some(debug_image) = RgbaFrame::from_raw(width, height, &rgba) {
+                        if let Some(debug_image) = xcap::image::ImageBuffer::<
+                            xcap::image::Rgba<u8>,
+                            _,
+                        >::from_raw(
+                            width, height, rgba.as_slice()
+                        ) {
                             let _ = debug_image.save(&p);
                         }
-                    } else {
-                        let _ = image.save(&p);
+                    } else if let Some(debug_image) = xcap::image::ImageBuffer::<
+                        xcap::image::Rgba<u8>,
+                        _,
+                    >::from_raw(
+                        width, height, image.as_raw()
+                    ) {
+                        let _ = debug_image.save(&p);
                     }
                 }
             }
@@ -2011,10 +2015,7 @@ impl EncoderBackend {
     #[cfg(test)]
     fn encode(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {
         self.encode_format(image, PixelFormat::Rgba)
     }
@@ -2022,10 +2023,7 @@ impl EncoderBackend {
     #[cfg(test)]
     fn encode_format(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
         format: PixelFormat,
     ) -> Result<EncodedFrame> {
         self.encode_format_with_constant_mb(image, format, None)
@@ -2033,19 +2031,12 @@ impl EncoderBackend {
 
     fn encode_format_with_constant_mb(
         &mut self,
-        image: &xcap::image::ImageBuffer<
-            xcap::image::Rgba<u8>,
-            impl std::ops::Deref<Target = [u8]>,
-        >,
+        image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
         format: PixelFormat,
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
-        let view = xcap::image::ImageBuffer::from_raw(
-            image.width(),
-            image.height(),
-            image.as_raw().as_ref(),
-        )
-        .context("invalid RGBA frame")?;
+        let view = ImageBuffer::from_raw(image.width(), image.height(), image.as_raw())
+            .context("invalid RGBA frame")?;
         let image = &view;
         if self.dimensions != image.dimensions()
             && let Some(active) = &mut self.active
@@ -2151,8 +2142,11 @@ mod software_selection_tests {
             EncoderBackend::software_selected(false, 4_000, 60, LatencyMode::Balanced, (0, 0))
                 .unwrap();
         assert_eq!(backend.name(), "OpenH264");
-        let image =
-            xcap::image::RgbaImage::from_pixel(64, 64, xcap::image::Rgba([64, 128, 192, 255]));
+        let image = crate::display::RgbaImage::from_pixel(
+            64,
+            64,
+            crate::display::Rgba([64, 128, 192, 255]),
+        );
         assert!(
             !backend
                 .encode_format(&image, PixelFormat::Rgba)
@@ -2363,10 +2357,8 @@ fn encoder_statistics(encoder: &mut Encoder) -> Result<SEncoderStatistics> {
     Ok(statistics)
 }
 
-fn rgba_view(
-    frame: &xcap::Frame,
-) -> Result<xcap::image::ImageBuffer<xcap::image::Rgba<u8>, &[u8]>> {
-    xcap::image::ImageBuffer::from_raw(frame.width, frame.height, frame.raw.as_slice())
+fn rgba_view(frame: &Frame) -> Result<RgbaFrame<'_>> {
+    ImageBuffer::from_raw(frame.width, frame.height, frame.raw.as_slice())
         .context("display capture returned an invalid RGBA frame")
 }
 
@@ -2397,69 +2389,70 @@ fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<Started
         stats.capture_parked.store(false, Ordering::Relaxed);
     }
     #[cfg(target_os = "macos")]
-    if macos_capture::ScreenRecorder::supported() {
+    {
+        if !macos_capture::ScreenRecorder::supported() {
+            bail!("ScreenCaptureKit display capture is unavailable on this macOS version");
+        }
         let latest_frame = Arc::new(LatestFrame {
-            stats: stats.clone(),
+            stats,
             ..Default::default()
         });
-        match macos_capture::ScreenRecorder::start(monitor.id()?, &latest_frame) {
-            Ok(recorder) => {
-                tracing::debug!("using ScreenCaptureKit for display capture");
-                return Ok((
-                    Some(CaptureRecorder::ScreenCaptureKit(recorder)),
-                    latest_frame,
-                    None,
-                ));
-            }
-            Err(error) => {
-                tracing::warn!(%error, "ScreenCaptureKit unavailable; retaining continuous capture")
-            }
+        let recorder = macos_capture::ScreenRecorder::start(monitor.id()?, &latest_frame)
+            .context("ScreenCaptureKit display capture failed")?;
+        tracing::debug!("using ScreenCaptureKit for display capture");
+        Ok((
+            Some(CaptureRecorder::ScreenCaptureKit(recorder)),
+            latest_frame,
+            None,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (recorder, native_frames) = monitor
+            .video_recorder()
+            .context("continuous display capture is unavailable")?;
+        let latest_frame = Arc::new(LatestFrame {
+            stats,
+            ..Default::default()
+        });
+        let forwarding_slot = Arc::downgrade(&latest_frame);
+        let forwarder = std::thread::Builder::new()
+            .name("nanoctl-capture".to_owned())
+            .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = register_mmcss();
+                while let Some(latest_frame) = forwarding_slot.upgrade() {
+                    if latest_frame.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let frame = match native_frames.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) => frame,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    // Replacement, rather than append, makes this queue exactly one frame deep.
+                    if !latest_frame.replace(frame.into()) {
+                        break;
+                    }
+                }
+                if let Some(latest_frame) = forwarding_slot.upgrade() {
+                    latest_frame.finished.store(true, Ordering::Release);
+                    latest_frame.ready.notify_one();
+                }
+            })
+            .context("capture forwarding thread could not start")?;
+        if let Err(error) = recorder.start() {
+            latest_frame.stopped.store(true, Ordering::Release);
+            let _ = recorder.stop();
+            let _ = forwarder.join();
+            return Err(error).context("continuous display capture could not start");
         }
+        Ok((
+            Some(CaptureRecorder::Xcap(recorder)),
+            latest_frame,
+            Some(forwarder),
+        ))
     }
-    let (recorder, native_frames) = monitor
-        .video_recorder()
-        .context("continuous display capture is unavailable")?;
-    let latest_frame = Arc::new(LatestFrame {
-        stats,
-        ..Default::default()
-    });
-    let forwarding_slot = Arc::downgrade(&latest_frame);
-    let forwarder = std::thread::Builder::new()
-        .name("nanoctl-capture".to_owned())
-        .spawn(move || {
-            #[cfg(windows)]
-            let _mmcss = register_mmcss();
-            while let Some(latest_frame) = forwarding_slot.upgrade() {
-                if latest_frame.stopped.load(Ordering::Acquire) {
-                    break;
-                }
-                let frame = match native_frames.recv_timeout(Duration::from_millis(100)) {
-                    Ok(frame) => frame,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                // Replacement, rather than append, makes this queue exactly one frame deep.
-                if !latest_frame.replace(frame) {
-                    break;
-                }
-            }
-            if let Some(latest_frame) = forwarding_slot.upgrade() {
-                latest_frame.finished.store(true, Ordering::Release);
-                latest_frame.ready.notify_one();
-            }
-        })
-        .context("capture forwarding thread could not start")?;
-    if let Err(error) = recorder.start() {
-        latest_frame.stopped.store(true, Ordering::Release);
-        let _ = recorder.stop();
-        let _ = forwarder.join();
-        return Err(error).context("continuous display capture could not start");
-    }
-    Ok((
-        Some(CaptureRecorder::Xcap(recorder)),
-        latest_frame,
-        Some(forwarder),
-    ))
 }
 
 // Slice-parallel OpenH264: encode latency dominates the software path, and
@@ -4254,8 +4247,8 @@ mod tests {
             (6_272, 6_272)
         );
     }
+    use crate::display::{Frame, ImageBuffer, Rgba, RgbaImage};
     use std::time::{Duration, Instant};
-    use xcap::image::{Rgba, RgbaImage};
 
     #[test]
     fn send_rate_window_counts_successful_payloads_and_expires_idle_bytes() {
@@ -4344,7 +4337,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(queue.replace(xcap::Frame::new(1, 1, vec![1, 0, 0, 255])));
+        assert!(queue.replace(Frame::new(1, 1, vec![1, 0, 0, 255])));
         assert!(
             queue
                 .take_until_stopped(Duration::ZERO, &stopped)
@@ -4381,14 +4374,14 @@ mod tests {
     #[test]
     fn software_quality_floor_still_honors_a_congestion_bitrate_cut() {
         let mut encoder = SoftwareEncoder::new(4_000, 60, LatencyMode::Balanced, false).unwrap();
-        let mut image = xcap::image::RgbaImage::new(128, 64);
+        let mut image = RgbaImage::new(128, 64);
         let mut seed = 1_u32;
         let mut before_bytes = 0;
         let mut after_bytes = 0;
         for frame in 0..40 {
             for pixel in image.pixels_mut() {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *pixel = xcap::image::Rgba([
+                *pixel = Rgba([
                     (seed >> 24) as u8,
                     (seed >> 16) as u8,
                     (seed >> 8) as u8,
@@ -4398,12 +4391,8 @@ mod tests {
             if frame == 10 {
                 encoder.set_bitrate(250).unwrap();
             }
-            let view = super::RgbaFrame::from_raw(
-                image.width(),
-                image.height(),
-                image.as_raw().as_slice(),
-            )
-            .unwrap();
+            let view =
+                super::RgbaFrame::from_raw(image.width(), image.height(), image.as_raw()).unwrap();
             let encoded = encoder.encode(&view).unwrap();
             if frame < 10 {
                 before_bytes += encoded.bytes.len();
@@ -4421,9 +4410,8 @@ mod tests {
 
     #[test]
     fn software_bitrate_changes_at_runtime_without_forcing_an_idr() {
-        let pixels =
-            xcap::image::RgbaImage::from_pixel(64, 64, xcap::image::Rgba([32, 96, 160, 255]));
-        let image = xcap::image::ImageBuffer::from_raw(64, 64, pixels.as_raw().as_slice()).unwrap();
+        let pixels = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
+        let image = ImageBuffer::from_raw(64, 64, pixels.as_raw()).unwrap();
         let mut encoder = SoftwareEncoder::new(1_000, 30, LatencyMode::Quality, false).unwrap();
         encoder.set_bitrate(1_100).unwrap();
         let first = encoder.encode(&image).unwrap();
@@ -4456,16 +4444,14 @@ mod tests {
 
     #[test]
     fn captured_rgba_view_borrows_pixels_and_validates_layout() {
-        let frame = xcap::Frame::new(2, 2, vec![128; 16]);
+        let frame = Frame::new(2, 2, vec![128; 16]);
         let view = super::rgba_view(&frame).unwrap();
         assert_eq!(view.as_raw().as_ptr(), frame.raw.as_ptr());
         assert_eq!(view.dimensions(), (2, 2));
         assert_eq!(view.get_pixel(1, 1).0, [128; 4]);
-        assert!(super::rgba_view(&xcap::Frame::new(2, 2, vec![0; 15])).is_err());
+        assert!(super::rgba_view(&Frame::new(2, 2, vec![0; 15])).is_err());
         assert_eq!(
-            super::rgba_view(&xcap::Frame::new(0, 0, vec![]))
-                .unwrap()
-                .len(),
+            super::rgba_view(&Frame::new(0, 0, vec![])).unwrap().len(),
             0
         );
     }
@@ -4474,7 +4460,7 @@ mod tests {
     fn captured_frame_comparison_checks_pixels_and_dimensions_not_timestamps() {
         let now = Instant::now();
         let previous = super::CapturedFrame {
-            frame: xcap::Frame::new(2, 2, vec![0; 16]),
+            frame: Frame::new(2, 2, vec![0; 16]),
             format: PixelFormat::Rgba,
             captured_at: now,
             backend_changed: None,
@@ -4698,7 +4684,7 @@ mod tests {
             resizer: super::resize::RgbaResizer::default(),
         };
         let mut captured = super::CapturedFrame {
-            frame: xcap::Frame::new(64, 64, vec![128; 64 * 64 * 4]),
+            frame: Frame::new(64, 64, vec![128; 64 * 64 * 4]),
             format: PixelFormat::Rgba,
             captured_at: Instant::now() - Duration::from_secs(10),
             backend_changed: None,
@@ -4776,14 +4762,14 @@ mod tests {
             bottom: 2,
         };
         assert!(latest.replace_hint(
-            xcap::Frame::new(2, 2, vec![0; 16]),
+            Frame::new(2, 2, vec![0; 16]),
             PixelFormat::Rgba,
             Some(true),
             0,
             Some(vec![first]),
         ));
         assert!(latest.replace_hint(
-            xcap::Frame::new(2, 2, vec![1; 16]),
+            Frame::new(2, 2, vec![1; 16]),
             PixelFormat::Rgba,
             Some(true),
             0,
@@ -5009,8 +4995,8 @@ mod tests {
     #[test]
     fn capture_queue_replaces_obsolete_frames() {
         let queue = LatestFrame::default();
-        assert!(queue.replace(xcap::Frame::new(1, 1, vec![1, 0, 0, 255])));
-        assert!(queue.replace(xcap::Frame::new(1, 1, vec![2, 0, 0, 255])));
+        assert!(queue.replace(Frame::new(1, 1, vec![1, 0, 0, 255])));
+        assert!(queue.replace(Frame::new(1, 1, vec![2, 0, 0, 255])));
         let (frame, fresh) = queue.take(Duration::from_millis(1)).unwrap();
         assert_eq!(frame.frame.raw[0], 2);
         assert!(fresh);
@@ -5844,9 +5830,12 @@ mod tests {
     #[test]
     fn software_encoder_keeps_working_after_cabac_reinitialization_fails() {
         let mut encoder = SoftwareEncoder::new(1_000, 60, LatencyMode::Balanced, true).unwrap();
-        let image =
-            xcap::image::RgbaImage::from_pixel(64, 64, xcap::image::Rgba([64, 128, 192, 255]));
-        let view = super::RgbaFrame::from_raw(64, 64, image.as_raw().as_slice()).unwrap();
+        let image = crate::display::RgbaImage::from_pixel(
+            64,
+            64,
+            crate::display::Rgba([64, 128, 192, 255]),
+        );
+        let view = super::RgbaFrame::from_raw(64, 64, image.as_raw()).unwrap();
         encoder.encode(&view).unwrap();
         let mut params = openh264_sys2::SEncParamExt::default();
         // SAFETY: GetOption synchronously writes the matching initialized parameter structure.
@@ -5883,11 +5872,11 @@ mod tests {
     fn software_encoder_promotes_cabac_after_a_sparse_low_cost_window() {
         let mut encoder = SoftwareEncoder::new(4_000, 60, LatencyMode::Balanced, true).unwrap();
         encoder.cabac_encode_time_override_ns = Some(1_000_000);
-        let mut image = xcap::image::RgbaImage::new(256, 128);
+        let mut image = RgbaImage::new(256, 128);
         let mut seed = 1_u32;
         for pixel in image.pixels_mut() {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *pixel = xcap::image::Rgba([
+            *pixel = Rgba([
                 (seed >> 24) as u8,
                 (seed >> 16) as u8,
                 (seed >> 8) as u8,
@@ -5900,20 +5889,12 @@ mod tests {
                 // remaining far below the sparse-content bit-density threshold.
                 for y in 0..16 {
                     for x in 0..16 {
-                        image.put_pixel(
-                            x,
-                            y,
-                            xcap::image::Rgba([frame_index as u8, x as u8, y as u8, 255]),
-                        );
+                        image.put_pixel(x, y, Rgba([frame_index as u8, x as u8, y as u8, 255]));
                     }
                 }
             }
-            let view = super::RgbaFrame::from_raw(
-                image.width(),
-                image.height(),
-                image.as_raw().as_slice(),
-            )
-            .unwrap();
+            let view =
+                super::RgbaFrame::from_raw(image.width(), image.height(), image.as_raw()).unwrap();
             encoder.encode(&view).unwrap();
         }
         let mut params = openh264_sys2::SEncParamExt::default();

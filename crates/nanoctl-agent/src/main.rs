@@ -9,6 +9,8 @@ mod codec;
 mod config;
 mod diagnostics;
 #[cfg(feature = "media")]
+mod display;
+#[cfg(feature = "media")]
 mod gamepad;
 #[cfg(feature = "media")]
 #[allow(dead_code)]
@@ -21,14 +23,14 @@ mod linux_encoder;
 mod macos_encoder;
 #[cfg(feature = "media")]
 mod media;
-#[cfg(any(
-    all(feature = "media", any(target_os = "linux", target_os = "windows")),
-    test
+#[cfg(all(
+    feature = "media",
+    any(target_os = "linux", target_os = "windows", test)
 ))]
 mod nv12;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod nvenc_encoder;
-#[cfg(any(feature = "media", test))]
+#[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
 mod server;
@@ -56,7 +58,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{ColorChoice, Parser, Subcommand};
 use tracing_subscriber::{
-    EnvFilter, Layer,
+    Layer,
     filter::{LevelFilter, Targets},
     layer::SubscriberExt,
     util::SubscriberInitExt,
@@ -212,7 +214,9 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
         .then(diagnostics::layer)
         .flatten();
     let registry = tracing_subscriber::registry().with(diagnostics);
-    let env_filter = EnvFilter::try_from_default_env().ok();
+    let env_filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok());
     if log_file.is_none()
         && env_filter.is_none()
         && matches!(command, Command::Run { verbose: false, .. })
@@ -221,7 +225,8 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
         return Ok(());
     }
     let filter = env_filter.unwrap_or_else(|| {
-        EnvFilter::new(
+        Targets::new().with_target(
+            "nanoctl",
             if matches!(
                 command,
                 Command::Run {
@@ -229,9 +234,9 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
                     ..
                 }
             ) {
-                "nanoctl=debug"
+                LevelFilter::DEBUG
             } else {
-                "nanoctl=info"
+                LevelFilter::INFO
             },
         )
     });

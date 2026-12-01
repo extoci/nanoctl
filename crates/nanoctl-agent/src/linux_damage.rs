@@ -3,8 +3,8 @@ use std::sync::{Arc, atomic::Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::display::{Frame, Monitor, RgbaImage};
 use anyhow::{Context, Result, bail};
-use xcap::Monitor;
 use xcb::{Xid, damage, randr, x, xfixes};
 
 use super::{LatestFrame, PipelineStats};
@@ -127,7 +127,7 @@ impl DamageWatch {
         })
     }
 
-    fn capture(&self, monitor_id: u32) -> Result<xcap::image::RgbaImage> {
+    fn capture(&self, monitor_id: u32) -> Result<RgbaImage> {
         let monitors = self
             .connection
             .wait_for_reply(self.connection.send_request(&randr::GetMonitors {
@@ -158,7 +158,7 @@ impl DamageWatch {
         let height = u32::from(region.height());
         let mut pixels = reply.data().to_vec();
         bgra_to_rgba(&mut pixels, width, height)?;
-        xcap::image::RgbaImage::from_raw(width, height, pixels).context("Invalid X11 image")
+        RgbaImage::from_raw(width, height, pixels).context("Invalid X11 image")
     }
 
     fn drain(&self) -> Result<Option<Instant>> {
@@ -264,10 +264,10 @@ pub(super) fn start(
                         Err(error) => {
                             tracing::debug!(%error, "Persistent X11 capture unavailable; retaining xcap capture");
                             events.fast_capture = false;
-                            monitor.capture_image().map_err(anyhow::Error::from)
+                            monitor.inner().capture_image().map(|img| RgbaImage::from_raw(img.width(), img.height(), img.into_raw()).unwrap()).map_err(anyhow::Error::from)
                         }
                     }
-                } else { monitor.capture_image().map_err(anyhow::Error::from) };
+                } else { monitor.inner().capture_image().map(|img| RgbaImage::from_raw(img.width(), img.height(), img.into_raw()).unwrap()).map_err(anyhow::Error::from) };
                 match image {
                     Ok(image) => {
                         super::trace::capture(&image, damage_at, trace_started, super::trace::now());
@@ -282,7 +282,7 @@ pub(super) fn start(
                         if let Some(started) = resumed {
                             stats.damage_started.lock().unwrap().get_or_insert(started);
                         }
-                        if !latest.replace(xcap::Frame::new(image.width(), image.height(), image.into_raw())) { break; }
+                        if !latest.replace(Frame::new(image.width(), image.height(), image.into_raw())) { break; }
                     }
                     Err(error) => {
                         tracing::debug!(%error, "X11 capture failed");

@@ -176,7 +176,7 @@ fn dirty_rects(sample: &CMSampleBuffer, width: u32, height: u32) -> Option<Vec<D
     Some(rects)
 }
 
-fn copy_frame(sample: &CMSampleBuffer) -> Option<(xcap::Frame, Option<Vec<DirtyRect>>)> {
+fn copy_frame(sample: &CMSampleBuffer) -> Option<(crate::display::Frame, Option<Vec<DirtyRect>>)> {
     if !matches!(
         frame_status(sample)?,
         SCFrameStatus::Complete | SCFrameStatus::Started
@@ -228,7 +228,7 @@ unsafe fn copy_bgra(
     stride: usize,
     base: *const u8,
     size: usize,
-) -> Option<xcap::Frame> {
+) -> Option<crate::display::Frame> {
     let row_bytes = (width as usize).checked_mul(4)?;
     let height_usize = height as usize;
     if row_bytes == 0 || height_usize == 0 || stride < row_bytes {
@@ -250,7 +250,7 @@ unsafe fn copy_bgra(
             });
         }
     }
-    Some(xcap::Frame::new(width, height, raw))
+    Some(crate::display::Frame::new(width, height, raw))
 }
 
 pub(super) struct ScreenRecorder {
@@ -419,7 +419,12 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 mod tests {
     use super::{CGRect, copy_bgra};
 
-    fn convert(width: u32, height: u32, stride: usize, pixels: &[u8]) -> Option<xcap::Frame> {
+    fn convert(
+        width: u32,
+        height: u32,
+        stride: usize,
+        pixels: &[u8],
+    ) -> Option<crate::display::Frame> {
         unsafe { copy_bgra(width, height, stride, pixels.as_ptr(), pixels.len()) }
     }
 

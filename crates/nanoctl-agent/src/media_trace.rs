@@ -92,7 +92,7 @@ fn marker_row(row: &[u8]) -> Option<u16> {
     None
 }
 
-pub fn capture(frame: &xcap::image::RgbaImage, damage: f64, start: f64, end: f64) {
+pub fn capture(frame: &crate::display::RgbaImage, damage: f64, start: f64, end: f64) {
     if enabled()
         && let Some(sequence) = marker(
             frame.width() as usize,
@@ -121,7 +121,7 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
-pub fn encoded(frame: &xcap::Frame, bytes: &[u8], start: f64, end: f64) {
+pub fn encoded(frame: &crate::display::Frame, bytes: &[u8], start: f64, end: f64) {
     if !enabled() || bytes.is_empty() {
         return;
     }

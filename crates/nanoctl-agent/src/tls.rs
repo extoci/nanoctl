@@ -10,7 +10,6 @@ use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 use crate::{
     config::{AgentConfig, TailnetConfig, TlsMode},
@@ -108,23 +107,187 @@ fn private(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
+struct ParsedLeafCert {
+    not_before: i64,
+    not_after: i64,
+    dns_names: Vec<String>,
+}
+
+/// Minimal DER TLV reader for extracting validity timestamps and SAN DNS names
+/// from a leaf X.509 certificate without pulling in an external ASN.1 crate tree.
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input
+        .split_first()
+        .context("invalid TLS certificate: truncated tag")?;
+    let (&len_byte, rest) = rest
+        .split_first()
+        .context("invalid TLS certificate: truncated length")?;
+    let (len, rest) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), rest)
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > std::mem::size_of::<usize>() || rest.len() < count {
+            bail!("invalid TLS certificate: unsupported DER length");
+        }
+        let mut len = 0usize;
+        for &b in &rest[..count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, &rest[count..])
+    };
+    if rest.len() < len {
+        bail!("invalid TLS certificate: truncated value");
+    }
+    Ok((tag, &rest[..len], &rest[len..]))
+}
+
+fn parse_two_digits(bytes: &[u8]) -> Result<i64> {
+    if bytes.len() != 2 || !bytes[0].is_ascii_digit() || !bytes[1].is_ascii_digit() {
+        bail!("invalid TLS certificate: malformed timestamp");
+    }
+    Ok(i64::from(bytes[0] - b'0') * 10 + i64::from(bytes[1] - b'0'))
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_x509_time(tag: u8, bytes: &[u8]) -> Result<i64> {
+    let (year, rest) = match tag {
+        0x17 if bytes.len() == 13 && bytes[12] == b'Z' => {
+            let yy = parse_two_digits(&bytes[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &bytes[2..12])
+        }
+        0x18 if bytes.len() == 15 && bytes[14] == b'Z' => {
+            let hi = parse_two_digits(&bytes[0..2])?;
+            let lo = parse_two_digits(&bytes[2..4])?;
+            (hi * 100 + lo, &bytes[4..14])
+        }
+        _ => bail!("invalid TLS certificate: unsupported time encoding"),
+    };
+    let month = parse_two_digits(&rest[0..2])?;
+    let day = parse_two_digits(&rest[2..4])?;
+    let hour = parse_two_digits(&rest[4..6])?;
+    let min = parse_two_digits(&rest[6..8])?;
+    let sec = parse_two_digits(&rest[8..10])?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        bail!("invalid TLS certificate: out-of-range timestamp");
+    }
+    Ok(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn parse_leaf_cert(der: &[u8]) -> Result<ParsedLeafCert> {
+    const SAN_OID: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17
+
+    let (cert_tag, cert_body, _) = read_der_tlv(der)?;
+    if cert_tag != 0x30 {
+        bail!("invalid TLS certificate");
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        bail!("invalid TLS certificate");
+    }
+    // Optional explicit [0] version
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature, issuer
+    for _ in 0..3 {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // validity: SEQUENCE { notBefore, notAfter }
+    let (val_tag, val_body, mut rest) = read_der_tlv(tbs)?;
+    if val_tag != 0x30 {
+        bail!("invalid TLS certificate: missing validity");
+    }
+    let (nb_tag, nb_val, val_rest) = read_der_tlv(val_body)?;
+    let (na_tag, na_val, _) = read_der_tlv(val_rest)?;
+    let not_before = parse_x509_time(nb_tag, nb_val)?;
+    let not_after = parse_x509_time(na_tag, na_val)?;
+
+    // subject, subjectPublicKeyInfo
+    for _ in 0..2 {
+        let (_, _, next) = read_der_tlv(rest)?;
+        rest = next;
+    }
+    // Skip optional issuerUniqueID [1] and subjectUniqueID [2]; look for extensions [3] (0xa3)
+    let mut dns_names = Vec::new();
+    while !rest.is_empty() {
+        let (tag, body, next) = read_der_tlv(rest)?;
+        rest = next;
+        if tag != 0xa3 {
+            continue;
+        }
+        let (exts_tag, mut exts, _) = read_der_tlv(body)?;
+        if exts_tag != 0x30 {
+            bail!("invalid TLS certificate: malformed extensions");
+        }
+        while !exts.is_empty() {
+            let (ext_tag, ext_body, exts_next) = read_der_tlv(exts)?;
+            exts = exts_next;
+            if ext_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, mut ext_rest) = read_der_tlv(ext_body)?;
+            if oid_tag != 0x06 || oid_val != SAN_OID {
+                continue;
+            }
+            // Optional critical BOOLEAN
+            if ext_rest.first() == Some(&0x01) {
+                let (_, _, after_bool) = read_der_tlv(ext_rest)?;
+                ext_rest = after_bool;
+            }
+            let (oct_tag, oct_val, _) = read_der_tlv(ext_rest)?;
+            if oct_tag != 0x04 {
+                bail!("invalid TLS certificate: malformed SAN extension");
+            }
+            let (san_tag, mut san_body, _) = read_der_tlv(oct_val)?;
+            if san_tag != 0x30 {
+                bail!("invalid TLS certificate: malformed SAN sequence");
+            }
+            while !san_body.is_empty() {
+                let (name_tag, name_val, san_next) = read_der_tlv(san_body)?;
+                san_body = san_next;
+                // GeneralName::dNSName is [2] IMPLICIT IA5String (tag 0x82)
+                if name_tag == 0x82
+                    && let Ok(name) = std::str::from_utf8(name_val)
+                {
+                    dns_names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(ParsedLeafCert {
+        not_before,
+        not_after,
+        dns_names,
+    })
+}
+
 fn load(cert: &Path, key: &Path, dns: &str) -> Result<(Arc<ServerConfig>, i64)> {
     private(cert, false)?;
     private(key, false)?;
     let chain = CertificateDer::pem_file_iter(cert)?.collect::<std::result::Result<Vec<_>, _>>()?;
     let leaf = chain.first().context("empty TLS certificate chain")?;
-    let (_, parsed) = parse_x509_certificate(leaf.as_ref())
-        .map_err(|_| anyhow::anyhow!("invalid TLS certificate"))?;
-    let matches_name = parsed.subject_alternative_name()?.is_some_and(|san| {
-        san.value
-            .general_names
-            .iter()
-            .any(|name| matches!(name, GeneralName::DNSName(name) if *name == dns))
-    });
-    if !matches_name || parsed.validity().not_before.timestamp() > now() {
+    let parsed = parse_leaf_cert(leaf.as_ref())?;
+    let matches_name = parsed.dns_names.iter().any(|name| name == dns);
+    if !matches_name || parsed.not_before > now() {
         bail!("TLS certificate is not valid for this MagicDNS name");
     }
-    let expiry = parsed.validity().not_after.timestamp();
+    let expiry = parsed.not_after;
     if expiry <= now() {
         bail!("TLS certificate has expired");
     }

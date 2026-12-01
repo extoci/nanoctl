@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, atomic::Orderin
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::display::{Frame, Monitor};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -26,7 +27,6 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::Interface;
-use xcap::{Frame, Monitor};
 
 use super::{DirtyRect, LatestFrame, PipelineStats};
 

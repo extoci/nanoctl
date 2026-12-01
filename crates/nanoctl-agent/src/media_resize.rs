@@ -1,9 +1,9 @@
+use crate::display::RgbaImage;
 use anyhow::{Context, Result, ensure};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
-use xcap::image::RgbaImage;
 
 #[derive(Default)]
 pub(super) struct RgbaResizer {
@@ -47,7 +47,8 @@ impl RgbaResizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcap::image::{Rgba, imageops};
+    use crate::display::Rgba;
+    use xcap::image::imageops;
 
     #[test]
     fn triangle_matches_reference_across_dimensions_and_reuses_scratch() {
@@ -56,7 +57,14 @@ mod tests {
         });
         let mut resizer = RgbaResizer::default();
         for (width, height) in [(48, 36), (80, 60), (32, 24), (96, 72), (2, 2)] {
-            let expected = imageops::resize(&source, width, height, imageops::FilterType::Triangle);
+            let ref_source = xcap::image::RgbaImage::from_raw(
+                source.width(),
+                source.height(),
+                source.as_raw().to_vec(),
+            )
+            .unwrap();
+            let expected =
+                imageops::resize(&ref_source, width, height, imageops::FilterType::Triangle);
             let actual = resizer
                 .resize(source.as_raw(), 80, 60, width, height)
                 .unwrap();
