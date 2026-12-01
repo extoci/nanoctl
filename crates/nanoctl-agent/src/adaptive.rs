@@ -106,6 +106,13 @@ impl ViewerLimits {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CongestionCut {
+    at: Instant,
+    response_time: Duration,
+    rate_before: f64,
+}
+
 pub struct RateController {
     ceiling: u32,
     max_fps: u16,
@@ -115,7 +122,7 @@ pub struct RateController {
     last_sample: Option<Instant>,
     rtts: VecDeque<(Instant, Duration)>,
     last_delay: Option<(Instant, DelaySignal)>,
-    last_delay_cut: Option<Instant>,
+    last_congestion_cut: Option<CongestionCut>,
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
@@ -151,7 +158,7 @@ impl RateController {
             last_sample: None,
             rtts: VecDeque::new(),
             last_delay: None,
-            last_delay_cut: None,
+            last_congestion_cut: None,
             hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
@@ -506,29 +513,20 @@ impl RateController {
         let previous_rate = self.rate;
         let delay = self.delay_signal(sample);
         let delay_congested = delay.congested;
+        let response_time = sample
+            .rtt
+            .unwrap_or_default()
+            .clamp(Duration::from_millis(300), Duration::from_secs(10));
+        let pending_cut = self
+            .last_congestion_cut
+            .filter(|cut| sample.at.duration_since(cut.at) < cut.response_time);
         let delay_cut = delay_congested
             && !self.app_limited
             && !delay.draining
-            && self
-                .hold_delay_cut_until
-                .is_none_or(|until| sample.at >= until)
-            && delay.rtt.is_some_and(|rtt| {
-                self.last_delay_cut.is_none_or(|last| {
-                    sample.at.duration_since(last)
-                        >= rtt.clamp(Duration::from_millis(300), Duration::from_secs(1))
-                })
-            });
-        if delay_cut {
-            self.last_delay_cut = Some(sample.at);
-            if delay.excess > SEVERE_QUEUE_EXCESS {
-                // A report received before another round trip may still
-                // describe the queue from before this cut. Allow one report
-                // interval on top of the RTT for both old and new viewers.
-                let response_time = delay.rtt.unwrap_or_default().min(Duration::from_secs(10));
-                self.hold_delay_cut_until =
-                    Some(sample.at + response_time + Duration::from_secs(1));
-            }
-        }
+            && (pending_cut.is_some()
+                || self
+                    .hold_delay_cut_until
+                    .is_none_or(|until| sample.at >= until));
         // Prefer measured RTT before declaring the link clean for fast probes.
         // Viewers may briefly omit RTT; still allow non-empty lossless reports
         // to advance clean recovery with the conservative no-RTT probe gain so
@@ -554,12 +552,46 @@ impl RateController {
             self.last_congestion = None;
             self.congestion_rate = None;
         }
-        if loss_cut || delay_cut {
-            self.last_congestion = Some(sample.at);
-            self.congestion_rate = Some(self.rate);
-        }
-        if loss_cut {
-            self.rate *= (0.82 - 0.35 * loss).clamp(0.55, 0.85);
+        let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
+        let delay_factor = delay_cut.then(|| {
+            if delay.excess >= Duration::from_secs(1) {
+                0.55
+            } else if delay.excess >= Duration::from_millis(500) {
+                0.65
+            } else if delay.excess > SEVERE_QUEUE_EXCESS {
+                0.75
+            } else {
+                0.85
+            }
+        });
+        if let Some(factor) = match (loss_factor, delay_factor) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        } {
+            // All reports inside one response window describe the same
+            // in-flight traffic. Apply a stricter signal to the pre-cut rate,
+            // not to the result of an earlier cut. Keep the original timestamp
+            // so repeated reports cannot postpone a sustained-congestion cut.
+            let mut cut = pending_cut.unwrap_or(CongestionCut {
+                at: sample.at,
+                response_time,
+                rate_before: self.rate,
+            });
+            cut.response_time = cut.response_time.max(response_time);
+            self.rate = self.rate.min(cut.rate_before * factor);
+            self.last_congestion_cut = Some(cut);
+            if self.rate < previous_rate {
+                self.last_congestion = Some(sample.at);
+                self.congestion_rate = Some(cut.rate_before);
+                if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
+                    // Allow one report interval on top of the measured RTT
+                    // before repeating a cut for a deep standing queue.
+                    self.hold_delay_cut_until =
+                        Some(sample.at + response_time + Duration::from_secs(1));
+                }
+            }
         } else if !empty_video_window && loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
@@ -598,18 +630,6 @@ impl RateController {
                     self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed.min(2.0));
                 }
             }
-        }
-        if delay_cut {
-            let factor = if delay.excess >= Duration::from_secs(1) {
-                0.55
-            } else if delay.excess >= Duration::from_millis(500) {
-                0.65
-            } else if delay.excess > SEVERE_QUEUE_EXCESS {
-                0.75
-            } else {
-                0.85
-            };
-            self.rate *= factor;
         }
         // Never probe far above a target the encoder is not approaching once
         // full resolution and frame rate have been restored. Below that floor,
@@ -1355,7 +1375,7 @@ mod tests {
             controller.observe(input);
         }
         assert!(controller.decision().bitrate_kbps >= 2_000);
-        assert!(controller.last_delay_cut.is_none());
+        assert!(controller.last_congestion_cut.is_none());
     }
 
     #[test]
@@ -1419,7 +1439,7 @@ mod tests {
             let (_, delay) = controller.last_delay.unwrap();
             assert_eq!(delay.rising, (3..=4).contains(&second));
             assert_eq!(
-                controller.last_delay_cut,
+                controller.last_congestion_cut.map(|cut| cut.at),
                 match second {
                     0..=2 => None,
                     3..=4 => Some(at),
@@ -1459,7 +1479,7 @@ mod tests {
             controller.decision()
         );
         assert_eq!(controller.decision().fps, 60);
-        assert!(controller.last_delay_cut.is_none());
+        assert!(controller.last_congestion_cut.is_none());
     }
 
     #[test]
@@ -1479,10 +1499,10 @@ mod tests {
             let (_, delay) = controller.last_delay.unwrap();
             if second == 1 {
                 assert!(!delay.congested);
-                assert!(controller.last_delay_cut.is_none());
+                assert!(controller.last_congestion_cut.is_none());
             } else if (4..=30).contains(&second) {
                 assert!(delay.congested);
-                assert!(controller.last_delay_cut.is_some());
+                assert!(controller.last_congestion_cut.is_some());
             } else if second == 31 {
                 assert_eq!(delay.baseline, input.rtt);
                 assert!(!delay.congested);
@@ -1853,5 +1873,533 @@ mod tests {
             pacer.on_capture_frame(start + Duration::from_millis(546), true, false),
             PaceAction::Encode
         );
+    }
+
+    #[test]
+    fn simultaneous_loss_and_delay_applies_single_stricter_cut_without_compounding() {
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        // Prime steady 20 Mbps at 20 ms baseline RTT.
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        controller.update_sender(18_500.0, false, start);
+        controller.observe(LinkSample {
+            fraction_lost: 0.0,
+            rtt: Some(Duration::from_millis(20)),
+            at: start,
+            loss_evidence: 30,
+        });
+
+        // Advance past the 1.5s RTT filter window so `filtered` sees the full 600 ms
+        // queue excess (`delay_factor = 0.65`) alongside severe loss (`loss_factor = 0.778`).
+        // Single stricter cut should give 20_000 * 0.65 = 13_000 kbps (not 10_114 kbps).
+        let t1 = start + Duration::from_secs(3);
+        let decision = controller
+            .observe(LinkSample {
+                fraction_lost: 0.12,
+                rtt: Some(Duration::from_millis(620)),
+                at: t1,
+                loss_evidence: 30,
+            })
+            .expect("congestion spike should trigger a cut");
+        assert!(
+            decision.bitrate_kbps >= 12_900 && decision.bitrate_kbps <= 13_100,
+            "expected single stricter cut near 13000 kbps, got {} kbps",
+            decision.bitrate_kbps
+        );
+
+        // An RTT-only report 150 ms later from the same in-flight queue must not
+        // stack another delay cut inside the RTT response window.
+        let t2 = t1 + Duration::from_millis(150);
+        assert!(
+            controller
+                .observe(LinkSample {
+                    fraction_lost: 0.0,
+                    rtt: Some(Duration::from_millis(620)),
+                    at: t2,
+                    loss_evidence: 0,
+                })
+                .is_none(),
+            "follow-up RTT report inside response window should not stack a second cut"
+        );
+    }
+
+    #[test]
+    fn congestion_report_order_uses_the_pre_cut_rate() {
+        for delay_first in [true, false] {
+            for loss_has_rtt in [true, false] {
+                let start = Instant::now();
+                let mut controller = RateController::new(20_000, 60);
+                controller.rate = 20_000.0;
+                controller.reported = controller.decision();
+                controller.observe(LinkSample {
+                    rtt: Some(Duration::from_millis(20)),
+                    ..sample(start, 0.0)
+                });
+                let at = start + Duration::from_secs(3);
+                let delay = LinkSample {
+                    fraction_lost: 0.0,
+                    rtt: Some(Duration::from_millis(620)),
+                    loss_evidence: 0,
+                    at,
+                };
+                let loss = LinkSample {
+                    rtt: loss_has_rtt.then_some(Duration::from_millis(20)),
+                    ..sample(at, 0.12)
+                };
+                let (first, mut second) = if delay_first {
+                    (delay, loss)
+                } else {
+                    (loss, delay)
+                };
+                controller.observe(first);
+                assert_eq!(
+                    controller.decision().bitrate_kbps,
+                    if delay_first { 13_000 } else { 15_559 }
+                );
+                second.at += Duration::from_millis(150);
+                controller.observe(second);
+                assert_eq!(
+                    controller.decision().bitrate_kbps,
+                    if !delay_first && loss_has_rtt {
+                        15_559
+                    } else {
+                        13_000
+                    },
+                    "delay_first={delay_first}, loss_has_rtt={loss_has_rtt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stronger_loss_after_delay_tightens_without_compounding() {
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        controller.observe(LinkSample {
+            rtt: Some(Duration::from_millis(20)),
+            ..sample(start, 0.0)
+        });
+        let at = start + Duration::from_secs(3);
+        controller.observe(LinkSample {
+            rtt: Some(Duration::from_millis(620)),
+            loss_evidence: 0,
+            ..sample(at, 0.0)
+        });
+        controller.observe(sample(at + Duration::from_millis(150), 1.0));
+        assert_eq!(controller.decision().bitrate_kbps, 11_000);
+        controller.observe(sample(at + Duration::from_millis(300), 0.12));
+        assert_eq!(controller.decision().bitrate_kbps, 11_000);
+    }
+
+    #[test]
+    fn sustained_congestion_cuts_again_after_each_response_window() {
+        for rtt in [None, Some(Duration::from_millis(620))] {
+            let start = Instant::now();
+            let mut controller = RateController::new(20_000, 60);
+            controller.rate = 20_000.0;
+            controller.reported = controller.decision();
+            let window_ms = if rtt.is_some() { 620 } else { 300 };
+            for window in 0..4 {
+                let at = start + Duration::from_millis(window * window_ms);
+                let input = LinkSample {
+                    rtt,
+                    ..sample(at, 0.12)
+                };
+                controller.observe(input);
+                let expected = 20_000.0 * 0.778_f64.powi(window as i32 + 1);
+                assert!((controller.rate - expected).abs() < 0.001);
+                for offset in [50, 100, 150, 200, 250] {
+                    controller.observe(LinkSample {
+                        at: at + Duration::from_millis(offset),
+                        ..input
+                    });
+                    assert!((controller.rate - expected).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_mixed_reports_cut_once_per_window() {
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        controller.observe(LinkSample {
+            rtt: Some(Duration::from_millis(20)),
+            ..sample(start, 0.0)
+        });
+        let mut expected = 20_000.0;
+        for window in 0..4 {
+            let at = start + Duration::from_secs(3) + Duration::from_millis(window * 300);
+            controller.observe(LinkSample {
+                rtt: Some(Duration::from_millis(120)),
+                loss_evidence: 0,
+                ..sample(at, 0.0)
+            });
+            assert!((controller.rate - expected * 0.85).abs() < 0.001);
+            controller.observe(sample(at + Duration::from_millis(150), 0.12));
+            expected *= 0.778;
+            assert!((controller.rate - expected).abs() < 0.001);
+            controller.observe(sample(at + Duration::from_millis(250), 0.12));
+            assert!((controller.rate - expected).abs() < 0.001);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Workload {
+        Gaming,
+        Scrolling,
+    }
+
+    impl Workload {
+        fn frame_factor(self, frame: u64) -> f64 {
+            // A nominal 2s GOP at 60fps with a 4x IDR. P-frame budgets keep
+            // the mean near target, with motion variation or fast/slow scrolling.
+            if frame.is_multiple_of(120) {
+                return 4.0;
+            }
+            let motion = match self {
+                Self::Gaming => [0.7, 1.1, 0.8, 1.3, 1.0, 1.1][frame as usize % 6],
+                Self::Scrolling => {
+                    if frame % 60 < 30 {
+                        1.6
+                    } else {
+                        0.4
+                    }
+                }
+            };
+            motion * 116.0 / 119.0
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LinkScenario {
+        WifiContention,
+        CellularContention,
+        SustainedDrop,
+    }
+
+    impl LinkScenario {
+        fn capacity_kbps(self, ms: u64) -> f64 {
+            match self {
+                Self::WifiContention if (12_000..14_000).contains(&ms) => {
+                    if ms % 200 < 100 {
+                        6_000.0
+                    } else {
+                        10_000.0
+                    }
+                }
+                Self::CellularContention if (12_000..14_000).contains(&ms) => {
+                    if ms % 100 < 40 {
+                        5_000.0
+                    } else {
+                        12_000.0
+                    }
+                }
+                Self::SustainedDrop if ms >= 12_000 => 10_000.0,
+                _ => 40_000.0,
+            }
+        }
+
+        fn base_rtt_ms(self) -> u64 {
+            match self {
+                Self::CellularContention => 60,
+                _ => 25,
+            }
+        }
+    }
+
+    enum QueueOutcome {
+        Data,
+        Frame { lost: bool },
+        Ping { sent_ms: u64 },
+    }
+
+    struct QueuedBurst {
+        kbits: f64,
+        outcome: QueueOutcome,
+    }
+
+    struct LinkMetrics {
+        scenario: LinkScenario,
+        workload: Workload,
+        trough: u32,
+        recovered: u32,
+        low: u32,
+        high: u32,
+        mean_low: f64,
+        mean_high: f64,
+        recovery_ms: Option<u64>,
+        min_fps: u16,
+        queue_p95_ms: f64,
+        total_lost: u64,
+    }
+
+    #[test]
+    fn benchmark_closed_loop_bursty_video_with_delayed_feedback() {
+        let mut results = Vec::new();
+        for scenario in [
+            LinkScenario::WifiContention,
+            LinkScenario::CellularContention,
+            LinkScenario::SustainedDrop,
+        ] {
+            for workload in [Workload::Gaming, Workload::Scrolling] {
+                results.push(closed_loop_video(scenario, workload));
+            }
+        }
+        for LinkMetrics {
+            scenario,
+            workload,
+            trough,
+            recovered,
+            low,
+            high,
+            mean_low,
+            mean_high,
+            recovery_ms,
+            min_fps,
+            queue_p95_ms,
+            total_lost,
+        } in results
+        {
+            assert!(total_lost > 0, "scenario must exercise tail drop");
+            let event_capacity = match scenario {
+                LinkScenario::WifiContention => 8_000.0,
+                LinkScenario::CellularContention => 9_200.0,
+                LinkScenario::SustainedDrop => 10_000.0,
+            };
+            assert!(
+                f64::from(trough) >= event_capacity / 3.0,
+                "bitrate below one third of event capacity: {scenario:?}/{workload:?}: {trough}"
+            );
+            assert_eq!(min_fps, 60, "congestion must preserve frame rate");
+            match scenario {
+                LinkScenario::SustainedDrop => {
+                    assert!(
+                        low >= 5_000 && high <= 12_500,
+                        "sustained bottleneck: {low}..{high}"
+                    );
+                    assert!(
+                        mean_high / mean_low <= 1.35,
+                        "large 5s mean oscillation: {mean_low}..{mean_high}"
+                    );
+                    assert!(queue_p95_ms < 150.0, "standing queue: {queue_p95_ms}ms");
+                }
+                _ => {
+                    assert!(recovered >= trough * 2, "no recovery by 30s: {recovered}");
+                    assert!(
+                        recovery_ms.is_some_and(|ms| ms <= 40_000),
+                        "ceiling not recovered by 40s"
+                    );
+                    assert!(low >= 18_000, "post-recovery oscillation: {low}..{high}");
+                    assert!(
+                        queue_p95_ms < 100.0,
+                        "post-recovery queue: {queue_p95_ms}ms"
+                    );
+                }
+            }
+        }
+    }
+
+    fn closed_loop_video(scenario: LinkScenario, workload: Workload) -> LinkMetrics {
+        // 1ms FIFO service, a fixed 400KB tail-drop buffer, and 60fps video
+        // bursts packetized at 1200 bytes. Model the UDP pacer's 1.5x target
+        // rate, four-packet burst, and 3ms timer credit. A packet that cannot
+        // fit is dropped, and any dropped packet loses its frame. Repairs are
+        // omitted, so loss is conservative. Capacity changes affect all queued
+        // packets, including those sent before the change.
+        // Match the iOS feedback cadence: 250ms pings, 500ms RTT reports,
+        // and 1s frame-loss reports. Pongs traverse the video queue and return
+        // after the base RTT. Frame outcomes reach the receiver after forward
+        // propagation; reports then cross the reverse path. The controller
+        // sees no instantaneous queue/capacity data, only delayed feedback.
+        let start = Instant::now();
+        let mut controller = RateController::new(20_000, 60);
+        controller.rate = 20_000.0;
+        controller.reported = controller.decision();
+        let mut applied = controller.decision();
+        let mut sender = VecDeque::<QueuedBurst>::new();
+        let mut tokens = 38.4_f64;
+        let mut queue = VecDeque::<QueuedBurst>::new();
+        let mut queue_kbits = 0.0_f64;
+        let mut frames = VecDeque::new();
+        let mut pongs = VecDeque::new();
+        let mut reports = VecDeque::new();
+        let mut next_frame_ms = 0.0;
+        let mut frame_index = 0;
+        let mut received = 0_u64;
+        let mut lost = 0_u64;
+        let mut total_lost = 0_u64;
+        let mut sent_kbits = 0.0;
+        let mut send_window = VecDeque::new();
+        let mut latest_rtt = None;
+        let mut trough = 20_000;
+        let mut recovered = 0;
+        let mut recovery_ms = None;
+        let mut min_fps = 60;
+        let mut steady_rates = Vec::new();
+        let mut steady_queues = Vec::new();
+        let mut peak_rtt_ms = 0;
+        let base_rtt = scenario.base_rtt_ms();
+        for ms in 0..60_000 {
+            let at = start + Duration::from_millis(ms);
+            if ms as f64 >= next_frame_ms {
+                let kbits = f64::from(applied.bitrate_kbps) / f64::from(applied.fps)
+                    * workload.frame_factor(frame_index);
+                frame_index += 1;
+                next_frame_ms += 1_000.0 / f64::from(applied.fps);
+                sender.push_back(QueuedBurst {
+                    kbits,
+                    outcome: QueueOutcome::Frame { lost: false },
+                });
+            }
+            let pacing_kbits_per_ms = f64::from(applied.bitrate_kbps) * 1.5 / 1_000.0;
+            tokens = (tokens + pacing_kbits_per_ms).min(38.4_f64.max(pacing_kbits_per_ms * 3.0));
+            while let Some(frame) = sender.front_mut() {
+                let packet = frame.kbits.min(9.6);
+                if tokens < packet {
+                    break;
+                }
+                tokens -= packet;
+                frame.kbits -= packet;
+                sent_kbits += packet;
+                let admitted = if queue_kbits + packet <= 3_200.0 {
+                    packet
+                } else {
+                    0.0
+                };
+                queue_kbits += admitted;
+                let QueueOutcome::Frame { lost } = &mut frame.outcome else {
+                    unreachable!()
+                };
+                *lost |= admitted < packet;
+                let outcome = if frame.kbits < 0.000_001 {
+                    sender.pop_front().unwrap().outcome
+                } else {
+                    QueueOutcome::Data
+                };
+                queue.push_back(QueuedBurst {
+                    kbits: admitted,
+                    outcome,
+                });
+            }
+            if ms % 250 == 0 {
+                queue.push_back(QueuedBurst {
+                    kbits: 0.0,
+                    outcome: QueueOutcome::Ping { sent_ms: ms },
+                });
+            }
+            if ms % 100 == 0 {
+                send_window.push_back(sent_kbits);
+                if send_window.len() > 20 {
+                    send_window.pop_front();
+                }
+                controller.update_sender(send_window.iter().sum::<f64>() / 2.0, false, at);
+                sent_kbits = 0.0;
+            }
+            let mut budget = scenario.capacity_kbps(ms) / 1_000.0;
+            while let Some(front) = queue.front_mut() {
+                let served = front.kbits.min(budget);
+                front.kbits -= served;
+                queue_kbits = (queue_kbits - served).max(0.0);
+                budget -= served;
+                if front.kbits > 0.000_001 {
+                    break;
+                }
+                match queue.pop_front().unwrap().outcome {
+                    QueueOutcome::Data => {}
+                    QueueOutcome::Frame { lost } => frames.push_back((ms + base_rtt / 2, lost)),
+                    QueueOutcome::Ping { sent_ms } => {
+                        pongs.push_back((ms + base_rtt, ms + base_rtt - sent_ms))
+                    }
+                }
+            }
+            while frames.front().is_some_and(|(due, _)| *due <= ms) {
+                received += 1;
+                let dropped = u64::from(frames.pop_front().unwrap().1);
+                lost += dropped;
+                total_lost += dropped;
+            }
+            while pongs.front().is_some_and(|(due, _)| *due <= ms) {
+                let (_, rtt_ms) = pongs.pop_front().unwrap();
+                latest_rtt = Some(Duration::from_millis(rtt_ms));
+                peak_rtt_ms = peak_rtt_ms.max(rtt_ms);
+            }
+            if ms > 0 && ms % 500 == 0 {
+                let (evidence, losses) = if ms % 1_000 == 0 {
+                    let counts = (received, lost);
+                    received = 0;
+                    lost = 0;
+                    counts
+                } else {
+                    (0, 0)
+                };
+                reports.push_back((ms + base_rtt.div_ceil(2), evidence, losses, latest_rtt));
+            }
+            while reports.front().is_some_and(|(due, _, _, _)| *due <= ms) {
+                let (_, evidence, losses, rtt) = reports.pop_front().unwrap();
+                if let Some(decision) = controller.observe(LinkSample {
+                    fraction_lost: if evidence > 0 {
+                        losses as f64 / evidence as f64
+                    } else {
+                        0.0
+                    },
+                    rtt,
+                    loss_evidence: evidence,
+                    at,
+                }) {
+                    applied = decision;
+                }
+            }
+            if ms >= 12_000 {
+                trough = trough.min(applied.bitrate_kbps);
+                min_fps = min_fps.min(applied.fps);
+            }
+            if ms >= 14_000 && applied.bitrate_kbps == 20_000 {
+                recovery_ms.get_or_insert(ms);
+            }
+            if ms == 29_999 {
+                recovered = applied.bitrate_kbps;
+            }
+            if ms >= 40_000 {
+                steady_queues.push(queue_kbits / scenario.capacity_kbps(ms) * 1_000.0);
+                if ms % 100 == 0 {
+                    steady_rates.push(applied.bitrate_kbps);
+                }
+            }
+        }
+        let low = *steady_rates.iter().min().unwrap();
+        let high = *steady_rates.iter().max().unwrap();
+        // The controller must probe a sustained bottleneck. Bound its
+        // instantaneous range and its 5s means rather than require zero cuts.
+        let means: Vec<f64> = steady_rates
+            .chunks_exact(50)
+            .map(|rates| rates.iter().map(|rate| f64::from(*rate)).sum::<f64>() / 50.0)
+            .collect();
+        let mean_low = means.iter().copied().fold(f64::INFINITY, f64::min);
+        let mean_high = means.iter().copied().fold(0.0, f64::max);
+        steady_queues.sort_by(f64::total_cmp);
+        let queue_p95_ms = steady_queues[steady_queues.len() * 95 / 100];
+        eprintln!(
+            "{scenario:?}/{workload:?}: trough={trough} kbps, at30s={recovered} kbps, steady={low}..{high} kbps, mean5s={mean_low:.0}..{mean_high:.0} kbps, recovered_at={recovery_ms:?}, min_fps={min_fps}, queue_p95={queue_p95_ms:.1}ms, peak_rtt={peak_rtt_ms}ms, lost_frames={total_lost}"
+        );
+        LinkMetrics {
+            scenario,
+            workload,
+            trough,
+            recovered,
+            low,
+            high,
+            mean_low,
+            mean_high,
+            recovery_ms,
+            min_fps,
+            queue_p95_ms,
+            total_lost,
+        }
     }
 }
