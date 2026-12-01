@@ -244,22 +244,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rough = clamp(rough + g * 0.035, 0.06, 0.95);
     }
 
-    // Per-pixel 5 individual Player Indicator LEDs along DualSense lower touchpad bezel (part 3)
+    // Per-pixel 5 individual Player Indicator LEDs along DualSense lower touchpad edge (part 3)
     let is_ds4 = frame.cam_pos.w > 0.5;
-    if (!is_ds4 && part_id == 3 && in.local_pos.z > 0.45 && in.local_pos.y < 0.80 && abs(in.local_pos.x) < 0.48) {
+    if (!is_ds4 && part_id == 3 && in.local_pos.z > 0.45 && in.local_pos.y < 0.80 && abs(in.local_pos.x) < 0.46) {
         let mask = u32(frame.glyph_color_leds.w + 0.5);
         var led_on: f32 = 0.0;
+        var led_dot: f32 = 0.0;
         for (var i: u32 = 0u; i < 5u; i = i + 1u) {
+            let lx = -0.32 + f32(i) * 0.16;
+            let dist = length(in.local_pos.xy - vec2<f32>(lx, 0.745));
+            led_dot = max(led_dot, smoothstep(0.030, 0.018, dist));
             if ((mask & (1u << i)) != 0u) {
-                let lx = -0.34 + f32(i) * 0.17;
-                let dist = length(in.local_pos.xy - vec2<f32>(lx, 0.755));
-                led_on = max(led_on, smoothstep(0.042, 0.014, dist));
+                led_on = max(led_on, smoothstep(0.032, 0.012, dist));
             }
         }
-        let strip_bg = smoothstep(0.055, 0.025, abs(in.local_pos.y - 0.755));
-        albedo = mix(albedo, vec3<f32>(0.02, 0.025, 0.035), strip_bg * 0.85);
-        albedo = mix(albedo, vec3<f32>(0.95, 0.98, 1.0), led_on);
-        emissive += vec3<f32>(1.2, 1.45, 2.0) * led_on;
+        albedo = mix(albedo, vec3<f32>(0.05, 0.06, 0.08), led_dot * 0.55);
+        albedo = mix(albedo, vec3<f32>(0.96, 0.99, 1.0), led_on);
+        emissive += vec3<f32>(1.15, 1.45, 2.1) * led_on;
     }
 
     // Per-pixel anti-aliased PlayStation face button SDF glyphs (parts 12..15)
@@ -844,8 +845,8 @@ fn build_part_uniform(
             metallic = 0.03;
             receive_lb = 1.0;
             if ctrl.buttons.touchpad {
-                offset[2] = -0.045;
-                emissive = [lb_rgb[0] * 0.25, lb_rgb[1] * 0.25, lb_rgb[2] * 0.25];
+                offset[2] = -0.012;
+                emissive = [lb_rgb[0] * 0.18, lb_rgb[1] * 0.18, lb_rgb[2] * 0.18];
             }
         }
         4 => {
