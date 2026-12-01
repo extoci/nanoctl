@@ -358,7 +358,7 @@ final class ExternalScene: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidDisconnect(_ scene: UIScene) {
         let video = window?.rootViewController?.view as? VideoView
-        video?.show(nil)
+        video?.show(pixels: nil)
         if desktop.external === video {
             desktop.external = nil
             desktop.update()
