@@ -75,7 +75,7 @@ impl Default for ControllersUi {
             preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
             view_3d: true,
-            use_imu: true,
+            use_imu: false,
             orbit_yaw: -0.26,
             orbit_pitch: 0.30,
             dragging_3d: false,
