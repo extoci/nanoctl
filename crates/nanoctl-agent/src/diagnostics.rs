@@ -531,6 +531,8 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
         );
     }
 
+    #[cfg(feature = "media")]
+    crate::media::ensure_codecs_probed_async(config.quality.encoder).await;
     let capabilities = crate::platform::capabilities(
         config.features.remote_input,
         config.features.clipboard && config.features.remote_input,

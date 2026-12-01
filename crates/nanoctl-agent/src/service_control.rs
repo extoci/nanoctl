@@ -271,6 +271,286 @@ impl ServiceControl {
         }
         Ok(true)
     }
+
+    pub(crate) async fn wait_for_stop_request(&self) -> Result<()> {
+        if self.take_stop_request()? {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match self.wait_for_stop_request_kqueue().await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "kqueue stop-request watcher failed; falling back to polling"
+                    );
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            match self.wait_for_stop_request_windows().await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "Windows stop-request directory watcher failed; falling back to polling"
+                    );
+                }
+            }
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            if self.take_stop_request()? {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn wait_for_stop_request_kqueue(&self) -> Result<()> {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+        use tokio::io::unix::AsyncFd;
+
+        fn open_dir_watch(dir: &Path) -> std::io::Result<(AsyncFd<OwnedFd>, OwnedFd)> {
+            let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "service control directory path contains NUL",
+                )
+            })?;
+            let dir_raw = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            if dir_raw < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+            let kq_raw = unsafe { libc::kqueue() };
+            if kq_raw < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let kq_fd = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+            if unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let change = libc::kevent {
+                ident: dir_fd.as_raw_fd() as usize,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: libc::NOTE_WRITE
+                    | libc::NOTE_EXTEND
+                    | libc::NOTE_DELETE
+                    | libc::NOTE_RENAME
+                    | libc::NOTE_REVOKE,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let rc = unsafe {
+                libc::kevent(
+                    kq_fd.as_raw_fd(),
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok((
+                AsyncFd::with_interest(kq_fd, tokio::io::Interest::READABLE)?,
+                dir_fd,
+            ))
+        }
+
+        self.paths.prepare()?;
+        let (mut kq, mut _dir_fd) = open_dir_watch(&self.paths.directory)?;
+        // Check once after arming the watcher so a request created before registration is not missed.
+        if self.take_stop_request()? {
+            return Ok(());
+        }
+
+        let zero_timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        loop {
+            let mut guard = kq.readable().await?;
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let mut reopen = false;
+            loop {
+                let n = unsafe {
+                    libc::kevent(
+                        kq.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        &mut event,
+                        1,
+                        &zero_timeout,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                if (event.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE)) != 0
+                {
+                    reopen = true;
+                }
+            }
+            guard.clear_ready();
+            if self.take_stop_request()? {
+                return Ok(());
+            }
+            if reopen {
+                self.paths.prepare()?;
+                let next = open_dir_watch(&self.paths.directory)?;
+                kq = next.0;
+                _dir_fd = next.1;
+                if self.take_stop_request()? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_stop_request_windows(&self) -> Result<()> {
+        use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+
+        type Handle = *mut c_void;
+        const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+        const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FindFirstChangeNotificationW(
+                path_name: *const u16,
+                watch_subtree: i32,
+                notify_filter: u32,
+            ) -> Handle;
+            fn FindNextChangeNotification(change_handle: Handle) -> i32;
+            fn FindCloseChangeNotification(change_handle: Handle) -> i32;
+            fn CreateEventW(
+                event_attributes: *const c_void,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> Handle;
+            fn SetEvent(event: Handle) -> i32;
+            fn WaitForMultipleObjects(
+                count: u32,
+                handles: *const Handle,
+                wait_all: i32,
+                milliseconds: u32,
+            ) -> u32;
+            fn CloseHandle(object: Handle) -> i32;
+        }
+
+        struct CancelEvent(usize);
+        impl CancelEvent {
+            fn handle(&self) -> Handle {
+                self.0 as Handle
+            }
+            fn signal(&self) {
+                unsafe {
+                    let _ = SetEvent(self.handle());
+                }
+            }
+        }
+        impl Drop for CancelEvent {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.handle());
+                }
+            }
+        }
+
+        struct CancelOnDrop(std::sync::Arc<CancelEvent>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.signal();
+            }
+        }
+
+        self.paths.prepare()?;
+        let cancel_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if cancel_raw.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let cancel = std::sync::Arc::new(CancelEvent(cancel_raw as usize));
+        let _cancel_guard = CancelOnDrop(std::sync::Arc::clone(&cancel));
+        let paths = self.paths.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let wide: Vec<u16> = paths
+                .directory
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let change = unsafe {
+                FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME)
+            };
+            if change.is_null() || change == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            struct ChangeCloser(Handle);
+            impl Drop for ChangeCloser {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = FindCloseChangeNotification(self.0);
+                    }
+                }
+            }
+            let _change_closer = ChangeCloser(change);
+
+            let check = || -> Result<bool> {
+                let requests = paths.current_stop_requests()?;
+                if requests.is_empty() {
+                    return Ok(false);
+                }
+                for request in requests {
+                    request.acknowledge()?;
+                }
+                Ok(true)
+            };
+
+            if check()? {
+                return Ok(());
+            }
+
+            let handles = [change, cancel.handle()];
+            loop {
+                let waited = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if waited == WAIT_OBJECT_0 {
+                    if unsafe { FindNextChangeNotification(change) } == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                    if check()? {
+                        return Ok(());
+                    }
+                } else if waited == WAIT_OBJECT_0 + 1 {
+                    return Ok(());
+                } else {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        })
+        .await
+        .context("Windows stop-request watcher task failed")?
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -534,6 +814,90 @@ mod tests {
         request_stop_with_paths,
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn wait_for_stop_request_wakes_on_stop_file_creation() {
+        let temporary = tempfile::tempdir().expect("temporary service directory");
+        let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+        let StartOutcome::Acquired(control) =
+            ServiceControl::acquire_with_paths(paths.clone()).expect("running service lock")
+        else {
+            panic!("service should start");
+        };
+        let (woke, (created, request)) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    control
+                        .wait_for_stop_request()
+                        .await
+                        .expect("stop watcher should succeed");
+                    std::time::Instant::now()
+                },
+                async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let created = std::time::Instant::now();
+                    let request = paths
+                        .create_stop_request(Duration::from_secs(5))
+                        .expect("publish stop request");
+                    (created, request)
+                }
+            )
+        })
+        .await
+        .expect("stop watcher should wake");
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(
+            woke.duration_since(created) < Duration::from_millis(500),
+            "native watcher took {:?} to wake after stop-file creation",
+            woke.duration_since(created)
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (woke, created);
+        assert!(request.acknowledged());
+        request.remove().expect("remove stop request");
+    }
+
+    #[test]
+    fn cancelling_stop_watcher_releases_service_and_runtime() {
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let temporary = tempfile::tempdir().expect("temporary service directory");
+            let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+            let StartOutcome::Acquired(control) =
+                ServiceControl::acquire_with_paths(paths.clone()).expect("running service lock")
+            else {
+                panic!("service should start");
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("watcher runtime");
+            runtime.block_on(async {
+                // Poll each watcher before dropping it so native resources have been armed.
+                for _ in 0..3 {
+                    let mut wait = Box::pin(control.wait_for_stop_request());
+                    tokio::select! {
+                        biased;
+                        result = &mut wait => panic!("watcher exited before cancellation: {result:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    drop(wait);
+                }
+            });
+            drop(control);
+            // Runtime shutdown waits for blocking tasks. On Windows this only completes if
+            // cancellation wakes WaitForMultipleObjects and releases the native handles.
+            drop(runtime);
+            assert!(!super::service_is_running(&paths).expect("service lock released"));
+            drop(temporary);
+            finished.send(()).expect("report completed shutdown");
+        });
+        completion
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled watchers must not hold the runtime open");
+        worker.join().expect("watcher cancellation thread");
+    }
 
     #[tokio::test]
     async fn stop_command_requests_shutdown_and_waits_for_service_exit() {

@@ -59,11 +59,6 @@ impl ServerState {
         }
         #[cfg(feature = "udp")]
         crate::codec::set_host_preference(config.quality.codec);
-        #[cfg(all(feature = "media", not(test)))]
-        {
-            let preference = config.quality.encoder;
-            std::thread::spawn(move || crate::media::ensure_codecs_probed(preference));
-        }
         Arc::new(Self {
             hosts: Mutex::new(None),
             config,
@@ -83,7 +78,8 @@ impl ServerState {
     }
 
     async fn info(&self, identity: &Identity, control: bool) -> Value {
-        let node = self.node.read().await;
+        #[cfg(feature = "media")]
+        crate::media::ensure_codecs_probed_async(self.config.quality.encoder).await;
         let capabilities = serde_json::to_value(crate::platform::capabilities(
             self.config.features.remote_input && control,
             self.config.features.clipboard && self.config.features.remote_input && control,
@@ -91,6 +87,7 @@ impl ServerState {
             self.config.quality.encoder,
         ))
         .unwrap();
+        let node = self.node.read().await;
         let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
             "version":env!("CARGO_PKG_VERSION"), "displays":capabilities["displays"],
@@ -584,6 +581,8 @@ async fn session(
                             Err(error) => { tracing::warn!(%error, "UDP address unavailable"); break "udp-failed".into(); }
                         }
                     };
+                    #[cfg(feature = "media")]
+                    crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
                     match crate::udp_transport::UdpHostSession::start(
                         bind_ip,
                         &codecs,
@@ -692,7 +691,9 @@ async fn bind_listener(
     bind: impl AsyncFnOnce(SocketAddr) -> io::Result<tokio::net::TcpListener>,
 ) -> Option<tokio::net::TcpListener> {
     let ip = addr.ip();
-    let can_skip = ip.is_ipv6() && ipv4_ready;
+    // Discovered tailnet addresses remain required even when IPv4 is usable. Only an
+    // unavailable loopback IPv6 address may be skipped while loopback IPv4 is ready.
+    let can_skip = ip.is_loopback() && ip.is_ipv6() && ipv4_ready;
     if !can_skip {
         unavailable_ipv6.remove(&ip);
     } else if unavailable_ipv6.contains(&ip) {
@@ -712,6 +713,21 @@ async fn bind_listener(
     }
 }
 
+const TAILNET_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const TAILNET_STEADY_INTERVAL: Duration = Duration::from_secs(30);
+
+fn tailnet_poll_interval(
+    tailscale_ready: bool,
+    expected: &HashSet<IpAddr>,
+    listener_ready: impl Fn(&IpAddr) -> bool,
+) -> Duration {
+    if tailscale_ready && !expected.is_empty() && expected.iter().all(listener_ready) {
+        TAILNET_STEADY_INTERVAL
+    } else {
+        TAILNET_RETRY_INTERVAL
+    }
+}
+
 pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let mut listeners =
         HashMap::<IpAddr, (axum_server::Handle<SocketAddr>, tokio::task::JoinHandle<()>)>::new();
@@ -722,11 +738,10 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
     let mut announced_url = None;
     let mut waiting_for_tailscale = false;
     let mut waiting_for_listener = false;
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    let listener_stopped = Arc::new(tokio::sync::Notify::new());
     loop {
-        tokio::select! {
-            _ = shutdown.changed() => break,
-            _ = interval.tick() => {}
+        if *shutdown.borrow() {
+            break;
         }
         let mut wanted = HashSet::new();
         match state.tailnet.status().await {
@@ -764,7 +779,9 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     cert_node = node.dns_name.clone();
                     cert_checked = Some(tokio::time::Instant::now());
                 }
-                *state.node.write().await = node;
+                if *state.node.read().await != node {
+                    *state.node.write().await = node;
+                }
             }
             Err(error) => {
                 if waiting_for_tailscale {
@@ -773,7 +790,10 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     tracing::warn!(target: "nanoctl::status", %error, "Waiting for Tailscale");
                     waiting_for_tailscale = true;
                 }
-                *state.node.write().await = Node::default();
+                let default_node = Node::default();
+                if *state.node.read().await != default_node {
+                    *state.node.write().await = default_node;
+                }
             }
         }
         if state.config.tailnet.serve_loopback || dev_user().is_some() {
@@ -792,10 +812,11 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             }
         }
         unavailable_ipv6.retain(|ip| wanted.contains(ip));
-        let mut wanted = wanted.into_iter().collect::<Vec<_>>();
-        wanted.sort_unstable_by_key(IpAddr::is_ipv6);
-        let needs_listener = !wanted.is_empty();
-        for ip in wanted {
+        // Finished tasks no longer own a working listener and must be rebound.
+        listeners.retain(|_, (_, task)| !task.is_finished());
+        let mut ordered = wanted.iter().copied().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(IpAddr::is_ipv6);
+        for ip in ordered {
             if listeners.contains_key(&ip) {
                 continue;
             }
@@ -824,6 +845,7 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             let stop = axum_server::Handle::new();
             let handle = stop.clone();
             let listener = listener.into_std()?;
+            let listener_stopped = listener_stopped.clone();
             let task = tokio::spawn(async move {
                 let service = app.into_make_service_with_connect_info::<SocketAddr>();
                 let result: io::Result<()> = async {
@@ -843,19 +865,25 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 if let Err(error) = result {
                     tracing::warn!(%addr, %error, "listener stopped");
                 }
+                listener_stopped.notify_one();
             });
             listeners.insert(ip, (stop, task));
         }
-        let retrying_bind = needs_listener && listeners.is_empty();
+        let listener_ready = |ip: &IpAddr| {
+            listeners
+                .get(ip)
+                .is_some_and(|(_, task)| !task.is_finished())
+        };
+        let retrying_bind = wanted.iter().any(|ip| !listener_ready(ip));
         if retrying_bind && !waiting_for_listener {
-            tracing::warn!(target: "nanoctl::status", port = state.config.tailnet.port, "Could not open a viewer listener; retrying");
+            tracing::warn!(target: "nanoctl::status", port = state.config.tailnet.port, "Could not open all viewer listeners; retrying");
         }
         waiting_for_listener = retrying_bind;
         let node = state.node.read().await;
         let url = node
             .ips
             .iter()
-            .any(|ip| listeners.contains_key(ip))
+            .any(listener_ready)
             .then(|| crate::tls::viewer_url(&node, state.config.tailnet.port, tls_config.is_some()))
             .flatten();
         if url != announced_url {
@@ -863,6 +891,23 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 tracing::info!(target: "nanoctl::status", "Open on a device connected to Tailscale: {url}");
             }
             announced_url = url;
+        }
+        let next_check = tailnet_poll_interval(
+            !waiting_for_tailscale && !node.ips.is_empty(),
+            &wanted,
+            listener_ready,
+        );
+        drop(node);
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(next_check) => {}
+            _ = listener_stopped.notified() => {
+                // A failed listener must not wait for the steady-state discovery interval.
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(TAILNET_RETRY_INTERVAL) => {}
+                }
+            }
         }
     }
     for (_, (stop, task)) in listeners {
@@ -922,9 +967,35 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tailnet_polling_requires_all_expected_listeners() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let ipv4: IpAddr = "100.64.1.2".parse().unwrap();
+        let ipv6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let expected = HashSet::from([loopback, ipv4, ipv6]);
+        for (tailscale_ready, bound, interval) in [
+            (false, vec![loopback], TAILNET_RETRY_INTERVAL),
+            (false, vec![loopback, ipv4, ipv6], TAILNET_RETRY_INTERVAL),
+            (true, vec![], TAILNET_RETRY_INTERVAL),
+            (true, vec![loopback], TAILNET_RETRY_INTERVAL),
+            (true, vec![loopback, ipv4], TAILNET_RETRY_INTERVAL),
+            (true, vec![loopback, ipv4, ipv6], TAILNET_STEADY_INTERVAL),
+        ] {
+            assert_eq!(
+                tailnet_poll_interval(tailscale_ready, &expected, |ip| bound.contains(ip)),
+                interval,
+                "Tailscale ready={tailscale_ready}, bound={bound:?}"
+            );
+        }
+        assert_eq!(
+            tailnet_poll_interval(true, &HashSet::new(), |_| true),
+            TAILNET_RETRY_INTERVAL
+        );
+    }
+
     #[tokio::test]
-    async fn unavailable_ipv6_is_skipped_until_ipv4_is_lost() {
-        let addr = "[fd7a:115c:a1e0::1234]:7337".parse().unwrap();
+    async fn unavailable_loopback_ipv6_is_skipped_until_ipv4_is_lost() {
+        let addr = "[::1]:7337".parse().unwrap();
         let mut unavailable = HashSet::new();
         let mut attempts = 0;
         for ipv4_ready in [true, true, false, false, true, true] {
@@ -940,9 +1011,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_and_ipv4_bind_errors_are_retried() {
+    async fn transient_and_required_tailnet_bind_errors_are_retried() {
         for (addr, error) in [
             ("[fd7a:115c:a1e0::1234]:7337", io::ErrorKind::AddrInUse),
+            (
+                "[fd7a:115c:a1e0::1234]:7337",
+                io::ErrorKind::AddrNotAvailable,
+            ),
             ("100.102.202.1:7337", io::ErrorKind::AddrNotAvailable),
         ] {
             let addr = addr.parse().unwrap();

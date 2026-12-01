@@ -409,6 +409,32 @@ impl Drop for MmcssGuard {
     }
 }
 
+/// Raises the Windows scheduler timer resolution to 1ms only while a media
+/// session is actively streaming, so an idle agent does not force 1,000 Hz
+/// system-wide timer interrupts.
+#[cfg(windows)]
+struct TimerResolutionGuard(bool);
+
+#[cfg(windows)]
+impl TimerResolutionGuard {
+    fn acquire() -> Self {
+        let acquired = unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0;
+        if !acquired {
+            tracing::warn!("Windows high-resolution timer request failed");
+        }
+        Self(acquired)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::Media::timeEndPeriod(1) };
+        }
+    }
+}
+
 /// Keeps Windows awake while an active stream exists. Without this, a host
 /// whose display power-save fires mid-session can stop producing meaningful
 /// frames exactly when the remote user is still watching.
@@ -2712,6 +2738,18 @@ pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'s
     Ok((encoder.id(), encoder.name()))
 }
 
+/// Waits for lazy codec probing without blocking a Tokio worker or queueing work once ready.
+pub async fn ensure_codecs_probed_async(preference: EncoderPreference) {
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    READY
+        .get_or_init(|| async move {
+            tokio::task::spawn_blocking(move || ensure_codecs_probed(preference))
+                .await
+                .expect("codec probe task failed");
+        })
+        .await;
+}
+
 /// Probes advanced codecs once per process; later calls reuse the recorded host codec set.
 pub fn ensure_codecs_probed(preference: EncoderPreference) {
     static PROBED: std::sync::Once = std::sync::Once::new();
@@ -3653,6 +3691,8 @@ fn spawn_video_inner(
         let producer_stats = writer_stats.clone();
         let producer_stream = video_stream.clone();
         let producer = tokio::task::spawn_blocking(move || -> Result<()> {
+            #[cfg(windows)]
+            let _timer_resolution = TimerResolutionGuard::acquire();
             #[cfg(windows)]
             let _mmcss = register_mmcss();
             #[cfg(windows)]
