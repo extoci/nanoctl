@@ -391,22 +391,18 @@ impl UdpVideoSink {
         }
     }
 
-    pub async fn send_video(
-        &self,
-        dc_video_msg: &Bytes,
-        is_keyframe: bool,
-    ) -> std::io::Result<bool> {
+    pub async fn send_video(&self, video_msg: &Bytes, is_keyframe: bool) -> std::io::Result<bool> {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
         let flags = u8::from(is_keyframe);
-        let datagram = encode_packet(PacketKind::Video, flags, self.token, dc_video_msg);
+        let datagram = encode_packet(PacketKind::Video, flags, self.token, video_msg);
         self.pace_video(datagram.len()).await;
         self.socket.send_to(&datagram, peer).await?;
         self.repair
             .lock()
             .unwrap()
-            .remember(dc_video_msg, Instant::now());
+            .remember(video_msg, Instant::now());
         Ok(true)
     }
 
@@ -631,8 +627,7 @@ impl UdpHostSession {
 
         #[cfg(feature = "media")]
         let video_stream = Arc::new(VideoStream {
-            udp_sink: Some(udp_sink.clone()),
-            keyframe_requests: AtomicU64::new(0),
+            udp_sink: udp_sink.clone(),
             needs_keyframe: AtomicBool::new(true),
         });
         #[cfg(feature = "media")]
@@ -725,7 +720,7 @@ impl UdpHostSession {
             )));
         }
 
-        // Match SCTP key repeats, idle release and gamepad liveness.
+        // Match the reliable control lane's key repeats, idle release and gamepad liveness.
         #[cfg(feature = "media")]
         if let Some(input_ctrl) = input.clone() {
             let revoked = controls.revoked.clone();
@@ -846,9 +841,6 @@ impl UdpHostSession {
                                 {
                                     connection_state.send_replace(ConnectionState::Connected);
                                     video_stream.needs_keyframe.store(true, Ordering::Release);
-                                    video_stream
-                                        .keyframe_requests
-                                        .fetch_add(1, Ordering::AcqRel);
                                     keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                                 }
                                 tracing::info!("UDP transport connected");
@@ -862,9 +854,6 @@ impl UdpHostSession {
                             #[cfg(feature = "media")]
                             {
                                 video_stream.needs_keyframe.store(true, Ordering::Release);
-                                video_stream
-                                    .keyframe_requests
-                                    .fetch_add(1, Ordering::AcqRel);
                                 keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                             }
                         }
@@ -898,11 +887,8 @@ impl UdpHostSession {
                                 let sample = crate::adaptive::LinkSample {
                                     fraction_lost,
                                     rtt,
-                                    remb_kbps: None,
                                     at,
-                                    receiver_report_at: Some(at),
-                                    unrecovered_video_loss: true,
-                                    loss_evidence: Some(u64::from(total)),
+                                    loss_evidence: u64::from(total),
                                 };
                                 link_feedback.send_modify(|feedback| {
                                     if hdr.kind == PacketKind::RttReport {
@@ -1487,13 +1473,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut sample = feedback.borrow_and_update().frames.unwrap();
-            assert!(sample.receiver_report_at.is_some());
-            assert!(sample.unrecovered_video_loss);
-            assert_eq!(sample.loss_evidence, Some(60));
+            assert_eq!(sample.loss_evidence, 60);
             // Advance the modeled report time without adding a minute to the suite.
             let at = now + Duration::from_secs(second);
             sample.at = at;
-            sample.receiver_report_at = Some(at);
             controller.update_sender(
                 f64::from(controller.decision().bitrate_kbps) * 0.9,
                 false,
@@ -1585,10 +1568,10 @@ mod tests {
         let [Some(stats), Some(rtt)] = feedback.borrow_and_update().reports_after(None) else {
             panic!("both frame and RTT feedback must survive until the reader catches up");
         };
-        assert_eq!(stats.loss_evidence, Some(20));
+        assert_eq!(stats.loss_evidence, 20);
         assert_eq!(stats.fraction_lost, 0.1);
         assert_eq!(rtt.rtt, Some(Duration::from_millis(53)));
-        assert_eq!(rtt.loss_evidence, Some(0));
+        assert_eq!(rtt.loss_evidence, 0);
 
         session.close().await;
     }
@@ -1676,7 +1659,6 @@ pub(crate) enum ConnectionState {
 
 #[cfg(feature = "media")]
 pub(crate) struct VideoStream {
-    pub udp_sink: Option<Arc<UdpVideoSink>>,
-    pub keyframe_requests: AtomicU64,
+    pub udp_sink: Arc<UdpVideoSink>,
     pub needs_keyframe: AtomicBool,
 }

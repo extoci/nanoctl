@@ -191,7 +191,7 @@ pub struct PipelineStats {
     pub empty_encodes: AtomicU64,
     pub pacer_skips: AtomicU64,
     pub backpressure_skips: AtomicU64,
-    pub dc_backpressure_events: AtomicU64,
+    pub udp_backpressure_events: AtomicU64,
     pub last_idr_wire_bytes: AtomicU32,
     pub queue_ns: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -224,7 +224,7 @@ impl PipelineStats {
             fresh_frames = self.fresh_frames.load(Ordering::Relaxed),
             pacer_skips = self.pacer_skips.load(Ordering::Relaxed),
             backpressure_skips = self.backpressure_skips.load(Ordering::Relaxed),
-            dc_backpressure_events = self.dc_backpressure_events.load(Ordering::Relaxed),
+            udp_backpressure_events = self.udp_backpressure_events.load(Ordering::Relaxed),
             queue_ns = self.queue_ns.load(Ordering::Relaxed),
             "video pipeline statistics"
         );
@@ -251,7 +251,7 @@ impl PipelineStats {
                 "emptyEncodes": self.empty_encodes.load(Ordering::Relaxed),
                 "pacerSkips": self.pacer_skips.load(Ordering::Relaxed),
                 "backpressureSkips": self.backpressure_skips.load(Ordering::Relaxed),
-                "dcBackpressureEvents": self.dc_backpressure_events.load(Ordering::Relaxed),
+                "udpBackpressureEvents": self.udp_backpressure_events.load(Ordering::Relaxed),
                 "sampleWrites": self.sample_writes.load(Ordering::Relaxed),
                 "lastIdrWireBytes": self.last_idr_wire_bytes.load(Ordering::Relaxed),
                 "captureNsTotal": self.capture_ns.load(Ordering::Relaxed),
@@ -2966,8 +2966,8 @@ struct Av1Fixture {
 /// Loads a looping AV1 IVF stream for the loopback harness. macOS has no AV1
 /// encoder backend, while Apple clients need the same wire path validated
 /// end to end. The fixture is deliberately fed at the encoded-frame boundary
-/// so signaling, RTP packetization, SCTP chunking, recovery logic and client
-/// decode are all still real.
+/// so UDP packetization, loss repair, recovery logic and client decode are
+/// all still real.
 fn av1_fixture_from_env() -> Result<Option<Av1Fixture>> {
     let Some(path) = std::env::var_os("NANOCTL_TEST_AV1_IVF") else {
         return Ok(None);
@@ -3751,9 +3751,7 @@ fn spawn_video_inner(
                 let mut damage_since_encode: Option<Vec<DirtyRect>> = None;
                 let mut forced_keyframe = false;
                 let mut last_forced_idr: Option<Instant> = None;
-                let mut dc_keyframes_seen =
-                    producer_stream.keyframe_requests.load(Ordering::Relaxed);
-                let mut dc_backpressure_seen = 0_u64;
+                let mut udp_backpressure_seen = 0_u64;
                 // Explicit requests are the low-latency repair path. A bounded
                 // periodic IDR remains the last-resort safety net only for
                 // transports without the reliable IDR lane; when that lane is
@@ -3790,11 +3788,6 @@ fn spawn_video_inner(
                     }
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
-                        forced_keyframe = true;
-                    }
-                    let dc_keyframes = producer_stream.keyframe_requests.load(Ordering::Relaxed);
-                    if dc_keyframes != dc_keyframes_seen {
-                        dc_keyframes_seen = dc_keyframes;
                         forced_keyframe = true;
                     }
                     if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
@@ -3840,39 +3833,32 @@ fn spawn_video_inner(
                         delivery_recovery_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
-                    let dc_keyframes = producer_stream.keyframe_requests.load(Ordering::Relaxed);
-                    if dc_keyframes != dc_keyframes_seen {
-                        dc_keyframes_seen = dc_keyframes;
-                        forced_keyframe = true;
-                    }
                     if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
-                    if let Some(sink) = &producer_stream.udp_sink {
-                        let repaired = sink.take_repair_bytes();
-                        if repaired > 0 {
-                            producer_stats
-                                .bytes_sent
-                                .fetch_add(repaired, Ordering::Relaxed);
-                            producer_stats
-                                .send_window
-                                .lock()
-                                .unwrap()
-                                .writes
-                                .push_back((now, repaired as usize));
-                        }
+                    let repaired = producer_stream.udp_sink.take_repair_bytes();
+                    if repaired > 0 {
+                        producer_stats
+                            .bytes_sent
+                            .fetch_add(repaired, Ordering::Relaxed);
+                        producer_stats
+                            .send_window
+                            .lock()
+                            .unwrap()
+                            .writes
+                            .push_back((now, repaired as usize));
                     }
                     let send_kbps = producer_stats.send_window.lock().unwrap().kbps(now);
                     producer_stats
                         .send_kbps
                         .store(send_kbps as u32, Ordering::Relaxed);
                     controller.update_sender(send_kbps, pacer.idle(), now);
-                    let dc_backpressure = producer_stats
-                        .dc_backpressure_events
+                    let udp_backpressure = producer_stats
+                        .udp_backpressure_events
                         .load(Ordering::Relaxed);
-                    if dc_backpressure != dc_backpressure_seen {
-                        dc_backpressure_seen = dc_backpressure;
+                    if udp_backpressure != udp_backpressure_seen {
+                        udp_backpressure_seen = udp_backpressure;
                         if let Some(decision) = controller.note_local_backpressure(now) {
                             let (target_kbps, target_ceiling) = viewport_scaled_rate(
                                 decision.bitrate_kbps,
@@ -4053,12 +4039,10 @@ fn spawn_video_inner(
                         producer_stats.pacer_skips.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    // While the unordered data channel is the video transport,
-                    // idle liveness is a five-byte sequence watermark emitted
-                    // by the writer. Encoding the unchanged desktop again only
-                    // paid for loss detection, not new image data. RTP fallback
-                    // still needs a real frame because it has no such watermark.
-                    if keepalive && (producer_stream.udp_sink.is_some()) {
+                    // Idle liveness is a five-byte sequence watermark emitted
+                    // by the UDP writer. Encoding the unchanged desktop again only
+                    // pays for loss detection, not new image data.
+                    if keepalive {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -4195,8 +4179,11 @@ fn spawn_video_inner(
                 }
                 _ = heartbeat.tick() => {
                     if last_activity.elapsed() < IDLE_KEEPALIVE { continue; }
-                    if let Some(sink) = &video_stream.udp_sink
-                        && let Err(error) = sink.send_video(&video_heartbeat_message(seq), false).await {
+                    if let Err(error) = video_stream
+                        .udp_sink
+                        .send_video(&video_heartbeat_message(seq), false)
+                        .await
+                    {
                         tracing::debug!(%error, "UDP heartbeat failed");
                     }
                     last_activity = Instant::now();
@@ -4210,7 +4197,7 @@ fn spawn_video_inner(
                     if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) { continue; }
                     let is_idr = is_keyframe(quality.codec, &frame.bytes);
                     if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr { continue; }
-                    let Some(sink) = &video_stream.udp_sink else { break; };
+                    let sink = &video_stream.udp_sink;
                     let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
