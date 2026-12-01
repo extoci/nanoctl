@@ -313,18 +313,21 @@ impl Decoder {
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
         let params_changed =
             avcc_into(au, self.codec, &mut self.parameters, &mut self.avcc_scratch);
-        if self.avcc_scratch.is_empty() {
-            self.dropped += 1;
-            bail!("empty or unsupported compressed frame")
-        }
         if params_changed {
             // Parameter sets changed (e.g. resolution or display switch): rebuild session cleanly
             // and require a keyframe before submitting inter-predicted frames.
             self.invalidate();
             self.awaiting_keyframe = true;
         }
+        if self.avcc_scratch.is_empty() {
+            self.dropped += 1;
+            bail!("empty or unsupported compressed frame")
+        }
         if self.awaiting_keyframe && !key {
             self.dropped += 1;
+            if params_changed {
+                bail!("codec parameters changed; keyframe required")
+            }
             return Ok(());
         }
         if self.session.is_null() && !self.create_session()? {
@@ -589,6 +592,63 @@ fn avcc_into(au: &[u8], codec: Codec, parameters: &mut ParameterSets, out: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_only_update_invalidates_before_identical_idr() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::H264, sender);
+        let initial = [0, 0, 1, 7, 1, 0, 0, 1, 8, 9];
+        avcc_into(
+            &initial,
+            decoder.codec,
+            &mut decoder.parameters,
+            &mut decoder.avcc_scratch,
+        );
+        decoder.awaiting_keyframe = false;
+        let generation = decoder.state.generation.load(Ordering::Acquire);
+
+        let update = [0, 0, 1, 7, 2];
+        assert!(decoder.decode(&update, false, 1).is_err());
+        assert!(decoder.awaiting_keyframe);
+        assert!(decoder.state.generation.load(Ordering::Acquire) > generation);
+        assert!(decoder.session.is_null());
+        assert!(decoder.format.is_null());
+
+        // The next IDR repeats the new SPS. It must still need a new session and format.
+        let idr = [0, 0, 1, 7, 2, 0, 0, 1, 8, 9, 0, 0, 1, 5, 3];
+        assert!(!avcc_into(
+            &idr,
+            decoder.codec,
+            &mut decoder.parameters,
+            &mut decoder.avcc_scratch,
+        ));
+        assert!(!decoder.avcc_scratch.is_empty());
+        assert!(decoder.session.is_null());
+        assert!(decoder.format.is_null());
+        assert!(decoder.awaiting_keyframe);
+    }
+
+    #[test]
+    fn parameter_change_on_non_keyframe_requests_recovery() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::H264, sender);
+        let initial = [0, 0, 1, 7, 1, 0, 0, 1, 8, 9];
+        avcc_into(
+            &initial,
+            decoder.codec,
+            &mut decoder.parameters,
+            &mut decoder.avcc_scratch,
+        );
+        decoder.awaiting_keyframe = false;
+        let generation = decoder.state.generation.load(Ordering::Acquire);
+
+        let update = [0, 0, 1, 7, 2, 0, 0, 1, 1, 3];
+        let result = decoder.decode(&update, false, 1);
+        assert!(decoder.awaiting_keyframe);
+        assert!(decoder.state.generation.load(Ordering::Acquire) > generation);
+        assert!(result.is_err());
+        assert_eq!(decoder.dropped, 1);
+    }
 
     #[test]
     fn nals_convert_and_reuse_scratch_buffer() {
