@@ -13,24 +13,44 @@ use axum::{
         ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 
 use crate::{
     config::AgentConfig,
     tailnet::{self, Identity, Node, Tailnet},
 };
 
-type ActiveSession = (watch::Sender<String>, tokio::task::JoinHandle<()>);
+fn parse_resume_token(query: Option<&str>) -> Option<String> {
+    query?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(k, v)| (k == "resume" && !v.is_empty()).then(|| v.to_owned()))
+}
 
-async fn stop_session((stop, task): ActiveSession, reason: &'static str) {
-    stop.send_replace(reason.into());
-    match tokio::time::timeout(Duration::from_secs(5), task).await {
+struct ResumeRequest {
+    #[cfg_attr(not(feature = "udp"), allow(dead_code))]
+    token: String,
+    socket: WebSocket,
+    reply: oneshot::Sender<std::result::Result<(), WebSocket>>,
+}
+
+struct ActiveSession {
+    stop: watch::Sender<String>,
+    task: tokio::task::JoinHandle<()>,
+    identity_login: String,
+    identity_tags: Vec<String>,
+    resume_tx: mpsc::Sender<ResumeRequest>,
+}
+
+async fn stop_session(session: ActiveSession, reason: &'static str) {
+    session.stop.send_replace(reason.into());
+    match tokio::time::timeout(Duration::from_secs(5), session.task).await {
         Ok(Err(error)) => tracing::warn!(%error, reason, "viewer session task failed"),
         Err(_) => tracing::warn!(reason, "viewer session teardown timed out"),
         Ok(Ok(())) => {}
@@ -75,6 +95,10 @@ impl ServerState {
         if let Some(active) = self.active.lock().await.take() {
             stop_session(active, "shutdown").await;
         }
+    }
+
+    pub async fn invalidate_peer_cache(&self) {
+        *self.hosts.lock().await = None;
     }
 
     async fn info(&self, identity: &Identity, control: bool) -> Value {
@@ -128,10 +152,14 @@ impl ServerState {
             if !tailnet::is_tailnet_ip(peer.ip()) {
                 bail!("identity=anonymous: not a tailnet address");
             }
-            self.tailnet
-                .whois(peer)
-                .await
-                .map_err(|_| anyhow::anyhow!("identity=unknown: tailscale whois failed"))?
+            match self.tailnet.whois(peer).await {
+                Ok(identity) => identity,
+                Err(_) => {
+                    self.tailnet.invalidate_whois(peer.ip()).await;
+                    self.invalidate_peer_cache().await;
+                    bail!("identity=unknown: tailscale whois failed");
+                }
+            }
         };
         let label = format!("identity={} tags={:?}", identity.login, identity.tags);
         if !valid_host(headers, &node, peer.ip().is_loopback()) {
@@ -143,8 +171,8 @@ impl ServerState {
         if ws && !valid_origin(headers, tls, serve) {
             bail!("{label}: invalid WebSocket Origin");
         }
-        let control = tailnet::authorize(&self.config.tailnet, &node, &identity)
-            .or_else(|| {
+        let Some(control) =
+            tailnet::authorize(&self.config.tailnet, &node, &identity).or_else(|| {
                 if peer.ip().is_loopback() && dev_user().as_deref() == Some(identity.login.as_str())
                 {
                     Some(true)
@@ -152,7 +180,12 @@ impl ServerState {
                     None
                 }
             })
-            .ok_or_else(|| anyhow::anyhow!("{label}: access denied by tailnet policy"))?;
+        else {
+            if !peer.ip().is_loopback() {
+                self.tailnet.invalidate_whois(peer.ip()).await;
+            }
+            bail!("{label}: access denied by tailnet policy");
+        };
         Ok((identity, control))
     }
 }
@@ -273,20 +306,35 @@ fn self_host(node: &Node, port: u16, tls: bool, loopback: bool) -> Value {
     })
 }
 
-async fn probe_peer(peer: tailnet::Peer, port: u16) -> Option<tailnet::Peer> {
-    if !peer.online {
+async fn probe_peer(mut peer: tailnet::Peer, port: u16) -> Option<tailnet::Peer> {
+    if !peer.online || peer.ips.is_empty() {
         return None;
     }
-    let ip = *peer.ips.first()?;
-    matches!(
-        tokio::time::timeout(
-            Duration::from_millis(400),
-            tokio::net::TcpStream::connect(SocketAddr::new(ip, port))
-        )
-        .await,
-        Ok(Ok(_))
-    )
-    .then_some(peer)
+    // Race all candidate IPs (IPv4 and IPv6) in parallel so an unreachable
+    // address family never adds a sequential 400ms wait before trying the other.
+    let mut probes = tokio::task::JoinSet::new();
+    for &ip in &peer.ips {
+        probes.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                tokio::net::TcpStream::connect(SocketAddr::new(ip, port)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|_| ip)
+        });
+    }
+    while let Some(result) = probes.join_next().await {
+        if let Ok(Some(winning_ip)) = result {
+            probes.abort_all();
+            if let Some(pos) = peer.ips.iter().position(|ip| *ip == winning_ip) {
+                peer.ips.swap(0, pos);
+            }
+            return Some(peer);
+        }
+    }
+    None
 }
 
 async fn hosts(
@@ -301,30 +349,42 @@ async fn hosts(
     let node = state.node.read().await.clone();
     let mut discovered = Vec::new();
     if state.config.tailnet.discover_peers {
-        let mut cache = state.hosts.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|(time, _)| time.elapsed() >= Duration::from_secs(15))
-        {
-            let peers = state.tailnet.peers().await.unwrap_or_default();
-            let mut probe_tasks = tokio::task::JoinSet::new();
-            for p in peers.into_iter().filter(|p| {
-                !p.ips.iter().any(|ip| node.ips.contains(ip))
-                    && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
-            }) {
-                let port = state.config.tailnet.port;
-                probe_tasks.spawn(probe_peer(p, port));
-            }
-            let mut peers = Vec::new();
-            while let Some(result) = probe_tasks.join_next().await {
-                if let Ok(Some(peer)) = result {
-                    peers.push(peer);
+        let cached = {
+            let cache = state.hosts.lock().await;
+            cache
+                .as_ref()
+                .filter(|(time, _)| time.elapsed() < Duration::from_secs(15))
+                .map(|(_, peers)| peers.clone())
+        };
+        if let Some(peers) = cached {
+            discovered = peers;
+        } else {
+            match state.tailnet.peers().await {
+                Ok(peers) => {
+                    let mut probe_tasks = tokio::task::JoinSet::new();
+                    for p in peers.into_iter().filter(|p| {
+                        !p.ips.iter().any(|ip| node.ips.contains(ip))
+                            && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
+                    }) {
+                        let port = state.config.tailnet.port;
+                        probe_tasks.spawn(probe_peer(p, port));
+                    }
+                    let mut peers = Vec::new();
+                    while let Some(result) = probe_tasks.join_next().await {
+                        if let Ok(Some(peer)) = result {
+                            peers.push(peer);
+                        }
+                    }
+                    peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+                    *state.hosts.lock().await = Some((std::time::Instant::now(), peers.clone()));
+                    discovered = peers;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "tailnet peer discovery failed; invalidating peer cache");
+                    state.invalidate_peer_cache().await;
                 }
             }
-            peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
-            *cache = Some((std::time::Instant::now(), peers));
         }
-        discovered = cache.as_ref().unwrap().1.clone();
     }
     let hosts: Vec<_> = discovered
         .into_iter()
@@ -414,6 +474,7 @@ async fn connect(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(tls): Extension<bool>,
+    uri: Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -421,9 +482,45 @@ async fn connect(
         Ok(result) => result,
         Err(error) => return forbidden(error),
     };
+    let resume_token = parse_resume_token(uri.query());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |mut socket| async move {
+            if let Some(token) = resume_token {
+                let pending = {
+                    let active = state.active.lock().await;
+                    if state.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    active.as_ref().and_then(|current| {
+                        (current.identity_login == identity.login
+                            && current.identity_tags == identity.tags)
+                            .then(|| current.resume_tx.clone())
+                    })
+                };
+                if let Some(resume_tx) = pending {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    match resume_tx.try_send(ResumeRequest {
+                        token,
+                        socket,
+                        reply: reply_tx,
+                    }) {
+                        Ok(()) => {
+                            match tokio::time::timeout(Duration::from_secs(1), reply_rx).await {
+                                Ok(Ok(Ok(()))) => return,
+                                Ok(Ok(Err(returned))) => {
+                                    socket = returned;
+                                }
+                                Ok(Err(_)) | Err(_) => return,
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Full(req))
+                        | Err(mpsc::error::TrySendError::Closed(req)) => {
+                            socket = req.socket;
+                        }
+                    }
+                }
+            }
             let mut active = state.active.lock().await;
             if state.stopping.load(std::sync::atomic::Ordering::Acquire) {
                 return;
@@ -438,13 +535,27 @@ async fn connect(
                 tokio::spawn(stop_session(previous, "replaced"));
             }
             let (stop, receiver) = watch::channel(String::new());
+            let (resume_tx, resume_rx) = mpsc::channel(2);
             let session_state = state.clone();
-            *active = Some((
+            let identity_login = identity.login.clone();
+            let identity_tags = identity.tags.clone();
+            *active = Some(ActiveSession {
                 stop,
-                tokio::spawn(async move {
-                    session(socket, session_state, identity, control, receiver).await;
+                identity_login,
+                identity_tags,
+                resume_tx,
+                task: tokio::spawn(async move {
+                    session(
+                        socket,
+                        session_state,
+                        identity,
+                        control,
+                        receiver,
+                        resume_rx,
+                    )
+                    .await;
                 }),
-            ));
+            });
         })
         .into_response()
 }
@@ -458,19 +569,30 @@ async fn send(socket: &mut WebSocket, value: Value) -> Result<()> {
     Ok(())
 }
 
+async fn recv_ws(
+    socket: &mut Option<WebSocket>,
+) -> Option<std::result::Result<Message, axum::Error>> {
+    match socket {
+        Some(ws) => ws.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn session(
-    mut socket: WebSocket,
+    socket: WebSocket,
     state: Arc<ServerState>,
     identity: Identity,
     control: bool,
     mut stop: watch::Receiver<String>,
+    mut resume_rx: mpsc::Receiver<ResumeRequest>,
 ) {
+    let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
     let _recorder_session = crate::flight_recorder::set_session_id(&id);
     crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
     let info = state.info(&identity, control).await;
     if send(
-        &mut socket,
+        socket.as_mut().unwrap(),
         json!({"type":"hello","sessionId":id,"host":info}),
     )
     .await
@@ -503,16 +625,56 @@ async fn session(
     let reason = loop {
         tokio::select! {
             _ = stop.changed() => { break stop.borrow().clone(); }
+            Some(req) = resume_rx.recv() => {
+                #[cfg(feature = "udp")]
+                let mut req = req;
+                #[cfg(feature = "udp")]
+                if let Some(udp) = &udp_session
+                    && udp.matches_token(&req.token)
+                    && !udp.connection_failed()
+                    && send(&mut req.socket, udp.ready_payload("udp-resumed")).await.is_ok()
+                {
+                    socket = Some(req.socket);
+                    let _ = req.reply.send(Ok(()));
+                    tracing::info!(
+                        target: "nanoctl::status",
+                        roams = udp.roam_count(),
+                        "Viewer control WebSocket resumed without media teardown"
+                    );
+                    continue;
+                }
+                let _ = req.reply.send(Err(req.socket));
+            }
             message = messages.recv() => {
-                if let Some(message) = message && send(&mut socket, message).await.is_err() { break "disconnected".into(); }
+                if let Some(message) = message
+                    && let Some(ws) = socket.as_mut()
+                    && send(ws, message).await.is_err()
+                {
+                    #[cfg(feature = "udp")]
+                    if udp_session.is_some() {
+                        socket = None;
+                        tracing::info!(target: "nanoctl::status", "Control WebSocket detached; keeping UDP session alive for resume");
+                        continue;
+                    }
+                    break "disconnected".into();
+                }
             }
             _ = tick.tick() => {
                 #[cfg(all(feature = "media", target_os = "windows"))]
                 if let Some(selection) = &mut audio_selection {
                     selection.refresh(crate::audio::outputs());
                     let message = audio_output_state(selection, &audio_output);
-                    if reports_audio_outputs && last_audio_message.as_ref() != Some(&message) {
-                        if send(&mut socket, message.clone()).await.is_err() { break "disconnected".into(); }
+                    if reports_audio_outputs
+                        && last_audio_message.as_ref() != Some(&message)
+                        && let Some(ws) = socket.as_mut()
+                    {
+                        if send(ws, message.clone()).await.is_err() {
+                            if udp_session.is_some() {
+                                socket = None;
+                                continue;
+                            }
+                            break "disconnected".into();
+                        }
                         last_audio_message = Some(message);
                     }
                 }
@@ -542,11 +704,19 @@ async fn session(
                     break "connection-failed".into();
                 }
             }
-            message = socket.recv() => {
+            message = recv_ws(&mut socket) => {
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                    _ => break "disconnected".into(),
+                    _ => {
+                        #[cfg(feature = "udp")]
+                        if udp_session.as_ref().is_some_and(|udp| !udp.connection_failed()) {
+                            socket = None;
+                            tracing::info!(target: "nanoctl::status", "Control WebSocket detached; keeping UDP session alive for resume");
+                            continue;
+                        }
+                        break "disconnected".into();
+                    }
                 };
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
                 if crate::flight_recorder::enabled() {
@@ -574,7 +744,15 @@ async fn session(
                         selection.select(requested);
                         reports_audio_outputs = true;
                         let message = audio_output_state(selection, &audio_output);
-                        if send(&mut socket, message.clone()).await.is_err() { break "disconnected".into(); }
+                        if let Some(ws) = socket.as_mut()
+                            && send(ws, message.clone()).await.is_err()
+                        {
+                            if udp_session.is_some() {
+                                socket = None;
+                                continue;
+                            }
+                            break "disconnected".into();
+                        }
                         last_audio_message = Some(message);
                     }
                     #[cfg(not(all(feature = "media", target_os = "windows")))]
@@ -601,7 +779,11 @@ async fn session(
                         .unwrap_or(true);
                     let bind_ip = {
                         let node = state.node.read().await;
-                        match crate::udp_transport::select_bind_ip(&node.ips, dev_user().is_some()) {
+                        let loopback = dev_user().is_some()
+                            || (cfg!(test)
+                                && state.config.tailnet.serve_loopback
+                                && node.ips.iter().all(|ip| ip.is_loopback()));
+                        match crate::udp_transport::select_bind_ip(&node.ips, loopback) {
                             Ok(ip) => ip,
                             Err(error) => { tracing::warn!(%error, "UDP address unavailable"); break "udp-failed".into(); }
                         }
@@ -620,17 +802,10 @@ async fn session(
                     .await
                     {
                         Ok(session) => {
-                            let ready = json!({
-                                "type": "udp-ready",
-                                "port": session.port(),
-                                "address": bind_ip.to_string(),
-                                "token": session.token_hex(),
-                                "codec": session.video_codec().id(),
-                                "audio": session.audio_available(),
-                                "mtu": crate::udp_transport::UDP_VIDEO_CHUNK,
-                                "videoRepair": true,
-                            });
-                            if send(&mut socket, ready).await.is_err() {
+                            let ready = session.ready_payload("udp-ready");
+                            if socket.as_mut().is_none_or(|_| false)
+                                || send(socket.as_mut().unwrap(), ready).await.is_err()
+                            {
                                 session.close().await;
                                 break "disconnected".into();
                             }
@@ -698,8 +873,10 @@ async fn session(
         #[cfg(feature = "media")]
         crate::media::release_session_memory().await;
     }
-    let _ = send(&mut socket, json!({"type":"end","reason":reason})).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+    if let Some(mut ws) = socket {
+        let _ = send(&mut ws, json!({"type":"end","reason":reason})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Close(None))).await;
+    }
     crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
     tracing::info!(target: "nanoctl::status", %reason, "Viewer disconnected");
 }
@@ -826,6 +1003,8 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                     tracing::warn!(target: "nanoctl::status", %error, "Waiting for Tailscale");
                     waiting_for_tailscale = true;
                 }
+                state.invalidate_peer_cache().await;
+                state.tailnet.invalidate_cache().await;
                 let default_node = Node::default();
                 if *state.node.read().await != default_node {
                     *state.node.write().await = default_node;
@@ -1248,5 +1427,327 @@ mod tests {
         );
         assert_eq!(parse_audio_output_id(&json!({"outputId": 42})), None);
         assert_eq!(parse_audio_output_id(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn probe_peer_parallelizes_ipv4_and_ipv6_candidates_and_promotes_winner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Put an unreachable IPv6 candidate first and reachable IPv4 second.
+        // First-only probing fails after up to 400ms; parallel probing returns
+        // immediately with the reachable IPv4 promoted to index 0.
+        let unreachable_v6: IpAddr = "fd7a:115c:a1e0::dead".parse().unwrap();
+        let reachable_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let peer = crate::tailnet::Peer {
+            host_name: "dual-stack".into(),
+            ips: vec![unreachable_v6, reachable_v4],
+            online: true,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let found = super::probe_peer(peer, port)
+            .await
+            .expect("parallel probe must succeed via reachable candidate");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "parallel probe should not wait for unreachable candidate timeout"
+        );
+        assert_eq!(found.ips[0], reachable_v4);
+    }
+
+    #[tokio::test]
+    async fn hosts_cache_invalidates_on_tailnet_failure_and_recovers_immediately() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FlakyTailnet {
+            fail_peers: AtomicBool,
+            peer_calls: AtomicUsize,
+            invalidated_whois: AtomicUsize,
+            peer_port: u16,
+        }
+        impl Tailnet for FlakyTailnet {
+            fn peers(&self) -> crate::tailnet::BoxFuture<'_, Result<Vec<crate::tailnet::Peer>>> {
+                self.peer_calls.fetch_add(1, Ordering::SeqCst);
+                let fail = self.fail_peers.load(Ordering::SeqCst);
+                let port = self.peer_port;
+                Box::pin(async move {
+                    let _ = port;
+                    if fail {
+                        anyhow::bail!("tailscaled restarting");
+                    }
+                    Ok(vec![crate::tailnet::Peer {
+                        host_name: "peer-a".into(),
+                        dns_name: "peer-a.tail.ts.net".into(),
+                        ips: vec!["127.0.0.1".parse().unwrap()],
+                        online: true,
+                        ..Default::default()
+                    }])
+                })
+            }
+            fn status(&self) -> crate::tailnet::BoxFuture<'_, Result<Node>> {
+                Box::pin(async { Ok(Node::default()) })
+            }
+            fn whois(&self, _: SocketAddr) -> crate::tailnet::BoxFuture<'_, Result<Identity>> {
+                Box::pin(async { anyhow::bail!("whois failed") })
+            }
+            fn invalidate_whois(&self, _: IpAddr) -> crate::tailnet::BoxFuture<'_, ()> {
+                self.invalidated_whois.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_port = peer_listener.local_addr().unwrap().port();
+        let tailnet = Arc::new(FlakyTailnet {
+            fail_peers: AtomicBool::new(true),
+            peer_calls: AtomicUsize::new(0),
+            invalidated_whois: AtomicUsize::new(0),
+            peer_port,
+        });
+        let mut config = AgentConfig::default();
+        config.tailnet.port = peer_port;
+        config.tailnet.serve_loopback = true;
+        config.tailnet.discover_peers = true;
+        let state = ServerState::new(config, tailnet.clone());
+        state.node.write().await.owner = "owner@example.com".into();
+
+        // Pre-populate stale peer cache; a whois failure must invalidate it.
+        *state.hosts.lock().await = Some((std::time::Instant::now(), Vec::new()));
+        let mut ts_headers = HeaderMap::new();
+        ts_headers.insert(header::HOST, "100.64.0.1:7337".parse().unwrap());
+        assert!(
+            state
+                .authenticate(
+                    "100.64.0.2:40000".parse().unwrap(),
+                    &ts_headers,
+                    false,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(tailnet.invalidated_whois.load(Ordering::SeqCst), 1);
+        assert!(state.hosts.lock().await.is_none());
+
+        // Failed /v1/hosts discovery must NOT cache an empty list for 15s.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:7337".parse().unwrap());
+        headers.insert("Tailscale-User-Login", "owner@example.com".parse().unwrap());
+        let resp = super::hosts(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:50000".parse().unwrap()),
+            Extension(false),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.hosts.lock().await.is_none());
+
+        // Immediately recovering Tailscale must populate peers on the next call.
+        tailnet.fail_peers.store(false, Ordering::SeqCst);
+        let resp = super::hosts(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:50001".parse().unwrap()),
+            Extension(false),
+            headers,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(tailnet.peer_calls.load(Ordering::SeqCst), 2);
+        let cached = state.hosts.lock().await;
+        assert_eq!(cached.as_ref().unwrap().1.len(), 1);
+        assert_eq!(cached.as_ref().unwrap().1[0].host_name, "peer-a");
+    }
+
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn websocket_resume_migrates_control_without_tearing_down_udp_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn ws_connect(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: owner@example.com\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n",
+                port = addr.port()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !resp.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                resp.push(byte[0]);
+            }
+            let header_text = String::from_utf8_lossy(&resp);
+            assert!(
+                header_text.starts_with("HTTP/1.1 101"),
+                "expected 101 upgrade, got: {header_text}"
+            );
+            stream
+        }
+
+        async fn ws_send_text(stream: &mut tokio::net::TcpStream, text: &str) {
+            let payload = text.as_bytes();
+            let mask = [0x12, 0x34, 0x56, 0x78];
+            let mut frame = Vec::with_capacity(payload.len() + 14);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(0x80 | payload.len() as u8);
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i % 4]);
+            }
+            stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn ws_recv_json(stream: &mut tokio::net::TcpStream) -> Value {
+            let mut hdr = [0_u8; 2];
+            stream.read_exact(&mut hdr).await.unwrap();
+            let len_tag = (hdr[1] & 0x7f) as usize;
+            let len = if len_tag == 126 {
+                let mut ext = [0_u8; 2];
+                stream.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            } else if len_tag == 127 {
+                let mut ext = [0_u8; 8];
+                stream.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            } else {
+                len_tag
+            };
+            let mut payload = vec![0_u8; len];
+            stream.read_exact(&mut payload).await.unwrap();
+            serde_json::from_slice(&payload).unwrap()
+        }
+
+        let mut config = AgentConfig::default();
+        config.tailnet.serve_loopback = true;
+        config.features.remote_input = false;
+        config.features.system_audio = false;
+        let fake = Arc::new(crate::tailnet::FakeTailnet {
+            node: Node {
+                ips: vec!["127.0.0.1".parse().unwrap()],
+                owner: "owner@example.com".into(),
+                ..Default::default()
+            },
+            identity: Identity {
+                login: "owner@example.com".into(),
+                ..Default::default()
+            },
+        });
+        let state = ServerState::new(config, fake);
+        state.node.write().await.owner = "owner@example.com".into();
+        state.node.write().await.ips = vec!["127.0.0.1".parse().unwrap()];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state.clone(), false);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // 1. Initial connection + udp-start.
+        let mut ws1 = ws_connect(addr, "/v1/connect").await;
+        let hello = ws_recv_json(&mut ws1).await;
+        assert_eq!(hello["type"], "hello");
+        ws_send_text(
+            &mut ws1,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":false}"#,
+        )
+        .await;
+        let ready = ws_recv_json(&mut ws1).await;
+        assert_eq!(ready["type"], "udp-ready");
+        let port = ready["port"].as_u64().unwrap() as u16;
+        let token_hex = ready["token"].as_str().unwrap().to_owned();
+        let token = u64::from_str_radix(&token_hex, 16).unwrap();
+
+        // Establish UDP session with HELLO -> HELLO_ACK.
+        let udp_host = SocketAddr::new("127.0.0.1".parse().unwrap(), port);
+        let udp_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_client
+            .send_to(
+                &crate::udp_transport::encode_packet(
+                    crate::udp_transport::PacketKind::Hello,
+                    0,
+                    token,
+                    &[],
+                ),
+                udp_host,
+            )
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+            .await
+            .expect("HELLO_ACK")
+            .unwrap();
+        assert_eq!(
+            crate::udp_transport::decode_packet(&buf[..n])
+                .unwrap()
+                .0
+                .kind,
+            crate::udp_transport::PacketKind::HelloAck
+        );
+
+        // 2. Drop the first WebSocket (simulating Wi-Fi -> 5G TCP break).
+        drop(ws1);
+
+        // 3. Reconnect with ?resume=<token> and verify seamless udp-resumed.
+        let mut ws2 = ws_connect(addr, &format!("/v1/connect?resume={token_hex}")).await;
+        let resumed = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws2))
+            .await
+            .expect("udp-resumed");
+        assert_eq!(resumed["type"], "udp-resumed");
+        assert_eq!(resumed["port"].as_u64().unwrap() as u16, port);
+        assert_eq!(resumed["token"].as_str().unwrap(), token_hex);
+
+        // 4. Verify the existing UDP session is still alive on the exact same port/token.
+        udp_client
+            .send_to(
+                &crate::udp_transport::encode_packet(
+                    crate::udp_transport::PacketKind::Ping,
+                    0,
+                    token,
+                    &42_u64.to_le_bytes(),
+                ),
+                udp_host,
+            )
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+            .await
+            .expect("PONG on preserved UDP session")
+            .unwrap();
+        assert_eq!(
+            crate::udp_transport::decode_packet(&buf[..n])
+                .unwrap()
+                .0
+                .kind,
+            crate::udp_transport::PacketKind::Pong
+        );
+
+        // 5. Wrong resume token falls back to a fresh hello session.
+        let mut ws3 = ws_connect(addr, "/v1/connect?resume=0000000000000000").await;
+        let fresh = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws3))
+            .await
+            .expect("fresh hello on mismatched resume token");
+        assert_eq!(fresh["type"], "hello");
+
+        state.stop().await;
+        server_task.abort();
     }
 }

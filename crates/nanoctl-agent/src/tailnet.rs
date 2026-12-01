@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use crate::config::TailnetConfig;
 
 pub const CAPABILITY: &str = "extoci.lol/cap/nanoctl";
+const WHOIS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +56,12 @@ pub trait Tailnet: Send + Sync {
     }
     fn status(&self) -> BoxFuture<'_, Result<Node>>;
     fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>>;
+    fn invalidate_whois(&self, _ip: IpAddr) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn invalidate_cache(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn cert<'a>(
         &'a self,
         _: &'a str,
@@ -166,7 +173,7 @@ impl Tailnet for CliTailnet {
             // cache miss and put a tailscale CLI subprocess back in the connect path.
             let key = peer.ip();
             if let Some((time, identity)) = self.cache.lock().await.get(&key)
-                && time.elapsed() < Duration::from_secs(5)
+                && time.elapsed() < WHOIS_CACHE_TTL
             {
                 return Ok(identity.clone());
             }
@@ -182,21 +189,40 @@ impl Tailnet for CliTailnet {
             // uses the winner's cached identity instead of spawning whois again.
             let _flight = flight.lock().await;
             if let Some((time, identity)) = self.cache.lock().await.get(&key)
-                && time.elapsed() < Duration::from_secs(5)
+                && time.elapsed() < WHOIS_CACHE_TTL
             {
                 return Ok(identity.clone());
             }
-            let identity = parse_whois(
-                self.command(&["whois", "--json", &peer.to_string()])
-                    .await?,
-            )?;
+            let result = match self.command(&["whois", "--json", &peer.to_string()]).await {
+                Ok(value) => parse_whois(value),
+                Err(error) => Err(error),
+            };
+            let identity = match result {
+                Ok(identity) => identity,
+                Err(error) => {
+                    self.cache.lock().await.remove(&key);
+                    return Err(error);
+                }
+            };
             let mut cache = self.cache.lock().await;
-            cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(5));
+            cache.retain(|_, (time, _)| time.elapsed() < WHOIS_CACHE_TTL);
             if cache.len() >= 1024 {
                 cache.clear();
             }
             cache.insert(key, (Instant::now(), identity.clone()));
             Ok(identity)
+        })
+    }
+
+    fn invalidate_whois(&self, ip: IpAddr) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.cache.lock().await.remove(&ip);
+        })
+    }
+
+    fn invalidate_cache(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.cache.lock().await.clear();
         })
     }
 }
@@ -405,6 +431,22 @@ impl Tailnet for LazyTailnet {
     fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>> {
         Box::pin(async move { self.cli().await?.whois(peer).await })
     }
+    fn invalidate_whois(&self, ip: IpAddr) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let cli = self.cli.lock().await.clone();
+            if let Some(cli) = cli {
+                cli.invalidate_whois(ip).await;
+            }
+        })
+    }
+    fn invalidate_cache(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let cli = self.cli.lock().await.clone();
+            if let Some(cli) = cli {
+                cli.invalidate_cache().await;
+            }
+        })
+    }
 }
 
 pub fn real(config: &TailnetConfig) -> Arc<dyn Tailnet> {
@@ -543,6 +585,70 @@ mod tests {
         assert_eq!(two.unwrap().login, "owner@example.com");
         assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn invalidate_whois_and_cache_evict_stale_entries() {
+        let tailnet = CliTailnet {
+            path: PathBuf::from(if cfg!(windows) {
+                "missing-tailscale.exe"
+            } else {
+                "/missing/tailscale"
+            }),
+            cache: Mutex::new(HashMap::new()),
+            whois_flights: Mutex::new(HashMap::new()),
+        };
+        let ip1: IpAddr = "100.64.1.2".parse().unwrap();
+        let ip2: IpAddr = "100.64.1.3".parse().unwrap();
+        let identity = Identity {
+            login: "owner@example.com".into(),
+            ..Default::default()
+        };
+        {
+            let mut cache = tailnet.cache.lock().await;
+            cache.insert(ip1, (Instant::now(), identity.clone()));
+            cache.insert(ip2, (Instant::now(), identity));
+        }
+
+        tailnet.invalidate_whois(ip1).await;
+        assert!(tailnet.whois(SocketAddr::new(ip1, 40_000)).await.is_err());
+        assert_eq!(
+            tailnet
+                .whois(SocketAddr::new(ip2, 40_000))
+                .await
+                .unwrap()
+                .login,
+            "owner@example.com"
+        );
+
+        tailnet.invalidate_cache().await;
+        assert!(tailnet.whois(SocketAddr::new(ip2, 40_000)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_whois_failure_removes_entry_from_cache() {
+        let tailnet = CliTailnet {
+            path: PathBuf::from(if cfg!(windows) {
+                "missing-tailscale.exe"
+            } else {
+                "/missing/tailscale"
+            }),
+            cache: Mutex::new(HashMap::new()),
+            whois_flights: Mutex::new(HashMap::new()),
+        };
+        let ip: IpAddr = "100.64.1.9".parse().unwrap();
+        tailnet.cache.lock().await.insert(
+            ip,
+            (
+                Instant::now() - WHOIS_CACHE_TTL - Duration::from_secs(1),
+                Identity {
+                    login: "stale@example.com".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(tailnet.whois(SocketAddr::new(ip, 50_000)).await.is_err());
+        assert!(!tailnet.cache.lock().await.contains_key(&ip));
     }
 
     #[test]

@@ -804,11 +804,13 @@ impl LinkFeedback {
 
 #[cfg(feature = "udp")]
 pub struct UdpHostSession {
+    bind_ip: IpAddr,
     port: u16,
     token: u64,
     codec: VideoCodec,
     audio_available: bool,
     last_activity_ms: Arc<AtomicU64>,
+    roam_count: Arc<AtomicU64>,
     started_at: Instant,
     shutdown: watch::Sender<bool>,
     #[cfg(feature = "media")]
@@ -855,6 +857,7 @@ impl UdpHostSession {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let started_at = Instant::now();
         let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let roam_count = Arc::new(AtomicU64::new(0));
 
         let (link_feedback, _) = watch::channel(LinkFeedback::default());
         let (video_network, _) = watch::channel(None);
@@ -1034,6 +1037,7 @@ impl UdpHostSession {
             let peer_addr = peer_addr.clone();
             let udp_sink = udp_sink.clone();
             let last_activity_ms = last_activity_ms.clone();
+            let roam_count = roam_count.clone();
             let link_feedback = link_feedback.clone();
             let mut stop = shutdown_rx;
             #[cfg(feature = "media")]
@@ -1079,7 +1083,9 @@ impl UdpHostSession {
                     last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
 
                     // Update peer address seamlessly on initial HELLO or client roam.
-                    {
+                    // Fast path avoids taking a write lock on every incoming packet.
+                    let mut roamed = false;
+                    if *peer_addr.read().await != Some(from) {
                         let mut guard = peer_addr.write().await;
                         if *guard != Some(from) {
                             let peer_class = if from.ip().is_loopback() {
@@ -1087,18 +1093,31 @@ impl UdpHostSession {
                             } else {
                                 "tailnet"
                             };
+                            roamed = guard.is_some();
+                            if roamed {
+                                roam_count.fetch_add(1, Ordering::Relaxed);
+                            }
                             crate::flight_recorder::record_json(
                                 "udp",
                                 "udp.peer_changed",
                                 serde_json::json!({
                                     "peer_class": peer_class,
                                     "port": from.port(),
-                                    "initial": guard.is_none(),
+                                    "initial": !roamed,
+                                    "roamed": roamed,
                                 }),
                             );
-                            tracing::info!(peer_class, "UDP peer endpoint locked");
+                            tracing::info!(peer_class, roamed, "UDP peer endpoint locked");
                             *guard = Some(from);
                         }
+                    }
+                    if roamed && udp_sink.is_connected() {
+                        #[cfg(feature = "media")]
+                        {
+                            video_stream.needs_keyframe.store(true, Ordering::Release);
+                            keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                        }
+                        tracing::info!("UDP peer roamed; requesting immediate keyframe");
                     }
 
                     match hdr.kind {
@@ -1216,11 +1235,13 @@ impl UdpHostSession {
             "UDP session ready"
         );
         Ok(Self {
+            bind_ip,
             port,
             token,
             codec,
             audio_available,
             last_activity_ms,
+            roam_count,
             started_at,
             shutdown,
             #[cfg(feature = "media")]
@@ -1247,12 +1268,37 @@ impl UdpHostSession {
         })
     }
 
+    pub fn bind_ip(&self) -> IpAddr {
+        self.bind_ip
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
 
     pub fn token_hex(&self) -> String {
         format!("{:016x}", self.token)
+    }
+
+    pub fn matches_token(&self, token_hex: &str) -> bool {
+        token_hex.len() == 16 && u64::from_str_radix(token_hex, 16).ok() == Some(self.token)
+    }
+
+    pub fn roam_count(&self) -> u64 {
+        self.roam_count.load(Ordering::Acquire)
+    }
+
+    pub fn ready_payload(&self, kind: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": kind,
+            "port": self.port(),
+            "address": self.bind_ip().to_string(),
+            "token": self.token_hex(),
+            "codec": self.video_codec().id(),
+            "audio": self.audio_available(),
+            "mtu": UDP_VIDEO_CHUNK,
+            "videoRepair": true,
+        })
     }
 
     pub fn video_codec(&self) -> VideoCodec {
@@ -2090,6 +2136,94 @@ mod tests {
                 encode_feedback(message).unwrap().as_slice()
             );
         }
+    }
+
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn udp_roam_migrates_peer_endpoint_with_same_token_and_rejects_wrong_token() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let token_hex = session.token_hex();
+        assert!(session.matches_token(&token_hex));
+        assert!(!session.matches_token("0000000000000000"));
+        assert!(!session.matches_token("short"));
+        let token = u64::from_str_radix(&token_hex, 16).unwrap();
+
+        #[cfg(feature = "media")]
+        let mut kf_rx = session.keyframe_requests();
+
+        let client_wifi = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_cell = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let intruder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Initial HELLO on Wi-Fi socket.
+        client_wifi
+            .send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), host)
+            .await
+            .unwrap();
+        let mut buf = [0_u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client_wifi.recv_from(&mut buf))
+            .await
+            .expect("initial HELLO_ACK")
+            .unwrap();
+        assert_eq!(
+            decode_packet(&buf[..n]).unwrap().0.kind,
+            PacketKind::HelloAck
+        );
+        assert_eq!(session.roam_count(), 0);
+        #[cfg(feature = "media")]
+        let kf_before_roam = *kf_rx.borrow_and_update();
+
+        // Intruder with wrong token must not hijack peer_addr or increment roam_count.
+        intruder
+            .send_to(&encode_packet(PacketKind::Hello, 0, token ^ 1, &[]), host)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(session.roam_count(), 0);
+
+        // Seamless roam to cellular socket with same authenticated token.
+        let roam_started = Instant::now();
+        client_cell
+            .send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), host)
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client_cell.recv_from(&mut buf))
+            .await
+            .expect("roam HELLO_ACK")
+            .unwrap();
+        assert_eq!(
+            decode_packet(&buf[..n]).unwrap().0.kind,
+            PacketKind::HelloAck
+        );
+        assert!(roam_started.elapsed() < Duration::from_millis(200));
+        assert_eq!(session.roam_count(), 1);
+        #[cfg(feature = "media")]
+        assert!(
+            *kf_rx.borrow_and_update() > kf_before_roam,
+            "roam must request an immediate keyframe"
+        );
+
+        // Subsequent video packets must route to the migrated cellular socket.
+        let frame = Bytes::from_static(&[1, 0, 0, 0, 1, 0xaa, 0xbb]);
+        assert!(session.test_sink.send_video(&frame, true).await.unwrap());
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client_cell.recv_from(&mut buf))
+            .await
+            .expect("video routed to roamed socket")
+            .unwrap();
+        assert_eq!(decode_packet(&buf[..n]).unwrap().1, &frame[..]);
+
+        session.close().await;
     }
 }
 
