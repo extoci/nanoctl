@@ -60,6 +60,7 @@ pub struct ControllersUi {
     pub dragging_3d: bool,
     pub last_drag_pos: Option<(f32, f32)>,
     pub prev_3d_frame: Option<Arc<RenderImage>>,
+    pub window_active: bool,
 }
 
 impl Default for ControllersUi {
@@ -84,6 +85,7 @@ impl Default for ControllersUi {
             dragging_3d: false,
             last_drag_pos: None,
             prev_3d_frame: None,
+            window_active: true,
         }
     }
 }
@@ -102,6 +104,21 @@ impl ControllersUi {
         }
         self.preview = false;
         self.preview_pulse_until = None;
+        self.dragging_3d = false;
+        self.last_drag_pos = None;
+    }
+
+    pub fn stop_actuators(&mut self) {
+        self.preview_pulse_until = None;
+        self.preview_output.rumble_left = 0;
+        self.preview_output.rumble_right = 0;
+        self.preview_output.left_trigger = TriggerEffect::Off;
+        self.preview_output.right_trigger = TriggerEffect::Off;
+        self.dragging_3d = false;
+        self.last_drag_pos = None;
+        if let Some(hub) = &self.hub {
+            hub.send(ControllerCommand::StopActuators);
+        }
     }
 
     pub fn active_controller(&mut self) -> (Vec<ControllerState>, Option<ControllerState>) {
@@ -229,11 +246,36 @@ fn scaled_rgb_u32(c: [u8; 3], factor: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+fn format_controller_meta(c: &ControllerState) -> String {
+    let mut meta = Vec::new();
+    meta.push(c.colorway.name.to_string());
+    if let Some(t) = c.transport {
+        meta.push(t.label().to_string());
+    }
+    if let Some(pct) = c.battery_percent {
+        if c.charging {
+            meta.push(format!("{pct}% charging"));
+        } else {
+            meta.push(format!("{pct}%"));
+        }
+    }
+    if c.poll_hz > 0 {
+        meta.push(format!("{} Hz", c.poll_hz));
+    }
+    meta.join(" · ")
+}
+
 pub fn render_controllers_view(
     app: &mut AppView,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
+    let win_active = window.is_window_active();
+    if app.controllers.window_active && !win_active {
+        app.controllers.stop_actuators();
+    }
+    app.controllers.window_active = win_active;
+
     let (controllers, active) = app.controllers.active_controller();
     let preview_on = app.controllers.preview;
     let view_3d = app.controllers.view_3d;
@@ -271,6 +313,7 @@ pub fn render_controllers_view(
                     cx.listener(|this, _, _, cx| {
                         this.show_controllers = false;
                         this.controllers.close();
+                        this.editing = true;
                         cx.notify();
                     }),
                 ),
@@ -303,20 +346,23 @@ pub fn render_controllers_view(
         );
 
     if let Some(c) = &active {
-        let mut meta = Vec::new();
-        meta.push(c.colorway.name.to_string());
-        if let Some(t) = c.transport {
-            meta.push(t.label().to_string());
-        }
-        if let Some(pct) = c.battery_percent {
-            if c.charging {
-                meta.push(format!("{pct}% charging"));
-            } else {
-                meta.push(format!("{pct}%"));
-            }
-        }
+        let meta = format_controller_meta(c);
         if !meta.is_empty() {
-            top_left = top_left.child(div().text_xs().text_color(muted).child(meta.join(" · ")));
+            top_left = top_left.child(div().text_xs().text_color(muted).child(meta));
+        }
+        if let Some(err) = &c.last_error {
+            top_left = top_left.child(
+                div()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x2a1818))
+                    .border_1()
+                    .border_color(rgb(0x522626))
+                    .text_xs()
+                    .text_color(rgb(0xff9b93))
+                    .child(format!("HID error: {err}")),
+            );
         }
     }
 
@@ -1978,4 +2024,43 @@ fn rumble_bar(
                 .text_color(rgb(0xa4abb5))
                 .child(format!("{pct:3}%")),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dualsense::{DualSenseColorway, Transport};
+
+    #[test]
+    fn format_controller_meta_includes_transport_battery_and_poll_hz() {
+        let mut c = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::WHITE,
+        );
+        c.transport = Some(Transport::Usb);
+        c.battery_percent = Some(85);
+        c.charging = true;
+        c.poll_hz = 250;
+        assert_eq!(
+            format_controller_meta(&c),
+            "White · USB · 85% charging · 250 Hz"
+        );
+
+        c.charging = false;
+        c.poll_hz = 0;
+        c.transport = None;
+        assert_eq!(format_controller_meta(&c), "White · 85%");
+    }
+
+    #[test]
+    fn scaled_rgb_u32_clamps_factor() {
+        assert_eq!(scaled_rgb_u32([0xff, 0x80, 0x00], 1.5), 0xff8000);
+        assert_eq!(scaled_rgb_u32([0xff, 0x80, 0x00], -0.5), 0x000000);
+        assert_eq!(
+            scaled_rgb_u32([100, 200, 50], 0.5),
+            (50 << 16) | (100 << 8) | 25
+        );
+    }
 }
