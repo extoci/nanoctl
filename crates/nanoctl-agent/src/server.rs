@@ -18,7 +18,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use futures_util::SinkExt;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, watch};
 
@@ -311,18 +310,20 @@ async fn hosts(
             .is_none_or(|(time, _)| time.elapsed() >= Duration::from_secs(15))
         {
             let peers = state.tailnet.peers().await.unwrap_or_default();
-            let probes = peers
-                .into_iter()
-                .filter(|p| {
-                    !p.ips.iter().any(|ip| node.ips.contains(ip))
-                        && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
-                })
-                .map(|p| probe_peer(p, state.config.tailnet.port));
-            let mut peers: Vec<_> = futures_util::future::join_all(probes)
-                .await
-                .into_iter()
-                .flatten()
-                .collect();
+            let mut probe_tasks = tokio::task::JoinSet::new();
+            for p in peers.into_iter().filter(|p| {
+                !p.ips.iter().any(|ip| node.ips.contains(ip))
+                    && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
+            }) {
+                let port = state.config.tailnet.port;
+                probe_tasks.spawn(probe_peer(p, port));
+            }
+            let mut peers = Vec::new();
+            while let Some(result) = probe_tasks.join_next().await {
+                if let Ok(Some(peer)) = result {
+                    peers.push(peer);
+                }
+            }
             peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
             *cache = Some((std::time::Instant::now(), peers));
         }
@@ -479,6 +480,7 @@ async fn session(
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
+    #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
     let (outgoing, mut messages) = tokio::sync::mpsc::channel::<Value>(64);
     #[cfg(feature = "udp")]
     let (audio_output, _) = watch::channel(None);
@@ -665,7 +667,7 @@ async fn session(
         crate::media::release_session_memory().await;
     }
     let _ = send(&mut socket, json!({"type":"end","reason":reason})).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
     tracing::info!(target: "nanoctl::status", %reason, "Viewer disconnected");
 }
 

@@ -1,9 +1,9 @@
+use crate::display::RgbaImage;
 use anyhow::{Context, Result, ensure};
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
-use xcap::image::RgbaImage;
 
 #[derive(Default)]
 pub(super) struct RgbaResizer {
@@ -47,7 +47,77 @@ impl RgbaResizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcap::image::{Rgba, imageops};
+    use crate::display::Rgba;
+
+    /// Separable triangle-filter convolution reference (identical kernel to
+    /// `fast_image_resize::FilterType::Bilinear` and `imageops::FilterType::Triangle`).
+    fn reference_triangle_resize(source: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+        #[allow(clippy::too_many_arguments)]
+        fn resample_1d(
+            src: &[u8],
+            src_len: usize,
+            dst_len: usize,
+            stride: usize,
+            pixel_step: usize,
+            dst: &mut [u8],
+            dst_stride: usize,
+            dst_step: usize,
+            lines: usize,
+        ) {
+            let ratio = src_len as f64 / dst_len as f64;
+            let filter_scale = ratio.max(1.0);
+            let support = filter_scale;
+            let mut weights = Vec::new();
+            for out_idx in 0..dst_len {
+                let center = (out_idx as f64 + 0.5) * ratio;
+                let left = ((center - support).floor() as isize).max(0) as usize;
+                let right = ((center + support).ceil() as isize).min(src_len as isize) as usize;
+                weights.clear();
+                let mut sum = 0.0f64;
+                for i in left..right {
+                    let dist = ((i as f64 + 0.5) - center).abs() / filter_scale;
+                    let w = (1.0 - dist).max(0.0);
+                    if w > 0.0 {
+                        weights.push((i, w));
+                        sum += w;
+                    }
+                }
+                for line in 0..lines {
+                    let mut acc = [0.0f64; 4];
+                    for &(i, w) in &weights {
+                        let off = line * stride + i * pixel_step;
+                        for c in 0..4 {
+                            acc[c] += f64::from(src[off + c]) * w;
+                        }
+                    }
+                    let out_off = line * dst_stride + out_idx * dst_step;
+                    for c in 0..4 {
+                        dst[out_off + c] = (acc[c] / sum).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        let sw = source.width() as usize;
+        let sh = source.height() as usize;
+        let tw = target_w as usize;
+        let th = target_h as usize;
+        let mut horiz = vec![0u8; tw * sh * 4];
+        resample_1d(
+            source.as_raw(),
+            sw,
+            tw,
+            sw * 4,
+            4,
+            &mut horiz,
+            tw * 4,
+            4,
+            sh,
+        );
+        let mut out = vec![0u8; tw * th * 4];
+        resample_1d(&horiz, sh, th, 4, tw * 4, &mut out, 4, tw * 4, tw);
+        RgbaImage::from_raw(target_w, target_h, out).unwrap()
+    }
 
     #[test]
     fn triangle_matches_reference_across_dimensions_and_reuses_scratch() {
@@ -56,7 +126,7 @@ mod tests {
         });
         let mut resizer = RgbaResizer::default();
         for (width, height) in [(48, 36), (80, 60), (32, 24), (96, 72), (2, 2)] {
-            let expected = imageops::resize(&source, width, height, imageops::FilterType::Triangle);
+            let expected = reference_triangle_resize(&source, width, height);
             let actual = resizer
                 .resize(source.as_raw(), 80, 60, width, height)
                 .unwrap();

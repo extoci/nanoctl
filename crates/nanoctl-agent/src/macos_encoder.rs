@@ -859,7 +859,7 @@ struct CopyRect {
 }
 
 fn copy_surface_rect(
-    image: &xcap::image::ImageBuffer<xcap::image::Rgba<u8>, impl std::ops::Deref<Target = [u8]>>,
+    image: &crate::display::ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     format: PixelFormat,
     destination: &mut [u8],
     bytes_per_row: usize,
@@ -879,7 +879,7 @@ fn copy_surface_rect(
 }
 
 fn copy_pixels_to_bgra_surface(
-    image: &xcap::image::ImageBuffer<xcap::image::Rgba<u8>, impl std::ops::Deref<Target = [u8]>>,
+    image: &crate::display::ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     format: PixelFormat,
     surface: &IOSurface,
     constant_mb: Option<&[u8]>,
@@ -1115,11 +1115,11 @@ mod tests {
         after[outside..outside + 4].copy_from_slice(&[99, 88, 77, 255]);
         let surface = IOSurface::create(width, height, BGRA, 4).unwrap();
         let before_image =
-            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, before.clone())
+            crate::display::ImageBuffer::from_raw(width as u32, height as u32, before.clone())
                 .unwrap();
         copy_pixels_to_bgra_surface(&before_image, PixelFormat::Bgra, &surface, None).unwrap();
         let after_image =
-            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, after).unwrap();
+            crate::display::ImageBuffer::from_raw(width as u32, height as u32, after).unwrap();
         let mut map = vec![1_u8; width.div_ceil(16) * height.div_ceil(16)];
         map[width.div_ceil(16) + 1] = 0;
         copy_pixels_to_bgra_surface(&after_image, PixelFormat::Bgra, &surface, Some(&map)).unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
             *byte = (index.wrapping_mul(31) % 251) as u8;
         }
         let image =
-            xcap::image::ImageBuffer::from_raw(width as u32, height as u32, pixels).unwrap();
+            crate::display::ImageBuffer::from_raw(width as u32, height as u32, pixels).unwrap();
         let surface = IOSurface::create(width, height, BGRA, 4).unwrap();
         let iterations = 100;
         let full_started = Instant::now();

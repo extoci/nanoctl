@@ -348,23 +348,28 @@ fn windows_worker() -> Option<&'static WindowsWorker> {
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct WindowsOutputs {
-    devices: Vec<(u64, cpal::platform::WasapiDevice)>,
+    devices: Vec<(u64, cpal::Device)>,
     next_id: u64,
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsOutputs {
     fn refresh(&mut self) -> Result<Vec<AudioOutput>> {
-        use cpal::traits::HostTrait;
+        use cpal::traits::{DeviceTrait, HostTrait};
 
-        let host = cpal::platform::WasapiHost::new()?;
-        let default = host.default_output_device();
+        let host = cpal::host_from_id(cpal::HostId::Wasapi)?;
+        let default_id = host
+            .default_output_device()
+            .and_then(|device| device.id().ok());
         let mut devices = Vec::new();
         for device in host.output_devices()? {
+            let device_id = device.id().ok();
             let id = self
                 .devices
                 .iter()
-                .find_map(|(id, previous)| (previous == &device).then_some(*id))
+                .find_map(|(id, previous)| {
+                    (device_id.is_some() && previous.id().ok() == device_id).then_some(*id)
+                })
                 .unwrap_or_else(|| {
                     self.next_id += 1;
                     self.next_id
@@ -376,8 +381,11 @@ impl WindowsOutputs {
             .iter()
             .map(|(id, device)| AudioOutput {
                 id: id.to_string(),
-                name: device.name().unwrap_or_else(|_| format!("Output {id}")),
-                is_default: default.as_ref() == Some(device),
+                name: device
+                    .description()
+                    .map(|desc| desc.name().to_owned())
+                    .unwrap_or_else(|_| format!("Output {id}")),
+                is_default: default_id.is_some() && device.id().ok() == default_id,
             })
             .collect();
         self.devices = devices;
@@ -410,21 +418,21 @@ fn capture(output: &str) -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
 
 #[cfg(target_os = "windows")]
 fn windows_capture(
-    device: &cpal::platform::WasapiDevice,
+    device: &cpal::Device,
     sender: mpsc::Sender<Vec<i16>>,
     failed: tokio::sync::oneshot::Sender<()>,
-) -> Result<cpal::platform::WasapiStream> {
-    use cpal::traits::StreamTrait;
+) -> Result<cpal::Stream> {
+    use cpal::traits::{DeviceTrait, StreamTrait};
     let config = device
         .default_output_config()
         .context("reading Windows output mix format")?;
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => windows_stream::<f32>(device, &config.into(), sender, failed),
-        cpal::SampleFormat::I16 => windows_stream::<i16>(device, &config.into(), sender, failed),
-        cpal::SampleFormat::U16 => windows_stream::<u16>(device, &config.into(), sender, failed),
-        cpal::SampleFormat::U8 => windows_stream::<u8>(device, &config.into(), sender, failed),
-        cpal::SampleFormat::I32 => windows_stream::<i32>(device, &config.into(), sender, failed),
-        cpal::SampleFormat::I64 => windows_stream::<i64>(device, &config.into(), sender, failed),
+        cpal::SampleFormat::F32 => windows_stream::<f32>(device, config.into(), sender, failed),
+        cpal::SampleFormat::I16 => windows_stream::<i16>(device, config.into(), sender, failed),
+        cpal::SampleFormat::U16 => windows_stream::<u16>(device, config.into(), sender, failed),
+        cpal::SampleFormat::U8 => windows_stream::<u8>(device, config.into(), sender, failed),
+        cpal::SampleFormat::I32 => windows_stream::<i32>(device, config.into(), sender, failed),
+        cpal::SampleFormat::I64 => windows_stream::<i64>(device, config.into(), sender, failed),
         format => anyhow::bail!("unsupported loopback format {format:?}"),
     }?;
     stream.play()?;
@@ -433,18 +441,18 @@ fn windows_capture(
 
 #[cfg(target_os = "windows")]
 fn windows_stream<T>(
-    device: &cpal::platform::WasapiDevice,
-    config: &cpal::StreamConfig,
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
     sender: mpsc::Sender<Vec<i16>>,
     failed: tokio::sync::oneshot::Sender<()>,
-) -> Result<cpal::platform::WasapiStream>
+) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::Sample,
     f32: cpal::FromSample<T>,
 {
     use cpal::traits::DeviceTrait;
     let channels = usize::from(config.channels);
-    let rate = u64::from(config.sample_rate.0);
+    let rate = u64::from(config.sample_rate);
     let mut phase = 0_u64;
     let mut frame = Vec::with_capacity(SAMPLES);
     let mut failed = Some(failed);

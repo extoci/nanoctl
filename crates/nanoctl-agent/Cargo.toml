@@ -28,6 +28,7 @@ capture = [
   "dep:xcap",
   "dep:xcb",
   "dep:libc",
+  "dep:yuv",
 ]
 media = [
   "capture",
@@ -51,28 +52,28 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-arboard = { version = "3.6", optional = true }
-axum = { version = "0.8", features = ["ws"] }
+arboard = { version = "3.6", default-features = false, optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
-async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", default-features = false, features = [
+  "std",
+  "help",
+  "usage",
+  "error-context",
+  "color",
+  "derive",
+] }
 directories = "6.0"
 ed25519-dalek = "3.0"
 enigo = { version = "0.6.1", optional = true }
-futures-util = "=0.3.32"
 hostname = "0.4"
 nanoctl-update = { path = "../nanoctl-update" }
-reqwest = { version = "0.13", default-features = false, features = [
-  "json",
-  "rustls-no-provider",
-  "http2",
-] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-semver = "1.0"
 sha2 = "0.11"
 tokio = { version = "1.49", features = [
   "macros",
@@ -84,17 +85,20 @@ tokio = { version = "1.49", features = [
 ] }
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "fmt",
+  "ansi",
+  "std",
+] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.24", default-features = false, features = ["v4"] }
 openh264 = { version = "0.9.7", optional = true }
 openh264-sys2 = { version = "0.9.7", optional = true }
 opus = { version = "0.4", optional = true }
-xcap = { version = "0.9.7", features = ["wgc"], optional = true }
-x509-parser = "0.16"
-yuv = "0.8.21"
+yuv = { version = "0.8.21", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+xcap = { version = "0.9.7", optional = true }
 xcb = { version = "1.7", features = ["damage", "randr"], optional = true }
 libc = { version = "0.2", optional = true }
 x11rb = { version = "0.13", features = ["xkb", "xtest"], optional = true }
@@ -103,7 +107,9 @@ cros-codecs = { version = "0.0.6", features = ["vaapi"], optional = true }
 cros-libva = { version = "0.0.12", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-cf = { version = "0.9.3", optional = true }
+apple-cf = { version = "0.9.3", default-features = false, features = [
+  "iosurface",
+], optional = true }
 block2 = { version = "0.6.2", optional = true }
 dispatch2 = { version = "0.3.1", optional = true }
 objc2 = { version = "0.6.4", optional = true }
@@ -113,6 +119,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 ], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
   "CGDirectDisplay",
+  "CGDisplayConfiguration",
+  "CGError",
 ], optional = true }
 objc2-core-media = { version = "0.3.2", default-features = false, features = [
   "CMSampleBuffer",
@@ -120,6 +128,9 @@ objc2-core-media = { version = "0.3.2", default-features = false, features = [
   "objc2-core-video",
 ], optional = true }
 objc2-core-video = { version = "0.3.2", default-features = false, features = [
+  "CVBase",
+  "CVBuffer",
+  "CVImageBuffer",
   "CVPixelBuffer",
   "CVReturn",
 ], optional = true }
@@ -145,7 +156,7 @@ videotoolbox = { version = "0.18.1", default-features = false, features = [
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = { version = "0.8", optional = true }
 anstyle-query = "1.1.5"
-cpal = { version = "0.16", optional = true }
+cpal = { version = "0.18", optional = true }
 fast_image_resize = { version = "6.2", default-features = false, features = [
   "std",
   "only_u8x4",
@@ -171,8 +182,6 @@ windows = { version = "0.62.2", features = [
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
   "Win32_System_Threading",
-  "Win32_System_ProcessStatus",
-  "Win32_UI_WindowsAndMessaging",
   "Win32_System_Power",
   "Win32_NetworkManagement_WiFi",
   "Win32_Media",
@@ -190,10 +199,14 @@ pkg-config = { version = "0.3", optional = true }
 proptest = "1.11.0"
 rcgen = "0.13"
 tempfile = "3.24"
-tokio-tungstenite = "0.29"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
-codegen-units = 1
 lto = "thin"
 opt-level = 3
 panic = "unwind"

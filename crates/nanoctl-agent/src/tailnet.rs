@@ -1,13 +1,14 @@
 use std::{
     collections::HashMap,
+    future::Future,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -46,15 +47,21 @@ pub struct Identity {
     pub grants: Option<Vec<Value>>,
 }
 
-#[async_trait]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 pub trait Tailnet: Send + Sync {
-    async fn peers(&self) -> Result<Vec<Peer>> {
-        Ok(Vec::new())
+    fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
-    async fn status(&self) -> Result<Node>;
-    async fn whois(&self, peer: SocketAddr) -> Result<Identity>;
-    async fn cert(&self, _: &str, _: &std::path::Path, _: &std::path::Path) -> Result<()> {
-        bail!("certificate issuance is unavailable");
+    fn status(&self) -> BoxFuture<'_, Result<Node>>;
+    fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>>;
+    fn cert<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a std::path::Path,
+        _: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { bail!("certificate issuance is unavailable") })
     }
 }
 
@@ -116,73 +123,81 @@ impl CliTailnet {
     }
 }
 
-#[async_trait]
 impl Tailnet for CliTailnet {
-    async fn peers(&self) -> Result<Vec<Peer>> {
-        parse_peers(self.command(&["status", "--json"]).await?)
+    fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
+        Box::pin(async move { parse_peers(self.command(&["status", "--json"]).await?) })
     }
-    async fn cert(&self, dns: &str, cert: &std::path::Path, key: &std::path::Path) -> Result<()> {
-        crate::tls::validate_dns_name(dns)?;
-        let output = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new(&self.path)
-                .arg("cert")
-                .arg("--cert-file")
-                .arg(cert)
-                .arg("--key-file")
-                .arg(key)
-                .arg(dns)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .context("tailscale cert timed out")??;
-        if !output.status.success() {
-            bail!("tailscale cert failed; {}", crate::tls::CERT_HINT);
-        }
-        Ok(())
+    fn cert<'a>(
+        &'a self,
+        dns: &'a str,
+        cert: &'a std::path::Path,
+        key: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            crate::tls::validate_dns_name(dns)?;
+            let output = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::process::Command::new(&self.path)
+                    .arg("cert")
+                    .arg("--cert-file")
+                    .arg(cert)
+                    .arg("--key-file")
+                    .arg(key)
+                    .arg(dns)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .context("tailscale cert timed out")??;
+            if !output.status.success() {
+                bail!("tailscale cert failed; {}", crate::tls::CERT_HINT);
+            }
+            Ok(())
+        })
     }
-    async fn status(&self) -> Result<Node> {
-        parse_status(self.command(&["status", "--json"]).await?)
+    fn status(&self) -> BoxFuture<'_, Result<Node>> {
+        Box::pin(async move { parse_status(self.command(&["status", "--json"]).await?) })
     }
 
-    async fn whois(&self, peer: SocketAddr) -> Result<Identity> {
-        // Tailscale identity belongs to the node address, not the ephemeral
-        // source port. Keying the cache by SocketAddr made every reconnect a
-        // cache miss and put a tailscale CLI subprocess back in the connect path.
-        let key = peer.ip();
-        if let Some((time, identity)) = self.cache.lock().await.get(&key)
-            && time.elapsed() < Duration::from_secs(5)
-        {
-            return Ok(identity.clone());
-        }
-        let flight = {
-            let mut flights = self.whois_flights.lock().await;
-            if flights.len() >= 1024 {
-                flights.clear();
+    fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>> {
+        Box::pin(async move {
+            // Tailscale identity belongs to the node address, not the ephemeral
+            // source port. Keying the cache by SocketAddr made every reconnect a
+            // cache miss and put a tailscale CLI subprocess back in the connect path.
+            let key = peer.ip();
+            if let Some((time, identity)) = self.cache.lock().await.get(&key)
+                && time.elapsed() < Duration::from_secs(5)
+            {
+                return Ok(identity.clone());
             }
-            flights.entry(key).or_default().clone()
-        };
-        // /v1/info and /v1/connect can authenticate in parallel. Single-flight
-        // the subprocess per node so only the loser of that race waits; it then
-        // uses the winner's cached identity instead of spawning whois again.
-        let _flight = flight.lock().await;
-        if let Some((time, identity)) = self.cache.lock().await.get(&key)
-            && time.elapsed() < Duration::from_secs(5)
-        {
-            return Ok(identity.clone());
-        }
-        let identity = parse_whois(
-            self.command(&["whois", "--json", &peer.to_string()])
-                .await?,
-        )?;
-        let mut cache = self.cache.lock().await;
-        cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(5));
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(key, (Instant::now(), identity.clone()));
-        Ok(identity)
+            let flight = {
+                let mut flights = self.whois_flights.lock().await;
+                if flights.len() >= 1024 {
+                    flights.clear();
+                }
+                flights.entry(key).or_default().clone()
+            };
+            // /v1/info and /v1/connect can authenticate in parallel. Single-flight
+            // the subprocess per node so only the loser of that race waits; it then
+            // uses the winner's cached identity instead of spawning whois again.
+            let _flight = flight.lock().await;
+            if let Some((time, identity)) = self.cache.lock().await.get(&key)
+                && time.elapsed() < Duration::from_secs(5)
+            {
+                return Ok(identity.clone());
+            }
+            let identity = parse_whois(
+                self.command(&["whois", "--json", &peer.to_string()])
+                    .await?,
+            )?;
+            let mut cache = self.cache.lock().await;
+            cache.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(5));
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(key, (Instant::now(), identity.clone()));
+            Ok(identity)
+        })
     }
 }
 
@@ -372,19 +387,23 @@ impl LazyTailnet {
     }
 }
 
-#[async_trait]
 impl Tailnet for LazyTailnet {
-    async fn peers(&self) -> Result<Vec<Peer>> {
-        self.cli().await?.peers().await
+    fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
+        Box::pin(async move { self.cli().await?.peers().await })
     }
-    async fn cert(&self, dns: &str, cert: &std::path::Path, key: &std::path::Path) -> Result<()> {
-        self.cli().await?.cert(dns, cert, key).await
+    fn cert<'a>(
+        &'a self,
+        dns: &'a str,
+        cert: &'a std::path::Path,
+        key: &'a std::path::Path,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.cli().await?.cert(dns, cert, key).await })
     }
-    async fn status(&self) -> Result<Node> {
-        self.cli().await?.status().await
+    fn status(&self) -> BoxFuture<'_, Result<Node>> {
+        Box::pin(async move { self.cli().await?.status().await })
     }
-    async fn whois(&self, peer: SocketAddr) -> Result<Identity> {
-        self.cli().await?.whois(peer).await
+    fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>> {
+        Box::pin(async move { self.cli().await?.whois(peer).await })
     }
 }
 
@@ -414,13 +433,12 @@ pub struct FakeTailnet {
 }
 
 #[cfg(test)]
-#[async_trait]
 impl Tailnet for FakeTailnet {
-    async fn status(&self) -> Result<Node> {
-        Ok(self.node.clone())
+    fn status(&self) -> BoxFuture<'_, Result<Node>> {
+        Box::pin(async move { Ok(self.node.clone()) })
     }
-    async fn whois(&self, _: SocketAddr) -> Result<Identity> {
-        Ok(self.identity.clone())
+    fn whois(&self, _: SocketAddr) -> BoxFuture<'_, Result<Identity>> {
+        Box::pin(async move { Ok(self.identity.clone()) })
     }
 }
 

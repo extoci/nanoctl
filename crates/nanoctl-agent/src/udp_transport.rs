@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::RwLock;
+#[cfg(feature = "udp")]
+use tokio::sync::watch;
 
 #[cfg(feature = "udp")]
 use crate::codec::VideoCodec;

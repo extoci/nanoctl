@@ -3,6 +3,7 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "x264")]
     build_x264();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
