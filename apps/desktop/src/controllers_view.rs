@@ -3,10 +3,12 @@
 
 use crate::AppView;
 use crate::controller_hub::{
-    ControllerCommand, ControllerHub, ControllerState, preview_dualsense_state,
+    ControllerCommand, ControllerHub, ControllerKind, ControllerState, preview_dualsense_state,
+    preview_dualshock4_state,
 };
 use crate::dualsense::{
-    DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS, TriggerEffect,
+    DS4_PREVIEW_COLORWAYS, DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS,
+    TriggerEffect,
 };
 use crate::dualsense_3d::render_dualsense_3d_image;
 use crate::dualsense_svg::render_dualsense_canvas;
@@ -24,10 +26,26 @@ pub enum TriggerTarget {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewModel {
+    DualSense,
+    DualShock4,
+}
+
+impl PreviewModel {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::DualSense => "preview:dualsense",
+            Self::DualShock4 => "preview:dualshock4",
+        }
+    }
+}
+
 pub struct ControllersUi {
     pub hub: Option<ControllerHub>,
     pub selected_id: Option<String>,
     pub preview: bool,
+    pub preview_model: PreviewModel,
     pub preview_started: Instant,
     pub preview_output: DualSenseOutput,
     pub preview_rainbow: bool,
@@ -49,6 +67,7 @@ impl Default for ControllersUi {
             hub: None,
             selected_id: None,
             preview: false,
+            preview_model: PreviewModel::DualSense,
             preview_started: Instant::now(),
             preview_output: DualSenseOutput::default(),
             preview_rainbow: false,
@@ -98,11 +117,25 @@ impl ControllersUi {
                 }
             }
             let t = self.preview_started.elapsed().as_secs_f32();
-            let cw = PREVIEW_COLORWAYS[self.preview_colorway_idx % PREVIEW_COLORWAYS.len()];
-            let demo = preview_dualsense_state(t, self.preview_output, self.preview_rainbow, cw);
+            let demo = match self.preview_model {
+                PreviewModel::DualSense => {
+                    let cw = PREVIEW_COLORWAYS[self.preview_colorway_idx % PREVIEW_COLORWAYS.len()];
+                    preview_dualsense_state(t, self.preview_output, self.preview_rainbow, cw)
+                }
+                PreviewModel::DualShock4 => {
+                    let cw = DS4_PREVIEW_COLORWAYS
+                        [self.preview_colorway_idx % DS4_PREVIEW_COLORWAYS.len()];
+                    preview_dualshock4_state(t, self.preview_output, self.preview_rainbow, cw)
+                }
+            };
+            let demo_id = demo.id.clone();
             list.push(demo.clone());
-            if self.selected_id.as_deref() == Some("preview:dualsense") || list.len() == 1 {
-                self.selected_id = Some("preview:dualsense".into());
+            if self.selected_id.as_deref() == Some(demo_id.as_str())
+                || self.selected_id.as_deref() == Some("preview:dualsense")
+                || self.selected_id.as_deref() == Some("preview:dualshock4")
+                || list.len() == 1
+            {
+                self.selected_id = Some(demo_id);
                 return (list, Some(demo));
             }
         }
@@ -123,7 +156,7 @@ impl ControllersUi {
     }
 
     pub fn apply_output(&mut self, id: &str, output: DualSenseOutput) {
-        if id == "preview:dualsense" {
+        if id.starts_with("preview:") {
             self.preview_pulse_until = None;
             self.preview_output = output;
             return;
@@ -137,7 +170,7 @@ impl ControllersUi {
     }
 
     pub fn pulse_rumble(&mut self, id: &str, left: u8, right: u8, duration_ms: u64) {
-        if id == "preview:dualsense" {
+        if id.starts_with("preview:") {
             self.preview_output.rumble_left = left;
             self.preview_output.rumble_right = right;
             self.preview_pulse_until = Some(Instant::now() + Duration::from_millis(duration_ms));
@@ -154,7 +187,7 @@ impl ControllersUi {
     }
 
     pub fn set_rainbow(&mut self, id: &str, enabled: bool) {
-        if id == "preview:dualsense" {
+        if id.starts_with("preview:") {
             self.preview_rainbow = enabled;
             return;
         }
@@ -167,7 +200,7 @@ impl ControllersUi {
     }
 
     pub fn reset_outputs(&mut self, id: &str) {
-        if id == "preview:dualsense" {
+        if id.starts_with("preview:") {
             self.preview_pulse_until = None;
             self.preview_output = DualSenseOutput::default();
             self.preview_rainbow = false;
@@ -282,46 +315,114 @@ pub fn render_controllers_view(
         top_left = top_left.child(switcher);
     }
 
-    let mut top_right = div().flex().items_center().gap_2().child(text_tab(
-        cx,
-        "ctrl-view-mode",
-        if view_3d { "3D" } else { "2D" },
-        view_3d,
-        |this| {
-            this.controllers.view_3d = !this.controllers.view_3d;
-        },
-    ));
-    if view_3d {
-        top_right = top_right.child(text_tab(cx, "ctrl-imu-toggle", "IMU", use_imu, |this| {
-            this.controllers.use_imu = !this.controllers.use_imu;
-        }));
-    }
-    top_right = top_right
-        .child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
-            this.controllers.rescan()
+    let preview_model = app.controllers.preview_model;
+    let sep = || div().w(px(1.)).h(px(14.)).bg(hairline).mx_1();
+
+    let view_segment = div()
+        .flex()
+        .items_center()
+        .p(px(2.))
+        .rounded(px(7.))
+        .bg(rgb(0x111318))
+        .border_1()
+        .border_color(hairline)
+        .child(text_tab(cx, "ctrl-view-3d", "3D", view_3d, |this| {
+            this.controllers.view_3d = true;
         }))
-        .child(text_tab(
+        .child(text_tab(cx, "ctrl-view-2d", "2D", !view_3d, |this| {
+            this.controllers.view_3d = false;
+        }));
+
+    let mut top_right = div().flex().items_center().gap_2();
+
+    if active.is_some() {
+        top_right = top_right.child(view_segment);
+        if view_3d {
+            top_right = top_right.child(text_tab(
+                cx,
+                "ctrl-imu-toggle",
+                "Motion Tilt",
+                use_imu,
+                |this| {
+                    this.controllers.use_imu = !this.controllers.use_imu;
+                },
+            ));
+        }
+        top_right = top_right.child(sep());
+    }
+
+    if preview_on {
+        let demo_seg = div()
+            .flex()
+            .items_center()
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(0x111318))
+            .border_1()
+            .border_color(hairline)
+            .child(text_tab(
+                cx,
+                "ctrl-demo-ps5",
+                "PS5",
+                preview_model == PreviewModel::DualSense,
+                |this| {
+                    this.controllers.preview_model = PreviewModel::DualSense;
+                    this.controllers.preview_colorway_idx = 0;
+                    this.controllers.selected_id = Some(PreviewModel::DualSense.id().into());
+                },
+            ))
+            .child(text_tab(
+                cx,
+                "ctrl-demo-ps4",
+                "PS4",
+                preview_model == PreviewModel::DualShock4,
+                |this| {
+                    this.controllers.preview_model = PreviewModel::DualShock4;
+                    this.controllers.preview_colorway_idx = 0;
+                    this.controllers.selected_id = Some(PreviewModel::DualShock4.id().into());
+                },
+            ));
+        top_right = top_right.child(demo_seg).child(text_tab(
             cx,
-            "ctrl-preview",
-            if preview_on { "Preview" } else { "Preview" },
-            preview_on,
+            "ctrl-preview-exit",
+            "Exit Demo",
+            false,
             |this| {
-                this.controllers.preview = !this.controllers.preview;
-                if this.controllers.preview {
-                    this.controllers.preview_started = Instant::now();
-                    this.controllers.selected_id = Some("preview:dualsense".into());
-                } else if this.controllers.selected_id.as_deref() == Some("preview:dualsense") {
+                this.controllers.preview = false;
+                if this
+                    .controllers
+                    .selected_id
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("preview:"))
+                {
                     this.controllers.selected_id = None;
                 }
             },
         ));
+    } else {
+        top_right = top_right.child(text_tab(cx, "ctrl-preview", "Demo", false, |this| {
+            this.controllers.preview = true;
+            this.controllers.preview_started = Instant::now();
+            this.controllers.selected_id = Some(this.controllers.preview_model.id().into());
+        }));
+    }
+
+    top_right = top_right.child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
+        this.controllers.rescan()
+    }));
 
     if let Some(c) = &active {
         if c.has_hid_output {
             let id = c.id.clone();
-            top_right = top_right.child(text_tab(cx, "ctrl-reset", "Reset", false, move |this| {
-                this.controllers.reset_outputs(&id);
-            }));
+            top_right = top_right.child(sep()).child(text_tab(
+                cx,
+                "ctrl-reset",
+                "Reset Outputs",
+                false,
+                move |this| {
+                    this.controllers.reset_outputs(&id);
+                },
+            ));
         }
     }
 
@@ -367,7 +468,7 @@ pub fn render_controllers_view(
             &ctrl,
             phase_secs,
             frame_3d,
-            ctrl.id == "preview:dualsense",
+            ctrl.id.starts_with("preview:"),
             app.controllers.preview_colorway_idx,
             muted,
             subtle,
@@ -416,13 +517,30 @@ pub fn render_controllers_view(
                     }))
                     .child(text_tab(
                         cx,
-                        "empty-preview",
-                        "Open Preview",
+                        "empty-preview-ps5",
+                        "Demo DualSense",
                         true,
                         |this| {
                             this.controllers.preview = true;
+                            this.controllers.preview_model = PreviewModel::DualSense;
+                            this.controllers.preview_colorway_idx = 0;
                             this.controllers.preview_started = Instant::now();
-                            this.controllers.selected_id = Some("preview:dualsense".into());
+                            this.controllers.selected_id =
+                                Some(PreviewModel::DualSense.id().into());
+                        },
+                    ))
+                    .child(text_tab(
+                        cx,
+                        "empty-preview-ps4",
+                        "Demo DualShock 4",
+                        true,
+                        |this| {
+                            this.controllers.preview = true;
+                            this.controllers.preview_model = PreviewModel::DualShock4;
+                            this.controllers.preview_colorway_idx = 0;
+                            this.controllers.preview_started = Instant::now();
+                            this.controllers.selected_id =
+                                Some(PreviewModel::DualShock4.id().into());
                         },
                     )),
             )
@@ -503,6 +621,7 @@ fn render_input_stage(
         "No IMU".to_string()
     };
 
+    let is_3d_stage = frame_3d.is_some();
     let mut stage = div()
         .flex_1()
         .h_full()
@@ -578,12 +697,17 @@ fn render_input_stage(
                 .into_any_element()
         });
 
-    // In Preview mode, show minimal clickable colorway dots so the user can test
-    // all official DualSense shells (connected controllers auto-detect from serial).
+    // In Demo mode, show minimal clickable colorway dots for the active model
+    // (connected DualSense controllers auto-detect their shell color from serial).
     if is_preview {
+        let palette = if ctrl.kind == ControllerKind::DualShock4 {
+            DS4_PREVIEW_COLORWAYS
+        } else {
+            PREVIEW_COLORWAYS
+        };
         let mut dots = div().flex().items_center().justify_center().gap_2();
-        for (idx, cw) in PREVIEW_COLORWAYS.iter().enumerate() {
-            let selected = idx == preview_colorway_idx % PREVIEW_COLORWAYS.len();
+        for (idx, cw) in palette.iter().enumerate() {
+            let selected = idx == preview_colorway_idx % palette.len();
             dots = dots.child(
                 div()
                     .id(SharedString::from(format!("ctrl-cw-{idx}")))
@@ -607,6 +731,15 @@ fn render_input_stage(
             );
         }
         stage = stage.child(dots);
+    }
+
+    if is_3d_stage {
+        stage = stage.child(
+            div()
+                .text_xs()
+                .text_color(subtle)
+                .child("Drag to rotate · Double-click to recenter"),
+        );
     }
 
     stage.child(
@@ -703,7 +836,7 @@ fn render_inspector(
             LightbarBrightness::Low,
         ));
 
-    let lightbar_section = div()
+    let mut lightbar_section = div()
         .w_full()
         .pb_4()
         .border_b_1()
@@ -724,8 +857,9 @@ fn render_inspector(
                     }
                 })),
         )
-        .child(swatches)
-        .child(
+        .child(swatches);
+    if is_ds {
+        lightbar_section = lightbar_section.child(
             div()
                 .flex()
                 .items_center()
@@ -733,6 +867,7 @@ fn render_inspector(
                 .child(div().text_xs().text_color(muted).child("Brightness"))
                 .child(brightness),
         );
+    }
 
     // 2. Player & Mute LEDs
     let mut led_dots = div().flex().items_center().gap_2();
@@ -1048,7 +1183,7 @@ fn render_inspector(
                 })),
         );
 
-    div()
+    let mut inspector = div()
         .w(px(320.))
         .h_full()
         .id("ctrl-inspector")
@@ -1059,10 +1194,11 @@ fn render_inspector(
         .py_5()
         .flex()
         .flex_col()
-        .child(lightbar_section)
-        .child(leds_section)
-        .child(triggers_section)
-        .child(rumble_section)
+        .child(lightbar_section);
+    if is_ds {
+        inspector = inspector.child(leds_section).child(triggers_section);
+    }
+    inspector.child(rumble_section)
 }
 
 fn section_title(text: &str, muted: gpui::Rgba) -> impl IntoElement {

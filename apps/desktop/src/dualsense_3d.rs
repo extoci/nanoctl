@@ -1,14 +1,17 @@
-//! Real-time hardware-accelerated 3D Sony DualSense PBR renderer built on `wgpu`
-//! (Metal on macOS, DirectX 12 / Vulkan on Windows) with 4x MSAA, Cook-Torrance
-//! GGX shading, procedural studio softbox IBL, ACES filmic tone mapping, and
-//! per-pixel anti-aliased PlayStation button glyphs & touchpad rings.
+//! Real-time hardware-accelerated 3D Sony DualSense & DualShock 4 PBR renderer
+//! built on `wgpu` (Metal on macOS, DirectX 12 / Vulkan on Windows) with 4x MSAA,
+//! Cook-Torrance GGX shading, procedural studio softbox IBL, ACES filmic tone
+//! mapping, and per-pixel anti-aliased PlayStation button glyphs & touchpad rings.
 //!
-//! 3D mesh (`assets/dualsense3d.bin`) derived from:
-//!   "PS5 Controller" by Taohid Animation (CC BY 4.0)
-//!   https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6
-//!   Interactive part separation by Safa Elmali / dualsense-studio (CC BY 4.0).
+//! 3D meshes derived from CC BY 4.0 assets:
+//!   - `assets/dualsense3d.bin`: "PS5 Controller" by Taohid Animation (CC BY 4.0)
+//!     https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6
+//!     Interactive part separation by Safa Elmali / dualsense-studio (CC BY 4.0).
+//!   - `assets/dualshock4_3d.bin`: "DualShock 4 PlayStation Controller" by shaielwolf (CC BY 4.0)
+//!     https://sketchfab.com/3d-models/e3c2f0dc16524fc19cdde45bad1de1a9
+//!     Interactive part separation by LaFAirs / driftlab (CC BY 4.0 / MIT).
 
-use crate::controller_hub::ControllerState;
+use crate::controller_hub::{ControllerKind, ControllerState};
 use crate::dualsense::{LightbarBrightness, MuteLedMode};
 use bytemuck::{Pod, Zeroable};
 use gpui::RenderImage;
@@ -17,7 +20,8 @@ use smallvec::smallvec;
 use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
 
-const MESH_BYTES: &[u8] = include_bytes!("../assets/dualsense3d.bin");
+const DUALSENSE_MESH_BYTES: &[u8] = include_bytes!("../assets/dualsense3d.bin");
+const DS4_MESH_BYTES: &[u8] = include_bytes!("../assets/dualshock4_3d.bin");
 
 pub const RENDER_W: u32 = 1152;
 pub const RENDER_H: u32 = 864;
@@ -74,7 +78,8 @@ struct GpuRenderer {
     part_ubuf: wgpu::Buffer,
     part_stride: u32,
     bind_group: wgpu::BindGroup,
-    parts: Vec<GpuPart>,
+    dualsense_parts: Vec<GpuPart>,
+    ds4_parts: Vec<GpuPart>,
 }
 
 const PBR_WGSL: &str = r#"
@@ -253,48 +258,82 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Per-pixel anti-aliased PlayStation face button SDF glyphs (parts 12..15)
-    if (part_id >= 12 && part_id <= 15 && in.local_pos.z > 0.76) {
+    let is_ds4 = frame.cam_pos.w > 0.5;
+    let face_z_min = select(0.76, 0.88, is_ds4);
+    if (part_id >= 12 && part_id <= 15 && in.local_pos.z > face_z_min) {
         var sd = 1.0;
         var pressed = 0.0;
+        var ds4_col = frame.glyph_color_leds.rgb;
         if (part_id == 12) {
             // Triangle
-            let p = in.local_pos.xy - vec2<f32>(1.64, 1.115);
-            let r = 0.088;
+            let center = select(vec2<f32>(1.64, 1.115), vec2<f32>(1.831, 1.158), is_ds4);
+            let p = in.local_pos.xy - center;
+            let r = select(0.088, 0.098, is_ds4);
             let p0 = vec2<f32>(0.0, r);
             let p1 = vec2<f32>(r * 0.866, -r * 0.58);
             let p2 = vec2<f32>(-r * 0.866, -r * 0.58);
             sd = min(min(sd_segment(p, p0, p1), sd_segment(p, p1, p2)), sd_segment(p, p2, p0));
             pressed = frame.btn_pressed.x;
+            ds4_col = vec3<f32>(0.10, 0.76, 0.45);
         } else if (part_id == 13) {
             // Circle
-            let p = in.local_pos.xy - vec2<f32>(2.026, 0.729);
-            sd = abs(length(p) - 0.082);
+            let center = select(vec2<f32>(2.026, 0.729), vec2<f32>(2.249, 0.739), is_ds4);
+            let p = in.local_pos.xy - center;
+            sd = abs(length(p) - select(0.082, 0.092, is_ds4));
             pressed = frame.btn_pressed.y;
+            ds4_col = vec3<f32>(0.92, 0.24, 0.24);
         } else if (part_id == 14) {
             // Cross
-            let p = in.local_pos.xy - vec2<f32>(1.64, 0.343);
-            let r = 0.072;
+            let center = select(vec2<f32>(1.64, 0.343), vec2<f32>(1.831, 0.321), is_ds4);
+            let p = in.local_pos.xy - center;
+            let r = select(0.072, 0.082, is_ds4);
             sd = min(
                 sd_segment(p, vec2<f32>(-r, -r), vec2<f32>(r, r)),
                 sd_segment(p, vec2<f32>(-r, r), vec2<f32>(r, -r)),
             );
             pressed = frame.btn_pressed.z;
+            ds4_col = vec3<f32>(0.24, 0.54, 0.98);
         } else {
             // Square
-            let p = in.local_pos.xy - vec2<f32>(1.256, 0.729);
-            let r = 0.070;
+            let center = select(vec2<f32>(1.256, 0.729), vec2<f32>(1.412, 0.739), is_ds4);
+            let p = in.local_pos.xy - center;
+            let r = select(0.070, 0.080, is_ds4);
             let a = vec2<f32>(-r, -r);
             let b = vec2<f32>(r, -r);
             let c = vec2<f32>(r, r);
             let d = vec2<f32>(-r, r);
             sd = min(min(sd_segment(p, a, b), sd_segment(p, b, c)), min(sd_segment(p, c, d), sd_segment(p, d, a)));
             pressed = frame.btn_pressed.w;
+            ds4_col = vec3<f32>(0.92, 0.30, 0.66);
         }
         let aa = max(fwidth(sd) * 1.25, 0.003);
-        let mask = 1.0 - smoothstep(0.011 - aa, 0.011 + aa, sd);
-        let gcol = mix(frame.glyph_color_leds.rgb, vec3<f32>(1.0, 1.0, 1.0), pressed);
-        albedo = mix(albedo, gcol, mask * 0.92);
-        emissive = mix(emissive, gcol * 1.4, mask * pressed);
+        let mask = 1.0 - smoothstep(0.012 - aa, 0.012 + aa, sd);
+        let base_gcol = select(frame.glyph_color_leds.rgb, ds4_col, is_ds4);
+        let gcol = mix(base_gcol, vec3<f32>(1.0, 1.0, 1.0), pressed);
+        albedo = mix(albedo, gcol, mask * 0.94);
+        emissive = mix(emissive, gcol * select(1.4, 0.55 + pressed * 1.1, is_ds4), mask * select(pressed, 1.0, is_ds4));
+    }
+
+    // DualShock 4 v2 glowing RGB lightbar slit on top of touchpad + top-edge lightbar prism
+    if (is_ds4 && frame.lightbar_rgb_br.w > 0.02) {
+        let lb_rgb = frame.lightbar_rgb_br.rgb;
+        if (part_id == 3 && in.local_pos.z > 0.76) {
+            let slit_y = abs(in.local_pos.y - 1.54);
+            let slit_x = max(abs(in.local_pos.x) - 0.80, 0.0);
+            let d_slit = length(vec2<f32>(slit_x, slit_y));
+            let slit_core = smoothstep(0.036, 0.012, d_slit);
+            let slit_glow = exp(-d_slit * 8.5) * 0.45;
+            albedo = mix(albedo, lb_rgb, slit_core);
+            emissive += lb_rgb * (slit_core * 2.6 + slit_glow);
+        }
+        if (part_id == 1 && in.local_pos.y > 1.52 && abs(in.local_pos.x) < 0.85 && in.local_pos.z > -0.35 && in.local_pos.z < 0.55) {
+            let bar_x = max(abs(in.local_pos.x) - 0.66, 0.0);
+            let bar_z = max(abs(in.local_pos.z - 0.12) - 0.22, 0.0);
+            let d_bar = length(vec2<f32>(bar_x, bar_z));
+            let bar_mask = smoothstep(0.08, 0.015, d_bar);
+            albedo = mix(albedo, lb_rgb, bar_mask);
+            emissive += lb_rgb * bar_mask * 2.4;
+        }
     }
 
     // Per-pixel glowing 2-finger touch rings right on the 3D touchpad (part 3)
@@ -339,7 +378,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color = lo + kd_env * albedo * env_diff * 0.95 + fres * env_spec * 0.85;
 
     // Live RGB lightbar physical light spill onto touchpad & adjacent shell bevels
-    if (part.offset_flags.w > 0.5 && frame.lightbar_rgb_br.w > 0.04) {
+    if (!is_ds4 && part.offset_flags.w > 0.5 && frame.lightbar_rgb_br.w > 0.04) {
         let lb_rgb = frame.lightbar_rgb_br.rgb;
         let lb_br = frame.lightbar_rgb_br.w;
         // Distance to U-shaped lightbar sides (|x| ~ 1.04) and bottom (y ~ 0.56)
@@ -455,28 +494,7 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-fn init_gpu_renderer() -> Option<GpuRenderer> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("nanoctl-dualsense-3d"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults(),
-        memory_hints: wgpu::MemoryHints::Performance,
-        trace: wgpu::Trace::Off,
-    }))
-    .ok()?;
-
-    // Decode packed DS3D mesh and upload vertex + index buffers to GPU once
-    let b = MESH_BYTES;
+fn load_packed_mesh(device: &wgpu::Device, b: &[u8]) -> Option<Vec<GpuPart>> {
     if b.len() < 10 || &b[0..4] != b"DS3D" {
         return None;
     }
@@ -526,6 +544,33 @@ fn init_gpu_renderer() -> Option<GpuRenderer> {
             index_count: ni as u32,
         });
     }
+    Some(parts)
+}
+
+fn init_gpu_renderer() -> Option<GpuRenderer> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("nanoctl-dualsense-3d"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
+    .ok()?;
+
+    // Decode packed DualSense + DualShock 4 meshes and upload to GPU once
+    let dualsense_parts = load_packed_mesh(&device, DUALSENSE_MESH_BYTES)?;
+    let ds4_parts = load_packed_mesh(&device, DS4_MESH_BYTES)?;
+    let max_parts = dualsense_parts.len().max(ds4_parts.len()).max(1);
 
     let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
     let part_size = std::mem::size_of::<PartUniforms>() as u32;
@@ -539,7 +584,7 @@ fn init_gpu_renderer() -> Option<GpuRenderer> {
     });
     let part_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ds3d-part-ubuf"),
-        size: (part_stride as u64) * (parts.len().max(1) as u64),
+        size: (part_stride as u64) * (max_parts as u64),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -716,7 +761,8 @@ fn init_gpu_renderer() -> Option<GpuRenderer> {
         part_ubuf,
         part_stride,
         bind_group,
-        parts,
+        dualsense_parts,
+        ds4_parts,
     })
 }
 
@@ -806,7 +852,11 @@ fn build_part_uniform(
         }
         6 => {
             // Left thumbstick
-            pivot = [-0.834, -0.003, 0.56];
+            pivot = if ctrl.kind == ControllerKind::DualShock4 {
+                [-0.931, -0.068, 0.527]
+            } else {
+                [-0.834, -0.003, 0.56]
+            };
             let rx = ctrl.left_stick[1].clamp(-1.0, 1.0) * 0.42;
             let ry = ctrl.left_stick[0].clamp(-1.0, 1.0) * 0.42;
             rot = mat4_mul(mat4_rot_y(ry), mat4_rot_x(rx));
@@ -823,7 +873,11 @@ fn build_part_uniform(
         }
         7 => {
             // Right thumbstick
-            pivot = [0.836, -0.003, 0.56];
+            pivot = if ctrl.kind == ControllerKind::DualShock4 {
+                [0.931, -0.068, 0.527]
+            } else {
+                [0.836, -0.003, 0.56]
+            };
             let rx = ctrl.right_stick[1].clamp(-1.0, 1.0) * 0.42;
             let ry = ctrl.right_stick[0].clamp(-1.0, 1.0) * 0.42;
             rot = mat4_mul(mat4_rot_y(ry), mat4_rot_x(rx));
@@ -841,7 +895,11 @@ fn build_part_uniform(
         8 => {
             // L2 analog trigger
             let t = ctrl.l2_analog as f32 / 255.0;
-            pivot = [-1.616, 1.56, -0.02];
+            pivot = if ctrl.kind == ControllerKind::DualShock4 {
+                [-1.772, 1.366, 0.042]
+            } else {
+                [-1.616, 1.56, -0.02]
+            };
             rot = mat4_rot_x(-t * 0.48);
             offset[1] = -t * 0.06;
             albedo = lerp3([0.03, 0.035, 0.042], active_blue, t);
@@ -855,7 +913,11 @@ fn build_part_uniform(
         9 => {
             // R2 analog trigger
             let t = ctrl.r2_analog as f32 / 255.0;
-            pivot = [1.616, 1.56, -0.02];
+            pivot = if ctrl.kind == ControllerKind::DualShock4 {
+                [1.772, 1.366, 0.042]
+            } else {
+                [1.616, 1.56, -0.02]
+            };
             rot = mat4_rot_x(-t * 0.48);
             offset[1] = -t * 0.06;
             albedo = lerp3([0.03, 0.035, 0.042], active_blue, t);
@@ -1142,15 +1204,31 @@ pub fn render_dualsense_3d_image(
         srgb_to_linear(b as f32 / 255.0),
     ];
 
+    let is_ds4 = ctrl.kind == ControllerKind::DualShock4;
+    let active_parts = if is_ds4 {
+        &gpu.ds4_parts
+    } else {
+        &gpu.dualsense_parts
+    };
+
     let touch_vec = |idx: usize| -> [f32; 4] {
         let tp = ctrl.touches[idx];
         if tp.active {
-            [
-                -0.92 + tp.norm_x() * 1.84,
-                1.54 - tp.norm_y() * 0.86,
-                0.80,
-                1.0,
-            ]
+            if is_ds4 {
+                [
+                    -0.90 + tp.norm_x() * 1.80,
+                    1.44 - tp.norm_y() * 0.84,
+                    0.86,
+                    1.0,
+                ]
+            } else {
+                [
+                    -0.92 + tp.norm_x() * 1.84,
+                    1.54 - tp.norm_y() * 0.86,
+                    0.80,
+                    1.0,
+                ]
+            }
         } else {
             [0.0, 0.0, 0.0, 0.0]
         }
@@ -1160,8 +1238,13 @@ pub fn render_dualsense_3d_image(
     let frame_u = FrameUniforms {
         view_proj,
         world_rot,
-        cam_pos: [-shake_x, -shake_y, cam_dist, 1.0],
-        lightbar_rgb_br: [lb_rgb[0], lb_rgb[1], lb_rgb[2], lb_br],
+        cam_pos: [-shake_x, -shake_y, cam_dist, if is_ds4 { 1.0 } else { 0.0 }],
+        lightbar_rgb_br: [
+            lb_rgb[0],
+            lb_rgb[1],
+            lb_rgb[2],
+            if is_ds4 { 1.0 } else { lb_br },
+        ],
         touch0: touch_vec(0),
         touch1: touch_vec(1),
         glyph_color_leds: [
@@ -1181,8 +1264,8 @@ pub fn render_dualsense_3d_image(
         .write_buffer(&gpu.frame_ubuf, 0, bytemuck::bytes_of(&frame_u));
 
     // Pack all part uniforms in one buffer write
-    let mut part_bytes = vec![0u8; (gpu.part_stride as usize) * gpu.parts.len()];
-    for (i, part) in gpu.parts.iter().enumerate() {
+    let mut part_bytes = vec![0u8; (gpu.part_stride as usize) * active_parts.len()];
+    for (i, part) in active_parts.iter().enumerate() {
         let pu = build_part_uniform(part.id, ctrl, elapsed_secs, lb_rgb, lb_br);
         let start = i * (gpu.part_stride as usize);
         let raw = bytemuck::bytes_of(&pu);
@@ -1224,7 +1307,7 @@ pub fn render_dualsense_3d_image(
             occlusion_query_set: None,
         });
         rp.set_pipeline(&gpu.pipeline);
-        for (i, part) in gpu.parts.iter().enumerate() {
+        for (i, part) in active_parts.iter().enumerate() {
             rp.set_bind_group(0, &gpu.bind_group, &[(i as u32) * gpu.part_stride]);
             rp.set_vertex_buffer(0, part.vbuf.slice(..));
             rp.set_index_buffer(part.ibuf.slice(..), wgpu::IndexFormat::Uint16);

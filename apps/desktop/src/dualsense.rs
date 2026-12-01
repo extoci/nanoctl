@@ -6,6 +6,7 @@ pub const DUALSENSE_PID: u16 = 0x0ce6;
 pub const DUALSENSE_EDGE_PID: u16 = 0x0df2;
 pub const DUALSHOCK4_V1_PID: u16 = 0x05c4;
 pub const DUALSHOCK4_V2_PID: u16 = 0x09cc;
+pub const DUALSHOCK4_DONGLE_PID: u16 = 0x0ba0;
 
 pub const TOUCHPAD_MAX_X: u16 = 1919;
 pub const DUALSENSE_TOUCHPAD_MAX_Y: u16 = 1079;
@@ -23,7 +24,7 @@ impl SonyModel {
         match product_id {
             DUALSENSE_PID => Some(Self::DualSense),
             DUALSENSE_EDGE_PID => Some(Self::DualSenseEdge),
-            DUALSHOCK4_V1_PID | DUALSHOCK4_V2_PID => Some(Self::DualShock4),
+            DUALSHOCK4_V1_PID | DUALSHOCK4_V2_PID | DUALSHOCK4_DONGLE_PID => Some(Self::DualShock4),
             _ => None,
         }
     }
@@ -1043,6 +1044,97 @@ impl DualSenseColorway {
         light_shell: false,
     };
 
+    pub const DUALSHOCK4_WHITE: Self = Self {
+        code: "DS4-W",
+        name: "Glacier White",
+        shell: 0xebeef4,
+        shell_hi: 0xf8faff,
+        shell_lo: 0xd4d9e3,
+        trim: 0x22262e,
+        touchpad: 0xe3e7ef,
+        buttons: 0x252830,
+        glyph: 0xb8c0d0,
+        light_shell: true,
+    };
+
+    pub const DUALSHOCK4_MAGMA_RED: Self = Self {
+        code: "DS4-R",
+        name: "Magma Red",
+        shell: 0xa6172a,
+        shell_hi: 0xc6263c,
+        shell_lo: 0x1b1d23,
+        trim: 0x181a20,
+        touchpad: 0x24272f,
+        buttons: 0x1c1f25,
+        glyph: 0x9aa2b4,
+        light_shell: false,
+    };
+
+    pub const DUALSHOCK4_WAVE_BLUE: Self = Self {
+        code: "DS4-B",
+        name: "Wave Blue",
+        shell: 0x1652a4,
+        shell_hi: 0x2469c4,
+        shell_lo: 0x1a1c22,
+        trim: 0x181a20,
+        touchpad: 0x232730,
+        buttons: 0x1c1f25,
+        glyph: 0x9aa2b4,
+        light_shell: false,
+    };
+
+    pub const DUALSHOCK4_MIDNIGHT_BLUE: Self = Self {
+        code: "DS4-MB",
+        name: "Midnight Blue",
+        shell: 0x1a2b52,
+        shell_hi: 0x273d6e,
+        shell_lo: 0x121c36,
+        trim: 0x141b2b,
+        touchpad: 0x1d2b49,
+        buttons: 0x181f30,
+        glyph: 0x9aa2b4,
+        light_shell: false,
+    };
+
+    pub const DUALSHOCK4_ELECTRIC_PURPLE: Self = Self {
+        code: "DS4-EP",
+        name: "Electric Purple",
+        shell: 0x623a9e,
+        shell_hi: 0x7b51ba,
+        shell_lo: 0x2c1b49,
+        trim: 0x1c1a24,
+        touchpad: 0x56328c,
+        buttons: 0x201d28,
+        glyph: 0xb8b2cc,
+        light_shell: false,
+    };
+
+    pub const DUALSHOCK4_BERRY_BLUE: Self = Self {
+        code: "DS4-BB",
+        name: "Berry Blue",
+        shell: 0x2a97b8,
+        shell_hi: 0x41b0d1,
+        shell_lo: 0x6f2559,
+        trim: 0x521d43,
+        touchpad: 0x278ba8,
+        buttons: 0x662252,
+        glyph: 0xe6d4e0,
+        light_shell: false,
+    };
+
+    pub const DUALSHOCK4_SUNSET_ORANGE: Self = Self {
+        code: "DS4-SO",
+        name: "Sunset Orange",
+        shell: 0xd9561e,
+        shell_hi: 0xed6e34,
+        shell_lo: 0x26244b,
+        trim: 0x201e3f,
+        touchpad: 0xc94e1a,
+        buttons: 0x252348,
+        glyph: 0xc6c4dc,
+        light_shell: false,
+    };
+
     pub fn default_for(model: SonyModel) -> Self {
         match model {
             SonyModel::DualSense | SonyModel::DualSenseEdge => Self::WHITE,
@@ -1064,6 +1156,18 @@ pub const PREVIEW_COLORWAYS: &[DualSenseColorway] = &[
     DualSenseColorway::CHROMA_INDIGO,
     DualSenseColorway::STERLING_SILVER,
     DualSenseColorway::ANNIVERSARY_30TH,
+];
+
+/// Curated list of iconic official DualShock 4 colorways for Preview mode cycling.
+pub const DS4_PREVIEW_COLORWAYS: &[DualSenseColorway] = &[
+    DualSenseColorway::DUALSHOCK4_BLACK,
+    DualSenseColorway::DUALSHOCK4_WHITE,
+    DualSenseColorway::DUALSHOCK4_MAGMA_RED,
+    DualSenseColorway::DUALSHOCK4_WAVE_BLUE,
+    DualSenseColorway::DUALSHOCK4_MIDNIGHT_BLUE,
+    DualSenseColorway::DUALSHOCK4_ELECTRIC_PURPLE,
+    DualSenseColorway::DUALSHOCK4_BERRY_BLUE,
+    DualSenseColorway::DUALSHOCK4_SUNSET_ORANGE,
 ];
 
 /// Infer the official DualSense colorway from its 17-character serial number.
@@ -1398,5 +1502,57 @@ mod tests {
             colorway_from_serial(&parsed).map(|c| c.name),
             Some("Cobalt Blue")
         );
+    }
+
+    #[test]
+    fn decode_and_encode_dualshock4_usb_and_bt() {
+        assert_eq!(
+            SonyModel::from_product_id(DUALSHOCK4_V1_PID),
+            Some(SonyModel::DualShock4)
+        );
+        assert_eq!(
+            SonyModel::from_product_id(DUALSHOCK4_V2_PID),
+            Some(SonyModel::DualShock4)
+        );
+        assert_eq!(
+            SonyModel::from_product_id(DUALSHOCK4_DONGLE_PID),
+            Some(SonyModel::DualShock4)
+        );
+
+        let mut usb_in = [0u8; 64];
+        usb_in[0] = 0x01;
+        usb_in[1] = 128;
+        usb_in[2] = 128;
+        usb_in[3] = 255;
+        usb_in[4] = 0;
+        usb_in[5] = 0x20 | 0x02; // Cross + D-pad right
+        usb_in[6] = 0x01 | 0x20; // L1 + Options
+        usb_in[7] = 0x02; // Touchpad click
+        usb_in[8] = 180; // L2
+        usb_in[9] = 64; // R2
+        usb_in[30] = 0x18; // USB cable + battery level 8
+        let st = decode_sony_input(&usb_in, SonyModel::DualShock4, None).unwrap();
+        assert_eq!(st.model, SonyModel::DualShock4);
+        assert_eq!(st.transport, Transport::Usb);
+        assert!(st.buttons.cross && st.buttons.dpad_right && st.buttons.l1 && st.buttons.options);
+        assert!(st.buttons.touchpad);
+        assert_eq!(st.l2_analog, 180);
+        assert_eq!(st.r2_analog, 64);
+        assert!(st.charging);
+        assert_eq!(st.battery_percent, Some(88));
+
+        let mut out = DualSenseOutput::default();
+        out.lightbar_rgb = [0x11, 0x22, 0x33];
+        out.rumble_left = 200;
+        out.rumble_right = 90;
+        let usb_out = encode_ds4_output(Transport::Usb, &out);
+        assert_eq!(usb_out.len(), 32);
+        assert_eq!(usb_out[0], 0x05);
+        assert_eq!(&usb_out[4..9], &[90, 200, 0x11, 0x22, 0x33]);
+
+        let bt_out = encode_ds4_output(Transport::Bluetooth, &out);
+        assert_eq!(bt_out.len(), 78);
+        assert_eq!(bt_out[0], 0x11);
+        assert_eq!(&bt_out[6..11], &[90, 200, 0x11, 0x22, 0x33]);
     }
 }

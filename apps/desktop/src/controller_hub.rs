@@ -306,16 +306,33 @@ fn run_worker(
                         }
                         if let Ok(device) = info.open_device(api) {
                             let _ = device.set_blocking_mode(false);
-                            // Request calibration feature report (0x05 on DualSense / BT DS4).
-                            // On Bluetooth DualSense this also enables full 0x31 input reports.
+                            // Request calibration feature report:
+                            // - DualSense uses 0x05 (USB and BT; on BT also enables full 0x31 reports)
+                            // - DualShock 4 uses 0x02 on USB and 0x05 on Bluetooth
                             let mut cal_buf = [0u8; 64];
-                            cal_buf[0] = 0x05;
-                            let calibration =
+                            let calibration = if model == SonyModel::DualShock4 {
+                                cal_buf[0] = 0x02;
+                                device
+                                    .get_feature_report(&mut cal_buf)
+                                    .ok()
+                                    .and_then(|n| {
+                                        parse_sony_calibration(&cal_buf[..n], model, false)
+                                    })
+                                    .or_else(|| {
+                                        cal_buf.fill(0);
+                                        cal_buf[0] = 0x05;
+                                        device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
+                                            parse_sony_calibration(&cal_buf[..n], model, true)
+                                        })
+                                    })
+                            } else {
+                                cal_buf[0] = 0x05;
                                 device.get_feature_report(&mut cal_buf).ok().and_then(|n| {
                                     parse_sony_calibration(&cal_buf[..n], model, false).or_else(
                                         || parse_sony_calibration(&cal_buf[..n], model, true),
                                     )
-                                });
+                                })
+                            };
                             let serial = if model.is_dualsense() {
                                 read_dualsense_serial(&device).or_else(|| {
                                     info.serial_number()
@@ -704,4 +721,29 @@ pub fn preview_dualsense_state(
         rainbow,
         last_error: None,
     }
+}
+
+/// Generates a live animated synthetic DualShock 4 state for UI preview when
+/// no physical DualShock 4 is plugged in.
+pub fn preview_dualshock4_state(
+    phase_secs: f32,
+    output: DualSenseOutput,
+    rainbow: bool,
+    colorway: DualSenseColorway,
+) -> ControllerState {
+    let mut s = preview_dualsense_state(phase_secs, output, rainbow, colorway);
+    s.id = "preview:dualshock4".into();
+    s.name = "DualShock 4 (Demo)".into();
+    s.kind = ControllerKind::DualShock4;
+    s.serial = None;
+    s.transport = Some(Transport::Bluetooth);
+    s.has_adaptive_triggers = false;
+    s.buttons.mute = false;
+    s.touches[0].max_y = 943;
+    s.touches[0].y = s.touches[0].y.min(943);
+    s.touches[1].max_y = 943;
+    s.touches[1].y = s.touches[1].y.min(943);
+    s.battery_percent = Some(72);
+    s.charging = false;
+    s
 }
