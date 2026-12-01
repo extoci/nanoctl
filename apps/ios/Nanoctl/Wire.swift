@@ -228,6 +228,7 @@ struct ServerMessage: Decodable {
     let codec: String?
     let audio: Bool?
     let mtu: Int?
+    let videoRepair: Bool?
     let address: String?
     let base64: String?
     let text: String?

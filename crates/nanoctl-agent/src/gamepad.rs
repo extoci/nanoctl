@@ -618,14 +618,22 @@ pub fn available() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *AVAILABLE.get_or_init(|| match vigem_client::Client::connect() {
-            Ok(_) => true,
+        // A failed probe can precede driver startup or installation. Keep a
+        // successful probe, but allow a later capability refresh to retry failure.
+        static AVAILABLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if AVAILABLE.get().is_some() {
+            return true;
+        }
+        match vigem_client::Client::connect() {
+            Ok(_) => {
+                let _ = AVAILABLE.set(());
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error, "gamepad forwarding unavailable; check that ViGEmBus is installed");
                 false
             }
-        })
+        }
     }
     #[cfg(not(target_os = "windows"))]
     false

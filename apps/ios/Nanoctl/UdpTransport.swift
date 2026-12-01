@@ -18,6 +18,7 @@ enum UdpWire {
         case keyframeReq = 0x21
         case linkStats = 0x22
         case gamepadFeedback = 0x23
+        case videoRepair = 0x24
     }
 
     struct Header: Equatable {
@@ -65,7 +66,7 @@ enum UdpWire {
 /// Direct UDP media and low-latency input transport over Tailscale (or loopback),
 /// replacing WebRTC ICE/DTLS/SCTP for native clients.
 final class UdpTransport {
-    private let log = Logger(subsystem: "ai.nanoctl.viewer", category: "udp")
+    private let log = AppLogger(subsystem: "ai.nanoctl.viewer", category: "udp")
     private let queue = DispatchQueue(label: "nanoctl.udp.transport", qos: .userInteractive)
     private let token: UInt64
     private let connection: NWConnection
@@ -147,6 +148,21 @@ final class UdpTransport {
         let packet = UdpWire.encode(kind: .keyframeReq, token: token)
         queue.async {
             guard !self.stopped else { return }
+            self.connection.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    func sendVideoRepair(sequence: UInt32, missingParts: [UInt16]) {
+        var payload = Data()
+        var seq = sequence.littleEndian
+        withUnsafeBytes(of: &seq) { payload.append(contentsOf: $0) }
+        for part in missingParts.prefix(256) {
+            var value = part.littleEndian
+            withUnsafeBytes(of: &value) { payload.append(contentsOf: $0) }
+        }
+        let packet = UdpWire.encode(kind: .videoRepair, token: token, payload: payload)
+        queue.async {
+            guard !self.stopped, self.connected else { return }
             self.connection.send(content: packet, completion: .idempotent)
         }
     }

@@ -4222,6 +4222,20 @@ fn spawn_video_inner(
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
+                    if let Some(sink) = &producer_video_channel.udp_sink {
+                        let repaired = sink.take_repair_bytes();
+                        if repaired > 0 {
+                            producer_stats
+                                .bytes_sent
+                                .fetch_add(repaired, Ordering::Relaxed);
+                            producer_stats
+                                .send_window
+                                .lock()
+                                .unwrap()
+                                .writes
+                                .push_back((now, repaired as usize));
+                        }
+                    }
                     let send_kbps = producer_stats.send_window.lock().unwrap().kbps(now);
                     producer_stats
                         .send_kbps
@@ -4840,7 +4854,7 @@ fn spawn_video_inner(
                                 }
                                 match udp_sink.send_video(msg, is_idr).await {
                                     Ok(true) => {
-                                        sent_wire_len += msg.len() as u64;
+                                        sent_wire_len += (msg.len() + crate::udp_transport::UDP_HEADER_LEN) as u64;
                                     }
                                     Ok(false) => {
                                         udp_failed = true;

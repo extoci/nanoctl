@@ -115,14 +115,23 @@ struct GamepadStatusRow: View {
 
 struct GamepadSheet: View {
     let statuses: [GamepadStatus]
+    var notice: String? = nil
     var onEmulation: ((Int, GamepadEmulation) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                GamepadStatusList(statuses: statuses, onEmulation: onEmulation)
-                    .padding(20)
+                VStack(alignment: .leading, spacing: 16) {
+                    if let notice {
+                        Text(notice)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    GamepadStatusList(statuses: statuses, onEmulation: onEmulation)
+                }
+                .padding(20)
             }
             .navigationTitle("Controllers")
             .navigationBarTitleDisplayMode(.inline)

@@ -40,6 +40,7 @@ pub enum PacketKind {
     KeyframeReq = 0x21,
     LinkStats = 0x22,
     GamepadFeedback = 0x23,
+    VideoRepair = 0x24,
 }
 
 impl PacketKind {
@@ -55,6 +56,7 @@ impl PacketKind {
             0x21 => Some(Self::KeyframeReq),
             0x22 => Some(Self::LinkStats),
             0x23 => Some(Self::GamepadFeedback),
+            0x24 => Some(Self::VideoRepair),
             _ => None,
         }
     }
@@ -111,12 +113,115 @@ pub fn parse_link_stats(payload: &[u8]) -> Option<(u32, u32, u16)> {
     Some((received, lost, rtt_ms))
 }
 
+const REPAIR_FRAME_LIMIT: usize = 64;
+const REPAIR_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const REPAIR_MAX_PARTS: usize = 256;
+const REPAIR_AGE: Duration = Duration::from_millis(1_500);
+
+struct RepairFrame {
+    seq: u32,
+    chunks: std::collections::BTreeMap<u16, Bytes>,
+    stored: Instant,
+    last_repair: Option<Instant>,
+}
+
+#[derive(Default)]
+struct VideoRepairCache {
+    frames: std::collections::VecDeque<RepairFrame>,
+    bytes: usize,
+}
+
+impl VideoRepairCache {
+    fn remember(&mut self, message: &Bytes, now: Instant) {
+        if message.len() < 5 || message[4] & 8 != 0 {
+            return;
+        }
+        let seq = u32::from_le_bytes(message[..4].try_into().unwrap());
+        let part = if message[4] & 2 != 0 {
+            let Some(bytes) = message.get(5..7) else {
+                return;
+            };
+            u16::from_le_bytes(bytes.try_into().unwrap())
+        } else {
+            0
+        };
+        if self.frames.back().is_none_or(|frame| frame.seq != seq) {
+            while self
+                .frames
+                .front()
+                .is_some_and(|frame| now.duration_since(frame.stored) > REPAIR_AGE)
+                || self.frames.len() >= REPAIR_FRAME_LIMIT
+            {
+                self.remove_oldest();
+            }
+            self.frames.push_back(RepairFrame {
+                seq,
+                chunks: Default::default(),
+                stored: now,
+                last_repair: None,
+            });
+        }
+        let frame = self.frames.back_mut().unwrap();
+        if let Some(old) = frame.chunks.insert(part, message.clone()) {
+            self.bytes -= old.len();
+        }
+        self.bytes += message.len();
+        while self.bytes > REPAIR_BYTE_LIMIT {
+            self.remove_oldest();
+        }
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some(frame) = self.frames.pop_front() {
+            self.bytes -= frame.chunks.values().map(Bytes::len).sum::<usize>();
+        }
+    }
+
+    fn requested(&mut self, request: &[u8], now: Instant) -> Vec<Bytes> {
+        if request.len() < 4
+            || !(request.len() - 4).is_multiple_of(2)
+            || request.len() > 4 + REPAIR_MAX_PARTS * 2
+        {
+            return Vec::new();
+        }
+        let seq = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let Some(frame) = self.frames.iter_mut().find(|frame| frame.seq == seq) else {
+            return Vec::new();
+        };
+        if now.duration_since(frame.stored) > REPAIR_AGE
+            || frame
+                .last_repair
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(40))
+        {
+            return Vec::new();
+        }
+        frame.last_repair = Some(now);
+        if request.len() == 4 {
+            return frame
+                .chunks
+                .values()
+                .take(REPAIR_MAX_PARTS)
+                .cloned()
+                .collect();
+        }
+        request[4..]
+            .chunks_exact(2)
+            .map(|part| u16::from_le_bytes(part.try_into().unwrap()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|part| frame.chunks.get(&part).cloned())
+            .collect()
+    }
+}
+
 /// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
 pub struct UdpVideoSink {
     socket: Arc<UdpSocket>,
     peer_addr: Arc<RwLock<Option<SocketAddr>>>,
     token: u64,
     connected: AtomicBool,
+    repair: std::sync::Mutex<VideoRepairCache>,
+    repair_bytes: AtomicU64,
 }
 
 impl UdpVideoSink {
@@ -130,6 +235,8 @@ impl UdpVideoSink {
             peer_addr,
             token,
             connected: AtomicBool::new(false),
+            repair: Default::default(),
+            repair_bytes: AtomicU64::new(0),
         }
     }
 
@@ -149,10 +256,41 @@ impl UdpVideoSink {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
+        self.repair
+            .lock()
+            .unwrap()
+            .remember(dc_video_msg, Instant::now());
         let flags = u8::from(is_keyframe);
         let datagram = encode_packet(PacketKind::Video, flags, self.token, dc_video_msg);
         self.socket.send_to(&datagram, peer).await?;
         Ok(true)
+    }
+
+    async fn resend_video(&self, request: &[u8]) {
+        let Some(peer) = *self.peer_addr.read().await else {
+            return;
+        };
+        let messages = self
+            .repair
+            .lock()
+            .unwrap()
+            .requested(request, Instant::now());
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 && index % 8 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let flags = u8::from(message[4] & 1 != 0);
+            let packet = encode_packet(PacketKind::Video, flags, self.token, message);
+            if self.socket.send_to(&packet, peer).await.is_err() {
+                break;
+            }
+            self.repair_bytes
+                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn take_repair_bytes(&self) -> u64 {
+        self.repair_bytes.swap(0, Ordering::Relaxed)
     }
 
     pub async fn send_audio(&self, seq: u32, timestamp: u32, opus: &[u8]) -> std::io::Result<bool> {
@@ -249,6 +387,8 @@ pub struct UdpHostSession {
     input: Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
     #[cfg(feature = "media")]
     controls: UdpControls,
+    #[cfg(test)]
+    test_sink: Arc<UdpVideoSink>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -438,6 +578,26 @@ impl UdpHostSession {
             }));
         }
 
+        let (repair_requests, mut repairs) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        {
+            let sink = udp_sink.clone();
+            let mut stop = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        request = repairs.recv() => {
+                            let Some(request) = request else { break; };
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = sink.resend_video(&request) => {},
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
         // Main UDP receive loop.
         {
             let socket = socket.clone();
@@ -530,6 +690,11 @@ impl UdpHostSession {
                                 keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                             }
                         }
+                        PacketKind::VideoRepair => {
+                            if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
+                                let _ = repair_requests.try_send(payload.to_vec());
+                            }
+                        }
                         PacketKind::LinkStats => {
                             if let Some((received, lost, rtt_ms)) = parse_link_stats(payload) {
                                 let total = received.saturating_add(lost);
@@ -596,6 +761,8 @@ impl UdpHostSession {
             input,
             #[cfg(feature = "media")]
             controls,
+            #[cfg(test)]
+            test_sink: udp_sink,
             tasks,
         })
     }
@@ -773,6 +940,115 @@ impl UdpControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rtc")]
+    #[tokio::test]
+    async fn repairs_a_lost_udp_video_fragment_without_replacing_the_session() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+        client
+            .send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), host)
+            .await
+            .unwrap();
+        let mut buf = vec![0; 2048];
+        client.recv_from(&mut buf).await.unwrap();
+        for is_key in [true, false] {
+            let seq: u32 = if is_key { 100 } else { 101 };
+            let missing: u16 = 23;
+            let mut lost = None;
+            for part in 0..60_u16 {
+                let mut fragment = seq.to_le_bytes().to_vec();
+                fragment.push(2 | u8::from(is_key));
+                fragment.extend_from_slice(&part.to_le_bytes());
+                fragment.extend_from_slice(&60_u16.to_le_bytes());
+                fragment.extend_from_slice(&vec![part as u8; UDP_VIDEO_CHUNK]);
+                session
+                    .test_sink
+                    .send_video(&Bytes::from(fragment.clone()), is_key)
+                    .await
+                    .unwrap();
+                let (n, _) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(decode_packet(&buf[..n]).unwrap().1, fragment);
+                if part == missing {
+                    lost = Some(fragment);
+                }
+            }
+            // Simulate one missing datagram at the receiver, then ask for only
+            // that part through the actual UDP receive loop. No reconnect/IDR.
+            let mut nack = vec![(UDP_PROTO_VERSION << 6) | 0x24, 0];
+            nack.extend_from_slice(&token.to_le_bytes());
+            nack.extend_from_slice(&seq.to_le_bytes());
+            nack.extend_from_slice(&missing.to_le_bytes());
+            client.send_to(&nack, host).await.unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut buf))
+                    .await
+                    .expect("the host must repair a missing fragment in the live UDP session")
+                    .unwrap();
+            assert_eq!(decode_packet(&buf[..n]).unwrap().1, lost.unwrap());
+        }
+        session.close().await;
+    }
+
+    #[test]
+    fn video_repair_is_bounded_by_age_request_size_and_duplicate_parts() {
+        let now = Instant::now();
+        let mut cache = VideoRepairCache::default();
+        let message = Bytes::from_static(&[7, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
+        cache.remember(&message, now);
+        assert_eq!(
+            cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now),
+            vec![message]
+        );
+        assert!(cache.requested(&[7, 0, 0, 0], now).is_empty());
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0, 1], now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .requested(&vec![0; 4 + 257 * 2], now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0], now + Duration::from_secs(2))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn video_repair_cache_does_not_grow_with_stream_length() {
+        let mut cache = VideoRepairCache::default();
+        let now = Instant::now();
+        for seq in 0..96_u32 {
+            for part in 0..256_u16 {
+                let mut bytes = vec![0; 9 + UDP_VIDEO_CHUNK];
+                bytes[..4].copy_from_slice(&seq.to_le_bytes());
+                bytes[4] = 2;
+                bytes[5..7].copy_from_slice(&part.to_le_bytes());
+                bytes[7..9].copy_from_slice(&256_u16.to_le_bytes());
+                cache.remember(&Bytes::from(bytes), now);
+                assert!(cache.bytes <= REPAIR_BYTE_LIMIT);
+                assert!(cache.frames.len() <= REPAIR_FRAME_LIMIT);
+            }
+        }
+        assert!(cache.requested(&[0, 0, 0, 0], now).is_empty());
+        assert!(!cache.requested(&95_u32.to_le_bytes(), now).is_empty());
+    }
 
     #[test]
     fn encodes_and_decodes_udp_packets() {

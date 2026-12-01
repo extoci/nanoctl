@@ -45,6 +45,7 @@ final class ViewerModel {
     var discoveringHosts = false
     var discoveryNotice: String?
     var gamepads: [GamepadStatus] = []
+    var gamepadNotice: String?
 }
 
 @MainActor
@@ -110,6 +111,7 @@ final class Desktop {
         UIApplication.shared.isIdleTimerDisabled = hasVideo
 
         let host = session.host
+        assign(\.gamepadNotice, session.gamepadNotice)
         assign(\.active, session.wantsConnection)
         assign(\.hasVideo, hasVideo)
         assign(\.external, external != nil)

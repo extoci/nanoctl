@@ -199,6 +199,16 @@ final class Session {
         return max(60, maximums.max() ?? 60)
     }
     var gamepadAllowed: Bool { connection?.host?.capabilities.gamepad == true }
+    var gamepadNotice: String? {
+        guard let host = connection?.host else { return "Connect to a host to use this controller." }
+        guard host.canControl else { return "Remote input is unavailable for this session." }
+        guard host.capabilities.gamepad == true else {
+            return host.platform == "windows"
+                ? "Windows gamepad support is unavailable. Install ViGEmBus on the host, then restart nanoctl."
+                : "This host does not support gamepad forwarding."
+        }
+        return nil
+    }
     var inputReady: Bool {
         connection?.host?.canControl == true &&
         (connection?.udpConnected == true || connection?.control?.readyState == .open)
@@ -418,6 +428,7 @@ final class Session {
         old?.iceWatchdog?.cancel()
         old?.udp?.stop()
         old?.opusPlayer?.stop()
+        old?.gamepadProbeTask?.cancel()
         old?.socket.cancel(with: .normalClosure, reason: nil)
         // libwebrtc runs every peer connection of the factory on one shared
         // signaling thread, and close() occupies that thread for about a
@@ -445,10 +456,40 @@ final class Session {
         // gamepad lane. Full reports are the sparse baseline, so they stay
         // reliable even when they carry pads.
         let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
-        guard gamepadAllowed, let data = wire else { return false }
+        guard gamepadAllowed else {
+            if !report.pads.isEmpty { refreshGamepadAvailability() }
+            return false
+        }
+        guard let data = wire else { return false }
         guard send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty, limitBacklog: true, binary: true) else { return false }
         gamepadSequence &+= 1
         return true
+    }
+
+    /// A locally paired controller can precede host driver readiness. Retry
+    /// only that unavailable state, without replacing the live media session.
+    private func refreshGamepadAvailability() {
+        guard inputReady, let current = connection, current.host?.platform == "windows",
+              current.gamepadProbeTask == nil, let endpoint,
+              Date().timeIntervalSince(current.gamepadProbeAt ?? .distantPast) >= 2 else { return }
+        current.gamepadProbeAt = Date()
+        current.gamepadProbeTask = Task { [weak self, weak current] in
+            guard let self, let current else { return }
+            defer { current.gamepadProbeTask = nil }
+            do {
+                let (data, response) = try await self.network.data(from: endpoint.base.appendingPathComponent("v1/info"))
+                guard !Task.isCancelled, self.connection === current,
+                      (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                let host = try JSONDecoder().decode(HostInfo.self, from: data)
+                guard host.capabilities.gamepad == true else { return }
+                current.host = host
+                sessionLog.info("host gamepad forwarding is now available")
+                self.onChange?()
+            } catch {
+                // The live control and video transports supervise connection
+                // health. A failed readiness probe must not reconnect them.
+            }
+        }
     }
 
     func sendGamepadHeartbeat() -> Bool {
@@ -688,7 +729,7 @@ final class Session {
             try Self.checkHost(host)
             current.id = id
             current.host = host
-            sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true)")
+            sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
             if audioOutputs.isEmpty == false { _ = selectAudioOutput(nil) }
@@ -1063,6 +1104,12 @@ final class Session {
         receiver.requestKeyframe = { [weak udp] in
             udp?.sendKeyframeRequest()
         }
+        current.udpRepairEnabled = message.videoRepair == true
+        if current.udpRepairEnabled {
+            receiver.requestRepair = { [weak udp] sequence, missing in
+                udp?.sendVideoRepair(sequence: sequence, missingParts: missing)
+            }
+        }
         receiver.onBuffer = { [weak self, weak current] buffer in
             self?.pixelMailbox.put(buffer)
             Task { @MainActor in
@@ -1363,7 +1410,7 @@ final class Session {
         let windowReceived = current.dcLossWindow.reduce(0) { $0 + $1.received }
         let windowTotal = windowLost + windowReceived
         let lossyReports = current.dcLossWindow.filter { $0.lost > 0 }
-        if !current.dcRtpFallbackRequested, windowTotal >= 24,
+        if (current.udp == nil || !current.udpRepairEnabled), !current.dcRtpFallbackRequested, windowTotal >= 24,
            lossyReports.count >= 2, let firstLoss = lossyReports.first,
            feedbackAt - firstLoss.at >= 1 {
             let windowLoss = Double(windowLost) / Double(windowTotal)
@@ -1536,6 +1583,9 @@ private final class Connection {
     var dcVideo: DCVideoReceiver?
     var udp: UdpTransport?
     var udpConnected = false
+    var udpRepairEnabled = false
+    var gamepadProbeTask: Task<Void, Never>?
+    var gamepadProbeAt: Date?
     var opusPlayer: OpusAudioPlayer?
     var udpMediaStartedAt: TimeInterval?
     var remoteCandidates: [RTCIceCandidate] = []

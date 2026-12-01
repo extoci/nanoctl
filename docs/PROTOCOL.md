@@ -115,7 +115,8 @@ A media-capable host advertises `hello.host.udpTransport: true`. Native viewers
 can send `{"type":"udp-start","codecs":["hevc","h264"],"audio":true}` on the
 same authenticated WebSocket. The codec list must contain a codec that both
 endpoints support. The host replies with `udp-ready`, containing `address`,
-`port`, a 16-digit hexadecimal `token`, `codec`, `audio`, and `mtu: 1160`.
+`port`, a 16-digit hexadecimal `token`, `codec`, `audio`, `mtu: 1160`, and
+`videoRepair: true` when selective retransmission is supported.
 `address` is the actual bound Tailscale IPv4 address, or IPv4 loopback in explicit
 development mode. The agent refuses a wildcard bind. Using the advertised
 address avoids a DNS choice of IPv6 for an IPv4-only socket.
@@ -124,7 +125,7 @@ Each UDP datagram starts with a ten-byte header: version `1` in the top two bits
 of byte zero, packet kind in its lower six bits, a flags byte, and a little-endian
 u64 session token. Kinds are `0x01` Hello, `0x02` HelloAck, `0x03` Ping, `0x04`
 Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, and `0x22`
-LinkStats. A valid token is required. Production peers must use a Tailscale
+LinkStats. Kind `0x24` is VideoRepair when advertised. A valid token is required. Production peers must use a Tailscale
 address. The token is sent over the authenticated WebSocket. Tailscale supplies
 the encryption and network access rules for these datagrams.
 
@@ -138,9 +139,16 @@ releases input.
 Video payloads use the data-channel frame header below. Both keyframes and
 deltas use chunks of at most 1160 payload bytes. Including the largest frame
 header, UDP transport header, UDP header, and IPv4 header costs at most 1215
-bytes, below the Tailscale MTU. UDP does not retransmit video packets. The viewer
-reorders frames, requests replacement keyframes after loss, and uses the existing
-video watchdog and transport fallback if recovery fails.
+bytes, below the Tailscale MTU. With `videoRepair`, the viewer requests missing
+chunks with a little-endian u32 frame sequence followed by up to 256 u16 part
+indices. A request containing only a sequence asks for the first 256 chunks of
+a wholly missing frame; later requests identify the remaining parts. The host
+retains at most 64 frames and 16 MiB for 1.5 seconds, bounds and paces repairs on
+a separate worker, and includes repair traffic in measured egress. The viewer
+retries gaps before requesting a replacement keyframe. UDP loss feedback drives
+bitrate adaptation without reconnecting through the SCTP loss fallback. Decoder
+and transport failure watchdogs remain active. Older UDP hosts retain the
+previous recovery behavior.
 
 Audio payloads contain little-endian u32 sequence and 48 kHz timestamp fields,
 then one raw 20 ms stereo Opus packet. Sequence numbers remain monotonic within

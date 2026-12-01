@@ -801,6 +801,7 @@ async fn session(
                                 "codec": session.video_codec().id(),
                                 "audio": session.audio_available(),
                                 "mtu": crate::udp_transport::UDP_VIDEO_CHUNK,
+                                "videoRepair": true,
                             });
                             if send(&mut socket, ready).await.is_err() {
                                 session.close().await;
