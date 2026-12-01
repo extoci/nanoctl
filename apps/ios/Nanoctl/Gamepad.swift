@@ -126,21 +126,70 @@ private struct SlotRuntime {
     var triggerRumbleDeadline: TimeInterval?
 }
 
+struct HapticEngineState: Equatable {
+    private(set) var needsStart = true
+    private(set) var hasPlayer = false
+
+    mutating func started() {
+        needsStart = false
+    }
+
+    mutating func playerCreated() {
+        hasPlayer = true
+    }
+
+    mutating func stoppedOrReset() {
+        needsStart = true
+        hasPlayer = false
+    }
+
+    mutating func clearedPlayer() {
+        hasPlayer = false
+    }
+}
+
 @MainActor
 private final class HapticLane {
     private let engine: CHHapticEngine
     private var player: (any CHHapticAdvancedPatternPlayer)?
+    private var state = HapticEngineState()
 
     init?(controller: GCController, locality: GCHapticsLocality) {
         guard let engine = controller.haptics?.createEngine(withLocality: locality) else { return nil }
         self.engine = engine
-        try? engine.start()
+        engine.isAutoShutdownEnabled = false
+        engine.stoppedHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleEngineStopOrReset()
+            }
+        }
+        engine.resetHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleEngineStopOrReset()
+            }
+        }
+        if (try? engine.start()) != nil {
+            state.started()
+        }
+    }
+
+    deinit {
+        engine.stop(completionHandler: nil)
+    }
+
+    private func handleEngineStopOrReset() {
+        player = nil
+        state.stoppedOrReset()
     }
 
     func update(intensity: Float, sharpness: Float) {
         guard intensity > 0 else {
             stop()
             return
+        }
+        if state.needsStart {
+            guard (try? engine.start()) != nil else { return }
+            state.started()
         }
         if player == nil {
             let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
@@ -149,18 +198,29 @@ private final class HapticLane {
             ], relativeTime: 0, duration: 3600)
             guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
                   let player = try? engine.makeAdvancedPlayer(with: pattern) else { return }
-            self.player = player
-            try? player.start(atTime: 0)
+            do {
+                try player.start(atTime: 0)
+                self.player = player
+                state.playerCreated()
+            } catch {
+                handleEngineStopOrReset()
+                return
+            }
         }
-        try? player?.sendParameters([
-            CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0),
-            CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: sharpness, relativeTime: 0),
-        ], atTime: 0)
+        do {
+            try player?.sendParameters([
+                CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: intensity, relativeTime: 0),
+                CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: sharpness, relativeTime: 0),
+            ], atTime: 0)
+        } catch {
+            handleEngineStopOrReset()
+        }
     }
 
     func stop() {
         try? player?.stop(atTime: 0)
         player = nil
+        state.clearedPlayer()
     }
 }
 
