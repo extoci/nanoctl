@@ -22,11 +22,13 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 use super::{DirtyRect, LatestFrame, PipelineStats};
 
@@ -95,6 +97,7 @@ impl Drop for OutputPermit {
 }
 
 struct Duplication {
+    factory: IDXGIFactory1,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
@@ -173,6 +176,7 @@ impl Duplication {
             let dxgi_device = device.cast::<IDXGIDevice>()?;
             let context = device.GetImmediateContext()?;
             let adapter = dxgi_device.GetAdapter()?;
+            let factory = adapter.GetParent::<IDXGIFactory1>()?;
             let mut index = 0;
             loop {
                 let output = adapter
@@ -208,6 +212,7 @@ impl Duplication {
                     device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
                     let staging = staging.context("staging texture creation failed")?;
                     return Ok(Self {
+                        factory,
                         context,
                         duplication,
                         staging,
@@ -221,6 +226,11 @@ impl Duplication {
                 }
             }
         }
+    }
+
+    fn is_current(&self) -> bool {
+        // SAFETY: `self.factory` is a live COM interface owned by `self`.
+        unsafe { self.factory.IsCurrent().as_bool() }
     }
 
     /// Waits up to `timeout_ms` for a compositor frame; when one arrives and it
@@ -573,6 +583,17 @@ fn capture_loop_resumed(previous_loop: Instant, loop_started: Instant) -> bool {
     loop_started.duration_since(previous_loop) >= RESUME_GAP
 }
 
+fn is_recoverable_dxgi_error(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_ACCESS_DENIED
+            | DXGI_ERROR_SESSION_DISCONNECTED
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+    )
+}
+
 fn recreate(h_monitor: HMONITOR, dup: &mut Option<Duplication>) -> bool {
     // Windows allows only one duplication of an output. Release the stale COM
     // objects before opening their replacement; creating the replacement first
@@ -638,6 +659,18 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         if dup.is_none() {
             continue;
         }
+        if dup.as_ref().is_some_and(|active| !active.is_current()) {
+            // Display topology, mode, or HDR state changed: rebuild immediately
+            // rather than waiting for AcquireNextFrame starvation.
+            starvation_since = None;
+            if !recreate_bounded(&mut dup) {
+                tracing::warn!(
+                    "DXGI duplication recovery failed repeatedly after factory invalidation; capture thread exiting"
+                );
+                return;
+            }
+            continue;
+        }
         let acquire_started = Instant::now();
         let (acquired, emit_gen) = {
             let active = dup.as_mut().expect("duplication checked above");
@@ -688,14 +721,16 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 }
             }
             Err(error) => {
-                let is_access_lost = error
+                let recoverable = error
                     .downcast_ref::<windows::core::Error>()
-                    .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST);
-                if !is_access_lost {
+                    .is_some_and(|e| is_recoverable_dxgi_error(e.code()));
+                if !recoverable {
                     tracing::warn!(%error, "DXGI duplication capture ended");
                     return;
                 }
-                // Desktop switch / mode change: rebuild the duplication.
+                // Desktop switch, UAC/secure desktop, mode change, or GPU TDR:
+                // rebuild the duplication and D3D11 device.
+                starvation_since = None;
                 if !recreate_bounded(&mut dup) {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
@@ -816,5 +851,23 @@ mod tests {
         let mut buf = vec![0, 0, 0, 255];
         replay_patches_for_test(1, 0, &log, &mut buf);
         assert_eq!(buf, [20, 0, 0, 255]);
+    }
+
+    #[test]
+    fn recoverable_dxgi_errors_include_access_denied_session_disconnect_and_tdr() {
+        for code in [
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_ACCESS_DENIED,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+        ] {
+            assert!(
+                is_recoverable_dxgi_error(code),
+                "expected {code:?} to recover"
+            );
+        }
+        assert!(!is_recoverable_dxgi_error(DXGI_ERROR_WAIT_TIMEOUT));
+        assert!(!is_recoverable_dxgi_error(HRESULT(0x80070057_u32 as i32)));
     }
 }
