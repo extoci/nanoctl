@@ -74,4 +74,11 @@ final class UdpVideoRecoveryTests: XCTestCase {
         _ = recovery.handle(.decodedFrames(2), codec: "av1", candidates: codecs, now: 10)
         XCTAssertEqual(recovery.handle(.mediaStalled, codec: "av1", candidates: codecs, now: 18), .useRtp)
     }
+
+    func testHostWithdrawalOfThePinnedEncoderStillOffersWorkingCodecs() {
+        XCTAssertEqual(UdpVideoRecovery.offer(compatible: codecs, retrying: ["av1"]), ["av1"])
+        // The next hello withdraws the failed AV1 encoder. Keep connecting
+        // with what the host can encode instead of repeatedly offering [].
+        XCTAssertEqual(UdpVideoRecovery.offer(compatible: ["hevc", "h264"], retrying: ["av1"]), ["hevc", "h264"])
+    }
 }

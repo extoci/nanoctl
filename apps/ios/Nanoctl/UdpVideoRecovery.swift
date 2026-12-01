@@ -25,6 +25,14 @@ struct UdpVideoRecovery {
     private var lastDecodedAt: Double?
     var awaitingDecoderRecovery: Bool { faultSince != nil }
 
+    static func offer(compatible: [String], retrying: [String]?) -> [String] {
+        guard let retrying else { return compatible }
+        let supported = retrying.filter { compatible.contains($0) }
+        // A host can withdraw an encoder after it fails. A pinned retry must
+        // not turn that capability change into an endless empty-offer loop.
+        return supported.isEmpty ? compatible : supported
+    }
+
     mutating func beginAttempt() {
         faultSince = nil
         decodedFrames = 0

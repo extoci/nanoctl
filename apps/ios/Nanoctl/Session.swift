@@ -1079,11 +1079,7 @@ final class Session {
     }
 
     private func preferredUdpCodecs() -> [String] {
-        let candidates = compatibleUdpCodecs()
-        if let udpRecoveryCodecs {
-            return udpRecoveryCodecs.filter { candidates.contains($0) }
-        }
-        return candidates
+        UdpVideoRecovery.offer(compatible: compatibleUdpCodecs(), retrying: udpRecoveryCodecs)
     }
 
     private func compatibleUdpCodecs() -> [String] {
