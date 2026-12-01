@@ -2,6 +2,9 @@ use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerState};
 use crate::protocol::GamepadFeedback;
 
 fn axis(v: f32) -> i16 {
+    if !v.is_finite() {
+        return 0;
+    }
     let v = v.clamp(-1.0, 1.0);
     (v * if v < 0.0 { 32768.0 } else { 32767.0 }).round() as i16
 }
@@ -116,6 +119,18 @@ mod tests {
     use super::*;
     use crate::controller_hub::preview_dualsense_state;
     use crate::dualsense::{DualSenseColorway, DualSenseOutput};
+
+    #[test]
+    fn axis_clamps_and_sanitizes_non_finite() {
+        assert_eq!(axis(0.0), 0);
+        assert_eq!(axis(1.0), i16::MAX);
+        assert_eq!(axis(-1.0), i16::MIN);
+        assert_eq!(axis(2.5), i16::MAX);
+        assert_eq!(axis(-2.5), i16::MIN);
+        assert_eq!(axis(f32::NAN), 0);
+        assert_eq!(axis(f32::INFINITY), 0);
+        assert_eq!(axis(f32::NEG_INFINITY), 0);
+    }
 
     #[test]
     fn disconnect_keeps_feedback_slots_on_the_reported_controller() {
