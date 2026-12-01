@@ -209,9 +209,13 @@ const KEYFRAME_REPAIR_BUDGET: Duration = Duration::from_millis(450);
 
 struct RepairFrame {
     seq: u32,
-    chunks: std::collections::BTreeMap<u16, Bytes>,
+    chunks: std::collections::BTreeMap<u16, RepairChunk>,
     stored: Instant,
-    last_repair: Option<Instant>,
+}
+
+struct RepairChunk {
+    message: Bytes,
+    last_repair_sent: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -247,12 +251,15 @@ impl VideoRepairCache {
                 seq,
                 chunks: Default::default(),
                 stored: now,
-                last_repair: None,
             });
         }
         let frame = self.frames.back_mut().unwrap();
-        if let Some(old) = frame.chunks.insert(part, message.clone()) {
-            self.bytes -= old.len();
+        let chunk = RepairChunk {
+            message: message.clone(),
+            last_repair_sent: None,
+        };
+        if let Some(old) = frame.chunks.insert(part, chunk) {
+            self.bytes -= old.message.len();
         }
         self.bytes += message.len();
         while self.bytes > REPAIR_BYTE_LIMIT {
@@ -262,11 +269,15 @@ impl VideoRepairCache {
 
     fn remove_oldest(&mut self) {
         if let Some(frame) = self.frames.pop_front() {
-            self.bytes -= frame.chunks.values().map(Bytes::len).sum::<usize>();
+            self.bytes -= frame
+                .chunks
+                .values()
+                .map(|chunk| chunk.message.len())
+                .sum::<usize>();
         }
     }
 
-    fn requested(&mut self, request: &[u8], arrival: Instant, now: Instant) -> Vec<Bytes> {
+    fn requested(&self, request: &[u8], arrival: Instant, now: Instant) -> Vec<(u16, Bytes)> {
         if request.len() < 4
             || !(request.len() - 4).is_multiple_of(2)
             || request.len() > 4 + REPAIR_MAX_PARTS * 2
@@ -274,23 +285,26 @@ impl VideoRepairCache {
             return Vec::new();
         }
         let seq = u32::from_le_bytes(request[..4].try_into().unwrap());
-        let Some(frame) = self.frames.iter_mut().find(|frame| frame.seq == seq) else {
+        let Some(frame) = self.frames.iter().find(|frame| frame.seq == seq) else {
             return Vec::new();
         };
-        if now.duration_since(frame.stored) > REPAIR_AGE
-            || frame.last_repair.is_some_and(|last| {
-                arrival.saturating_duration_since(last) < Duration::from_millis(40)
-            })
-        {
+        if now.duration_since(frame.stored) > REPAIR_AGE {
             return Vec::new();
         }
-        frame.last_repair = Some(now);
+        let eligible = |part, chunk: &RepairChunk| {
+            chunk
+                .last_repair_sent
+                .is_none_or(|sent| {
+                    arrival.saturating_duration_since(sent) >= Duration::from_millis(40)
+                })
+                .then(|| (part, chunk.message.clone()))
+        };
         if request.len() == 4 {
             return frame
                 .chunks
-                .values()
+                .iter()
                 .take(REPAIR_MAX_PARTS)
-                .cloned()
+                .filter_map(|(&part, chunk)| eligible(part, chunk))
                 .collect();
         }
         request[4..]
@@ -298,15 +312,20 @@ impl VideoRepairCache {
             .map(|part| u16::from_le_bytes(part.try_into().unwrap()))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .filter_map(|part| frame.chunks.get(&part).cloned())
+            .filter_map(|part| eligible(part, frame.chunks.get(&part)?))
             .collect()
     }
 
-    fn finish_request(&mut self, sequence: u32, now: Instant) {
-        if let Some(frame) = self.frames.iter_mut().find(|frame| frame.seq == sequence) {
-            // Reports that arrived during this send can describe the same
-            // loss. Wait for a new view of the receiver's missing fragments.
-            frame.last_repair = Some(now);
+    fn mark_repair_sent(&mut self, sequence: u32, part: u16, now: Instant) {
+        if let Some(chunk) = self
+            .frames
+            .iter_mut()
+            .find(|frame| frame.seq == sequence)
+            .and_then(|frame| frame.chunks.get_mut(&part))
+        {
+            // A queued request can already include parts sent during the
+            // previous attempt. Leave any unsent parts eligible for repair.
+            chunk.last_repair_sent = Some(now);
         }
     }
 }
@@ -398,7 +417,7 @@ impl UdpVideoSink {
             return;
         }
         let messages = self.repair.lock().unwrap().requested(request, arrival, now);
-        let Some(first) = messages.first() else {
+        let Some((_, first)) = messages.first() else {
             return;
         };
         let is_keyframe = first[4] & 1 != 0;
@@ -413,7 +432,7 @@ impl UdpVideoSink {
         }
         let bytes: usize = messages
             .iter()
-            .map(|message| message.len() + UDP_HEADER_LEN)
+            .map(|(_, message)| message.len() + UDP_HEADER_LEN)
             .sum();
         // Use the same byte budget as live video. Size this batch to leave
         // room for scheduling and new packets before the request expires.
@@ -424,24 +443,30 @@ impl UdpVideoSink {
             .lock()
             .unwrap()
             .set_repair_rate(bytes_per_second, now);
-        let result = tokio::time::timeout_at(deadline.into(), async {
-            for message in messages {
+        let sequence = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let _ = tokio::time::timeout_at(deadline.into(), async {
+            for (part, message) in messages {
                 let flags = u8::from(message[4] & 1 != 0);
                 let packet = encode_packet(PacketKind::Video, flags, self.token, &message);
                 self.pace_video(packet.len()).await;
+                if Instant::now() >= deadline {
+                    break;
+                }
                 self.socket.send_to(&packet, peer).await?;
+                self.repair
+                    .lock()
+                    .unwrap()
+                    .mark_repair_sent(sequence, part, Instant::now());
                 self.repair_bytes
                     .fetch_add(packet.len() as u64, Ordering::Relaxed);
             }
             Ok::<_, std::io::Error>(())
         })
         .await;
-        let now = Instant::now();
-        self.pacing.lock().unwrap().set_repair_rate(0.0, now);
-        if matches!(result, Ok(Ok(()))) {
-            let sequence = u32::from_le_bytes(request[..4].try_into().unwrap());
-            self.repair.lock().unwrap().finish_request(sequence, now);
-        }
+        self.pacing
+            .lock()
+            .unwrap()
+            .set_repair_rate(0.0, Instant::now());
     }
 
     pub fn take_repair_bytes(&self) -> u64 {
@@ -1258,6 +1283,64 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(70));
     }
 
+    #[tokio::test]
+    async fn queued_retries_repair_parts_left_by_an_expired_or_partial_send() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let sink = UdpVideoSink::new(socket, peer, 42);
+        let sequence = 7_u32;
+        let parts = 20_u16;
+        let datagram = (UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 9) as u64;
+        for part in 0..parts {
+            let mut payload = vec![0; UDP_VIDEO_CHUNK + 9];
+            payload[..4].copy_from_slice(&sequence.to_le_bytes());
+            payload[4] = 2;
+            payload[5..7].copy_from_slice(&part.to_le_bytes());
+            payload[7..9].copy_from_slice(&parts.to_le_bytes());
+            sink.repair
+                .lock()
+                .unwrap()
+                .remember(&Bytes::from(payload), Instant::now());
+        }
+
+        let send = async {
+            // The worker has just finished a long keyframe repair. The first
+            // queued delta request is already stale. The next has 45ms left.
+            let now = Instant::now();
+            let request = sequence.to_le_bytes();
+            sink.resend_video(&request, now - Duration::from_millis(230))
+                .await;
+            assert_eq!(sink.take_repair_bytes(), 0);
+            sink.resend_video(&request, now - Duration::from_millis(155))
+                .await;
+            let partial = sink.take_repair_bytes() / datagram;
+            assert!(
+                (1..u64::from(parts)).contains(&partial),
+                "partial repair sent {partial} parts"
+            );
+
+            // This request was queued before the partial send. It must still
+            // send the remaining fragments and skip the ones just sent.
+            sink.resend_video(&request, now).await;
+            assert_eq!(
+                sink.take_repair_bytes() / datagram,
+                u64::from(parts) - partial
+            );
+        };
+        let receive = async {
+            let mut buf = vec![0; 2048];
+            for part in 0..parts {
+                let (size, _) = client.recv_from(&mut buf).await.unwrap();
+                let (_, payload) = decode_packet(&buf[..size]).unwrap();
+                assert_eq!(&payload[5..7], &part.to_le_bytes());
+            }
+        };
+        let ((), received) =
+            tokio::join!(send, tokio::time::timeout(Duration::from_secs(1), receive));
+        received.expect("the queued retries must deliver every missing fragment");
+    }
+
     #[test]
     fn video_repair_is_bounded_by_age_request_size_and_duplicate_parts() {
         let now = Instant::now();
@@ -1266,8 +1349,9 @@ mod tests {
         cache.remember(&message, now);
         assert_eq!(
             cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now, now),
-            vec![message]
+            vec![(0, message)]
         );
+        cache.mark_repair_sent(7, 0, now);
         assert!(cache.requested(&[7, 0, 0, 0], now, now).is_empty());
         assert!(
             cache
