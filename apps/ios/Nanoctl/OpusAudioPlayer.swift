@@ -11,12 +11,15 @@ final class OpusAudioPlayer {
     private static let channels: AVAudioChannelCount = 2
     private static let frameCount: AVAudioFrameCount = 960
     private static let maxQueuedBuffers = 4
+    private static let preferredIOBufferDuration: TimeInterval = 0.01
+    private static let initialPlayoutDelayMs = 20
 
     private let log = Logger(subsystem: "ai.nanoctl.viewer", category: "udp-audio")
     private let queue = DispatchQueue(label: "nanoctl.udp.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var decoder: OpusPacketDecoder?
+    private var concealer = OpusAudioConcealer(channels: Int(channels))
     private var pcmFormat: AVAudioFormat?
     private var queuedBuffers = 0
     private var enabled = true
@@ -57,7 +60,7 @@ final class OpusAudioPlayer {
         }
     }
 
-    /// Keep at most 80 ms of packets and wait 40 ms for network reordering.
+    /// Keep at most 80 ms of packets and wait 20 ms for network reordering.
     func receive(packet: Data) {
         guard packet.count > 8 else { return }
         let arrived = ProcessInfo.processInfo.systemUptime
@@ -80,7 +83,11 @@ final class OpusAudioPlayer {
             self.pending[sequence] = (timestamp, opus)
             if self.playoutTimer == nil {
                 let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(20))
+                timer.schedule(
+                    deadline: .now() + .milliseconds(Self.initialPlayoutDelayMs),
+                    repeating: .milliseconds(20),
+                    leeway: .milliseconds(2)
+                )
                 timer.setEventHandler { [weak self] in self?.playNext() }
                 timer.resume()
                 self.playoutTimer = timer
@@ -97,6 +104,7 @@ final class OpusAudioPlayer {
         lastTimestamp = nil
         player?.stop()
         decoder?.reset()
+        concealer.reset()
         queuedBuffers = 0
     }
 
@@ -105,20 +113,16 @@ final class OpusAudioPlayer {
         if let packet = pending.removeValue(forKey: sequence) {
             if let last = lastTimestamp, packet.timestamp &- last > Self.frameCount * 4 {
                 decoder?.reset()
+                concealer.reset()
             }
             lastTimestamp = packet.timestamp
             decode(opusPacket: packet.opus)
         } else if !pending.isEmpty {
-            // A missing packet consumes one 20 ms slot. Do not replay old audio.
+            // A missing packet consumes one 20 ms slot with a smooth fade-out
+            // instead of a hard zero jump that causes audible pops/clicks.
             if let format = pcmFormat,
-               let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.frameCount) {
-                silence.frameLength = Self.frameCount
-                if let channels = silence.floatChannelData {
-                    for channel in 0..<Int(Self.channels) {
-                        channels[channel].initialize(repeating: 0, count: Int(Self.frameCount))
-                    }
-                }
-                schedule(silence)
+               let concealed = concealer.makeConcealedBuffer(format: format, frameCount: Self.frameCount) {
+                schedule(concealed)
             }
         } else {
             return
@@ -149,13 +153,18 @@ final class OpusAudioPlayer {
                 return
             }
         }
-        if let pcm = decoder.decode(opusPacket) { schedule(pcm) }
+        if let pcm = decoder.decode(opusPacket) {
+            concealer.processDecoded(pcm)
+            schedule(pcm)
+        }
     }
 
     private func setupAndStart() {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setPreferredSampleRate(Self.sampleRate)
+            try? session.setPreferredIOBufferDuration(Self.preferredIOBufferDuration)
             try session.setActive(true)
         } catch {
             log.error("UDP audio session setup failed: \(error.localizedDescription)")
@@ -233,5 +242,78 @@ final class OpusPacketDecoder {
             return compressed
         }
         return status != .error && pcm.frameLength > 0 ? pcm : nil
+    }
+}
+
+/// Smoothly fades out on dropped Opus packets and fades back in on recovery so
+/// single-packet UDP drops do not produce hard-zero clicks/pops.
+struct OpusAudioConcealer {
+    static let fadeOutSamples = 240 // 5 ms at 48 kHz
+    static let fadeInSamples = 96   // 2 ms at 48 kHz
+
+    private let channels: Int
+    private var lastTail: [[Float]]
+    private var needsFadeIn = false
+
+    init(channels: Int) {
+        self.channels = max(1, channels)
+        self.lastTail = Array(repeating: [], count: max(1, channels))
+    }
+
+    mutating func reset() {
+        for ch in 0..<channels { lastTail[ch].removeAll(keepingCapacity: true) }
+        needsFadeIn = false
+    }
+
+    /// Records the trailing samples of a valid decoded frame and applies a
+    /// short fade-in if the previous slot was concealed.
+    mutating func processDecoded(_ pcm: AVAudioPCMBuffer) {
+        let count = Int(pcm.frameLength)
+        guard count > 0, let data = pcm.floatChannelData else { return }
+        let chCount = min(channels, Int(pcm.format.channelCount))
+        if needsFadeIn {
+            let ramp = min(Self.fadeInSamples, count)
+            for ch in 0..<chCount {
+                let samples = data[ch]
+                for i in 0..<ramp {
+                    samples[i] *= Float(i) / Float(ramp)
+                }
+            }
+            needsFadeIn = false
+        }
+        let tailLen = min(Self.fadeOutSamples, count)
+        let start = count - tailLen
+        for ch in 0..<chCount {
+            let src = UnsafeBufferPointer(start: data[ch].advanced(by: start), count: tailLen)
+            lastTail[ch] = Array(src)
+        }
+    }
+
+    /// Builds a concealed PCM frame: mirrors and smoothly fades the previous
+    /// frame's tail to zero on the first drop, then emits silence on consecutive
+    /// drops so the waveform stays continuous without repeating old audio.
+    mutating func makeConcealedBuffer(format: AVAudioFormat, frameCount: AVAudioFrameCount) -> AVAudioPCMBuffer? {
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        buffer.frameLength = frameCount
+        let total = Int(frameCount)
+        guard let data = buffer.floatChannelData else { return buffer }
+        let chCount = min(channels, Int(format.channelCount))
+        for ch in 0..<chCount {
+            let dst = data[ch]
+            dst.initialize(repeating: 0, count: total)
+            let tail = lastTail[ch]
+            if !tail.isEmpty {
+                let ramp = min(tail.count, total)
+                // Mirror the tail in reverse with a linear ramp down to 0 so
+                // sample 0 matches the previous frame's final sample cleanly.
+                for i in 0..<ramp {
+                    let gain = Float(ramp - i) / Float(ramp)
+                    dst[i] = tail[tail.count - 1 - i] * gain
+                }
+                lastTail[ch].removeAll(keepingCapacity: true)
+            }
+        }
+        needsFadeIn = true
+        return buffer
     }
 }

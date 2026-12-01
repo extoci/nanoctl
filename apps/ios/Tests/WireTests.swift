@@ -110,6 +110,40 @@ final class WireTests: XCTestCase {
         }
     }
 
+    func testOpusAudioConcealerFadesOutSmoothlyAndFadesInOnRecovery() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        var concealer = OpusAudioConcealer(channels: 2)
+
+        let first = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        first.frameLength = 960
+        for ch in 0..<2 {
+            first.floatChannelData?[ch].initialize(repeating: 0.8, count: 960)
+        }
+        concealer.processDecoded(first)
+
+        // First missing packet should start continuously near 0.8 and decay to 0.
+        let concealed1 = try XCTUnwrap(concealer.makeConcealedBuffer(format: format, frameCount: 960))
+        let ch0 = try XCTUnwrap(concealed1.floatChannelData?[0])
+        XCTAssertEqual(ch0[0], 0.8, accuracy: 0.01)
+        XCTAssertGreaterThan(ch0[0], ch0[120])
+        XCTAssertEqual(ch0[OpusAudioConcealer.fadeOutSamples], 0.0, accuracy: 0.0001)
+
+        // Second consecutive missing packet should be pure silence.
+        let concealed2 = try XCTUnwrap(concealer.makeConcealedBuffer(format: format, frameCount: 960))
+        XCTAssertEqual(concealed2.floatChannelData?[0][0] ?? 1.0, 0.0, accuracy: 0.0001)
+
+        // Next recovered packet should ramp smoothly up from 0 to avoid a click.
+        let recovered = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+        recovered.frameLength = 960
+        for ch in 0..<2 {
+            recovered.floatChannelData?[ch].initialize(repeating: 0.6, count: 960)
+        }
+        concealer.processDecoded(recovered)
+        let recCh0 = try XCTUnwrap(recovered.floatChannelData?[0])
+        XCTAssertEqual(recCh0[0], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(recCh0[OpusAudioConcealer.fadeInSamples], 0.6, accuracy: 0.0001)
+    }
+
     func testUdpWireRoundTripAndValidation() {
         let sessionId: UInt64 = 42
         let payload = Data("hello-udp".utf8)
