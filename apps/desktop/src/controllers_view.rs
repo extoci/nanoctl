@@ -347,15 +347,18 @@ pub fn render_controllers_view(
             if let Some(old) = app.controllers.prev_3d_frame.take() {
                 let _ = window.drop_image(old);
             }
-            let next = render_dualsense_3d_image(
+            if let Some(next) = render_dualsense_3d_image(
                 &ctrl,
                 phase_secs,
                 app.controllers.orbit_yaw,
                 app.controllers.orbit_pitch,
                 use_imu,
-            );
-            app.controllers.prev_3d_frame = Some(next.clone());
-            Some(next)
+            ) {
+                app.controllers.prev_3d_frame = Some(next.clone());
+                Some(next)
+            } else {
+                None
+            }
         } else {
             None
         };

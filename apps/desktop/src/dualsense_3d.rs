@@ -1,5 +1,7 @@
-//! Real-time native 3D Sony DualSense renderer (software Z-buffered PBR/Blinn-Phong
-//! rasterizer outputting a GPUI `RenderImage`).
+//! Real-time hardware-accelerated 3D Sony DualSense PBR renderer built on `wgpu`
+//! (Metal on macOS, DirectX 12 / Vulkan on Windows) with 4x MSAA, Cook-Torrance
+//! GGX shading, procedural studio softbox IBL, ACES filmic tone mapping, and
+//! per-pixel anti-aliased PlayStation button glyphs & touchpad rings.
 //!
 //! 3D mesh (`assets/dualsense3d.bin`) derived from:
 //!   "PS5 Controller" by Taohid Animation (CC BY 4.0)
@@ -8,153 +10,438 @@
 
 use crate::controller_hub::ControllerState;
 use crate::dualsense::{LightbarBrightness, MuteLedMode};
+use bytemuck::{Pod, Zeroable};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use wgpu::util::DeviceExt;
 
 const MESH_BYTES: &[u8] = include_bytes!("../assets/dualsense3d.bin");
 
-pub const RENDER_W: usize = 640;
-pub const RENDER_H: usize = 480;
+pub const RENDER_W: u32 = 1152;
+pub const RENDER_H: u32 = 864;
+const MSAA_SAMPLES: u32 = 4;
 
-#[derive(Clone, Copy)]
-struct Vec3(f32, f32, f32);
-
-impl Vec3 {
-    #[inline]
-    fn add(self, o: Self) -> Self {
-        Self(self.0 + o.0, self.1 + o.1, self.2 + o.2)
-    }
-    #[inline]
-    fn sub(self, o: Self) -> Self {
-        Self(self.0 - o.0, self.1 - o.1, self.2 - o.2)
-    }
-    #[inline]
-    fn scale(self, s: f32) -> Self {
-        Self(self.0 * s, self.1 * s, self.2 * s)
-    }
-    #[inline]
-    fn dot(self, o: Self) -> f32 {
-        self.0 * o.0 + self.1 * o.1 + self.2 * o.2
-    }
-    #[inline]
-    fn norm(self) -> Self {
-        let l = (self.0 * self.0 + self.1 * self.1 + self.2 * self.2).sqrt();
-        if l > 1e-6 {
-            self.scale(1.0 / l)
-        } else {
-            Self(0.0, 0.0, 1.0)
-        }
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Vertex {
+    pos: [f32; 3],
+    nrm: [f32; 3],
 }
 
-#[derive(Clone, Copy)]
-struct Mat3([[f32; 3]; 3]);
-
-impl Mat3 {
-    fn identity() -> Self {
-        Self([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    }
-
-    fn rot_x(a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        Self([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
-    }
-
-    fn rot_y(a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        Self([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
-    }
-
-    fn rot_z(a: f32) -> Self {
-        let (s, c) = a.sin_cos();
-        Self([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-    }
-
-    fn mul(self, o: Self) -> Self {
-        let mut r = [[0.0f32; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                r[i][j] =
-                    self.0[i][0] * o.0[0][j] + self.0[i][1] * o.0[1][j] + self.0[i][2] * o.0[2][j];
-            }
-        }
-        Self(r)
-    }
-
-    #[inline]
-    fn apply(self, v: Vec3) -> Vec3 {
-        Vec3(
-            self.0[0][0] * v.0 + self.0[0][1] * v.1 + self.0[0][2] * v.2,
-            self.0[1][0] * v.0 + self.0[1][1] * v.1 + self.0[1][2] * v.2,
-            self.0[2][0] * v.0 + self.0[2][1] * v.1 + self.0[2][2] * v.2,
-        )
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FrameUniforms {
+    view_proj: [[f32; 4]; 4],
+    world_rot: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    lightbar_rgb_br: [f32; 4],
+    touch0: [f32; 4], // (lx, ly, lz, active)
+    touch1: [f32; 4],
+    glyph_color_leds: [f32; 4], // (r, g, b, player_leds_bitmask as f32)
+    btn_pressed: [f32; 4],      // (triangle, circle, cross, square)
 }
 
-struct PartMesh {
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PartUniforms {
+    part_rot: [[f32; 4]; 4],
+    pivot_part_id: [f32; 4],  // (px, py, pz, part_id)
+    offset_flags: [f32; 4],   // (ox, oy, oz, receive_lightbar)
+    albedo_rough: [f32; 4],   // (r, g, b, roughness)
+    emissive_metal: [f32; 4], // (er, eg, eb, metallic)
+}
+
+struct GpuPart {
     id: u8,
-    verts: Vec<(Vec3, Vec3)>,
-    indices: Vec<u16>,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
 }
 
-struct DualSenseModel {
-    parts: Vec<PartMesh>,
+struct GpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+    msaa_view: wgpu::TextureView,
+    resolve_tex: wgpu::Texture,
+    resolve_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    readback_buf: wgpu::Buffer,
+    bytes_per_row: u32,
+    frame_ubuf: wgpu::Buffer,
+    part_ubuf: wgpu::Buffer,
+    part_stride: u32,
+    bind_group: wgpu::BindGroup,
+    parts: Vec<GpuPart>,
 }
 
-fn load_model() -> &'static DualSenseModel {
-    static MODEL: OnceLock<DualSenseModel> = OnceLock::new();
-    MODEL.get_or_init(|| {
-        let b = MESH_BYTES;
-        assert!(&b[0..4] == b"DS3D", "invalid dualsense3d.bin header");
-        let num_parts = u16::from_le_bytes([b[4], b[5]]) as usize;
-        let scale = f32::from_le_bytes([b[6], b[7], b[8], b[9]]);
-        let mut off = 10usize;
-        let mut parts = Vec::with_capacity(num_parts);
-        for _ in 0..num_parts {
-            let id = b[off];
-            let nv = u16::from_le_bytes([b[off + 1], b[off + 2]]) as usize;
-            let ni = u32::from_le_bytes([b[off + 3], b[off + 4], b[off + 5], b[off + 6]]) as usize;
-            off += 7;
-            let mut verts = Vec::with_capacity(nv);
-            for _ in 0..nv {
-                let px = i16::from_le_bytes([b[off], b[off + 1]]) as f32 / 32767.0 * scale;
-                let py = i16::from_le_bytes([b[off + 2], b[off + 3]]) as f32 / 32767.0 * scale;
-                let pz = i16::from_le_bytes([b[off + 4], b[off + 5]]) as f32 / 32767.0 * scale;
-                let nx = (b[off + 6] as i8) as f32 / 127.0;
-                let ny = (b[off + 7] as i8) as f32 / 127.0;
-                let nz = (b[off + 8] as i8) as f32 / 127.0;
-                off += 9;
-                verts.push((Vec3(px, py, pz), Vec3(nx, ny, nz).norm()));
+const PBR_WGSL: &str = r#"
+struct FrameUniforms {
+    view_proj: mat4x4<f32>,
+    world_rot: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    lightbar_rgb_br: vec4<f32>,
+    touch0: vec4<f32>,
+    touch1: vec4<f32>,
+    glyph_color_leds: vec4<f32>,
+    btn_pressed: vec4<f32>,
+};
+
+struct PartUniforms {
+    part_rot: mat4x4<f32>,
+    pivot_part_id: vec4<f32>,
+    offset_flags: vec4<f32>,
+    albedo_rough: vec4<f32>,
+    emissive_metal: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var<uniform> part: PartUniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) local_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    let pivot = part.pivot_part_id.xyz;
+    let offset = part.offset_flags.xyz;
+    let lp = (part.part_rot * vec4<f32>(v.pos - pivot, 0.0)).xyz + pivot + offset;
+    let ln = normalize((part.part_rot * vec4<f32>(v.nrm, 0.0)).xyz);
+
+    let wp = (frame.world_rot * vec4<f32>(lp, 1.0)).xyz;
+    let wn = normalize((frame.world_rot * vec4<f32>(ln, 0.0)).xyz);
+
+    var out: VsOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(wp, 1.0);
+    out.world_pos = wp;
+    out.world_nrm = wn;
+    out.local_pos = lp;
+    return out;
+}
+
+const PI: f32 = 3.14159265359;
+
+fn d_ggx(ndh: f32, rough: f32) -> f32 {
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 0.0001);
+}
+
+fn g_schlick(ndv: f32, rough: f32) -> f32 {
+    let r = rough + 1.0;
+    let k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 0.0001);
+}
+
+fn g_smith(ndv: f32, ndl: f32, rough: f32) -> f32 {
+    return g_schlick(ndv, rough) * g_schlick(ndl, rough);
+}
+
+fn f_schlick(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_t, 0.0, 1.0), 5.0);
+}
+
+// Procedural studio softbox IBL environment map
+fn sample_studio_env(dir: vec3<f32>, rough: f32) -> vec3<f32> {
+    let d = normalize(dir);
+    let up = d.y * 0.5 + 0.5;
+    // Soft dark-to-cool-slate studio dome
+    var env = mix(vec3<f32>(0.06, 0.07, 0.09), vec3<f32>(0.24, 0.27, 0.34), smoothstep(0.0, 1.0, up));
+
+    let sharpness = mix(36.0, 3.0, rough * rough);
+    // Overhead softbox strip
+    let top_box = pow(max(dot(d, normalize(vec3<f32>(-0.15, 0.92, 0.36))), 0.0), sharpness);
+    env += vec3<f32>(1.35, 1.38, 1.45) * top_box * mix(1.0, 0.35, rough);
+
+    // Key warm-white studio card (front-left-top)
+    let key_card = pow(max(dot(d, normalize(vec3<f32>(-0.62, 0.48, 0.62))), 0.0), sharpness * 0.7);
+    env += vec3<f32>(1.15, 1.12, 1.08) * key_card * mix(0.9, 0.35, rough);
+
+    // Cool rim strip (back-right-top)
+    let rim_strip = pow(max(dot(d, normalize(vec3<f32>(0.76, 0.44, -0.48))), 0.0), sharpness * 0.9);
+    env += vec3<f32>(0.65, 0.82, 1.15) * rim_strip * mix(0.85, 0.30, rough);
+
+    // Subtle low horizon bounce
+    let horizon = exp(-abs(d.y) * 5.0) * 0.14;
+    env += vec3<f32>(0.20, 0.24, 0.32) * horizon;
+    return env;
+}
+
+fn eval_light(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    radiance: vec3<f32>,
+    albedo: vec3<f32>,
+    metallic: f32,
+    rough: f32,
+    f0: vec3<f32>,
+) -> vec3<f32> {
+    let h = normalize(v + l);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let ndh = max(dot(n, h), 0.0);
+    let hdv = max(dot(h, v), 0.0);
+
+    let d = d_ggx(ndh, rough);
+    let g = g_smith(ndv, ndl, rough);
+    let f = f_schlick(hdv, f0);
+
+    let spec = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    return (kd * albedo / PI + spec) * radiance * ndl;
+}
+
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.world_nrm);
+    let v = normalize(frame.cam_pos.xyz - in.world_pos);
+    let part_id = i32(part.pivot_part_id.w + 0.5);
+
+    var albedo = part.albedo_rough.rgb;
+    var rough = clamp(part.albedo_rough.w, 0.05, 0.98);
+    let metallic = clamp(part.emissive_metal.w, 0.0, 1.0);
+    var emissive = part.emissive_metal.rgb;
+
+    // Subtle micro-grain on back grip shell & thumbsticks
+    if (part_id == 1 || part_id == 6 || part_id == 7) {
+        let g = sin(in.local_pos.x * 160.0) * sin(in.local_pos.y * 160.0) * sin(in.local_pos.z * 160.0);
+        rough = clamp(rough + g * 0.035, 0.06, 0.95);
+    }
+
+    // Per-pixel 5 individual Player Indicator LEDs on part 5
+    if (part_id == 5) {
+        let mask = u32(frame.glyph_color_leds.w + 0.5);
+        var led_on: f32 = 0.0;
+        for (var i: u32 = 0u; i < 5u; i = i + 1u) {
+            if ((mask & (1u << i)) != 0u) {
+                let lx = -0.34 + f32(i) * 0.17;
+                let dist = abs(in.local_pos.x - lx);
+                led_on = max(led_on, smoothstep(0.055, 0.015, dist));
             }
-            let mut indices = Vec::with_capacity(ni);
-            for _ in 0..ni {
-                indices.push(u16::from_le_bytes([b[off], b[off + 1]]));
-                off += 2;
-            }
-            parts.push(PartMesh { id, verts, indices });
         }
-        DualSenseModel { parts }
-    })
+        albedo = mix(vec3<f32>(0.03, 0.035, 0.045), vec3<f32>(0.95, 0.98, 1.0), led_on);
+        emissive = vec3<f32>(1.4, 1.65, 2.2) * led_on;
+    }
+
+    // Per-pixel anti-aliased PlayStation face button SDF glyphs (parts 12..15)
+    if (part_id >= 12 && part_id <= 15 && in.local_pos.z > 0.76) {
+        var sd = 1.0;
+        var pressed = 0.0;
+        if (part_id == 12) {
+            // Triangle
+            let p = in.local_pos.xy - vec2<f32>(1.64, 1.115);
+            let r = 0.088;
+            let p0 = vec2<f32>(0.0, r);
+            let p1 = vec2<f32>(r * 0.866, -r * 0.58);
+            let p2 = vec2<f32>(-r * 0.866, -r * 0.58);
+            sd = min(min(sd_segment(p, p0, p1), sd_segment(p, p1, p2)), sd_segment(p, p2, p0));
+            pressed = frame.btn_pressed.x;
+        } else if (part_id == 13) {
+            // Circle
+            let p = in.local_pos.xy - vec2<f32>(2.026, 0.729);
+            sd = abs(length(p) - 0.082);
+            pressed = frame.btn_pressed.y;
+        } else if (part_id == 14) {
+            // Cross
+            let p = in.local_pos.xy - vec2<f32>(1.64, 0.343);
+            let r = 0.072;
+            sd = min(
+                sd_segment(p, vec2<f32>(-r, -r), vec2<f32>(r, r)),
+                sd_segment(p, vec2<f32>(-r, r), vec2<f32>(r, -r)),
+            );
+            pressed = frame.btn_pressed.z;
+        } else {
+            // Square
+            let p = in.local_pos.xy - vec2<f32>(1.256, 0.729);
+            let r = 0.070;
+            let a = vec2<f32>(-r, -r);
+            let b = vec2<f32>(r, -r);
+            let c = vec2<f32>(r, r);
+            let d = vec2<f32>(-r, r);
+            sd = min(min(sd_segment(p, a, b), sd_segment(p, b, c)), min(sd_segment(p, c, d), sd_segment(p, d, a)));
+            pressed = frame.btn_pressed.w;
+        }
+        let aa = max(fwidth(sd) * 1.25, 0.003);
+        let mask = 1.0 - smoothstep(0.011 - aa, 0.011 + aa, sd);
+        let gcol = mix(frame.glyph_color_leds.rgb, vec3<f32>(1.0, 1.0, 1.0), pressed);
+        albedo = mix(albedo, gcol, mask * 0.92);
+        emissive = mix(emissive, gcol * 1.4, mask * pressed);
+    }
+
+    // Per-pixel glowing 2-finger touch rings right on the 3D touchpad (part 3)
+    if (part_id == 3 && in.local_pos.z > 0.60) {
+        if (frame.touch0.w > 0.5) {
+            let d0 = length(in.local_pos.xy - frame.touch0.xy);
+            let ring0 = exp(-pow((d0 - 0.085) / 0.022, 2.0));
+            let dot0 = smoothstep(0.042, 0.012, d0);
+            let halo0 = exp(-d0 * 7.5) * 0.35;
+            let c0 = vec3<f32>(0.24, 0.56, 1.0);
+            emissive += c0 * (ring0 * 1.6 + halo0) + vec3<f32>(1.0) * dot0 * 1.5;
+        }
+        if (frame.touch1.w > 0.5) {
+            let d1 = length(in.local_pos.xy - frame.touch1.xy);
+            let ring1 = exp(-pow((d1 - 0.085) / 0.022, 2.0));
+            let dot1 = smoothstep(0.042, 0.012, d1);
+            let halo1 = exp(-d1 * 7.5) * 0.35;
+            let c1 = vec3<f32>(0.72, 0.34, 1.0);
+            emissive += c1 * (ring1 * 1.6 + halo1) + vec3<f32>(1.0) * dot1 * 1.5;
+        }
+    }
+
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    // 3-point studio lighting
+    let key_l = normalize(vec3<f32>(-0.52, 0.64, 0.58));
+    let fill_l = normalize(vec3<f32>(0.62, 0.25, 0.74));
+    let rim_l = normalize(vec3<f32>(0.64, 0.54, -0.55));
+
+    var lo = vec3<f32>(0.0);
+    lo += eval_light(n, v, key_l, vec3<f32>(2.45, 2.42, 2.38), albedo, metallic, rough, f0);
+    lo += eval_light(n, v, fill_l, vec3<f32>(0.78, 0.86, 1.02), albedo, metallic, rough, f0);
+    lo += eval_light(n, v, rim_l, vec3<f32>(1.15, 1.32, 1.65), albedo, metallic, rough, f0);
+
+    // Studio IBL diffuse + specular reflection
+    let ndv = max(dot(n, v), 0.001);
+    let r_dir = reflect(-v, n);
+    let env_spec = sample_studio_env(r_dir, rough);
+    let env_diff = sample_studio_env(n, 0.92);
+    let fres = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+    let kd_env = (vec3<f32>(1.0) - fres) * (1.0 - metallic);
+    var color = lo + kd_env * albedo * env_diff * 0.95 + fres * env_spec * 0.85;
+
+    // Live RGB lightbar physical light spill onto touchpad & adjacent shell bevels
+    if (part.offset_flags.w > 0.5 && frame.lightbar_rgb_br.w > 0.04) {
+        let lb_rgb = frame.lightbar_rgb_br.rgb;
+        let lb_br = frame.lightbar_rgb_br.w;
+        // Distance to U-shaped lightbar sides (|x| ~ 1.04) and bottom (y ~ 0.56)
+        let d_side = length(vec2<f32>(abs(in.local_pos.x) - 1.03, clamp(in.local_pos.y, 0.56, 1.58) - in.local_pos.y));
+        let d_bot = length(vec2<f32>(clamp(in.local_pos.x, -1.03, 1.03) - in.local_pos.x, in.local_pos.y - 0.56));
+        let d_lb = min(d_side, d_bot);
+        let d_z = abs(in.local_pos.z - 0.68);
+        let atten = 1.0 / (1.0 + (d_lb * d_lb * 22.0 + d_z * d_z * 14.0));
+        color += lb_rgb * albedo * atten * 0.85 * lb_br;
+    }
+
+    color += emissive;
+    color = aces_filmic(color);
+    color = pow(color, vec3<f32>(1.0 / 2.2));
+    return vec4<f32>(color, 1.0);
+}
+"#;
+
+fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    // Column-major 4x4 matrix multiplication (WGSL mat4x4 convention)
+    let mut r = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            r[col][row] = a[0][row] * b[col][0]
+                + a[1][row] * b[col][1]
+                + a[2][row] * b[col][2]
+                + a[3][row] * b[col][3];
+        }
+    }
+    r
 }
 
-#[derive(Clone, Copy)]
-struct Material {
-    albedo: [f32; 3],
-    emissive: [f32; 3],
-    spec_power: f32,
-    spec_strength: f32,
-    fresnel: f32,
-    receive_lightbar: bool,
+fn mat4_identity() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rot_x(a: f32) -> [[f32; 4]; 4] {
+    let (s, c) = a.sin_cos();
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rot_y(a: f32) -> [[f32; 4]; 4] {
+    let (s, c) = a.sin_cos();
+    [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rot_z(a: f32) -> [[f32; 4]; 4] {
+    let (s, c) = a.sin_cos();
+    [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+    let f = 1.0 / (fov_y_rad * 0.5).tan();
+    let nf = 1.0 / (near - far);
+    [
+        [f / aspect, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, far * nf, -1.0],
+        [0.0, 0.0, near * far * nf, 0.0],
+    ]
+}
+
+fn mat4_translate(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, y, z, 1.0],
+    ]
 }
 
 #[inline]
-fn hex_rgb(c: u32) -> [f32; 3] {
+fn srgb_to_linear(c: f32) -> f32 {
+    c.clamp(0.0, 1.0).powf(2.2)
+}
+
+#[inline]
+fn hex_linear(c: u32) -> [f32; 3] {
     [
-        ((c >> 16) & 0xff) as f32 / 255.0,
-        ((c >> 8) & 0xff) as f32 / 255.0,
-        (c & 0xff) as f32 / 255.0,
+        srgb_to_linear(((c >> 16) & 0xff) as f32 / 255.0),
+        srgb_to_linear(((c >> 8) & 0xff) as f32 / 255.0),
+        srgb_to_linear((c & 0xff) as f32 / 255.0),
     ]
 }
 
@@ -168,360 +455,641 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-#[derive(Clone, Copy)]
-struct PartTransform {
-    pivot: Vec3,
-    rot: Mat3,
-    offset: Vec3,
+fn init_gpu_renderer() -> Option<GpuRenderer> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("nanoctl-dualsense-3d"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .ok()?;
+
+    // Decode packed DS3D mesh and upload vertex + index buffers to GPU once
+    let b = MESH_BYTES;
+    if b.len() < 10 || &b[0..4] != b"DS3D" {
+        return None;
+    }
+    let num_parts = u16::from_le_bytes([b[4], b[5]]) as usize;
+    let scale = f32::from_le_bytes([b[6], b[7], b[8], b[9]]);
+    let mut off = 10usize;
+    let mut parts = Vec::with_capacity(num_parts);
+    for _ in 0..num_parts {
+        let id = b[off];
+        let nv = u16::from_le_bytes([b[off + 1], b[off + 2]]) as usize;
+        let ni = u32::from_le_bytes([b[off + 3], b[off + 4], b[off + 5], b[off + 6]]) as usize;
+        off += 7;
+        let mut verts = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            let px = i16::from_le_bytes([b[off], b[off + 1]]) as f32 / 32767.0 * scale;
+            let py = i16::from_le_bytes([b[off + 2], b[off + 3]]) as f32 / 32767.0 * scale;
+            let pz = i16::from_le_bytes([b[off + 4], b[off + 5]]) as f32 / 32767.0 * scale;
+            let nx = (b[off + 6] as i8) as f32 / 127.0;
+            let ny = (b[off + 7] as i8) as f32 / 127.0;
+            let nz = (b[off + 8] as i8) as f32 / 127.0;
+            off += 9;
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+            verts.push(Vertex {
+                pos: [px, py, pz],
+                nrm: [nx / nl, ny / nl, nz / nl],
+            });
+        }
+        let mut indices = Vec::with_capacity(ni);
+        for _ in 0..ni {
+            indices.push(u16::from_le_bytes([b[off], b[off + 1]]));
+            off += 2;
+        }
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds3d-vbuf"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ds3d-ibuf"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        parts.push(GpuPart {
+            id,
+            vbuf,
+            ibuf,
+            index_count: ni as u32,
+        });
+    }
+
+    let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+    let part_size = std::mem::size_of::<PartUniforms>() as u32;
+    let part_stride = part_size.div_ceil(min_align) * min_align;
+
+    let frame_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ds3d-frame-ubuf"),
+        size: std::mem::size_of::<FrameUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let part_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ds3d-part-ubuf"),
+        size: (part_stride as u64) * (parts.len().max(1) as u64),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ds3d-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(part_size as u64),
+                },
+                count: None,
+            },
+        ],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ds3d-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_ubuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &part_ubuf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(part_size as u64),
+                }),
+            },
+        ],
+    });
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ds3d-pbr-shader"),
+        source: wgpu::ShaderSource::Wgsl(PBR_WGSL.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ds3d-pl"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+
+    let color_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ds3d-pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 12,
+                        shader_location: 1,
+                    },
+                ],
+            }],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_fmt,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview: None,
+        cache: None,
+    });
+
+    let size = wgpu::Extent3d {
+        width: RENDER_W,
+        height: RENDER_H,
+        depth_or_array_layers: 1,
+    };
+    let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ds3d-msaa"),
+        size,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ds3d-resolve"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: color_fmt,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ds3d-depth"),
+        size,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+
+    let unpadded = RENDER_W * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let bytes_per_row = unpadded.div_ceil(align) * align;
+    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ds3d-readback"),
+        size: (bytes_per_row as u64) * (RENDER_H as u64),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let resolve_view = resolve_tex.create_view(&Default::default());
+    Some(GpuRenderer {
+        device,
+        queue,
+        pipeline,
+        msaa_view: msaa_tex.create_view(&Default::default()),
+        resolve_tex,
+        resolve_view,
+        depth_view: depth_tex.create_view(&Default::default()),
+        readback_buf,
+        bytes_per_row,
+        frame_ubuf,
+        part_ubuf,
+        part_stride,
+        bind_group,
+        parts,
+    })
 }
 
-impl PartTransform {
-    fn identity() -> Self {
-        Self {
-            pivot: Vec3(0.0, 0.0, 0.0),
-            rot: Mat3::identity(),
-            offset: Vec3(0.0, 0.0, 0.0),
-        }
-    }
-
-    fn translate(dx: f32, dy: f32, dz: f32) -> Self {
-        Self {
-            pivot: Vec3(0.0, 0.0, 0.0),
-            rot: Mat3::identity(),
-            offset: Vec3(dx, dy, dz),
-        }
-    }
-
-    #[inline]
-    fn apply_pos(&self, p: Vec3) -> Vec3 {
-        self.rot
-            .apply(p.sub(self.pivot))
-            .add(self.pivot)
-            .add(self.offset)
-    }
-
-    #[inline]
-    fn apply_nrm(&self, n: Vec3) -> Vec3 {
-        self.rot.apply(n)
-    }
-}
-
-fn part_style_and_xform(
+fn build_part_uniform(
     part_id: u8,
     ctrl: &ControllerState,
     elapsed_secs: f32,
     lb_rgb: [f32; 3],
     lb_br: f32,
-) -> (Material, PartTransform) {
+) -> PartUniforms {
     let cw = ctrl.colorway;
-    let shell_front = hex_rgb(cw.shell);
-    let shell_back = hex_rgb(cw.shell_lo);
-    let trim = hex_rgb(cw.trim);
-    let touchpad = hex_rgb(cw.touchpad);
-    let btn_base = hex_rgb(cw.buttons);
-    let active_blue = [0.23, 0.51, 0.96];
+    let shell_front = hex_linear(cw.shell);
+    let shell_back = hex_linear(cw.shell_lo);
+    let trim = hex_linear(cw.trim);
+    let touchpad = hex_linear(cw.touchpad);
+    let btn_base = hex_linear(cw.buttons);
+    let active_blue = [0.06, 0.28, 0.96];
 
-    let matte = |albedo: [f32; 3], receive_lightbar: bool| Material {
-        albedo,
-        emissive: [0.0, 0.0, 0.0],
-        spec_power: 28.0,
-        spec_strength: 0.28,
-        fresnel: 0.22,
-        receive_lightbar,
-    };
-    let glossy = |albedo: [f32; 3]| Material {
-        albedo,
-        emissive: [0.0, 0.0, 0.0],
-        spec_power: 64.0,
-        spec_strength: 0.45,
-        fresnel: 0.30,
-        receive_lightbar: true,
-    };
-    let button_mat = |pressed: bool, glow: [f32; 3]| {
+    let mut rot = mat4_identity();
+    let mut pivot = [0.0f32; 3];
+    let mut offset = [0.0f32; 3];
+    let mut receive_lb = 0.0f32;
+    let mut albedo = trim;
+    let mut rough = 0.32f32;
+    let mut metallic = 0.04f32;
+    let mut emissive = [0.0f32; 3];
+
+    let set_btn = |pressed: bool,
+                   glow: [f32; 3],
+                   albedo: &mut [f32; 3],
+                   emissive: &mut [f32; 3],
+                   rough: &mut f32,
+                   metallic: &mut f32| {
         if pressed {
-            Material {
-                albedo: glow,
-                emissive: [glow[0] * 0.65, glow[1] * 0.65, glow[2] * 0.65],
-                spec_power: 48.0,
-                spec_strength: 0.45,
-                fresnel: 0.25,
-                receive_lightbar: false,
-            }
+            *albedo = glow;
+            *emissive = [glow[0] * 1.4, glow[1] * 1.4, glow[2] * 1.4];
+            *rough = 0.14;
+            *metallic = 0.02;
         } else {
-            Material {
-                albedo: btn_base,
-                emissive: [0.0, 0.0, 0.0],
-                spec_power: 44.0,
-                spec_strength: 0.38,
-                fresnel: 0.25,
-                receive_lightbar: false,
-            }
+            *albedo = btn_base;
+            *rough = 0.16;
+            *metallic = 0.04;
         }
     };
 
     match part_id {
-        0 => (matte(shell_front, true), PartTransform::identity()),
-        1 => (matte(shell_back, false), PartTransform::identity()),
-        2 => (glossy(trim), PartTransform::identity()),
+        0 => {
+            albedo = shell_front;
+            rough = 0.30;
+            metallic = 0.06;
+            receive_lb = 1.0;
+        }
+        1 => {
+            albedo = shell_back;
+            rough = 0.44;
+            metallic = 0.04;
+        }
+        2 => {
+            // Glossy / satin piano-black middle collar
+            albedo = trim;
+            rough = 0.17;
+            metallic = 0.08;
+            receive_lb = 1.0;
+        }
         3 => {
             // Touchpad
-            let dy = if ctrl.buttons.touchpad { -0.045 } else { 0.0 };
-            let mut m = matte(touchpad, true);
+            albedo = touchpad;
+            rough = 0.34;
+            metallic = 0.03;
+            receive_lb = 1.0;
             if ctrl.buttons.touchpad {
-                m.emissive = [lb_rgb[0] * 0.18, lb_rgb[1] * 0.18, lb_rgb[2] * 0.18];
+                offset[2] = -0.045;
+                emissive = [lb_rgb[0] * 0.25, lb_rgb[1] * 0.25, lb_rgb[2] * 0.25];
             }
-            (m, PartTransform::translate(0.0, 0.0, dy))
         }
         4 => {
-            // Lightbar emissive surround
-            let glow = [
-                lb_rgb[0] * (0.25 + 1.15 * lb_br),
-                lb_rgb[1] * (0.25 + 1.15 * lb_br),
-                lb_rgb[2] * (0.25 + 1.15 * lb_br),
-            ];
-            (
-                Material {
-                    albedo: lb_rgb,
-                    emissive: glow,
-                    spec_power: 32.0,
-                    spec_strength: 0.2,
-                    fresnel: 0.1,
-                    receive_lightbar: false,
-                },
-                PartTransform::identity(),
-            )
+            // Emissive RGB lightbar
+            albedo = lb_rgb;
+            rough = 0.12;
+            let gain = 0.30 + 2.5 * lb_br;
+            emissive = [lb_rgb[0] * gain, lb_rgb[1] * gain, lb_rgb[2] * gain];
         }
         5 => {
-            // Player LEDs bar
-            let active = ctrl.output.player_leds != 0;
-            (
-                Material {
-                    albedo: if active {
-                        [0.95, 0.97, 1.0]
-                    } else {
-                        [0.08, 0.09, 0.11]
-                    },
-                    emissive: if active {
-                        [0.85, 0.92, 1.0]
-                    } else {
-                        [0.0, 0.0, 0.0]
-                    },
-                    spec_power: 24.0,
-                    spec_strength: 0.15,
-                    fresnel: 0.0,
-                    receive_lightbar: false,
-                },
-                PartTransform::identity(),
-            )
+            // Player LEDs (per-pixel in shader)
+            albedo = [0.02, 0.02, 0.03];
+            rough = 0.15;
         }
         6 => {
-            // Left thumbstick — 3D ball-joint tilt + L3 press
+            // Left thumbstick
+            pivot = [-0.834, -0.003, 0.56];
             let rx = ctrl.left_stick[1].clamp(-1.0, 1.0) * 0.42;
             let ry = ctrl.left_stick[0].clamp(-1.0, 1.0) * 0.42;
-            let rot = Mat3::rot_y(ry).mul(Mat3::rot_x(rx));
-            let dz = if ctrl.buttons.l3 { -0.06 } else { 0.0 };
-            let m = if ctrl.buttons.l3 {
-                Material {
-                    albedo: active_blue,
-                    emissive: [0.14, 0.32, 0.65],
-                    spec_power: 32.0,
-                    spec_strength: 0.30,
-                    fresnel: 0.22,
-                    receive_lightbar: false,
-                }
+            rot = mat4_mul(mat4_rot_y(ry), mat4_rot_x(rx));
+            if ctrl.buttons.l3 {
+                offset[2] = -0.06;
+                albedo = active_blue;
+                emissive = [0.08, 0.30, 0.95];
+                rough = 0.28;
             } else {
-                matte([0.16, 0.17, 0.20], false)
-            };
-            (
-                m,
-                PartTransform {
-                    pivot: Vec3(-0.834, -0.003, 0.56),
-                    rot,
-                    offset: Vec3(0.0, 0.0, dz),
-                },
-            )
+                albedo = [0.035, 0.038, 0.045];
+                rough = 0.48;
+                metallic = 0.10;
+            }
         }
         7 => {
-            // Right thumbstick — 3D ball-joint tilt + R3 press
+            // Right thumbstick
+            pivot = [0.836, -0.003, 0.56];
             let rx = ctrl.right_stick[1].clamp(-1.0, 1.0) * 0.42;
             let ry = ctrl.right_stick[0].clamp(-1.0, 1.0) * 0.42;
-            let rot = Mat3::rot_y(ry).mul(Mat3::rot_x(rx));
-            let dz = if ctrl.buttons.r3 { -0.06 } else { 0.0 };
-            let m = if ctrl.buttons.r3 {
-                Material {
-                    albedo: active_blue,
-                    emissive: [0.14, 0.32, 0.65],
-                    spec_power: 32.0,
-                    spec_strength: 0.30,
-                    fresnel: 0.22,
-                    receive_lightbar: false,
-                }
+            rot = mat4_mul(mat4_rot_y(ry), mat4_rot_x(rx));
+            if ctrl.buttons.r3 {
+                offset[2] = -0.06;
+                albedo = active_blue;
+                emissive = [0.08, 0.30, 0.95];
+                rough = 0.28;
             } else {
-                matte([0.16, 0.17, 0.20], false)
-            };
-            (
-                m,
-                PartTransform {
-                    pivot: Vec3(0.836, -0.003, 0.56),
-                    rot,
-                    offset: Vec3(0.0, 0.0, dz),
-                },
-            )
+                albedo = [0.035, 0.038, 0.045];
+                rough = 0.48;
+                metallic = 0.10;
+            }
         }
         8 => {
-            // L2 analog trigger hinge
+            // L2 analog trigger
             let t = ctrl.l2_analog as f32 / 255.0;
-            let col = lerp3([0.14, 0.15, 0.18], active_blue, t);
-            (
-                Material {
-                    albedo: col,
-                    emissive: [
-                        active_blue[0] * t * 0.55,
-                        active_blue[1] * t * 0.55,
-                        active_blue[2] * t * 0.55,
-                    ],
-                    spec_power: 36.0,
-                    spec_strength: 0.32,
-                    fresnel: 0.20,
-                    receive_lightbar: false,
-                },
-                PartTransform {
-                    pivot: Vec3(-1.616, 1.56, -0.02),
-                    rot: Mat3::rot_x(-t * 0.48),
-                    offset: Vec3(0.0, -t * 0.06, 0.0),
-                },
-            )
+            pivot = [-1.616, 1.56, -0.02];
+            rot = mat4_rot_x(-t * 0.48);
+            offset[1] = -t * 0.06;
+            albedo = lerp3([0.03, 0.035, 0.042], active_blue, t);
+            emissive = [
+                active_blue[0] * t * 1.1,
+                active_blue[1] * t * 1.1,
+                active_blue[2] * t * 1.1,
+            ];
+            rough = 0.36;
         }
         9 => {
-            // R2 analog trigger hinge
+            // R2 analog trigger
             let t = ctrl.r2_analog as f32 / 255.0;
-            let col = lerp3([0.14, 0.15, 0.18], active_blue, t);
-            (
-                Material {
-                    albedo: col,
-                    emissive: [
-                        active_blue[0] * t * 0.55,
-                        active_blue[1] * t * 0.55,
-                        active_blue[2] * t * 0.55,
-                    ],
-                    spec_power: 36.0,
-                    spec_strength: 0.32,
-                    fresnel: 0.20,
-                    receive_lightbar: false,
-                },
-                PartTransform {
-                    pivot: Vec3(1.616, 1.56, -0.02),
-                    rot: Mat3::rot_x(-t * 0.48),
-                    offset: Vec3(0.0, -t * 0.06, 0.0),
-                },
-            )
+            pivot = [1.616, 1.56, -0.02];
+            rot = mat4_rot_x(-t * 0.48);
+            offset[1] = -t * 0.06;
+            albedo = lerp3([0.03, 0.035, 0.042], active_blue, t);
+            emissive = [
+                active_blue[0] * t * 1.1,
+                active_blue[1] * t * 1.1,
+                active_blue[2] * t * 1.1,
+            ];
+            rough = 0.36;
         }
-        10 => (
-            button_mat(ctrl.buttons.l1, active_blue),
-            PartTransform::translate(0.0, if ctrl.buttons.l1 { -0.07 } else { 0.0 }, 0.0),
-        ),
-        11 => (
-            button_mat(ctrl.buttons.r1, active_blue),
-            PartTransform::translate(0.0, if ctrl.buttons.r1 { -0.07 } else { 0.0 }, 0.0),
-        ),
-        12 => (
-            button_mat(ctrl.buttons.triangle, [0.16, 0.82, 0.56]),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.triangle { -0.055 } else { 0.0 }),
-        ),
-        13 => (
-            button_mat(ctrl.buttons.circle, [0.95, 0.32, 0.32]),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.circle { -0.055 } else { 0.0 }),
-        ),
-        14 => (
-            button_mat(ctrl.buttons.cross, [0.26, 0.55, 0.98]),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.cross { -0.055 } else { 0.0 }),
-        ),
-        15 => (
-            button_mat(ctrl.buttons.square, [0.82, 0.32, 0.92]),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.square { -0.055 } else { 0.0 }),
-        ),
-        16 => (
-            button_mat(ctrl.buttons.dpad_up, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.dpad_up { -0.05 } else { 0.0 }),
-        ),
-        17 => (
-            button_mat(ctrl.buttons.dpad_down, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.dpad_down { -0.05 } else { 0.0 }),
-        ),
-        18 => (
-            button_mat(ctrl.buttons.dpad_left, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.dpad_left { -0.05 } else { 0.0 }),
-        ),
-        19 => (
-            button_mat(ctrl.buttons.dpad_right, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.dpad_right { -0.05 } else { 0.0 }),
-        ),
-        20 => (
+        10 => {
+            if ctrl.buttons.l1 {
+                offset[1] = -0.07;
+            }
+            set_btn(
+                ctrl.buttons.l1,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+            if !ctrl.buttons.l1 {
+                albedo = [0.03, 0.035, 0.042];
+                rough = 0.34;
+            }
+        }
+        11 => {
+            if ctrl.buttons.r1 {
+                offset[1] = -0.07;
+            }
+            set_btn(
+                ctrl.buttons.r1,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+            if !ctrl.buttons.r1 {
+                albedo = [0.03, 0.035, 0.042];
+                rough = 0.34;
+            }
+        }
+        12 => {
+            if ctrl.buttons.triangle {
+                offset[2] = -0.055;
+            }
+            set_btn(
+                ctrl.buttons.triangle,
+                [0.04, 0.72, 0.38],
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        13 => {
+            if ctrl.buttons.circle {
+                offset[2] = -0.055;
+            }
+            set_btn(
+                ctrl.buttons.circle,
+                [0.92, 0.12, 0.14],
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        14 => {
+            if ctrl.buttons.cross {
+                offset[2] = -0.055;
+            }
+            set_btn(
+                ctrl.buttons.cross,
+                [0.08, 0.36, 0.98],
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        15 => {
+            if ctrl.buttons.square {
+                offset[2] = -0.055;
+            }
+            set_btn(
+                ctrl.buttons.square,
+                [0.72, 0.14, 0.88],
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        16 => {
+            if ctrl.buttons.dpad_up {
+                offset[2] = -0.05;
+            }
+            set_btn(
+                ctrl.buttons.dpad_up,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        17 => {
+            if ctrl.buttons.dpad_down {
+                offset[2] = -0.05;
+            }
+            set_btn(
+                ctrl.buttons.dpad_down,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        18 => {
+            if ctrl.buttons.dpad_left {
+                offset[2] = -0.05;
+            }
+            set_btn(
+                ctrl.buttons.dpad_left,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        19 => {
+            if ctrl.buttons.dpad_right {
+                offset[2] = -0.05;
+            }
+            set_btn(
+                ctrl.buttons.dpad_right,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        20 => {
             if ctrl.buttons.ps {
-                button_mat(true, active_blue)
+                offset[2] = -0.04;
+                albedo = active_blue;
+                emissive = [0.12, 0.45, 1.4];
+                rough = 0.10;
             } else {
-                glossy([0.22, 0.24, 0.28])
-            },
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.ps { -0.04 } else { 0.0 }),
-        ),
+                albedo = [0.05, 0.055, 0.07];
+                rough = 0.10;
+                metallic = 0.25;
+            }
+        }
         21 => {
-            // Mute button with amber LED
             let glow = match ctrl.output.mute_led {
                 MuteLedMode::Off => 0.0,
                 MuteLedMode::Solid => 1.0,
                 MuteLedMode::Pulse => (elapsed_secs * 3.8).sin() * 0.45 + 0.55,
             };
             let g = if ctrl.buttons.mute { 1.0 } else { glow };
-            let m = if g > 0.02 {
-                Material {
-                    albedo: [0.98, 0.72, 0.16],
-                    emissive: [0.95 * g, 0.58 * g, 0.08 * g],
-                    spec_power: 40.0,
-                    spec_strength: 0.35,
-                    fresnel: 0.15,
-                    receive_lightbar: false,
-                }
+            if ctrl.buttons.mute {
+                offset[2] = -0.04;
+            }
+            if g > 0.02 {
+                albedo = [0.95, 0.52, 0.04];
+                emissive = [1.8 * g, 0.85 * g, 0.06 * g];
+                rough = 0.18;
             } else {
-                glossy([0.20, 0.22, 0.26])
-            };
-            (
-                m,
-                PartTransform::translate(0.0, 0.0, if ctrl.buttons.mute { -0.04 } else { 0.0 }),
-            )
+                albedo = [0.05, 0.055, 0.065];
+                rough = 0.22;
+            }
         }
-        22 => (
-            button_mat(ctrl.buttons.create, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.create { -0.045 } else { 0.0 }),
-        ),
-        23 => (
-            button_mat(ctrl.buttons.options, active_blue),
-            PartTransform::translate(0.0, 0.0, if ctrl.buttons.options { -0.045 } else { 0.0 }),
-        ),
-        _ => (matte(trim, false), PartTransform::identity()),
+        22 => {
+            if ctrl.buttons.create {
+                offset[2] = -0.045;
+            }
+            set_btn(
+                ctrl.buttons.create,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        23 => {
+            if ctrl.buttons.options {
+                offset[2] = -0.045;
+            }
+            set_btn(
+                ctrl.buttons.options,
+                active_blue,
+                &mut albedo,
+                &mut emissive,
+                &mut rough,
+                &mut metallic,
+            );
+        }
+        _ => {}
+    }
+
+    PartUniforms {
+        part_rot: rot,
+        pivot_part_id: [pivot[0], pivot[1], pivot[2], part_id as f32],
+        offset_flags: [offset[0], offset[1], offset[2], receive_lb],
+        albedo_rough: [albedo[0], albedo[1], albedo[2], rough],
+        emissive_metal: [emissive[0], emissive[1], emissive[2], metallic],
     }
 }
 
-/// Software-rasterize the 3D DualSense into a GPUI `RenderImage` (BGRA8).
+/// Hardware-render the 3D DualSense with 4x MSAA PBR into a GPUI `RenderImage` (BGRA8).
+/// Returns `None` if no GPU adapter is available (caller falls back to 2D SVG).
 pub fn render_dualsense_3d_image(
     ctrl: &ControllerState,
     elapsed_secs: f32,
     orbit_yaw: f32,
     orbit_pitch: f32,
     use_imu: bool,
-) -> Arc<RenderImage> {
-    let model = load_model();
+) -> Option<Arc<RenderImage>> {
+    static GPU: OnceLock<Option<Mutex<GpuRenderer>>> = OnceLock::new();
+    let lock = GPU
+        .get_or_init(|| init_gpu_renderer().map(Mutex::new))
+        .as_ref()?;
+    let gpu = lock.lock().ok()?;
 
-    // Background matches the app's `#050505` stage seamlessly (BGRA = 0x05, 0x05, 0x05, 0xff)
-    let mut pixels = vec![0u8; RENDER_W * RENDER_H * 4];
-    for px in pixels.chunks_exact_mut(4) {
-        px[0] = 0x05;
-        px[1] = 0x05;
-        px[2] = 0x05;
-        px[3] = 0xff;
-    }
-    let mut zbuf = vec![f32::NEG_INFINITY; RENDER_W * RENDER_H];
-
-    // Live IMU orientation (gravity-derived pitch/roll on real controller, subtle hover in Preview)
+    // Live IMU orientation
     let (imu_pitch, imu_roll, imu_yaw) = if use_imu && ctrl.has_imu {
         let [ax, ay, az] = ctrl.imu.accel;
         let gmag = (ax * ax + ay * ay + az * az).sqrt();
@@ -537,36 +1105,31 @@ pub fn render_dualsense_3d_image(
         (0.0, 0.0, 0.0)
     };
 
-    // Rumble high-frequency 3D vibration
     let rumble = (ctrl.output.rumble_left.max(ctrl.output.rumble_right) as f32) / 255.0;
     let shake_x = if rumble > 0.02 {
-        (elapsed_secs * 95.0).sin() * rumble * 0.045
+        (elapsed_secs * 95.0).sin() * rumble * 0.04
     } else {
         0.0
     };
     let shake_y = if rumble > 0.02 {
-        (elapsed_secs * 127.0).cos() * rumble * 0.045
+        (elapsed_secs * 127.0).cos() * rumble * 0.04
     } else {
         0.0
     };
 
-    let world_rot = Mat3::rot_x(orbit_pitch + imu_pitch)
-        .mul(Mat3::rot_y(orbit_yaw + imu_yaw))
-        .mul(Mat3::rot_z(imu_roll));
-
-    // Camera parameters (perspective projection)
-    let cam_dist = 7.4_f32;
-    let focal = (RENDER_W as f32) * 0.94;
-    let half_w = (RENDER_W as f32) * 0.5;
-    let half_h = (RENDER_H as f32) * 0.5;
-
-    // Studio 3-point lighting in camera space
-    let key_dir = Vec3(-0.48, 0.62, 0.62).norm();
-    let rim_dir = Vec3(0.68, 0.52, -0.52).norm();
-    let fill_dir = Vec3(0.35, -0.65, 0.67).norm();
-    let view_dir = Vec3(0.0, 0.0, 1.0);
-    let key_half = key_dir.add(view_dir).norm();
-    let rim_half = rim_dir.add(view_dir).norm();
+    let world_rot = mat4_mul(
+        mat4_rot_x(orbit_pitch + imu_pitch),
+        mat4_mul(mat4_rot_y(orbit_yaw + imu_yaw), mat4_rot_z(imu_roll)),
+    );
+    let cam_dist = 7.1_f32;
+    let proj = mat4_perspective(
+        38.0_f32.to_radians(),
+        RENDER_W as f32 / RENDER_H as f32,
+        0.2,
+        40.0,
+    );
+    let view = mat4_translate(shake_x, shake_y, -cam_dist);
+    let view_proj = mat4_mul(proj, view);
 
     let lb_br = match ctrl.output.lightbar_brightness {
         LightbarBrightness::High => 1.0,
@@ -574,320 +1137,146 @@ pub fn render_dualsense_3d_image(
         LightbarBrightness::Low => 0.22,
     };
     let [r, g, b] = ctrl.output.lightbar_rgb;
-    let lb_rgb = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+    let lb_rgb = [
+        srgb_to_linear(r as f32 / 255.0),
+        srgb_to_linear(g as f32 / 255.0),
+        srgb_to_linear(b as f32 / 255.0),
+    ];
 
-    // Pre-transform buffer reused across parts
-    let mut screen_pos: Vec<(f32, f32, f32)> = Vec::with_capacity(3500);
-    let mut vert_col: Vec<[f32; 3]> = Vec::with_capacity(3500);
-
-    for part in &model.parts {
-        let (mat, pxform) = part_style_and_xform(part.id, ctrl, elapsed_secs, lb_rgb, lb_br);
-        screen_pos.clear();
-        vert_col.clear();
-
-        for &(lp, ln) in &part.verts {
-            let mp = pxform.apply_pos(lp);
-            let mn = pxform.apply_nrm(ln);
-
-            let wp = world_rot.apply(mp);
-            let wn = world_rot.apply(mn).norm();
-
-            let z_cam = cam_dist - wp.2;
-            let inv_z = 1.0 / z_cam.max(0.5);
-            let sx = half_w + (wp.0 + shake_x) * focal * inv_z;
-            let sy = half_h - (wp.1 + shake_y) * focal * inv_z;
-            screen_pos.push((sx, sy, wp.2));
-
-            // Studio PBR-inspired shading (Gouraud per-vertex for 60fps smoothness)
-            let ndl_key = wn.dot(key_dir).max(0.0);
-            let ndl_rim = wn.dot(rim_dir).max(0.0);
-            let ndl_fill = wn.dot(fill_dir).max(0.0);
-            let hemi = 0.36 + 0.18 * (wn.1 * 0.5 + 0.5);
-
-            let spec_key = wn.dot(key_half).max(0.0).powf(mat.spec_power) * mat.spec_strength;
-            let spec_rim = wn.dot(rim_half).max(0.0).powf(18.0) * mat.spec_strength * 0.55;
-            let ndv = wn.2.abs().clamp(0.0, 1.0);
-            let fres = (1.0 - ndv).powf(3.0) * mat.fresnel;
-
-            // Soft RGB lightbar bleed onto nearby touchpad / front shell
-            let lb_spill = if mat.receive_lightbar && lb_br > 0.05 {
-                let dx = (mp.0.abs() - 0.96).max(0.0);
-                let dy = (mp.1 - 1.02).abs();
-                let dz = (mp.2 - 0.66).abs();
-                let d2 = dx * dx + dy * dy * 0.7 + dz * dz;
-                (0.22 * lb_br / (1.0 + d2 * 7.5)).min(0.30)
-            } else {
-                0.0
-            };
-
-            let diff = hemi + ndl_key * 0.82 + ndl_fill * 0.16;
-            let rim_col = [0.78, 0.88, 1.0];
-            let mut cr = mat.albedo[0] * diff
-                + rim_col[0] * (ndl_rim * 0.24 + fres + spec_rim)
-                + spec_key
-                + lb_rgb[0] * lb_spill
-                + mat.emissive[0];
-            let mut cg = mat.albedo[1] * diff
-                + rim_col[1] * (ndl_rim * 0.24 + fres + spec_rim)
-                + spec_key
-                + lb_rgb[1] * lb_spill
-                + mat.emissive[1];
-            let mut cb = mat.albedo[2] * diff
-                + rim_col[2] * (ndl_rim * 0.24 + fres + spec_rim)
-                + spec_key
-                + lb_rgb[2] * lb_spill
-                + mat.emissive[2];
-
-            // Gentle highlight rolloff preserving crisp satin white
-            cr = cr / (1.0 + cr * 0.14);
-            cg = cg / (1.0 + cg * 0.14);
-            cb = cb / (1.0 + cb * 0.14);
-            vert_col.push([cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0)]);
-        }
-
-        // Rasterize triangles with backface culling + Z-buffer
-        for tri in part.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (x0, y0, z0) = screen_pos[i0];
-            let (x1, y1, z1) = screen_pos[i1];
-            let (x2, y2, z2) = screen_pos[i2];
-
-            let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-            // Screen Y is flipped (downwards), so CCW in 3D maps to negative area
-            if area >= -0.01 {
-                continue;
-            }
-            let inv_area = 1.0 / area;
-
-            let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
-            let max_x = x0.max(x1).max(x2).ceil().min((RENDER_W - 1) as f32) as usize;
-            let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
-            let max_y = y0.max(y1).max(y2).ceil().min((RENDER_H - 1) as f32) as usize;
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-
-            let c0 = vert_col[i0];
-            let c1 = vert_col[i1];
-            let c2 = vert_col[i2];
-
-            for py in min_y..=max_y {
-                let fy = py as f32 + 0.5;
-                let row = py * RENDER_W;
-                for px in min_x..=max_x {
-                    let fx = px as f32 + 0.5;
-                    let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv_area;
-                    if w0 < 0.0 {
-                        continue;
-                    }
-                    let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv_area;
-                    if w1 < 0.0 {
-                        continue;
-                    }
-                    let w2 = 1.0 - w0 - w1;
-                    if w2 < 0.0 {
-                        continue;
-                    }
-                    let z = w0 * z0 + w1 * z1 + w2 * z2;
-                    let idx = row + px;
-                    if z > zbuf[idx] {
-                        zbuf[idx] = z;
-                        let r = ((w0 * c0[0] + w1 * c1[0] + w2 * c2[0]) * 255.0) as u8;
-                        let g = ((w0 * c0[1] + w1 * c1[1] + w2 * c2[1]) * 255.0) as u8;
-                        let b = ((w0 * c0[2] + w1 * c1[2] + w2 * c2[2]) * 255.0) as u8;
-                        let p = idx * 4;
-                        pixels[p] = b;
-                        pixels[p + 1] = g;
-                        pixels[p + 2] = r;
-                        pixels[p + 3] = 0xff;
-                    }
-                }
-            }
-        }
-    }
-
-    // Project live 2-finger touchpad contacts directly onto the 3D touchpad surface!
-    let touch_colors: [[f32; 3]; 2] = [[0.23, 0.51, 0.98], [0.68, 0.34, 0.98]];
-    for (ti, tp) in ctrl.touches.iter().enumerate() {
-        if !tp.active {
-            continue;
-        }
-        let lx = -0.92 + tp.norm_x() * 1.84;
-        let ly = 1.54 - tp.norm_y() * 0.86;
-        let lz = 0.84 + if ctrl.buttons.touchpad { -0.045 } else { 0.0 };
-        let wp = world_rot.apply(Vec3(lx, ly, lz));
-        let z_cam = cam_dist - wp.2;
-        if z_cam <= 0.5 {
-            continue;
-        }
-        let inv_z = 1.0 / z_cam;
-        let sx = half_w + (wp.0 + shake_x) * focal * inv_z;
-        let sy = half_h - (wp.1 + shake_y) * focal * inv_z;
-        let tc = touch_colors[ti % 2];
-        let rad = 11i32;
-        let cx = sx.round() as i32;
-        let cy = sy.round() as i32;
-        for dy in -rad..=rad {
-            let py = cy + dy;
-            if py < 0 || py >= RENDER_H as i32 {
-                continue;
-            }
-            for dx in -rad..=rad {
-                let px = cx + dx;
-                if px < 0 || px >= RENDER_W as i32 {
-                    continue;
-                }
-                let d = ((dx * dx + dy * dy) as f32).sqrt();
-                if d > rad as f32 {
-                    continue;
-                }
-                let idx = py as usize * RENDER_W + px as usize;
-                // Only draw when touchpad is facing the viewer (not occluded by back shell)
-                if wp.2 + 0.14 < zbuf[idx] {
-                    continue;
-                }
-                let alpha = if d < 3.6 {
-                    0.95
-                } else if (d - 7.5).abs() < 1.6 {
-                    0.85
-                } else {
-                    (1.0 - d / rad as f32) * 0.35
-                };
-                let fg = if d < 3.6 { [1.0, 1.0, 1.0] } else { tc };
-                let p = idx * 4;
-                pixels[p] = (pixels[p] as f32 * (1.0 - alpha) + fg[2] * 255.0 * alpha) as u8;
-                pixels[p + 1] =
-                    (pixels[p + 1] as f32 * (1.0 - alpha) + fg[1] * 255.0 * alpha) as u8;
-                pixels[p + 2] =
-                    (pixels[p + 2] as f32 * (1.0 - alpha) + fg[0] * 255.0 * alpha) as u8;
-            }
-        }
-    }
-
-    // Project crisp PlayStation face-button glyphs onto the 3D caps (Z-occluded!)
-    let mut draw_3d_seg = |a: Vec3, b: Vec3, col: [f32; 3]| {
-        let wa = world_rot.apply(a);
-        let wb = world_rot.apply(b);
-        let za = cam_dist - wa.2;
-        let zb = cam_dist - wb.2;
-        if za <= 0.5 || zb <= 0.5 {
-            return;
-        }
-        let ax = half_w + (wa.0 + shake_x) * focal / za;
-        let ay = half_h - (wa.1 + shake_y) * focal / za;
-        let bx = half_w + (wb.0 + shake_x) * focal / zb;
-        let by = half_h - (wb.1 + shake_y) * focal / zb;
-        let steps = ((bx - ax).hypot(by - ay).ceil() as i32).max(1);
-        for s in 0..=steps {
-            let t = s as f32 / steps as f32;
-            let px = (ax + (bx - ax) * t).round() as i32;
-            let py = (ay + (by - ay) * t).round() as i32;
-            let z = wa.2 + (wb.2 - wa.2) * t;
-            for oy in 0..=1 {
-                for ox in 0..=1 {
-                    let x = px + ox;
-                    let y = py + oy;
-                    if x < 0 || x >= RENDER_W as i32 || y < 0 || y >= RENDER_H as i32 {
-                        continue;
-                    }
-                    let idx = y as usize * RENDER_W + x as usize;
-                    if z + 0.10 < zbuf[idx] {
-                        continue;
-                    }
-                    let p = idx * 4;
-                    pixels[p] = (col[2] * 255.0) as u8;
-                    pixels[p + 1] = (col[1] * 255.0) as u8;
-                    pixels[p + 2] = (col[0] * 255.0) as u8;
-                }
-            }
+    let touch_vec = |idx: usize| -> [f32; 4] {
+        let tp = ctrl.touches[idx];
+        if tp.active {
+            [
+                -0.92 + tp.norm_x() * 1.84,
+                1.54 - tp.norm_y() * 0.86,
+                0.80,
+                1.0,
+            ]
+        } else {
+            [0.0, 0.0, 0.0, 0.0]
         }
     };
-    let glyph_base = hex_rgb(ctrl.colorway.glyph);
-    let glyph_white = [1.0, 1.0, 1.0];
-    // Triangle (center: 1.64, 1.115, 0.855)
-    {
-        let (cx, cy, cz) = (
-            1.64,
-            1.115,
-            0.855 + if ctrl.buttons.triangle { -0.055 } else { 0.0 },
-        );
-        let col = if ctrl.buttons.triangle {
-            glyph_white
-        } else {
-            glyph_base
-        };
-        let r = 0.095;
-        let p0 = Vec3(cx, cy + r, cz);
-        let p1 = Vec3(cx + r * 0.866, cy - r * 0.55, cz);
-        let p2 = Vec3(cx - r * 0.866, cy - r * 0.55, cz);
-        draw_3d_seg(p0, p1, col);
-        draw_3d_seg(p1, p2, col);
-        draw_3d_seg(p2, p0, col);
+    let glyph_lin = hex_linear(ctrl.colorway.glyph);
+
+    let frame_u = FrameUniforms {
+        view_proj,
+        world_rot,
+        cam_pos: [-shake_x, -shake_y, cam_dist, 1.0],
+        lightbar_rgb_br: [lb_rgb[0], lb_rgb[1], lb_rgb[2], lb_br],
+        touch0: touch_vec(0),
+        touch1: touch_vec(1),
+        glyph_color_leds: [
+            glyph_lin[0],
+            glyph_lin[1],
+            glyph_lin[2],
+            ctrl.output.player_leds as f32,
+        ],
+        btn_pressed: [
+            if ctrl.buttons.triangle { 1.0 } else { 0.0 },
+            if ctrl.buttons.circle { 1.0 } else { 0.0 },
+            if ctrl.buttons.cross { 1.0 } else { 0.0 },
+            if ctrl.buttons.square { 1.0 } else { 0.0 },
+        ],
+    };
+    gpu.queue
+        .write_buffer(&gpu.frame_ubuf, 0, bytemuck::bytes_of(&frame_u));
+
+    // Pack all part uniforms in one buffer write
+    let mut part_bytes = vec![0u8; (gpu.part_stride as usize) * gpu.parts.len()];
+    for (i, part) in gpu.parts.iter().enumerate() {
+        let pu = build_part_uniform(part.id, ctrl, elapsed_secs, lb_rgb, lb_br);
+        let start = i * (gpu.part_stride as usize);
+        let raw = bytemuck::bytes_of(&pu);
+        part_bytes[start..start + raw.len()].copy_from_slice(raw);
     }
-    // Circle (center: 2.026, 0.729, 0.845)
+    gpu.queue.write_buffer(&gpu.part_ubuf, 0, &part_bytes);
+
+    let mut enc = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ds3d-enc"),
+        });
     {
-        let (cx, cy, cz) = (
-            2.026,
-            0.729,
-            0.845 + if ctrl.buttons.circle { -0.055 } else { 0.0 },
-        );
-        let col = if ctrl.buttons.circle {
-            glyph_white
-        } else {
-            glyph_base
-        };
-        let r = 0.088;
-        let segs = 14;
-        for i in 0..segs {
-            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-            draw_3d_seg(
-                Vec3(cx + a0.cos() * r, cy + a0.sin() * r, cz),
-                Vec3(cx + a1.cos() * r, cy + a1.sin() * r, cz),
-                col,
-            );
+        let bg_c = 5.0 / 255.0; // matches app `#050505` stage seamlessly
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ds3d-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &gpu.msaa_view,
+                resolve_target: Some(&gpu.resolve_view),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: bg_c,
+                        g: bg_c,
+                        b: bg_c,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &gpu.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rp.set_pipeline(&gpu.pipeline);
+        for (i, part) in gpu.parts.iter().enumerate() {
+            rp.set_bind_group(0, &gpu.bind_group, &[(i as u32) * gpu.part_stride]);
+            rp.set_vertex_buffer(0, part.vbuf.slice(..));
+            rp.set_index_buffer(part.ibuf.slice(..), wgpu::IndexFormat::Uint16);
+            rp.draw_indexed(0..part.index_count, 0, 0..1);
         }
     }
-    // Cross (center: 1.64, 0.343, 0.84)
-    {
-        let (cx, cy, cz) = (
-            1.64,
-            0.343,
-            0.84 + if ctrl.buttons.cross { -0.055 } else { 0.0 },
-        );
-        let col = if ctrl.buttons.cross {
-            glyph_white
-        } else {
-            glyph_base
-        };
-        let r = 0.075;
-        draw_3d_seg(Vec3(cx - r, cy - r, cz), Vec3(cx + r, cy + r, cz), col);
-        draw_3d_seg(Vec3(cx - r, cy + r, cz), Vec3(cx + r, cy - r, cz), col);
-    }
-    // Square (center: 1.256, 0.729, 0.865)
-    {
-        let (cx, cy, cz) = (
-            1.256,
-            0.729,
-            0.865 + if ctrl.buttons.square { -0.055 } else { 0.0 },
-        );
-        let col = if ctrl.buttons.square {
-            glyph_white
-        } else {
-            glyph_base
-        };
-        let r = 0.075;
-        let a = Vec3(cx - r, cy - r, cz);
-        let b = Vec3(cx + r, cy - r, cz);
-        let c = Vec3(cx + r, cy + r, cz);
-        let d = Vec3(cx - r, cy + r, cz);
-        draw_3d_seg(a, b, col);
-        draw_3d_seg(b, c, col);
-        draw_3d_seg(c, d, col);
-        draw_3d_seg(d, a, col);
+
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu.resolve_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &gpu.readback_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(gpu.bytes_per_row),
+                rows_per_image: Some(RENDER_H),
+            },
+        },
+        wgpu::Extent3d {
+            width: RENDER_W,
+            height: RENDER_H,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit(Some(enc.finish()));
+
+    let slice = gpu.readback_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    gpu.device.poll(wgpu::Maintain::Wait);
+    if rx.recv().ok().and_then(|r| r.ok()).is_none() {
+        return None;
     }
 
-    let img = RgbaImage::from_raw(RENDER_W as u32, RENDER_H as u32, pixels)
-        .expect("3d dualsense framebuffer dimensions match");
-    Arc::new(RenderImage::new(smallvec![Frame::new(img)]))
+    let mapped = slice.get_mapped_range();
+    let row_bytes = (RENDER_W * 4) as usize;
+    let stride = gpu.bytes_per_row as usize;
+    let mut pixels = vec![0u8; row_bytes * (RENDER_H as usize)];
+    for y in 0..(RENDER_H as usize) {
+        let src = &mapped[y * stride..y * stride + row_bytes];
+        pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
+    }
+    drop(mapped);
+    gpu.readback_buf.unmap();
+
+    let img = RgbaImage::from_raw(RENDER_W, RENDER_H, pixels)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
