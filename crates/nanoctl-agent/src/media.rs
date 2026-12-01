@@ -4574,17 +4574,17 @@ fn spawn_video_inner(
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
-                    let repaired = producer_stream.udp_sink.take_repair_bytes();
-                    if repaired > 0 {
+                    let overhead = producer_stream.udp_sink.take_video_overhead_bytes();
+                    if overhead > 0 {
                         producer_stats
                             .bytes_sent
-                            .fetch_add(repaired, Ordering::Relaxed);
+                            .fetch_add(overhead, Ordering::Relaxed);
                         producer_stats
                             .send_window
                             .lock()
                             .unwrap()
                             .writes
-                            .push_back((now, repaired as usize));
+                            .push_back((now, overhead as usize));
                     }
                     let send_kbps = producer_stats.send_window.lock().unwrap().kbps(now);
                     producer_stats

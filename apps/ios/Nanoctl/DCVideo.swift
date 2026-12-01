@@ -15,6 +15,7 @@ final class DCVideoReceiver {
         var kfRequests = 0
         var keys = 0
         var late = 0
+        var fecRecovered = 0
         var transitMs = 0.0
     }
 
@@ -28,6 +29,7 @@ final class DCVideoReceiver {
         let waitingForKey: Bool
         let reorderedCount: Int
         let pendingCount: Int
+        let pendingBytes: Int
         let width: Int
         let height: Int
         let maintenanceScheduled: Bool
@@ -79,12 +81,33 @@ final class DCVideoReceiver {
     private var lost = 0
     private var undetectedKeys = 0
 
+    static let pendingFrameLimit = 32
+    static let pendingByteLimit = 2 * 1024 * 1024
+    private static let maxFecShardLength = 1162
+
+    private struct PendingFrame {
+        let isKey: Bool
+        let parts: Int
+        var got: [Data?]
+        var n: Int
+        let firstSeen: CFAbsoluteTime
+        var lastSeen: CFAbsoluteTime
+        var highestPart: Int
+        var holeExposedAt: CFAbsoluteTime?
+        var fecParityCount: Int = 0
+        var fecShards: [Int: Data] = [:]
+        var payloadBytes = 0
+
+        var storageBytes: Int { payloadBytes + got.count * MemoryLayout<Data?>.stride }
+    }
+
     private var expectedSeq: UInt32?
     private var waitingForKey = true
     private var kfRequestedAt: CFAbsoluteTime = 0
     private var keyframeSeqsInFlight: Set<UInt32> = []
     private var keyframeInFlightAt: CFAbsoluteTime = 0
-    private var pending: [UInt32: (isKey: Bool, parts: Int, got: [Data?], n: Int, firstSeen: CFAbsoluteTime, lastSeen: CFAbsoluteTime)] = [:]
+    private var peerSendsFec = false
+    private var pending: [UInt32: PendingFrame] = [:]
     private var reordered: [UInt32: (au: Data, isKey: Bool, firstSeen: CFAbsoluteTime)] = [:]
     // Preserve arrival evidence independently of decode-buffer expiration.
     // This history is bounded to the missing-frame scan's maximum distance.
@@ -183,6 +206,7 @@ final class DCVideoReceiver {
                    dropped: decoder?.dropped ?? 0, faulted: (decoder?.faults ?? 0) > 0,
                    expectedSeq: expectedSeq, waitingForKey: waitingForKey,
                    reorderedCount: reordered.count, pendingCount: pending.count,
+                   pendingBytes: pendingBytes,
                    width: decodedWidth, height: decodedHeight,
                    maintenanceScheduled: maintenanceTimer != nil)
         }
@@ -236,7 +260,8 @@ final class DCVideoReceiver {
             }
             include(entry.firstSeen + (entry.isKey ? keyframeReorderAge : reorderAge))
             if requestRepair != nil {
-                include(repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay))
+                let triggerAt = min(entry.lastSeen, entry.holeExposedAt ?? entry.lastSeen) + repairInitialDelay
+                include(repairDeadline(for: seq, initial: triggerAt))
             }
         }
         let holdForKeyRepair = requestRepair != nil && waitingForKey && isKeyframeInFlight(now: now)
@@ -348,8 +373,16 @@ final class DCVideoReceiver {
         for (seq, entry) in pending {
             if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0,
                !(entry.isKey && waitingForKey) { continue }
-            guard now >= repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay) else { continue }
-            let missing = entry.got.indices.filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
+            let tailDue = now >= repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay)
+            let holeDue = entry.holeExposedAt.map {
+                now >= repairDeadline(for: seq, initial: $0 + repairInitialDelay)
+            } ?? false
+            guard tailDue || holeDue else { continue }
+            // When triggered early by an interior hole while the frame is still
+            // arriving, only NACK holes strictly below `highestPart` so we do
+            // not ask for trailing fragments the host has not sent yet.
+            let limit = tailDue ? entry.got.count : min(entry.highestPart, entry.got.count)
+            let missing = (0..<limit).filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
             if !missing.isEmpty {
                 recordRepair(seq, at: now)
                 requestRepair(seq, missing)
@@ -423,6 +456,10 @@ final class DCVideoReceiver {
     private func process(_ data: Data) {
         guard data.count >= 5 else { return }
         let flags = data[4]
+        if flags & 0x10 != 0 {
+            processFec(data)
+            return
+        }
         guard flags & ~0x0F == 0 else { return }
         let seq = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         let isKey = flags & 1 != 0
@@ -503,26 +540,34 @@ final class DCVideoReceiver {
         var chunk = data.subdata(in: offset..<data.count)
 
         if parts > 1 {
-            var entry = pending[seq] ?? (isKey, parts, [Data?](repeating: nil, count: parts), 0, CFAbsoluteTimeGetCurrent(), CFAbsoluteTimeGetCurrent())
+            let now = CFAbsoluteTimeGetCurrent()
+            var entry = pending[seq] ?? PendingFrame(
+                isKey: isKey,
+                parts: parts,
+                got: [Data?](repeating: nil, count: parts),
+                n: 0,
+                firstSeen: now,
+                lastSeen: now,
+                highestPart: part
+            )
             guard entry.parts == parts, entry.isKey == isKey, part < entry.got.count else { return }
-            entry.lastSeen = CFAbsoluteTimeGetCurrent()
+            entry.lastSeen = now
+            if part > entry.highestPart { entry.highestPart = part }
             if entry.got[part] == nil {
                 entry.got[part] = chunk
                 entry.n += 1
+                entry.payloadBytes += chunk.count
             }
+            updateHoleExposure(&entry, at: now)
             if entry.n < parts {
-                pending[seq] = entry
-                // Bounded repair state: loss must never turn fragmented-frame
-                // bookkeeping into an hours-long memory leak. Thirty-two access
-                // units is far beyond the reorder window but tiny in memory.
-                if pending.count > 32 {
-                    pending.removeAll(keepingCapacity: true)
-                    if !waitingForKey {
-                        waitingForKey = true
-                        stats.gaps += 1
-                        requestKeyframeThrottled()
-                    }
+                if let recovered = tryFecRecover(&entry) {
+                    pending.removeValue(forKey: seq)
+                    repairRequests.removeValue(forKey: seq)
+                    stats.fecRecovered += 1
+                    deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered)
+                    return
                 }
+                storePending(entry, for: seq)
                 return
             }
             pending.removeValue(forKey: seq)
@@ -530,6 +575,119 @@ final class DCVideoReceiver {
             for piece in entry.got.compactMap({ $0 }) { joined.append(piece) }
             chunk = joined
         }
+
+        deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk)
+    }
+
+    private func updateHoleExposure(_ entry: inout PendingFrame, at now: CFAbsoluteTime) {
+        guard let firstMissing = entry.got.firstIndex(where: { $0 == nil }),
+              entry.highestPart >= firstMissing + 3 else {
+            entry.holeExposedAt = nil
+            return
+        }
+        if entry.fecParityCount == 0 && !(entry.isKey && peerSendsFec) {
+            entry.holeExposedAt = entry.holeExposedAt ?? now
+            return
+        }
+        let interiorMissing = (0..<entry.highestPart).reduce(0) { $0 + (entry.got[$1] == nil ? 1 : 0) }
+        let fecAllowance = max(entry.fecParityCount, entry.isKey ? 3 : 0)
+        if interiorMissing > fecAllowance {
+            entry.holeExposedAt = entry.holeExposedAt ?? now
+        } else {
+            entry.holeExposedAt = nil
+        }
+    }
+
+    private func tryFecRecover(_ entry: inout PendingFrame) -> Data? {
+        let missingCount = entry.parts - entry.n
+        guard missingCount > 0,
+              entry.fecParityCount > 0,
+              entry.fecShards.count >= missingCount,
+              let recoveredParts = VideoFecCodec.recover(
+                  parts: entry.parts,
+                  parityCount: entry.fecParityCount,
+                  receivedData: entry.got,
+                  receivedParity: entry.fecShards
+              ) else { return nil }
+        var joined = Data(capacity: recoveredParts.reduce(0) { $0 + $1.count })
+        for piece in recoveredParts { joined.append(piece) }
+        return joined
+    }
+
+    private func processFec(_ data: Data) {
+        // Wire layout: [seq: u32 LE][flags: u8 (0x10 | isKey)][parity_idx: u16 LE][parts: u16 LE][parity_count: u8][shard_bytes...]
+        guard data.count > 12, data.count - 10 <= Self.maxFecShardLength else { return }
+        let flags = data[4]
+        let isKey = flags & 1 != 0
+        let seq = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        let parityIdx = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 5, as: UInt16.self) })
+        let parts = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 7, as: UInt16.self) })
+        let parityCount = Int(data[9])
+        guard parts >= 2, parts <= 239, parityCount >= 1, parityCount <= 16,
+              parts + parityCount <= 255, parityIdx < parityCount else { return }
+
+        peerSendsFec = true
+        stats.bytes += data.count
+        stats.msgs += 1
+        if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
+        expireReorderState()
+        if completedSequences.contains(seq) {
+            guard requestRepair != nil, let expected = expectedSeq,
+                  Int32(bitPattern: seq &- expected) >= 0, reordered[seq] == nil else { return }
+        }
+        if !(isKey && waitingForKey), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+            stats.late += 1
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        var entry = pending[seq] ?? PendingFrame(
+            isKey: isKey,
+            parts: parts,
+            got: [Data?](repeating: nil, count: parts),
+            n: 0,
+            firstSeen: now,
+            lastSeen: now,
+            highestPart: 0
+        )
+        guard entry.parts == parts, entry.isKey == isKey,
+              entry.fecParityCount == 0 || entry.fecParityCount == parityCount else { return }
+        entry.lastSeen = now
+        entry.fecParityCount = parityCount
+        if entry.fecShards[parityIdx] == nil {
+            entry.fecShards[parityIdx] = data.subdata(in: 10..<data.count)
+            entry.payloadBytes += data.count - 10
+        }
+        updateHoleExposure(&entry, at: now)
+        if let recovered = tryFecRecover(&entry) {
+            pending.removeValue(forKey: seq)
+            repairRequests.removeValue(forKey: seq)
+            stats.fecRecovered += 1
+            deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered)
+            return
+        }
+        storePending(entry, for: seq)
+    }
+
+    private var pendingBytes: Int { pending.values.reduce(0) { $0 + $1.storageBytes } }
+
+    private func storePending(_ entry: PendingFrame, for seq: UInt32) {
+        pending[seq] = entry
+        var bytes = pendingBytes
+        var evicted = false
+        while pending.count > Self.pendingFrameLimit || bytes > Self.pendingByteLimit {
+            guard let oldest = pending.min(by: { $0.value.firstSeen < $1.value.firstSeen }) else { break }
+            bytes -= oldest.value.storageBytes
+            pending.removeValue(forKey: oldest.key)
+            repairRequests.removeValue(forKey: oldest.key)
+            keyframeSeqsInFlight.remove(oldest.key)
+            countMissingVideoFrame(oldest.key)
+            evicted = true
+        }
+        if evicted, !waitingForKey { noteReferenceChainLoss() }
+    }
+
+    private func deliverCompleteFrame(seq: UInt32, isKey: Bool, chunk: Data) {
 
         if isKey {
             stats.keys += 1
@@ -644,5 +802,157 @@ final class DCVideoReceiver {
         codec = detected
         self.decoder = decoder
         return decoder
+    }
+}
+
+/// GF(2^8) Cauchy Reed-Solomon decoder (and test encoder) matching `udp_transport.rs`.
+enum VideoFecCodec {
+    private static let tables: (exp: [UInt8], log: [UInt8]) = {
+        var exp = [UInt8](repeating: 0, count: 512)
+        var log = [UInt8](repeating: 0, count: 256)
+        var x: UInt16 = 1
+        for i in 0..<255 {
+            exp[i] = UInt8(x)
+            exp[i + 255] = UInt8(x)
+            log[Int(x)] = UInt8(i)
+            x <<= 1
+            if x & 0x100 != 0 {
+                x ^= 0x11d
+            }
+        }
+        exp[510] = exp[0]
+        exp[511] = exp[1]
+        return (exp, log)
+    }()
+
+    @inline(__always)
+    private static func mul(_ a: UInt8, _ b: UInt8) -> UInt8 {
+        if a == 0 || b == 0 { return 0 }
+        return tables.exp[Int(tables.log[Int(a)]) + Int(tables.log[Int(b)])]
+    }
+
+    @inline(__always)
+    private static func inv(_ a: UInt8) -> UInt8 {
+        tables.exp[255 - Int(tables.log[Int(a)])]
+    }
+
+    @inline(__always)
+    private static func cauchyCoef(parityIdx: Int, dataIdx: Int, parityCount: Int) -> UInt8 {
+        inv(UInt8(parityIdx) ^ UInt8(parityCount + dataIdx))
+    }
+
+    /// Encodes `parityCount` GF(2^8) Cauchy parity payloads (without the 10-byte FEC header).
+    static func encodeParityShards(chunks: [Data], parityCount: Int) -> [Data] {
+        guard chunks.count >= 2, parityCount >= 1, chunks.count + parityCount <= 255 else { return [] }
+        let maxLen = chunks.reduce(0) { max($0, $1.count) }
+        let shardLen = 2 + maxLen
+        var dataBuf = [UInt8](repeating: 0, count: shardLen)
+        var out: [Data] = []
+        out.reserveCapacity(parityCount)
+        for p in 0..<parityCount {
+            var dst = [UInt8](repeating: 0, count: shardLen)
+            for (c, chunk) in chunks.enumerated() {
+                let coef = cauchyCoef(parityIdx: p, dataIdx: c, parityCount: parityCount)
+                if coef == 0 { continue }
+                let len = UInt16(chunk.count)
+                dataBuf[0] = UInt8(len & 0xFF)
+                dataBuf[1] = UInt8(len >> 8)
+                dataBuf.replaceSubrange(2..<(2 + chunk.count), with: chunk)
+                if 2 + chunk.count < shardLen {
+                    for i in (2 + chunk.count)..<shardLen { dataBuf[i] = 0 }
+                }
+                if coef == 1 {
+                    for i in 0..<shardLen { dst[i] ^= dataBuf[i] }
+                } else {
+                    for i in 0..<shardLen { dst[i] ^= mul(coef, dataBuf[i]) }
+                }
+            }
+            out.append(Data(dst))
+        }
+        return out
+    }
+
+    /// Recovers missing data fragments using received data fragments and GF(2^8) Cauchy parity shards.
+    static func recover(
+        parts: Int,
+        parityCount: Int,
+        receivedData: [Data?],
+        receivedParity: [Int: Data]
+    ) -> [Data]? {
+        guard parts >= 2, receivedData.count == parts, parts + parityCount <= 255 else { return nil }
+        var missing: [Int] = []
+        for i in 0..<parts where receivedData[i] == nil {
+            missing.append(i)
+        }
+        if missing.isEmpty {
+            return receivedData.compactMap { $0 }
+        }
+        let r = missing.count
+        guard receivedParity.count >= r else { return nil }
+        let chosenParity = receivedParity.sorted { $0.key < $1.key }.prefix(r)
+        guard let shardLen = chosenParity.first?.value.count, shardLen >= 2 else { return nil }
+        for (_, shard) in chosenParity where shard.count != shardLen { return nil }
+
+        var matrix = Array(repeating: [UInt8](repeating: 0, count: r), count: r)
+        var rhs = Array(repeating: [UInt8](repeating: 0, count: shardLen), count: r)
+        var dataBuf = [UInt8](repeating: 0, count: shardLen)
+
+        for (row, entry) in chosenParity.enumerated() {
+            let parityIdx = entry.key
+            rhs[row] = Array(entry.value)
+            for c in 0..<parts {
+                guard let chunk = receivedData[c] else { continue }
+                guard 2 + chunk.count <= shardLen else { return nil }
+                let coef = cauchyCoef(parityIdx: parityIdx, dataIdx: c, parityCount: parityCount)
+                if coef == 0 { continue }
+                let len = UInt16(chunk.count)
+                dataBuf[0] = UInt8(len & 0xFF)
+                dataBuf[1] = UInt8(len >> 8)
+                dataBuf.replaceSubrange(2..<(2 + chunk.count), with: chunk)
+                if 2 + chunk.count < shardLen {
+                    for i in (2 + chunk.count)..<shardLen { dataBuf[i] = 0 }
+                }
+                if coef == 1 {
+                    for i in 0..<shardLen { rhs[row][i] ^= dataBuf[i] }
+                } else {
+                    for i in 0..<shardLen { rhs[row][i] ^= mul(coef, dataBuf[i]) }
+                }
+            }
+            for (col, missingIdx) in missing.enumerated() {
+                matrix[row][col] = cauchyCoef(parityIdx: parityIdx, dataIdx: missingIdx, parityCount: parityCount)
+            }
+        }
+
+        // Gauss-Jordan elimination over GF(2^8).
+        for col in 0..<r {
+            guard let pivotRow = (col..<r).first(where: { matrix[$0][col] != 0 }) else { return nil }
+            if pivotRow != col {
+                matrix.swapAt(pivotRow, col)
+                rhs.swapAt(pivotRow, col)
+            }
+            let invPivot = inv(matrix[col][col])
+            if invPivot != 1 {
+                for j in col..<r { matrix[col][j] = mul(matrix[col][j], invPivot) }
+                for b in 0..<shardLen { rhs[col][b] = mul(rhs[col][b], invPivot) }
+            }
+            for row in 0..<r where row != col {
+                let factor = matrix[row][col]
+                if factor == 0 { continue }
+                for j in col..<r {
+                    matrix[row][j] ^= mul(factor, matrix[col][j])
+                }
+                for b in 0..<shardLen {
+                    rhs[row][b] ^= mul(factor, rhs[col][b])
+                }
+            }
+        }
+
+        var result = receivedData
+        for (i, missingIdx) in missing.enumerated() {
+            let len = Int(rhs[i][0]) | (Int(rhs[i][1]) << 8)
+            guard 2 + len <= shardLen else { return nil }
+            result[missingIdx] = Data(rhs[i][2..<(2 + len)])
+        }
+        return result.compactMap { $0 }
     }
 }
