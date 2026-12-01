@@ -127,6 +127,7 @@ fn video_heartbeat_message(next_seq: u32) -> Bytes {
     Bytes::from(msg)
 }
 
+#[derive(Default)]
 struct SendRateWindow {
     writes: VecDeque<(Instant, usize)>,
 }
@@ -339,6 +340,7 @@ fn viewport_scaled_rate(bitrate_kbps: u32, ceiling_kbps: u32, pixel_ratio: f64) 
     )
 }
 
+#[derive(Debug)]
 struct VideoDeliveryUnavailable;
 
 impl std::fmt::Display for VideoDeliveryUnavailable {
@@ -3474,6 +3476,7 @@ pub(crate) async fn release_session_memory() {
 /// of waiting for the new pipeline's first keyframe (~100ms cold). Runs on a
 /// blocking thread; a no-op once any stream has warmed the window.
 #[cfg(feature = "media")]
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_video(
     video_stream: Arc<crate::udp_transport::VideoStream>,
     keyframe_requests: tokio::sync::watch::Receiver<u64>,
