@@ -204,7 +204,7 @@ final class Session {
         guard host.canControl else { return "Remote input is unavailable for this session." }
         guard host.capabilities.gamepad == true else {
             return host.platform == "windows"
-                ? "Windows gamepad support is unavailable. Install ViGEmBus on the host, then restart nanoctl."
+                ? "Windows gamepad support is unavailable. Check ViGEmBus on the host."
                 : "This host does not support gamepad forwarding."
         }
         return nil
