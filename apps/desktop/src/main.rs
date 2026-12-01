@@ -95,6 +95,8 @@ struct AppView {
     frame_w: f64,
     frame_h: f64,
     mods: (bool, bool, bool, bool),
+    capslock: bool,
+    mouse_buttons: RemoteMouseButtons,
     focus_subscription: Option<Subscription>,
     window_active: bool,
     last_input: Instant,
@@ -149,6 +151,7 @@ impl Render for AppView {
                     push_log(&mut self.logs, self.status.clone());
                     self.session = None;
                     self.mods = (false, false, false, false);
+                    self.mouse_buttons.clear();
                     #[cfg(target_os = "macos")]
                     {
                         self.frame = None;
@@ -240,38 +243,36 @@ impl Render for AppView {
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.more_open = false;
-                        this.mouse(e, true, 0);
+                        this.mouse(e, 0);
                         cx.notify();
                     }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e, 0)),
                 )
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.more_open = false;
-                        this.mouse(e, true, 1);
+                        this.mouse(e, 1);
                         cx.notify();
                     }),
-                )
-                .on_mouse_up(
-                    MouseButton::Middle,
-                    cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e, 1)),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.more_open = false;
-                        this.mouse(e, true, 2);
+                        this.mouse(e, 2);
                         cx.notify();
                     }),
                 )
-                .on_mouse_up(
-                    MouseButton::Right,
-                    cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e, 2)),
-                )
+                // Release forwarded buttons before controls can stop the bubble phase.
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let button = match e.button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => return,
+                    };
+                    this.mouse_up(e, button);
+                }))
                 .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| this.wheel(e)));
             #[cfg(target_os = "macos")]
             let rendered_frame = self.frame.clone();
@@ -1553,6 +1554,7 @@ impl AppView {
     }
     fn release_remote_inputs(&mut self) {
         self.mods = (false, false, false, false);
+        self.mouse_buttons.clear();
         if let Some(session) = &self.session {
             session.send_input(encode_release());
         }
@@ -1613,14 +1615,10 @@ impl AppView {
             }
             return;
         }
-        let mods = e.keystroke.modifiers;
-        if let Some(shortcut) = match_session_shortcut(
-            &e.keystroke.key,
-            mods.control,
-            mods.alt,
-            mods.shift,
-            mods.platform,
-        ) {
+        if let Some(press) = session_shortcut_press(e) {
+            let SessionShortcutPress::Fresh(shortcut) = press else {
+                return;
+            };
             self.release_remote_inputs();
             match shortcut {
                 SessionShortcut::Disconnect => {
@@ -1715,6 +1713,12 @@ impl AppView {
         }
     }
     fn modifiers_changed(&mut self, e: &ModifiersChangedEvent, _: &mut Context<Self>) {
+        let capslock = capslock_changed(&mut self.capslock, e);
+        if let (Some(session), Some(keys)) = (&self.session, capslock) {
+            for key in keys {
+                session.send_input(key);
+            }
+        }
         if self.session.is_none() {
             self.mods = (
                 e.modifiers.control,
@@ -1758,24 +1762,18 @@ impl AppView {
         }
         self.mods = current;
     }
-    fn mouse(&mut self, e: &MouseDownEvent, down: bool, b: u8) {
-        if let Some(s) = &self.session {
-            s.send_input(encode_pointer_button(
-                down,
-                b,
-                self.normalized(e.position.x.into(), e.position.y.into()).0,
-                self.normalized(e.position.x.into(), e.position.y.into()).1,
-            ))
+    fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
+        if let Some(session) = &self.session {
+            let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+            session.send_input(self.mouse_buttons.press(button, x, y));
         }
     }
-    fn mouse_up(&mut self, e: &MouseUpEvent, b: u8) {
-        if let Some(s) = &self.session {
-            s.send_input(encode_pointer_button(
-                false,
-                b,
-                self.normalized(e.position.x.into(), e.position.y.into()).0,
-                self.normalized(e.position.x.into(), e.position.y.into()).1,
-            ))
+    fn mouse_up(&mut self, e: &MouseUpEvent, button: u8) {
+        let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+        if let Some(bytes) = self.mouse_buttons.release(button, x, y) {
+            if let Some(session) = &self.session {
+                session.send_input(bytes);
+            }
         }
     }
     fn wheel(&mut self, e: &ScrollWheelEvent) {
@@ -1881,7 +1879,7 @@ fn main() {
                     window_min_size: Some(size(px(560.), px(600.))),
                     ..Default::default()
                 },
-                |_, cx| {
+                |window, cx| {
                     let (tx, rx) = async_channel::unbounded();
                     let recents = store.recents.clone();
                     discover_hosts(recents, tx.clone());
@@ -1916,6 +1914,8 @@ fn main() {
                         frame_w: 0.0,
                         frame_h: 0.0,
                         mods: (false, false, false, false),
+                        capslock: window.capslock().on,
+                        mouse_buttons: RemoteMouseButtons::default(),
                         focus_subscription: None,
                         window_active: true,
                         last_input: Instant::now(),
@@ -1945,6 +1945,58 @@ enum SessionShortcut {
     PasteClipboard,
     ToggleAudio,
     ToggleControls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionShortcutPress {
+    Fresh(SessionShortcut),
+    Held,
+}
+
+fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> {
+    let mods = event.keystroke.modifiers;
+    let shortcut = match_session_shortcut(
+        &event.keystroke.key,
+        mods.control,
+        mods.alt,
+        mods.shift,
+        mods.platform,
+    )?;
+    Some(if event.is_held {
+        SessionShortcutPress::Held
+    } else {
+        SessionShortcutPress::Fresh(shortcut)
+    })
+}
+
+#[derive(Default)]
+struct RemoteMouseButtons([bool; 3]);
+
+impl RemoteMouseButtons {
+    fn press(&mut self, button: u8, x: f64, y: f64) -> Vec<u8> {
+        self.0[button as usize] = true;
+        encode_pointer_button(true, button, x, y)
+    }
+
+    fn release(&mut self, button: u8, x: f64, y: f64) -> Option<Vec<u8>> {
+        std::mem::take(&mut self.0[button as usize])
+            .then(|| encode_pointer_button(false, button, x, y))
+    }
+
+    fn clear(&mut self) {
+        self.0 = [false; 3];
+    }
+}
+
+fn capslock_changed(previous: &mut bool, event: &ModifiersChangedEvent) -> Option<[Vec<u8>; 2]> {
+    if std::mem::replace(previous, event.capslock.on) == event.capslock.on {
+        return None;
+    }
+    // Caps Lock is a latch. Each state change needs a complete press and release.
+    Some([
+        encode_key(true, false, "CapsLock", "CapsLock")?,
+        encode_key(false, false, "CapsLock", "CapsLock")?,
+    ])
 }
 
 fn match_session_shortcut(
@@ -2000,6 +2052,16 @@ fn dom_key_code(key: &str) -> String {
         "ctrl" => "ControlLeft".into(),
         "alt" => "AltLeft".into(),
         "shift" => "ShiftLeft".into(),
+        "!" => "Digit1".into(),
+        "@" => "Digit2".into(),
+        "#" => "Digit3".into(),
+        "$" => "Digit4".into(),
+        "%" => "Digit5".into(),
+        "^" => "Digit6".into(),
+        "&" => "Digit7".into(),
+        "*" => "Digit8".into(),
+        "(" => "Digit9".into(),
+        ")" => "Digit0".into(),
         "-" | "_" => "Minus".into(),
         "=" | "+" => "Equal".into(),
         "[" | "{" => "BracketLeft".into(),
@@ -2093,13 +2155,14 @@ fn map_key_for_host(
 
 /// Converts a GPUI scroll delta into host-compatible pixel deltas.
 /// Standard 3-line mouse wheel notches map to 100px (matching `nanoctl-agent`'s
-/// `PIXELS_PER_NOTCH`), while pixel-precision trackpad deltas are preserved.
+/// `PIXELS_PER_NOTCH`). Negate both axes to convert GPUI's up-positive,
+/// left-positive deltas to the host's browser-style down-positive, right-positive deltas.
 fn scroll_delta_pixels(delta: gpui::ScrollDelta) -> Option<(f64, f64)> {
     const PIXELS_PER_LINE: f32 = 100.0 / 3.0;
     const MAX_DELTA: f64 = 2400.0;
     let d = delta.pixel_delta(gpui::px(PIXELS_PER_LINE));
-    let dx = f64::from(f32::from(d.x));
-    let dy = f64::from(f32::from(d.y));
+    let dx = -f64::from(f32::from(d.x));
+    let dy = -f64::from(f32::from(d.y));
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return None;
     }
@@ -2112,6 +2175,170 @@ fn scroll_delta_pixels(delta: gpui::ScrollDelta) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn stream_buttons_release_during_capture_before_overlay_stops_bubbling() {
+        let mut buttons = RemoteMouseButtons::default();
+        for button in 0..3 {
+            // A press on an overlay never reaches the stream's press handler.
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+            let down = buttons.press(button, 0.25, 0.75);
+            assert_eq!(&down[..2], &[3, button]);
+
+            // Capture runs before the overlay's stop_propagation on mouse-up.
+            let up = buttons
+                .release(button, 0.5, 0.5)
+                .expect("release over overlay");
+            assert_eq!(&up[..2], &[3, 0x80 | button]);
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+        }
+        // Focus loss or a session shortcut releases all host inputs.
+        for button in 0..3 {
+            buttons.press(button, 0.5, 0.5);
+        }
+        buttons.clear();
+        for button in 0..3 {
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+        }
+    }
+
+    #[test]
+    fn capslock_modifier_transitions_toggle_once_and_never_leave_the_key_held() {
+        let mut previous = false;
+        let mut packets = vec![];
+        for (on, shift, expected_toggle) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let event = ModifiersChangedEvent {
+                capslock: gpui::Capslock { on },
+                modifiers: gpui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            };
+            let toggle = capslock_changed(&mut previous, &event);
+            assert_eq!(toggle.is_some(), expected_toggle);
+            assert_eq!(previous, on);
+            if let Some(keys) = toggle {
+                packets.extend(keys);
+            }
+        }
+        assert_eq!(packets.len(), 6);
+        for pair in packets.chunks_exact(2) {
+            assert_eq!(
+                pair[0],
+                encode_key(true, false, "CapsLock", "CapsLock").unwrap()
+            );
+            assert_eq!(
+                pair[1],
+                encode_key(false, false, "CapsLock", "CapsLock").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn held_session_shortcuts_are_consumed_without_an_action() {
+        for (key, shortcut) in [
+            ("q", SessionShortcut::Disconnect),
+            ("s", SessionShortcut::ToggleStats),
+            ("f", SessionShortcut::ToggleFullscreen),
+            ("v", SessionShortcut::PasteClipboard),
+            ("m", SessionShortcut::ToggleAudio),
+            ("h", SessionShortcut::ToggleControls),
+        ] {
+            let mut event = KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    key: key.into(),
+                    modifiers: gpui::Modifiers {
+                        control: true,
+                        alt: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                is_held: false,
+            };
+            assert_eq!(
+                session_shortcut_press(&event),
+                Some(SessionShortcutPress::Fresh(shortcut))
+            );
+            event.is_held = true;
+            assert_eq!(
+                session_shortcut_press(&event),
+                Some(SessionShortcutPress::Held)
+            );
+            event.keystroke.modifiers = gpui::Modifiers::default();
+            assert_eq!(session_shortcut_press(&event), None);
+        }
+        let mut fullscreen = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "f".into(),
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    platform: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            is_held: false,
+        };
+        assert_eq!(
+            session_shortcut_press(&fullscreen),
+            Some(SessionShortcutPress::Fresh(
+                SessionShortcut::ToggleFullscreen
+            ))
+        );
+        fullscreen.is_held = true;
+        assert_eq!(
+            session_shortcut_press(&fullscreen),
+            Some(SessionShortcutPress::Held)
+        );
+    }
+
+    #[test]
+    fn scroll_directions_reach_the_wire_with_browser_signs() {
+        fn decoded_deltas(packet: &[u8]) -> (f64, f64) {
+            assert_eq!(packet[0], 4);
+            let x_len = (packet[5] & 0x0f) as usize;
+            let y_len = (packet[5] >> 4) as usize;
+            assert_eq!(packet.len(), 6 + x_len + y_len);
+            let decode = |bytes: &[u8]| {
+                let mut wide = [0; 8];
+                wide[..bytes.len()].copy_from_slice(bytes);
+                f64::from_be_bytes(wide)
+            };
+            (decode(&packet[6..6 + x_len]), decode(&packet[6 + x_len..]))
+        }
+        // The host accepts positive Y for down and positive X for right.
+        for (gpui_x, gpui_y, host_x, host_y) in [
+            (0.0, 3.0, 0.0, -100.0),    // up
+            (0.0, -3.0, 0.0, 100.0),    // down
+            (3.0, 0.0, -100.0, 0.0),    // left
+            (-3.0, 0.0, 100.0, 0.0),    // right
+            (-3.0, 3.0, 100.0, -100.0), // diagonal
+        ] {
+            for delta in [
+                gpui::ScrollDelta::Lines(gpui::point(gpui_x, gpui_y)),
+                gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(gpui_x * 100.0 / 3.0),
+                    gpui::px(gpui_y * 100.0 / 3.0),
+                )),
+            ] {
+                let (dx, dy) = scroll_delta_pixels(delta).unwrap();
+                let packet = encode_wheel(0.5, 0.5, dx, dy);
+                let (decoded_x, decoded_y) = decoded_deltas(&packet);
+                assert!((decoded_x - host_x).abs() < 0.01);
+                assert!((decoded_y - host_y).abs() < 0.01);
+            }
+        }
+    }
 
     #[test]
     fn dom_key_code_maps_punctuation_function_and_nav_keys() {
@@ -2128,6 +2355,44 @@ mod input_tests {
         assert_eq!(dom_key_code("pagedown"), "PageDown");
         assert_eq!(dom_key_code("a"), "KeyA");
         assert_eq!(dom_key_code("7"), "Digit7");
+    }
+
+    #[test]
+    fn shifted_keys_release_the_same_dom_code_after_shift_is_released() {
+        for (shifted, plain, code) in [
+            ("!", "1", "Digit1"),
+            ("@", "2", "Digit2"),
+            ("#", "3", "Digit3"),
+            ("$", "4", "Digit4"),
+            ("%", "5", "Digit5"),
+            ("^", "6", "Digit6"),
+            ("&", "7", "Digit7"),
+            ("*", "8", "Digit8"),
+            ("(", "9", "Digit9"),
+            (")", "0", "Digit0"),
+            ("_", "-", "Minus"),
+            ("+", "=", "Equal"),
+            ("{", "[", "BracketLeft"),
+            ("}", "]", "BracketRight"),
+            ("|", "\\", "Backslash"),
+            (":", ";", "Semicolon"),
+            ("\"", "'", "Quote"),
+            ("~", "`", "Backquote"),
+            ("<", ",", "Comma"),
+            (">", ".", "Period"),
+            ("?", "/", "Slash"),
+        ] {
+            let (down_code, down_key) = map_key_for_host(shifted, Some(shifted), false, false);
+            let (up_code, up_key) = map_key_for_host(plain, Some(plain), false, false);
+            assert_eq!(down_code, code);
+            assert_eq!(up_code, code);
+            let down = encode_key(true, false, &down_code, &down_key).unwrap();
+            let up = encode_key(false, false, &up_code, &up_key).unwrap();
+            assert_eq!(down[1], 0);
+            assert_eq!(up[1], 1);
+            assert_eq!(&down[4..4 + down[2] as usize], code.as_bytes());
+            assert_eq!(&up[4..4 + up[2] as usize], code.as_bytes());
+        }
     }
 
     #[test]
@@ -2184,15 +2449,15 @@ mod input_tests {
         let (dx, dy) = scroll_delta_pixels(gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)))
             .expect("line delta");
         assert_eq!(dx, 0.0);
-        assert!((dy - 100.0).abs() < 0.01);
+        assert!((dy + 100.0).abs() < 0.01);
 
         let (px_x, px_y) = scroll_delta_pixels(gpui::ScrollDelta::Pixels(gpui::point(
             gpui::px(2.5),
             gpui::px(-12.25),
         )))
         .expect("pixel delta");
-        assert!((px_x - 2.5).abs() < 0.001);
-        assert!((px_y + 12.25).abs() < 0.001);
+        assert!((px_x + 2.5).abs() < 0.001);
+        assert!((px_y - 12.25).abs() < 0.001);
 
         assert_eq!(
             scroll_delta_pixels(gpui::ScrollDelta::Pixels(gpui::point(
