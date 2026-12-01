@@ -495,9 +495,13 @@ final class Session {
     func selectDisplay(_ displayId: String) -> Bool {
         let bytes = Array(displayId.utf8)
         guard bytes.count <= 255 else { return false }
-        var data = Data([10, UInt8(bytes.count)])
+        var data = [UInt8]()
+        data.reserveCapacity(bytes.count + 2)
+        data.append(10)
+        data.append(UInt8(bytes.count))
         data.append(contentsOf: bytes)
-        return send(data, binary: true)
+        // Display switching is view-only safe on the host; do not gate on input admission.
+        return sendControlBytesFree(data)
     }
 
     /// Reports the physical pixels visible to the rendered video. Nil restores
@@ -509,13 +513,38 @@ final class Session {
         _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps)
     }
 
-    @discardableResult
-    func setQuality(maxFps: Int?, maxBitrateKbps: Int?) -> Bool {
-        var value: [String: Any] = ["type": "quality"]
-        if let maxFps { value["maxFps"] = maxFps }
+    static func effectiveMaxFps(requested: Int?, displayMaxFps: Int) -> Int {
+        let ceiling = max(1, displayMaxFps)
+        if let requested { return min(max(1, requested), ceiling) }
+        return ceiling
+    }
+
+    static func qualityPayload(
+        maxFps: Int?,
+        displayMaxFps: Int,
+        maxBitrateKbps: Int?,
+        viewportWidth: Int?,
+        viewportHeight: Int?
+    ) -> [String: Any] {
+        var value: [String: Any] = [
+            "type": "quality",
+            "maxFps": effectiveMaxFps(requested: maxFps, displayMaxFps: displayMaxFps),
+        ]
         if let maxBitrateKbps { value["maxBitrateKbps"] = maxBitrateKbps }
         if let viewportWidth { value["maxWidth"] = viewportWidth }
         if let viewportHeight { value["maxHeight"] = viewportHeight }
+        return value
+    }
+
+    @discardableResult
+    func setQuality(maxFps: Int?, maxBitrateKbps: Int?) -> Bool {
+        let value = Self.qualityPayload(
+            maxFps: maxFps,
+            displayMaxFps: displayMaxFps,
+            maxBitrateKbps: maxBitrateKbps,
+            viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight
+        )
         // Viewer quality limits are view-only safe on the host; they must not
         // depend on input admission.
         return sendControlFree(value)
@@ -637,6 +666,7 @@ final class Session {
                 throw ViewerError("Invalid host hello.")
             }
             try Self.checkHost(host)
+            current.lastProgress = Date()
             current.id = id
             current.host = host
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
@@ -651,6 +681,7 @@ final class Session {
             guard current.host?.udpTransport == true, current.udp == nil else {
                 throw ViewerError("Unexpected UDP transport configuration.")
             }
+            current.lastProgress = Date()
             try activateUdpTransport(message, current)
         case "udp-feedback":
             guard current.udp != nil, let encoded = message.base64,
@@ -802,10 +833,9 @@ final class Session {
         _ = sendControlBytesFree([9, audioEnabled ? 1 : 0])
         if !current.sentDisplayQualityCap {
             current.sentDisplayQualityCap = true
-            _ = setQuality(maxFps: displayMaxFps, maxBitrateKbps: nil)
+            _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps)
         }
         guard statsTask == nil else { return }
-        if maxFps != nil || maxBitrateKbps != nil { _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps) }
         current.dcStatsAt = ProcessInfo.processInfo.systemUptime
         statsTask = Task { [weak self, weak current] in
             while !Task.isCancelled {

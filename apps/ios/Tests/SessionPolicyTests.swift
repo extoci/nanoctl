@@ -1,0 +1,51 @@
+import XCTest
+@testable import Nanoctl
+
+final class SessionPolicyTests: XCTestCase {
+    @MainActor
+    func testEffectiveMaxFpsPreservesDisplayCeilingWhenUnset() {
+        XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 60), 60)
+        XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 120), 120)
+    }
+
+    @MainActor
+    func testEffectiveMaxFpsClampsUserPreferenceToDisplayCeiling() {
+        XCTAssertEqual(Session.effectiveMaxFps(requested: 30, displayMaxFps: 60), 30)
+        XCTAssertEqual(Session.effectiveMaxFps(requested: 120, displayMaxFps: 60), 60)
+        XCTAssertEqual(Session.effectiveMaxFps(requested: 60, displayMaxFps: 120), 60)
+    }
+
+    @MainActor
+    func testQualityPayloadAlwaysIncludesEffectiveMaxFpsAcrossViewportAndBitrateUpdates() {
+        // Simulates viewport update (rotation/zoom/AirPlay) when user has no explicit maxFps
+        // but has a bitrate cap: maxFps must still carry displayMaxFps so the host does not
+        // clear the display refresh cap.
+        let payload = Session.qualityPayload(
+            maxFps: nil,
+            displayMaxFps: 60,
+            maxBitrateKbps: 15_000,
+            viewportWidth: 1206,
+            viewportHeight: 904
+        )
+        XCTAssertEqual(payload["type"] as? String, "quality")
+        XCTAssertEqual(payload["maxFps"] as? Int, 60)
+        XCTAssertEqual(payload["maxBitrateKbps"] as? Int, 15_000)
+        XCTAssertEqual(payload["maxWidth"] as? Int, 1206)
+        XCTAssertEqual(payload["maxHeight"] as? Int, 904)
+    }
+
+    @MainActor
+    func testQualityPayloadOmitsOptionalBitrateAndViewportWhenNil() {
+        let payload = Session.qualityPayload(
+            maxFps: 30,
+            displayMaxFps: 120,
+            maxBitrateKbps: nil,
+            viewportWidth: nil,
+            viewportHeight: nil
+        )
+        XCTAssertEqual(payload["maxFps"] as? Int, 30)
+        XCTAssertNil(payload["maxBitrateKbps"])
+        XCTAssertNil(payload["maxWidth"])
+        XCTAssertNil(payload["maxHeight"])
+    }
+}
