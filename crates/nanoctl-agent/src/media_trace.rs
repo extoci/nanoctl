@@ -26,6 +26,22 @@ pub fn now() -> f64 {
 }
 
 pub fn emit(stage: &str, sequence: u32, at: f64) {
+    if crate::flight_recorder::enabled() && at > 0.0 {
+        let static_stage = match stage {
+            "damage" => "damage",
+            "capture_start" => "capture_start",
+            "capture_end" => "capture_end",
+            "encode_start" => "encode_start",
+            "encode_end" => "encode_end",
+            "send_start" => "send_start",
+            "send_end" => "send_end",
+            "input_receive" => "input_receive",
+            "inject_start" => "inject_start",
+            "inject_end" => "inject_end",
+            _ => "other",
+        };
+        crate::flight_recorder::record_bench_trace(static_stage, sequence, at);
+    }
     if enabled() && at > 0.0 {
         tracing::info!(target: "nanoctl::bench_trace", stage, sequence, mono_ms = at, "benchmark attribution");
     }

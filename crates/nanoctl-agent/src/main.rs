@@ -13,6 +13,8 @@ mod diagnostics;
 mod display;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod dxgi_recovery;
+#[allow(dead_code)]
+mod flight_recorder;
 #[cfg(feature = "media")]
 mod gamepad;
 #[allow(dead_code)]
@@ -112,6 +114,15 @@ enum Command {
         /// Write very large structured host+client diagnostic logs for offline performance analysis.
         #[arg(long)]
         dangerously_log_everything: bool,
+        /// Enable the high-volume zero-stall JSONL flight recorder (or set NANOCTL_FLIGHT_RECORDER=1).
+        #[arg(long)]
+        flight_recorder: bool,
+        /// Maximum total flight recorder disk budget in MiB (default 1024).
+        #[arg(long, value_name = "MIB")]
+        flight_recorder_max_mb: Option<u64>,
+        /// Directory for flight recorder JSONL segments.
+        #[arg(long, value_name = "DIR")]
+        flight_recorder_dir: Option<PathBuf>,
     },
     /// Stop the running agent gracefully.
     Stop,
@@ -219,7 +230,9 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
     let diagnostics = matches!(command, Command::Run { .. })
         .then(diagnostics::layer)
         .flatten();
-    let registry = tracing_subscriber::registry().with(diagnostics);
+    let registry = tracing_subscriber::registry()
+        .with(diagnostics)
+        .with(flight_recorder::tracing_layer());
     let env_filter = std::env::var("RUST_LOG")
         .ok()
         .and_then(|value| value.parse::<Targets>().ok());
@@ -373,6 +386,26 @@ async fn run(cli: Cli) -> Result<()> {
         }
     ) {
         diagnostics::enable_dangerously_log_everything();
+    }
+    if let Command::Run {
+        flight_recorder,
+        flight_recorder_max_mb,
+        flight_recorder_dir,
+        ..
+    } = &cli.command
+    {
+        if *flight_recorder {
+            match flight_recorder::enable(*flight_recorder_max_mb, flight_recorder_dir.clone()) {
+                Ok(path) => tracing::info!(
+                    target: "nanoctl::status",
+                    path = %path.display(),
+                    "flight recorder enabled"
+                ),
+                Err(error) => tracing::warn!(%error, "cannot enable flight recorder"),
+            }
+        } else {
+            flight_recorder::init_from_env();
+        }
     }
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -570,6 +603,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("Update committed; retained rollback binaries were removed.");
         }
     }
+    flight_recorder::shutdown();
     Ok(())
 }
 

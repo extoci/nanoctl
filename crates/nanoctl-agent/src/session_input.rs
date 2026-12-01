@@ -165,21 +165,65 @@ pub(crate) fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
 }
 
 async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmission {
+    let record_enabled = crate::flight_recorder::enabled();
+    let byte_len = bytes.len() as u32;
+    let classified = record_enabled.then(|| crate::flight_recorder::classify_input_bytes(&bytes));
     if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+        if let Some((kind, opcode, redacted)) = classified {
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: match sender {
+                    InputSender::Reliable(_) => "reliable",
+                    InputSender::Motion(_) => "motion",
+                },
+                kind,
+                opcode,
+                byte_len,
+                queue_depth: 0,
+                coalesced: false,
+                dropped: true,
+                redacted,
+            });
+        }
         return InputAdmission::Oversized;
     }
-    let accepted = match sender {
-        InputSender::Reliable(sender) => sender.send(bytes).await.is_ok(),
+    let (accepted, lane, queue_depth, coalesced) = match sender {
+        InputSender::Reliable(sender) => {
+            let depth = RELIABLE_CONTROL_QUEUE_CAPACITY.saturating_sub(sender.capacity()) as u32;
+            (sender.send(bytes).await.is_ok(), "reliable", depth, false)
+        }
         InputSender::Motion(slots) => {
             if let Some(index) = extended_gamepad_lane_index(&bytes) {
-                slots.extended_gamepads[index].send(Some(bytes)).is_ok()
+                (
+                    slots.extended_gamepads[index].send(Some(bytes)).is_ok(),
+                    "gamepad_ext",
+                    1,
+                    true,
+                )
             } else if is_gamepad_report(&bytes) {
-                slots.gamepad.send(bytes).await.is_ok()
+                let depth = GAMEPAD_QUEUE_CAPACITY.saturating_sub(slots.gamepad.capacity()) as u32;
+                (
+                    slots.gamepad.send(bytes).await.is_ok(),
+                    "gamepad",
+                    depth,
+                    false,
+                )
             } else {
-                slots.pointer.send(Some(bytes)).is_ok()
+                (slots.pointer.send(Some(bytes)).is_ok(), "pointer", 1, true)
             }
         }
     };
+    if let Some((kind, opcode, redacted)) = classified {
+        crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+            lane,
+            kind,
+            opcode,
+            byte_len,
+            queue_depth,
+            coalesced,
+            dropped: !accepted,
+            redacted,
+        });
+    }
     if accepted {
         InputAdmission::Accepted
     } else {

@@ -466,6 +466,8 @@ async fn session(
     mut stop: watch::Receiver<String>,
 ) {
     let id = uuid::Uuid::new_v4().to_string();
+    crate::flight_recorder::set_session_id(Some(&id));
+    crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
     let info = state.info(&identity, control).await;
     if send(
         &mut socket,
@@ -474,6 +476,7 @@ async fn session(
     .await
     .is_err()
     {
+        crate::flight_recorder::set_session_id(None);
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
@@ -521,7 +524,16 @@ async fn session(
                         if crate::media::is_video_delivery_unavailable(&error) { break "media-failed".into(); }
                         tracing::warn!(%error, "media pipeline failed");
                     }
-                    if !media_budget.record_failure(delivery) { break "media-failed".into(); }
+                    let restart_allowed = media_budget.record_failure(delivery);
+                    crate::flight_recorder::record_json(
+                        "system",
+                        "system.media_restart_budget",
+                        json!({
+                            "allowed": restart_allowed,
+                            "hadDelivery": delivery.is_some(),
+                        }),
+                    );
+                    if !restart_allowed { break "media-failed".into(); }
                     if let Some(udp) = &udp_session {
                         media = Some(crate::service::spawn_media_udp(udp, &state.config));
                     }
@@ -538,6 +550,20 @@ async fn session(
                     _ => break "disconnected".into(),
                 };
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
+                if crate::flight_recorder::enabled() {
+                    let msg_type = message
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    crate::flight_recorder::record_json(
+                        "session",
+                        "session.ws_rx",
+                        json!({
+                            "msg_type": msg_type,
+                            "byte_len": text.len(),
+                        }),
+                    );
+                }
                 if message["type"] == "end" { break "viewer-ended".into(); }
                 if message["type"] == "select-audio-output" {
                     let Some(requested) = parse_audio_output_id(&message) else {
@@ -609,6 +635,16 @@ async fn session(
                                 session.close().await;
                                 break "disconnected".into();
                             }
+                            crate::flight_recorder::record_json(
+                                "session",
+                                "session.udp_ready",
+                                json!({
+                                    "port": session.port(),
+                                    "codec": session.video_codec().id(),
+                                    "audio": session.audio_available(),
+                                    "mtu": crate::udp_transport::UDP_VIDEO_CHUNK,
+                                }),
+                            );
                             #[cfg(feature = "media")]
                             {
                                 media = Some(crate::service::spawn_media_udp(&session, &state.config));
@@ -665,6 +701,8 @@ async fn session(
     }
     let _ = send(&mut socket, json!({"type":"end","reason":reason})).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+    crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
+    crate::flight_recorder::set_session_id(None);
     tracing::info!(target: "nanoctl::status", %reason, "Viewer disconnected");
 }
 
