@@ -41,11 +41,11 @@ final class DCVideoReceiver {
     // Match the browser viewer: unordered SCTP reorders neighboring access
     // units under load, and a frame-count window alone becomes seconds of dead
     // time after congestion adaptation lowers the frame rate.
-    private let window = 16
-    private let partialWindow = 16
+    private var window: Int { requestRepair == nil ? 16 : 64 }
+    private var partialWindow: Int { requestRepair == nil ? 16 : 64 }
     private let reorderAge: CFAbsoluteTime = 0.4
     private let prunedPartialLossAge: CFAbsoluteTime = 0.12
-    private let keyframeReorderAge: CFAbsoluteTime = 10
+    private var keyframeReorderAge: CFAbsoluteTime { requestRepair == nil ? 10 : 1.2 }
     private let keyframeInflightRetryAge: CFAbsoluteTime = 1.2
     /// The codec SDP negotiation reported, used only when the stream itself
     /// carries no parameter sets to sniff. SDP can lie (the answer may merely
@@ -56,6 +56,11 @@ final class DCVideoReceiver {
     private(set) var codec: VTDecoder.Codec?
     /// Sends the `KF` text message on the video channel.
     var requestKeyframe: () -> Void = {}
+    /// Direct UDP can retransmit just the missing fragments. An empty list
+    /// requests a whole frame whose first datagram never arrived.
+    var requestRepair: ((UInt32, [UInt16]) -> Void)?
+    private var repairRequestedAt: [UInt32: CFAbsoluteTime] = [:]
+    private var repairGap: (sequence: UInt32, since: CFAbsoluteTime)?
     /// Latest decoded frame.
     var onBuffer: (CVPixelBuffer) -> Void = { _ in }
     /// Fires when the stream cannot be sniffed as H.264 or HEVC (e.g. AV1
@@ -78,7 +83,7 @@ final class DCVideoReceiver {
     private var kfRequestedAt: CFAbsoluteTime = 0
     private var keyframeSeqsInFlight: Set<UInt32> = []
     private var keyframeInFlightAt: CFAbsoluteTime = 0
-    private var pending: [UInt32: (isKey: Bool, parts: Int, got: [Data?], n: Int, firstSeen: CFAbsoluteTime)] = [:]
+    private var pending: [UInt32: (isKey: Bool, parts: Int, got: [Data?], n: Int, firstSeen: CFAbsoluteTime, lastSeen: CFAbsoluteTime)] = [:]
     private var reordered: [UInt32: (au: Data, isKey: Bool, firstSeen: CFAbsoluteTime)] = [:]
     // Preserve arrival evidence independently of decode-buffer expiration.
     // This history is bounded to the missing-frame scan's maximum distance.
@@ -219,8 +224,39 @@ final class DCVideoReceiver {
         }
     }
 
+    private func requestMissingParts(at now: CFAbsoluteTime) {
+        guard let requestRepair else { return }
+        repairRequestedAt = repairRequestedAt.filter { pending[$0.key] != nil || $0.key == expectedSeq }
+        for (seq, entry) in pending {
+            if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0,
+               !(entry.isKey && waitingForKey) { continue }
+            guard now - entry.lastSeen >= 0.02,
+                  now - (repairRequestedAt[seq] ?? 0) >= 0.08 else { continue }
+            let missing = entry.got.indices.filter { entry.got[$0] == nil }.prefix(256).map { UInt16($0) }
+            if !missing.isEmpty {
+                repairRequestedAt[seq] = now
+                requestRepair(seq, missing)
+            }
+        }
+        guard !waitingForKey, let expected = expectedSeq, let newest = newestSeq,
+              Int32(bitPattern: newest &- expected) > 0 else { repairGap = nil; return }
+        if repairGap?.sequence != expected { repairGap = (expected, now) }
+        if pending[expected] == nil,
+           now - repairGap!.since >= 0.02,
+           now - (repairRequestedAt[expected] ?? 0) >= 0.08 {
+            repairRequestedAt[expected] = now
+            requestRepair(expected, [])
+        }
+        if now - repairGap!.since >= reorderAge {
+            countMissingVideoFrame(expected)
+            noteReferenceChainLoss()
+            repairGap = nil
+        }
+    }
+
     private func expireReorderState() {
         let now = CFAbsoluteTimeGetCurrent()
+        requestMissingParts(at: now)
         var expired = false
         for (seq, entry) in pending {
             // While waiting for a keyframe, unordered deltas ahead of an
@@ -243,7 +279,7 @@ final class DCVideoReceiver {
             // because they are too stale to be useful after this window.
             if entry.isKey, now - entry.firstSeen < keyframeReorderAge { continue }
             let distance = newestSeq.map { Int32(bitPattern: $0 &- seq) } ?? 0
-            if distance > partialWindow || now - entry.firstSeen >= reorderAge {
+            if (requestRepair == nil && distance > partialWindow) || now - entry.firstSeen >= reorderAge {
                 pending.removeValue(forKey: seq)
                 if entry.isKey { keyframeSeqsInFlight.remove(seq) }
                 countMissingVideoFrame(seq)
@@ -256,7 +292,9 @@ final class DCVideoReceiver {
                 reordered.removeValue(forKey: seq)
                 continue
             }
-            if now - entry.firstSeen >= reorderAge {
+            let holdForKeyRepair = requestRepair != nil && waitingForKey && isKeyframeInFlight(now: now)
+            let retention = holdForKeyRepair ? keyframeReorderAge : reorderAge
+            if now - entry.firstSeen >= retention {
                 reordered.removeValue(forKey: seq)
                 countMissingVideoFrames(before: seq)
                 expired = true
@@ -307,8 +345,12 @@ final class DCVideoReceiver {
             guard let expected = expectedSeq else { return }
             let diff = Int32(bitPattern: seq &- expected)
             if diff > 0 {
-                countMissingVideoFrames(before: seq)
-                if !waitingForKey { noteReferenceChainLoss() }
+                if requestRepair != nil {
+                    expireReorderState()
+                } else {
+                    countMissingVideoFrames(before: seq)
+                    if !waitingForKey { noteReferenceChainLoss() }
+                }
             }
             return
         }
@@ -318,7 +360,13 @@ final class DCVideoReceiver {
         if let transitMs { stats.transitMs = transitMs }
         if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
         expireReorderState()
-        if completedSequences.contains(seq) { return }
+        if completedSequences.contains(seq) {
+            // Arrival history is also loss evidence. A frame evicted while
+            // awaiting an IDR can still be needed after that IDR is repaired.
+            // Accept its retransmission without counting a second arrival.
+            guard requestRepair != nil, let expected = expectedSeq,
+                  Int32(bitPattern: seq &- expected) >= 0, reordered[seq] == nil else { return }
+        }
         // Drop fragments of already-delivered or superseded frames before
         // creating pending reassembly entries; otherwise reordered trailing
         // chunks from before an IDR linger in `pending` and fire a false gap.
@@ -340,8 +388,9 @@ final class DCVideoReceiver {
         var chunk = data.subdata(in: offset..<data.count)
 
         if parts > 1 {
-            var entry = pending[seq] ?? (isKey, parts, [Data?](repeating: nil, count: parts), 0, CFAbsoluteTimeGetCurrent())
-            if part >= parts { return }
+            var entry = pending[seq] ?? (isKey, parts, [Data?](repeating: nil, count: parts), 0, CFAbsoluteTimeGetCurrent(), CFAbsoluteTimeGetCurrent())
+            guard entry.parts == parts, entry.isKey == isKey, part < entry.got.count else { return }
+            entry.lastSeen = CFAbsoluteTimeGetCurrent()
             if entry.got[part] == nil {
                 entry.got[part] = chunk
                 entry.n += 1

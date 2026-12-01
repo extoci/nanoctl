@@ -50,6 +50,112 @@ final class DCVideoTests: XCTestCase {
         }
     }
 
+    func testUdpRepairsMissingFragmentsAndWholeFramesWithoutResettingVideo() {
+        let receiver = DCVideoReceiver()
+        let repaired = expectation(description: "both lost frames repaired")
+        repaired.expectedFulfillmentCount = 2
+        receiver.requestRepair = { [weak self, weak receiver] seq, missing in
+            guard let self, let receiver else { return }
+            if seq == 1 {
+                XCTAssertEqual(missing, [1])
+                receiver.receive(self.fragment(1, keyframe: false, part: 1, parts: 2, payload: [2]))
+                repaired.fulfill()
+            } else if seq == 2 {
+                XCTAssertTrue(missing.isEmpty)
+                receiver.receive(self.message(2))
+                repaired.fulfill()
+            }
+        }
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1]))
+        // Missing frame 2 is completely absent. Frame 3 proves a sequence gap.
+        receiver.receive(message(3))
+        wait(for: [repaired], timeout: 1)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.expectedSeq, 4)
+        XCTAssertFalse(status.waitingForKey)
+        XCTAssertEqual(status.stats.fed, 4)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+    }
+
+    func testUdpRepairsMissingKeyframePartsBeforeRequestingAnotherKeyframe() {
+        let receiver = DCVideoReceiver()
+        let repaired = expectation(description: "keyframe repaired")
+        receiver.requestRepair = { [weak self, weak receiver] seq, missing in
+            guard let self, let receiver, seq == 0 else { return }
+            XCTAssertEqual(missing, [1])
+            receiver.receive(self.fragment(0, keyframe: true, part: 1, parts: 2, payload: [2]))
+            repaired.fulfill()
+        }
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        receiver.receive(message(1))
+        wait(for: [repaired], timeout: 1)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.expectedSeq, 2)
+        XCTAssertFalse(status.waitingForKey)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+    }
+
+    func testUdpKeepsDependentFramesWhileAKeyframeRepairCrossesTheDeltaTimeout() {
+        let receiver = DCVideoReceiver()
+        let repaired = expectation(description: "delayed keyframe repair")
+        var scheduled = false
+        receiver.requestRepair = { [weak self, weak receiver] seq, missing in
+            guard let self, let receiver, seq == 0, !scheduled else { return }
+            scheduled = true
+            XCTAssertEqual(missing, [1])
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+                receiver.receive(self.fragment(0, keyframe: true, part: 1, parts: 2, payload: [2]))
+                repaired.fulfill()
+            }
+        }
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        for seq in UInt32(1)...UInt32(71) { receiver.receive(message(seq)) }
+        wait(for: [repaired], timeout: 1.5)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.expectedSeq, 72)
+        XCTAssertEqual(status.stats.fed, 72)
+        XCTAssertFalse(status.waitingForKey)
+        XCTAssertEqual(receiver.takeLinkStats().lost, 0)
+    }
+
+    func testUdpRepairProducesDecodedH264Frames() {
+        let receiver = DCVideoReceiver(codec: .h264)
+        let decoded = expectation(description: "all repaired H264 frames decoded")
+        decoded.expectedFulfillmentCount = 3
+        receiver.onBuffer = { _ in decoded.fulfill() }
+        var packets: [[Data]] = []
+        for (index, frame) in UDPVideoFixture.frames.enumerated() {
+            let parts = (frame.count + 1159) / 1160
+            var framePackets: [Data] = []
+            for part in 0..<parts {
+                let start = part * 1160
+                let end = min(frame.count, start + 1160)
+                let payload = Array(frame[start..<end])
+                let packet = fragment(UInt32(index), keyframe: index == 0,
+                                      part: UInt16(part), parts: UInt16(parts), payload: payload)
+                framePackets.append(packet)
+            }
+            packets.append(framePackets)
+        }
+        receiver.requestRepair = { [weak receiver] sequence, missing in
+            guard let receiver, Int(sequence) < packets.count else { return }
+            let frame = packets[Int(sequence)]
+            let indices = missing.isEmpty ? Array(frame.indices) : missing.map(Int.init)
+            for index in indices where index < frame.count { receiver.receive(frame[index]) }
+        }
+        for (sequence, frame) in packets.enumerated() {
+            for (part, packet) in frame.enumerated() where !(sequence == 0 && part == 1) {
+                receiver.receive(packet)
+            }
+        }
+        wait(for: [decoded], timeout: 5)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.decoded, 3)
+        XCTAssertEqual(status.expectedSeq, 3)
+        XCTAssertFalse(status.waitingForKey)
+    }
+
     private func message(_ seq: UInt32, keyframe: Bool = false, payload: [UInt8] = [1]) -> Data {
         var data = Data()
         var wireSeq = seq.littleEndian

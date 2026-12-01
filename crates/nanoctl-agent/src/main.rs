@@ -48,6 +48,7 @@ mod supervisor;
 mod tailnet;
 mod terminal;
 mod tls;
+mod udp_transport;
 mod update;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod vigem_ds4;

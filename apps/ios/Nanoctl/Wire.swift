@@ -180,6 +180,7 @@ struct HostInfo: Decodable {
     let version: String?
     let displays: [DisplayInfo]?
     let remoteInput: Bool
+    let udpTransport: Bool?
     let viewer: Viewer
     let capabilities: Capabilities
     var canControl: Bool { remoteInput && viewer.mayControl }
@@ -222,6 +223,15 @@ struct ServerMessage: Decodable {
     let reason: String?
     let outputs: [AudioOutput]?
     let selectedId: String?
+    let port: Int?
+    let token: String?
+    let codec: String?
+    let audio: Bool?
+    let mtu: Int?
+    let videoRepair: Bool?
+    let address: String?
+    let base64: String?
+    let text: String?
 }
 
 struct ClientSignal: Encodable {

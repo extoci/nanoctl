@@ -1,0 +1,1227 @@
+#![cfg_attr(not(feature = "media"), allow(dead_code))]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use tokio::net::UdpSocket;
+use tokio::sync::{RwLock, watch};
+
+#[cfg(feature = "rtc")]
+use crate::codec::VideoCodec;
+#[cfg(feature = "media")]
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+#[cfg(feature = "media")]
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+#[cfg(feature = "media")]
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+/// Wire protocol version encoded in the top 2 bits of byte 0.
+pub const UDP_PROTO_VERSION: u8 = 1;
+/// Fixed header size: `[u8 version_and_kind][u8 flags][u64 session_token LE]`.
+pub const UDP_HEADER_LEN: usize = 10;
+/// Maximum video chunk payload inside a UDP `Video` packet so the complete
+/// datagram (`10B UDP header + <=17B DCVideo header + 1160B payload = 1187B`)
+/// stays below Tailscale's 1280-byte WireGuard MTU with zero IP fragmentation.
+pub const UDP_VIDEO_CHUNK: usize = 1160;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketKind {
+    Hello = 0x01,
+    HelloAck = 0x02,
+    Ping = 0x03,
+    Pong = 0x04,
+    Video = 0x10,
+    Audio = 0x11,
+    Input = 0x20,
+    KeyframeReq = 0x21,
+    LinkStats = 0x22,
+    GamepadFeedback = 0x23,
+    VideoRepair = 0x24,
+}
+
+impl PacketKind {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x01 => Some(Self::Hello),
+            0x02 => Some(Self::HelloAck),
+            0x03 => Some(Self::Ping),
+            0x04 => Some(Self::Pong),
+            0x10 => Some(Self::Video),
+            0x11 => Some(Self::Audio),
+            0x20 => Some(Self::Input),
+            0x21 => Some(Self::KeyframeReq),
+            0x22 => Some(Self::LinkStats),
+            0x23 => Some(Self::GamepadFeedback),
+            0x24 => Some(Self::VideoRepair),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub kind: PacketKind,
+    pub flags: u8,
+    pub token: u64,
+}
+
+pub fn encode_packet(kind: PacketKind, flags: u8, token: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+    out.push((UDP_PROTO_VERSION << 6) | (kind as u8 & 0x3F));
+    out.push(flags);
+    out.extend_from_slice(&token.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_packet(bytes: &[u8]) -> Option<(PacketHeader, &[u8])> {
+    if bytes.len() < UDP_HEADER_LEN {
+        return None;
+    }
+    let version = bytes[0] >> 6;
+    if version != UDP_PROTO_VERSION {
+        return None;
+    }
+    let kind = PacketKind::from_u8(bytes[0] & 0x3F)?;
+    let flags = bytes[1];
+    let token = u64::from_le_bytes(bytes[2..10].try_into().ok()?);
+    Some((
+        PacketHeader { kind, flags, token },
+        &bytes[UDP_HEADER_LEN..],
+    ))
+}
+
+pub fn encode_audio_payload(seq: u32, timestamp: u32, opus: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + opus.len());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.extend_from_slice(opus);
+    out
+}
+
+pub fn parse_link_stats(payload: &[u8]) -> Option<(u32, u32, u16)> {
+    if payload.len() < 10 {
+        return None;
+    }
+    let received = u32::from_le_bytes(payload[0..4].try_into().ok()?);
+    let lost = u32::from_le_bytes(payload[4..8].try_into().ok()?);
+    let rtt_ms = u16::from_le_bytes(payload[8..10].try_into().ok()?);
+    Some((received, lost, rtt_ms))
+}
+
+const REPAIR_FRAME_LIMIT: usize = 64;
+const REPAIR_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+const REPAIR_MAX_PARTS: usize = 256;
+const REPAIR_AGE: Duration = Duration::from_millis(1_500);
+
+struct RepairFrame {
+    seq: u32,
+    chunks: std::collections::BTreeMap<u16, Bytes>,
+    stored: Instant,
+    last_repair: Option<Instant>,
+}
+
+#[derive(Default)]
+struct VideoRepairCache {
+    frames: std::collections::VecDeque<RepairFrame>,
+    bytes: usize,
+}
+
+impl VideoRepairCache {
+    fn remember(&mut self, message: &Bytes, now: Instant) {
+        if message.len() < 5 || message[4] & 8 != 0 {
+            return;
+        }
+        let seq = u32::from_le_bytes(message[..4].try_into().unwrap());
+        let part = if message[4] & 2 != 0 {
+            let Some(bytes) = message.get(5..7) else {
+                return;
+            };
+            u16::from_le_bytes(bytes.try_into().unwrap())
+        } else {
+            0
+        };
+        if self.frames.back().is_none_or(|frame| frame.seq != seq) {
+            while self
+                .frames
+                .front()
+                .is_some_and(|frame| now.duration_since(frame.stored) > REPAIR_AGE)
+                || self.frames.len() >= REPAIR_FRAME_LIMIT
+            {
+                self.remove_oldest();
+            }
+            self.frames.push_back(RepairFrame {
+                seq,
+                chunks: Default::default(),
+                stored: now,
+                last_repair: None,
+            });
+        }
+        let frame = self.frames.back_mut().unwrap();
+        if let Some(old) = frame.chunks.insert(part, message.clone()) {
+            self.bytes -= old.len();
+        }
+        self.bytes += message.len();
+        while self.bytes > REPAIR_BYTE_LIMIT {
+            self.remove_oldest();
+        }
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some(frame) = self.frames.pop_front() {
+            self.bytes -= frame.chunks.values().map(Bytes::len).sum::<usize>();
+        }
+    }
+
+    fn requested(&mut self, request: &[u8], now: Instant) -> Vec<Bytes> {
+        if request.len() < 4
+            || !(request.len() - 4).is_multiple_of(2)
+            || request.len() > 4 + REPAIR_MAX_PARTS * 2
+        {
+            return Vec::new();
+        }
+        let seq = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let Some(frame) = self.frames.iter_mut().find(|frame| frame.seq == seq) else {
+            return Vec::new();
+        };
+        if now.duration_since(frame.stored) > REPAIR_AGE
+            || frame
+                .last_repair
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(40))
+        {
+            return Vec::new();
+        }
+        frame.last_repair = Some(now);
+        if request.len() == 4 {
+            return frame
+                .chunks
+                .values()
+                .take(REPAIR_MAX_PARTS)
+                .cloned()
+                .collect();
+        }
+        request[4..]
+            .chunks_exact(2)
+            .map(|part| u16::from_le_bytes(part.try_into().unwrap()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|part| frame.chunks.get(&part).cloned())
+            .collect()
+    }
+}
+
+/// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
+pub struct UdpVideoSink {
+    socket: Arc<UdpSocket>,
+    peer_addr: Arc<RwLock<Option<SocketAddr>>>,
+    token: u64,
+    connected: AtomicBool,
+    repair: std::sync::Mutex<VideoRepairCache>,
+    repair_bytes: AtomicU64,
+}
+
+impl UdpVideoSink {
+    pub fn new(
+        socket: Arc<UdpSocket>,
+        peer_addr: Arc<RwLock<Option<SocketAddr>>>,
+        token: u64,
+    ) -> Self {
+        Self {
+            socket,
+            peer_addr,
+            token,
+            connected: AtomicBool::new(false),
+            repair: Default::default(),
+            repair_bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn mark_connected(&self) {
+        self.connected.store(true, Ordering::Release);
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub async fn send_video(
+        &self,
+        dc_video_msg: &Bytes,
+        is_keyframe: bool,
+    ) -> std::io::Result<bool> {
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(false);
+        };
+        self.repair
+            .lock()
+            .unwrap()
+            .remember(dc_video_msg, Instant::now());
+        let flags = u8::from(is_keyframe);
+        let datagram = encode_packet(PacketKind::Video, flags, self.token, dc_video_msg);
+        self.socket.send_to(&datagram, peer).await?;
+        Ok(true)
+    }
+
+    async fn resend_video(&self, request: &[u8]) {
+        let Some(peer) = *self.peer_addr.read().await else {
+            return;
+        };
+        let messages = self
+            .repair
+            .lock()
+            .unwrap()
+            .requested(request, Instant::now());
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 && index % 8 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let flags = u8::from(message[4] & 1 != 0);
+            let packet = encode_packet(PacketKind::Video, flags, self.token, message);
+            if self.socket.send_to(&packet, peer).await.is_err() {
+                break;
+            }
+            self.repair_bytes
+                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn take_repair_bytes(&self) -> u64 {
+        self.repair_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    pub async fn send_audio(&self, seq: u32, timestamp: u32, opus: &[u8]) -> std::io::Result<bool> {
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(false);
+        };
+        let payload = encode_audio_payload(seq, timestamp, opus);
+        let datagram = encode_packet(PacketKind::Audio, 0, self.token, &payload);
+        self.socket.send_to(&datagram, peer).await?;
+        Ok(true)
+    }
+}
+
+/// Bind a UDP socket on the Tailscale IPv4 address (or loopback in dev mode).
+pub async fn bind_udp_socket(bind_ip: IpAddr) -> Result<UdpSocket> {
+    let addr = SocketAddr::new(bind_ip, 0);
+    UdpSocket::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind UDP socket on {addr}"))
+}
+
+pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> Result<IpAddr> {
+    if loopback {
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    tailnet_ips
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4() && crate::tailnet::is_tailnet_ip(*ip))
+        .context("no Tailscale IPv4 address is available for UDP")
+}
+
+#[cfg(feature = "rtc")]
+pub fn negotiate_codec(requested: &[String]) -> Result<VideoCodec> {
+    let host_codecs = crate::codec::host_codecs();
+    let parsed: Vec<VideoCodec> = requested
+        .iter()
+        .filter_map(|name| match name.to_ascii_lowercase().as_str() {
+            "hevc" | "h265" => Some(VideoCodec::Hevc),
+            "h264" => Some(VideoCodec::H264),
+            "av1" => Some(VideoCodec::Av1),
+            _ => None,
+        })
+        .collect();
+    // Honor host preference first if mutually supported, otherwise pick first
+    // client-preferred codec supported by the host.
+    let pref = crate::codec::host_preference();
+    let preferred_first = match pref {
+        crate::config::CodecPreference::Hevc => Some(VideoCodec::Hevc),
+        crate::config::CodecPreference::Av1 => Some(VideoCodec::Av1),
+        crate::config::CodecPreference::H264 => Some(VideoCodec::H264),
+        crate::config::CodecPreference::Auto | crate::config::CodecPreference::Vp9 => None,
+    };
+    if let Some(p) = preferred_first
+        && parsed.contains(&p)
+        && host_codecs.contains(&p)
+    {
+        return Ok(p);
+    }
+    for codec in &parsed {
+        if host_codecs.contains(codec) {
+            return Ok(*codec);
+        }
+    }
+    anyhow::bail!("no mutually supported UDP video codec")
+}
+
+#[cfg(feature = "rtc")]
+pub struct UdpHostSession {
+    port: u16,
+    token: u64,
+    codec: VideoCodec,
+    audio_available: bool,
+    last_activity_ms: Arc<AtomicU64>,
+    started_at: Instant,
+    shutdown: watch::Sender<bool>,
+    #[cfg(feature = "media")]
+    video_track: Arc<TrackLocalStaticSample>,
+    #[cfg(feature = "media")]
+    video_data_channel: Arc<crate::rtc::DataChannelVideo>,
+    #[cfg(feature = "media")]
+    keyframe_requests: watch::Sender<u64>,
+    link_feedback: watch::Sender<Option<crate::adaptive::LinkSample>>,
+    video_network: watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
+    #[cfg(feature = "media")]
+    viewer_limits: watch::Sender<crate::adaptive::ViewerLimits>,
+    #[cfg(feature = "media")]
+    display_selection: watch::Sender<String>,
+    #[cfg(feature = "media")]
+    display_selection_feedback: watch::Sender<String>,
+    #[cfg(feature = "media")]
+    connection_state: watch::Sender<RTCPeerConnectionState>,
+    #[cfg(feature = "media")]
+    input: Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
+    #[cfg(feature = "media")]
+    controls: UdpControls,
+    #[cfg(test)]
+    test_sink: Arc<UdpVideoSink>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(feature = "rtc")]
+impl UdpHostSession {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        bind_ip: IpAddr,
+        requested_codecs: &[String],
+        client_wants_audio: bool,
+        allow_remote_input: bool,
+        allow_clipboard: bool,
+        audio_output: Option<watch::Receiver<Option<String>>>,
+        outgoing: tokio::sync::mpsc::Sender<serde_json::Value>,
+    ) -> Result<Self> {
+        let socket = Arc::new(bind_udp_socket(bind_ip).await?);
+        let port = socket.local_addr()?.port();
+        let token: u64 = uuid::Uuid::new_v4().as_u128() as u64;
+        let codec = negotiate_codec(requested_codecs)?;
+        let peer_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+        let udp_sink = Arc::new(UdpVideoSink::new(socket.clone(), peer_addr.clone(), token));
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let started_at = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+
+        let (link_feedback, _) = watch::channel(None);
+        let (video_network, _) = watch::channel(None);
+
+        #[cfg(feature = "media")]
+        let (keyframe_requests, _) = watch::channel(0_u64);
+        #[cfg(feature = "media")]
+        let (viewer_limits, _) = watch::channel(crate::adaptive::ViewerLimits::default());
+        #[cfg(feature = "media")]
+        let (display_selection, _) = watch::channel(String::new());
+        #[cfg(feature = "media")]
+        let (display_selection_feedback, _) = watch::channel(String::new());
+        #[cfg(feature = "media")]
+        let (connection_state, _) = watch::channel(RTCPeerConnectionState::Connecting);
+        #[cfg(feature = "media")]
+        let (audio_enabled, _) = watch::channel(client_wants_audio);
+
+        #[cfg(feature = "media")]
+        let video_track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: match codec {
+                    VideoCodec::H264 => webrtc::api::media_engine::MIME_TYPE_H264,
+                    VideoCodec::Hevc => webrtc::api::media_engine::MIME_TYPE_HEVC,
+                    VideoCodec::Av1 => webrtc::api::media_engine::MIME_TYPE_AV1,
+                }
+                .to_owned(),
+                ..Default::default()
+            },
+            "udp-video".into(),
+            "nanoctl".into(),
+        ));
+
+        #[cfg(feature = "media")]
+        let video_data_channel = Arc::new(crate::rtc::DataChannelVideo {
+            channel: std::sync::Mutex::new(None),
+            idr_channel: std::sync::Mutex::new(None),
+            udp_sink: Some(udp_sink.clone()),
+            keyframe_requests: AtomicU64::new(0),
+            needs_keyframe: AtomicBool::new(true),
+            replay: crate::rtc::video_replay(),
+        });
+
+        #[cfg(feature = "media")]
+        let input = if allow_remote_input {
+            match crate::input::InputController::new() {
+                Ok(ctrl) => Some(Arc::new(std::sync::Mutex::new(ctrl))),
+                Err(error) => {
+                    tracing::warn!(%error, "UDP remote input controller unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut tasks = Vec::new();
+        #[cfg(not(feature = "media"))]
+        let _ = (outgoing, allow_remote_input, allow_clipboard);
+        #[cfg(feature = "media")]
+        let revoked = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "media")]
+        let input_queue = input.as_ref().map(|input| {
+            let (queue, workers) = crate::rtc::SessionInput::start(
+                input.clone(),
+                display_selection.clone(),
+                display_selection_feedback.subscribe(),
+                shutdown_rx.clone(),
+                revoked.clone(),
+            );
+            tasks.extend(workers);
+            queue
+        });
+        #[cfg(feature = "media")]
+        let clipboard = allow_clipboard.then(crate::clipboard::backend).flatten();
+        #[cfg(feature = "media")]
+        if let Some(backend) = clipboard.clone() {
+            let mut changes = backend.changes.clone();
+            let mut stop = shutdown_rx.clone();
+            let outgoing = outgoing.clone();
+            let revoked = revoked.clone();
+            tasks.push(tokio::spawn(async move {
+                changes.borrow_and_update();
+                let mut next = backend.current();
+                loop {
+                    if revoked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(message) = next.take() {
+                        // Clipboard is JSON text, so no base64 expansion is needed.
+                        if let Ok(value) = serde_json::from_str(&message) {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                result = outgoing.send(value) => if result.is_err() { break; },
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        result = changes.changed() => {
+                            if result.is_err() { break; }
+                            next = changes.borrow_and_update().clone();
+                        }
+                    }
+                }
+            }));
+        }
+        #[cfg(feature = "media")]
+        let controls = UdpControls {
+            input: input_queue,
+            clipboard,
+            viewer_limits: viewer_limits.clone(),
+            display_selection: display_selection.clone(),
+            audio_enabled: audio_enabled.clone(),
+            revoked,
+        };
+        let audio_available =
+            cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
+
+        #[cfg(feature = "media")]
+        if let Some(output) = audio_output
+            && client_wants_audio
+        {
+            tasks.push(tokio::spawn(crate::audio::run_udp(
+                udp_sink.clone(),
+                connection_state.subscribe(),
+                shutdown_rx.clone(),
+                output,
+                audio_enabled.subscribe(),
+                video_network.subscribe(),
+            )));
+        }
+
+        // Match SCTP key repeats, idle release and gamepad liveness.
+        #[cfg(feature = "media")]
+        if let Some(input_ctrl) = input.clone() {
+            let revoked = controls.revoked.clone();
+            let mut stop = shutdown_rx.clone();
+            let outgoing = outgoing.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = tick.tick() => {
+                            let feedbacks = {
+                                let mut guard = input_ctrl.lock().unwrap();
+                                if revoked.load(Ordering::Acquire) { break; }
+                                guard.pump_key_repeats(Instant::now());
+                                guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
+                                guard.take_gamepad_feedback()
+                            };
+                            for fb in feedbacks {
+                                use base64::Engine as _;
+                                let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(fb)});
+                                tokio::select! {
+                                    _ = stop.changed() => return,
+                                    result = outgoing.send(message) => if result.is_err() { return; },
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        let (repair_requests, mut repairs) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        {
+            let sink = udp_sink.clone();
+            let mut stop = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        request = repairs.recv() => {
+                            let Some(request) = request else { break; };
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = sink.resend_video(&request) => {},
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Main UDP receive loop.
+        {
+            let socket = socket.clone();
+            let peer_addr = peer_addr.clone();
+            let udp_sink = udp_sink.clone();
+            let last_activity_ms = last_activity_ms.clone();
+            let link_feedback = link_feedback.clone();
+            let mut stop = shutdown_rx;
+            #[cfg(feature = "media")]
+            let connection_state = connection_state.clone();
+            #[cfg(feature = "media")]
+            let keyframe_requests = keyframe_requests.clone();
+            #[cfg(feature = "media")]
+            let video_data_channel = video_data_channel.clone();
+            #[cfg(feature = "media")]
+            let controls = controls.clone();
+
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0_u8; 64 * 1024];
+                loop {
+                    let (len, from) = tokio::select! {
+                        _ = stop.changed() => break,
+                        res = socket.recv_from(&mut buf) => match res {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                tracing::debug!(%error, "UDP recv error");
+                                continue;
+                            }
+                        }
+                    };
+                    let Some((hdr, payload)) = decode_packet(&buf[..len]) else {
+                        continue;
+                    };
+                    if hdr.token != token
+                        || !(crate::tailnet::is_tailnet_ip(from.ip())
+                            || (bind_ip.is_loopback() && from.ip().is_loopback()))
+                    {
+                        continue;
+                    }
+                    let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
+
+                    // Update peer address seamlessly on initial HELLO or client roam.
+                    {
+                        let mut guard = peer_addr.write().await;
+                        if *guard != Some(from) {
+                            tracing::info!(
+                                peer_class =
+                                    crate::rtc::classify_candidate_address(&from.ip().to_string()),
+                                "UDP peer endpoint locked"
+                            );
+                            *guard = Some(from);
+                        }
+                    }
+
+                    match hdr.kind {
+                        PacketKind::Hello => {
+                            let ack = encode_packet(PacketKind::HelloAck, 0, token, &[]);
+                            let _ = socket.send_to(&ack, from).await;
+                            if !udp_sink.is_connected() {
+                                udp_sink.mark_connected();
+                                #[cfg(feature = "media")]
+                                {
+                                    connection_state
+                                        .send_replace(RTCPeerConnectionState::Connected);
+                                    video_data_channel
+                                        .needs_keyframe
+                                        .store(true, Ordering::Release);
+                                    video_data_channel
+                                        .keyframe_requests
+                                        .fetch_add(1, Ordering::AcqRel);
+                                    keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                }
+                                tracing::info!("UDP transport connected");
+                            }
+                        }
+                        PacketKind::Ping => {
+                            let pong = encode_packet(PacketKind::Pong, 0, token, payload);
+                            let _ = socket.send_to(&pong, from).await;
+                        }
+                        PacketKind::KeyframeReq => {
+                            #[cfg(feature = "media")]
+                            {
+                                video_data_channel
+                                    .needs_keyframe
+                                    .store(true, Ordering::Release);
+                                video_data_channel
+                                    .keyframe_requests
+                                    .fetch_add(1, Ordering::AcqRel);
+                                keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                            }
+                        }
+                        PacketKind::VideoRepair => {
+                            if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
+                                let _ = repair_requests.try_send(payload.to_vec());
+                            }
+                        }
+                        PacketKind::LinkStats => {
+                            if let Some((received, lost, rtt_ms)) = parse_link_stats(payload) {
+                                let total = received.saturating_add(lost);
+                                let fraction_lost = if total > 0 {
+                                    f64::from(lost) / f64::from(total)
+                                } else {
+                                    0.0
+                                };
+                                let rtt =
+                                    (rtt_ms > 0).then(|| Duration::from_millis(u64::from(rtt_ms)));
+                                let at = Instant::now();
+                                link_feedback.send_replace(Some(crate::adaptive::LinkSample {
+                                    fraction_lost,
+                                    rtt,
+                                    remb_kbps: None,
+                                    at,
+                                    receiver_report_at: Some(at),
+                                    unrecovered_video_loss: true,
+                                    loss_evidence: Some(u64::from(total)),
+                                }));
+                            }
+                        }
+                        PacketKind::Input => {
+                            #[cfg(feature = "media")]
+                            controls.handle(payload, false).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }));
+        }
+
+        tracing::info!(
+            port,
+            codec = codec.id(),
+            audio = audio_available,
+            "UDP session ready"
+        );
+        Ok(Self {
+            port,
+            token,
+            codec,
+            audio_available,
+            last_activity_ms,
+            started_at,
+            shutdown,
+            #[cfg(feature = "media")]
+            video_track,
+            #[cfg(feature = "media")]
+            video_data_channel,
+            #[cfg(feature = "media")]
+            keyframe_requests,
+            link_feedback,
+            video_network,
+            #[cfg(feature = "media")]
+            viewer_limits,
+            #[cfg(feature = "media")]
+            display_selection,
+            #[cfg(feature = "media")]
+            display_selection_feedback,
+            #[cfg(feature = "media")]
+            connection_state,
+            #[cfg(feature = "media")]
+            input,
+            #[cfg(feature = "media")]
+            controls,
+            #[cfg(test)]
+            test_sink: udp_sink,
+            tasks,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token_hex(&self) -> String {
+        format!("{:016x}", self.token)
+    }
+
+    pub fn video_codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn h264_high(&self) -> bool {
+        true
+    }
+
+    pub fn h264_cabac(&self) -> bool {
+        true
+    }
+
+    pub fn audio_available(&self) -> bool {
+        self.audio_available
+    }
+
+    pub fn connection_failed(&self) -> bool {
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        let elapsed = self.started_at.elapsed().as_millis() as u64;
+        if last == 0 {
+            elapsed >= 15_000
+        } else {
+            elapsed.saturating_sub(last) >= 12_000
+        }
+    }
+
+    pub async fn handle_reliable_control(&self, bytes: &[u8]) {
+        #[cfg(feature = "media")]
+        self.controls.handle(bytes, true).await;
+        #[cfg(not(feature = "media"))]
+        let _ = bytes;
+    }
+
+    #[cfg(feature = "media")]
+    pub fn video_track(&self) -> Arc<TrackLocalStaticSample> {
+        self.video_track.clone()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn video_data_channel(&self) -> Arc<crate::rtc::DataChannelVideo> {
+        self.video_data_channel.clone()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn keyframe_requests(&self) -> watch::Receiver<u64> {
+        self.keyframe_requests.subscribe()
+    }
+
+    pub fn link_feedback(&self) -> watch::Receiver<Option<crate::adaptive::LinkSample>> {
+        self.link_feedback.subscribe()
+    }
+
+    pub fn video_network_sender(
+        &self,
+    ) -> watch::Sender<Option<crate::adaptive::VideoNetworkSample>> {
+        self.video_network.clone()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn viewer_limits(&self) -> watch::Receiver<crate::adaptive::ViewerLimits> {
+        self.viewer_limits.subscribe()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn display_selection(&self) -> watch::Receiver<String> {
+        self.display_selection.subscribe()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn display_selection_feedback_sender(&self) -> watch::Sender<String> {
+        self.display_selection_feedback.clone()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn connection_state(&self) -> watch::Receiver<RTCPeerConnectionState> {
+        self.connection_state.subscribe()
+    }
+
+    #[cfg(feature = "media")]
+    pub fn revoke_input(&self) {
+        self.controls.revoked.store(true, Ordering::Release);
+        if let Some(ctrl) = &self.input {
+            let mut guard = ctrl.lock().unwrap();
+            guard.release_all();
+            guard.revoke_gamepads();
+        }
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.shutdown.send(true);
+        #[cfg(feature = "media")]
+        {
+            self.connection_state
+                .send_replace(RTCPeerConnectionState::Closed);
+            self.revoke_input();
+        }
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(feature = "rtc")]
+impl Drop for UdpHostSession {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        #[cfg(feature = "media")]
+        self.revoke_input();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(feature = "media")]
+#[derive(Clone)]
+struct UdpControls {
+    input: Option<crate::rtc::SessionInput>,
+    clipboard: Option<crate::clipboard::Backend>,
+    viewer_limits: watch::Sender<crate::adaptive::ViewerLimits>,
+    display_selection: watch::Sender<String>,
+    audio_enabled: watch::Sender<bool>,
+    revoked: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "media")]
+impl UdpControls {
+    async fn handle(&self, bytes: &[u8], reliable: bool) {
+        if self.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if reliable {
+            if let Some(enabled) = crate::rtc::parse_audio_enabled(bytes) {
+                self.audio_enabled.send_replace(enabled);
+                return;
+            }
+            if let Some(limits) = crate::adaptive::ViewerLimits::parse(bytes) {
+                self.viewer_limits.send_replace(limits);
+                return;
+            }
+            if let Some(content) = crate::clipboard::parse(bytes) {
+                if let Some(backend) = &self.clipboard {
+                    backend.set(content);
+                }
+                return;
+            }
+        }
+        if let Some(input) = &self.input {
+            input.send(Bytes::copy_from_slice(bytes), reliable).await;
+        } else if reliable && bytes.first() == Some(&10) {
+            // Display selection also belongs to view-only sessions.
+            if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())
+                && bytes.get(1).copied().map(usize::from) == Some(display.len())
+                && !display.is_empty()
+            {
+                self.display_selection.send_replace(display.to_owned());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "rtc")]
+    #[tokio::test]
+    async fn repairs_a_lost_udp_video_fragment_without_replacing_the_session() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+        client
+            .send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), host)
+            .await
+            .unwrap();
+        let mut buf = vec![0; 2048];
+        client.recv_from(&mut buf).await.unwrap();
+        for is_key in [true, false] {
+            let seq: u32 = if is_key { 100 } else { 101 };
+            let missing: u16 = 23;
+            let mut lost = None;
+            for part in 0..60_u16 {
+                let mut fragment = seq.to_le_bytes().to_vec();
+                fragment.push(2 | u8::from(is_key));
+                fragment.extend_from_slice(&part.to_le_bytes());
+                fragment.extend_from_slice(&60_u16.to_le_bytes());
+                fragment.extend_from_slice(&[part as u8; UDP_VIDEO_CHUNK]);
+                session
+                    .test_sink
+                    .send_video(&Bytes::from(fragment.clone()), is_key)
+                    .await
+                    .unwrap();
+                let (n, _) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(decode_packet(&buf[..n]).unwrap().1, fragment);
+                if part == missing {
+                    lost = Some(fragment);
+                }
+            }
+            // Simulate one missing datagram at the receiver, then ask for only
+            // that part through the actual UDP receive loop. No reconnect/IDR.
+            let mut nack = vec![(UDP_PROTO_VERSION << 6) | 0x24, 0];
+            nack.extend_from_slice(&token.to_le_bytes());
+            nack.extend_from_slice(&seq.to_le_bytes());
+            nack.extend_from_slice(&missing.to_le_bytes());
+            client.send_to(&nack, host).await.unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_millis(300), client.recv_from(&mut buf))
+                    .await
+                    .expect("the host must repair a missing fragment in the live UDP session")
+                    .unwrap();
+            assert_eq!(decode_packet(&buf[..n]).unwrap().1, lost.unwrap());
+        }
+        session.close().await;
+    }
+
+    #[test]
+    fn video_repair_is_bounded_by_age_request_size_and_duplicate_parts() {
+        let now = Instant::now();
+        let mut cache = VideoRepairCache::default();
+        let message = Bytes::from_static(&[7, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
+        cache.remember(&message, now);
+        assert_eq!(
+            cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now),
+            vec![message]
+        );
+        assert!(cache.requested(&[7, 0, 0, 0], now).is_empty());
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0, 1], now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .requested(&[0; 4 + 257 * 2], now + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0], now + Duration::from_secs(2))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn video_repair_cache_does_not_grow_with_stream_length() {
+        let mut cache = VideoRepairCache::default();
+        let now = Instant::now();
+        for seq in 0..96_u32 {
+            for part in 0..256_u16 {
+                let mut bytes = vec![0; 9 + UDP_VIDEO_CHUNK];
+                bytes[..4].copy_from_slice(&seq.to_le_bytes());
+                bytes[4] = 2;
+                bytes[5..7].copy_from_slice(&part.to_le_bytes());
+                bytes[7..9].copy_from_slice(&256_u16.to_le_bytes());
+                cache.remember(&Bytes::from(bytes), now);
+                assert!(cache.bytes <= REPAIR_BYTE_LIMIT);
+                assert!(cache.frames.len() <= REPAIR_FRAME_LIMIT);
+            }
+        }
+        assert!(cache.requested(&[0, 0, 0, 0], now).is_empty());
+        assert!(!cache.requested(&95_u32.to_le_bytes(), now).is_empty());
+    }
+
+    #[test]
+    fn encodes_and_decodes_udp_packets() {
+        let session_id: u64 = 42;
+        let payload = b"hello-video";
+        let raw = encode_packet(PacketKind::Video, 1, session_id, payload);
+        let (hdr, body) = decode_packet(&raw).expect("valid packet should decode");
+        assert_eq!(hdr.kind, PacketKind::Video);
+        assert_eq!(hdr.flags, 1);
+        assert_eq!(hdr.token, session_id);
+        assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn rejects_short_or_wrong_version_packets() {
+        assert!(decode_packet(&[0; 9]).is_none());
+        let mut raw = encode_packet(PacketKind::Hello, 0, 42, &[]);
+        raw[0] = (2 << 6) | (PacketKind::Hello as u8);
+        assert!(decode_packet(&raw).is_none());
+    }
+
+    #[test]
+    fn selects_tailnet_ipv4_or_loopback() {
+        let ips: Vec<IpAddr> = vec![
+            "fd7a:115c:a1e0::6139:ca02".parse().unwrap(),
+            "100.102.202.1".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+        ];
+        assert_eq!(
+            select_bind_ip(&ips, false).unwrap(),
+            "100.102.202.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            select_bind_ip(&ips, true).unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn refuses_wildcard_bind_and_unsupported_codec() {
+        assert!(select_bind_ip(&[], false).is_err());
+        assert!(select_bind_ip(&["192.168.1.1".parse().unwrap()], false).is_err());
+        #[cfg(feature = "rtc")]
+        {
+            assert!(negotiate_codec(&[]).is_err());
+            assert!(negotiate_codec(&["vp9".into()]).is_err());
+        }
+    }
+
+    #[cfg(feature = "rtc")]
+    #[tokio::test]
+    async fn udp_reports_cut_congested_video_and_probe_back_to_the_ceiling() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+        let mut feedback = session.link_feedback();
+        let mut controller = crate::adaptive::RateController::new(50_000, 120);
+        let initial = controller.decision().bitrate_kbps;
+        let now = Instant::now();
+        let mut lowest = initial;
+        // Each report represents one second of active 60 fps content. Four
+        // congested windows precede a clean, actively used link, so sender
+        // egress supplies evidence for probes rather than idle speculation.
+        for second in 0..65 {
+            let (received, lost) = if second < 4 {
+                (45_u32, 15_u32)
+            } else {
+                (60, 0)
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&received.to_le_bytes());
+            payload.extend_from_slice(&lost.to_le_bytes());
+            payload.extend_from_slice(&25_u16.to_le_bytes());
+            client
+                .send_to(
+                    &encode_packet(PacketKind::LinkStats, 0, token, &payload),
+                    address,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), feedback.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut sample = feedback.borrow_and_update().unwrap();
+            assert!(sample.receiver_report_at.is_some());
+            assert!(sample.unrecovered_video_loss);
+            assert_eq!(sample.loss_evidence, Some(60));
+            // Advance the modeled report time without adding a minute to the suite.
+            let at = now + Duration::from_secs(second);
+            sample.at = at;
+            sample.receiver_report_at = Some(at);
+            controller.update_sender(
+                f64::from(controller.decision().bitrate_kbps) * 0.9,
+                false,
+                at,
+            );
+            controller.observe(sample);
+            lowest = lowest.min(controller.decision().bitrate_kbps);
+        }
+        assert!(lowest < initial, "congestion must cut the rate");
+        assert_eq!(
+            controller.decision().bitrate_kbps,
+            50_000,
+            "clean active feedback must recover to the configured ceiling"
+        );
+        assert_eq!(controller.decision().fps, 120);
+        session.close().await;
+    }
+
+    #[test]
+    fn parses_link_stats_payload() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&120_u32.to_le_bytes());
+        buf.extend_from_slice(&3_u32.to_le_bytes());
+        buf.extend_from_slice(&18_u16.to_le_bytes());
+        assert_eq!(parse_link_stats(&buf), Some((120, 3, 18)));
+        assert_eq!(parse_link_stats(&buf[..9]), None);
+    }
+
+    #[cfg(feature = "rtc")]
+    #[tokio::test]
+    async fn udp_host_session_completes_hello_and_ping_over_loopback() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["hevc".into(), "h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .expect("UDP host session should bind loopback");
+        let port = session.port();
+        let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+        let hello = encode_packet(PacketKind::Hello, 0, token, &[]);
+        client.send_to(&hello, host_addr).await.unwrap();
+        let mut buf = [0_u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("HELLO_ACK should arrive promptly")
+            .unwrap();
+        let (hdr, _) = decode_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, PacketKind::HelloAck);
+        assert_eq!(hdr.token, token);
+
+        let ts: u64 = 123456789;
+        let ping = encode_packet(PacketKind::Ping, 0, token, &ts.to_le_bytes());
+        client.send_to(&ping, host_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("PONG should arrive promptly")
+            .unwrap();
+        let (hdr, payload) = decode_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, PacketKind::Pong);
+        assert_eq!(payload, &ts.to_le_bytes());
+
+        session.close().await;
+    }
+}

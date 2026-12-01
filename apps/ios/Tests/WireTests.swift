@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreVideo
 import Foundation
 import WebRTC
@@ -118,6 +119,45 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(HostEndpoint.candidateAddressClass(
             "candidate:1 1 udp 1 host.local 62641 typ host"
         ), "mdns")
+    }
+
+    func testNativeOpusDecoderAcceptsRawTwentyMillisecondPackets() throws {
+        let decoder = try XCTUnwrap(OpusPacketDecoder())
+        // A standard 20 ms Opus comfort-noise packet without a container header.
+        // Core Audio can trim priming samples from the first output buffer.
+        // Check startup and steady playback, then repeat after a stream reset.
+        for _ in 0..<2 {
+            decoder.reset()
+            for packetIndex in 0..<4 {
+                let pcm = try XCTUnwrap(decoder.decode(Data([0xf8, 0xff, 0xfe])))
+                XCTAssertEqual(pcm.format.sampleRate, 48_000)
+                XCTAssertEqual(pcm.format.channelCount, 2)
+                if packetIndex == 0 {
+                    XCTAssertGreaterThan(pcm.frameLength, 0)
+                    XCTAssertLessThanOrEqual(pcm.frameLength, 960)
+                } else {
+                    XCTAssertEqual(pcm.frameLength, 960)
+                }
+            }
+        }
+    }
+
+    func testUdpWireRoundTripAndValidation() {
+        let sessionId: UInt64 = 42
+        let payload = Data("hello-udp".utf8)
+        let encoded = UdpWire.encode(kind: .video, flags: 1, token: sessionId, payload: payload)
+        let decoded = UdpWire.decode(encoded)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.0, UdpWire.Header(kind: .video, flags: 1, token: sessionId))
+        XCTAssertEqual(decoded?.1, payload)
+
+        XCTAssertNil(UdpWire.decode(Data(repeating: 0, count: 9)))
+        var badVersion = encoded
+        badVersion[0] = (2 << 6) | UdpWire.Kind.video.rawValue
+        XCTAssertNil(UdpWire.decode(badVersion))
+
+        let stats = UdpWire.encodeLinkStats(received: 120, lost: 3, rttMs: 18)
+        XCTAssertEqual(stats.count, 10)
     }
 
     func testRejectsInsecureNonLoopbackAndAmbiguousURLs() {

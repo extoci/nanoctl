@@ -46,7 +46,7 @@ fn websocket_ice_ip_allowed(ip: std::net::IpAddr, dev_loopback: bool) -> bool {
     (ip.is_ipv4() && crate::tailnet::is_tailnet_ip(ip)) || (dev_loopback && ip.is_loopback())
 }
 
-fn classify_candidate_address(address: &str) -> &'static str {
+pub(crate) fn classify_candidate_address(address: &str) -> &'static str {
     if address.ends_with(".local") {
         return "mdns";
     }
@@ -409,7 +409,7 @@ enum InputAdmission {
 }
 
 #[cfg(any(feature = "media", test))]
-fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
+pub(crate) fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
     (bytes.len() == 2 && bytes[0] == 9).then(|| bytes[1] != 0)
 }
 
@@ -488,6 +488,7 @@ pub struct HostPeer {
 pub(crate) struct DataChannelVideo {
     pub channel: std::sync::Mutex<Option<Arc<RTCDataChannel>>>,
     pub idr_channel: std::sync::Mutex<Option<Arc<RTCDataChannel>>>,
+    pub udp_sink: Option<Arc<crate::udp_transport::UdpVideoSink>>,
     pub keyframe_requests: AtomicU64,
     pub needs_keyframe: AtomicBool,
     pub replay: Arc<std::sync::Mutex<VideoReplay>>,
@@ -1166,6 +1167,7 @@ impl HostPeer {
         let video_data_channel = Arc::new(DataChannelVideo {
             channel: std::sync::Mutex::new(None),
             idr_channel: std::sync::Mutex::new(None),
+            udp_sink: None,
             keyframe_requests: AtomicU64::new(0),
             needs_keyframe: AtomicBool::new(false),
             replay: video_replay(),
@@ -2217,6 +2219,66 @@ impl InputBlockedNotices {
         tokio::spawn(async move {
             let _ = channel.send_text(INPUT_BLOCKED_NOTICE.to_owned()).await;
         });
+    }
+}
+
+/// Input queues and OS workers shared by SCTP and direct UDP sessions.
+#[cfg(feature = "media")]
+#[derive(Clone)]
+pub(crate) struct SessionInput {
+    reliable: InputSender,
+    motion: InputSender,
+}
+
+#[cfg(feature = "media")]
+impl SessionInput {
+    pub(crate) fn start(
+        input: Arc<std::sync::Mutex<crate::input::InputController>>,
+        display: tokio::sync::watch::Sender<String>,
+        feedback: tokio::sync::watch::Receiver<String>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        revoked: Arc<AtomicBool>,
+    ) -> (Self, Vec<tokio::task::JoinHandle<()>>) {
+        let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion, motion_receiver) = motion_channel();
+        let tasks = vec![
+            spawn_input_worker(
+                InputReceiver::Reliable(receiver),
+                input.clone(),
+                crate::input::InputLane::Reliable,
+                Some(display),
+                Some(feedback),
+                shutdown.clone(),
+                revoked.clone(),
+                InputBlockedNotices::default(),
+            ),
+            spawn_input_worker(
+                InputReceiver::Motion(Box::new(motion_receiver)),
+                input,
+                crate::input::InputLane::PointerMotion,
+                None,
+                None,
+                shutdown,
+                revoked,
+                InputBlockedNotices::default(),
+            ),
+        ];
+        (
+            Self {
+                reliable: InputSender::Reliable(reliable),
+                motion: InputSender::Motion(Box::new(motion)),
+            },
+            tasks,
+        )
+    }
+
+    pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
+        let sender = if reliable {
+            &self.reliable
+        } else {
+            &self.motion
+        };
+        let _ = admit_input_message(sender, bytes).await;
     }
 }
 

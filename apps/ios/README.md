@@ -1,11 +1,15 @@
 # nanoctl for iPhone
 
-The native viewer connects directly to an existing nanoctl agent. Video arrives over
-unordered/reliable WebRTC data channels (`nanoctl.video.v1`, `nanoctl.video-idr.v1`)
-and is decoded by VideoToolbox into Metal. H.264, HEVC and AV1 can use this path
-when the device supports the codec. Persistent delivery loss or decoder failure
-switches video to the RTP track. HEVC requires a fresh H.264 connection because
-the bundled libwebrtc receiver does not support HEVC RTP. The app also handles
+The native viewer connects directly to an existing nanoctl agent. Video uses
+direct UDP when the host supports it, with WebRTC as a fallback. VideoToolbox
+decodes H.264, HEVC and AV1 into Metal when the device supports the codec.
+UDP packet loss uses packet repair and bitrate adaptation. It does not change
+the codec or transport. Bitrate can rise again when the link recovers.
+Repeated decoder faults get eight seconds for keyframe recovery with no decoded
+output before the viewer tries another supported codec over UDP. An unexplained
+video stall retries the same UDP codec once. A failed UDP connection, exhausted
+codec choices, or a repeated stall uses WebRTC H.264. The bundled libwebrtc
+receiver does not support HEVC RTP. The app also handles
 Opus audio + mute, clipboard sync, display selection, touch/pointer, keyboard and
 gamepad input, ping keepalive, a stats overlay, and automatic reconnect. See
 `docs/PROTOCOL.md` for the wire format and the `video-transport`/`link-stats`
