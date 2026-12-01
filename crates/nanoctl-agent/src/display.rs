@@ -403,11 +403,7 @@ impl Monitor {
             let (x, y, width, height, frequency) = if has_mode {
                 // SAFETY: `EnumDisplaySettingsW` populates the display position variant.
                 let pos = unsafe { dev_mode.Anonymous1.Anonymous2.dmPosition };
-                let freq = if dev_mode.dmDisplayFrequency > 0 {
-                    dev_mode.dmDisplayFrequency as f32
-                } else {
-                    60.0
-                };
+                let freq = crate::display::normalize_display_frequency(dev_mode.dmDisplayFrequency);
                 (
                     pos.x,
                     pos.y,
@@ -717,5 +713,24 @@ impl Monitor {
         &self,
     ) -> Result<(xcap::VideoRecorder, std::sync::mpsc::Receiver<xcap::Frame>)> {
         Ok(self.0.video_recorder()?)
+    }
+}
+
+/// Win32 `DEVMODEW.dmDisplayFrequency` reports `0` or `1` for "hardware default".
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn normalize_display_frequency(hz: u32) -> f32 {
+    if hz > 1 { hz as f32 } else { 60.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_display_frequency;
+
+    #[test]
+    fn windows_default_refresh_sentinels_fall_back_to_60hz() {
+        assert_eq!(normalize_display_frequency(0), 60.0);
+        assert_eq!(normalize_display_frequency(1), 60.0);
+        assert_eq!(normalize_display_frequency(60), 60.0);
+        assert_eq!(normalize_display_frequency(144), 144.0);
     }
 }
