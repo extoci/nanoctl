@@ -40,14 +40,17 @@ final class VTAV1CoreDecoder {
     /// Decoder or bitstream failure. The caller should resynchronize from a keyframe.
     var onFault: (() -> Void)?
 
-    private(set) var decoded = 0
-    private(set) var dropped = 0
-    private(set) var faults = 0
+    var decoded: Int { stateLock.withLock { decodedCount } }
+    var dropped: Int { stateLock.withLock { droppedCount } }
+    var faults: Int { stateLock.withLock { faultCount } }
 
     private var session: VTDecompressionSession?
     private var format: CMFormatDescription?
     private let stateLock = NSLock()
     private var callbackFaulted = false
+    private var decodedCount = 0
+    private var droppedCount = 0
+    private var faultCount = 0
     private var inflight = 0
     private var generation = 0
     private let maxInflight: Int?
@@ -68,19 +71,23 @@ final class VTAV1CoreDecoder {
         guard !data.isEmpty else { return false }
         if let discovered = AV1Bitstream.formatDescription(data),
            !(format.map({ CMFormatDescriptionEqual($0, otherFormatDescription: discovered) }) ?? false) {
-            invalidate()
-            format = discovered
+            if let session, VTDecompressionSessionCanAcceptFormatDescription(session, formatDescription: discovered) {
+                format = discovered
+            } else {
+                invalidate()
+                format = discovered
+            }
         }
         if session == nil {
             guard let format, createSession(format: format) else { return fault() }
         }
         if let maxInflight, inflightCount() > maxInflight, !isKey {
-            dropped += 1
+            stateLock.withLock { droppedCount += 1 }
             // A dropped delta breaks the reference chain just like packet loss.
             // Resynchronize instead of smearing every following frame.
             return fault()
         }
-        guard let session, let format else { return false }
+        guard session != nil, let format else { return false }
 
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
@@ -136,8 +143,32 @@ final class VTAV1CoreDecoder {
             )
         }
 
+        var status = submitDecode(sample: sample)
+        if status == kVTInvalidSessionErr && isKey {
+            let savedFormat = format
+            invalidate()
+            self.format = savedFormat
+            if createSession(format: savedFormat) {
+                status = submitDecode(sample: sample)
+            }
+        }
+        if status != noErr {
+            av1Log.error("AV1 decode submit status=\(status)")
+            return fault()
+        }
+        if takeCallbackFault() {
+            return fault()
+        }
+        return true
+    }
+
+    private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
         let decodeGeneration = generationValue()
         incrementInflight()
+        guard let session else {
+            decrementInflight(generation: decodeGeneration)
+            return kVTInvalidSessionErr
+        }
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sample,
@@ -146,21 +177,20 @@ final class VTAV1CoreDecoder {
         ) { [weak self] status, _, imageBuffer, presentation, _ in
             guard let self else { return }
             self.decrementInflight(generation: decodeGeneration)
+            guard self.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 av1Log.error("AV1 decode callback status=\(status)")
                 self.markCallbackFault()
                 return
             }
-            guard self.isCurrentGeneration(decodeGeneration), let imageBuffer else { return }
-            self.decoded += 1
+            guard let imageBuffer else { return }
+            self.stateLock.withLock { self.decodedCount += 1 }
             self.onFrame?(imageBuffer, presentation)
         }
         if status != noErr {
             decrementInflight(generation: decodeGeneration)
-            av1Log.error("AV1 decode submit status=\(status)")
-            return fault()
         }
-        return true
+        return status
     }
 
     func invalidate() {
@@ -174,7 +204,10 @@ final class VTAV1CoreDecoder {
     }
 
     private func fault() -> Bool {
-        faults += 1
+        stateLock.withLock {
+            callbackFaulted = false
+            faultCount += 1
+        }
         invalidate()
         onFault?()
         return false

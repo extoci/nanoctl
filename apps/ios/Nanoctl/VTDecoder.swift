@@ -82,23 +82,34 @@ final class VTDecoder {
             return
         }
         if session == nil {
-            guard ensureSession(parameters: parameters) else {
+            let merged = Self.mergeParameters(existing: self.parameters, incoming: parameters, codec: codec)
+            guard ensureSession(parameters: merged) else {
                 let head = au.prefix(12).map { String(format: "%02x", $0) }.joined()
-                log.error("no session: \(parameters.count) param sets, codec=\(self.codec.rawValue), head=\(head), isKey=\(isKey)")
+                log.error("no session: \(merged.count) param sets, codec=\(self.codec.rawValue), head=\(head), isKey=\(isKey)")
                 if isKey { fault() }
                 stateLock.withLock { droppedCount += 1 }
                 return
             }
-        } else if !parameters.isEmpty && sortedHex(parameters) != sortedHex(self.parameters) {
-            // Parameter sets changed (resize/encoder reset): rebuild on the spot.
-            // The comparison is order-independent because the encoder does not
-            // guarantee stable VPS/SPS/PPS ordering inside the access unit, and
-            // an order-only difference is not a format change — rebuilding the
-            // decode session every keyframe was a once-a-second visible hitch.
-            invalidate()
-            guard ensureSession(parameters: parameters) else {
-                fault()
-                return
+        } else if !parameters.isEmpty {
+            let merged = Self.mergeParameters(existing: self.parameters, incoming: parameters, codec: codec)
+            if sortedHex(merged) != sortedHex(self.parameters) {
+                // Parameter sets changed (resize/encoder reset/VUI update).
+                // Reuse the existing session in-place when VideoToolbox accepts
+                // the new format description; otherwise rebuild on the spot.
+                guard let newFormat = Self.format(codec: codec, sets: merged) else {
+                    fault()
+                    return
+                }
+                if let session, VTDecompressionSessionCanAcceptFormatDescription(session, formatDescription: newFormat) {
+                    self.format = newFormat
+                    self.parameters = merged
+                } else {
+                    invalidate()
+                    guard ensureSession(parameters: merged, prebuiltFormat: newFormat) else {
+                        fault()
+                        return
+                    }
+                }
             }
         }
         if inflightCount() > maxInflight && !isKey {
@@ -145,11 +156,30 @@ final class VTDecoder {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
 
+        var status = submitDecode(sample: sample)
+        if status == kVTInvalidSessionErr && isKey && !self.parameters.isEmpty {
+            // App foregrounding or mediaserverd reset invalidates the session.
+            // Rebuild immediately and retry this keyframe so we avoid waiting
+            // an extra RTT for another IDR.
+            let savedParameters = self.parameters
+            invalidate()
+            if ensureSession(parameters: savedParameters) {
+                status = submitDecode(sample: sample)
+            }
+        }
+        if status != noErr {
+            fault()
+        } else if takeCallbackFault() {
+            fault()
+        }
+    }
+
+    private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
         let decodeGeneration = generationValue()
         incrementInflight()
         guard let session else {
             decrementInflight(generation: decodeGeneration)
-            return
+            return kVTInvalidSessionErr
         }
         let status = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sample,
@@ -158,22 +188,23 @@ final class VTDecoder {
         ) { [weak self] status, _, buffer, _, _ in
             guard let self else { return }
             self.decrementInflight(generation: decodeGeneration)
+            // Ignore callbacks from invalidated sessions so their teardown
+            // errors cannot poison a freshly recreated session.
+            guard self.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 log.error("decode callback status=\(status)")
                 // Invalidating here would wait on this very callback.
                 self.markCallbackFault()
                 return
             }
-            guard self.isCurrentGeneration(decodeGeneration), let buffer else { return }
+            guard let buffer else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
             self.onFrame?(buffer)
         }
         if status != noErr {
             decrementInflight(generation: decodeGeneration)
-            fault()
-        } else if takeCallbackFault() {
-            fault()
         }
+        return status
     }
 
     func invalidate() {
@@ -231,11 +262,11 @@ final class VTDecoder {
         stateLock.withLock { self.generation == generation }
     }
 
-    private func ensureSession(parameters: [Data]) -> Bool {
+    private func ensureSession(parameters: [Data], prebuiltFormat: CMFormatDescription? = nil) -> Bool {
         // Reuse the stream's own parameter sets; fall back to the previous ones
         // when this access unit carried none.
         let sets = parameters.isEmpty ? self.parameters : parameters
-        guard !sets.isEmpty, let format = Self.format(codec: codec, sets: sets) else {
+        guard !sets.isEmpty, let format = prebuiltFormat ?? Self.format(codec: codec, sets: sets) else {
             return false
         }
         self.format = format
@@ -256,6 +287,20 @@ final class VTDecoder {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         self.session = session
         return true
+    }
+
+    /// Merges incoming parameter sets into `existing` by NAL unit type so a
+    /// partial update (e.g. a new PPS without resending SPS) preserves the
+    /// remaining active parameter sets.
+    static func mergeParameters(existing: [Data], incoming: [Data], codec: Codec) -> [Data] {
+        guard !incoming.isEmpty else { return existing }
+        var merged = existing
+        for nal in incoming {
+            let rank = parameterSetRank(nal, codec: codec)
+            merged.removeAll { parameterSetRank($0, codec: codec) == rank }
+            merged.append(nal)
+        }
+        return merged
     }
 
     private static func parameterSetRank(_ set: Data, codec: Codec) -> Int {
