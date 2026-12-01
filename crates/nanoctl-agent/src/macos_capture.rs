@@ -1,6 +1,6 @@
 //! ScreenCaptureKit display capture into the encoder's latest-frame slot.
 
-use super::{DirtyRect, LatestFrame, PixelFormat};
+use super::{DirtyRect, LatestFrame, NativeVideoFrame};
 use anyhow::{Context, Result, ensure};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -11,14 +11,12 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::CGRect;
-use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB};
-use objc2_core_media::{CMSampleBuffer, CMTime};
-use objc2_core_video::{
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetDataSize,
-    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-    kCVPixelFormatType_32BGRA,
+use objc2_core_graphics::{
+    CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB,
+    kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSValue,
 };
@@ -28,7 +26,6 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 use std::{
-    ptr::NonNull,
     sync::{Arc, Weak, atomic::Ordering, mpsc},
     time::Duration,
 };
@@ -38,10 +35,15 @@ const DISPLAY_LOOKUP_ATTEMPTS: usize = 2;
 const DISPLAY_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(50);
 const CAPTURE_QUEUE_DEPTH: isize = 8;
 
+struct ScreenOutputState {
+    latest: Weak<LatestFrame>,
+    content_dimensions: (u32, u32),
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[name = "NanoctlScreenCaptureOutput"]
-    #[ivars = Weak<LatestFrame>]
+    #[ivars = ScreenOutputState]
     struct ScreenOutput;
 
     unsafe impl NSObjectProtocol for ScreenOutput {}
@@ -49,16 +51,31 @@ define_class!(
     unsafe impl SCStreamOutput for ScreenOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn stream_did_output_sample_buffer(
-            &self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType,
+            &self,
+            _stream: &SCStream,
+            sample: &CMSampleBuffer,
+            kind: SCStreamOutputType,
         ) {
+            let callback_started = std::time::Instant::now();
             if kind == SCStreamOutputType::Screen
-                && let Some(latest) = self.ivars().upgrade()
+                && let Some(latest) = self.ivars().latest.upgrade()
                 && !latest.stopped.load(Ordering::Acquire)
-                && let Some((frame, dirty_rects)) = copy_frame(sample)
+                && let Some((frame, native, dirty_rects)) = native_frame(sample)
                 && !latest.stopped.load(Ordering::Acquire)
             {
                 let backend_changed = dirty_rects.as_ref().map(|rects| !rects.is_empty());
-                latest.replace_hint(frame, PixelFormat::Bgra, backend_changed, 0, dirty_rects);
+                latest.replace_native(
+                    frame,
+                    native,
+                    backend_changed,
+                    dirty_rects,
+                    Some(self.ivars().content_dimensions),
+                    callback_started,
+                );
+                latest.stats.capture_ns.fetch_add(
+                    callback_started.elapsed().as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -67,7 +84,7 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn stream_did_stop(&self, _stream: &SCStream, err: &NSError) {
             tracing::warn!(%err, "ScreenCaptureKit stream stopped");
-            if let Some(latest) = self.ivars().upgrade() {
+            if let Some(latest) = self.ivars().latest.upgrade() {
                 let _slot = latest.slot.lock();
                 latest.finished.store(true, Ordering::Release);
                 latest.ready.notify_one();
@@ -179,87 +196,77 @@ fn dirty_rects(sample: &CMSampleBuffer, width: u32, height: u32) -> Option<Vec<D
     Some(rects)
 }
 
-fn copy_frame(sample: &CMSampleBuffer) -> Option<(crate::display::Frame, Option<Vec<DirtyRect>>)> {
+fn native_frame(
+    sample: &CMSampleBuffer,
+) -> Option<(
+    crate::display::Frame,
+    NativeVideoFrame,
+    Option<Vec<DirtyRect>>,
+)> {
     if !matches!(
         frame_status(sample)?,
         SCFrameStatus::Complete | SCFrameStatus::Started
     ) {
         return None;
     }
-    // The callback owns the sample for this call. Read only while its buffer is locked.
-    unsafe {
-        let pixels = CMSampleBuffer::image_buffer(sample)?;
-        let access = CVPixelBufferLockFlags::ReadOnly;
-        if CVPixelBufferGetPixelFormatType(&pixels) != kCVPixelFormatType_32BGRA
-            || CVPixelBufferLockBaseAddress(&pixels, access) != 0
-        {
-            return None;
-        }
-        let frame = (|| {
-            let width = CVPixelBufferGetWidth(&pixels).try_into().ok()?;
-            let height = CVPixelBufferGetHeight(&pixels).try_into().ok()?;
-            let stride = CVPixelBufferGetBytesPerRow(&pixels);
-            let base = NonNull::new(CVPixelBufferGetBaseAddress(&pixels))?;
-            copy_bgra(
-                width,
-                height,
-                stride,
-                base.as_ptr().cast::<u8>(),
-                CVPixelBufferGetDataSize(&pixels),
-            )
-        })();
-        CVPixelBufferUnlockBaseAddress(&pixels, access);
-        frame.map(|frame| {
-            let dirty = dirty_rects(sample, frame.width, frame.height).unwrap_or_else(|| {
-                vec![DirtyRect {
-                    left: 0,
-                    top: 0,
-                    right: frame.width,
-                    bottom: frame.height,
-                }]
-            });
-            (frame, Some(dirty))
-        })
-    }
-}
-
-// SAFETY: The supplied size must describe a live allocation at base, with all
-// visible pixels initialized. Row padding does not need to be initialized.
-unsafe fn copy_bgra(
-    width: u32,
-    height: u32,
-    stride: usize,
-    base: *const u8,
-    size: usize,
-) -> Option<crate::display::Frame> {
-    let row_bytes = (width as usize).checked_mul(4)?;
-    let height_usize = height as usize;
-    if row_bytes == 0 || height_usize == 0 || stride < row_bytes {
-        return None;
-    }
-    let visible_end = stride
-        .checked_mul(height_usize - 1)?
-        .checked_add(row_bytes)?;
-    if visible_end > size || visible_end > isize::MAX as usize {
-        return None;
-    }
-    let mut raw = Vec::with_capacity(row_bytes * height_usize);
-    if row_bytes == stride {
-        raw.extend_from_slice(unsafe { std::slice::from_raw_parts(base, visible_end) });
-    } else {
-        for row in 0..height_usize {
-            raw.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(base.add(row * stride), row_bytes)
-            });
-        }
-    }
-    Some(crate::display::Frame::new(width, height, raw))
+    // Retaining the CVPixelBuffer transfers ownership of the completed IOSurface
+    // frame to the encoder pipeline. No pixel bytes are read in this callback.
+    let pixels = unsafe { CMSampleBuffer::image_buffer(sample)? };
+    let native = NativeVideoFrame::new(pixels)?;
+    let (width, height) = native.dimensions();
+    let dirty = dirty_rects(sample, width, height).unwrap_or_else(|| {
+        vec![DirtyRect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }]
+    });
+    Some((
+        crate::display::Frame::new(width, height, Vec::new()),
+        native,
+        Some(dirty),
+    ))
 }
 
 pub(super) struct ScreenRecorder {
     stream: Retained<SCStream>,
+    native_dimensions: (u32, u32),
+    output_dimensions: (u32, u32),
     _output: Retained<ScreenOutput>,
     _queue: DispatchRetained<DispatchQueue>,
+}
+
+fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfiguration> {
+    // SAFETY: the configuration is a freshly owned object, all values are valid, and
+    // framework constants used here are process-lifetime objects. ScreenCaptureKit
+    // configurations are mutable only until handed to the stream/update call.
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setWidth(width as usize);
+        config.setHeight(height as usize);
+        // ScreenCaptureKit performs color conversion and scaling while compositing
+        // into its output IOSurface. NV12 is VideoToolbox's native 4:2:0 input, so
+        // the agent never copies or converts these pixels on the CPU.
+        config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+        // Normalize wide-gamut displays (Display P3) to sRGB before the BT.709
+        // YCbCr conversion so encoded colors do not oversaturate.
+        if config.respondsToSelector(sel!(setColorSpaceName:)) {
+            let _: () = msg_send![&config, setColorSpaceName: kCGColorSpaceSRGB];
+        }
+        config.setPreservesAspectRatio(true);
+        if config.respondsToSelector(sel!(setCaptureResolution:)) {
+            config.setCaptureResolution(SCCaptureResolutionType::Best);
+        }
+        // Deliver at the display's refresh rate (ProMotion and high-refresh external
+        // displays); the encode pacer applies quality.max_fps.
+        config.setMinimumFrameInterval(CMTime::new(1, 240));
+        config.setQueueDepth(CAPTURE_QUEUE_DEPTH);
+        config.setShowsCursor(true);
+        config.setShowMouseClicks(true);
+        config
+    }
 }
 
 impl ScreenRecorder {
@@ -270,14 +277,27 @@ impl ScreenRecorder {
         })
     }
 
-    pub(super) fn start(display_id: u32, latest: &Arc<LatestFrame>) -> Result<Self> {
+    pub(super) fn start(
+        display_id: u32,
+        latest: &Arc<LatestFrame>,
+        target_dimensions: Option<(u32, u32)>,
+    ) -> Result<Self> {
         autoreleasepool(|_| {
             let display = find_display(display_id)?;
             let mode =
                 CGDisplayCopyDisplayMode(display_id).context("display mode is unavailable")?;
-            let width = CGDisplayMode::pixel_width(Some(&mode));
-            let height = CGDisplayMode::pixel_height(Some(&mode));
-            ensure!(width > 0 && height > 0, "invalid display dimensions");
+            let native_width = CGDisplayMode::pixel_width(Some(&mode)) as u32;
+            let native_height = CGDisplayMode::pixel_height(Some(&mode)) as u32;
+            ensure!(
+                native_width > 0 && native_height > 0,
+                "invalid display dimensions"
+            );
+            let output_dimensions = target_dimensions.map_or(
+                (native_width, native_height),
+                |(max_width, max_height)| {
+                    super::fit_dimensions(native_width, native_height, max_width, max_height)
+                },
+            );
 
             // All ObjC objects stay alive through these calls; the callback only
             // shares the thread-safe latest-frame slot with the capture worker.
@@ -287,26 +307,11 @@ impl ScreenRecorder {
                     &display.0,
                     &NSArray::new(),
                 );
-                let config = SCStreamConfiguration::new();
-                config.setWidth(width);
-                config.setHeight(height);
-                config.setPixelFormat(kCVPixelFormatType_32BGRA);
-                // Normalize wide-gamut displays (Display P3) to sRGB so the encoder
-                // receives consistent color coordinates without oversaturation.
-                if config.respondsToSelector(sel!(setColorSpaceName:)) {
-                    let _: () = msg_send![&config, setColorSpaceName: kCGColorSpaceSRGB];
-                }
-                config.setPreservesAspectRatio(true);
-                if config.respondsToSelector(sel!(setCaptureResolution:)) {
-                    config.setCaptureResolution(SCCaptureResolutionType::Best);
-                }
-                // Deliver at the display's refresh rate (ProMotion and high-refresh external
-                // displays); the encode pacer applies quality.max_fps.
-                config.setMinimumFrameInterval(CMTime::new(1, 240));
-                config.setQueueDepth(CAPTURE_QUEUE_DEPTH);
-                config.setShowsCursor(true);
-                config.setShowMouseClicks(true);
-                let this = ScreenOutput::alloc().set_ivars(Arc::downgrade(latest));
+                let config = stream_configuration(output_dimensions.0, output_dimensions.1);
+                let this = ScreenOutput::alloc().set_ivars(ScreenOutputState {
+                    latest: Arc::downgrade(latest),
+                    content_dimensions: (native_width, native_height),
+                });
                 let output: Retained<ScreenOutput> = msg_send![super(this), init];
                 let queue = DispatchQueue::new("nanoctl.capture.screen", DispatchQueueAttr::SERIAL);
                 let stream = SCStream::initWithFilter_configuration_delegate(
@@ -324,6 +329,8 @@ impl ScreenRecorder {
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 Self {
                     stream,
+                    native_dimensions: (native_width, native_height),
+                    output_dimensions,
                     _output: output,
                     _queue: queue,
                 }
@@ -351,6 +358,40 @@ impl ScreenRecorder {
             drop(slot);
             Ok(recorder)
         })
+    }
+
+    /// Reconfigures ScreenCaptureKit scaling when the encoder's dynamic size target
+    /// changes. Frames already in flight keep their old dimensions and use the CPU
+    /// fallback; subsequent frames resume the direct IOSurface encode path.
+    pub(super) fn set_output_dimensions(&mut self, width: u32, height: u32) -> Result<bool> {
+        if self.output_dimensions == (width, height) {
+            return Ok(false);
+        }
+        let config = stream_configuration(width, height);
+        // Resize reconfiguration is asynchronous. Do not stall the encode thread behind
+        // the capture compositor; transitional frames use the CPU fallback until the new
+        // IOSurface size arrives.
+        let done = RcBlock::new(move |error: *mut NSError| {
+            if !error.is_null() {
+                tracing::warn!(
+                    error = error_message(error),
+                    "ScreenCaptureKit resize update failed"
+                );
+            }
+        });
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&config, Some(&done));
+        }
+        self.output_dimensions = (width, height);
+        tracing::debug!(
+            width,
+            height,
+            native_width = self.native_dimensions.0,
+            native_height = self.native_dimensions.1,
+            "requested ScreenCaptureKit output dimensions"
+        );
+        Ok(true)
     }
 }
 
@@ -456,31 +497,7 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{CGRect, copy_bgra};
-
-    fn convert(
-        width: u32,
-        height: u32,
-        stride: usize,
-        pixels: &[u8],
-    ) -> Option<crate::display::Frame> {
-        unsafe { copy_bgra(width, height, stride, pixels.as_ptr(), pixels.len()) }
-    }
-
-    #[test]
-    fn copies_bgra_rows_without_padding_or_swizzling() {
-        let bgra = [1, 2, 3, 4, 0xaa, 5, 6, 7, 8, 0xbb];
-        assert_eq!(
-            convert(1, 2, 5, &bgra).unwrap().raw,
-            [1, 2, 3, 4, 5, 6, 7, 8]
-        );
-    }
-
-    #[test]
-    fn rejects_incomplete_pixel_buffers() {
-        assert!(convert(1, 2, 4, &[0; 7]).is_none());
-        assert!(convert(1, 2, 3, &[0; 8]).is_none());
-    }
+    use super::CGRect;
 
     #[test]
     fn clips_fractional_and_empty_dirty_rects() {
