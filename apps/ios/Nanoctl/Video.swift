@@ -37,12 +37,19 @@ final class PixelMailbox {
     }
 }
 
+enum VideoRenderPath: Equatable {
+    case none
+    case metalNV12
+    case coreImageFallback
+}
+
 final class VideoView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
     private let color = CGColorSpace(name: CGColorSpace.sRGB)!
     private let queue: MTLCommandQueue?
     private let context: CIContext?
+    private let nv12Renderer: MetalNV12Renderer?
     private let nextDrawable: (CAMetalLayer) -> CAMetalDrawable?
     private let wakeup = DispatchSource.makeUserDataAddSource(queue: .main)
     private var busy = false
@@ -56,6 +63,7 @@ final class VideoView: UIView {
     private var imageSize = CGSize.zero
     private var pixels: PixelMailbox?
     private(set) var lastPixel = -1
+    private(set) var renderPath: VideoRenderPath = .none
     #if DEBUG && targetEnvironment(simulator)
     weak var probe: LatencyProbe?
     weak var networkProbe: NetworkProbe?
@@ -67,6 +75,7 @@ final class VideoView: UIView {
         let device = MTLCreateSystemDefaultDevice()
         queue = device?.makeCommandQueue()
         context = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
+        nv12Renderer = device.flatMap { MetalNV12Renderer(device: $0) }
         self.nextDrawable = nextDrawable
         super.init(frame: .zero)
         metal.device = device
@@ -206,8 +215,7 @@ final class VideoView: UIView {
             }
             guard let command = queue?.makeCommandBuffer() else { return }
             let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
-            let black = CIImage(color: .black).cropped(to: destination)
-            var output = black
+            var directRendered = false
             #if DEBUG && targetEnvironment(simulator)
             var pixelSample: (FrameMarker, Int, Int)?
             #endif
@@ -216,22 +224,31 @@ final class VideoView: UIView {
                 recordNetworkFrame(command, width: CVPixelBufferGetWidth(buffer),
                                    height: CVPixelBufferGetHeight(buffer), transport: .udp)
                 #endif
-                let image = CIImage(cvPixelBuffer: buffer)
-                imageSize = image.extent.size
+                imageSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
                 let rect = fit(imageSize, in: destination)
-                let scale = rect.width / imageSize.width
-                output = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                    .transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY))
-                    .composited(over: black)
+                directRendered = nv12Renderer?.render(buffer: buffer, to: drawable.texture,
+                                                      commandBuffer: command, rect: rect) ?? false
+                renderPath = directRendered ? .metalNV12 : .coreImageFallback
+                if !directRendered {
+                    let black = CIImage(color: .black).cropped(to: destination)
+                    let image = CIImage(cvPixelBuffer: buffer)
+                    let scale = rect.width / imageSize.width
+                    let output = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                        .transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY))
+                        .composited(over: black)
+                    context.render(output, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
+                }
                 #if DEBUG && targetEnvironment(simulator)
                 if probe != nil, let marker = FrameMarker.read(buffer) {
                     pixelSample = (marker, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
                 }
                 #endif
+            } else {
+                let black = CIImage(color: .black).cropped(to: destination)
+                context.render(black, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
             }
             lastPixel = entry.number
             busy = true
-            context.render(output, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
             command.present(drawable)
             #if DEBUG && targetEnvironment(simulator)
             if let probe, let (marker, width, height) = pixelSample, let refresh {
