@@ -45,9 +45,12 @@ final class VideoView: UIView {
     private let context: CIContext?
     private let wakeup = DispatchSource.makeUserDataAddSource(queue: .main)
     private var busy = false
+    private(set) var inBackground = false
+    private var pendingDrawableRetry = false
+    private var observers: [NSObjectProtocol] = []
     private var imageSize = CGSize.zero
     private var pixels: PixelMailbox?
-    private var lastPixel = -1
+    private(set) var lastPixel = -1
     #if DEBUG && targetEnvironment(simulator)
     weak var probe: LatencyProbe?
     weak var networkProbe: NetworkProbe?
@@ -66,15 +69,40 @@ final class VideoView: UIView {
         metal.framebufferOnly = false
         metal.maximumDrawableCount = 2
         backgroundColor = .black
+        inBackground = UIApplication.shared.applicationState == .background
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.inBackground = true
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleForeground()
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleForeground()
+            },
+        ]
         wakeup.setEventHandler { [weak self] in self?.drawFrame() }
         wakeup.activate()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    deinit { wakeup.cancel() }
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        wakeup.cancel()
+    }
+
+    private func handleForeground() {
+        let wasBackground = inBackground
+        inBackground = false
+        if wasBackground {
+            wakeup.add(data: 1)
+        }
+    }
 
     func show(pixels source: PixelMailbox?) {
+        guard pixels !== source else { return }
         pixels?.setWakeup(nil)
         pixels = source
         lastPixel = -1
@@ -97,7 +125,9 @@ final class VideoView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
-        metal.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        let newSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        guard metal.drawableSize != newSize else { return }
+        metal.drawableSize = newSize
         lastPixel = -1
         wakeup.add(data: 1)
     }
@@ -149,10 +179,15 @@ final class VideoView: UIView {
         if probe?.vsyncBaseline == true && !fromRefresh { return }
         let startedAt = CACurrentMediaTime()
         #endif
-        guard !busy, window != nil, !bounds.isEmpty, let context else { return }
+        guard !busy, !inBackground, UIApplication.shared.applicationState != .background,
+              window != nil, !bounds.isEmpty, let context else { return }
         // Data-channel (VideoToolbox) path takes precedence over the RTP path.
         if let entry = pixels?.latest(after: lastPixel) {
-            guard let drawable = metal.nextDrawable(), let command = queue?.makeCommandBuffer() else { return }
+            guard let drawable = metal.nextDrawable() else {
+                scheduleDrawableRetry()
+                return
+            }
+            guard let command = queue?.makeCommandBuffer() else { return }
             let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
             let black = CIImage(color: .black).cropped(to: destination)
             var output = black
@@ -207,6 +242,17 @@ final class VideoView: UIView {
             }
             command.commit()
             return
+        }
+    }
+
+    private func scheduleDrawableRetry() {
+        guard !pendingDrawableRetry else { return }
+        pendingDrawableRetry = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.pendingDrawableRetry = false
+            guard !self.inBackground else { return }
+            self.wakeup.add(data: 1)
         }
     }
 }
