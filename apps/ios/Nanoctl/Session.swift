@@ -88,6 +88,7 @@ final class Session {
     private var timeout: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
+    private var linkStatsTask: Task<Void, Never>?
     private(set) var endpoint: HostEndpoint?
     /// The user wants a session (connecting, live or retrying).
     private(set) var wantsConnection = false
@@ -356,6 +357,8 @@ final class Session {
         timeout = nil
         statsTask?.cancel()
         statsTask = nil
+        linkStatsTask?.cancel()
+        linkStatsTask = nil
         old?.udp?.stop()
         old?.opusPlayer?.stop()
         old?.gamepadProbeTask?.cancel()
@@ -801,6 +804,18 @@ final class Session {
             current.sentDisplayQualityCap = true
             _ = setQuality(maxFps: displayMaxFps, maxBitrateKbps: nil)
         }
+        if linkStatsTask == nil {
+            // Moonlight reports loss every 50 ms and pings every 100 ms. Direct
+            // feedback at 100 ms lets the host's congestion controller react in
+            // the same control-loop timescale without making the UI churn.
+            linkStatsTask = Task { [weak self, weak current] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let self, let current, self.connection === current else { return }
+                    self.reportLinkStats(current)
+                }
+            }
+        }
         guard statsTask == nil else { return }
         if maxFps != nil || maxBitrateKbps != nil { _ = setQuality(maxFps: maxFps, maxBitrateKbps: maxBitrateKbps) }
         statsTask = nil
@@ -811,6 +826,15 @@ final class Session {
                 await self.collectStats(current)
             }
         }
+    }
+
+    private func reportLinkStats(_ current: Connection) {
+        guard connection === current, let receiver = current.dcVideo, let udp = current.udp else { return }
+        let (_, transit, frames, lost) = receiver.takeLinkStats()
+        udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
+        current.linkWindowReceived += frames
+        current.linkWindowLost += lost
+        current.linkTransitMs = transit
     }
 
     private func markMediaLive(_ current: Connection, decodedFrames: Int) {
@@ -827,8 +851,13 @@ final class Session {
         recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
-        let (loss, transit, frames, lost) = receiver.takeLinkStats()
-        udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
+        let frames = current.linkWindowReceived
+        let lost = current.linkWindowLost
+        let total = frames + lost
+        let loss = total > 0 ? Double(lost) / Double(total) : 0
+        let transit = current.linkTransitMs
+        current.linkWindowReceived = 0
+        current.linkWindowLost = 0
         let now = Date()
         var bitrateKbps: Int?
         var fps: Int?
@@ -901,6 +930,9 @@ private final class Connection {
     var lastVideoDecoded = 0
     var dcStatsAt: Date?
     var dcStatsBytes = 0
+    var linkWindowReceived = 0
+    var linkWindowLost = 0
+    var linkTransitMs = 0.0
     var videoSilentSeconds = 0
     var decoderStallSeconds = 0
     var lastProgress = Date()

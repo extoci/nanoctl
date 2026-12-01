@@ -202,7 +202,7 @@ final class UdpTransport {
     private func startPingLoop() {
         pingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped, self.connected else { return }
             let now = CFAbsoluteTimeGetCurrent()
