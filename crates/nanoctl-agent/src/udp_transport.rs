@@ -296,14 +296,63 @@ impl UdpVideoSink {
         self.socket.send_to(&datagram, peer).await?;
         Ok(true)
     }
+
+    pub async fn send_gamepad_feedback(&self, payload: &[u8]) -> std::io::Result<bool> {
+        if !self.is_connected() {
+            return Ok(false);
+        }
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(false);
+        };
+        let datagram = encode_packet(PacketKind::GamepadFeedback, 0, self.token, payload);
+        self.socket.send_to(&datagram, peer).await?;
+        Ok(true)
+    }
+}
+
+/// Desired UDP socket buffer sizes for bursty video keyframes and audio/input
+/// traffic. macOS defaults UDP SO_SNDBUF to 9 KiB and Windows to 64 KiB, which
+/// silently drops datagrams on large IDR frames before they reach the wire.
+const UDP_SEND_BUF_TIERS: [usize; 3] = [2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+const UDP_RECV_BUF_TIERS: [usize; 2] = [512 * 1024, 256 * 1024];
+/// DSCP CS4 (32 << 2 = 0x80): interactive multimedia / WMM AC_VI.
+const UDP_DSCP_CS4_TOS: u32 = 0x80;
+
+fn tune_udp_socket(socket: &socket2::Socket, bind_ip: IpAddr) {
+    for size in UDP_SEND_BUF_TIERS {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in UDP_RECV_BUF_TIERS {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    if bind_ip.is_ipv4() {
+        let _ = socket.set_tos_v4(UDP_DSCP_CS4_TOS);
+    }
 }
 
 /// Bind a UDP socket on the Tailscale IPv4 address (or loopback in dev mode).
 pub async fn bind_udp_socket(bind_ip: IpAddr) -> Result<UdpSocket> {
     let addr = SocketAddr::new(bind_ip, 0);
-    UdpSocket::bind(addr)
-        .await
-        .with_context(|| format!("cannot bind UDP socket on {addr}"))
+    let domain = if bind_ip.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .with_context(|| format!("cannot create UDP socket for {addr}"))?;
+    socket
+        .set_nonblocking(true)
+        .with_context(|| format!("cannot configure nonblocking UDP socket for {addr}"))?;
+    tune_udp_socket(&socket, bind_ip);
+    socket
+        .bind(&addr.into())
+        .with_context(|| format!("cannot bind UDP socket on {addr}"))?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket).with_context(|| format!("cannot register UDP socket on {addr}"))
 }
 
 pub fn select_bind_ip(tailnet_ips: &[IpAddr], loopback: bool) -> Result<IpAddr> {
@@ -524,6 +573,7 @@ impl UdpHostSession {
             let revoked = controls.revoked.clone();
             let mut stop = shutdown_rx.clone();
             let outgoing = outgoing.clone();
+            let feedback_sink = udp_sink.clone();
             tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 loop {
@@ -538,6 +588,9 @@ impl UdpHostSession {
                                 guard.take_gamepad_feedback()
                             };
                             for fb in feedbacks {
+                                if matches!(feedback_sink.send_gamepad_feedback(&fb).await, Ok(true)) {
+                                    continue;
+                                }
                                 use base64::Engine as _;
                                 let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(fb)});
                                 tokio::select! {
@@ -1186,6 +1239,57 @@ mod tests {
         assert_eq!(payload, &ts.to_le_bytes());
 
         session.close().await;
+    }
+
+    #[tokio::test]
+    async fn bind_udp_socket_enlarges_kernel_buffers() {
+        let socket = bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .expect("tuned UDP socket should bind");
+        let sock_ref = socket2::SockRef::from(&socket);
+        let send_size = sock_ref.send_buffer_size().unwrap();
+        let recv_size = sock_ref.recv_buffer_size().unwrap();
+        assert!(
+            send_size >= 64 * 1024,
+            "expected enlarged UDP send buffer, got {send_size}"
+        );
+        assert!(
+            recv_size >= 64 * 1024,
+            "expected enlarged UDP recv buffer, got {recv_size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_sink_routes_gamepad_feedback_over_udp_when_connected() {
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let token = 0xfeed_face_cafe_beef_u64;
+        let sink = UdpVideoSink::new(host, peer_addr, token);
+
+        // Before handshake completes, feedback falls back to control channel.
+        assert!(!sink.send_gamepad_feedback(&[1, 2, 3]).await.unwrap());
+
+        sink.mark_connected();
+        assert!(
+            sink.send_gamepad_feedback(&[0x10, 0x20, 0x30])
+                .await
+                .unwrap()
+        );
+
+        let mut buf = [0_u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("UDP gamepad feedback should arrive")
+            .unwrap();
+        let (hdr, body) = decode_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, PacketKind::GamepadFeedback);
+        assert_eq!(hdr.token, token);
+        assert_eq!(body, &[0x10, 0x20, 0x30]);
     }
 }
 
