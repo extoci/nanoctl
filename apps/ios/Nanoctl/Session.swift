@@ -110,6 +110,7 @@ final class Session {
     private(set) var codec: String?
     private(set) var audioOutputs: [AudioOutput] = []
     private(set) var selectedAudioOutput: String?
+    private(set) var selectedDisplayId: String?
     private(set) var statsLine = ""
     private var lastLoggedGaps = -1
     private var lastLoggedKf = -1
@@ -436,6 +437,7 @@ final class Session {
         codec = nil
         audioOutputs = []
         selectedAudioOutput = nil
+        selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
         gamepadSequence = 0
         statsLine = ""
@@ -786,6 +788,10 @@ final class Session {
         _ = send(data, pointer: action == "move", limitBacklog: action == "move", binary: true)
     }
 
+    static func defaultDisplayId(in displays: [DisplayInfo]) -> String? {
+        displays.first(where: { $0.primary == true })?.id ?? displays.first?.id
+    }
+
     @discardableResult
     func selectDisplay(_ displayId: String) -> Bool {
         let bytes = Array(displayId.utf8)
@@ -1005,6 +1011,7 @@ final class Session {
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
+            selectedDisplayId = Self.defaultDisplayId(in: host.displayList)
             if audioOutputs.isEmpty == false { _ = selectAudioOutput(nil) }
             guard host.udpTransport == true else {
                 throw ViewerError("Update the host to a version that supports native UDP streaming.")

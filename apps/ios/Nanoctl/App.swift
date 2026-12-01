@@ -26,6 +26,7 @@ final class ViewerModel {
     var selectedAudioOutput: String?
     var clipboard = false
     var displays: [DisplayInfo] = []
+    var selectedDisplayId: String?
     var toast: ToastMessage?
     var touchMode = TouchMode.trackpad
     var mouseMode = MouseMode.desktop
@@ -113,6 +114,7 @@ final class Desktop {
         assign(\.selectedAudioOutput, session.selectedAudioOutput)
         assign(\.clipboard, host?.capabilities.clipboard == true && session.inputReady)
         assign(\.displays, host?.displayList ?? [])
+        assign(\.selectedDisplayId, session.selectedDisplayId)
         assign(\.touchMode, stage.touchMode)
         assign(\.mouseMode, stage.mouseMode)
         assign(\.pointerSensitivity, stage.pointerSensitivity)

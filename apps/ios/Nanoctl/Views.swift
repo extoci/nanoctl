@@ -634,11 +634,21 @@ struct SessionView: View {
                 }
                 if model.displays.count > 1 {
                     Menu {
-                        ForEach(model.displays) { display in
-                            Button("\(display.name)  \(display.width)×\(display.height)") {
-                                desktop.session.selectDisplay(display.id)
+                        Picker("Display", selection: Binding(
+                            get: { model.selectedDisplayId ?? "" },
+                            set: { displayId in
+                                guard !displayId.isEmpty else { return }
+                                if !desktop.session.selectDisplay(displayId) {
+                                    desktop.show("Could not switch the host display")
+                                }
+                            }
+                        )) {
+                            ForEach(model.displays) { display in
+                                Text("\(display.name)  \(display.width)×\(display.height)")
+                                    .tag(display.id)
                             }
                         }
+                        .pickerStyle(.menu)
                     } label: {
                         Label("Display", systemImage: "rectangle.on.rectangle")
                     }

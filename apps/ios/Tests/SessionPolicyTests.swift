@@ -77,4 +77,13 @@ final class SessionPolicyTests: XCTestCase {
             60
         )
     }
+
+    @MainActor
+    func testDefaultDisplayIdPrefersPrimaryThenFirst() {
+        let secondary = DisplayInfo(id: "d2", name: "Side", width: 1920, height: 1080, scaleFactor: 1, primary: false)
+        let primary = DisplayInfo(id: "d1", name: "Main", width: 2560, height: 1440, scaleFactor: 2, primary: true)
+        XCTAssertEqual(Session.defaultDisplayId(in: [secondary, primary]), "d1")
+        XCTAssertEqual(Session.defaultDisplayId(in: [secondary]), "d2")
+        XCTAssertNil(Session.defaultDisplayId(in: []))
+    }
 }
