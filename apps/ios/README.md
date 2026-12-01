@@ -40,7 +40,9 @@ DualShock 4** on a Windows host with ViGEm; other supported profiles request an
 Xbox 360. This is not a native DualSense device on the host, and does not forward
 rumble, adaptive triggers, touchpad, or motion.
 
-Hardware keyboards forward real key down/up events, including key repeat, arrows,
+External mice and trackpads forward absolute pointer motion, left/right/middle
+buttons, and high-resolution horizontal and vertical scrolling. Hardware keyboards
+forward real key down/up events, including key repeat, arrows,
 function keys and modifiers. The Keyboard button opens the iOS keyboard for text;
 its accessory strip sends Escape, Tab, navigation keys and Delete, with latchable
 Shift/Ctrl/Alt/Win modifiers for shortcuts. Text and key input use the same compact
