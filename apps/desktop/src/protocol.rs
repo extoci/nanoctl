@@ -599,10 +599,28 @@ pub fn encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
     put_pos(&mut out, x, y);
     out
 }
+pub fn encode_pointer_relative(dx: i16, dy: i16) -> Option<Vec<u8>> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let x = dx.to_le_bytes();
+    let y = dy.to_le_bytes();
+    Some(vec![14, x[0], x[1], y[0], y[1]])
+}
 pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> {
-    let mut out = vec![3, if down { 0 } else { 0x80 } | button];
+    let mut out = vec![3, if down { 0 } else { 0x80 } | (button & 0x03)];
     put_pos(&mut out, x, y);
     out
+}
+pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
+    vec![
+        3,
+        if down { 0 } else { 0x80 } | 0x40 | (button & 0x03),
+        0,
+        0,
+        0,
+        0,
+    ]
 }
 fn put_pos(out: &mut Vec<u8>, x: f64, y: f64) {
     for v in [x, y] {
@@ -684,6 +702,19 @@ mod tests {
         assert_eq!(encode_release(), [7]);
         assert_eq!(encode_audio(true), [9, 1]);
         assert_eq!(&encode_pointer_move(0.5, 1.0), &[1, 0, 128, 255, 255]);
+        assert_eq!(encode_pointer_relative(0, 0), None);
+        assert_eq!(
+            encode_pointer_relative(12, -7),
+            Some(vec![14, 12, 0, 249, 255])
+        );
+        assert_eq!(
+            encode_pointer_button_relative(true, 0),
+            vec![3, 0x40, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            encode_pointer_button_relative(false, 2),
+            vec![3, 0xc2, 0, 0, 0, 0]
+        );
     }
 
     #[test]
