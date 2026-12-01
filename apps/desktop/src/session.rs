@@ -259,58 +259,6 @@ impl VideoRecovery {
     }
 }
 
-// Keep a small reorder window, then skip missing packets instead of adding
-// unbounded latency to audio. Comparisons also work across sequence wraparound.
-#[derive(Default)]
-struct AudioSequence {
-    expected: Option<u32>,
-    pending: HashMap<u32, (Instant, Vec<u8>)>,
-}
-
-impl AudioSequence {
-    const WINDOW: i32 = 8;
-    const WAIT: Duration = Duration::from_millis(20);
-
-    fn receive(&mut self, seq: u32, opus: &[u8], now: Instant) -> Vec<Vec<u8>> {
-        let expected = *self.expected.get_or_insert(seq);
-        if seq_distance(seq, expected) < 0 || self.pending.contains_key(&seq) {
-            return Vec::new();
-        }
-        if seq_distance(seq, expected) >= Self::WINDOW {
-            self.expected = Some(seq);
-            self.pending
-                .retain(|buffered, _| seq_distance(*buffered, seq) >= 0);
-        }
-        self.pending.insert(seq, (now, opus.to_vec()));
-        self.poll(now)
-    }
-
-    fn poll(&mut self, now: Instant) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        while let Some(expected) = self.expected {
-            if let Some((_, bytes)) = self.pending.remove(&expected) {
-                out.push(bytes);
-                self.expected = Some(expected.wrapping_add(1));
-                continue;
-            }
-            if self
-                .pending
-                .values()
-                .any(|(at, _)| now.saturating_duration_since(*at) >= Self::WAIT)
-            {
-                self.expected = self
-                    .pending
-                    .keys()
-                    .copied()
-                    .min_by_key(|seq| seq_distance(*seq, expected));
-                continue;
-            }
-            break;
-        }
-        out
-    }
-}
-
 // Abort on cancellation as well as normal teardown. Dropping a Tokio handle
 // alone detaches the task and would leave the controller outputs active.
 struct SessionTask(Option<tokio::task::JoinHandle<()>>);
@@ -648,7 +596,6 @@ async fn connect_once(
         })))
     };
 
-    let mut audio_sequence = AudioSequence::default();
     let mut recovery = VideoRecovery::new(Instant::now());
     let mut video = VideoReassembler::new(video_repair);
     let mut rtt = RttTracker::new(Instant::now());
@@ -706,11 +653,9 @@ async fn connect_once(
                         }
                     }
                     UdpPacketKind::Audio => {
-                        if let Some((seq, _ts, opus)) = decode_audio_payload(payload) {
-                            for packet in audio_sequence.receive(seq, opus, now) {
-                                if let Some(player) = &mut audio_player {
-                                    player.push_opus(&packet);
-                                }
+                        if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
+                            if let Some(player) = &mut audio_player {
+                                player.push_packet(seq, ts, opus, now);
                             }
                         }
                     }
@@ -758,6 +703,11 @@ async fn connect_once(
                 match cmd {
                     Ok(Command::Input(b)) => {
                         if let Some(&kind) = b.first() {
+                            if kind == 9 && b.len() >= 2 {
+                                if let Some(player) = &mut audio_player {
+                                    player.set_enabled(b[1] != 0);
+                                }
+                            }
                             if is_udp_input_kind(kind) {
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
@@ -814,10 +764,8 @@ async fn connect_once(
                     }
                     RecoveryAction::Continue => {}
                 }
-                for packet in audio_sequence.poll(now) {
-                    if let Some(player) = &mut audio_player {
-                        player.push_opus(&packet);
-                    }
+                if let Some(player) = &mut audio_player {
+                    player.poll(now);
                 }
                 let actions = video.poll(now);
                 for action in actions {
@@ -1625,44 +1573,6 @@ mod tests {
             requests += video.poll(t0 + Duration::from_millis(ms)).len();
         }
         assert_eq!(requests, 8);
-    }
-
-    #[test]
-    fn audio_reorders_small_gaps_and_rejects_duplicate_and_stale_packets() {
-        let t0 = Instant::now();
-        let mut audio = AudioSequence::default();
-        assert_eq!(audio.receive(10, b"a", t0), vec![b"a".to_vec()]);
-        assert!(audio.receive(12, b"c", t0).is_empty());
-        assert!(audio.receive(12, b"duplicate", t0).is_empty());
-        assert_eq!(
-            audio.receive(11, b"b", t0),
-            vec![b"b".to_vec(), b"c".to_vec()]
-        );
-        assert!(audio.receive(11, b"stale", t0).is_empty());
-        assert!(audio.receive(14, b"e", t0).is_empty());
-        assert!(audio.poll(t0 + Duration::from_millis(19)).is_empty());
-        assert_eq!(
-            audio.poll(t0 + Duration::from_millis(20)),
-            vec![b"e".to_vec()]
-        );
-        assert!(audio.receive(13, b"late", t0).is_empty());
-    }
-
-    #[test]
-    fn audio_wraps_sequence_and_bounds_memory_during_large_gaps() {
-        let t0 = Instant::now();
-        let mut audio = AudioSequence::default();
-        assert_eq!(audio.receive(u32::MAX, b"a", t0), vec![b"a".to_vec()]);
-        assert!(audio.receive(1, b"c", t0).is_empty());
-        assert_eq!(
-            audio.receive(0, b"b", t0),
-            vec![b"b".to_vec(), b"c".to_vec()]
-        );
-        for seq in 3..1_000 {
-            audio.receive(seq, b"x", t0);
-            assert!(audio.pending.len() < AudioSequence::WINDOW as usize);
-        }
-        assert!(audio.receive(1, b"stale", t0).is_empty());
     }
 
     #[tokio::test]
