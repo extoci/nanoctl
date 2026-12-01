@@ -1467,8 +1467,14 @@ mod tests {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(60);
+        let input_fps = std::env::var("NANOCTL_ZERO_COPY_BENCH_FPS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(60.0);
+        let frame_interval = std::time::Duration::from_secs_f64(1.0 / input_fps);
         let mut reports = Vec::new();
         for mode in ["cpu-bgra", "native-nv12"] {
+            let mut next_due = Instant::now();
             let path = prefix.with_extension(if mode == "cpu-bgra" { "bgra" } else { "nv12" });
             let frame_len = if mode == "cpu-bgra" {
                 width * height * 4
@@ -1492,6 +1498,13 @@ mod tests {
             for _ in 0..frame_count {
                 let mut data = vec![0_u8; frame_len];
                 input.read_exact(&mut data).unwrap();
+                // VideoToolbox rate control consumes the presentation clock. Pace
+                // submissions like capture instead of letting the faster path compress
+                // an unrealistically small bitrate window.
+                if let Some(remaining) = next_due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(remaining);
+                }
+                next_due += frame_interval;
                 let (wall_elapsed, cpu_elapsed, encoded) = if mode == "cpu-bgra" {
                     let image = crate::display::ImageBuffer::from_raw(
                         width as u32,
@@ -1528,6 +1541,7 @@ mod tests {
                 "width": width,
                 "height": height,
                 "frames": frame_count,
+                "input_fps": input_fps,
                 "wall_ms_per_frame": wall_ns as f64 / frame_count as f64 / 1e6,
                 "cpu_ms_per_frame": cpu_ns as f64 / frame_count as f64 / 1e6,
                 "encoded_bytes": encoded_bytes,

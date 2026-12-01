@@ -2052,7 +2052,11 @@ impl CaptureEncoder {
                 constant_mb_map(
                     // Keep sparse CPU uploads in one coordinate space. Capture-side
                     // scaling uses a conservative full upload instead.
-                    if capture_was_scaled { None } else { dirty_rects },
+                    if capture_was_scaled {
+                        None
+                    } else {
+                        dirty_rects
+                    },
                     source_width,
                     source_height,
                     target_width,
