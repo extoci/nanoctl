@@ -387,16 +387,44 @@ struct SessionView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     ConnectProgressView(progress: model.connectProgress)
-                    Button {
-                        NanoHaptics.selection()
-                        desktop.session.stop()
-                    } label: {
-                        Text("Cancel")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(minWidth: 118)
+                    HStack(spacing: 10) {
+                        Button {
+                            NanoHaptics.selection()
+                            desktop.session.stop()
+                        } label: {
+                            Text("Cancel")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(minWidth: model.connectProgress.failure == nil ? 118 : 96)
+                        }
+                        .glassButton()
+                        .controlSize(.large)
+
+                        if model.connectProgress.failure != nil {
+                            Button {
+                                NanoHaptics.impact(.medium)
+                                desktop.session.restart()
+                            } label: {
+                                Text("Retry now")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(minWidth: 108)
+                            }
+                            .glassButton(prominent: true)
+                            .controlSize(.large)
+                            .tint(NanoTheme.accent)
+                        }
                     }
-                    .glassButton()
-                    .controlSize(.large)
+                    if model.connectProgress.failure != nil {
+                        Button {
+                            NanoHaptics.selection()
+                            showDebugLogs = true
+                        } label: {
+                            Label("Logs", systemImage: "doc.text")
+                                .font(.caption.weight(.medium))
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(NanoPressButtonStyle(scale: 0.94))
+                        .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(24)
                 .frame(maxWidth: 342)
