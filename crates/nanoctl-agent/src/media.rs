@@ -4033,9 +4033,6 @@ fn spawn_video_inner(
                 Ok(())
             })()
         });
-        let mut stop_rx = stop_rx;
-        let mut previous_written = None;
-        let extensions = [video_playout_delay(quality.latency_mode)];
         let mut stats_tick = tokio::time::interval(Duration::from_secs(
             if crate::diagnostics::dangerously_enabled()
                 || tracing::enabled!(
@@ -4048,9 +4045,6 @@ fn spawn_video_inner(
             },
         ));
         stats_tick.tick().await;
-        let mut delivery_interrupted_since: Option<Instant> = None;
-        let mut delivery_error_count = 0_u64;
-        let mut recovery_keyframe_requested = false;
         let mut seq = 0_u32;
         let mut stop_rx = stop_rx;
         let mut connection_state = connection_state;
@@ -4061,6 +4055,7 @@ fn spawn_video_inner(
         let mut write_result = Ok(());
         loop {
             tokio::select! {
+                _ = stats_tick.tick() => writer_stats.log(),
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() { break; }
                 }

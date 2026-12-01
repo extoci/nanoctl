@@ -1,50 +1,46 @@
 # Architecture
 
-[ADR 0004](adr/0004-tailnet-native.md) is the design authority for nanoctl 3.
-
-```text
-Tailnet browser ── HTTPS + WebSocket ── Rust agent :7337
-       └──────── WebRTC video / input ──────┘
-                                      └── tailscale status / whois / cert
-```
-
-There is no nanoctl control plane, hosted signaling, enrollment, credential store,
-Convex, Shoo, Vercel, STUN or TURN dependency. Tailscale itself handles network identity,
-WireGuard transport, NAT traversal and, when needed, DERP relay.
+A native client connects to the host API over tailnet HTTPS and WebSocket on
+port 7337. The authenticated WebSocket creates a UDP session and returns its
+address, port, codec, and session token. Media and frequent input reports use
+UDP inside Tailscale. Reliable controls use the WebSocket.
 
 ## Host
 
-- `tailnet.rs` wraps CLI discovery, status and briefly cached peer whois behind a
-  testable `Tailnet` trait. The CLI is found on PATH, in the macOS app, in Windows
-  Program Files, or through `tailnet.tailscale_cli`.
-- `server.rs` binds only the node's tailnet addresses and discovers them periodically
-  while Tailscale is unavailable. Loopback is off by default; there is no wildcard listener.
-- `tls.rs` obtains the MagicDNS certificate with `tailscale cert`, stores it privately,
-  checks daily and renews within 14 days of expiry. Native HTTPS is the default;
-  issuance failure without a valid certificate produces a warned HTTP fallback.
-- `service.rs` owns shutdown and the ready marker. One WebSocket owns one session;
-  replacement or socket closure tears down and joins media/input work.
-- `rtc.rs` retains v2 epochs, ICE generations, input lanes and bounded recovery.
-  ICE has no servers and only gathers tailnet host candidates.
-- The media pipeline captures the interactive desktop, bounds its newest-frame queue,
-  encodes the negotiated codec (AV1, HEVC or H.264) and sends RTP. Input requires config, platform capability and viewer permission.
+- `server.rs` checks Tailscale identity, Host, and Origin, enforces one active
+  viewer, and supervises session replacement and teardown.
+- `udp_transport.rs` owns the UDP socket, session token, receiver feedback,
+  bounded video repair cache, paced retransmission, and reliable controls.
+- `session_input.rs` owns the reliable input queue, pointer coalescing, queued
+  gamepad transitions, independent motion lanes, and OS input workers.
+- `media.rs` owns capture, hardware/software encoding, the bounded encoded-frame
+  slot, reference-chain recovery, rate adaptation, and UDP video delivery.
+- `audio.rs` captures host output and sends sequenced Opus packets over UDP.
+- `adaptive.rs` adjusts bitrate, frame rate, and resolution from fresh receiver
+  evidence and measured egress, including retransmissions. Clean feedback lets
+  the stream recover toward the configured ceiling.
 
-## Viewer
+The host does not embed a web app or create WebRTC peers. Input remains gated
+by host configuration, platform capability, and the authenticated viewer's
+control permission. Teardown releases held input and disconnects virtual pads.
 
-`apps/viewer` is a static React SPA built with Bun into hashed assets in `dist`.
-The agent's `build.rs` embeds them; no separate web server or remote runtime assets
-are needed. `GET /v1/info` supplies host name, displays, capabilities and the viewer's
-tailnet identity. `/v1/connect` carries direct WebSocket signaling.
+## iPhone
 
-The moved session engine owns peer lifecycle, reliable control, lossy pointer traffic,
-epochs and generations. Socket loss triggers bounded reconnect with a new session;
-`replaced` requires an explicit Reconnect. Stats use inbound RTP byte/frame deltas,
-show unknown rates before a baseline, and retain fractional rates on static desktops.
+`Session.swift` owns the authenticated WebSocket, direct UDP session, reliable
+controls, and reconnect state. `UdpTransport.swift` handles datagrams and RTT.
+The video receiver reassembles access units and requests missing fragments.
+VideoToolbox decodes frames into a latest-frame mailbox; `Video.swift` renders
+them with Metal. Opus audio has its own bounded reorder and playout path.
 
-## Trust boundaries
+Packet loss keeps the selected codec and transport. Decoder faults request
+replacement keyframes and get a recovery window before another supported UDP
+codec is tried. An unexplained stall retries the same codec once. Healthy
+output restores that retry allowance. A failed transport reconnects over UDP;
+exhausted video recovery reports an error instead of changing to RTP.
 
-Tailnet reachability is necessary but not sufficient: the agent also requires
-owner/allow-list/capability authorization. Tagged callers require an allowed tag.
-Host validation rejects DNS rebinding and WebSocket Origin must match the listener.
-Only single-user machines fronted by `tailscale serve` should opt into loopback header
-trust; local OS users can forge that identity. See [security](SECURITY.md).
+## Shared protocol
+
+`packages/protocol` retains native host discovery, UDP bootstrap message
+validation, input types, and extended-gamepad golden vectors used by the Rust
+and Swift tests. The browser app, SDP/ICE signaling, and WebRTC dependencies
+have been removed.

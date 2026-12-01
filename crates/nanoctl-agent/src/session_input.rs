@@ -354,3 +354,231 @@ fn spawn_input_worker(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn parses_audio_enabled_control() {
+        assert_eq!(parse_audio_enabled(&[9, 0]), Some(false));
+        assert_eq!(parse_audio_enabled(&[9, 1]), Some(true));
+        assert_eq!(
+            parse_audio_enabled(br#"{"type":"audio","enabled":true}"#),
+            None
+        );
+        assert_eq!(parse_audio_enabled(&[9]), None);
+    }
+    #[tokio::test]
+    async fn bounds_control_queue_memory_and_work() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let sender = InputSender::Reliable(sender);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES])).await,
+            InputAdmission::Accepted
+        );
+        let pending = admit_input_message(&sender, Bytes::from_static(&[1]));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap().len(),
+            MAX_CONTROL_MESSAGE_BYTES
+        );
+        assert_eq!(pending.await, InputAdmission::Accepted);
+        assert_eq!(receiver.recv().await.unwrap(), vec![1]);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES + 1])).await,
+            InputAdmission::Oversized
+        );
+        drop(receiver);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from_static(&[0])).await,
+            InputAdmission::Closed
+        );
+    }
+    #[tokio::test]
+    async fn reliable_key_and_text_bursts_arrive_in_order_without_pacing() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let sender = InputSender::Reliable(sender);
+        let mut receiver = InputReceiver::Reliable(receiver);
+        let events: Vec<_> = (0..3000).map(|index| {
+            let event = match index % 3 {
+                0 => serde_json::json!({"type":"key", "action":"down", "code":"KeyA", "key":"a", "repeat":false, "sequence":index}),
+                1 => serde_json::json!({"type":"key", "action":"up", "code":"KeyA", "key":"a", "repeat":false, "sequence":index}),
+                _ => serde_json::json!({"type":"text", "text":format!("commit-{index}-日本語"), "sequence":index}),
+            };
+            serde_json::to_vec(&event).unwrap()
+        }).collect();
+        for event in &events[..1000] {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from(event.clone())).await,
+                InputAdmission::Accepted
+            );
+        }
+        let expected = events.clone();
+        let producer = tokio::spawn(async move {
+            for event in &events[1000..] {
+                assert_eq!(
+                    admit_input_message(&sender, Bytes::from(event.clone())).await,
+                    InputAdmission::Accepted
+                );
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for event in expected {
+                assert_eq!(receiver.recv().await.unwrap(), event);
+            }
+            producer.await.unwrap();
+            assert!(receiver.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn saturated_gamepad_queue_delivers_the_final_release() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for _ in 0..GAMEPAD_QUEUE_CAPACITY {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from_static(&[12, 1])).await,
+                InputAdmission::Accepted
+            );
+        }
+        let (admission, reports) = tokio::join!(
+            admit_input_message(&sender, Bytes::from_static(&[12, 0])),
+            async {
+                let mut reports = Vec::new();
+                for _ in 0..=GAMEPAD_QUEUE_CAPACITY {
+                    reports.push(receiver.recv().await.unwrap());
+                }
+                reports
+            }
+        );
+        assert_eq!(admission, InputAdmission::Accepted);
+        assert_eq!(reports.last().unwrap().as_ref(), &[12, 0]);
+    }
+    #[tokio::test]
+    async fn pointer_motion_is_coalesced_to_the_latest_event() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for index in 0_u32..500 {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::from(index.to_be_bytes().to_vec())).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(
+            receiver.recv().await.unwrap().as_ref(),
+            499_u32.to_be_bytes()
+        );
+    }
+    #[tokio::test]
+    async fn extended_gamepad_motion_coalesces_per_controller_slot() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch = |slot: u8, x: u8| Bytes::from(vec![16, slot, 0, 1, x, 0, 0, 0]);
+        for message in [touch(0, 1), touch(1, 2), touch(0, 3)] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = [
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [vec![16, 0, 0, 1, 3, 0, 0, 0], vec![16, 1, 0, 1, 2, 0, 0, 0]]
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn gamepad_snapshots_and_pointer_motion_coalesce_in_separate_slots() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let pointer = |x: u32| {
+            let x = x.min(65535) as u16;
+            vec![1, x as u8, (x >> 8) as u8, 0, 0]
+        };
+        let gamepad = |x: u32| {
+            let x = x.min(32767) as u16;
+            vec![
+                2,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                x as u8,
+                (x >> 8) as u8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        };
+        // Each viewer frame sends its pointer move just before the frame's gamepad poll.
+        for frame in 1_u32..=GAMEPAD_QUEUE_CAPACITY as u32 {
+            for message in [pointer(frame), gamepad(frame)] {
+                assert_eq!(
+                    admit_input_message(&sender, Bytes::from(message)).await,
+                    InputAdmission::Accepted
+                );
+            }
+        }
+        let mut delivered = vec![
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [pointer(GAMEPAD_QUEUE_CAPACITY as u32), gamepad(1)]
+        );
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(2));
+        assert_eq!(receiver.recv().await.unwrap().to_vec(), gamepad(3));
+    }
+    #[tokio::test]
+    async fn extended_touch_and_motion_use_independent_coalescing_lanes() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let touch0 = Bytes::from_static(&[16, 0, 0, 1, 0, 2, 0]);
+        let touch1 = Bytes::from_static(&[16, 0, 1, 3, 0, 4, 0]);
+        let gyro = Bytes::from_static(&[17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let accel = Bytes::from_static(&[17, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for message in [touch0.clone(), touch1.clone(), gyro.clone(), accel.clone()] {
+            assert_eq!(
+                admit_input_message(&sender, message).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = Vec::new();
+        for _ in 0..4 {
+            delivered.push(receiver.recv().await.unwrap());
+        }
+        delivered.sort();
+        let mut expected = vec![touch0, touch1, gyro, accel];
+        expected.sort();
+        assert_eq!(delivered, expected);
+    }
+}

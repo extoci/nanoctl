@@ -525,7 +525,7 @@ final class Session {
         guard let text = UIPasteboard.general.string, !text.isEmpty,
               connection?.host?.canControl == true,
               connection?.host?.capabilities.clipboard == true,
-              connection?.udpConnected == true || connection?.clipboard?.readyState == .open else { return false }
+              connection?.udpConnected == true else { return false }
         return sendClipboardText(text)
     }
 
@@ -616,7 +616,7 @@ final class Session {
         default:
             // A service restart or host-side media/transport failure is not a
             // user intent to give up. Treat the server-sent terminal message as
-            // a recoverable drop and use the same bounded backoff as ICE loss.
+            // a recoverable drop and use the same bounded backoff as network loss.
             let text = reason == "shutdown" ? "Host shut down." : "Host ended the session\(reason.map { " (\($0))" } ?? "")."
             fail(text, current)
         }

@@ -3,14 +3,13 @@
 ## Trust and threats
 
 nanoctl 3 has no hosted nanoctl control plane, enrollment endpoint, device secret or
-hosted signaling database. A host serves its own viewer and signaling only on Tailscale
-addresses. Tailscale's identity/network infrastructure and the host OS remain trusted.
-WebRTC DTLS-SRTP/SCTP runs inside WireGuard. Native direct UDP uses WireGuard
+hosted signaling database. A host exposes its native-client API only on Tailscale addresses. Tailscale's identity/network infrastructure and the host OS remain trusted.
+Direct UDP uses WireGuard
 for encryption and a session token issued over the authenticated WebSocket.
-A DERP relay does not decrypt either media path.
+A DERP relay does not decrypt media.
 
 Threats include unauthorized tailnet users, malicious browser origins, DNS rebinding,
-untrusted local users, compromised clients/hosts, and stale signals after replacement.
+untrusted local users, compromised clients/hosts, and stale packets after session replacement.
 A permitted control session has the interactive user's desktop privileges. nanoctl
 does not isolate applications or protect an already compromised endpoint.
 
@@ -45,11 +44,10 @@ your tailnet policy (replace the destination with the host's Tailscale IP):
 }
 ```
 
-Use `{"control":false}` for view-only. TCP carries the viewer and signaling; UDP
-allows dynamic WebRTC and native media ports. Add allowed source tags to the host config when
+Use `{"control":false}` for view-only. TCP carries authenticated native-client controls; UDP allows dynamic native media ports. Add allowed source tags to the host config when
 using tagged controller nodes. Capabilities come from whois, not browser headers.
 
-## HTTPS and browser boundary
+## HTTPS and WebSocket boundary
 
 Enable HTTPS certificates in the Tailscale admin console. Default `tls="auto"` uses
 `tailscale cert`, owner-only certificate/key storage, daily renewal checks and renewal
@@ -59,8 +57,8 @@ tailnet but does not provide a normal browser secure context.
 
 Host must identify this node (tailnet IP, MagicDNS FQDN or host name). WebSocket
 Origin must match that Host and actual HTTP/HTTPS listener scheme. The viewer uses
-only same-origin assets/connections, a restrictive CSP without unsafe-eval or remote
-script origins, no-store API responses, nosniff and anti-framing headers.
+the authenticated native API. The host retains no-store API responses, nosniff,
+anti-framing headers, and strict Host/Origin checks.
 
 ## Loopback is not an identity boundary
 
@@ -70,7 +68,7 @@ checks do not stop a malicious local process. Opt-in serve traffic accepts HTTP 
 HTTPS Origin for the same Host without trusting X-Forwarded-Proto.
 
 `NANOCTL_DEV_LOOPBACK_USER` is an explicitly insecure test-only bypass, including
-loopback ICE. Never set it for production.
+loopback UDP. Never set it for production.
 
 Installers preserve legacy config but ignore removed keys; deletion of old platform
 keyring credentials is best-effort, not remote revocation. Keep OS and Tailscale

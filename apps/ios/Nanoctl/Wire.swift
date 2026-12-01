@@ -41,35 +41,6 @@ struct HostEndpoint {
         host == "localhost" || host == "::1" || host.hasPrefix("127.")
     }
 
-    /// Tailscale nodes always own a CGNAT IPv4 address. Their ULA IPv6
-    /// address is often present in tailnet metadata even when Windows IPv6
-    /// binding/routing is broken, and ICE family priority can then nominate a
-    /// one-way IPv6 pair: the host receives checks and reports ICE connected
-    /// while its responses never return to the viewer. For tailnet media only
-    /// the IPv4 candidate family is therefore eligible.
-    static func isTailnetIPv4Candidate(_ sdp: String) -> Bool {
-        let fields = sdp.split(whereSeparator: \.isWhitespace)
-        guard fields.count > 5 else { return false }
-        let octets = fields[4].split(separator: ".").compactMap { Int($0) }
-        return octets.count == 4 && octets.allSatisfy((0...255).contains) &&
-            octets[0] == 100 && (64...127).contains(octets[1])
-    }
-
-    static func candidateAddressClass(_ sdp: String) -> String {
-        let fields = sdp.split(whereSeparator: \.isWhitespace)
-        guard fields.count > 5 else { return "unknown" }
-        let address = String(fields[4]).lowercased()
-        if address.hasSuffix(".local") { return "mdns" }
-        if isTailnetIPv4Candidate(sdp) { return "tailnet-v4" }
-        if address == "127.0.0.1" || address == "::1" || address.hasPrefix("127.") {
-            return "loopback"
-        }
-        if address.hasPrefix("fd7a:115c:a1e0:") { return "tailnet-v6" }
-        if address.contains(":") { return "v6" }
-        if address.split(separator: ".").count == 4 { return "v4" }
-        return "unknown"
-    }
-
     init(_ address: String, allowSimulatorLoopback: Bool = false) throws {
         let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var parts = URLComponents(string: text.contains("://") ? text : "https://\(text)"),

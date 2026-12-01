@@ -64,62 +64,7 @@ export function parseClipboardMessage(data: unknown): ClipboardMessage | null {
 }
 /** The wire contract shared by the tailnet viewer and native agent. */
 export const PROTOCOL_VERSION = 2 as const;
-export const MIN_SUPPORTED_PROTOCOL_VERSION = 1 as const;
-
-export type SupportedProtocolVersion = 1 | typeof PROTOCOL_VERSION;
-
-export type SessionRole = "controller" | "host";
-
-/** A monotonic ICE generation, independent of the signal sequence. */
-export type IceGeneration = number;
-
-/** Identifies one controller peer, independently of its ICE restart generation. */
-export type ControllerEpoch = string;
-
-/** Identifies one native host peer incarnation. */
-export type HostEpoch = string;
-
-export type SignalEnvelope = {
-  readonly version: typeof PROTOCOL_VERSION;
-  readonly sessionId: string;
-  readonly controllerEpoch: ControllerEpoch;
-  readonly hostEpoch: HostEpoch;
-  readonly generation: IceGeneration;
-  readonly sequence: number;
-  readonly sender: SessionRole;
-  readonly sentAt: number;
-  readonly payload: SignalPayload;
-};
-
-/** The decoded shape accepted from a v1 peer or a v2 peer. */
-export type WireSignalEnvelope = Omit<
-  SignalEnvelope,
-  "version" | "controllerEpoch" | "hostEpoch" | "generation"
-> & {
-  readonly version: SupportedProtocolVersion;
-  /** Protocol 1 peers do not know about controller epochs. */
-  readonly controllerEpoch?: ControllerEpoch;
-  /** Protocol 1 peers do not know about host peer incarnations. */
-  readonly hostEpoch?: HostEpoch;
-  readonly generation?: IceGeneration;
-};
-
-export type SignalPayload =
-  | { readonly type: "offer"; readonly sdp: string }
-  | { readonly type: "answer"; readonly sdp: string }
-  | {
-      readonly type: "ice-candidate";
-      readonly candidate: string;
-      readonly sdpMid: string | null;
-      readonly sdpMLineIndex: number | null;
-      /** ICE ufrag lets a peer reject a candidate from an older restart. */
-      readonly usernameFragment?: string | null;
-    }
-  | {
-      readonly type: "ice-complete";
-      readonly sdpMid?: string | null;
-    }
-  | { readonly type: "end"; readonly reason: string };
+export type SupportedProtocolVersion = typeof PROTOCOL_VERSION;
 
 export type GamepadReport = readonly [
   slot: number,
@@ -176,13 +121,13 @@ export type ControlMessage =
   | { readonly type: "ping"; readonly nonce: number; readonly sentAt: number }
   | { readonly type: "pong"; readonly nonce: number; readonly sentAt: number }
   | {
-      /** Viewer-measured data-channel loss fraction; the host adapts bitrate and fps to it. */
+      /** Viewer-measured video loss fraction; the host adapts bitrate and fps to it. */
       readonly type: "link-stats";
       readonly loss: number;
       /** Unrecovered/received frame counts behind `loss`, for feedback confidence. */
       readonly lost?: number;
       readonly received?: number;
-      /** Latest ICE candidate-pair RTT in milliseconds, when already known. */
+      /** Latest UDP round-trip time in milliseconds, when already known. */
       readonly rttMs?: number;
     };
 
@@ -199,7 +144,7 @@ export type DeviceCapabilities = {
   readonly audioOutputs?: readonly AudioOutput[];
   /** Whether the agent can accept remote input in this capability state. */
   readonly remoteInput?: boolean;
-  /** Compact binary pointer-motion/gamepad messages on the normal input channels. */
+  /** Compact binary pointer-motion/gamepad messages on the native input lanes. */
   readonly binaryInput?: boolean;
   readonly gamepad?: boolean;
   readonly gamepadExtended?: boolean;
@@ -237,26 +182,7 @@ export type AudioOutputState = {
   readonly selectedId: string | null;
 };
 
-export type VideoCodec = "h264" | "hevc" | "vp9" | "av1";
-
-export type BenchModeSource = {
-  readonly id: string;
-  readonly label: string;
-  readonly kind: string;
-  readonly bucket: string;
-};
-
-export type BenchModeInfo = {
-  readonly enabled: boolean;
-  readonly running: boolean;
-  readonly source: string;
-  readonly width: number;
-  readonly height: number;
-  readonly fps: number;
-  readonly outDir?: string;
-  readonly corpusDir?: string | null;
-  readonly sources: readonly BenchModeSource[];
-};
+export type VideoCodec = "h264" | "hevc" | "av1";
 
 export type HostInfo = {
   readonly hostName: string;
@@ -265,7 +191,7 @@ export type HostInfo = {
   readonly displays: readonly DisplayInfo[];
   readonly remoteInput: boolean;
   readonly capabilities: DeviceCapabilities & { readonly encoderBackends?: readonly string[] };
-  readonly benchMode?: BenchModeInfo;
+  readonly udpTransport?: boolean;
   readonly dangerouslyLogEverything?: boolean;
   readonly viewer: {
     readonly identity: {
@@ -277,17 +203,30 @@ export type HostInfo = {
   };
 };
 
-type AgentCommonMessage =
-  | { readonly type: "signal"; readonly envelope: SignalEnvelope }
-  | { readonly type: "end"; readonly reason: string };
+export type UdpReadyMessage = {
+  readonly type: "udp-ready";
+  readonly port: number;
+  readonly address: string;
+  readonly token: string;
+  readonly codec: VideoCodec;
+  readonly audio: boolean;
+  readonly mtu: number;
+  readonly videoRepair?: boolean;
+};
 
 export type AgentClientMessage =
-  | AgentCommonMessage
+  | { readonly type: "udp-start"; readonly codecs: readonly VideoCodec[]; readonly audio: boolean }
+  | { readonly type: "udp-control"; readonly base64: string }
+  | ClipboardMessage
+  | { readonly type: "end" }
   | { readonly type: "select-audio-output"; readonly outputId: string | null };
 
 export type AgentServerMessage =
   | { readonly type: "hello"; readonly sessionId: string; readonly host: HostInfo }
-  | AgentCommonMessage
+  | UdpReadyMessage
+  | { readonly type: "udp-feedback"; readonly base64: string }
+  | ClipboardMessage
+  | { readonly type: "end"; readonly reason: string }
   | AudioOutputState;
 
 export function assertHostInfo(value: unknown): asserts value is HostInfo {
@@ -323,12 +262,44 @@ export function parseAgentMessage(value: unknown): AgentServerMessage {
       if (!isBoundedString(value.sessionId, 1, 128)) throw new Error("invalid session ID");
       assertHostInfo(value.host);
       return { type: "hello", sessionId: value.sessionId, host: value.host };
-    case "signal": {
-      const envelope = normalizeSignalEnvelope(value.envelope);
-      if (!isRecord(value.envelope) || value.envelope.version !== PROTOCOL_VERSION)
-        throw new Error("expected protocol 2");
-      return { type: "signal", envelope };
+    case "udp-ready": {
+      const { port, address, token, codec, audio, mtu, videoRepair } = value;
+      if (
+        typeof port !== "number" ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535 ||
+        !isBoundedString(address, 1, 253) ||
+        typeof token !== "string" ||
+        !/^[0-9a-f]{16}$/i.test(token) ||
+        (codec !== "av1" && codec !== "hevc" && codec !== "h264") ||
+        typeof audio !== "boolean" ||
+        typeof mtu !== "number" ||
+        !Number.isInteger(mtu) ||
+        mtu < 1 ||
+        mtu > 1200 ||
+        (videoRepair !== undefined && typeof videoRepair !== "boolean")
+      )
+        throw new Error("invalid UDP transport");
+      return {
+        type: "udp-ready",
+        port,
+        address,
+        token,
+        codec,
+        audio,
+        mtu,
+        ...(videoRepair === undefined ? {} : { videoRepair }),
+      };
     }
+    case "udp-feedback":
+      if (!isBoundedString(value.base64, 1, MAX_CONTROL_MESSAGE_BYTES))
+        throw new Error("invalid feedback");
+      return { type: "udp-feedback", base64: value.base64 };
+    case "clipboard":
+      if (!isBoundedString(value.text, 0, MAX_CONTROL_MESSAGE_BYTES - 1))
+        throw new Error("invalid clipboard");
+      return { type: "clipboard", text: value.text };
     case "end":
       if (!isBoundedString(value.reason, 1, 512)) throw new Error("invalid end reason");
       return { type: "end", reason: value.reason };
@@ -373,148 +344,7 @@ function isDisplayInfo(value: unknown): value is DisplayInfo {
   );
 }
 
-export type NormalizedSignal = Omit<
-  SignalEnvelope,
-  "version" | "controllerEpoch" | "hostEpoch" | "generation"
-> & {
-  readonly version: typeof PROTOCOL_VERSION;
-  readonly controllerEpoch: ControllerEpoch;
-  readonly hostEpoch: HostEpoch;
-  readonly generation: IceGeneration;
-};
-
-const MAX_SESSION_ID_BYTES = 128;
-const MAX_SDP_BYTES = 1_000_000;
-const MAX_CANDIDATE_BYTES = 8_192;
-const MAX_REASON_BYTES = 512;
-const MAX_GENERATION = 1_000_000;
-const MAX_CONTROLLER_EPOCH_BYTES = 128;
 export const MAX_CONTROL_MESSAGE_BYTES = 64 * 1024;
-
-/**
- * Validate and normalize a signal at a trust seam. The returned value is safe for routing and
- * has explicit epoch/generation values even when it came from a v1 peer.
- */
-export function normalizeSignalEnvelope(value: unknown): NormalizedSignal {
-  if (!isRecord(value)) throw new Error("signal must be an object");
-  const isV2 = value.version === PROTOCOL_VERSION;
-  if (value.version !== 1 && !isV2) {
-    throw new Error("unsupported protocol version");
-  }
-  if (!isBoundedString(value.sessionId, 1, MAX_SESSION_ID_BYTES)) {
-    throw new Error("invalid session id");
-  }
-  if (isV2 && !isBoundedString(value.controllerEpoch, 1, MAX_CONTROLLER_EPOCH_BYTES)) {
-    throw new Error("invalid controller epoch");
-  }
-  if (
-    !isV2 &&
-    value.controllerEpoch !== undefined &&
-    !isBoundedString(value.controllerEpoch, 0, MAX_CONTROLLER_EPOCH_BYTES)
-  ) {
-    throw new Error("invalid controller epoch");
-  }
-  if (isV2 && !isBoundedString(value.hostEpoch, 0, MAX_CONTROLLER_EPOCH_BYTES)) {
-    throw new Error("invalid host epoch");
-  }
-  if (
-    !isV2 &&
-    value.hostEpoch !== undefined &&
-    !isBoundedString(value.hostEpoch, 0, MAX_CONTROLLER_EPOCH_BYTES)
-  ) {
-    throw new Error("invalid host epoch");
-  }
-  if (
-    !Number.isSafeInteger(value.generation ?? (isV2 ? Number.NaN : 0)) ||
-    Number(value.generation ?? 0) < 0
-  ) {
-    throw new Error("invalid signal generation");
-  }
-  if (Number(value.generation ?? 0) > MAX_GENERATION) {
-    throw new Error("signal generation is too large");
-  }
-  if (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 0) {
-    throw new Error("invalid signal sequence");
-  }
-  if (value.sender !== "controller" && value.sender !== "host") {
-    throw new Error("invalid signal sender");
-  }
-  if (
-    isV2 &&
-    ((value.sender === "host" && (value.hostEpoch as unknown) === "") ||
-      (value.sender === "controller" && value.hostEpoch !== ""))
-  ) {
-    throw new Error("invalid host epoch for signal sender");
-  }
-  if (!Number.isSafeInteger(value.sentAt) || Number(value.sentAt) <= 0) {
-    throw new Error("invalid signal timestamp");
-  }
-  assertSignalPayload(value.payload);
-  return {
-    version: PROTOCOL_VERSION,
-    sessionId: value.sessionId,
-    controllerEpoch: typeof value.controllerEpoch === "string" ? value.controllerEpoch : "",
-    hostEpoch: typeof value.hostEpoch === "string" ? value.hostEpoch : "",
-    generation: Number(value.generation ?? 0),
-    sequence: Number(value.sequence),
-    sender: value.sender,
-    sentAt: Number(value.sentAt),
-    payload: value.payload,
-  };
-}
-
-export function assertSignalEnvelope(value: unknown): asserts value is WireSignalEnvelope {
-  normalizeSignalEnvelope(value);
-}
-
-export function assertSignalPayload(value: unknown): asserts value is SignalPayload {
-  if (!isRecord(value) || typeof value.type !== "string") {
-    throw new Error("invalid signal payload");
-  }
-  switch (value.type) {
-    case "offer":
-    case "answer":
-      if (!isBoundedString(value.sdp, 1, MAX_SDP_BYTES)) throw new Error("invalid SDP");
-      return;
-    case "ice-candidate":
-      if (!isBoundedString(value.candidate, 1, MAX_CANDIDATE_BYTES)) {
-        throw new Error("invalid ICE candidate");
-      }
-      if (value.sdpMid !== null && !isBoundedString(value.sdpMid, 0, 256)) {
-        throw new Error("invalid sdpMid");
-      }
-      if (
-        value.sdpMLineIndex !== null &&
-        (!Number.isInteger(value.sdpMLineIndex) ||
-          Number(value.sdpMLineIndex) < 0 ||
-          Number(value.sdpMLineIndex) > 65_535)
-      ) {
-        throw new Error("invalid sdpMLineIndex");
-      }
-      if (
-        value.usernameFragment !== undefined &&
-        value.usernameFragment !== null &&
-        !isBoundedString(value.usernameFragment, 1, 256)
-      ) {
-        throw new Error("invalid usernameFragment");
-      }
-      return;
-    case "ice-complete":
-      if (
-        value.sdpMid !== undefined &&
-        value.sdpMid !== null &&
-        !isBoundedString(value.sdpMid, 0, 256)
-      ) {
-        throw new Error("invalid ICE media section");
-      }
-      return;
-    case "end":
-      if (!isBoundedString(value.reason, 1, MAX_REASON_BYTES)) throw new Error("invalid reason");
-      return;
-    default:
-      throw new Error("unknown signal payload");
-  }
-}
 
 export function clampNormalizedCoordinate(value: number): number {
   if (!Number.isFinite(value)) return 0;

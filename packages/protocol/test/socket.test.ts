@@ -37,22 +37,25 @@ test("accepts Windows audio output announcements and rejects invalid selections"
     assertHostInfo({ ...host, capabilities: { ...host.capabilities, audioOutputs: "invalid" } }),
   ).toThrow();
 });
-test("accepts signal objects and end reasons", () => {
-  const message = {
-    type: "signal",
-    envelope: {
-      version: 2,
-      sessionId: "one",
-      controllerEpoch: "controller",
-      hostEpoch: "host",
-      generation: 0,
-      sequence: 1,
-      sender: "host",
-      sentAt: Date.now(),
-      payload: { type: "answer", sdp: "answer" },
-    },
+test("accepts native UDP bootstrap and rejects an invalid endpoint", () => {
+  const ready = {
+    type: "udp-ready",
+    address: "100.100.1.1",
+    port: 34567,
+    token: "0123456789abcdef",
+    codec: "av1",
+    audio: true,
+    mtu: 1160,
+    videoRepair: true,
   };
-  expect(parseAgentMessage(message)).toEqual(message);
+  expect(parseAgentMessage(ready)).toEqual(ready);
+  for (const invalid of [
+    { ...ready, port: 0 },
+    { ...ready, token: "bad" },
+    { ...ready, codec: "vp9" },
+    { ...ready, mtu: 65536 },
+  ])
+    expect(() => parseAgentMessage(invalid)).toThrow();
   expect(parseAgentMessage({ type: "end", reason: "replaced" })).toEqual({
     type: "end",
     reason: "replaced",

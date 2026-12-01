@@ -1,10 +1,10 @@
 # Setup
 
-1. [Install Tailscale](https://tailscale.com/download) on the host and browser device.
+1. [Install Tailscale](https://tailscale.com/download) on the host and native client device.
    Sign into your tailnet and make sure Tailscale is running.
-2. Run the [installer](../README.md#get-started) as the interactive desktop user,
+2. Run the [installer](../README.md#install-the-host) as the interactive desktop user,
    not root, LocalSystem, or a different Windows administrator.
-3. Open the printed URL from your tailnet browser. The viewer auto-connects.
+3. Enter the printed HTTPS host address in the native client. The host does not serve a browser viewer.
 
 No nanoctl account, setup code, enrollment or keyring unlock is needed. Installers warn
 but still install if Tailscale is missing/stopped; the agent waits for it to become
@@ -35,8 +35,7 @@ Certificates and keys are stored privately; renewal is automatic within 14 days 
 
 The normal URL is `https://<host>.<tailnet>.ts.net:7337/`. Failed issuance without a
 valid existing certificate warns and falls back to `http://<host>.<tailnet>.ts.net:7337/`.
-WireGuard still encrypts HTTP over the tailnet, but keyboard lock and other browser
-secure-context features need HTTPS. Use `nanoctl doctor` to see the fallback reason
+WireGuard still encrypts HTTP over the tailnet. Native remote clients require a valid HTTPS certificate. Use `nanoctl doctor` to see the fallback reason
 and `nanoctl url` for the URL to open. `tls="off"` explicitly disables native TLS.
 
 On iPhone, connect Tailscale to the same tailnet and paste the full HTTPS link
@@ -72,7 +71,7 @@ An empty `allow_users` allows the host node's owner by default. A nonempty list
 replaces that default. Grants can authorize control or view-only through
 `extoci.lol/cap/nanoctl`; tagged callers additionally require `allow_tags`.
 See [security](SECURITY.md#authorization) for a sample tailnet `grants` policy.
-Permit TCP 7337 and dynamic WebRTC UDP traffic through tailnet policy and host firewalls.
+Permit TCP 7337 and dynamic native UDP traffic through tailnet policy and host firewalls.
 Restart the agent after config changes.
 
 Clipboard and system audio default to enabled. Clipboard is restricted to controlling
