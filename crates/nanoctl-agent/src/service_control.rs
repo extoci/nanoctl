@@ -642,9 +642,9 @@ mod tests {
         else {
             panic!("stale unlocked lock file should be recovered");
         };
+        drop(control);
         let owner = std::fs::read_to_string(&paths.service_lock).expect("read lock owner");
         assert_eq!(owner, format!("pid={}\n", std::process::id()));
-        drop(control);
 
         assert!(matches!(
             ServiceControl::acquire_with_paths(paths).expect("reacquire after clean drop"),
