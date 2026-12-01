@@ -265,6 +265,14 @@ final class MetalNV12Renderer {
         encoder.setFragmentTexture(chroma, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
+
+        // CVMetalTexture owns the live binding to the decoder's IOSurface. Keep
+        // both wrappers alive until the GPU no longer samples them; otherwise the
+        // pixel buffer can return to VideoToolbox's pool while the frame is in flight.
+        let textureReferences = [lumaReference, chromaReference]
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(textureReferences) {}
+        }
         return true
     }
 
