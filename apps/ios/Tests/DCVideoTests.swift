@@ -124,13 +124,19 @@ final class DCVideoTests: XCTestCase {
         let decoded = expectation(description: "all repaired H264 frames decoded")
         decoded.expectedFulfillmentCount = 3
         receiver.onBuffer = { _ in decoded.fulfill() }
-        let packets: [[Data]] = UDPVideoFixture.frames.enumerated().map { index, frame in
+        var packets: [[Data]] = []
+        for (index, frame) in UDPVideoFixture.frames.enumerated() {
             let parts = (frame.count + 1159) / 1160
-            return (0..<parts).map { part in
-                fragment(UInt32(index), keyframe: index == 0,
-                         part: UInt16(part), parts: UInt16(parts),
-                         payload: Array(frame[(part * 1160)..<min(frame.count, (part + 1) * 1160)]))
+            var framePackets: [Data] = []
+            for part in 0..<parts {
+                let start = part * 1160
+                let end = min(frame.count, start + 1160)
+                let payload = Array(frame[start..<end])
+                let packet = fragment(UInt32(index), keyframe: index == 0,
+                                      part: UInt16(part), parts: UInt16(parts), payload: payload)
+                framePackets.append(packet)
             }
+            packets.append(framePackets)
         }
         receiver.requestRepair = { [weak receiver] sequence, missing in
             guard let receiver, Int(sequence) < packets.count else { return }
