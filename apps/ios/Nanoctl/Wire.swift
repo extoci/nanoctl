@@ -62,6 +62,15 @@ struct HostEndpoint {
         guard let socket = parts.url else { throw ViewerError("Invalid WebSocket address.") }
         self.socket = socket
     }
+
+    func socketURL(resumeToken: String?) -> URL {
+        guard let resumeToken, !resumeToken.isEmpty,
+              var parts = URLComponents(url: socket, resolvingAgainstBaseURL: false) else {
+            return socket
+        }
+        parts.queryItems = [URLQueryItem(name: "resume", value: resumeToken)]
+        return parts.url ?? socket
+    }
 }
 
 struct ViewerError: LocalizedError {
