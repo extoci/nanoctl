@@ -1,5 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,6 +15,9 @@ use tokio::time::Instant;
 // generous outer deadline covers a slow driver without making stop an unbounded wait.
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_QUIET_WINDOW: Duration = Duration::from_millis(500);
+// Any stop request whose wall-clock deadline lies further in the future than this bound is
+// treated as clock-skewed garbage left behind across a sleep/NTP jump and cleaned up.
+const MAX_STOP_REQUEST_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 struct ServiceControlPaths {
@@ -94,7 +98,9 @@ impl ServiceControlPaths {
     fn current_stop_requests(&self) -> Result<Vec<StopRequest>> {
         self.prepare()?;
         let now = unix_millis();
+        let max_deadline = now.saturating_add(MAX_STOP_REQUEST_TTL.as_millis() as u64);
         let mut current = Vec::new();
+        let mut ack_files = Vec::new();
         for entry in std::fs::read_dir(&self.directory).with_context(|| {
             format!(
                 "cannot inspect service control directory {}",
@@ -103,6 +109,10 @@ impl ServiceControlPaths {
         })? {
             let entry = entry.context("cannot inspect service control entry")?;
             let path = entry.path();
+            if is_stop_ack(&path) {
+                ack_files.push(path);
+                continue;
+            }
             let Some(deadline_millis) = stop_request_deadline(&path) else {
                 continue;
             };
@@ -111,10 +121,15 @@ impl ServiceControlPaths {
                 path,
                 deadline_millis,
             };
-            if deadline_millis >= now {
+            if deadline_millis >= now && deadline_millis <= max_deadline {
                 current.push(request);
             } else {
                 request.remove()?;
+            }
+        }
+        for ack in ack_files {
+            if !ack.with_extension("request").is_file() {
+                remove_if_present(&ack)?;
             }
         }
         Ok(current)
@@ -154,6 +169,33 @@ impl StopRequest {
     }
 }
 
+struct StopRequestGuard {
+    request: StopRequest,
+    removed: bool,
+}
+
+impl StopRequestGuard {
+    fn new(request: StopRequest) -> Self {
+        Self {
+            request,
+            removed: false,
+        }
+    }
+
+    fn remove(mut self) -> Result<()> {
+        self.removed = true;
+        self.request.remove()
+    }
+}
+
+impl Drop for StopRequestGuard {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = self.request.remove();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LockState {
     Acquired,
@@ -168,9 +210,22 @@ fn try_lock(lock: &File) -> std::io::Result<LockState> {
     }
 }
 
+fn write_lock_owner(lock: &mut File) {
+    let _ = lock.set_len(0);
+    let _ = lock.seek(SeekFrom::Start(0));
+    let _ = writeln!(lock, "pid={}", std::process::id());
+    let _ = lock.flush();
+}
+
 pub(crate) struct ServiceControl {
-    _service_lock: File,
+    service_lock: File,
     paths: ServiceControlPaths,
+}
+
+impl Drop for ServiceControl {
+    fn drop(&mut self) {
+        let _ = self.service_lock.unlock();
+    }
 }
 
 pub(crate) enum StartOutcome {
@@ -185,7 +240,7 @@ impl ServiceControl {
     }
 
     fn acquire_with_paths(paths: ServiceControlPaths) -> Result<StartOutcome> {
-        let service_lock = paths.open_lock(&paths.service_lock)?;
+        let mut service_lock = paths.open_lock(&paths.service_lock)?;
         if try_lock(&service_lock).context("cannot lock the nanoctl background agent")?
             == LockState::Held
         {
@@ -196,10 +251,12 @@ impl ServiceControl {
             for request in stop_requests {
                 request.acknowledge()?;
             }
+            let _ = service_lock.unlock();
             return Ok(StartOutcome::Stopping);
         }
+        write_lock_owner(&mut service_lock);
         Ok(StartOutcome::Acquired(Self {
-            _service_lock: service_lock,
+            service_lock,
             paths,
         }))
     }
@@ -250,7 +307,7 @@ where
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let request = paths.create_stop_request(timeout)?;
+    let request = StopRequestGuard::new(paths.create_stop_request(timeout)?);
     let initially_running = service_is_running(&paths)?;
     let legacy_outcome = if initially_running {
         LegacyStopOutcome::NotNeeded
@@ -262,13 +319,14 @@ where
 
     loop {
         let running = service_is_running(&paths)?;
-        observed_running |= running || request.acknowledged();
+        observed_running |= running || request.request.acknowledged();
         if running {
             quiet_since = None;
         } else {
             let quiet_started = quiet_since.get_or_insert_with(Instant::now);
             if Instant::now().duration_since(*quiet_started) >= STOP_QUIET_WINDOW {
                 request.remove()?;
+                let _ = command_lock.unlock();
                 return Ok(if observed_running {
                     StopOutcome::Stopped
                 } else {
@@ -276,7 +334,7 @@ where
                 });
             }
         }
-        if Instant::now() >= command_deadline || unix_millis() > request.deadline_millis {
+        if Instant::now() >= command_deadline || unix_millis() > request.request.deadline_millis {
             bail!("timed out waiting for the nanoctl background agent to stop")
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -285,10 +343,11 @@ where
 
 fn service_is_running(paths: &ServiceControlPaths) -> Result<bool> {
     let service_lock = paths.open_lock(&paths.service_lock)?;
-    Ok(
-        try_lock(&service_lock).context("cannot inspect the nanoctl background agent")?
-            == LockState::Held,
-    )
+    let state = try_lock(&service_lock).context("cannot inspect the nanoctl background agent")?;
+    if state == LockState::Acquired {
+        let _ = service_lock.unlock();
+    }
+    Ok(state == LockState::Held)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -411,6 +470,8 @@ fn stop_legacy_service() -> Result<LegacyStopOutcome> {
     }
     if !quiet_command("launchctl", &["bootout", &target])
         .context("cannot stop the legacy nanoctl LaunchAgent")?
+        && quiet_command("launchctl", &["print", &target])
+            .context("cannot re-check the legacy nanoctl LaunchAgent")?
     {
         bail!("launchd did not stop the legacy nanoctl agent")
     }
@@ -431,6 +492,12 @@ fn quiet_command(program: &str, arguments: &[&str]) -> std::io::Result<bool> {
         .stderr(Stdio::null())
         .status()?
         .success())
+}
+
+fn is_stop_ack(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("stop-") && name.ends_with(".ack"))
 }
 
 fn stop_request_deadline(path: &Path) -> Option<u64> {
@@ -560,6 +627,79 @@ mod tests {
         assert!(matches!(
             ServiceControl::acquire_with_paths(paths).expect("duplicate start outcome"),
             StartOutcome::AlreadyRunning
+        ));
+    }
+
+    #[test]
+    fn stale_lock_file_left_by_dead_process_is_recovered_and_rewritten() {
+        let temporary = tempfile::tempdir().expect("temporary service directory");
+        let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+        paths.prepare().expect("prepare control dir");
+        std::fs::write(&paths.service_lock, "pid=999999\n").expect("write stale lock");
+
+        let StartOutcome::Acquired(control) =
+            ServiceControl::acquire_with_paths(paths.clone()).expect("recover stale lock")
+        else {
+            panic!("stale unlocked lock file should be recovered");
+        };
+        let owner = std::fs::read_to_string(&paths.service_lock).expect("read lock owner");
+        assert_eq!(owner, format!("pid={}\n", std::process::id()));
+        drop(control);
+
+        assert!(matches!(
+            ServiceControl::acquire_with_paths(paths).expect("reacquire after clean drop"),
+            StartOutcome::Acquired(_)
+        ));
+    }
+
+    #[test]
+    fn expired_clock_skewed_and_orphaned_stop_artifacts_are_cleaned_up() {
+        let temporary = tempfile::tempdir().expect("temporary service directory");
+        let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+        paths.prepare().expect("prepare control dir");
+
+        let expired = paths.directory.join("stop-1-dead.request");
+        let expired_ack = paths.directory.join("stop-1-dead.ack");
+        let far_future = paths.directory.join("stop-9999999999999-skew.request");
+        let orphan_ack = paths.directory.join("stop-42-orphan.ack");
+        for file in [&expired, &expired_ack, &far_future, &orphan_ack] {
+            std::fs::write(file, b"").expect("create stale artifact");
+        }
+
+        let StartOutcome::Acquired(_control) =
+            ServiceControl::acquire_with_paths(paths).expect("acquire after cleanup")
+        else {
+            panic!("stale stop artifacts must not block service start");
+        };
+        for file in [&expired, &expired_ack, &far_future, &orphan_ack] {
+            assert!(!file.exists(), "{} should be cleaned up", file.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_stop_request_cleans_up_its_request_file() {
+        let temporary = tempfile::tempdir().expect("temporary service directory");
+        let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+        let StartOutcome::Acquired(control) =
+            ServiceControl::acquire_with_paths(paths.clone()).expect("running service lock")
+        else {
+            panic!("service should start");
+        };
+
+        let result = request_stop_with_paths(paths.clone(), Duration::from_millis(120), || {
+            Ok(LegacyStopOutcome::NotNeeded)
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "stop must time out while service holds lock"
+        );
+        drop(control);
+
+        // No orphaned .request file should remain to block the next service start.
+        assert!(matches!(
+            ServiceControl::acquire_with_paths(paths).expect("restart after timed-out stop"),
+            StartOutcome::Acquired(_)
         ));
     }
 }
