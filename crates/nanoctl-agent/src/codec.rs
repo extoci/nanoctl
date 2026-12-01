@@ -85,35 +85,49 @@ pub fn withdraw_host_codec(codec: VideoCodec) {
     }
 }
 
+/// Calls `visit` for every Annex-B NAL unit header byte without allocating.
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<()> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        bail!("access unit exceeds the size limit");
+    }
+    let mut found = false;
+    let mut offset = 0_usize;
+    let len = bytes.len();
+    // Boyer-Moore-style 3-byte skip: any [0, 0, 1] or [0, 0, 0, 1] start code
+    // ends with [0, 0, 1]. If `bytes[offset + 2] > 1`, none of `offset`,
+    // `offset + 1`, or `offset + 2` can start a [0, 0, 1] prefix.
+    while offset + 2 < len {
+        let b2 = bytes[offset + 2];
+        if b2 > 1 {
+            offset += 3;
+            continue;
+        }
+        if b2 == 1 && bytes[offset] == 0 && bytes[offset + 1] == 0 {
+            let header = offset + 3;
+            let Some(&byte) = bytes.get(header) else {
+                bail!("access unit ends after a start code");
+            };
+            found = true;
+            visit(byte);
+            offset = header + 1;
+        } else {
+            offset += 1;
+        }
+    }
+    if !found {
+        bail!("access unit contains no Annex-B NAL units");
+    }
+    Ok(())
+}
+
 /// H.264 profile constraints that matter to the encoder. `Main` and `High` both
 /// permit CABAC; constraint_set0 in profile-iop means the bitstream is constrained
 /// to Baseline even when profile_idc is Main (RFC 6184 §8.1 / H.264 §A.2).
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {
-    if bytes.len() > 32 * 1024 * 1024 {
-        bail!("access unit exceeds the size limit");
-    }
     let mut headers = Vec::new();
-    let mut offset = 0_usize;
-    while offset + 3 < bytes.len() {
-        let start_length = if bytes[offset..].starts_with(&[0, 0, 0, 1]) {
-            4
-        } else if bytes[offset..].starts_with(&[0, 0, 1]) {
-            3
-        } else {
-            offset += 1;
-            continue;
-        };
-        let header = offset + start_length;
-        let Some(&byte) = bytes.get(header) else {
-            bail!("access unit ends after a start code");
-        };
-        headers.push(byte);
-        offset = header + 1;
-    }
-    if headers.is_empty() {
-        bail!("access unit contains no Annex-B NAL units");
-    }
+    visit_annex_b_nal_headers(bytes, |header| headers.push(header))?;
     Ok(headers)
 }
 
@@ -185,13 +199,26 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
-        VideoCodec::H264 => annex_b_nal_headers(bytes)
-            .is_ok_and(|headers| headers.iter().any(|header| header & 0x1f == 5)),
-        VideoCodec::Hevc => annex_b_nal_headers(bytes).is_ok_and(|headers| {
-            headers
-                .iter()
-                .any(|header| (16..=21).contains(&((header >> 1) & 0x3f)))
-        }),
+        VideoCodec::H264 => {
+            let mut key = false;
+            visit_annex_b_nal_headers(bytes, |header| {
+                if header & 0x1f == 5 {
+                    key = true;
+                }
+            })
+            .is_ok()
+                && key
+        }
+        VideoCodec::Hevc => {
+            let mut key = false;
+            visit_annex_b_nal_headers(bytes, |header| {
+                if (16..=21).contains(&((header >> 1) & 0x3f)) {
+                    key = true;
+                }
+            })
+            .is_ok()
+                && key
+        }
         VideoCodec::Av1 => {
             av1_summary(bytes).is_ok_and(|summary| summary.sequence_header && summary.key_frame)
         }
@@ -202,14 +229,30 @@ pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
 #[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
 pub fn has_parameter_sets(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
-        VideoCodec::H264 => annex_b_nal_headers(bytes).is_ok_and(|headers| {
-            let types: Vec<u8> = headers.iter().map(|header| header & 0x1f).collect();
-            types.contains(&7) && types.contains(&8)
-        }),
-        VideoCodec::Hevc => annex_b_nal_headers(bytes).is_ok_and(|headers| {
-            let types: Vec<u8> = headers.iter().map(|header| (header >> 1) & 0x3f).collect();
-            [32, 33, 34].iter().all(|nal| types.contains(nal))
-        }),
+        VideoCodec::H264 => {
+            let (mut sps, mut pps) = (false, false);
+            visit_annex_b_nal_headers(bytes, |header| match header & 0x1f {
+                7 => sps = true,
+                8 => pps = true,
+                _ => {}
+            })
+            .is_ok()
+                && sps
+                && pps
+        }
+        VideoCodec::Hevc => {
+            let (mut vps, mut sps, mut pps) = (false, false, false);
+            visit_annex_b_nal_headers(bytes, |header| match (header >> 1) & 0x3f {
+                32 => vps = true,
+                33 => sps = true,
+                34 => pps = true,
+                _ => {}
+            })
+            .is_ok()
+                && vps
+                && sps
+                && pps
+        }
         VideoCodec::Av1 => av1_summary(bytes).is_ok_and(|summary| summary.sequence_header),
     }
 }
@@ -219,22 +262,27 @@ pub fn has_parameter_sets(codec: VideoCodec, bytes: &[u8]) -> bool {
 pub fn validate_initial_access_unit(codec: VideoCodec, bytes: &[u8]) -> Result<()> {
     match codec {
         VideoCodec::H264 => {
-            let types: Vec<u8> = annex_b_nal_headers(bytes)?
-                .into_iter()
-                .map(|header| header & 0x1f)
-                .collect();
-            if ![5, 7, 8].iter().all(|nal| types.contains(nal)) {
+            let (mut idr, mut sps, mut pps) = (false, false, false);
+            visit_annex_b_nal_headers(bytes, |header| match header & 0x1f {
+                5 => idr = true,
+                7 => sps = true,
+                8 => pps = true,
+                _ => {}
+            })?;
+            if !(idr && sps && pps) {
                 bail!("first H.264 access unit did not contain IDR, SPS and PPS");
             }
         }
         VideoCodec::Hevc => {
-            let types: Vec<u8> = annex_b_nal_headers(bytes)?
-                .into_iter()
-                .map(|header| (header >> 1) & 0x3f)
-                .collect();
-            if ![32, 33, 34].iter().all(|nal| types.contains(nal))
-                || !types.iter().any(|nal| (16..=21).contains(nal))
-            {
+            let (mut irap, mut vps, mut sps, mut pps) = (false, false, false, false);
+            visit_annex_b_nal_headers(bytes, |header| match (header >> 1) & 0x3f {
+                16..=21 => irap = true,
+                32 => vps = true,
+                33 => sps = true,
+                34 => pps = true,
+                _ => {}
+            })?;
+            if !(irap && vps && sps && pps) {
                 bail!("first HEVC access unit did not contain IRAP, VPS, SPS and PPS");
             }
         }
@@ -292,5 +340,104 @@ mod tests {
         assert!(!is_keyframe(VideoCodec::Av1, &av1_inter));
         assert!(validate_initial_access_unit(VideoCodec::Av1, &av1_inter).is_err());
         assert!(!is_keyframe(VideoCodec::Av1, &[0x32, 0x09, 0x10]));
+    }
+
+    fn reference_annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut headers = Vec::new();
+        let mut offset = 0_usize;
+        while offset + 3 < bytes.len() {
+            let start_length = if bytes[offset..].starts_with(&[0, 0, 0, 1]) {
+                4
+            } else if bytes[offset..].starts_with(&[0, 0, 1]) {
+                3
+            } else {
+                offset += 1;
+                continue;
+            };
+            let header = offset + start_length;
+            let Some(&byte) = bytes.get(header) else {
+                bail!("access unit ends after a start code");
+            };
+            headers.push(byte);
+            offset = header + 1;
+        }
+        if headers.is_empty() {
+            bail!("access unit contains no Annex-B NAL units");
+        }
+        Ok(headers)
+    }
+
+    #[test]
+    fn fast_annex_b_scanner_matches_reference_including_edge_cases() {
+        let cases: &[&[u8]] = &[
+            &[
+                0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 0, 1, 0x65, 0x88,
+            ],
+            &[0, 0, 1, 0x41, 0, 0, 3, 0, 0, 3, 1, 0, 0, 0, 1, 0x41, 0xff],
+            &[0xff, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 1, 0x65, 0xaa],
+        ];
+        for case in cases {
+            assert_eq!(
+                annex_b_nal_headers(case).unwrap(),
+                reference_annex_b_nal_headers(case).unwrap()
+            );
+        }
+        assert!(annex_b_nal_headers(&[0, 0, 0, 1, 0x65, 0, 0, 0, 1]).is_err());
+        assert!(annex_b_nal_headers(&[1, 2, 3, 4, 5]).is_err());
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media codec::tests::benchmark_annex_b_scan -- --ignored --nocapture"]
+    fn benchmark_annex_b_scan() {
+        // Realistic H.264 access units: emulation-prevention-safe entropy payload
+        // (no accidental 0x00 0x00 0x01 inside NAL payloads).
+        for (label, payload_kb, keyframe) in [
+            ("1080p P-frame (64 KB) ", 64usize, false),
+            ("1080p IDR     (256 KB)", 256usize, true),
+            ("4K IDR        (512 KB)", 512usize, true),
+        ] {
+            let mut au = Vec::with_capacity(payload_kb * 1024 + 64);
+            if keyframe {
+                au.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9]);
+                au.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb]);
+                au.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+            } else {
+                au.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+            }
+            let mut state = 0x1234_5678_u32;
+            for _ in 0..payload_kb * 1024 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let byte = (state as u8).max(2); // entropy bytes with EPB avoidance
+                au.push(byte);
+            }
+            let iters = 200;
+            let mut ref_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                let key = reference_annex_b_nal_headers(&au)
+                    .is_ok_and(|h| h.iter().any(|b| b & 0x1f == 5));
+                std::hint::black_box(key);
+                ref_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            let mut fast_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                let key = is_keyframe(VideoCodec::H264, &au);
+                std::hint::black_box(key);
+                fast_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            ref_us.sort_by(|a, b| a.total_cmp(b));
+            fast_us.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "{label} | old P50={:.1}us P95={:.1}us | new P50={:.1}us P95={:.1}us ({:.2}x)",
+                ref_us[iters / 2],
+                ref_us[(iters * 95) / 100],
+                fast_us[iters / 2],
+                fast_us[(iters * 95) / 100],
+                ref_us[iters / 2] / fast_us[iters / 2],
+            );
+        }
     }
 }
