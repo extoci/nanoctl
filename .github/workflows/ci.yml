@@ -205,28 +205,6 @@ jobs:
         run: cargo test --features rtc --manifest-path crates/nanoctl-agent/Cargo.toml
       - name: Test (media)
         run: cargo test --features media --manifest-path crates/nanoctl-agent/Cargo.toml
-      - name: Build Windows PR binary
-        if: runner.os == 'Windows' && github.event_name == 'pull_request'
-        run: cargo build --release --locked --features media --manifest-path crates/nanoctl-agent/Cargo.toml
-      - name: Stage Windows PR binary
-        if: runner.os == 'Windows' && github.event_name == 'pull_request'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p pr-artifacts
-          cp crates/nanoctl-agent/target/release/nanoctl.exe pr-artifacts/nanoctl-windows-x64.exe
-          ./pr-artifacts/nanoctl-windows-x64.exe --version
-          cd pr-artifacts
-          sha256sum nanoctl-windows-x64.exe > nanoctl-windows-x64.exe.sha256
-      - name: Upload Windows PR binary
-        if: runner.os == 'Windows' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nanoctl-windows-x64-pr-${{ github.event.pull_request.number }}
-          path: pr-artifacts/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
 
   release-candidate:
     # This is the single artifact-producing build for a master commit. The tag workflow promotes
