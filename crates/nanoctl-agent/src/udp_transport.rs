@@ -973,7 +973,7 @@ mod tests {
                 fragment.push(2 | u8::from(is_key));
                 fragment.extend_from_slice(&part.to_le_bytes());
                 fragment.extend_from_slice(&60_u16.to_le_bytes());
-                fragment.extend_from_slice(&vec![part as u8; UDP_VIDEO_CHUNK]);
+                fragment.extend_from_slice(&[part as u8; UDP_VIDEO_CHUNK]);
                 session
                     .test_sink
                     .send_video(&Bytes::from(fragment.clone()), is_key)
@@ -1020,7 +1020,7 @@ mod tests {
         );
         assert!(
             cache
-                .requested(&vec![0; 4 + 257 * 2], now + Duration::from_secs(1))
+                .requested(&[0; 4 + 257 * 2], now + Duration::from_secs(1))
                 .is_empty()
         );
         assert!(

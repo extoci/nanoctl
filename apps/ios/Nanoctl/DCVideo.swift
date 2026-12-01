@@ -360,7 +360,13 @@ final class DCVideoReceiver {
         if let transitMs { stats.transitMs = transitMs }
         if newestSeq.map({ Int32(bitPattern: seq &- $0) > 0 }) ?? true { newestSeq = seq }
         expireReorderState()
-        if completedSequences.contains(seq) { return }
+        if completedSequences.contains(seq) {
+            // Arrival history is also loss evidence. A frame evicted while
+            // awaiting an IDR can still be needed after that IDR is repaired.
+            // Accept its retransmission without counting a second arrival.
+            guard requestRepair != nil, let expected = expectedSeq,
+                  Int32(bitPattern: seq &- expected) >= 0, reordered[seq] == nil else { return }
+        }
         // Drop fragments of already-delivered or superseded frames before
         // creating pending reassembly entries; otherwise reordered trailing
         // chunks from before an IDR linger in `pending` and fire a false gap.

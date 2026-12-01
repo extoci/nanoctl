@@ -119,6 +119,37 @@ final class DCVideoTests: XCTestCase {
         XCTAssertEqual(receiver.takeLinkStats().lost, 0)
     }
 
+    func testUdpRepairProducesDecodedH264Frames() {
+        let receiver = DCVideoReceiver(codec: .h264)
+        let decoded = expectation(description: "all repaired H264 frames decoded")
+        decoded.expectedFulfillmentCount = 3
+        receiver.onBuffer = { _ in decoded.fulfill() }
+        let packets: [[Data]] = UDPVideoFixture.frames.enumerated().map { index, frame in
+            let parts = (frame.count + 1159) / 1160
+            return (0..<parts).map { part in
+                fragment(UInt32(index), keyframe: index == 0,
+                         part: UInt16(part), parts: UInt16(parts),
+                         payload: Array(frame[(part * 1160)..<min(frame.count, (part + 1) * 1160)]))
+            }
+        }
+        receiver.requestRepair = { [weak receiver] sequence, missing in
+            guard let receiver, Int(sequence) < packets.count else { return }
+            let frame = packets[Int(sequence)]
+            let indices = missing.isEmpty ? Array(frame.indices) : missing.map(Int.init)
+            for index in indices where index < frame.count { receiver.receive(frame[index]) }
+        }
+        for (sequence, frame) in packets.enumerated() {
+            for (part, packet) in frame.enumerated() where !(sequence == 0 && part == 1) {
+                receiver.receive(packet)
+            }
+        }
+        wait(for: [decoded], timeout: 5)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.decoded, 3)
+        XCTAssertEqual(status.expectedSeq, 3)
+        XCTAssertFalse(status.waitingForKey)
+    }
+
     private func message(_ seq: UInt32, keyframe: Bool = false, payload: [UInt8] = [1]) -> Data {
         var data = Data()
         var wireSeq = seq.littleEndian
