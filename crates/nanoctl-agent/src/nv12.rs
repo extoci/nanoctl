@@ -35,6 +35,48 @@ pub fn pixels_to_nv12(
     pixels_to_nv12_slice(rgba, width as u32, height as u32, format, output)
 }
 
+const PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+const MAX_CONVERT_THREADS: usize = 4;
+
+fn convert_nv12_band(
+    rgba: &[u8],
+    luma: &mut [u8],
+    chroma: &mut [u8],
+    width: usize,
+    band_height: usize,
+    format: PixelFormat,
+) -> Result<()> {
+    let mut planar = yuv::YuvBiPlanarImageMut {
+        y_plane: yuv::BufferStoreMut::Borrowed(luma),
+        y_stride: width as u32,
+        uv_plane: yuv::BufferStoreMut::Borrowed(chroma),
+        uv_stride: width as u32,
+        width: width as u32,
+        height: band_height as u32,
+    };
+    let stride = (width * 4) as u32;
+    let result = match format {
+        PixelFormat::Rgba => yuv::rgba_to_yuv_nv12(
+            &mut planar,
+            rgba,
+            stride,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+        PixelFormat::Bgra => yuv::bgra_to_yuv_nv12(
+            &mut planar,
+            rgba,
+            stride,
+            yuv::YuvRange::Limited,
+            yuv::YuvStandardMatrix::Bt601,
+            yuv::YuvConversionMode::Balanced,
+        ),
+    };
+    result.map_err(|error| anyhow::anyhow!("pixel input to NV12 conversion failed: {error}"))?;
+    Ok(())
+}
+
 pub fn pixels_to_nv12_slice(
     rgba: &[u8],
     width: u32,
@@ -60,34 +102,64 @@ pub fn pixels_to_nv12_slice(
         bail!("NV12 output length does not match its dimensions");
     }
     let (luma, chroma) = output.split_at_mut(pixels);
-    let mut planar = yuv::YuvBiPlanarImageMut {
-        y_plane: yuv::BufferStoreMut::Borrowed(luma),
-        y_stride: width as u32,
-        uv_plane: yuv::BufferStoreMut::Borrowed(chroma),
-        uv_stride: width as u32,
-        width: width as u32,
-        height: height as u32,
+    let threads = if pixels >= PARALLEL_PIXEL_THRESHOLD && height >= 64 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_CONVERT_THREADS))
+    } else {
+        1
     };
-    let stride = (width * 4) as u32;
-    let result = match format {
-        PixelFormat::Rgba => yuv::rgba_to_yuv_nv12(
-            &mut planar,
-            rgba,
-            stride,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt601,
-            yuv::YuvConversionMode::Balanced,
-        ),
-        PixelFormat::Bgra => yuv::bgra_to_yuv_nv12(
-            &mut planar,
-            rgba,
-            stride,
-            yuv::YuvRange::Limited,
-            yuv::YuvStandardMatrix::Bt601,
-            yuv::YuvConversionMode::Balanced,
-        ),
+    if threads <= 1 {
+        return convert_nv12_band(rgba, luma, chroma, width, height, format);
+    }
+
+    // Split along even-row boundaries (2-row chroma pairs) so every band is
+    // bit-identical to single-threaded SIMD conversion.
+    let row_pairs = height / 2;
+    let pairs_per_band = row_pairs.div_ceil(threads);
+    let mut bands = rgba
+        .chunks(pairs_per_band * 2 * width * 4)
+        .zip(luma.chunks_mut(pairs_per_band * 2 * width))
+        .zip(chroma.chunks_mut(pairs_per_band * width));
+    let Some(((first_rgba, first_luma), first_chroma)) = bands.next() else {
+        return Ok(());
     };
-    result.map_err(|error| anyhow::anyhow!("pixel input to NV12 conversion failed: {error}"))?;
+    let first_height = first_luma.len() / width;
+
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads - 1);
+        for ((band_rgba, band_luma), band_chroma) in bands {
+            let band_height = band_luma.len() / width;
+            handles.push(scope.spawn(move || {
+                convert_nv12_band(
+                    band_rgba,
+                    band_luma,
+                    band_chroma,
+                    width,
+                    band_height,
+                    format,
+                )
+            }));
+        }
+        let mut out = Vec::with_capacity(threads);
+        out.push(convert_nv12_band(
+            first_rgba,
+            first_luma,
+            first_chroma,
+            width,
+            first_height,
+            format,
+        ));
+        for handle in handles {
+            out.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("NV12 worker panicked"))),
+            );
+        }
+        out
+    });
+    for res in results {
+        res?;
+    }
     Ok(())
 }
 
@@ -790,6 +862,97 @@ mod tests {
             println!(
                 "1080p BGRA->NV12 {workload}: full {full_ms:.3} ms, sparse+copy {sparse_ms:.3} ms ({:.1}x less conversion-path time)",
                 full_ms / sparse_ms
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_bands_are_bit_exact_with_single_threaded_simd() {
+        for (width, height) in [(1_280_usize, 720_usize), (1_920, 1_080), (2_560, 1_440)] {
+            for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                let input = noise(width * height * 4);
+                let pixels = width * height;
+                let mut single = vec![0_u8; pixels + pixels / 2];
+                {
+                    let (luma, chroma) = single.split_at_mut(pixels);
+                    super::convert_nv12_band(&input, luma, chroma, width, height, format).unwrap();
+                }
+                let mut parallel = vec![0_u8; pixels + pixels / 2];
+                super::pixels_to_nv12_slice(
+                    &input,
+                    width as u32,
+                    height as u32,
+                    format,
+                    &mut parallel,
+                )
+                .unwrap();
+                assert_eq!(parallel, single, "{width}x{height} {format:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media nv12::tests::benchmark_realistic_sizes -- --ignored --nocapture"]
+    fn benchmark_realistic_sizes() {
+        for (label, width, height) in [
+            ("1080p", 1_920_usize, 1_080_usize),
+            ("1440p", 2_560_usize, 1_440_usize),
+            ("4K   ", 3_840_usize, 2_160_usize),
+        ] {
+            let input = noise(width * height * 4);
+            let pixels = width * height;
+            let mut single_out = vec![0_u8; pixels + pixels / 2];
+            let mut par_out = vec![0_u8; pixels + pixels / 2];
+
+            // Warmup
+            for _ in 0..5 {
+                let (luma, chroma) = single_out.split_at_mut(pixels);
+                super::convert_nv12_band(&input, luma, chroma, width, height, PixelFormat::Bgra)
+                    .unwrap();
+                super::pixels_to_nv12_slice(
+                    &input,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &mut par_out,
+                )
+                .unwrap();
+            }
+            assert_eq!(par_out, single_out);
+
+            let iters = 40;
+            let mut single_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                let (luma, chroma) = single_out.split_at_mut(pixels);
+                super::convert_nv12_band(&input, luma, chroma, width, height, PixelFormat::Bgra)
+                    .unwrap();
+                std::hint::black_box(&single_out);
+                single_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+            }
+            let mut par_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                super::pixels_to_nv12_slice(
+                    &input,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::Bgra,
+                    &mut par_out,
+                )
+                .unwrap();
+                std::hint::black_box(&par_out);
+                par_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
+            }
+            single_ms.sort_by(|a, b| a.total_cmp(b));
+            par_ms.sort_by(|a, b| a.total_cmp(b));
+            let s_p50 = single_ms[iters / 2];
+            let s_p95 = single_ms[(iters * 95) / 100];
+            let p_p50 = par_ms[iters / 2];
+            let p_p95 = par_ms[(iters * 95) / 100];
+            println!(
+                "{label} BGRA->NV12 | single-SIMD P50={s_p50:.3}ms P95={s_p95:.3}ms | band-parallel SIMD P50={p_p50:.3}ms P95={p_p95:.3}ms ({:.2}x)",
+                s_p50 / p_p50
             );
         }
     }
