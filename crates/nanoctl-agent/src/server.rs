@@ -499,10 +499,8 @@ async fn session(
     #[cfg(feature = "media")]
     let mut media: Option<crate::media::VideoPipeline> = None;
     #[cfg(feature = "media")]
-    let mut media_restarts = 0;
+    let mut media_budget = MediaRestartBudget::new(2, Duration::from_secs(60));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    #[cfg(feature = "udp")]
-    let mut failed_since: Option<tokio::time::Instant> = None;
     let reason = loop {
         tokio::select! {
             _ = stop.changed() => { break stop.borrow().clone(); }
@@ -525,15 +523,16 @@ async fn session(
                         if crate::media::is_video_delivery_unavailable(&error) { break "media-failed".into(); }
                         tracing::warn!(%error, "media pipeline failed");
                     }
-                    if media_restarts >= 2 { break "media-failed".into(); }
-                    if let Some(udp) = &udp_session { media = Some(crate::service::spawn_media_udp(udp, &state.config)); }
-                    media_restarts += 1;
+                    let now = tokio::time::Instant::now();
+                    if !media_budget.record_failure(now) { break "media-failed".into(); }
+                    if let Some(udp) = &udp_session {
+                        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+                        media_budget.record_start(now);
+                    }
                 }
                 #[cfg(feature = "udp")]
-                if let Some(udp) = &udp_session {
-                    if udp.connection_failed() {
-                        if failed_since.get_or_insert_with(tokio::time::Instant::now).elapsed() >= Duration::from_secs(15) { break "connection-failed".into(); }
-                    } else { failed_since = None; }
+                if let Some(udp) = &udp_session && udp.connection_failed() {
+                    break "connection-failed".into();
                 }
             }
             message = socket.recv() => {
@@ -544,14 +543,12 @@ async fn session(
                 };
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
                 if message["type"] == "end" { break "viewer-ended".into(); }
-                #[cfg(all(feature = "media", target_os = "windows"))]
                 if message["type"] == "select-audio-output" {
+                    let Some(requested) = parse_audio_output_id(&message) else {
+                        break "invalid-message".into();
+                    };
+                    #[cfg(all(feature = "media", target_os = "windows"))]
                     if let Some(selection) = &mut audio_selection {
-                        let requested = match message.get("outputId") {
-                            Some(Value::Null) => None,
-                            Some(Value::String(id)) => Some(id.as_str()),
-                            _ => break "invalid-message".into(),
-                        };
                         selection.refresh(crate::audio::outputs());
                         selection.select(requested);
                         reports_audio_outputs = true;
@@ -559,6 +556,8 @@ async fn session(
                         if send(&mut socket, message.clone()).await.is_err() { break "disconnected".into(); }
                         last_audio_message = Some(message);
                     }
+                    #[cfg(not(all(feature = "media", target_os = "windows")))]
+                    let _ = requested;
                     continue;
                 }
                 #[cfg(feature = "udp")]
@@ -615,6 +614,7 @@ async fn session(
                             #[cfg(feature = "media")]
                             {
                                 media = Some(crate::service::spawn_media_udp(&session, &state.config));
+                                media_budget.record_start(tokio::time::Instant::now());
                             }
                             udp_session = Some(session);
                             continue;
@@ -874,6 +874,54 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
     Ok(())
 }
 
+#[cfg(any(feature = "media", test))]
+struct MediaRestartBudget {
+    max_consecutive: u32,
+    healthy_window: Duration,
+    consecutive_restarts: u32,
+    started_at: Option<tokio::time::Instant>,
+}
+
+#[cfg(any(feature = "media", test))]
+impl MediaRestartBudget {
+    fn new(max_consecutive: u32, healthy_window: Duration) -> Self {
+        Self {
+            max_consecutive,
+            healthy_window,
+            consecutive_restarts: 0,
+            started_at: None,
+        }
+    }
+
+    fn record_start(&mut self, now: tokio::time::Instant) {
+        self.started_at = Some(now);
+    }
+
+    /// Returns `true` if the pipeline may restart, `false` if consecutive
+    /// failures have exhausted the restart budget.
+    fn record_failure(&mut self, now: tokio::time::Instant) -> bool {
+        if self
+            .started_at
+            .is_some_and(|started| now.saturating_duration_since(started) >= self.healthy_window)
+        {
+            self.consecutive_restarts = 0;
+        }
+        if self.consecutive_restarts >= self.max_consecutive {
+            return false;
+        }
+        self.consecutive_restarts += 1;
+        true
+    }
+}
+
+fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
+    match message.get("outputId") {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(id)) => Some(Some(id.as_str())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,5 +1084,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("loopback requires"));
+    }
+
+    #[test]
+    fn media_restart_budget_aborts_crash_loop_and_resets_after_healthy_run() {
+        let mut budget = MediaRestartBudget::new(2, Duration::from_secs(60));
+        let t0 = tokio::time::Instant::now();
+        budget.record_start(t0);
+
+        // Two rapid failures within the healthy window consume the budget.
+        assert!(budget.record_failure(t0 + Duration::from_secs(5)));
+        budget.record_start(t0 + Duration::from_secs(5));
+        assert!(budget.record_failure(t0 + Duration::from_secs(10)));
+        budget.record_start(t0 + Duration::from_secs(10));
+        // A third rapid failure aborts the crash loop.
+        assert!(!budget.record_failure(t0 + Duration::from_secs(15)));
+
+        // After a healthy run >= 60s, the budget resets so long-lived sessions
+        // survive isolated display/capture resets hours apart.
+        budget.record_start(t0 + Duration::from_secs(20));
+        assert!(budget.record_failure(t0 + Duration::from_secs(90)));
+        budget.record_start(t0 + Duration::from_secs(90));
+        assert!(budget.record_failure(t0 + Duration::from_secs(180)));
+        budget.record_start(t0 + Duration::from_secs(180));
+        assert!(budget.record_failure(t0 + Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn parse_audio_output_id_accepts_null_and_string_only() {
+        assert_eq!(parse_audio_output_id(&json!({"outputId": null})), Some(None));
+        assert_eq!(
+            parse_audio_output_id(&json!({"outputId": "speaker-1"})),
+            Some(Some("speaker-1"))
+        );
+        assert_eq!(parse_audio_output_id(&json!({"outputId": 42})), None);
+        assert_eq!(parse_audio_output_id(&json!({})), None);
     }
 }
