@@ -99,8 +99,14 @@ final class OpusAudioPlayer {
         let timestamp = packet.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
         let opus = packet.subdata(in: 8..<packet.count)
         queue.async {
-            guard self.running, self.enabled, !self.interrupted,
-                  ProcessInfo.processInfo.systemUptime - arrived < 0.08 else { return }
+            guard self.running, self.enabled, !self.interrupted else { return }
+            let ageMs = (ProcessInfo.processInfo.systemUptime - arrived) * 1000
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "audio", event: ageMs >= 80 ? "audio.stale_drop" : "audio.rx", fields: [
+                    "packet_seq": sequence, "timestamp": timestamp, "age_ms": ageMs, "bytes": opus.count,
+                ])
+            }
+            guard ageMs < 80 else { return }
             self.playout.receive(sequence: sequence, timestamp: timestamp, opus: opus, at: arrived)
             self.drainReady()
         }
@@ -121,6 +127,9 @@ final class OpusAudioPlayer {
         timer.schedule(deadline: .now() + delay, leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
             guard let self, self.timerRevision == revision else { return }
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "audio", event: "audio.reorder_timer_fire")
+            }
             self.cancelPlayoutTimer()
             self.drainReady()
         }
@@ -136,6 +145,9 @@ final class OpusAudioPlayer {
         player?.stop()
         decoder?.reset()
         concealer.reset()
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "audio", event: "audio.playout_reset")
+        }
     }
 
     private func drainReady() {
@@ -168,10 +180,20 @@ final class OpusAudioPlayer {
                 } else {
                     pcm = concealer.makeConcealedBuffer(format: format, frameCount: Self.frameCount)
                     concealed = true
+                    if FlightRecorder.isEnabled {
+                        FlightRecorder.shared.record(cat: "audio", event: "audio.conceal", fields: [
+                            "reason": "decode_failed",
+                        ])
+                    }
                 }
             case .concealment:
                 pcm = concealer.makeConcealedBuffer(format: format, frameCount: Self.frameCount)
                 concealed = true
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "audio", event: "audio.conceal", fields: [
+                        "reason": "missing_packet",
+                    ])
+                }
             }
             guard let pcm else {
                 resetPlayout()
@@ -182,7 +204,12 @@ final class OpusAudioPlayer {
                 self?.queue.async {
                     guard let self, self.generation == scheduledGeneration else { return }
                     self.playout.didComplete()
-                    if !self.playout.isPlaying { self.player?.pause() }
+                    if !self.playout.isPlaying {
+                        if FlightRecorder.isEnabled {
+                            FlightRecorder.shared.record(cat: "audio", event: "audio.underrun")
+                        }
+                        self.player?.pause()
+                    }
                     // A recovered packet stays pending while the queue is full.
                     // Refill the freed slot without waiting for another arrival.
                     self.drainReady()
@@ -192,7 +219,12 @@ final class OpusAudioPlayer {
                 duration: Double(pcm.frameLength) / Self.sampleRate,
                 concealed: concealed, at: ProcessInfo.processInfo.systemUptime
             )
-            if start { player.play() }
+            if start {
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "audio", event: "audio.play_start")
+                }
+                player.play()
+            }
         }
         armPlayoutTimer()
     }
@@ -204,6 +236,14 @@ final class OpusAudioPlayer {
             try? session.setPreferredSampleRate(Self.sampleRate)
             try? session.setPreferredIOBufferDuration(Self.preferredIOBufferDuration)
             try session.setActive(true)
+            if FlightRecorder.isEnabled {
+                let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }
+                FlightRecorder.shared.record(cat: "audio", event: "audio.session_config", fields: [
+                    "sample_rate": session.sampleRate,
+                    "io_buffer_duration_ms": session.ioBufferDuration * 1000.0,
+                    "outputs": outputs,
+                ])
+            }
         } catch {
             log.error("UDP audio session setup failed: \(error.localizedDescription)")
             return false

@@ -247,6 +247,7 @@ final class Session {
         configuration.timeoutIntervalForRequest = 15
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         network = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        FlightRecorder.installLifecycleObserversOnce()
         let center = NotificationCenter.default
         let names: [Notification.Name] = [
             UIScene.willConnectNotification,
@@ -397,6 +398,10 @@ final class Session {
         let current = Connection(socket: socket)
         connection = current
         sessionLog.info("connecting to \(endpoint.socket.absoluteString)")
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "session", event: "session.connect",
+                fields: ["host": endpoint.base.host ?? "unknown"])
+        }
         prepareFreshConnection(current)
         // Signaling runs detached from the main actor: reconnects previously
         // inherited main-actor isolation, so while the UI thread was still
@@ -656,6 +661,11 @@ final class Session {
         old?.resumeSocket?.cancel(with: .goingAway, reason: nil)
         old?.resumeSocket = nil
         old?.socket.cancel(with: .normalClosure, reason: nil)
+        if old != nil && FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "session", event: "session.teardown")
+            FlightRecorder.shared.setSessionId(nil)
+            Task { await FlightRecorder.shared.flush() }
+        }
         statsLine = ""
         pixelMailbox.put(nil)
     }
@@ -742,6 +752,7 @@ final class Session {
     func sendText(_ text: String) -> Bool {
         let bytes = Array(text.utf8)
         guard bytes.count <= 65535 else { return false }
+        FlightRecorder.recordInput(kind: "text", opcode: 6, byteLen: bytes.count, redacted: true)
         var data = Data([6, UInt8(bytes.count & 0xff), UInt8(bytes.count >> 8)])
         data.append(contentsOf: bytes)
         return send(data, binary: true)
@@ -784,6 +795,11 @@ final class Session {
         data.append(UInt8(bytes.count))
         data.append(contentsOf: bytes)
         // Display switching is view-only safe on the host; do not gate on input admission.
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "session", event: "session.display_switch", fields: [
+                "display_id": displayId,
+            ])
+        }
         return sendControlBytesFree(data)
     }
 
@@ -831,6 +847,15 @@ final class Session {
         )
         // Viewer quality limits are view-only safe on the host; they must not
         // depend on input admission.
+        if FlightRecorder.isEnabled {
+            var fields: [String: Any] = [
+                "effective_max_fps": Self.effectiveMaxFps(requested: maxFps, displayMaxFps: currentDisplayMaxFps),
+            ]
+            if let maxBitrateKbps { fields["max_bitrate_kbps"] = maxBitrateKbps }
+            if let viewportWidth { fields["viewport_w"] = viewportWidth }
+            if let viewportHeight { fields["viewport_h"] = viewportHeight }
+            FlightRecorder.shared.record(cat: "session", event: "session.quality_update", fields: fields)
+        }
         let sent = sendControlFree(value)
         if sent { lastSentDisplayMaxFps = currentDisplayMaxFps }
         return sent
@@ -853,6 +878,11 @@ final class Session {
         guard let current = connection, current.udpConnected, !current.resumePolicy.isRecovering,
               let json = try? JSONSerialization.data(withJSONObject: message),
               json.count < 64 * 1024 else { return false }
+        if FlightRecorder.isEnabled {
+            let kind = message["type"] as? String ?? "unknown"
+            FlightRecorder.shared.record(cat: "session", event: "session.ws_tx",
+                fields: ["msg_type": kind, "bytes": json.count, "redacted": kind == "clipboard"])
+        }
         let socket = current.socket
         socket.send(.string(String(decoding: json, as: UTF8.self))) { [weak self, weak current] error in
             guard let error else { return }
@@ -865,6 +895,7 @@ final class Session {
     }
 
     private func sendClipboardText(_ text: String) -> Bool {
+        FlightRecorder.recordInput(kind: "clipboard", byteLen: text.utf8.count, redacted: true)
         guard let data = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": text]),
               data.count < 64 * 1024 else { return false }
         if connection?.udpConnected == true {
@@ -949,6 +980,9 @@ final class Session {
     private func receive(_ message: ServerMessage, _ current: Connection, socket: URLSessionWebSocketTask) async throws {
         try requireCurrent(current)
         guard current.acceptsControlMessages(from: socket) else { return }
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "session", event: "session.ws_rx", fields: ["msg_type": message.type])
+        }
         switch message.type {
         case "hello":
             guard current.id == nil, let id = message.sessionId, !id.isEmpty, let host = message.host else {
@@ -958,6 +992,15 @@ final class Session {
             current.lastProgress = Date()
             current.id = id
             current.host = host
+            FlightRecorder.shared.setSessionId(id)
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "session", event: "session.hello", fields: [
+                    "host_name": host.hostName,
+                    "audio_available": host.audioAvailable,
+                    "udp_transport": host.udpTransport == true,
+                    "can_control": host.canControl,
+                ])
+            }
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []

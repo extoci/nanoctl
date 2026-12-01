@@ -72,10 +72,17 @@ enum MouseInput {
 
     static func transitions(from previous: Int, to current: Int) -> [MouseButtonTransition] {
         let changed = previous ^ current
-        return buttons.compactMap { entry in
+        let list = buttons.compactMap { entry -> MouseButtonTransition? in
             guard changed & entry.mask != 0 else { return nil }
             return MouseButtonTransition(down: current & entry.mask != 0, button: entry.button)
         }
+        if !list.isEmpty && FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "input", event: "input.mouse_buttons", fields: [
+                "transition_count": list.count,
+                "mask": current,
+            ])
+        }
+        return list
     }
 
     static func normalizedPoint(_ point: CGPoint, in area: CGRect) -> CGPoint? {

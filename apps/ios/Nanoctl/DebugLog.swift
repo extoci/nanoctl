@@ -62,6 +62,12 @@ struct AppLogger: Sendable {
 
     private func forward(_ level: OSLogType, _ name: String, _ message: String) {
         AppLog.shared.add(category: category, level: name, message: message)
+        if (name == "warning" || name == "error") && FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "log", event: "log.\(name)", fields: [
+                "category": category,
+                "message": message,
+            ])
+        }
         logger.log(level: level, "\(message, privacy: .public)")
     }
 
@@ -80,12 +86,16 @@ struct DebugLogView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(text.isEmpty ? "No log entries yet." : text)
-                    .font(.system(.caption2, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            VStack(spacing: 0) {
+                FlightRecorderControlSection()
+                Divider()
+                ScrollView {
+                    Text(text.isEmpty ? "No log entries yet." : text)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
             }
             .navigationTitle("Debug logs")
             .navigationBarTitleDisplayMode(.inline)

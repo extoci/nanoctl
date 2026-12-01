@@ -13,14 +13,26 @@ final class PixelMailbox {
 
     private let lock = NSLock()
     private var entry = Entry(buffer: nil, number: 0, receivedAt: 0)
+    private var lastReadNumber = 0
+    private var overwrittenCount = 0
     private var wakeup: DispatchSourceUserDataAdd?
 
     func put(_ buffer: CVPixelBuffer?) {
         let now = CACurrentMediaTime()
         lock.lock()
-        entry = Entry(buffer: buffer, number: entry.number + 1, receivedAt: now)
+        let overwritten = buffer != nil && entry.buffer != nil && entry.number > lastReadNumber
+        if overwritten { overwrittenCount += 1 }
+        let totalOverwritten = overwrittenCount
+        let nextNumber = entry.number + 1
+        entry = Entry(buffer: buffer, number: nextNumber, receivedAt: now)
         let source = wakeup
         lock.unlock()
+        if overwritten && FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "video", event: "video.mailbox_overwrite", fields: [
+                "mailbox_number": nextNumber,
+                "overwritten_count": totalOverwritten,
+            ])
+        }
         source?.add(data: 1)
     }
 
@@ -33,7 +45,9 @@ final class PixelMailbox {
     func latest(after previous: Int) -> Entry? {
         lock.lock()
         defer { lock.unlock() }
-        return entry.number == previous ? nil : entry
+        guard entry.number != previous else { return nil }
+        lastReadNumber = entry.number
+        return entry
     }
 }
 
@@ -209,12 +223,21 @@ final class VideoView: UIView {
                 resetDrawableRetries()
                 retryPixel = entry.number
             }
+            let drawableStart = CACurrentMediaTime()
             guard let drawable = nextDrawable(metal) else {
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "video", event: "video.drawable_nil", fields: [
+                        "mailbox_number": entry.number,
+                        "retries": drawableRetries,
+                    ])
+                }
                 scheduleDrawableRetry()
                 return
             }
+            let drawableWaitUs = Int64(max(0, (CACurrentMediaTime() - drawableStart) * 1_000_000))
             guard let command = queue?.makeCommandBuffer() else { return }
             let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
+            let renderStart = CACurrentMediaTime()
             var directRendered = false
             #if DEBUG && targetEnvironment(simulator)
             var pixelSample: (FrameMarker, Int, Int)?
@@ -250,6 +273,18 @@ final class VideoView: UIView {
             lastPixel = entry.number
             busy = true
             command.present(drawable)
+            let commitAt = CACurrentMediaTime()
+            if FlightRecorder.isEnabled {
+                let mailboxLatencyUs = Int64(max(0, (renderStart - entry.receivedAt) * 1_000_000))
+                let encodeUs = Int64(max(0, (commitAt - renderStart) * 1_000_000))
+                FlightRecorder.shared.record(cat: "video", event: "video.render_commit", fields: [
+                    "mailbox_number": entry.number,
+                    "drawable_wait_us": drawableWaitUs,
+                    "mailbox_latency_us": mailboxLatencyUs,
+                    "render_encode_us": encodeUs,
+                    "direct_nv12": directRendered,
+                ])
+            }
             #if DEBUG && targetEnvironment(simulator)
             if let probe, let (marker, width, height) = pixelSample, let refresh {
                 let submittedAt = CACurrentMediaTime()
@@ -267,7 +302,19 @@ final class VideoView: UIView {
                 }
             }
             #endif
+            let entryReceivedAt = entry.receivedAt
+            let entryNumber = entry.number
             command.addCompletedHandler { [weak self] _ in
+                if FlightRecorder.isEnabled {
+                    let done = CACurrentMediaTime()
+                    let gpuUs = Int64(max(0, (done - commitAt) * 1_000_000))
+                    let presentLatencyUs = Int64(max(0, (done - entryReceivedAt) * 1_000_000))
+                    FlightRecorder.shared.record(cat: "video", event: "video.render_complete", fields: [
+                        "mailbox_number": entryNumber,
+                        "gpu_us": gpuUs,
+                        "present_latency_us": presentLatencyUs,
+                    ])
+                }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.busy = false

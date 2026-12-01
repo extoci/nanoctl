@@ -430,6 +430,9 @@ final class UdpTransport {
     }
 
     func sendKeyframeRequest() {
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "udp", event: "udp.keyframe_req")
+        }
         let packet = UdpWire.encode(kind: .keyframeReq, token: token)
         queue.async {
             guard !self.stopped else { return }
@@ -438,6 +441,12 @@ final class UdpTransport {
     }
 
     func sendVideoRepair(sequence: UInt32, missingParts: [UInt16]) {
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "udp", event: "udp.nack_tx", frameId: sequence, fields: [
+                "missing_count": missingParts.count,
+                "whole_frame": missingParts.isEmpty,
+            ])
+        }
         var payload = Data()
         var seq = sequence.littleEndian
         withUnsafeBytes(of: &seq) { payload.append(contentsOf: $0) }
@@ -455,7 +464,15 @@ final class UdpTransport {
     func sendLinkStats(received: UInt32, lost: UInt32) {
         queue.async {
             guard !self.stopped, self.connected else { return }
-            let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: self.wireRttMs ?? 0)
+            let rtt = self.wireRttMs ?? 0
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "udp", event: "udp.link_stats_tx", fields: [
+                    "received": received,
+                    "lost": lost,
+                    "rtt_ms": rtt,
+                ])
+            }
+            let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: rtt)
             let packet = UdpWire.encode(kind: .linkStats, token: self.token, payload: payload)
             self.connection.send(content: packet, completion: .idempotent)
         }
@@ -529,6 +546,11 @@ final class UdpTransport {
             }
             if let error {
                 self.log.debug("UDP receive error: \(error.localizedDescription)")
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "udp", event: "udp.recv_error", fields: [
+                        "error": error.localizedDescription,
+                    ])
+                }
                 if case .posix(let code) = error, code == .ECANCELED {
                     return
                 }
@@ -570,6 +592,9 @@ final class UdpTransport {
                 helloTimer = nil
                 startPingLoop()
                 log.info("UDP transport connected")
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "udp", event: "udp.connected")
+                }
                 let cb = onConnected
                 DispatchQueue.main.async { cb?() }
             }
@@ -586,7 +611,14 @@ final class UdpTransport {
                         latestPong = (sentMs, arrivedAtMs, sampleMs)
                         return true
                     }
-                    if updated { onRttUpdate?(sampleMs) }
+                    if updated {
+                        if FlightRecorder.isEnabled {
+                            FlightRecorder.shared.record(cat: "udp", event: "udp.rtt_sample", fields: [
+                                "rtt_ms": sampleMs,
+                            ])
+                        }
+                        onRttUpdate?(sampleMs)
+                    }
                 }
             }
         case .video, .videoFec:
@@ -598,8 +630,20 @@ final class UdpTransport {
             }
         case .gamepadFeedback:
             if let feedback = feedbackSequenceValidator.accept(payload) {
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "haptics", event: "haptics.udp_feedback", fields: [
+                        "accepted": true,
+                        "bytes": payload.count,
+                    ])
+                }
                 let cb = onGamepadFeedback
                 DispatchQueue.main.async { cb?(feedback) }
+            } else if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "haptics", event: "haptics.udp_feedback", fields: [
+                    "accepted": false,
+                    "reason": "stale_or_invalid",
+                    "bytes": payload.count,
+                ])
             }
         default:
             break
@@ -608,6 +652,11 @@ final class UdpTransport {
 
     private func handleFailure(_ reason: String) {
         guard !stopped else { return }
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "udp", event: "udp.failure", fields: [
+                "reason": reason,
+            ])
+        }
         stopped = true
         helloTimer?.cancel()
         helloTimer = nil
