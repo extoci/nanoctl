@@ -567,19 +567,17 @@ impl WindowsEncoder {
                     &CODECAPI_AVEncCommonQualityVsSpeed,
                     &ui4_variant(quality_speed(self.latency_mode)),
                 );
-                if self.codec == VideoCodec::H264 {
-                    // Vendor low-latency H.264 MFTs can default to one reference
-                    // (NVIDIA exposes 1 of a 0..16 range). Multiple past references
-                    // add no frame-reordering latency with B-frames disabled, but let
-                    // scrolling desktops and repeated game/UI motion predict from older
-                    // matching frames. Static codec property: must be set before streaming.
-                    let _ = codec.SetValue(
-                        &CODECAPI_AVEncVideoMaxNumRefFrame,
-                        &ui4_variant(h264_ref_frames()),
-                    );
-                    if self.h264_high {
-                        let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &low_latency);
-                    }
+                // Vendor low-latency MFTs can default to one reference frame
+                // (NVIDIA exposes 1 of a 0..16 range). Multiple past references
+                // add no frame-reordering latency with B-frames disabled, but let
+                // scrolling desktops and repeated game/UI motion predict from older
+                // matching frames across H.264, HEVC, and AV1.
+                let _ = codec.SetValue(
+                    &CODECAPI_AVEncVideoMaxNumRefFrame,
+                    &ui4_variant(h264_ref_frames()),
+                );
+                if self.codec == VideoCodec::H264 && self.h264_high {
+                    let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &low_latency);
                 }
             }
         }
@@ -587,31 +585,46 @@ impl WindowsEncoder {
             .cast()
             .context("hardware MFT has no asynchronous event interface")?;
         let (subtype, profile) = output_format(self.codec, self.h264_high);
-        let output = create_video_type(
+        let output_bitrate = self.bitrate_kbps.saturating_mul(1_000);
+        let output = create_encoder_output_type(
             &subtype,
+            profile,
             width,
             height,
             self.max_fps,
-            Some(self.bitrate_kbps.saturating_mul(1_000)),
+            output_bitrate,
         )?;
-        // SAFETY: output-before-input is required by the Microsoft H.264 encoder contract.
-        unsafe {
-            output
-                .SetUINT32(&MF_MT_COMPRESSED, 1)
-                .context("cannot mark encoder output as compressed")?;
-            output
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
-                .context("cannot request encoder profile")?;
-            transform
-                .SetOutputType(0, &output, 0)
-                .context("hardware MFT rejected encoder output settings")?;
-        }
+        tag_video_color_metadata(&output);
+        // SAFETY: output-before-input is required by the Microsoft H.264 encoder contract, and
+        // stream IDs are zero for an encoder MFT. A rejected type leaves the stream unset, so the
+        // bounded retry can install the equivalent untagged type.
+        set_stream_type_with_fallback(
+            &output,
+            || {
+                create_encoder_output_type(
+                    &subtype,
+                    profile,
+                    width,
+                    height,
+                    self.max_fps,
+                    output_bitrate,
+                )
+            },
+            |media_type| unsafe { transform.SetOutputType(0, media_type, 0) },
+            "encoder output",
+        )?;
         let input = create_video_type(&MFVideoFormat_NV12, width, height, self.max_fps, None)?;
-        // SAFETY: types are complete and stream IDs are zero for an encoder MFT.
+        tag_video_color_metadata(&input);
+        // SAFETY: stream IDs are zero for an encoder MFT. A rejected type leaves the stream unset,
+        // so the bounded retry can install the equivalent untagged type.
+        set_stream_type_with_fallback(
+            &input,
+            || create_video_type(&MFVideoFormat_NV12, width, height, self.max_fps, None),
+            |media_type| unsafe { transform.SetInputType(0, media_type, 0) },
+            "NV12 input",
+        )?;
+        // SAFETY: the configured stream IDs are zero for an encoder MFT.
         unsafe {
-            transform
-                .SetInputType(0, &input, 0)
-                .context("hardware MFT rejected NV12 input settings")?;
             transform
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
                 .context("cannot flush hardware MFT")?;
@@ -740,6 +753,60 @@ fn enumerate_hardware_encoders(codec: VideoCodec) -> Result<Vec<IMFActivate>> {
         CoTaskMemFree(Some(activations.cast()));
     }
     Ok(owned)
+}
+
+fn set_stream_type_with_fallback(
+    tagged_type: &IMFMediaType,
+    create_untagged_type: impl FnOnce() -> Result<IMFMediaType>,
+    mut set_type: impl FnMut(&IMFMediaType) -> windows::core::Result<()>,
+    stream_name: &'static str,
+) -> Result<()> {
+    if let Err(error) = set_type(tagged_type) {
+        tracing::debug!(
+            %error,
+            stream = stream_name,
+            "hardware MFT rejected a color-tagged media type; retrying untagged"
+        );
+        let untagged_type = create_untagged_type()?;
+        set_type(&untagged_type)
+            .with_context(|| format!("hardware MFT rejected {stream_name} settings"))?;
+    }
+    Ok(())
+}
+
+fn create_encoder_output_type(
+    subtype: &windows::core::GUID,
+    profile: u32,
+    width: u32,
+    height: u32,
+    fps: u16,
+    bitrate: u32,
+) -> Result<IMFMediaType> {
+    let output = create_video_type(subtype, width, height, fps, Some(bitrate))?;
+    // SAFETY: both attributes use the integer types required by the Media Foundation encoder
+    // contract.
+    unsafe {
+        output
+            .SetUINT32(&MF_MT_COMPRESSED, 1)
+            .context("cannot mark encoder output as compressed")?;
+        output
+            .SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
+            .context("cannot request encoder profile")?;
+    }
+    Ok(output)
+}
+
+fn tag_video_color_metadata(media_type: &IMFMediaType) {
+    // `nv12.rs` applies a limited-range BT.601 matrix to nonlinear sRGB desktop bytes. Tagging
+    // BT.709 transfer makes decoders reproduce those midtones through the wrong transfer curve;
+    // BT.709 primaries are the sRGB primaries.
+    // SAFETY: the media type is a live COM object and every attribute uses its required u32 type.
+    unsafe {
+        let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB.0 as u32);
+    }
 }
 
 fn create_video_type(
