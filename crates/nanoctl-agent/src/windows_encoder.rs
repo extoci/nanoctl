@@ -14,6 +14,7 @@ use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -189,6 +190,13 @@ impl Drop for ActivatedTransformGuard {
     }
 }
 
+struct GpuEncoderState {
+    device_key: usize,
+    manager: IMFDXGIDeviceManager,
+    nv12_ring: Vec<ID3D11Texture2D>,
+    next_nv12: usize,
+}
+
 pub struct WindowsEncoder {
     h264_high: bool,
     _runtime: MediaFoundationRuntime,
@@ -202,6 +210,7 @@ pub struct WindowsEncoder {
     timestamp: i64,
     nv12_scratch: Vec<u8>,
     nv12_scratch_valid: bool,
+    gpu: Option<GpuEncoderState>,
 }
 
 impl Drop for WindowsEncoder {
@@ -238,6 +247,7 @@ impl WindowsEncoder {
             timestamp: 0,
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
+            gpu: None,
         };
         // `doctor` calls this constructor. Configure a real encoder rather than treating an
         // enumeration result as proof that its media types and buffers work.
@@ -299,6 +309,16 @@ impl FrameEncoder for WindowsEncoder {
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         self.encode_frame(image, format, constant_mb)
+    }
+
+    fn encode_d3d11(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        self.encode_gpu_frame(gpu, target_width, target_height)
+            .map(Some)
     }
 }
 
@@ -363,42 +383,96 @@ impl WindowsEncoder {
             .active
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
-        let deadline = Instant::now() + MFT_FRAME_BUDGET;
-        wait_until_input_needed(active, deadline)?;
+        let bytes = submit_and_receive(active, &sample, self.codec)?;
+        Ok(EncodedFrame {
+            bytes,
+            width,
+            height,
+        })
+    }
 
-        // SAFETY: stream zero and the sample are configured for this transform; all pointer
-        // ownership is held by projected COM wrappers.
-        unsafe {
-            active
-                .transform
-                .ProcessInput(0, &sample, 0)
-                .context("Media Foundation rejected an NV12 frame")?;
+    fn encode_gpu_frame(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        width: u32,
+        height: u32,
+    ) -> Result<EncodedFrame> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
-        active.needs_input = false;
-        let mut bytes = wait_for_output(active, deadline)?;
-        if self.codec != VideoCodec::Av1 {
-            validate_annex_b(&bytes)?;
-        }
-        // Decoder configuration is not just a startup concern. Most vendor
-        // MFTs emit sequence headers only in their first access unit, while a
-        // forced IDR later contains the slice but no SPS/PPS/AV1 sequence
-        // header. If the opening frame is lost or superseded, every recovery
-        // keyframe then remains undecodable and the viewer black-screens
-        // forever. Prepend the cached configuration to every keyframe that
-        // does not already carry it; the cost is tens/hundreds of bytes on an
-        // IDR and makes each repair frame independently decodable.
-        if crate::codec::is_keyframe(self.codec, &bytes)
-            && !crate::codec::has_parameter_sets(self.codec, &bytes)
-        {
-            if active.sequence_header.is_none() {
-                active.sequence_header = sequence_header(self.codec, &active.transform);
+        let device = gpu.device().clone();
+        let device_key = device.key();
+        let dimensions_changed = self
+            .active
+            .as_ref()
+            .is_none_or(|active| active.width != width || active.height != height);
+        let device_changed = self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| state.device_key != device_key);
+        if self.reconfigure || dimensions_changed || device_changed {
+            let mut reset_token = 0;
+            let mut manager = None;
+            unsafe {
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
+                    .context("cannot allocate the Media Foundation DXGI device manager")?;
             }
-            if let Some(headers) = &active.sequence_header {
-                let mut prefixed = headers.clone();
-                prefixed.append(&mut bytes);
-                bytes = prefixed;
+            let manager = manager.context("DXGI device manager creation returned no object")?;
+            unsafe {
+                manager
+                    .ResetDevice(device.device(), reset_token)
+                    .context("cannot bind DXGI capture device to Media Foundation")?;
+                self.recreate_active_with_manager(width, height, Some(&manager))?;
             }
+            self.gpu = Some(GpuEncoderState {
+                device_key,
+                manager,
+                nv12_ring: Vec::new(),
+                next_nv12: 0,
+            });
+            self.reconfigure = false;
+            self.force_keyframe = false;
+        } else if self.force_keyframe {
+            let forced_in_place = self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request_keyframe().is_ok());
+            if !forced_in_place {
+                let manager = self
+                    .gpu
+                    .as_ref()
+                    .map(|state| state.manager.clone())
+                    .context("GPU encoder device manager is unavailable")?;
+                self.recreate_active_with_manager(width, height, Some(&manager))?;
+            }
+            self.force_keyframe = false;
         }
+
+        let state = self
+            .gpu
+            .as_mut()
+            .context("GPU encoder state is unavailable")?;
+        if state.nv12_ring.len() < 8 {
+            let surface = device.create_texture(
+                width,
+                height,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+                0,
+            )?;
+            state.nv12_ring.push(surface);
+        }
+        let surface = state.nv12_ring[state.next_nv12 % state.nv12_ring.len()].clone();
+        state.next_nv12 = (state.next_nv12 + 1) % state.nv12_ring.len();
+        device.convert_bgra_to_nv12(gpu.texture(), &surface)?;
+
+        let duration = 10_000_000_i64 / i64::from(self.max_fps);
+        let sample = create_dxgi_input_sample(&surface, self.timestamp, duration)?;
+        self.timestamp = self.timestamp.saturating_add(duration);
+        let active = self
+            .active
+            .as_mut()
+            .context("Media Foundation encoder was not initialized")?;
+        let bytes = submit_and_receive(active, &sample, self.codec)?;
         Ok(EncodedFrame {
             bytes,
             width,
@@ -446,6 +520,15 @@ impl WindowsEncoder {
     }
 
     fn recreate_active(&mut self, width: u32, height: u32) -> Result<()> {
+        self.recreate_active_with_manager(width, height, None)
+    }
+
+    fn recreate_active_with_manager(
+        &mut self,
+        width: u32,
+        height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<()> {
         // `Option::take` is deliberately a separate statement: evaluating `Some(create_active())`
         // first leaves two hardware MFT sessions alive at once and fails on single-session GPUs.
         if let Some(mut active) = self.active.take() {
@@ -453,11 +536,16 @@ impl WindowsEncoder {
                 .shutdown()
                 .context("cannot release previous hardware MFT before replacement")?;
         }
-        self.active = Some(self.create_active(width, height)?);
+        self.active = Some(self.create_active(width, height, dxgi_manager)?);
         Ok(())
     }
 
-    fn create_active(&self, width: u32, height: u32) -> Result<ActiveEncoder> {
+    fn create_active(
+        &self,
+        width: u32,
+        height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<ActiveEncoder> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
@@ -473,6 +561,7 @@ impl WindowsEncoder {
                     ActivatedTransformGuard::new(activation, transform),
                     width,
                     height,
+                    dxgi_manager,
                 ) {
                     Ok(active) => return Ok(active),
                     Err(error) => last_error = error,
@@ -491,6 +580,7 @@ impl WindowsEncoder {
         activated: ActivatedTransformGuard,
         width: u32,
         height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<ActiveEncoder> {
         let transform = activated.transform();
         let attributes = unsafe {
@@ -579,6 +669,16 @@ impl WindowsEncoder {
                 if self.codec == VideoCodec::H264 && self.h264_high {
                     let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &low_latency);
                 }
+            }
+        }
+        if let Some(manager) = dxgi_manager {
+            unsafe {
+                transform
+                    .ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        Interface::as_raw(manager) as usize,
+                    )
+                    .context("hardware MFT rejected the DXGI device manager")?;
             }
         }
         let events: IMFMediaEventGenerator = transform
@@ -834,6 +934,67 @@ fn create_video_type(
     Ok(media_type)
 }
 
+fn create_dxgi_input_sample(
+    texture: &ID3D11Texture2D,
+    timestamp: i64,
+    duration: i64,
+) -> Result<IMFSample> {
+    unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+            .context("cannot wrap the NV12 GPU surface in a media buffer")?;
+        if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>()
+            && let Ok(length) = buffer2d.GetContiguousLength()
+        {
+            buffer
+                .SetCurrentLength(length)
+                .context("cannot set the NV12 GPU surface buffer length")?;
+        }
+        let sample = MFCreateSample().context("cannot allocate an input media sample")?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(timestamp)?;
+        sample.SetSampleDuration(duration)?;
+        Ok(sample)
+    }
+}
+
+fn submit_and_receive(
+    active: &mut ActiveEncoder,
+    sample: &IMFSample,
+    codec: VideoCodec,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + MFT_FRAME_BUDGET;
+    wait_until_input_needed(active, deadline)?;
+
+    // SAFETY: stream zero and the sample are configured for this transform; all pointer
+    // ownership is held by projected COM wrappers.
+    unsafe {
+        active
+            .transform
+            .ProcessInput(0, sample, 0)
+            .context("Media Foundation rejected an NV12 frame")?;
+    }
+    active.needs_input = false;
+    let mut bytes = wait_for_output(active, deadline)?;
+    if codec != VideoCodec::Av1 {
+        validate_annex_b(&bytes)?;
+    }
+    // Decoder configuration is not just a startup concern. Most vendor MFTs emit
+    // sequence headers only in their first access unit, so repair IDRs must have
+    // the cached configuration prepended when the driver omits it.
+    if crate::codec::is_keyframe(codec, &bytes) && !crate::codec::has_parameter_sets(codec, &bytes)
+    {
+        if active.sequence_header.is_none() {
+            active.sequence_header = sequence_header(codec, &active.transform);
+        }
+        if let Some(headers) = &active.sequence_header {
+            let mut prefixed = headers.clone();
+            prefixed.append(&mut bytes);
+            bytes = prefixed;
+        }
+    }
+    Ok(bytes)
+}
+
 fn create_input_sample(
     byte_len: usize,
     timestamp: i64,
@@ -1012,6 +1173,36 @@ mod tests {
         assert_eq!(parse_h264_ref_frames(Some("17")), DEFAULT_H264_REF_FRAMES);
         assert_eq!(parse_h264_ref_frames(Some("bad")), DEFAULT_H264_REF_FRAMES);
     }
+    #[test]
+    fn dxgi_nv12_surface_can_feed_a_media_foundation_sample() {
+        use super::{MediaFoundationRuntime, create_dxgi_input_sample};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+        use windows::core::Interface;
+
+        let Ok(_runtime) = MediaFoundationRuntime::start() else {
+            return;
+        };
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let Ok(surface) = device.create_texture(64, 64, DXGI_FORMAT_NV12, 0) else {
+            return;
+        };
+        let sample = create_dxgi_input_sample(&surface, 123, 456).expect("DXGI sample");
+        unsafe {
+            assert_eq!(sample.GetSampleTime().unwrap(), 123);
+            assert_eq!(sample.GetSampleDuration().unwrap(), 456);
+            assert_eq!(sample.GetBufferCount().unwrap(), 1);
+        }
+        let buffer = unsafe { sample.GetBufferByIndex(0).unwrap() };
+        assert!(
+            buffer
+                .cast::<super::IMF2DBuffer>()
+                .and_then(|buffer2d| unsafe { buffer2d.GetContiguousLength() })
+                .is_ok_and(|length| length >= 64 * 64 * 3 / 2)
+        );
+    }
+
     #[test]
     fn quality_mode_requests_higher_encoder_complexity() {
         assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));

@@ -853,6 +853,9 @@ struct CapturedFrame {
     /// any unseen frame this one replaced in the capture slot. `None` means
     /// the backend cannot prove which macroblocks are unchanged.
     dirty_rects: Option<Arc<Vec<DirtyRect>>>,
+    /// GPU-resident BGRA pixels when DXGI capture is feeding a hardware
+    /// encoder directly. CPU fallback consumers read this texture back lazily.
+    gpu: Option<GpuFrameRef>,
     /// Sink this frame returns its pixel buffer to on drop, when it came from
     /// a recycling backend.
     recycle: Option<RecycledFrames>,
@@ -943,11 +946,11 @@ impl LatestFrame {
             Some(native),
             content_dimensions,
             captured_at,
+            None,
         )
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
-    #[allow(clippy::too_many_arguments)]
     fn replace_impl(
         &self,
         frame: Frame,
@@ -966,6 +969,31 @@ impl LatestFrame {
             native,
             None,
             Instant::now(),
+            None,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    fn replace_hint_gpu(
+        &self,
+        frame: Frame,
+        format: PixelFormat,
+        backend_changed: Option<bool>,
+        emit_gen: u64,
+        dirty_rects: Option<Vec<DirtyRect>>,
+        gpu: Option<GpuFrameRef>,
+    ) -> bool {
+        self.replace_impl_at(
+            frame,
+            format,
+            backend_changed,
+            emit_gen,
+            dirty_rects,
+            None,
+            None,
+            Instant::now(),
+            gpu,
         )
     }
 
@@ -980,6 +1008,7 @@ impl LatestFrame {
         native: Option<NativeVideoFrame>,
         content_dimensions: Option<(u32, u32)>,
         captured_at: Instant,
+        gpu: Option<GpuFrameRef>,
     ) -> bool {
         let Ok(mut slot) = self.slot.lock() else {
             return false;
@@ -1006,6 +1035,7 @@ impl LatestFrame {
             backend_changed,
             emit_gen,
             dirty_rects,
+            gpu,
             recycle: (emit_gen > 0).then(|| self.recycled.clone()),
         });
         if let Ok(mut last) = self.last.lock() {
@@ -1128,6 +1158,11 @@ impl CaptureRecorder {
 
 pub(crate) use crate::pixel_format::PixelFormat;
 
+#[cfg(target_os = "windows")]
+pub(crate) type GpuFrameRef = Arc<crate::windows_gpu::GpuTexture>;
+#[cfg(not(target_os = "windows"))]
+pub(crate) type GpuFrameRef = ();
+
 pub(crate) type RgbaFrame<'a> = crate::display::RgbaFrame<'a>;
 
 pub(crate) trait FrameEncoder {
@@ -1176,6 +1211,18 @@ pub(crate) trait FrameEncoder {
     /// only accepts CPU pixels and the caller should materialize its fallback frame.
     #[cfg(target_os = "macos")]
     fn encode_native_macos(&mut self, _frame: &NativeVideoFrame) -> Result<Option<EncodedFrame>> {
+        Ok(None)
+    }
+    /// Encodes a GPU-resident BGRA texture without a CPU readback when the
+    /// backend supports it. `Ok(None)` means the active backend has no
+    /// GPU-direct input path and the caller should use its CPU fallback.
+    #[cfg(target_os = "windows")]
+    fn encode_d3d11(
+        &mut self,
+        _gpu: &crate::windows_gpu::GpuTexture,
+        _target_width: u32,
+        _target_height: u32,
+    ) -> Result<Option<EncodedFrame>> {
         Ok(None)
     }
     /// (tier, switches) for encoders with content-driven parameter negotiation.
@@ -2037,8 +2084,11 @@ impl CaptureEncoder {
             .id()
             .context("cannot read primary display identifier")?
             .to_string();
+        let gpu_capture = encoder
+            .selected_hardware()
+            .is_some_and(|hardware| hardware.id == "media-foundation");
         let (recorder, latest_frame, forwarder) =
-            start_capture(&monitor, stats, Some((max_width, max_height)))?;
+            start_capture(&monitor, stats, Some((max_width, max_height)), gpu_capture)?;
         Ok(Self {
             recorder,
             forwarder,
@@ -2105,8 +2155,14 @@ impl CaptureEncoder {
         // Start the replacement while the current recorder is still valid. If the new display
         // cannot be opened, the caller keeps the current stream instead of losing video merely
         // because a display-selection request was invalid or temporarily unavailable.
-        let (recorder, latest_frame, forwarder) =
-            start_capture(&monitor, self.latest_frame.stats.clone(), None)?;
+        let (recorder, latest_frame, forwarder) = start_capture(
+            &monitor,
+            self.latest_frame.stats.clone(),
+            None,
+            self.encoder
+                .selected_hardware()
+                .is_some_and(|hardware| hardware.id == "media-foundation"),
+        )?;
         self.latest_frame.stopped.store(true, Ordering::Release);
         if let Some(old_recorder) = self.recorder.take() {
             old_recorder.stop();
@@ -2210,6 +2266,13 @@ impl CaptureEncoder {
         let (content_width, content_height) = captured.content_dimensions();
         let (target_width, target_height) =
             fit_dimensions(content_width, content_height, max_width, max_height);
+        if target_width == 0
+            || target_height == 0
+            || target_width % 2 != 0
+            || target_height % 2 != 0
+        {
+            bail!("captured display dimensions must be non-zero and even");
+        }
 
         #[cfg(target_os = "macos")]
         if captured.native.is_some()
@@ -2265,6 +2328,50 @@ impl CaptureEncoder {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        if self.psnr.is_none()
+            && let Some(gpu) = captured.gpu.as_deref()
+        {
+            let encode_started = Instant::now();
+            self.latest_frame.stats.preprocess_ns.fetch_add(
+                encode_started.duration_since(preprocess_started).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+            self.latest_frame
+                .stats
+                .encode_attempts
+                .fetch_add(1, Ordering::Relaxed);
+            let color_before = self.encoder.color_convert_ns();
+            if let Some(encoded) = self
+                .encoder
+                .encode_d3d11(gpu, target_width, target_height)?
+            {
+                let encoded_at = Instant::now();
+                self.latest_frame.stats.backend_ns.fetch_add(
+                    encoded_at.duration_since(encode_started).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                self.latest_frame.stats.color_convert_ns.fetch_add(
+                    self.encoder.color_convert_ns().saturating_sub(color_before),
+                    Ordering::Relaxed,
+                );
+                if encoded.bytes.is_empty() {
+                    self.latest_frame
+                        .stats
+                        .empty_encodes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok((
+                    encoded,
+                    TimingSample {
+                        capture_to_encode: encoded_at.saturating_duration_since(*captured_at),
+                        encode: encoded_at.saturating_duration_since(encode_started),
+                        queue: preprocess_started.saturating_duration_since(*captured_at),
+                    },
+                ));
+            }
+        }
+
         let cpu_fallback;
         let frame = if frame.raw.is_empty()
             && let Some(native) = captured.native.as_ref()
@@ -2275,6 +2382,21 @@ impl CaptureEncoder {
                 .fetch_add(1, Ordering::Relaxed);
             cpu_fallback = native.to_bgra_frame()?;
             &cpu_fallback
+        } else {
+            frame
+        };
+        #[cfg(target_os = "windows")]
+        let gpu_cpu_fallback;
+        #[cfg(target_os = "windows")]
+        let frame = if frame.raw.is_empty()
+            && let Some(gpu) = captured.gpu.as_deref()
+        {
+            gpu_cpu_fallback = Frame::new(
+                frame.width,
+                frame.height,
+                gpu.device().read_texture(gpu.texture())?,
+            );
+            &gpu_cpu_fallback
         } else {
             frame
         };
@@ -2728,6 +2850,53 @@ impl EncoderBackend {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn encode_d3d11(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        loop {
+            let active = self.active.as_mut().context("no active video encoder")?;
+            let encoded = active
+                .encoder
+                .encode_d3d11(gpu, target_width, target_height)
+                .and_then(|frame| {
+                    if let Some(frame) = frame {
+                        if active.needs_initial_idr {
+                            crate::codec::validate_initial_access_unit(
+                                self.settings.codec,
+                                &frame.bytes,
+                            )?;
+                            active.needs_initial_idr = false;
+                        }
+                        Ok(Some(frame))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            match encoded {
+                Ok(frame) => return Ok(frame),
+                Err(error) => {
+                    let Some(hardware) = active.hardware else {
+                        return Err(error);
+                    };
+                    tracing::warn!(backend = hardware.name, %error, "GPU-direct hardware encode failed; switching encoder backend");
+                    self.activate_next(Some(error.context(hardware.name)))?;
+                    if self
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.hardware)
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
     fn selected_hardware(&self) -> Option<&'static HardwareBackend> {
         self.active.as_ref().and_then(|active| active.hardware)
     }
@@ -3028,12 +3197,13 @@ fn start_capture(
     monitor: &Monitor,
     stats: Arc<PipelineStats>,
     max_dimensions: Option<(u32, u32)>,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_capture: bool,
 ) -> Result<StartedCapture> {
     let _ = max_dimensions;
     #[cfg(target_os = "windows")]
     {
         if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
-            match media_dxgi::start(monitor, stats.clone()) {
+            match media_dxgi::start(monitor, stats.clone(), gpu_capture) {
                 Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
                 Err(error) => {
                     tracing::debug!(%error, "DXGI duplication unavailable; falling back to GDI capture")
@@ -5487,6 +5657,7 @@ mod tests {
             backend_changed: None,
             emit_gen: 0,
             dirty_rects: None,
+            gpu: None,
             recycle: None,
         };
         let mut next = previous.clone();
@@ -6070,6 +6241,7 @@ mod tests {
             backend_changed: None,
             emit_gen: 0,
             dirty_rects: None,
+            gpu: None,
             recycle: None,
         };
         let (frame, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();

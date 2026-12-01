@@ -13,14 +13,13 @@ use std::time::{Duration, Instant};
 use crate::display::{Frame, Monitor};
 use crate::dxgi_recovery::DxgiRecoveryBudget;
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HMODULE, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
+
+use crate::windows_gpu::{GpuDevice, GpuTexture, gpu_texture_capacity};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
@@ -37,6 +36,7 @@ use super::{DirtyRect, LatestFrame, PipelineStats};
 type Patch = (RECT, Vec<u8>);
 /// Dirty-region pixels of a contiguous run of small-dirty emits.
 type PatchLog = std::collections::VecDeque<(u64, Vec<Patch>)>;
+type AcquiredFrame = (Frame, Vec<DirtyRect>, Option<Arc<GpuTexture>>);
 
 static ACTIVE_OUTPUTS: OnceLock<(Mutex<HashSet<usize>>, Condvar)> = OnceLock::new();
 
@@ -99,9 +99,12 @@ impl Drop for OutputPermit {
 
 struct Duplication {
     factory: IDXGIFactory1,
-    context: ID3D11DeviceContext,
+    device: Arc<GpuDevice>,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    gpu_requested: bool,
+    gpu_active: bool,
+    gpu_frames: Vec<Arc<GpuTexture>>,
     _permit: OutputPermit,
     width: u32,
     height: u32,
@@ -117,6 +120,24 @@ struct Duplication {
     /// A recycled buffer emitted at gen >= log_base - 1 can be brought
     /// current by replaying the log.
     log_base: u64,
+}
+
+fn clip_dirty_rects(width: u32, height: u32, rects: &[RECT]) -> Vec<DirtyRect> {
+    rects
+        .iter()
+        .filter_map(|rect| {
+            let left = rect.left.max(0) as u32;
+            let top = rect.top.max(0) as u32;
+            let right = (rect.right.max(0) as u32).min(width);
+            let bottom = (rect.bottom.max(0) as u32).min(height);
+            (right > left && bottom > top).then_some(DirtyRect {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        })
+        .collect()
 }
 
 fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u8]) {
@@ -143,39 +164,15 @@ fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u
     }
 }
 
-fn create_device() -> Result<ID3D11Device> {
-    unsafe {
-        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-            let mut device = None;
-            if let Ok(()) = D3D11CreateDevice(
-                None,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            ) && let Some(device) = device
-            {
-                return Ok(device);
-            }
-        }
-        bail!("D3D11CreateDevice failed for hardware and WARP drivers")
-    }
-}
-
 impl Duplication {
-    fn new(h_monitor: HMONITOR) -> Result<Self> {
-        Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?)
+    fn new(h_monitor: HMONITOR, gpu_requested: bool) -> Result<Self> {
+        Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?, gpu_requested)
     }
 
-    fn with_permit(h_monitor: HMONITOR, permit: OutputPermit) -> Result<Self> {
+    fn with_permit(h_monitor: HMONITOR, permit: OutputPermit, gpu_requested: bool) -> Result<Self> {
         unsafe {
-            let device = create_device()?;
-            let dxgi_device = device.cast::<IDXGIDevice>()?;
-            let context = device.GetImmediateContext()?;
+            let device = GpuDevice::create()?;
+            let dxgi_device = device.device().cast::<IDXGIDevice>()?;
             let adapter = dxgi_device.GetAdapter()?;
             let factory = adapter.GetParent::<IDXGIFactory1>()?;
             let mut index = 0;
@@ -187,7 +184,7 @@ impl Duplication {
                 if output.GetDesc()?.Monitor == h_monitor {
                     let output1 = output.cast::<IDXGIOutput1>()?;
                     let duplication = output1
-                        .DuplicateOutput(&device)
+                        .DuplicateOutput(device.device())
                         .context("DuplicateOutput failed")?;
                     let desc = output.GetDesc()?;
                     let width =
@@ -210,13 +207,18 @@ impl Duplication {
                         MiscFlags: 0,
                     };
                     let mut staging = None;
-                    device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+                    device
+                        .device()
+                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
                     let staging = staging.context("staging texture creation failed")?;
                     return Ok(Self {
                         factory,
-                        context,
+                        device,
                         duplication,
                         staging,
+                        gpu_requested,
+                        gpu_active: gpu_requested,
+                        gpu_frames: Vec::new(),
                         _permit: permit,
                         width,
                         height,
@@ -241,11 +243,7 @@ impl Duplication {
     /// last (emit_gen == self.emit_gen) comes back once every Arc is dropped,
     /// still holding the previous image — patching intervening and current
     /// dirty rects makes it current without a full-frame copy.
-    fn acquire(
-        &mut self,
-        timeout_ms: u32,
-        latest: &LatestFrame,
-    ) -> Result<Option<(Frame, Vec<DirtyRect>)>> {
+    fn acquire(&mut self, timeout_ms: u32, latest: &LatestFrame) -> Result<Option<AcquiredFrame>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         unsafe {
@@ -260,7 +258,7 @@ impl Duplication {
                 return Err(error.into());
             }
         }
-        let result = (|| -> Result<Option<(Frame, Vec<DirtyRect>)>> {
+        let result = (|| -> Result<Option<AcquiredFrame>> {
             if info.LastPresentTime == 0 {
                 return Ok(None);
             }
@@ -278,6 +276,7 @@ impl Duplication {
             if desc.Width != self.width || desc.Height != self.height {
                 self.width = desc.Width;
                 self.height = desc.Height;
+                self.gpu_frames.clear();
                 // Mode change: treat the whole frame as dirty.
                 rects = vec![RECT {
                     left: 0,
@@ -285,6 +284,31 @@ impl Duplication {
                     right: desc.Width as i32,
                     bottom: desc.Height as i32,
                 }];
+            }
+            let dirty = clip_dirty_rects(self.width, self.height, &rects);
+            if self.gpu_active {
+                let copy_started = Instant::now();
+                match self.copy_gpu_frame(&texture) {
+                    Ok(gpu) => {
+                        latest
+                            .stats
+                            .capture_ns
+                            .fetch_add(copy_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        self.emit_gen += 1;
+                        self.patch_log.clear();
+                        self.log_base = self.emit_gen + 1;
+                        return Ok(Some((
+                            Frame::new(self.width, self.height, Vec::new()),
+                            dirty,
+                            Some(gpu),
+                        )));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "GPU capture texture unavailable; using CPU readback");
+                        self.gpu_active = false;
+                        self.gpu_frames.clear();
+                    }
+                }
             }
             // A recycled buffer emitted at gen g already contains the image
             // through emit g; it can be brought current iff every emit in
@@ -344,22 +368,11 @@ impl Duplication {
                     self.log_base = self.emit_gen + 1;
                 }
             }
-            let dirty = rects
-                .iter()
-                .filter_map(|rect| {
-                    let left = rect.left.max(0) as u32;
-                    let top = rect.top.max(0) as u32;
-                    let right = (rect.right.max(0) as u32).min(self.width);
-                    let bottom = (rect.bottom.max(0) as u32).min(self.height);
-                    (right > left && bottom > top).then_some(DirtyRect {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    })
-                })
-                .collect();
-            Ok(Some((Frame::new(self.width, self.height, emit), dirty)))
+            Ok(Some((
+                Frame::new(self.width, self.height, emit),
+                dirty,
+                None,
+            )))
         })();
         unsafe {
             let _ = self.duplication.ReleaseFrame();
@@ -427,6 +440,24 @@ impl Duplication {
         }
     }
 
+    fn copy_gpu_frame(&mut self, texture: &ID3D11Texture2D) -> Result<Arc<GpuTexture>> {
+        let index = self.gpu_frames.iter().position(|frame| {
+            Arc::strong_count(frame) == 1 && frame.dimensions() == (self.width, self.height)
+        });
+        let index = match index {
+            Some(index) => index,
+            None if self.gpu_frames.len() < gpu_texture_capacity() => {
+                let frame = GpuTexture::new(self.device.clone(), self.width, self.height)?;
+                self.gpu_frames.push(frame);
+                self.gpu_frames.len() - 1
+            }
+            None => bail!("all GPU capture textures are still referenced by encoders"),
+        };
+        let frame = self.gpu_frames[index].clone();
+        self.device.copy_texture(frame.texture(), texture);
+        Ok(frame)
+    }
+
     /// Replays the logged dirty-region pixels newer than `buf`'s generation
     /// so a recycled emit buffer matches the current accumulated image.
     fn replay_patches(&self, buf_gen: u64, buf: &mut [u8]) {
@@ -437,11 +468,11 @@ impl Duplication {
     /// This is the cold path used when no recyclable previous emission exists.
     fn copy_full(&mut self, texture: &ID3D11Texture2D, emit: &mut [u8]) -> Result<()> {
         unsafe {
-            self.context
-                .CopySubresourceRegion(&self.staging, 0, 0, 0, 0, texture, 0, None);
+            let _guard = self.device.lock_context();
+            let context = self.device.context();
+            context.CopySubresourceRegion(&self.staging, 0, 0, 0, 0, texture, 0, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
             let width = self.width as usize;
@@ -451,7 +482,7 @@ impl Duplication {
                 let start = y * row_bytes;
                 emit[start..start + row_bytes].copy_from_slice(src_row);
             }
-            self.context.Unmap(&self.staging, 0);
+            context.Unmap(&self.staging, 0);
         }
         Ok(())
     }
@@ -489,6 +520,8 @@ impl Duplication {
         log_patches: bool,
     ) -> Result<Option<Vec<Patch>>> {
         unsafe {
+            let _guard = self.device.lock_context();
+            let context = self.device.context();
             for rect in rects {
                 if rect.right <= rect.left || rect.bottom <= rect.top {
                     continue;
@@ -501,7 +534,7 @@ impl Duplication {
                     front: 0,
                     back: 1,
                 };
-                self.context.CopySubresourceRegion(
+                context.CopySubresourceRegion(
                     &self.staging,
                     0,
                     rect.left as u32,
@@ -513,8 +546,7 @@ impl Duplication {
                 );
             }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
             let mut logged = log_patches.then(Vec::new);
@@ -541,7 +573,7 @@ impl Duplication {
                     log.push((*rect, bytes));
                 }
             }
-            self.context.Unmap(&self.staging, 0);
+            context.Unmap(&self.staging, 0);
             Ok(logged)
         }
     }
@@ -553,13 +585,14 @@ impl Duplication {
 pub(super) fn start(
     monitor: &Monitor,
     stats: Arc<PipelineStats>,
+    gpu_requested: bool,
 ) -> Result<(Arc<LatestFrame>, JoinHandle<()>)> {
     // xcap encodes the raw HMONITOR pointer in `id()`.
     let h_monitor_raw = monitor.id()? as usize;
     let h_monitor = HMONITOR(h_monitor_raw as *mut _);
     // Prove the duplication can be created on this thread before spawning —
     // failure here takes the xcap fallback instead of a dead capture thread.
-    let dup = Duplication::new(h_monitor)?;
+    let dup = Duplication::new(h_monitor, gpu_requested)?;
     let latest = Arc::new(LatestFrame {
         stats,
         ..Default::default()
@@ -599,6 +632,7 @@ fn recreate_bounded(
     h_monitor: HMONITOR,
     dup: &mut Option<Duplication>,
     budget: &mut DxgiRecoveryBudget,
+    gpu_requested: bool,
 ) -> bool {
     // Windows allows only one duplication of an output. Release the stale COM
     // objects before opening their replacement; creating the replacement first
@@ -608,7 +642,7 @@ fn recreate_bounded(
         return false;
     };
     std::thread::sleep(delay);
-    match Duplication::new(h_monitor) {
+    match Duplication::new(h_monitor, gpu_requested) {
         Ok(next) => {
             *dup = Some(next);
         }
@@ -623,6 +657,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     #[cfg(windows)]
     let _mmcss = crate::media::register_mmcss();
     let h_monitor = HMONITOR(h_monitor_raw as *mut _);
+    let gpu_requested = dup.gpu_requested;
     let mut dup = Some(dup);
     // A process/system suspend can invalidate the desktop-duplication session
     // without returning ACCESS_LOST: after resume AcquireNextFrame only times
@@ -647,7 +682,9 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let loop_started = Instant::now();
         let resumed = capture_loop_resumed(previous_loop, loop_started);
         previous_loop = loop_started;
-        if dup.is_none() && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
+        if dup.is_none()
+            && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested)
+        {
             tracing::warn!("DXGI duplication recovery failed repeatedly; capture thread exiting");
             return;
         }
@@ -658,7 +695,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
             // Display topology, mode, or HDR state changed: rebuild immediately
             // rather than waiting for AcquireNextFrame starvation.
             starvation_since = None;
-            if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
+            if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested) {
                 tracing::warn!(
                     "DXGI duplication recovery failed repeatedly after factory invalidation; capture thread exiting"
                 );
@@ -674,16 +711,17 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         };
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
-            Ok(Some((frame, dirty))) => {
+            Ok(Some((frame, dirty, gpu))) => {
                 recovery_budget.record_healthy_capture();
                 starvation_since = None;
                 // Backend-verified change: producer skips the memcmp.
-                if !latest.replace_hint(
+                if !latest.replace_hint_gpu(
                     frame,
                     super::PixelFormat::Bgra,
                     Some(true),
                     emit_gen,
                     Some(dirty),
+                    gpu,
                 ) {
                     return;
                 }
@@ -709,7 +747,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // same way: a live session on a changing desktop never goes
                 // seconds without a frame.
                 if (resumed || starved)
-                    && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget)
+                    && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested)
                 {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
@@ -734,7 +772,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // Desktop switch, UAC/secure desktop, mode change, or GPU TDR:
                 // rebuild the duplication and D3D11 device.
                 starvation_since = None;
-                if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget) {
+                if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested) {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
                     );
@@ -760,6 +798,42 @@ mod tests {
 
     fn replay_patches_for_test(width: u32, buf_gen: u64, log: &PatchLog, buf: &mut [u8]) {
         replay_patch_log(width, buf_gen, log, buf);
+    }
+
+    #[test]
+    fn real_gpu_capture_exposes_pixels_or_cpu_fallback() {
+        let Some(monitor) = Monitor::all()
+            .ok()
+            .and_then(|monitors| monitors.into_iter().next())
+        else {
+            return;
+        };
+        let stats = Arc::new(PipelineStats::default());
+        let Ok((latest, thread)) = start(&monitor, stats, true) else {
+            return;
+        };
+        let acquired = latest.take(Duration::from_secs(3));
+        latest.stopped.store(true, Ordering::Release);
+        let _ = thread.join();
+        let Ok((captured, _)) = acquired else {
+            return;
+        };
+        if let Some(gpu) = captured.gpu.as_deref() {
+            assert_eq!(
+                gpu.dimensions(),
+                (captured.frame.width, captured.frame.height)
+            );
+            assert!(captured.frame.raw.is_empty());
+            assert_eq!(
+                gpu.device().read_texture(gpu.texture()).unwrap().len(),
+                captured.frame.width as usize * captured.frame.height as usize * 4
+            );
+        } else {
+            assert_eq!(
+                captured.frame.raw.len(),
+                captured.frame.width as usize * captured.frame.height as usize * 4
+            );
+        }
     }
 
     #[test]
