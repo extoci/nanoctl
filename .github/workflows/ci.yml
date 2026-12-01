@@ -282,10 +282,12 @@ jobs:
         run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0620
       # Run the official CLI directly instead of the hosted Action. The Action's license/API
       # validation can fail on organization repositories because of third-party rate limits even
-      # when the scanner itself reports no findings.
+      # when the scanner itself reports no findings. Scope git log to HEAD so fetch-depth: 0
+      # does not scan unrelated remote branches (origin/*) and fail every open PR when another
+      # branch contains a finding.
       - name: Scan git history for secrets
         run: |
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/repo:ro" \
             ghcr.io/gitleaks/gitleaks@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4 \
-            git --redact --no-banner /repo
+            git --redact --verbose --no-banner --log-opts=HEAD /repo
