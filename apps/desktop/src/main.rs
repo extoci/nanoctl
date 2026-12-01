@@ -96,6 +96,7 @@ struct AppView {
     frame_h: f64,
     mods: (bool, bool, bool, bool),
     capslock: bool,
+    keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
     focus_subscription: Option<Subscription>,
     window_active: bool,
@@ -151,6 +152,7 @@ impl Render for AppView {
                     push_log(&mut self.logs, self.status.clone());
                     self.session = None;
                     self.mods = (false, false, false, false);
+                    self.keys.clear();
                     self.mouse_buttons.clear();
                     #[cfg(target_os = "macos")]
                     {
@@ -213,7 +215,7 @@ impl Render for AppView {
             .bg(rgb(0x050505))
             .text_color(rgb(0xf2f2f2))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, true, w, cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, w, cx)))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
             .on_modifiers_changed(
                 cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
@@ -1555,11 +1557,15 @@ impl AppView {
     fn release_remote_inputs(&mut self) {
         self.mods = (false, false, false, false);
         self.mouse_buttons.clear();
+        let releases = self.keys.release_all();
         if let Some(session) = &self.session {
+            for release in releases {
+                session.send_input(release);
+            }
             session.send_input(encode_release());
         }
     }
-    fn key(&mut self, e: &KeyDownEvent, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.more_open && e.keystroke.key == "escape" {
             self.more_open = false;
             cx.notify();
@@ -1656,34 +1662,22 @@ impl AppView {
             .host
             .as_ref()
             .is_some_and(|h| h.platform.as_deref() == Some("windows"));
-        let (code, key) = map_key_for_host(
+        if let Some(b) = self.keys.press(
             &e.keystroke.key,
             e.keystroke.key_char.as_deref(),
             windows_host,
             self.store.command_to_control,
-        );
-        if let Some(b) = encode_key(down, e.is_held, &code, &key) {
+            e.is_held,
+        ) {
             if let Some(s) = &self.session {
                 s.send_input(b)
             }
         }
     }
     fn key_up(&mut self, e: &gpui::KeyUpEvent, _: &mut Context<Self>) {
-        if self.session.is_some() {
-            let windows_host = self
-                .host
-                .as_ref()
-                .is_some_and(|h| h.platform.as_deref() == Some("windows"));
-            let (code, key) = map_key_for_host(
-                &e.keystroke.key,
-                e.keystroke.key_char.as_deref(),
-                windows_host,
-                self.store.command_to_control,
-            );
-            if let Some(b) = encode_key(false, false, &code, &key) {
-                if let Some(s) = &self.session {
-                    s.send_input(b)
-                }
+        if let Some(b) = self.keys.release(&e.keystroke.key) {
+            if let Some(s) = &self.session {
+                s.send_input(b)
             }
         }
     }
@@ -1915,6 +1909,7 @@ fn main() {
                         frame_h: 0.0,
                         mods: (false, false, false, false),
                         capslock: window.capslock().on,
+                        keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
                         focus_subscription: None,
                         window_active: true,
@@ -1967,6 +1962,45 @@ fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> 
     } else {
         SessionShortcutPress::Fresh(shortcut)
     })
+}
+
+#[derive(Default)]
+struct RemoteKeys(std::collections::BTreeMap<String, (String, String)>);
+
+impl RemoteKeys {
+    fn press(
+        &mut self,
+        raw_key: &str,
+        key_char: Option<&str>,
+        windows_host: bool,
+        command_to_control: bool,
+        repeat: bool,
+    ) -> Option<Vec<u8>> {
+        let physical_code = dom_key_code(raw_key);
+        if let Some((code, key)) = self.0.get(&physical_code) {
+            return encode_key(true, repeat, code, key);
+        }
+        let (code, key) = map_key_for_host(raw_key, key_char, windows_host, command_to_control);
+        let bytes = encode_key(true, repeat, &code, &key)?;
+        self.0.insert(physical_code, (code, key));
+        Some(bytes)
+    }
+
+    fn release(&mut self, raw_key: &str) -> Option<Vec<u8>> {
+        let (code, key) = self.0.remove(&dom_key_code(raw_key))?;
+        encode_key(false, false, &code, &key)
+    }
+
+    fn release_all(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.0)
+            .into_values()
+            .filter_map(|(code, key)| encode_key(false, false, &code, &key))
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 #[derive(Default)]
@@ -2358,7 +2392,7 @@ mod input_tests {
     }
 
     #[test]
-    fn shifted_keys_release_the_same_dom_code_after_shift_is_released() {
+    fn shifted_keys_release_the_same_identity_after_shift_is_released() {
         for (shifted, plain, code) in [
             ("!", "1", "Digit1"),
             ("@", "2", "Digit2"),
@@ -2381,18 +2415,59 @@ mod input_tests {
             ("<", ",", "Comma"),
             (">", ".", "Period"),
             ("?", "/", "Slash"),
+            ("A", "a", "KeyA"),
         ] {
-            let (down_code, down_key) = map_key_for_host(shifted, Some(shifted), false, false);
-            let (up_code, up_key) = map_key_for_host(plain, Some(plain), false, false);
-            assert_eq!(down_code, code);
-            assert_eq!(up_code, code);
-            let down = encode_key(true, false, &down_code, &down_key).unwrap();
-            let up = encode_key(false, false, &up_code, &up_key).unwrap();
+            let mut keys = RemoteKeys::default();
+            keys.press("shift", None, false, false, false).unwrap();
+            let down = keys
+                .press(shifted, Some(shifted), false, false, false)
+                .unwrap();
+            keys.release("shift").unwrap();
+            let up = keys.release(plain).unwrap();
             assert_eq!(down[1], 0);
             assert_eq!(up[1], 1);
             assert_eq!(&down[4..4 + down[2] as usize], code.as_bytes());
             assert_eq!(&up[4..4 + up[2] as usize], code.as_bytes());
+            assert_eq!(&down[4 + down[2] as usize..], shifted.as_bytes());
+            assert_eq!(&down[4 + down[2] as usize..], &up[4 + up[2] as usize..]);
+            assert_eq!(keys.release(plain), None);
         }
+    }
+
+    #[test]
+    fn repeated_keys_and_focus_loss_keep_the_initial_identity() {
+        let mut keys = RemoteKeys::default();
+        let down = keys.press("!", Some("!"), false, false, false).unwrap();
+        let repeat = keys.press("1", Some("1"), false, false, true).unwrap();
+        assert_eq!(repeat[1], 2);
+        assert_eq!(&down[2..], &repeat[2..]);
+        let letter = keys.press("A", Some("A"), false, false, false).unwrap();
+        let releases = keys.release_all();
+        assert_eq!(releases.len(), 2);
+        for press in [down, letter] {
+            assert!(
+                releases
+                    .iter()
+                    .any(|up| up[1] == 1 && up[2..] == press[2..])
+            );
+        }
+        assert!(keys.release_all().is_empty());
+        assert_eq!(keys.release("1"), None);
+        assert_eq!(keys.release("a"), None);
+        keys.press("1", Some("1"), false, false, false).unwrap();
+        keys.clear();
+        assert_eq!(keys.release("1"), None);
+    }
+
+    #[test]
+    fn remapped_keys_release_the_identity_sent_before_the_setting_changed() {
+        let mut keys = RemoteKeys::default();
+        let down = keys.press("cmd", None, true, true, false).unwrap();
+        let repeat = keys.press("cmd", None, true, false, true).unwrap();
+        let up = keys.release("cmd").unwrap();
+        assert_eq!(&down[4..], b"ControlLeftControl");
+        assert_eq!(&down[2..], &repeat[2..]);
+        assert_eq!(&down[2..], &up[2..]);
     }
 
     #[test]
