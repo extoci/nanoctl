@@ -58,6 +58,8 @@ mod resize;
 
 const VIDEO_DELIVERY_FAILURE_GRACE: Duration = Duration::from_secs(15);
 const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const VIDEO_PACKET_PACING_BATCH: usize = 16;
+const VIDEO_PACKET_PACING_BITS_PER_SECOND: u128 = 800_000_000;
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(20);
 
@@ -71,6 +73,11 @@ const VIDEO_FLAG_HEARTBEAT: u8 = 8;
 fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     let chunk = crate::udp_transport::UDP_VIDEO_CHUNK;
     video_data_messages_with_chunk(seq, is_keyframe, data, chunk)
+}
+
+fn video_packet_pacing_delay(wire_bytes: u64, elapsed: Duration) -> Duration {
+    let nanos = u128::from(wire_bytes) * 8 * 1_000_000_000 / VIDEO_PACKET_PACING_BITS_PER_SECOND;
+    Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64).saturating_sub(elapsed)
 }
 
 fn video_data_messages_with_chunk(
@@ -4090,8 +4097,14 @@ fn spawn_video_inner(
                     let mut sent = 0_u64;
                     let mut failed = false;
                     for (index, message) in messages.iter().enumerate() {
-                        if is_idr && index > 0 && index % 4 == 0 {
-                            tokio::time::sleep(Duration::from_micros(250)).await;
+                        // Sunshine shapes video at roughly 80% of 1Gbps after small batches.
+                        // Do that for every access unit: scene-change deltas can be as bursty
+                        // as IDRs, and deadline-based pacing avoids cumulative timer oversleep.
+                        if index > 0 && index % VIDEO_PACKET_PACING_BATCH == 0 {
+                            let delay = video_packet_pacing_delay(sent, sent_at.elapsed());
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                         }
                         match await_video_delivery(async {
                             if sink.send_video(message, is_idr).await? { Ok(()) } else { bail!("UDP peer is unavailable") }
@@ -4202,7 +4215,7 @@ mod tests {
         SoftwareEncoder, TimingSample, TimingSamples, VIDEO_DELIVERY_FAILURE_GRACE,
         annex_b_nal_types, avcc_to_annex_b, await_video_delivery, bitrate_target,
         delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        video_heartbeat_message, video_packet_pacing_delay, viewport_scaled_rate,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
@@ -4241,6 +4254,22 @@ mod tests {
 
         let heartbeat = video_heartbeat_message(0x0102_0304);
         assert_eq!(&heartbeat[..], &[4, 3, 2, 1, 8]);
+    }
+
+    #[test]
+    fn video_packet_pacing_uses_a_deadline_instead_of_accumulating_oversleep() {
+        // An 18,880-byte batch at 800Mbps has a 188.8us budget.
+        let batch_wire_bytes = 18_880;
+        let delay = video_packet_pacing_delay(batch_wire_bytes, Duration::ZERO);
+        assert_eq!(delay, Duration::from_nanos(188_800));
+        assert_eq!(
+            video_packet_pacing_delay(batch_wire_bytes, Duration::from_micros(100)),
+            Duration::from_nanos(88_800)
+        );
+        assert_eq!(
+            video_packet_pacing_delay(batch_wire_bytes, Duration::from_millis(2)),
+            Duration::ZERO
+        );
     }
 
     #[test]
