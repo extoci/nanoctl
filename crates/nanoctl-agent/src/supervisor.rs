@@ -11,7 +11,6 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONSECUTIVE_CRASHES: u32 = 10;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,7 +19,6 @@ struct SupervisorPolicy {
     max_backoff: Duration,
     stable_run: Duration,
     shutdown_timeout: Duration,
-    kill_wait_timeout: Duration,
     max_consecutive_crashes: u32,
 }
 
@@ -31,7 +29,6 @@ impl Default for SupervisorPolicy {
             max_backoff: MAX_BACKOFF,
             stable_run: STABLE_RUN,
             shutdown_timeout: SHUTDOWN_TIMEOUT,
-            kill_wait_timeout: KILL_WAIT_TIMEOUT,
             max_consecutive_crashes: MAX_CONSECUTIVE_CRASHES,
         }
     }
@@ -122,9 +119,12 @@ async fn supervise_with_policy(
                 let reason = result.as_ref().copied().unwrap_or("stop monitor failed");
                 drop(pipe);
                 match timeout(policy.shutdown_timeout, worker.wait()).await {
-                    Ok(wait_result) => {
-                        let status = wait_result.context("cannot wait for the agent worker")?;
+                    Ok(Ok(status)) => {
                         tracing::info!(%status, code = status.code(), reason, "agent worker stopped");
+                        return result.map(|_| ());
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, reason, "cannot wait for agent worker shutdown; terminating it");
                     }
                     Err(_) => {
                         tracing::warn!(
@@ -132,23 +132,24 @@ async fn supervise_with_policy(
                             reason,
                             "Agent worker did not stop in time; terminating it"
                         );
-                        if let Err(error) = worker.start_kill() {
-                            tracing::warn!(%error, reason, "agent worker kill request returned an error");
+                    }
+                }
+                if let Err(error) = worker.start_kill() {
+                    tracing::warn!(%error, reason, "agent worker kill request returned an error");
+                }
+                // Releasing ServiceControl lets stop report success and a replacement start.
+                // Keep the supervisor alive until the worker has actually exited, even if
+                // kernel I/O cancellation delays termination. The stop command has its own
+                // deadline and can time out while we retain the service lock.
+                loop {
+                    match worker.wait().await {
+                        Ok(status) => {
+                            tracing::info!(%status, code = status.code(), reason, "agent worker terminated");
+                            break;
                         }
-                        match timeout(policy.kill_wait_timeout, worker.wait()).await {
-                            Ok(Ok(status)) => {
-                                tracing::info!(%status, code = status.code(), reason, "agent worker terminated");
-                            }
-                            Ok(Err(error)) => {
-                                tracing::warn!(%error, reason, "cannot reap terminated agent worker");
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    target: "nanoctl::status",
-                                    reason,
-                                    "Terminated agent worker did not exit within grace window; continuing shutdown"
-                                );
-                            }
+                        Err(error) => {
+                            tracing::warn!(%error, reason, "cannot confirm agent worker exit; retaining service lock and retrying");
+                            sleep(INITIAL_BACKOFF).await;
                         }
                     }
                 }
@@ -295,7 +296,6 @@ mod tests {
             max_backoff: Duration::from_millis(40),
             stable_run: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(5),
-            kill_wait_timeout: Duration::from_secs(2),
             max_consecutive_crashes: 3,
         };
         let result = timeout(
@@ -325,7 +325,6 @@ mod tests {
             max_backoff: Duration::from_millis(40),
             stable_run: Duration::from_secs(60),
             shutdown_timeout: Duration::from_millis(150),
-            kill_wait_timeout: Duration::from_secs(5),
             max_consecutive_crashes: 3,
         };
         timeout(
@@ -356,7 +355,6 @@ mod tests {
             max_backoff: Duration::from_secs(30),
             stable_run: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(5),
-            kill_wait_timeout: Duration::from_secs(2),
             max_consecutive_crashes: 5,
         };
         let started = Instant::now();

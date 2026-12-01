@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_stop_request_cleans_up_its_request_file() {
+    async fn timed_out_stop_request_cleans_up_its_request_and_ack_files() {
         let temporary = tempfile::tempdir().expect("temporary service directory");
         let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
         let StartOutcome::Acquired(control) =
@@ -686,19 +686,86 @@ mod tests {
             panic!("service should start");
         };
 
-        let result = request_stop_with_paths(paths.clone(), Duration::from_millis(120), || {
-            Ok(LegacyStopOutcome::NotNeeded)
-        })
-        .await;
+        let mut stop = Box::pin(request_stop_with_paths(
+            paths.clone(),
+            Duration::from_millis(120),
+            || Ok(LegacyStopOutcome::NotNeeded),
+        ));
+        // Poll once to publish the request and enter the wait for the service lock.
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("stop completed before service shutdown: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let requests = paths
+            .current_stop_requests()
+            .expect("published stop request");
+        assert_eq!(requests.len(), 1);
+        assert!(control.take_stop_request().expect("acknowledge stop"));
+        assert!(requests[0].acknowledged());
+
+        let result = stop.await;
         assert!(
             result.is_err(),
             "stop must time out while service holds lock"
+        );
+        assert!(
+            !requests[0].path.exists(),
+            "request must be removed on timeout"
+        );
+        assert!(
+            !requests[0].acknowledgement.exists(),
+            "ack must be removed on timeout"
         );
         drop(control);
 
         // No orphaned .request file should remain to block the next service start.
         assert!(matches!(
             ServiceControl::acquire_with_paths(paths).expect("restart after timed-out stop"),
+            StartOutcome::Acquired(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn canceled_stop_request_cleans_up_unexpired_request_and_ack_files() {
+        let temporary = tempfile::tempdir().expect("temporary service directory");
+        let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
+        let StartOutcome::Acquired(control) =
+            ServiceControl::acquire_with_paths(paths.clone()).expect("running service lock")
+        else {
+            panic!("service should start");
+        };
+        let mut stop = Box::pin(request_stop_with_paths(
+            paths.clone(),
+            Duration::from_secs(60),
+            || Ok(LegacyStopOutcome::NotNeeded),
+        ));
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("stop completed before service shutdown: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let requests = paths
+            .current_stop_requests()
+            .expect("published stop request");
+        assert_eq!(requests.len(), 1);
+        assert!(control.take_stop_request().expect("acknowledge stop"));
+        assert!(requests[0].acknowledged());
+
+        drop(stop);
+
+        assert!(requests[0].deadline_millis > super::unix_millis());
+        assert!(
+            !requests[0].path.exists(),
+            "request must be removed on cancellation"
+        );
+        assert!(
+            !requests[0].acknowledgement.exists(),
+            "ack must be removed on cancellation"
+        );
+        drop(control);
+        assert!(matches!(
+            ServiceControl::acquire_with_paths(paths).expect("restart after canceled stop"),
             StartOutcome::Acquired(_)
         ));
     }
