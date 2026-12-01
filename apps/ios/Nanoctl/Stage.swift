@@ -13,6 +13,7 @@ final class Stage: UIView {
     private var mouseActive = false
     private var touchModeBeforeExternal: TouchMode?
     private var keyboardHideObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
     private(set) lazy var keyboardForwarder = KeyboardForwarder(
         sendKey: { [weak self] down, key, repeating in
             self?.desktop?.session.sendKey(down, key: key, repeating: repeating) ?? false
@@ -87,6 +88,15 @@ final class Stage: UIView {
                 self.onKeyboardVisible?(false)
             }
         }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.releaseHeldInput()
+            }
+        }
         surface.gestures = gestures
         surface.onTouchInput = { [weak self] in
             guard let self, self.mouseActive else { return }
@@ -133,6 +143,18 @@ final class Stage: UIView {
     deinit {
         if let keyboardHideObserver {
             NotificationCenter.default.removeObserver(keyboardHideObserver)
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+    }
+
+    func releaseHeldInput() {
+        gestures.reset()
+        surface.resetMouseInput()
+        keyboardForwarder.releaseAll()
+        if desktop?.session.inputReady == true {
+            desktop?.session.sendRelease()
         }
     }
 
@@ -195,31 +217,41 @@ final class Stage: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forwardKeyPresses(presses, with: event, began: true)
+        forwardKeyPresses(presses, with: event, phase: .began)
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forwardKeyPresses(presses, with: event, began: false)
+        forwardKeyPresses(presses, with: event, phase: .ended)
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forwardKeyPresses(presses, with: event, began: false)
+        forwardKeyPresses(presses, with: event, phase: .cancelled)
     }
 
-    private func forwardKeyPresses(_ presses: Set<UIPress>, with event: UIPressesEvent?, began: Bool) {
+    private enum KeyPressPhase { case began, ended, cancelled }
+
+    private func forwardKeyPresses(_ presses: Set<UIPress>, with event: UIPressesEvent?, phase: KeyPressPhase) {
+        let forwardSuper: (Set<UIPress>) -> Void = { remaining in
+            switch phase {
+            case .began: super.pressesBegan(remaining, with: event)
+            case .ended: super.pressesEnded(remaining, with: event)
+            case .cancelled: super.pressesCancelled(remaining, with: event)
+            }
+        }
         guard desktop?.session.inputReady == true else {
-            began ? super.pressesBegan(presses, with: event) : super.pressesEnded(presses, with: event)
+            forwardSuper(presses)
             return
         }
         var remaining = Set<UIPress>()
+        let down = phase == .began
         for press in presses {
-            guard let key = press.key, keyboardForwarder.press(key, down: began) else {
+            guard let key = press.key, keyboardForwarder.press(key, down: down) else {
                 remaining.insert(press)
                 continue
             }
         }
         guard !remaining.isEmpty else { return }
-        began ? super.pressesBegan(remaining, with: event) : super.pressesEnded(remaining, with: event)
+        forwardSuper(remaining)
     }
 
     /// The letterboxed video rect in surface coordinates, including zoom.

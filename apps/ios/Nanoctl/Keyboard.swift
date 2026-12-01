@@ -16,22 +16,30 @@ struct RemoteKey: Equatable {
     }
 
     init?(_ key: UIKey) {
-        if let named = Self.namedKeys[key.keyCode] {
+        self.init(keyCode: key.keyCode, characters: key.characters,
+                  charactersIgnoringModifiers: key.charactersIgnoringModifiers)
+    }
+
+    init?(keyCode: UIKeyboardHIDUsage, characters: String, charactersIgnoringModifiers: String) {
+        if let named = Self.namedKeys[keyCode] {
             self.init(code: named.code, value: named.value, named: named.id)
             return
         }
-        let character = [key.characters, key.charactersIgnoringModifiers].first { candidate in
+        if let extended = Self.extendedKeys[keyCode] {
+            self.init(code: extended.code, value: extended.value)
+            return
+        }
+        let character = [characters, charactersIgnoringModifiers].first { candidate in
             candidate.count == 1 && candidate.unicodeScalars.first.map { !CharacterSet.controlCharacters.contains($0) } == true
         }
         guard let character else { return nil }
-        self.init(code: "", value: character)
+        self.init(code: Self.physicalCodes[keyCode] ?? "", value: character)
     }
 
     private static let namedKeys: [UIKeyboardHIDUsage: (code: String, value: String, id: UInt8)] = [
         .keyboardDeleteOrBackspace: ("Backspace", "Backspace", 1),
         .keyboardDeleteForward: ("Delete", "Delete", 2),
         .keyboardReturnOrEnter: ("Enter", "Enter", 3),
-        .keypadEnter: ("NumpadEnter", "Enter", 3),
         .keyboardEscape: ("Escape", "Escape", 4),
         .keyboardTab: ("Tab", "Tab", 5),
         .keyboardSpacebar: ("Space", " ", 6),
@@ -59,13 +67,44 @@ struct RemoteKey: Equatable {
         .keyboardPrintScreen: ("PrintScreen", "PrintScreen", 28),
         .keyboardInsert: ("Insert", "Insert", 29),
         .keyboardLeftShift: ("ShiftLeft", "Shift", 30),
-        .keyboardRightShift: ("ShiftRight", "Shift", 30),
         .keyboardLeftControl: ("ControlLeft", "Control", 31),
-        .keyboardRightControl: ("ControlRight", "Control", 31),
         .keyboardLeftAlt: ("AltLeft", "Alt", 32),
-        .keyboardRightAlt: ("AltRight", "Alt", 32),
         .keyboardLeftGUI: ("MetaLeft", "Meta", 33),
-        .keyboardRightGUI: ("MetaRight", "Meta", 33),
+    ]
+
+    private static let extendedKeys: [UIKeyboardHIDUsage: (code: String, value: String)] = [
+        .keypadEnter: ("NumpadEnter", "Enter"),
+        .keypadNumLock: ("NumLock", "NumLock"),
+        .keyboardRightShift: ("ShiftRight", "Shift"),
+        .keyboardRightControl: ("ControlRight", "Control"),
+        .keyboardRightAlt: ("AltRight", "Alt"),
+        .keyboardRightGUI: ("MetaRight", "Meta"),
+    ]
+
+    private static let physicalCodes: [UIKeyboardHIDUsage: String] = [
+        .keyboardA: "KeyA", .keyboardB: "KeyB", .keyboardC: "KeyC", .keyboardD: "KeyD",
+        .keyboardE: "KeyE", .keyboardF: "KeyF", .keyboardG: "KeyG", .keyboardH: "KeyH",
+        .keyboardI: "KeyI", .keyboardJ: "KeyJ", .keyboardK: "KeyK", .keyboardL: "KeyL",
+        .keyboardM: "KeyM", .keyboardN: "KeyN", .keyboardO: "KeyO", .keyboardP: "KeyP",
+        .keyboardQ: "KeyQ", .keyboardR: "KeyR", .keyboardS: "KeyS", .keyboardT: "KeyT",
+        .keyboardU: "KeyU", .keyboardV: "KeyV", .keyboardW: "KeyW", .keyboardX: "KeyX",
+        .keyboardY: "KeyY", .keyboardZ: "KeyZ",
+        .keyboard0: "Digit0", .keyboard1: "Digit1", .keyboard2: "Digit2", .keyboard3: "Digit3",
+        .keyboard4: "Digit4", .keyboard5: "Digit5", .keyboard6: "Digit6", .keyboard7: "Digit7",
+        .keyboard8: "Digit8", .keyboard9: "Digit9",
+        .keyboardHyphen: "Minus", .keyboardEqualSign: "Equal",
+        .keyboardOpenBracket: "BracketLeft", .keyboardCloseBracket: "BracketRight",
+        .keyboardBackslash: "Backslash", .keyboardNonUSPound: "Backslash",
+        .keyboardSemicolon: "Semicolon",
+        .keyboardQuote: "Quote", .keyboardGraveAccentAndTilde: "Backquote",
+        .keyboardComma: "Comma", .keyboardPeriod: "Period", .keyboardSlash: "Slash",
+        .keyboardNonUSBackslash: "IntlBackslash",
+        .keypad0: "Numpad0", .keypad1: "Numpad1", .keypad2: "Numpad2", .keypad3: "Numpad3",
+        .keypad4: "Numpad4", .keypad5: "Numpad5", .keypad6: "Numpad6", .keypad7: "Numpad7",
+        .keypad8: "Numpad8", .keypad9: "Numpad9",
+        .keypadPeriod: "NumpadDecimal", .keypadPlus: "NumpadAdd",
+        .keypadHyphen: "NumpadSubtract", .keypadAsterisk: "NumpadMultiply",
+        .keypadSlash: "NumpadDivide",
     ]
 
     static func special(_ name: String) -> RemoteKey? {
@@ -79,9 +118,15 @@ struct RemoteKey: Equatable {
         if let named {
             return Data([5, UInt8(flags | 4), named])
         }
-        let bytes = Array(value.utf8)
-        guard !bytes.isEmpty, bytes.count <= 32 else { return nil }
-        return Data([5, UInt8(flags)] + bytes)
+        let valueBytes = Array(value.utf8)
+        guard !valueBytes.isEmpty, valueBytes.count <= 32 else { return nil }
+        if !code.isEmpty {
+            let codeBytes = Array(code.utf8)
+            guard codeBytes.count <= 32 else { return nil }
+            return Data([13, UInt8(flags), UInt8(codeBytes.count), UInt8(valueBytes.count)]
+                + codeBytes + valueBytes)
+        }
+        return Data([5, UInt8(flags)] + valueBytes)
     }
 }
 
@@ -229,28 +274,34 @@ final class KeyboardInputView: UIView, UIKeyInput {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forward(presses, down: event, began: true)
+        forward(presses, event: event, phase: .began)
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forward(presses, down: event, began: false)
+        forward(presses, event: event, phase: .ended)
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        forward(presses, down: event, began: false)
+        forward(presses, event: event, phase: .cancelled)
     }
 
-    private func forward(_ presses: Set<UIPress>, down event: UIPressesEvent?, began: Bool) {
+    private enum PressPhase { case began, ended, cancelled }
+
+    private func forward(_ presses: Set<UIPress>, event: UIPressesEvent?, phase: PressPhase) {
         var remaining = Set<UIPress>()
+        let down = phase == .began
         for press in presses {
-            guard let key = press.key, forwarder.press(key, down: began) else {
+            guard let key = press.key, forwarder.press(key, down: down) else {
                 remaining.insert(press)
                 continue
             }
         }
         guard !remaining.isEmpty else { return }
-        if began { super.pressesBegan(remaining, with: event) }
-        else { super.pressesEnded(remaining, with: event) }
+        switch phase {
+        case .began: super.pressesBegan(remaining, with: event)
+        case .ended: super.pressesEnded(remaining, with: event)
+        case .cancelled: super.pressesCancelled(remaining, with: event)
+        }
     }
 }
 
