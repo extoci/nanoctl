@@ -519,15 +519,14 @@ async fn session(
                 }
                 #[cfg(feature = "media")]
                 if media.as_ref().is_some_and(|media| media.is_finished()) {
+                    let delivery = media.as_ref().and_then(|pipeline| *pipeline.stats.video_delivery.lock().unwrap());
                     if let Some(finished) = media.take() && let Err(error) = finished.finish().await {
                         if crate::media::is_video_delivery_unavailable(&error) { break "media-failed".into(); }
                         tracing::warn!(%error, "media pipeline failed");
                     }
-                    let now = tokio::time::Instant::now();
-                    if !media_budget.record_failure(now) { break "media-failed".into(); }
+                    if !media_budget.record_failure(delivery) { break "media-failed".into(); }
                     if let Some(udp) = &udp_session {
                         media = Some(crate::service::spawn_media_udp(udp, &state.config));
-                        media_budget.record_start(now);
                     }
                 }
                 #[cfg(feature = "udp")]
@@ -614,7 +613,6 @@ async fn session(
                             #[cfg(feature = "media")]
                             {
                                 media = Some(crate::service::spawn_media_udp(&session, &state.config));
-                                media_budget.record_start(tokio::time::Instant::now());
                             }
                             udp_session = Some(session);
                             continue;
@@ -879,7 +877,6 @@ struct MediaRestartBudget {
     max_consecutive: u32,
     healthy_window: Duration,
     consecutive_restarts: u32,
-    started_at: Option<tokio::time::Instant>,
 }
 
 #[cfg(any(feature = "media", test))]
@@ -889,21 +886,20 @@ impl MediaRestartBudget {
             max_consecutive,
             healthy_window,
             consecutive_restarts: 0,
-            started_at: None,
         }
-    }
-
-    fn record_start(&mut self, now: tokio::time::Instant) {
-        self.started_at = Some(now);
     }
 
     /// Returns `true` if the pipeline may restart, `false` if consecutive
     /// failures have exhausted the restart budget.
-    fn record_failure(&mut self, now: tokio::time::Instant) -> bool {
-        if self
-            .started_at
-            .is_some_and(|started| now.saturating_duration_since(started) >= self.healthy_window)
-        {
+    fn record_failure(
+        &mut self,
+        delivery: Option<(std::time::Instant, std::time::Instant)>,
+    ) -> bool {
+        // Use the pipeline's frame timestamps, not the time its failure is
+        // detected. Waiting through a stall cannot restore the restart budget.
+        if delivery.is_some_and(|(first, last)| {
+            last.saturating_duration_since(first) >= self.healthy_window
+        }) {
             self.consecutive_restarts = 0;
         }
         if self.consecutive_restarts >= self.max_consecutive {
@@ -1087,32 +1083,54 @@ mod tests {
     }
 
     #[test]
-    fn media_restart_budget_aborts_crash_loop_and_resets_after_healthy_run() {
+    fn media_restart_budget_aborts_stalled_runs_without_video_progress() {
         let mut budget = MediaRestartBudget::new(2, Duration::from_secs(60));
-        let t0 = tokio::time::Instant::now();
-        budget.record_start(t0);
 
-        // Two rapid failures within the healthy window consume the budget.
-        assert!(budget.record_failure(t0 + Duration::from_secs(5)));
-        budget.record_start(t0 + Duration::from_secs(5));
-        assert!(budget.record_failure(t0 + Duration::from_secs(10)));
-        budget.record_start(t0 + Duration::from_secs(10));
-        // A third rapid failure aborts the crash loop.
-        assert!(!budget.record_failure(t0 + Duration::from_secs(15)));
+        // Even a run stalled for 65 seconds reports no successful delivery.
+        // Failure detection time is deliberately not an input to the budget.
+        assert!(budget.record_failure(None));
+        assert!(budget.record_failure(None));
+        assert!(!budget.record_failure(None));
+    }
 
-        // After a healthy run >= 60s, the budget resets so long-lived sessions
-        // survive isolated display/capture resets hours apart.
-        budget.record_start(t0 + Duration::from_secs(20));
-        assert!(budget.record_failure(t0 + Duration::from_secs(90)));
-        budget.record_start(t0 + Duration::from_secs(90));
-        assert!(budget.record_failure(t0 + Duration::from_secs(180)));
-        budget.record_start(t0 + Duration::from_secs(180));
-        assert!(budget.record_failure(t0 + Duration::from_secs(300)));
+    #[test]
+    fn media_restart_budget_resets_only_after_video_delivery_spans_healthy_window() {
+        for (elapsed_ms, resets) in [(59_900, false), (60_000, true), (65_000, true)] {
+            let mut budget = MediaRestartBudget::new(2, Duration::from_secs(60));
+            assert!(budget.record_failure(None));
+            assert!(budget.record_failure(None));
+
+            let first = std::time::Instant::now();
+            let last = first + Duration::from_millis(elapsed_ms);
+            // A failure at 59.9 seconds may be detected by the next tick after
+            // 60 seconds. Only the last completed frame determines the result.
+            assert_eq!(budget.record_failure(Some((first, last))), resets);
+            if resets {
+                assert!(budget.record_failure(None));
+                assert!(!budget.record_failure(None));
+            }
+        }
+    }
+
+    #[test]
+    fn media_restart_budget_does_not_reset_after_early_progress_then_stall() {
+        let mut budget = MediaRestartBudget::new(2, Duration::from_secs(60));
+        assert!(budget.record_failure(None));
+        assert!(budget.record_failure(None));
+
+        let start = std::time::Instant::now();
+        let last = start + Duration::from_secs(1);
+        // The last frame was sent at one second, then the pipeline stalled
+        // until failure detection at 65 seconds. That delay adds no progress.
+        assert!(!budget.record_failure(Some((start, last))));
     }
 
     #[test]
     fn parse_audio_output_id_accepts_null_and_string_only() {
-        assert_eq!(parse_audio_output_id(&json!({"outputId": null})), Some(None));
+        assert_eq!(
+            parse_audio_output_id(&json!({"outputId": null})),
+            Some(None)
+        );
         assert_eq!(
             parse_audio_output_id(&json!({"outputId": "speaker-1"})),
             Some(Some("speaker-1"))
