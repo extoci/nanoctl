@@ -19,6 +19,7 @@ enum UdpWire {
         case linkStats = 0x22
         case gamepadFeedback = 0x23
         case videoRepair = 0x24
+        case rttReport = 0x25
     }
 
     struct Header: Equatable {
@@ -84,6 +85,8 @@ final class UdpTransport {
             return latestPong.rttMs
         }
     }
+
+    private var wireRttMs: UInt16? { rttMs.map { UInt16(clamping: max(1, Int($0))) } }
 
     static func monotonicNowMs() -> UInt64 {
         DispatchTime.now().uptimeNanoseconds / 1_000_000
@@ -186,9 +189,18 @@ final class UdpTransport {
     func sendLinkStats(received: UInt32, lost: UInt32) {
         queue.async {
             guard !self.stopped, self.connected else { return }
-            let rtt = self.rttMs.map { UInt16(clamping: max(1, Int($0))) } ?? 0
-            let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: rtt)
+            let payload = UdpWire.encodeLinkStats(received: received, lost: lost, rttMs: self.wireRttMs ?? 0)
             let packet = UdpWire.encode(kind: .linkStats, token: self.token, payload: payload)
+            self.connection.send(content: packet, completion: .idempotent)
+        }
+    }
+
+    func sendRttReport() {
+        queue.async {
+            guard !self.stopped, self.connected, let rtt = self.wireRttMs else { return }
+            var value = rtt.littleEndian
+            let payload = withUnsafeBytes(of: &value) { Data($0) }
+            let packet = UdpWire.encode(kind: .rttReport, token: self.token, payload: payload)
             self.connection.send(content: packet, completion: .idempotent)
         }
     }

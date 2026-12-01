@@ -23,7 +23,8 @@ pub const UDP_VIDEO_CHUNK: usize = 1160;
 /// Shares one byte budget across new video and repairs.
 struct UdpPacer {
     target_bytes_per_second: f64,
-    bytes_per_second: f64,
+    frame_floor: f64,
+    repair_floor: f64,
     tokens: f64,
     last_refill: Instant,
 }
@@ -43,7 +44,8 @@ impl UdpPacer {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
         Self {
             target_bytes_per_second: initial_rate,
-            bytes_per_second: initial_rate,
+            frame_floor: 0.0,
+            repair_floor: 0.0,
             tokens: Self::BURST_BYTES,
             last_refill: now,
         }
@@ -59,24 +61,35 @@ impl UdpPacer {
         self.target_bytes_per_second = Self::target_rate(target_kbps);
         // A scene change can exceed the encoder's average bitrate. Spread
         // that frame over its budget when the ordinary rate would take longer.
-        self.set_rate(
-            self.target_bytes_per_second
-                .max(wire_bytes as f64 / budget.as_secs_f64()),
-        );
+        self.frame_floor = wire_bytes as f64 / budget.as_secs_f64();
+        self.tokens = self.tokens.min(self.burst());
     }
 
     fn finish_frame(&mut self, now: Instant) {
         self.refill(now);
-        self.set_rate(self.target_bytes_per_second);
+        self.frame_floor = 0.0;
+        self.tokens = self.tokens.min(self.burst());
+    }
+
+    fn set_whole_frame_repair_size(&mut self, bytes: usize, keyframe: bool, now: Instant) {
+        self.refill(now);
+        let budget = if keyframe {
+            Self::KEYFRAME_PACING_BUDGET
+        } else {
+            Self::DELTA_PACING_BUDGET
+        };
+        self.repair_floor = bytes as f64 / budget.as_secs_f64();
+        self.tokens = self.tokens.min(self.burst());
     }
 
     fn target_rate(kbps: u32) -> f64 {
         f64::from(kbps.max(Self::MIN_TARGET_KBPS)) * 125.0 * Self::HEADROOM
     }
 
-    fn set_rate(&mut self, bytes_per_second: f64) {
-        self.bytes_per_second = bytes_per_second;
-        self.tokens = self.tokens.min(self.burst());
+    fn rate(&self) -> f64 {
+        self.target_bytes_per_second
+            .max(self.frame_floor)
+            .max(self.repair_floor)
     }
 
     /// Charges bytes only when the caller can send them. A caller that sleeps
@@ -87,21 +100,20 @@ impl UdpPacer {
             self.tokens -= bytes as f64;
             return Duration::ZERO;
         }
-        Duration::from_secs_f64((bytes as f64 - self.tokens) / self.bytes_per_second)
-            .max(Self::MIN_SLEEP)
+        Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate()).max(Self::MIN_SLEEP)
     }
 
     fn refill(&mut self, now: Instant) {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.bytes_per_second).min(self.burst());
+        self.tokens = (self.tokens + elapsed * self.rate()).min(self.burst());
         self.last_refill = now;
     }
 
     fn burst(&self) -> f64 {
         // Preserve throughput when packet spacing is below timer resolution.
-        Self::BURST_BYTES.max(self.bytes_per_second * Self::TIMER_CREDIT.as_secs_f64())
+        Self::BURST_BYTES.max(self.rate() * Self::TIMER_CREDIT.as_secs_f64())
     }
 }
 
@@ -119,6 +131,7 @@ pub enum PacketKind {
     LinkStats = 0x22,
     GamepadFeedback = 0x23,
     VideoRepair = 0x24,
+    RttReport = 0x25,
 }
 
 impl PacketKind {
@@ -135,6 +148,7 @@ impl PacketKind {
             0x22 => Some(Self::LinkStats),
             0x23 => Some(Self::GamepadFeedback),
             0x24 => Some(Self::VideoRepair),
+            0x25 => Some(Self::RttReport),
             _ => None,
         }
     }
@@ -256,7 +270,7 @@ impl VideoRepairCache {
         }
     }
 
-    fn requested(&mut self, request: &[u8], now: Instant) -> Vec<Bytes> {
+    fn requested(&mut self, request: &[u8], arrival: Instant, now: Instant) -> Vec<Bytes> {
         if request.len() < 4
             || !(request.len() - 4).is_multiple_of(2)
             || request.len() > 4 + REPAIR_MAX_PARTS * 2
@@ -268,9 +282,9 @@ impl VideoRepairCache {
             return Vec::new();
         };
         if now.duration_since(frame.stored) > REPAIR_AGE
-            || frame
-                .last_repair
-                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(40))
+            || frame.last_repair.is_some_and(|last| {
+                arrival.saturating_duration_since(last) < Duration::from_millis(40)
+            })
         {
             return Vec::new();
         }
@@ -290,6 +304,14 @@ impl VideoRepairCache {
             .into_iter()
             .filter_map(|part| frame.chunks.get(&part).cloned())
             .collect()
+    }
+
+    fn finish_request(&mut self, sequence: u32, now: Instant) {
+        if let Some(frame) = self.frames.iter_mut().find(|frame| frame.seq == sequence) {
+            // Reports that arrived during this send can describe the same
+            // loss. Wait for a new view of the receiver's missing fragments.
+            frame.last_repair = Some(now);
+        }
     }
 }
 
@@ -371,18 +393,36 @@ impl UdpVideoSink {
         Ok(true)
     }
 
-    async fn resend_video(&self, request: &[u8]) {
+    async fn resend_video(&self, request: &[u8], arrival: Instant) {
         let Some(peer) = *self.peer_addr.read().await else {
             return;
         };
-        let messages = self
-            .repair
-            .lock()
-            .unwrap()
-            .requested(request, Instant::now());
-        // Keep old requests from holding up repairs of newer frames when the
-        // shared pacing rate is low.
-        let _ = tokio::time::timeout(REPAIR_SEND_BUDGET, async {
+        let now = Instant::now();
+        let deadline = arrival + REPAIR_SEND_BUDGET;
+        if now >= deadline {
+            return;
+        }
+        let messages = self.repair.lock().unwrap().requested(request, arrival, now);
+        if messages.is_empty() {
+            return;
+        }
+        let whole_frame = request.len() == 4;
+        let keyframe = messages[0][4] & 1 != 0;
+        if whole_frame {
+            // A missing frame can include more bytes than fit at the current
+            // target after a cut. Give it the same short send budget as video
+            // frames. Selective repairs keep the ordinary rate since they can
+            // include fragments that are still on the way to an older viewer.
+            let bytes = messages
+                .iter()
+                .map(|message| message.len() + UDP_HEADER_LEN)
+                .sum();
+            self.pacing
+                .lock()
+                .unwrap()
+                .set_whole_frame_repair_size(bytes, keyframe, now);
+        }
+        let _ = tokio::time::timeout_at(deadline.into(), async {
             for message in messages {
                 let flags = u8::from(message[4] & 1 != 0);
                 let packet = encode_packet(PacketKind::Video, flags, self.token, &message);
@@ -395,6 +435,15 @@ impl UdpVideoSink {
             }
         })
         .await;
+        let now = Instant::now();
+        if whole_frame {
+            self.pacing
+                .lock()
+                .unwrap()
+                .set_whole_frame_repair_size(0, keyframe, now);
+        }
+        let sequence = u32::from_le_bytes(request[..4].try_into().unwrap());
+        self.repair.lock().unwrap().finish_request(sequence, now);
     }
 
     pub fn take_repair_bytes(&self) -> u64 {
@@ -665,7 +714,7 @@ impl UdpHostSession {
             }));
         }
 
-        let (repair_requests, mut repairs) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (repair_requests, mut repairs) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(16);
         {
             let sink = udp_sink.clone();
             let mut stop = shutdown_rx.clone();
@@ -674,10 +723,10 @@ impl UdpHostSession {
                     tokio::select! {
                         _ = stop.changed() => break,
                         request = repairs.recv() => {
-                            let Some(request) = request else { break; };
+                            let Some((arrival, request)) = request else { break; };
                             tokio::select! {
                                 _ = stop.changed() => break,
-                                _ = sink.resend_video(&request) => {},
+                                _ = sink.resend_video(&request, arrival) => {},
                             }
                         }
                     }
@@ -777,11 +826,22 @@ impl UdpHostSession {
                         }
                         PacketKind::VideoRepair => {
                             if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
-                                let _ = repair_requests.try_send(payload.to_vec());
+                                let _ =
+                                    repair_requests.try_send((Instant::now(), payload.to_vec()));
                             }
                         }
-                        PacketKind::LinkStats => {
-                            if let Some((received, lost, rtt_ms)) = parse_link_stats(payload) {
+                        PacketKind::LinkStats | PacketKind::RttReport => {
+                            let report = if hdr.kind == PacketKind::RttReport {
+                                payload
+                                    .try_into()
+                                    .ok()
+                                    .map(u16::from_le_bytes)
+                                    .filter(|rtt| *rtt != 0)
+                                    .map(|rtt| (0, 0, rtt))
+                            } else {
+                                parse_link_stats(payload)
+                            };
+                            if let Some((received, lost, rtt_ms)) = report {
                                 let total = received.saturating_add(lost);
                                 let fraction_lost = if total > 0 {
                                     f64::from(lost) / f64::from(total)
@@ -1082,6 +1142,41 @@ mod tests {
                     .unwrap();
             assert_eq!(decode_packet(&buf[..n]).unwrap().1, lost.unwrap());
         }
+        // An older viewer asks for a wholly missing delta using only its
+        // sequence. A recent rate cut must leave room to repair all 20 parts.
+        let seq = 102_u32;
+        let parts = 20_u16;
+        session.test_sink.start_video_frame(
+            usize::from(parts) * (UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 9),
+            250,
+            false,
+        );
+        for part in 0..parts {
+            let mut fragment = seq.to_le_bytes().to_vec();
+            fragment.push(2);
+            fragment.extend_from_slice(&part.to_le_bytes());
+            fragment.extend_from_slice(&parts.to_le_bytes());
+            fragment.extend_from_slice(&[part as u8; UDP_VIDEO_CHUNK]);
+            session
+                .test_sink
+                .send_video(&Bytes::from(fragment), false)
+                .await
+                .unwrap();
+            client.recv_from(&mut buf).await.unwrap();
+        }
+        session.test_sink.finish_video_frame();
+        let nack = encode_packet(PacketKind::VideoRepair, 0, token, &seq.to_le_bytes());
+        client.send_to(&nack, host).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(300), async {
+            for part in 0..parts {
+                let (n, _) = client.recv_from(&mut buf).await.unwrap();
+                let (_, fragment) = decode_packet(&buf[..n]).unwrap();
+                assert_eq!(&fragment[..4], &seq.to_le_bytes());
+                assert_eq!(&fragment[5..7], &part.to_le_bytes());
+            }
+        })
+        .await
+        .expect("repair must finish before the viewer skips the missing delta");
         session.close().await;
     }
 
@@ -1111,8 +1206,8 @@ mod tests {
         }
         sink.start_video_frame(6 * datagram, 500, true);
         let started = Instant::now();
-        let request = 0_u32.to_le_bytes();
-        tokio::join!(sink.resend_video(&request), async {
+        let request = [0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 3, 0];
+        tokio::join!(sink.resend_video(&request, started), async {
             for sequence in 1..=6 {
                 assert!(sink.send_video(&fragment(sequence), false).await.unwrap());
             }
@@ -1129,23 +1224,23 @@ mod tests {
         let message = Bytes::from_static(&[7, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
         cache.remember(&message, now);
         assert_eq!(
-            cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now),
+            cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now, now),
             vec![message]
         );
-        assert!(cache.requested(&[7, 0, 0, 0], now).is_empty());
+        assert!(cache.requested(&[7, 0, 0, 0], now, now).is_empty());
         assert!(
             cache
-                .requested(&[7, 0, 0, 0, 1], now + Duration::from_secs(1))
+                .requested(&[7, 0, 0, 0, 1], now, now + Duration::from_secs(1))
                 .is_empty()
         );
         assert!(
             cache
-                .requested(&[0; 4 + 257 * 2], now + Duration::from_secs(1))
+                .requested(&[0; 4 + 257 * 2], now, now + Duration::from_secs(1))
                 .is_empty()
         );
         assert!(
             cache
-                .requested(&[7, 0, 0, 0], now + Duration::from_secs(2))
+                .requested(&[7, 0, 0, 0], now, now + Duration::from_secs(2))
                 .is_empty()
         );
     }
@@ -1166,8 +1261,8 @@ mod tests {
                 assert!(cache.frames.len() <= REPAIR_FRAME_LIMIT);
             }
         }
-        assert!(cache.requested(&[0, 0, 0, 0], now).is_empty());
-        assert!(!cache.requested(&95_u32.to_le_bytes(), now).is_empty());
+        assert!(cache.requested(&[0, 0, 0, 0], now, now).is_empty());
+        assert!(!cache.requested(&95_u32.to_le_bytes(), now, now).is_empty());
     }
 
     #[test]
@@ -1341,6 +1436,17 @@ mod tests {
         let (hdr, payload) = decode_packet(&buf[..n]).unwrap();
         assert_eq!(hdr.kind, PacketKind::Pong);
         assert_eq!(payload, &ts.to_le_bytes());
+
+        let mut feedback = session.link_feedback();
+        let rtt = encode_packet(PacketKind::RttReport, 0, token, &53_u16.to_le_bytes());
+        client.send_to(&rtt, host_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), feedback.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let report = feedback.borrow_and_update().unwrap();
+        assert_eq!(report.rtt, Some(Duration::from_millis(53)));
+        assert_eq!(report.loss_evidence, Some(0));
 
         session.close().await;
     }

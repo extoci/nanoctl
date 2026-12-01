@@ -52,12 +52,18 @@ Each UDP datagram starts with a ten-byte header: version `1` in the top two bits
 of byte zero, packet kind in its lower six bits, a flags byte, and a little-endian
 u64 session token. Kinds are `0x01` Hello, `0x02` HelloAck, `0x03` Ping, `0x04`
 Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, and `0x22`
-LinkStats. Kind `0x24` is VideoRepair when advertised. A valid token is required. Production peers must use a Tailscale
+LinkStats. Kind `0x24` is VideoRepair when advertised. Kind `0x25` is RttReport.
+A valid token is required. Production peers must use a Tailscale
 address. The token is sent over the authenticated WebSocket. Tailscale supplies
 the encryption and network access rules for these datagrams.
 
-The viewer repeats Hello until HelloAck arrives and sends a Ping each second.
-Pong echoes the Ping's eight-byte timestamp for RTT measurement. A failed UDP connection reconnects over UDP. Packet loss does not change the UDP
+The viewer repeats Hello until HelloAck arrives and sends a Ping every 250 ms.
+Pong echoes the Ping's eight-byte timestamp for RTT measurement. The viewer
+sends LinkStats with frame counts and RTT once per second. Between LinkStats
+packets it can send RttReport, which carries a single little-endian u16 RTT in
+milliseconds. Older hosts ignore RttReport.
+
+A failed UDP connection reconnects over UDP. Packet loss does not change the UDP
 codec or transport. Persistent decoder faults first get an eight-second
 keyframe recovery window with no decoded output, then try another supported
 UDP codec before reporting a video recovery error. An eight-second media stall without evidence of codec

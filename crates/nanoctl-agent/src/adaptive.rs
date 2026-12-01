@@ -7,7 +7,7 @@ const RTT_JITTER_WINDOW: Duration = Duration::from_secs(3);
 // Direct UDP needs a fallback when a standing queue predates the first RTT
 // report or outlives the rolling minimum. Use the filtered RTT so a brief
 // spike alone does not count as a standing queue.
-const SEVERE_STANDING_RTT: Duration = Duration::from_secs(1);
+const SEVERE_STANDING_RTT: Duration = Duration::from_secs(2);
 const SEVERE_QUEUE_EXCESS: Duration = Duration::from_millis(250);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
@@ -442,7 +442,7 @@ impl RateController {
         let standing_overload = direct_udp && filtered >= SEVERE_STANDING_RTT;
         let raw_excess = filtered.saturating_sub(baseline);
         let excess = if standing_overload {
-            raw_excess.max(filtered.saturating_sub(SEVERE_STANDING_RTT / 2))
+            raw_excess.max(filtered.saturating_sub(Duration::from_millis(500)))
         } else {
             raw_excess
         };
@@ -490,6 +490,16 @@ impl RateController {
             self.direct_video_feedback = sample.unrecovered_video_loss;
         }
         let empty_video_window = sample.unrecovered_video_loss && sample.loss_evidence == Some(0);
+        let report_elapsed = previous_report
+            .zip(sample.receiver_report_at)
+            .map(|(previous, current)| current.saturating_duration_since(previous).as_secs_f64());
+        // RTT-only reports can cut a queue sooner. Probing still uses the
+        // interval between frame reports, which carry evidence of delivery.
+        let probe_elapsed = if fresh_report && sample.unrecovered_video_loss {
+            report_elapsed.unwrap_or(elapsed).min(2.0)
+        } else {
+            elapsed
+        };
         // RTP loss is often repairable and noisy at low rates. Direct-video loss
         // is different: the viewer counts it only after bounded retransmission
         // failed, and one missing reference frame already forces an IDR. Treat
@@ -553,7 +563,12 @@ impl RateController {
         // the conservative no-RTT probe gain so congestion memory can clear.
         let clean_feedback =
             delay.rtt.is_some() || (sample.unrecovered_video_loss && !empty_video_window);
-        if loss < 0.02 && !delay_congested && clean_feedback && !self.app_limited {
+        if !empty_video_window
+            && loss < 0.02
+            && !delay_congested
+            && clean_feedback
+            && !self.app_limited
+        {
             self.clean_since.get_or_insert(sample.at);
         } else if delay_congested || !empty_video_window {
             self.clean_since = None;
@@ -564,7 +579,7 @@ impl RateController {
         let clean_for = self
             .clean_since
             .map_or(Duration::ZERO, |since| sample.at.duration_since(since));
-        if clean_for >= Duration::from_secs(10) {
+        if !empty_video_window && clean_for >= Duration::from_secs(10) {
             self.last_congestion = None;
             self.congestion_rate = None;
         }
@@ -589,7 +604,7 @@ impl RateController {
                     } else {
                         Self::probe_gain(delay.rtt)
                     };
-                    self.rate *= gain.powf(elapsed.min(2.0));
+                    self.rate *= gain.powf(probe_elapsed.min(2.0));
                 } else if sample.at.duration_since(last) >= Duration::from_secs(3) {
                     let near_congestion = self
                         .congestion_rate
@@ -599,24 +614,22 @@ impl RateController {
                     } else {
                         (self.rate * 0.02).min(30.0)
                     };
-                    self.rate += step * elapsed.min(2.0);
+                    self.rate += step * probe_elapsed.min(2.0);
                 }
             } else {
                 let slow_elapsed = if sample.rtt.is_some() {
-                    elapsed.min(2.0)
+                    probe_elapsed.min(2.0)
                 } else {
-                    elapsed
+                    probe_elapsed
                 };
                 self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
                 if fresh_report
                     && clean_for >= Duration::from_secs(3)
-                    && let Some((previous, current)) =
-                        previous_report.zip(sample.receiver_report_at)
+                    && let Some(report_elapsed) = report_elapsed
                 {
                     let gain = Self::probe_gain(delay.rtt);
                     let clean_gain = SLOW_PROBE_GAIN + (gain - SLOW_PROBE_GAIN) * 1.5;
-                    let report_elapsed = current.duration_since(previous).as_secs_f64().min(2.0);
-                    self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed);
+                    self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed.min(2.0));
                 }
             }
         }
@@ -1914,6 +1927,35 @@ mod tests {
         let (max_queue, applied) = two_megabit_link(8_000, Duration::from_millis(80));
         assert!(max_queue < 0.5);
         assert!((1_000..=2_200).contains(&applied));
+    }
+
+    #[test]
+    fn rtt_only_reports_preserve_the_loss_and_probe_cadence() {
+        let start = Instant::now();
+        let mut legacy = RateController::new(8_000, 60);
+        let mut interleaved = RateController::new(8_000, 60);
+        for second in 0..15 {
+            let at = start + Duration::from_secs(second);
+            let mut stats = sample(at, if second < 4 { 4.0 / 60.0 } else { 0.0 });
+            stats.rtt = Some(Duration::from_millis(80));
+            stats.unrecovered_video_loss = true;
+            stats.loss_evidence = Some(60);
+            legacy.observe(stats);
+            interleaved.observe(stats);
+            assert_eq!(interleaved.decision(), legacy.decision(), "second {second}");
+
+            let half_second = at + Duration::from_millis(500);
+            let mut rtt = sample(half_second, 0.0);
+            rtt.rtt = stats.rtt;
+            rtt.unrecovered_video_loss = true;
+            rtt.loss_evidence = Some(0);
+            interleaved.observe(rtt);
+            assert_eq!(
+                interleaved.decision(),
+                legacy.decision(),
+                "second {second}.5"
+            );
+        }
     }
 
     #[test]
