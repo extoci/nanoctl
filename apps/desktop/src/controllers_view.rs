@@ -6,8 +6,9 @@ use crate::controller_hub::{
     ControllerCommand, ControllerHub, ControllerState, preview_dualsense_state,
 };
 use crate::dualsense::{
-    ButtonState, DualSenseOutput, LightbarBrightness, MuteLedMode, TriggerEffect,
+    DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS, TriggerEffect,
 };
+use crate::dualsense_svg::render_dualsense_canvas;
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub struct ControllersUi {
     pub preview_output: DualSenseOutput,
     pub preview_rainbow: bool,
     pub preview_pulse_until: Option<Instant>,
+    pub preview_colorway_idx: usize,
     pub trigger_target: TriggerTarget,
 }
 
@@ -39,6 +41,7 @@ impl Default for ControllersUi {
             preview_output: DualSenseOutput::default(),
             preview_rainbow: false,
             preview_pulse_until: None,
+            preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
         }
     }
@@ -76,7 +79,8 @@ impl ControllersUi {
                 }
             }
             let t = self.preview_started.elapsed().as_secs_f32();
-            let demo = preview_dualsense_state(t, self.preview_output, self.preview_rainbow);
+            let cw = PREVIEW_COLORWAYS[self.preview_colorway_idx % PREVIEW_COLORWAYS.len()];
+            let demo = preview_dualsense_state(t, self.preview_output, self.preview_rainbow, cw);
             list.push(demo.clone());
             if self.selected_id.as_deref() == Some("preview:dualsense") || list.len() == 1 {
                 self.selected_id = Some("preview:dualsense".into());
@@ -221,6 +225,7 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
 
     if let Some(c) = &active {
         let mut meta = Vec::new();
+        meta.push(c.colorway.name.to_string());
         if let Some(t) = c.transport {
             meta.push(t.label().to_string());
         }
@@ -302,7 +307,15 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
         .child(top_right);
 
     let body = if let Some(ctrl) = active {
-        let left_stage = render_input_stage(&ctrl, phase_secs, muted, subtle);
+        let left_stage = render_input_stage(
+            cx,
+            &ctrl,
+            phase_secs,
+            ctrl.id == "preview:dualsense",
+            app.controllers.preview_colorway_idx,
+            muted,
+            subtle,
+        );
         let right_inspector = render_inspector(cx, &ctrl, trigger_target, hairline, muted);
 
         div()
@@ -370,72 +383,55 @@ pub fn render_controllers_view(app: &mut AppView, cx: &mut Context<AppView>) -> 
 }
 
 fn render_input_stage(
+    cx: &Context<AppView>,
     ctrl: &ControllerState,
     phase_secs: f32,
+    is_preview: bool,
+    preview_colorway_idx: usize,
     muted: gpui::Rgba,
     subtle: gpui::Rgba,
 ) -> impl IntoElement {
-    let b = ctrl.buttons;
-    let is_ps = ctrl.kind.is_playstation();
-    let brightness_scale = match ctrl.output.lightbar_brightness {
-        LightbarBrightness::High => 1.0,
-        LightbarBrightness::Medium => 0.55,
-        LightbarBrightness::Low => 0.24,
+    let l2_pct = ((ctrl.l2_analog as f32 / 255.0) * 100.0).round() as u32;
+    let r2_pct = ((ctrl.r2_analog as f32 / 255.0) * 100.0).round() as u32;
+
+    // Concise bottom telemetry strip: sticks, triggers, active touch coords, and 1-line IMU
+    let touch_str = if ctrl.has_touchpad {
+        let parts: Vec<String> = ctrl
+            .touches
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.active)
+            .map(|(i, t)| format!("T{} {},{}", i + 1, t.x, t.y))
+            .collect();
+        if parts.is_empty() {
+            "Touch —".to_string()
+        } else {
+            parts.join("  ")
+        }
+    } else {
+        String::new()
     };
-    let lb_color = rgb(scaled_rgb_u32(ctrl.output.lightbar_rgb, brightness_scale));
 
-    // Top: L2/L1 and R1/R2
-    let shoulders = div()
-        .w_full()
-        .max_w(px(560.))
+    let mut telemetry = div()
         .flex()
         .items_center()
-        .gap_6()
-        .child(shoulder_pair(
-            "L2",
-            if is_ps { "L1" } else { "LB" },
-            ctrl.l2_analog,
-            b.l1,
-            ctrl.has_adaptive_triggers
-                .then_some(ctrl.output.left_trigger.label())
-                .filter(|s| *s != "Off"),
-            muted,
+        .justify_center()
+        .gap_5()
+        .text_xs()
+        .text_color(muted)
+        .child(format!("L2 {l2_pct}%  ·  R2 {r2_pct}%"))
+        .child(format!(
+            "LS {:+.2}, {:+.2}",
+            ctrl.left_stick[0], ctrl.left_stick[1]
         ))
-        .child(shoulder_pair(
-            "R2",
-            if is_ps { "R1" } else { "RB" },
-            ctrl.r2_analog,
-            b.r1,
-            ctrl.has_adaptive_triggers
-                .then_some(ctrl.output.right_trigger.label())
-                .filter(|s| *s != "Off"),
-            muted,
+        .child(format!(
+            "RS {:+.2}, {:+.2}",
+            ctrl.right_stick[0], ctrl.right_stick[1]
         ));
+    if !touch_str.is_empty() {
+        telemetry = telemetry.child(touch_str);
+    }
 
-    // Center: D-Pad | Touchpad + Center Buttons | Face Buttons
-    let center = div()
-        .w_full()
-        .max_w(px(560.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(render_dpad(b))
-        .child(render_touchpad_center(
-            ctrl, lb_color, phase_secs, muted, subtle,
-        ))
-        .child(render_face_buttons(b, is_ps));
-
-    // Bottom: Left & Right Stick scopes (borderless, clean)
-    let sticks = div()
-        .w_full()
-        .max_w(px(460.))
-        .flex()
-        .items_center()
-        .justify_around()
-        .child(stick_scope("L", ctrl.left_stick, b.l3, muted))
-        .child(stick_scope("R", ctrl.right_stick, b.r3, muted));
-
-    // Quiet single-line IMU readout
     let imu_line = if ctrl.has_imu {
         format!(
             "Gyro {:+.2} {:+.2} {:+.2} rad/s   ·   Accel {:+.2} {:+.2} {:+.2} g",
@@ -450,415 +446,64 @@ fn render_input_stage(
         "No IMU".to_string()
     };
 
-    div()
+    let mut stage = div()
         .flex_1()
         .h_full()
-        .px_8()
-        .py_6()
+        .px_6()
+        .py_5()
         .flex()
         .flex_col()
         .items_center()
         .justify_between()
-        .child(shoulders)
-        .child(center)
-        .child(sticks)
-        .child(div().text_xs().text_color(subtle).child(imu_line))
-}
-
-fn shoulder_pair(
-    trig_label: &str,
-    bumper_label: &str,
-    analog: u8,
-    bumper_pressed: bool,
-    mode: Option<&str>,
-    muted: gpui::Rgba,
-) -> impl IntoElement {
-    let pct = (analog as f32 / 255.0).clamp(0.0, 1.0);
-    let pct_i = (pct * 100.0).round() as u32;
-    let label_str = match mode {
-        Some(m) => format!("{trig_label} · {m}"),
-        None => trig_label.to_string(),
-    };
-
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_2()
+        .gap_3()
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(div().text_color(muted).child(label_str))
-                        .child(div().text_color(rgb(0xa4abb5)).child(format!("{pct_i}%"))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(rgb(0x181b20))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(pct))
-                                .rounded_full()
-                                .bg(rgb(0x57adff)),
-                        ),
-                ),
-        )
-        .child(
-            div()
+                .flex_1()
                 .w_full()
-                .h(px(22.))
-                .rounded(px(6.))
-                .bg(if bumper_pressed {
-                    rgb(0x57adff)
-                } else {
-                    rgb(0x131519)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if bumper_pressed {
-                    rgb(0x050505)
-                } else {
-                    rgb(0x8a919c)
-                })
-                .child(bumper_label.to_string()),
-        )
-}
-
-fn dpad_cell(label: &str, pressed: bool) -> impl IntoElement {
-    div()
-        .size(px(30.))
-        .rounded(px(6.))
-        .bg(if pressed {
-            rgb(0x57adff)
-        } else {
-            rgb(0x131519)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .text_color(if pressed {
-            rgb(0x050505)
-        } else {
-            rgb(0x6e7580)
-        })
-        .child(label.to_string())
-}
-
-fn render_dpad(b: ButtonState) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(3.))
-        .child(dpad_cell("▲", b.dpad_up))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .child(dpad_cell("◀", b.dpad_left))
-                .child(div().size(px(30.)).rounded(px(6.)).bg(rgb(0x0d0f12)))
-                .child(dpad_cell("▶", b.dpad_right)),
-        )
-        .child(dpad_cell("▼", b.dpad_down))
-}
-
-fn face_btn(label: &str, pressed: bool) -> impl IntoElement {
-    div()
-        .size(px(32.))
-        .rounded_full()
-        .bg(if pressed {
-            rgb(0xf2f4f7)
-        } else {
-            rgb(0x131519)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if pressed {
-            rgb(0x050505)
-        } else {
-            rgb(0x9aa1ab)
-        })
-        .child(label.to_string())
-}
-
-fn render_face_buttons(b: ButtonState, is_ps: bool) -> impl IntoElement {
-    let (top, right, bottom, left) = if is_ps {
-        ("△", "○", "✕", "□")
-    } else {
-        ("Y", "B", "A", "X")
-    };
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(3.))
-        .child(face_btn(top, b.triangle))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .child(face_btn(left, b.square))
-                .child(div().size(px(30.)))
-                .child(face_btn(right, b.circle)),
-        )
-        .child(face_btn(bottom, b.cross))
-}
-
-fn render_touchpad_center(
-    ctrl: &ControllerState,
-    lb_color: gpui::Rgba,
-    phase_secs: f32,
-    muted: gpui::Rgba,
-    subtle: gpui::Rgba,
-) -> impl IntoElement {
-    let b = ctrl.buttons;
-    let pad_w = 216.0f32;
-    let pad_h = 112.0f32;
-
-    let mut pad = div()
-        .w(px(pad_w))
-        .h(px(pad_h))
-        .relative()
-        .rounded(px(12.))
-        .bg(if b.touchpad {
-            rgb(0x151e29)
-        } else {
-            rgb(0x0d0f12)
-        })
-        .border_2()
-        .border_color(if b.touchpad {
-            rgb(0x57adff)
-        } else if ctrl.has_hid_output {
-            lb_color
-        } else {
-            rgb(0x1e2228)
-        })
-        .overflow_hidden();
-
-    if !ctrl.has_touchpad {
-        pad = pad.child(
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(subtle)
-                .child("No Touchpad"),
+                .min_h(px(320.))
+                .child(render_dualsense_canvas(ctrl, phase_secs)),
         );
-    } else {
-        let dot_colors = [rgb(0x57adff), rgb(0xf2f4f7)];
-        for (idx, touch) in ctrl.touches.iter().enumerate() {
-            if touch.active {
-                let x = (touch.norm_x() * (pad_w - 14.0)).clamp(0.0, pad_w - 14.0);
-                let y = (touch.norm_y() * (pad_h - 14.0)).clamp(0.0, pad_h - 14.0);
-                pad = pad.child(
-                    div()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .size(px(14.))
-                        .rounded_full()
-                        .bg(dot_colors[idx]),
-                );
-            }
-        }
-    }
 
-    // 5 Player LEDs directly under touchpad
-    let mut leds = div().flex().items_center().justify_center().gap_2().pt_1();
-    for i in 0..5 {
-        let on = (ctrl.output.player_leds & (1 << i)) != 0 && ctrl.has_hid_output;
-        leds = leds.child(div().size(px(5.)).rounded_full().bg(if on {
-            rgb(0xf2f4f7)
-        } else {
-            rgb(0x23272e)
-        }));
-    }
-
-    // Quiet touch coordinates
-    let coords = if ctrl.has_touchpad {
-        let parts: Vec<String> = ctrl
-            .touches
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.active)
-            .map(|(i, t)| format!("T{} {},{}", i + 1, t.x, t.y))
-            .collect();
-        if parts.is_empty() {
-            "—".to_string()
-        } else {
-            parts.join("  ·  ")
-        }
-    } else {
-        String::new()
-    };
-
-    let mute_led_color = match ctrl.output.mute_led {
-        MuteLedMode::Off => rgb(0x2f343d),
-        MuteLedMode::Solid => rgb(0xff9f43),
-        MuteLedMode::Pulse => {
-            let wave = 0.22 + 0.78 * (0.5 + 0.5 * (phase_secs * 5.0).sin());
-            rgb(scaled_rgb_u32([0xff, 0x9f, 0x43], wave))
-        }
-    };
-
-    let micro_btn = |label: &str, pressed: bool| {
-        div()
-            .px_2()
-            .py(px(2.))
-            .rounded(px(5.))
-            .bg(if pressed {
-                rgb(0x57adff)
-            } else {
-                rgb(0x131519)
-            })
-            .text_size(px(10.))
-            .text_color(if pressed { rgb(0x050505) } else { muted })
-            .child(label.to_string())
-    };
-
-    let center_buttons = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .pt_1()
-        .child(micro_btn(
-            if ctrl.kind.is_playstation() {
-                "Create"
-            } else {
-                "View"
-            },
-            b.create,
-        ))
-        .child(micro_btn(
-            if ctrl.kind.is_playstation() {
-                "PS"
-            } else {
-                "Home"
-            },
-            b.ps,
-        ))
-        .child(
-            div()
-                .px_2()
-                .py(px(2.))
-                .rounded(px(5.))
-                .bg(if b.mute { rgb(0x57adff) } else { rgb(0x131519) })
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().size(px(5.)).rounded_full().bg(mute_led_color))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(if b.mute { rgb(0x050505) } else { muted })
-                        .child("Mute"),
-                ),
-        )
-        .child(micro_btn(
-            if ctrl.kind.is_playstation() {
-                "Options"
-            } else {
-                "Menu"
-            },
-            b.options,
-        ));
-
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_1()
-        .child(pad)
-        .child(leds)
-        .child(div().text_size(px(10.)).text_color(subtle).child(coords))
-        .child(center_buttons)
-}
-
-fn stick_scope(label: &str, stick: [f32; 2], pressed: bool, muted: gpui::Rgba) -> impl IntoElement {
-    let size = 104.0f32;
-    let half = size / 2.0;
-    let r = half - 8.0;
-    let dx = (stick[0].clamp(-1.0, 1.0) * r).clamp(-r, r);
-    let dy = (stick[1].clamp(-1.0, 1.0) * r).clamp(-r, r);
-
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .size(px(size))
-                .relative()
-                .rounded_full()
-                .bg(rgb(0x0c0e11))
-                .border_1()
-                .border_color(if pressed {
-                    rgb(0x57adff)
-                } else {
-                    rgb(0x23272f)
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(half))
-                        .left(px(0.))
-                        .w_full()
-                        .h(px(1.))
-                        .bg(rgb(0x181b21)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(half))
-                        .top(px(0.))
-                        .h_full()
-                        .w(px(1.))
-                        .bg(rgb(0x181b21)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(half + dx - 5.0))
-                        .top(px(half + dy - 5.0))
-                        .size(px(10.))
-                        .rounded_full()
-                        .bg(if pressed {
-                            rgb(0xffffff)
-                        } else {
-                            rgb(0x57adff)
+    // In Preview mode, show minimal clickable colorway dots so the user can test
+    // all official DualSense shells (connected controllers auto-detect from serial).
+    if is_preview {
+        let mut dots = div().flex().items_center().justify_center().gap_2();
+        for (idx, cw) in PREVIEW_COLORWAYS.iter().enumerate() {
+            let selected = idx == preview_colorway_idx % PREVIEW_COLORWAYS.len();
+            dots = dots.child(
+                div()
+                    .id(SharedString::from(format!("ctrl-cw-{idx}")))
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(rgb(cw.shell))
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0x2a2e36)
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.controllers.preview_colorway_idx = idx;
+                            cx.notify();
                         }),
-                ),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("{label}  {:+.2}, {:+.2}", stick[0], stick[1])),
-        )
+                    ),
+            );
+        }
+        stage = stage.child(dots);
+    }
+
+    stage.child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(telemetry)
+            .child(div().text_xs().text_color(subtle).child(imu_line)),
+    )
 }
 
 fn render_inspector(

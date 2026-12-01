@@ -2,9 +2,10 @@
 //! DualShock 4) with `gilrs` for all other connected gamepads.
 
 use crate::dualsense::{
-    ButtonState, DualSenseOutput, ImuState, LightbarBrightness, MuteLedMode, SONY_VID,
-    SonyCalibration, SonyModel, TouchPoint, Transport, TriggerEffect, decode_sony_input,
-    encode_ds4_output, encode_dualsense_output, parse_sony_calibration,
+    ButtonState, DualSenseColorway, DualSenseOutput, ImuState, LightbarBrightness, MuteLedMode,
+    SONY_VID, SonyCalibration, SonyModel, TouchPoint, Transport, TriggerEffect,
+    build_serial_info_request, colorway_from_serial, decode_sony_input, encode_ds4_output,
+    encode_dualsense_output, parse_serial_from_system_info_report, parse_sony_calibration,
 };
 use gilrs::{Axis, Button, Gamepad, Gilrs};
 use hidapi::{HidApi, HidDevice};
@@ -53,6 +54,8 @@ pub struct ControllerState {
     pub id: String,
     pub name: String,
     pub kind: ControllerKind,
+    pub colorway: DualSenseColorway,
+    pub serial: Option<String>,
     pub transport: Option<Transport>,
     pub has_hid_output: bool,
     pub has_adaptive_triggers: bool,
@@ -313,6 +316,21 @@ fn run_worker(
                                         || parse_sony_calibration(&cal_buf[..n], model, true),
                                     )
                                 });
+                            let serial = if model.is_dualsense() {
+                                read_dualsense_serial(&device).or_else(|| {
+                                    info.serial_number()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                })
+                            } else {
+                                info.serial_number()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            };
+                            let colorway = serial
+                                .as_deref()
+                                .and_then(colorway_from_serial)
+                                .unwrap_or_else(|| DualSenseColorway::default_for(model));
                             let product_name = info
                                 .product_string()
                                 .filter(|s| !s.trim().is_empty())
@@ -323,6 +341,8 @@ fn run_worker(
                                 id: id.clone(),
                                 name: product_name.clone(),
                                 kind: ControllerKind::from_sony(model),
+                                colorway,
+                                serial,
                                 transport: Some(Transport::Usb),
                                 has_hid_output: true,
                                 has_adaptive_triggers: model.is_dualsense(),
@@ -494,6 +514,8 @@ fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
         id: format!("gilrs:{id:?}"),
         name: pad.name().to_string(),
         kind,
+        colorway: DualSenseColorway::MIDNIGHT_BLACK,
+        serial: None,
         transport: None,
         has_hid_output: false,
         has_adaptive_triggers: false,
@@ -570,12 +592,30 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
+/// Query the DualSense's 17-character serial number via Feature Report `0x80`/`0x81`.
+fn read_dualsense_serial(device: &HidDevice) -> Option<String> {
+    let req = build_serial_info_request();
+    device.send_feature_report(&req).ok()?;
+    for _ in 0..4 {
+        let mut resp = [0u8; 64];
+        resp[0] = 0x81;
+        if let Ok(n) = device.get_feature_report(&mut resp)
+            && let Some(serial) = parse_serial_from_system_info_report(&resp[..n])
+        {
+            return Some(serial);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
 /// Interactive preview DualSense state used only when the user explicitly toggles
 /// Preview mode (e.g. without a physical DualSense attached).
 pub fn preview_dualsense_state(
     t: f32,
     mut output: DualSenseOutput,
     rainbow: bool,
+    colorway: DualSenseColorway,
 ) -> ControllerState {
     if rainbow {
         output.lightbar_rgb = hsv_to_rgb((t * 0.25) % 1.0, 1.0, 1.0);
@@ -595,6 +635,8 @@ pub fn preview_dualsense_state(
         id: "preview:dualsense".into(),
         name: "DualSense Wireless Controller (Preview)".into(),
         kind: ControllerKind::DualSense,
+        colorway,
+        serial: Some(format!("G241{}PREVIEW00001", colorway.code)),
         transport: Some(Transport::Usb),
         has_hid_output: true,
         has_adaptive_triggers: true,

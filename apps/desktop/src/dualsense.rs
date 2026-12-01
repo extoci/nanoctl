@@ -822,6 +822,403 @@ pub fn encode_ds4_output(transport: Transport, output: &DualSenseOutput) -> Vec<
     out
 }
 
+/// Visual palette for a Sony DualSense colorway, inferred from the controller's
+/// 17-character serial number (characters `[4..6]`) read via HID Feature Report
+/// `0x80`/`0x81` (System Info command `base=1, num=19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualSenseColorway {
+    pub code: &'static str,
+    pub name: &'static str,
+    /// Primary outer shell color.
+    pub shell: u32,
+    /// Subtle upper highlight / rim sheen.
+    pub shell_hi: u32,
+    /// Lower grip shadow tone.
+    pub shell_lo: u32,
+    /// Lower center trim surrounding the thumbsticks & PS button.
+    pub trim: u32,
+    /// Touchpad face surface color.
+    pub touchpad: u32,
+    /// D-pad and face button base fill.
+    pub buttons: u32,
+    /// Glyph / stroke tint on D-pad and face buttons.
+    pub glyph: u32,
+    /// Whether the shell is a light colorway (affects subtle outline/contrast).
+    pub light_shell: bool,
+}
+
+impl DualSenseColorway {
+    pub const WHITE: Self = Self {
+        code: "00",
+        name: "White",
+        shell: 0xe8eaef,
+        shell_hi: 0xf7f8fb,
+        shell_lo: 0xc5c9d4,
+        trim: 0x181a20,
+        touchpad: 0xf1f3f7,
+        buttons: 0xdce0e8,
+        glyph: 0x454a56,
+        light_shell: true,
+    };
+
+    pub const MIDNIGHT_BLACK: Self = Self {
+        code: "01",
+        name: "Midnight Black",
+        shell: 0x202228,
+        shell_hi: 0x31343e,
+        shell_lo: 0x131519,
+        trim: 0x121418,
+        touchpad: 0x262930,
+        buttons: 0x1b1d23,
+        glyph: 0x8b92a3,
+        light_shell: false,
+    };
+
+    pub const COSMIC_RED: Self = Self {
+        code: "02",
+        name: "Cosmic Red",
+        shell: 0x9e1b3c,
+        shell_hi: 0xc22a50,
+        shell_lo: 0x6e1028,
+        trim: 0x16171c,
+        touchpad: 0xa82043,
+        buttons: 0x20181d,
+        glyph: 0xd9a7b4,
+        light_shell: false,
+    };
+
+    pub const NOVA_PINK: Self = Self {
+        code: "03",
+        name: "Nova Pink",
+        shell: 0xd93878,
+        shell_hi: 0xee5b96,
+        shell_lo: 0xa32356,
+        trim: 0x19181e,
+        touchpad: 0xe34584,
+        buttons: 0x241920,
+        glyph: 0xf3bed4,
+        light_shell: false,
+    };
+
+    pub const GALACTIC_PURPLE: Self = Self {
+        code: "04",
+        name: "Galactic Purple",
+        shell: 0x5d329e,
+        shell_hi: 0x7b4bc2,
+        shell_lo: 0x3f1e72,
+        trim: 0x17161e,
+        touchpad: 0x6739ab,
+        buttons: 0x1d1828,
+        glyph: 0xc5b2e6,
+        light_shell: false,
+    };
+
+    pub const STARLIGHT_BLUE: Self = Self {
+        code: "05",
+        name: "Starlight Blue",
+        shell: 0x2b8ec9,
+        shell_hi: 0x4caae2,
+        shell_lo: 0x1b6696,
+        trim: 0x161a20,
+        touchpad: 0x3699d4,
+        buttons: 0x192029,
+        glyph: 0xbce0f7,
+        light_shell: false,
+    };
+
+    pub const GREY_CAMO: Self = Self {
+        code: "06",
+        name: "Grey Camouflage",
+        shell: 0x767a82,
+        shell_hi: 0x91969f,
+        shell_lo: 0x52565e,
+        trim: 0x191b20,
+        touchpad: 0x7f848d,
+        buttons: 0x24272e,
+        glyph: 0xcad0dc,
+        light_shell: false,
+    };
+
+    pub const VOLCANIC_RED: Self = Self {
+        code: "07",
+        name: "Volcanic Red",
+        shell: 0xb01c28,
+        shell_hi: 0xd83240,
+        shell_lo: 0x761019,
+        trim: 0x16161a,
+        touchpad: 0xbd212e,
+        buttons: 0x221719,
+        glyph: 0xe7aeb3,
+        light_shell: false,
+    };
+
+    pub const STERLING_SILVER: Self = Self {
+        code: "08",
+        name: "Sterling Silver",
+        shell: 0xb8bec8,
+        shell_hi: 0xd6dbe4,
+        shell_lo: 0x8b929e,
+        trim: 0x1b1d22,
+        touchpad: 0xc4cad4,
+        buttons: 0xa4abb7,
+        glyph: 0x333844,
+        light_shell: true,
+    };
+
+    pub const COBALT_BLUE: Self = Self {
+        code: "09",
+        name: "Cobalt Blue",
+        shell: 0x1d43a6,
+        shell_hi: 0x3360cf,
+        shell_lo: 0x122b70,
+        trim: 0x151822,
+        touchpad: 0x244db8,
+        buttons: 0x171e30,
+        glyph: 0xb0c4f7,
+        light_shell: false,
+    };
+
+    pub const CHROMA_TEAL: Self = Self {
+        code: "10",
+        name: "Chroma Teal",
+        shell: 0x1d7c78,
+        shell_hi: 0x35a69f,
+        shell_lo: 0x115250,
+        trim: 0x151b1d,
+        touchpad: 0x248c88,
+        buttons: 0x172425,
+        glyph: 0xb2e5e2,
+        light_shell: false,
+    };
+
+    pub const CHROMA_INDIGO: Self = Self {
+        code: "11",
+        name: "Chroma Indigo",
+        shell: 0x39318c,
+        shell_hi: 0x544bb5,
+        shell_lo: 0x231d5e,
+        trim: 0x161620,
+        touchpad: 0x42399e,
+        buttons: 0x1b192d,
+        glyph: 0xc0bbf2,
+        light_shell: false,
+    };
+
+    pub const CHROMA_PEARL: Self = Self {
+        code: "12",
+        name: "Chroma Pearl",
+        shell: 0xdfd8dc,
+        shell_hi: 0xf4eff2,
+        shell_lo: 0xb8aeb4,
+        trim: 0x232026,
+        touchpad: 0xeae3e7,
+        buttons: 0xcfc7cc,
+        glyph: 0x4a4349,
+        light_shell: true,
+    };
+
+    pub const ANNIVERSARY_30TH: Self = Self {
+        code: "30",
+        name: "30th Anniversary",
+        shell: 0x9ea2a8,
+        shell_hi: 0xb8bcc2,
+        shell_lo: 0x767a80,
+        trim: 0x5a5e64,
+        touchpad: 0xa6aab0,
+        buttons: 0x484b52,
+        glyph: 0xd8dce4,
+        light_shell: true,
+    };
+
+    pub const DUALSHOCK4_BLACK: Self = Self {
+        code: "DS4",
+        name: "Jet Black",
+        shell: 0x22252b,
+        shell_hi: 0x333741,
+        shell_lo: 0x15171c,
+        trim: 0x181a20,
+        touchpad: 0x292d35,
+        buttons: 0x1c1f25,
+        glyph: 0x9aa2b4,
+        light_shell: false,
+    };
+
+    pub fn default_for(model: SonyModel) -> Self {
+        match model {
+            SonyModel::DualSense | SonyModel::DualSenseEdge => Self::WHITE,
+            SonyModel::DualShock4 => Self::DUALSHOCK4_BLACK,
+        }
+    }
+}
+
+/// Curated list of iconic official DualSense colorways for Preview mode cycling.
+pub const PREVIEW_COLORWAYS: &[DualSenseColorway] = &[
+    DualSenseColorway::WHITE,
+    DualSenseColorway::MIDNIGHT_BLACK,
+    DualSenseColorway::COSMIC_RED,
+    DualSenseColorway::COBALT_BLUE,
+    DualSenseColorway::STARLIGHT_BLUE,
+    DualSenseColorway::GALACTIC_PURPLE,
+    DualSenseColorway::NOVA_PINK,
+    DualSenseColorway::CHROMA_TEAL,
+    DualSenseColorway::CHROMA_INDIGO,
+    DualSenseColorway::STERLING_SILVER,
+    DualSenseColorway::ANNIVERSARY_30TH,
+];
+
+/// Infer the official DualSense colorway from its 17-character serial number.
+/// Sony encodes the 2-character colorway code at byte indices `4..6`
+/// (e.g. `G12301...` -> `"01"` -> Midnight Black).
+pub fn colorway_from_serial(serial: &str) -> Option<DualSenseColorway> {
+    let trimmed = serial.trim();
+    if trimmed.len() < 6 {
+        return None;
+    }
+    let code = trimmed.get(4..6)?.to_ascii_uppercase();
+    let colorway = match code.as_str() {
+        "00" => DualSenseColorway::WHITE,
+        "01" => DualSenseColorway::MIDNIGHT_BLACK,
+        "02" => DualSenseColorway::COSMIC_RED,
+        "03" => DualSenseColorway::NOVA_PINK,
+        "04" => DualSenseColorway::GALACTIC_PURPLE,
+        "05" => DualSenseColorway::STARLIGHT_BLUE,
+        "06" => DualSenseColorway::GREY_CAMO,
+        "07" => DualSenseColorway::VOLCANIC_RED,
+        "08" => DualSenseColorway::STERLING_SILVER,
+        "09" => DualSenseColorway::COBALT_BLUE,
+        "10" => DualSenseColorway::CHROMA_TEAL,
+        "11" => DualSenseColorway::CHROMA_INDIGO,
+        "12" => DualSenseColorway::CHROMA_PEARL,
+        "13" => DualSenseColorway {
+            code: "13",
+            name: "HyperPop Techno Red",
+            ..DualSenseColorway::VOLCANIC_RED
+        },
+        "14" => DualSenseColorway {
+            code: "14",
+            name: "HyperPop Remix Green",
+            shell: 0x269952,
+            shell_hi: 0x42bf72,
+            shell_lo: 0x176b36,
+            touchpad: 0x2ea65c,
+            ..DualSenseColorway::CHROMA_TEAL
+        },
+        "15" => DualSenseColorway {
+            code: "15",
+            name: "HyperPop Rhythm Blue",
+            ..DualSenseColorway::COBALT_BLUE
+        },
+        "30" => DualSenseColorway::ANNIVERSARY_30TH,
+        "Z1" => DualSenseColorway {
+            code: "Z1",
+            name: "God of War Ragnarok",
+            shell: 0x2c6eb5,
+            shell_hi: 0x4b8ed6,
+            shell_lo: 0x1c4c82,
+            trim: 0x171b24,
+            touchpad: 0xe6e8ee,
+            buttons: 0x1d2533,
+            glyph: 0xc7daf2,
+            light_shell: false,
+        },
+        "Z2" => DualSenseColorway {
+            code: "Z2",
+            name: "Spider-Man 2",
+            shell: 0xb81a24,
+            shell_hi: 0xdc2e39,
+            shell_lo: 0x1d1d22,
+            trim: 0x14151a,
+            touchpad: 0x1a1c22,
+            buttons: 0x1c1d22,
+            glyph: 0xe8e8ee,
+            light_shell: false,
+        },
+        "Z3" => DualSenseColorway {
+            code: "Z3",
+            name: "Astro Bot",
+            shell: 0xe8ebf0,
+            shell_hi: 0xf7f9fc,
+            shell_lo: 0x2478d6,
+            trim: 0x1b5eb3,
+            touchpad: 0xf1f4f9,
+            buttons: 0xdce2ec,
+            glyph: 0x2478d6,
+            light_shell: true,
+        },
+        "Z4" => DualSenseColorway {
+            code: "Z4",
+            name: "Fortnite",
+            ..DualSenseColorway::COBALT_BLUE
+        },
+        "Z6" => DualSenseColorway {
+            code: "Z6",
+            name: "The Last of Us",
+            ..DualSenseColorway::MIDNIGHT_BLACK
+        },
+        "ZA" => DualSenseColorway {
+            code: "ZA",
+            name: "God of War 20th Anniversary",
+            ..DualSenseColorway::WHITE
+        },
+        "ZB" => DualSenseColorway {
+            code: "ZB",
+            name: "Icon Blue",
+            ..DualSenseColorway::COBALT_BLUE
+        },
+        "ZC" => DualSenseColorway {
+            code: "ZC",
+            name: "Ghost of Yotei",
+            ..DualSenseColorway::WHITE
+        },
+        "ZD" => DualSenseColorway {
+            code: "ZD",
+            name: "Marathon",
+            ..DualSenseColorway::MIDNIGHT_BLACK
+        },
+        "ZE" => DualSenseColorway {
+            code: "ZE",
+            name: "Genshin Impact",
+            ..DualSenseColorway::WHITE
+        },
+        "ZF" => DualSenseColorway {
+            code: "ZF",
+            name: "007 First Light",
+            ..DualSenseColorway::MIDNIGHT_BLACK
+        },
+        _ => return None,
+    };
+    Some(colorway)
+}
+
+/// Build the 64-byte DualSense Feature Report `0x80` request that asks the
+/// controller for its 17-character board/case serial number (`base=1, num=19`).
+pub fn build_serial_info_request() -> [u8; 64] {
+    let mut req = [0u8; 64];
+    req[0] = 0x80;
+    req[1] = 0x01; // SystemInfo base
+    req[2] = 0x13; // 19 = serial number
+    req
+}
+
+/// Parse the 17-character ASCII serial number out of a DualSense Feature
+/// Report `0x81` response to `build_serial_info_request()`.
+pub fn parse_serial_from_system_info_report(report: &[u8]) -> Option<String> {
+    if report.len() < 21 {
+        return None;
+    }
+    if report[0] != 0x81 || report[1] != 0x01 || report[2] != 0x13 || report[3] != 0x02 {
+        return None;
+    }
+    let raw = &report[4..21];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = std::str::from_utf8(&raw[..end]).ok()?.trim();
+    if s.len() >= 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,5 +1353,50 @@ mod tests {
         .encode();
         assert_eq!(slope[0], 0x21);
         assert_eq!(u16::from_le_bytes([slope[1], slope[2]]), 0x01fe);
+    }
+
+    #[test]
+    fn serial_colorway_detection_and_system_info_parsing() {
+        assert_eq!(
+            colorway_from_serial("G12300ABC00000001").map(|c| c.name),
+            Some("White")
+        );
+        assert_eq!(
+            colorway_from_serial("F23401XYZ00000002").map(|c| c.name),
+            Some("Midnight Black")
+        );
+        assert_eq!(
+            colorway_from_serial("G12302ABC00000003").map(|c| c.name),
+            Some("Cosmic Red")
+        );
+        assert_eq!(
+            colorway_from_serial("G12305ABC00000004").map(|c| c.name),
+            Some("Starlight Blue")
+        );
+        assert_eq!(
+            colorway_from_serial("G12330ABC00000005").map(|c| c.name),
+            Some("30th Anniversary")
+        );
+        assert_eq!(
+            colorway_from_serial("G123z2ABC00000006").map(|c| c.name),
+            Some("Spider-Man 2")
+        );
+        assert_eq!(colorway_from_serial("SHORT"), None);
+
+        let req = build_serial_info_request();
+        assert_eq!(&req[..3], &[0x80, 0x01, 0x13]);
+
+        let mut resp = [0u8; 64];
+        resp[0] = 0x81;
+        resp[1] = 0x01;
+        resp[2] = 0x13;
+        resp[3] = 0x02;
+        resp[4..21].copy_from_slice(b"G24109ABC12345678");
+        let parsed = parse_serial_from_system_info_report(&resp).unwrap();
+        assert_eq!(parsed, "G24109ABC12345678");
+        assert_eq!(
+            colorway_from_serial(&parsed).map(|c| c.name),
+            Some("Cobalt Blue")
+        );
     }
 }
