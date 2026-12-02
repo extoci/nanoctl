@@ -1,9 +1,7 @@
 use bytes::Bytes;
+use std::sync::Arc;
 #[cfg(feature = "media")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
@@ -23,20 +21,87 @@ type LatestReport = Option<Bytes>;
 
 const GAMEPAD_QUEUE_CAPACITY: usize = 32;
 
-/// The pointer lane keeps the latest report per kind. Gamepads cannot use one
-/// coalescing slot because button press/release transitions are events, not
-/// steady state; they use a small bounded queue instead. Touch contacts and
-/// motion sensors each get their own coalescing watch lane so independent
-/// reports cannot overwrite one another.
+#[derive(Default)]
+struct PendingPointerMotion {
+    pending_absolute: Option<Bytes>,
+    pending_relative: (i32, i32),
+}
+
+struct PointerState {
+    pending: std::sync::Mutex<PendingPointerMotion>,
+    notify: tokio::sync::Notify,
+}
+
+impl PointerState {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(PendingPointerMotion::default()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push_relative(&self, dx: i32, dy: i32) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.pending_relative.0 = pending.pending_relative.0.saturating_add(dx);
+            pending.pending_relative.1 = pending.pending_relative.1.saturating_add(dy);
+        }
+        self.notify.notify_one();
+    }
+
+    fn send_absolute(&self, bytes: Bytes) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.pending_absolute = Some(bytes);
+            // An absolute move ends the previous relative-motion sequence.
+            pending.pending_relative = (0, 0);
+        }
+        self.notify.notify_one();
+    }
+
+    fn take_step(&self) -> Option<Bytes> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Check both kinds under one lock so a producer cannot insert an
+        // absolute move between the absolute check and the relative drain.
+        let report = if let Some(absolute) = pending.pending_absolute.take() {
+            absolute
+        } else {
+            let relative = &mut pending.pending_relative;
+            if *relative == (0, 0) {
+                return None;
+            }
+            let step_x = relative.0.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let step_y = relative.1.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            relative.0 -= i32::from(step_x);
+            relative.1 -= i32::from(step_y);
+            let x = step_x.to_le_bytes();
+            let y = step_y.to_le_bytes();
+            Bytes::copy_from_slice(&[14, x[0], x[1], y[0], y[1]])
+        };
+        let more = pending.pending_relative != (0, 0);
+        drop(pending);
+        if more {
+            self.notify.notify_one();
+        }
+        Some(report)
+    }
+}
+
+/// The pointer lane keeps the latest absolute report while summing relative
+/// mouse deltas (kind 14) so rapid FPS turns never drop movement. Gamepads
+/// cannot use one coalescing slot because button press/release transitions are
+/// events, not steady state; they use a small bounded queue instead. Touch
+/// contacts and motion sensors each get their own coalescing watch lane so
+/// independent reports cannot overwrite one another.
 #[derive(Clone)]
 struct MotionSenders {
-    pointer: tokio::sync::watch::Sender<LatestReport>,
+    pointer: Arc<PointerState>,
     gamepad: tokio::sync::mpsc::Sender<Bytes>,
     extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
 }
 
 struct MotionReceivers {
-    pointer: tokio::sync::watch::Receiver<LatestReport>,
+    pointer: Arc<PointerState>,
     gamepad: tokio::sync::mpsc::Receiver<Bytes>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
 }
@@ -46,26 +111,35 @@ fn extended_lane(slot: usize, sublane: usize) -> usize {
 }
 
 fn motion_channel() -> (MotionSenders, MotionReceivers) {
-    let (pointer, pointer_receiver) = tokio::sync::watch::channel(None);
+    let pointer = Arc::new(PointerState::new());
     let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
     let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
     let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
     (
         MotionSenders {
-            pointer,
+            pointer: pointer.clone(),
             gamepad,
             extended_gamepads: extended_senders
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
         },
         MotionReceivers {
-            pointer: pointer_receiver,
+            pointer,
             gamepad: gamepad_receiver,
             extended_gamepads: extended_receivers
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
         },
     )
+}
+
+fn parse_relative_pointer_delta(bytes: &[u8]) -> Option<(i32, i32)> {
+    if bytes.len() != 5 || bytes[0] != 14 {
+        return None;
+    }
+    let dx = i16::from_le_bytes([bytes[1], bytes[2]]);
+    let dy = i16::from_le_bytes([bytes[3], bytes[4]]);
+    (dx != 0 || dy != 0).then_some((i32::from(dx), i32::from(dy)))
 }
 
 fn is_gamepad_report(bytes: &[u8]) -> bool {
@@ -97,7 +171,7 @@ impl InputReceiver {
     async fn recv(&mut self) -> Option<Bytes> {
         match self {
             Self::Reliable(receiver) => receiver.recv().await,
-            Self::Motion(slots) => {
+            Self::Motion(slots) => loop {
                 enum Lane {
                     Pointer,
                     Gamepad(Bytes),
@@ -122,7 +196,7 @@ impl InputReceiver {
                     e15,
                 ] = &mut slots.extended_gamepads;
                 let lane = tokio::select! {
-                    changed = slots.pointer.changed() => changed.ok().map(|()| Lane::Pointer),
+                    () = slots.pointer.notify.notified() => Some(Lane::Pointer),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
                     changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
                     changed = e1.changed() => changed.ok().map(|()| Lane::Extended(1)),
@@ -142,13 +216,17 @@ impl InputReceiver {
                     changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
                 }?;
                 match lane {
-                    Lane::Gamepad(report) => Some(report),
-                    Lane::Pointer => slots.pointer.borrow_and_update().clone(),
+                    Lane::Gamepad(report) => return Some(report),
+                    Lane::Pointer => {
+                        if let Some(bytes) = slots.pointer.take_step() {
+                            return Some(bytes);
+                        }
+                    }
                     Lane::Extended(index) => {
-                        slots.extended_gamepads[index].borrow_and_update().clone()
+                        return slots.extended_gamepads[index].borrow_and_update().clone();
                     }
                 }
-            }
+            },
         }
     }
 }
@@ -208,7 +286,18 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
                     false,
                 )
             } else {
-                (slots.pointer.send(Some(bytes)).is_ok(), "pointer", 1, true)
+                // The gamepad queue shares the pointer consumer's lifetime.
+                let accepted = if slots.gamepad.is_closed() {
+                    false
+                } else {
+                    if let Some((dx, dy)) = parse_relative_pointer_delta(&bytes) {
+                        slots.pointer.push_relative(dx, dy);
+                    } else {
+                        slots.pointer.send_absolute(bytes);
+                    }
+                    true
+                };
+                (accepted, "pointer", 1, true)
             }
         }
     };
@@ -522,6 +611,118 @@ mod tests {
             receiver.recv().await.unwrap().as_ref(),
             499_u32.to_be_bytes()
         );
+    }
+    #[tokio::test]
+    async fn absolute_pointer_discards_older_relative_motion() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for report in [
+            Bytes::from_static(&[14, 10, 0, 20, 0]),
+            Bytes::from_static(&[1, 100, 0, 200, 0]),
+        ] {
+            assert_eq!(
+                admit_input_message(&sender, report).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(
+            receiver.recv().await.unwrap(),
+            Bytes::from_static(&[1, 100, 0, 200, 0])
+        );
+        tokio::select! {
+            biased;
+            extra = receiver.recv() => panic!("stale relative motion after absolute move: {extra:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    #[tokio::test]
+    async fn absolute_pointer_precedes_newer_relative_motion() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let absolute = Bytes::from_static(&[1, 100, 0, 200, 0]);
+        let relative = Bytes::from_static(&[14, 10, 0, 20, 0]);
+        for report in [&absolute, &relative] {
+            assert_eq!(
+                admit_input_message(&sender, report.clone()).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(receiver.recv().await.unwrap(), absolute);
+        assert_eq!(receiver.recv().await.unwrap(), relative);
+    }
+    #[tokio::test]
+    async fn relative_pointer_deltas_sum_when_coalesced() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let rel = |dx: i16, dy: i16| {
+            let x = dx.to_le_bytes();
+            let y = dy.to_le_bytes();
+            Bytes::copy_from_slice(&[14, x[0], x[1], y[0], y[1]])
+        };
+        for packet in [rel(10, -5), rel(20, 15), rel(-4, 2)] {
+            assert_eq!(
+                admit_input_message(&sender, packet).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(receiver.recv().await.unwrap(), rel(26, 12));
+
+        // Cancelling deltas must not emit a zero packet.
+        assert_eq!(
+            admit_input_message(&sender, rel(15, -8)).await,
+            InputAdmission::Accepted
+        );
+        assert_eq!(
+            admit_input_message(&sender, rel(-15, 8)).await,
+            InputAdmission::Accepted
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), receiver.recv())
+                .await
+                .is_err()
+        );
+
+        // Overflowing i16::MAX splits cleanly across steps without losing delta.
+        assert_eq!(
+            admit_input_message(&sender, rel(30_000, 0)).await,
+            InputAdmission::Accepted
+        );
+        assert_eq!(
+            admit_input_message(&sender, rel(10_000, 0)).await,
+            InputAdmission::Accepted
+        );
+        assert_eq!(receiver.recv().await.unwrap(), rel(i16::MAX, 0));
+        assert_eq!(receiver.recv().await.unwrap(), rel(7_233, 0));
+    }
+    #[test]
+    fn pointer_drain_orders_interleaved_producers() {
+        let (sender, receiver) = motion_channel();
+        let absolute = Bytes::from_static(&[1, 100, 0, 200, 0]);
+        let relative = Bytes::from_static(&[14, 10, 0, 20, 0]);
+        // The consumer has selected a pointer wake but has not locked the state.
+        // Two producers then publish an absolute move followed by a delta.
+        sender.pointer.push_relative(5, 6);
+        std::thread::scope(|scope| {
+            let (published, wait) = std::sync::mpsc::channel();
+            let sender = &sender;
+            let absolute = &absolute;
+            let absolute_producer = scope.spawn(move || {
+                sender.pointer.send_absolute(absolute.clone());
+                published.send(()).unwrap();
+            });
+            let relative_producer = scope.spawn(move || {
+                wait.recv().unwrap();
+                sender.pointer.push_relative(10, 20);
+            });
+            absolute_producer.join().unwrap();
+            relative_producer.join().unwrap();
+        });
+        assert_eq!(receiver.pointer.take_step(), Some(absolute));
+        assert_eq!(receiver.pointer.take_step(), Some(relative));
+        assert_eq!(receiver.pointer.take_step(), None);
     }
     #[tokio::test]
     async fn extended_gamepad_motion_coalesces_per_controller_slot() {
