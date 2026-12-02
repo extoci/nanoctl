@@ -152,6 +152,7 @@ final class Session {
     }
     var onChange: (() -> Void)?
     var onClipboard: ((String) -> Void)?
+    var onWarning: ((String) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
     var onControlClosed: (() -> Void)?
     var onInputReset: (() -> Void)?
@@ -795,7 +796,7 @@ final class Session {
     @discardableResult
     func selectDisplay(_ displayId: String) -> Bool {
         let bytes = Array(displayId.utf8)
-        guard bytes.count <= 255 else { return false }
+        guard !bytes.isEmpty, bytes.count <= 128 else { return false }
         var data = [UInt8]()
         data.reserveCapacity(bytes.count + 2)
         data.append(10)
@@ -807,7 +808,28 @@ final class Session {
                 "display_id": displayId,
             ])
         }
-        return sendControlBytesFree(data)
+        if connection?.host?.capabilities.displaySelection == true {
+            return sendUdpMessage(["type": "select-display", "displayId": displayId])
+        }
+        let sent = sendControlBytesFree(data)
+        if sent {
+            // Older hosts cannot confirm the capture target after a request.
+            selectedDisplayId = nil
+            onChange?()
+        }
+        return sent
+    }
+
+    func applyDisplaySelection(_ message: ServerMessage) {
+        guard message.type == "display", let selectedId = message.selectedId, !selectedId.isEmpty,
+              let requestedId = message.requestedId, !requestedId.isEmpty,
+              let accepted = message.accepted,
+              !accepted || selectedId == requestedId else { return }
+        selectedDisplayId = selectedId
+        onChange?()
+        if !accepted {
+            onWarning?("The host could not switch displays.")
+        }
     }
 
     /// Reports the physical pixels visible to the rendered video. Nil restores
@@ -1033,6 +1055,8 @@ final class Session {
                   current.host?.capabilities.clipboard == true, let text = message.text else { return }
             UIPasteboard.general.string = text
             onClipboard?(text)
+        case "display":
+            applyDisplaySelection(message)
         case "audio-outputs":
             audioOutputs = message.outputs ?? []
             selectedAudioOutput = message.selectedId

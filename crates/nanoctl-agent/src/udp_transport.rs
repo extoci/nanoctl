@@ -1141,7 +1141,7 @@ pub struct UdpHostSession {
     #[cfg(feature = "media")]
     display_selection: watch::Sender<String>,
     #[cfg(feature = "media")]
-    display_selection_feedback: watch::Sender<String>,
+    display_selection_feedback: watch::Sender<Option<crate::server::DisplaySelectionResult>>,
     #[cfg(feature = "media")]
     connection_state: watch::Sender<ConnectionState>,
     #[cfg(feature = "media")]
@@ -1186,7 +1186,7 @@ impl UdpHostSession {
         #[cfg(feature = "media")]
         let (display_selection, _) = watch::channel(String::new());
         #[cfg(feature = "media")]
-        let (display_selection_feedback, _) = watch::channel(String::new());
+        let (display_selection_feedback, _) = watch::channel(None);
         #[cfg(feature = "media")]
         let (connection_state, _) = watch::channel(ConnectionState::Connecting);
         #[cfg(feature = "media")]
@@ -1689,7 +1689,15 @@ impl UdpHostSession {
     }
 
     #[cfg(feature = "media")]
-    pub fn display_selection_feedback_sender(&self) -> watch::Sender<String> {
+    pub fn select_display(&self, display_id: &str) {
+        // Capture validates the target. Input geometry follows capture feedback.
+        self.display_selection.send_replace(display_id.to_owned());
+    }
+
+    #[cfg(feature = "media")]
+    pub fn display_selection_feedback_sender(
+        &self,
+    ) -> watch::Sender<Option<crate::server::DisplaySelectionResult>> {
         self.display_selection_feedback.clone()
     }
 

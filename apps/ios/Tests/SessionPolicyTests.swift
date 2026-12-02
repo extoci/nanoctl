@@ -86,4 +86,37 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertEqual(Session.defaultDisplayId(in: [secondary]), "d2")
         XCTAssertNil(Session.defaultDisplayId(in: []))
     }
+
+    @MainActor
+    func testDisplaySelectionCommitsHostConfirmationAndRetainsSelectionOnRejection() throws {
+        let session = Session()
+        var warnings: [String] = []
+        session.onWarning = { warnings.append($0) }
+        @MainActor func receive(_ json: String) throws {
+            session.applyDisplaySelection(try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8)))
+        }
+
+        try receive(#"{"type":"display","requestedId":"d1","selectedId":"d1","accepted":true}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d1")
+        try receive(#"{"type":"display","requestedId":"removed","selectedId":"d1","accepted":false}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d1")
+        XCTAssertEqual(warnings, ["The host could not switch displays."])
+        try receive(#"{"type":"display","requestedId":"d2","selectedId":"d2","accepted":true}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d2")
+        XCTAssertEqual(warnings.count, 1)
+    }
+
+    @MainActor
+    func testDisplaySelectionIgnoresUnconfirmedOrInconsistentMessages() throws {
+        let session = Session()
+        for json in [
+            #"{"type":"display","selectedId":"d2"}"#,
+            #"{"type":"display","requestedId":"d2","selectedId":"d1","accepted":true}"#,
+        ] {
+            session.applyDisplaySelection(try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8)))
+        }
+        XCTAssertNil(session.selectedDisplayId)
+        XCTAssertFalse(session.selectDisplay("d2"))
+        XCTAssertNil(session.selectedDisplayId)
+    }
 }

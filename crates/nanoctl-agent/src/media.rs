@@ -2156,7 +2156,22 @@ impl CaptureEncoder {
         })
     }
 
-    pub fn select_display(&mut self, display_id: &str) -> Result<()> {
+    fn select_display(&mut self, display_id: &str) -> crate::server::DisplaySelectionResult {
+        let accepted = match self.try_select_display(display_id) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(display_id, %error, "display switch rejected; retaining current capture");
+                false
+            }
+        };
+        crate::server::DisplaySelectionResult {
+            requested_id: display_id.to_owned(),
+            selected_id: self.current_display_id().to_owned(),
+            accepted,
+        }
+    }
+
+    fn try_select_display(&mut self, display_id: &str) -> Result<()> {
         if display_id == self.display_id {
             return Ok(());
         }
@@ -4630,7 +4645,9 @@ pub fn spawn_video(
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
-    display_selection_feedback: tokio::sync::watch::Sender<String>,
+    display_selection_feedback: tokio::sync::watch::Sender<
+        Option<crate::server::DisplaySelectionResult>,
+    >,
     connection_state: tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
     quality: VideoQuality,
 ) -> VideoPipeline {
@@ -4655,7 +4672,9 @@ fn spawn_video_inner(
     video_network: tokio::sync::watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
     viewer_limits: tokio::sync::watch::Receiver<crate::adaptive::ViewerLimits>,
     display_selection: tokio::sync::watch::Receiver<String>,
-    display_selection_feedback: tokio::sync::watch::Sender<String>,
+    display_selection_feedback: tokio::sync::watch::Sender<
+        Option<crate::server::DisplaySelectionResult>,
+    >,
     connection_state: tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
     quality: VideoQuality,
 ) -> VideoPipeline {
@@ -4963,32 +4982,18 @@ fn spawn_video_inner(
                     if display_selection.has_changed().unwrap_or(false) {
                         let display_id = display_selection.borrow_and_update().clone();
                         if !display_id.is_empty() {
-                            match encoder.select_display(&display_id) {
-                                Ok(()) => {
-                                    last = None;
-                                    last_encoded = None;
-                                    damage_since_encode = None;
-                                    pacer = DamagePacer::new(fps);
-                                    forced_keyframe = true;
-                                    waiting_since = Instant::now();
-                                    switched = true;
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        display_id,
-                                        error = %error,
-                                        "display switch rejected; retaining current capture"
-                                    );
-                                    // Input geometry is updated optimistically by the reliable control
-                                    // worker. If capture rejects the same request, publish the actual
-                                    // capture target so that worker rolls its geometry back. Do not
-                                    // overwrite a newer request that arrived while the switch ran.
-                                    if display_selection.borrow().as_str() == display_id.as_str() {
-                                        display_selection_feedback
-                                            .send_replace(encoder.current_display_id().to_owned());
-                                    }
-                                }
+                            let result = encoder.select_display(&display_id);
+                            if result.accepted {
+                                last = None;
+                                last_encoded = None;
+                                damage_since_encode = None;
+                                pacer = DamagePacer::new(fps);
+                                forced_keyframe = true;
+                                waiting_since = Instant::now();
+                                switched = true;
                             }
+                            // Both the viewer and input geometry follow the actual capture target.
+                            display_selection_feedback.send_replace(Some(result));
                         }
                     }
                     let mut changed = false;
@@ -6325,6 +6330,37 @@ mod tests {
             .read_rgba(&[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
             .unwrap();
         assert_eq!(converted.bytes, original);
+    }
+
+    #[test]
+    fn display_switch_reports_actual_capture_after_success_and_rejection() {
+        let mut encoder = super::CaptureEncoder {
+            recorder: None,
+            forwarder: None,
+            latest_frame: std::sync::Arc::default(),
+            display_id: "current".into(),
+            encoder: EncoderBackend::new(
+                EncoderPreference::Software,
+                1_000,
+                30,
+                LatencyMode::Quality,
+                (64, 64),
+            )
+            .unwrap(),
+            psnr: None,
+            resizer: super::resize::RgbaResizer::default(),
+            #[cfg(target_os = "windows")]
+            gpu_recovery: Default::default(),
+        };
+        // This valid-length ID cannot match any platform's numeric monitor IDs.
+        let rejected = encoder.select_display("unavailable-display");
+        assert!(!rejected.accepted);
+        assert_eq!(rejected.requested_id, "unavailable-display");
+        assert_eq!(rejected.selected_id, "current");
+        assert_eq!(encoder.current_display_id(), "current");
+        let accepted = encoder.select_display("current");
+        assert!(accepted.accepted);
+        assert_eq!(accepted.selected_id, "current");
     }
 
     #[test]

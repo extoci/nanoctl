@@ -190,13 +190,14 @@ impl ServerState {
     async fn info(&self, identity: &Identity, control: bool) -> Value {
         #[cfg(feature = "media")]
         crate::media::ensure_codecs_probed_async(self.config.quality.encoder).await;
-        let capabilities = serde_json::to_value(crate::platform::capabilities(
+        let mut capabilities = serde_json::to_value(crate::platform::capabilities(
             self.config.features.remote_input && control,
             self.config.features.clipboard && self.config.features.remote_input && control,
             self.config.features.system_audio,
             self.config.quality.encoder,
         ))
         .unwrap();
+        capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         let node = self.node.read().await;
         let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
@@ -636,6 +637,27 @@ async fn recv_ws(
     }
 }
 
+/// Capture reports the actual target only after the switch attempt completes.
+#[derive(Clone, Debug)]
+pub(crate) struct DisplaySelectionResult {
+    pub requested_id: String,
+    pub selected_id: String,
+    pub accepted: bool,
+}
+
+impl DisplaySelectionResult {
+    fn message(&self, requested: bool) -> Option<Value> {
+        requested.then(|| {
+            json!({
+                "type": "display",
+                "requestedId": self.requested_id,
+                "selectedId": self.selected_id,
+                "accepted": self.accepted,
+            })
+        })
+    }
+}
+
 async fn session(
     socket: WebSocket,
     state: Arc<ServerState>,
@@ -679,6 +701,9 @@ async fn session(
     let mut media: Option<crate::media::VideoPipeline> = None;
     #[cfg(feature = "media")]
     let mut media_budget = MediaRestartBudget::new(2, Duration::from_secs(60));
+    let mut display_updates: Option<watch::Receiver<Option<DisplaySelectionResult>>> = None;
+    #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+    let mut reports_display_selection = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let reason = loop {
         tokio::select! {
@@ -692,6 +717,12 @@ async fn session(
                     && !udp.connection_failed()
                     && send(&mut req.socket, udp.ready_payload("udp-resumed")).await.is_ok()
                 {
+                    // A switch can finish while control is detached. Replay the latest
+                    // capture result after udp-resumed so the checkmark catches up.
+                    let update = display_updates.as_mut().and_then(|updates| updates.borrow_and_update().clone());
+                    if let Some(message) = update.and_then(|update| update.message(reports_display_selection)) {
+                        let _ = send(&mut req.socket, message).await;
+                    }
                     socket = Some(req.socket);
                     let _ = req.reply.send(Ok(()));
                     tracing::info!(
@@ -702,6 +733,25 @@ async fn session(
                     continue;
                 }
                 let _ = req.reply.send(Err(req.socket));
+            }
+            update = async {
+                let Some(updates) = display_updates.as_mut() else {
+                    return std::future::pending::<Option<DisplaySelectionResult>>().await;
+                };
+                updates.changed().await.ok()?;
+                updates.borrow_and_update().clone()
+            } => {
+                let Some(update) = update else {
+                    display_updates = None;
+                    continue;
+                };
+                // Older viewers reject unknown message types. Only reply after opt-in.
+                if let Some(message) = update.message(reports_display_selection)
+                    && let Some(ws) = socket.as_mut()
+                    && send(ws, message).await.is_err()
+                {
+                    socket = None;
+                }
             }
             message = messages.recv() => {
                 if let Some(message) = message
@@ -817,6 +867,18 @@ async fn session(
                     let _ = requested;
                     continue;
                 }
+                #[cfg(feature = "media")]
+                if message["type"] == "select-display" {
+                    let Some(display_id) = message.get("displayId").and_then(Value::as_str)
+                        .filter(|id| !id.is_empty() && id.len() <= 128) else {
+                        break "invalid-message".into();
+                    };
+                    if let Some(udp) = &udp_session {
+                        reports_display_selection = true;
+                        udp.select_display(display_id);
+                    }
+                    continue;
+                }
                 #[cfg(feature = "udp")]
                 if message["type"] == "udp-start" {
                     if udp_session.is_some() {
@@ -879,6 +941,7 @@ async fn session(
                             );
                             #[cfg(feature = "media")]
                             {
+                                display_updates = Some(session.display_selection_feedback_sender().subscribe());
                                 media = Some(crate::service::spawn_media_udp(&session, &state.config));
                             }
                             udp_session = Some(session);
@@ -1239,6 +1302,36 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_confirmation_reports_capture_target_and_requires_viewer_opt_in() {
+        let accepted = DisplaySelectionResult {
+            requested_id: "secondary".into(),
+            selected_id: "secondary".into(),
+            accepted: true,
+        };
+        let rejected = DisplaySelectionResult {
+            requested_id: "unavailable".into(),
+            selected_id: "primary".into(),
+            accepted: false,
+        };
+        assert_eq!(
+            accepted.message(true),
+            Some(json!({
+                "type": "display", "requestedId": "secondary",
+                "selectedId": "secondary", "accepted": true,
+            }))
+        );
+        assert_eq!(
+            rejected.message(true),
+            Some(json!({
+                "type": "display", "requestedId": "unavailable",
+                "selectedId": "primary", "accepted": false,
+            }))
+        );
+        assert!(accepted.message(false).is_none());
+        assert!(rejected.message(false).is_none());
+    }
 
     #[tokio::test]
     async fn resume_rejects_changed_control_permissions() {

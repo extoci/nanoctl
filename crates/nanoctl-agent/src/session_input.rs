@@ -332,7 +332,7 @@ impl SessionInput {
     pub(crate) fn start(
         input: Arc<std::sync::Mutex<crate::input::InputController>>,
         display: tokio::sync::watch::Sender<String>,
-        feedback: tokio::sync::watch::Receiver<String>,
+        feedback: tokio::sync::watch::Receiver<Option<crate::server::DisplaySelectionResult>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
         revoked: Arc<AtomicBool>,
     ) -> (Self, Vec<tokio::task::JoinHandle<()>>) {
@@ -384,7 +384,9 @@ fn spawn_input_worker(
     input: Arc<std::sync::Mutex<crate::input::InputController>>,
     lane: crate::input::InputLane,
     display_selection: Option<tokio::sync::watch::Sender<String>>,
-    mut display_selection_feedback: Option<tokio::sync::watch::Receiver<String>>,
+    mut display_selection_feedback: Option<
+        tokio::sync::watch::Receiver<Option<crate::server::DisplaySelectionResult>>,
+    >,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     input_revoked: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -408,8 +410,14 @@ fn spawn_input_worker(
                     let Some(receiver) = display_selection_feedback.as_ref() else {
                         continue;
                     };
-                    let display_id = receiver.borrow().clone();
+                    let Some(feedback) = receiver.borrow().clone() else { continue; };
+                    let display_id = feedback.selected_id;
                     if display_id.is_empty() {
+                        continue;
+                    }
+                    // A newer request may already have updated input geometry.
+                    if display_selection.as_ref().is_some_and(|selection|
+                        selection.borrow().as_str() != feedback.requested_id.as_str()) {
                         continue;
                     }
                     let input = input.clone();

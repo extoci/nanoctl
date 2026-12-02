@@ -69,6 +69,10 @@ final class Desktop {
         session.onClipboard = { [weak self] _ in
             self?.show("Host clipboard copied to this device", tone: .success)
         }
+        session.onWarning = { [weak self] message in
+            NanoHaptics.notify(.warning)
+            self?.show(message)
+        }
         gamepad.onStatuses = { [weak self] statuses in
             self?.model.gamepads = statuses
         }
