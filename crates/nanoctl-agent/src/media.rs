@@ -5238,10 +5238,14 @@ fn spawn_video_inner(
                     }
                     // `changed` already ran this exact comparison for fresh
                     // frames; only re-compare for keepalive/pace re-encodes.
+                    let same_capture = last_encoded
+                        .as_ref()
+                        .is_some_and(|previous| Arc::ptr_eq(captured, previous));
                     let changed_output = changed
-                        || last_encoded
-                            .as_ref()
-                            .is_none_or(|previous| captured.differs_from(previous));
+                        || (!same_capture
+                            && last_encoded
+                                .as_ref()
+                                .is_none_or(|previous| captured.differs_from(previous)));
                     if changed_output {
                         pending_drain_frames = encoder.encoder.buffered_frames();
                     } else if pending_drain_frames > 0 {
