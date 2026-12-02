@@ -21,6 +21,23 @@ final class VideoViewTests: XCTestCase {
         return buffer!
     }
 
+    private func makeNV12PixelBuffer(width: Int = 64, height: Int = 64) -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:],
+            ] as CFDictionary,
+            &buffer
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        return buffer!
+    }
+
     private func drainMain(seconds: TimeInterval = 0.08) {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
@@ -41,6 +58,7 @@ final class VideoViewTests: XCTestCase {
 
         let renderedNumber = view.lastPixel
         XCTAssertEqual(renderedNumber, 1)
+        XCTAssertEqual(view.renderPath, .coreImageFallback)
 
         // Calling show(pixels:) with the same mailbox (as SwiftUI updateUIView does every second)
         // must be a no-op and preserve lastPixel.
@@ -65,6 +83,24 @@ final class VideoViewTests: XCTestCase {
         view.show(pixels: secondMailbox)
         drainMain()
         XCTAssertEqual(view.lastPixel, 1)
+    }
+
+    @MainActor
+    func testNV12FrameUsesDirectMetalRenderPath() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let view = VideoView()
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.isHidden = false
+        view.layoutIfNeeded()
+
+        let mailbox = PixelMailbox()
+        view.show(pixels: mailbox)
+        mailbox.put(makeNV12PixelBuffer())
+        drainMain()
+
+        XCTAssertEqual(view.lastPixel, 1)
+        XCTAssertEqual(view.renderPath, .metalNV12)
     }
 
     @MainActor
