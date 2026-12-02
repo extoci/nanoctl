@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import Nanoctl
 
 final class SessionPolicyTests: XCTestCase {
@@ -118,5 +119,51 @@ final class SessionPolicyTests: XCTestCase {
         XCTAssertNil(session.selectedDisplayId)
         XCTAssertFalse(session.selectDisplay("d2"))
         XCTAssertNil(session.selectedDisplayId)
+    }
+
+    @MainActor
+    func testClipboardValidationDistinguishesEmptyOversizedAndValid() {
+        XCTAssertEqual(Session.validateClipboardPayload(nil), .empty)
+        XCTAssertEqual(Session.validateClipboardPayload(""), .empty)
+        XCTAssertNil(Session.validateClipboardPayload("hello"))
+        XCTAssertEqual(Session.validateClipboardPayload(String(repeating: "a", count: 70_000)), .tooLarge)
+        XCTAssertEqual(ClipboardSendResult.sent.message, "Sent clipboard to host")
+        XCTAssertEqual(ClipboardSendResult.tooLarge.message, "Clipboard is too large to send")
+    }
+
+    @MainActor
+    func testClipboardValidationAcceptsWhitespace() {
+        for text in [" ", "\n\t\r", "  clipboard text \n"] {
+            XCTAssertNil(Session.validateClipboardPayload(text))
+        }
+    }
+
+    @MainActor
+    func testClipboardValidationUsesEncodedUtf8SizeBoundary() throws {
+        let limit = 64 * 1024
+        let samples = [
+            String(repeating: "🙂", count: 16_000),
+            String(repeating: "\"\\\n\t", count: 8_000),
+        ]
+        for sample in samples {
+            let encoded = try JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": sample])
+            let text = sample + String(repeating: "a", count: limit - 1 - encoded.count)
+            let payload = try JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": text])
+            XCTAssertEqual(payload.count, limit - 1)
+            XCTAssertNil(Session.validateClipboardPayload(text))
+            XCTAssertEqual(Session.validateClipboardPayload(text + "a"), .tooLarge)
+        }
+    }
+
+    @MainActor
+    func testClipboardSendWithoutConnectionPreservesWhitespaceAndReportsUnavailable() {
+        let pasteboard = UIPasteboard.general
+        let previousItems = pasteboard.items
+        defer { pasteboard.items = previousItems }
+        let text = "  clipboard text \n\t"
+        pasteboard.string = text
+
+        XCTAssertEqual(Session().sendClipboard(), .unavailable)
+        XCTAssertEqual(pasteboard.string, text)
     }
 }

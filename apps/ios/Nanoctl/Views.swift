@@ -629,7 +629,13 @@ struct SessionView: View {
                 }
                 if model.clipboard {
                     Button("Paste to host", systemImage: "doc.on.clipboard") {
-                        if !desktop.session.sendClipboard() { desktop.show("Clipboard is empty", tone: .warning) }
+                        let result = desktop.session.sendClipboard()
+                        switch result {
+                        case .sent:
+                            desktop.show(result.message, tone: .success)
+                        case .empty, .tooLarge, .unavailable:
+                            desktop.show(result.message, tone: .warning)
+                        }
                     }
                 }
                 if model.displays.count > 1 {
