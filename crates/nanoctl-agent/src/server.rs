@@ -19,7 +19,7 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     config::AgentConfig,
@@ -45,7 +45,16 @@ struct ActiveSession {
     task: tokio::task::JoinHandle<()>,
     identity_login: String,
     identity_tags: Vec<String>,
+    control: bool,
     resume_tx: mpsc::Sender<ResumeRequest>,
+}
+
+impl ActiveSession {
+    fn can_resume(&self, identity: &Identity, control: bool) -> bool {
+        self.identity_login == identity.login
+            && self.identity_tags == identity.tags
+            && self.control == control
+    }
 }
 
 async fn stop_session(session: ActiveSession, reason: &'static str) {
@@ -57,8 +66,28 @@ async fn stop_session(session: ActiveSession, reason: &'static str) {
     }
 }
 
+const MAX_PEER_PROBES: usize = 16;
+const MAX_IP_PROBES: usize = 32;
+
+#[derive(Default)]
+struct PeerCache {
+    generation: u64,
+    peers: Option<(std::time::Instant, Vec<tailnet::Peer>)>,
+}
+
+impl PeerCache {
+    fn fresh(&self) -> Option<Vec<tailnet::Peer>> {
+        self.peers
+            .as_ref()
+            .filter(|(time, _)| time.elapsed() < Duration::from_secs(15))
+            .map(|(_, peers)| peers.clone())
+    }
+}
+
 pub struct ServerState {
-    hosts: Mutex<Option<(std::time::Instant, Vec<tailnet::Peer>)>>,
+    hosts: Mutex<PeerCache>,
+    hosts_refresh: Mutex<()>,
+    peer_probe_slots: Arc<Semaphore>,
     pub config: AgentConfig,
     tailnet: Arc<dyn Tailnet>,
     node: RwLock<Node>,
@@ -80,7 +109,9 @@ impl ServerState {
         #[cfg(feature = "udp")]
         crate::codec::set_host_preference(config.quality.codec);
         Arc::new(Self {
-            hosts: Mutex::new(None),
+            hosts: Mutex::new(PeerCache::default()),
+            hosts_refresh: Mutex::new(()),
+            peer_probe_slots: Arc::new(Semaphore::new(MAX_IP_PROBES)),
             config,
             tailnet,
             node: RwLock::new(Node::default()),
@@ -98,7 +129,62 @@ impl ServerState {
     }
 
     pub async fn invalidate_peer_cache(&self) {
-        *self.hosts.lock().await = None;
+        let mut cache = self.hosts.lock().await;
+        cache.generation += 1;
+        cache.peers = None;
+    }
+
+    async fn discovered_peers(&self, node: &Node) -> Vec<tailnet::Peer> {
+        if let Some(peers) = self.hosts.lock().await.fresh() {
+            return peers;
+        }
+        // Keep invalidation independent of the slow status call and probes.
+        // Concurrent misses recheck the cache after the first refresh finishes.
+        let _refresh = self.hosts_refresh.lock().await;
+        let generation = {
+            let cache = self.hosts.lock().await;
+            if let Some(peers) = cache.fresh() {
+                return peers;
+            }
+            cache.generation
+        };
+        match self.tailnet.peers().await {
+            Ok(candidates) => {
+                let mut probe_tasks = tokio::task::JoinSet::new();
+                let mut peers = Vec::new();
+                for peer in candidates.into_iter().filter(|p| {
+                    !p.ips.iter().any(|ip| node.ips.contains(ip))
+                        && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
+                }) {
+                    probe_tasks.spawn(probe_peer(
+                        peer,
+                        self.config.tailnet.port,
+                        self.peer_probe_slots.clone(),
+                    ));
+                    if probe_tasks.len() >= MAX_PEER_PROBES
+                        && let Some(Ok(Some(peer))) = probe_tasks.join_next().await
+                    {
+                        peers.push(peer);
+                    }
+                }
+                while let Some(result) = probe_tasks.join_next().await {
+                    if let Ok(Some(peer)) = result {
+                        peers.push(peer);
+                    }
+                }
+                peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+                let mut cache = self.hosts.lock().await;
+                if cache.generation == generation {
+                    cache.peers = Some((std::time::Instant::now(), peers.clone()));
+                }
+                peers
+            }
+            Err(error) => {
+                tracing::warn!(%error, "tailnet peer discovery failed; invalidating peer cache");
+                self.invalidate_peer_cache().await;
+                Vec::new()
+            }
+        }
     }
 
     async fn info(&self, identity: &Identity, control: bool) -> Value {
@@ -306,7 +392,11 @@ fn self_host(node: &Node, port: u16, tls: bool, loopback: bool) -> Value {
     })
 }
 
-async fn probe_peer(mut peer: tailnet::Peer, port: u16) -> Option<tailnet::Peer> {
+async fn probe_peer(
+    mut peer: tailnet::Peer,
+    port: u16,
+    probe_slots: Arc<Semaphore>,
+) -> Option<tailnet::Peer> {
     if !peer.online || peer.ips.is_empty() {
         return None;
     }
@@ -314,7 +404,9 @@ async fn probe_peer(mut peer: tailnet::Peer, port: u16) -> Option<tailnet::Peer>
     // address family never adds a sequential 400ms wait before trying the other.
     let mut probes = tokio::task::JoinSet::new();
     for &ip in &peer.ips {
+        let probe_slots = probe_slots.clone();
         probes.spawn(async move {
+            let _slot = probe_slots.acquire().await.ok()?;
             tokio::time::timeout(
                 Duration::from_millis(400),
                 tokio::net::TcpStream::connect(SocketAddr::new(ip, port)),
@@ -349,42 +441,7 @@ async fn hosts(
     let node = state.node.read().await.clone();
     let mut discovered = Vec::new();
     if state.config.tailnet.discover_peers {
-        let cached = {
-            let cache = state.hosts.lock().await;
-            cache
-                .as_ref()
-                .filter(|(time, _)| time.elapsed() < Duration::from_secs(15))
-                .map(|(_, peers)| peers.clone())
-        };
-        if let Some(peers) = cached {
-            discovered = peers;
-        } else {
-            match state.tailnet.peers().await {
-                Ok(peers) => {
-                    let mut probe_tasks = tokio::task::JoinSet::new();
-                    for p in peers.into_iter().filter(|p| {
-                        !p.ips.iter().any(|ip| node.ips.contains(ip))
-                            && (node.dns_name.is_empty() || p.dns_name != node.dns_name)
-                    }) {
-                        let port = state.config.tailnet.port;
-                        probe_tasks.spawn(probe_peer(p, port));
-                    }
-                    let mut peers = Vec::new();
-                    while let Some(result) = probe_tasks.join_next().await {
-                        if let Ok(Some(peer)) = result {
-                            peers.push(peer);
-                        }
-                    }
-                    peers.sort_by(|a, b| a.host_name.cmp(&b.host_name));
-                    *state.hosts.lock().await = Some((std::time::Instant::now(), peers.clone()));
-                    discovered = peers;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "tailnet peer discovery failed; invalidating peer cache");
-                    state.invalidate_peer_cache().await;
-                }
-            }
-        }
+        discovered = state.discovered_peers(&node).await;
     }
     let hosts: Vec<_> = discovered
         .into_iter()
@@ -493,8 +550,8 @@ async fn connect(
                         return;
                     }
                     active.as_ref().and_then(|current| {
-                        (current.identity_login == identity.login
-                            && current.identity_tags == identity.tags)
+                        current
+                            .can_resume(&identity, control)
                             .then(|| current.resume_tx.clone())
                     })
                 };
@@ -543,6 +600,7 @@ async fn connect(
                 stop,
                 identity_login,
                 identity_tags,
+                control,
                 resume_tx,
                 task: tokio::spawn(async move {
                     session(
@@ -1182,6 +1240,107 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn resume_rejects_changed_control_permissions() {
+        let identity = Identity {
+            login: "owner@example.com".into(),
+            grants: Some(vec![json!({"control": true})]),
+            ..Default::default()
+        };
+        let node = Node::default();
+        let config = crate::config::TailnetConfig::default();
+        let control = tailnet::authorize(&config, &node, &identity).unwrap();
+        let session = ActiveSession {
+            stop: watch::channel(String::new()).0,
+            task: tokio::spawn(async {}),
+            identity_login: identity.login.clone(),
+            identity_tags: identity.tags.clone(),
+            control,
+            resume_tx: mpsc::channel(2).0,
+        };
+        assert!(session.can_resume(&identity, control));
+        let downgraded = Identity {
+            grants: Some(vec![json!({"control": false})]),
+            ..identity
+        };
+        let control = tailnet::authorize(&config, &node, &downgraded).unwrap();
+        assert!(!control);
+        assert!(!session.can_resume(&downgraded, control));
+        session.task.await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct PausedDiscovery {
+        calls: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Tailnet for PausedDiscovery {
+        fn peers(&self) -> tailnet::BoxFuture<'_, Result<Vec<tailnet::Peer>>> {
+            Box::pin(async {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(Vec::new())
+            })
+        }
+
+        fn status(&self) -> tailnet::BoxFuture<'_, Result<Node>> {
+            Box::pin(async { Ok(Node::default()) })
+        }
+
+        fn whois(&self, _: SocketAddr) -> tailnet::BoxFuture<'_, Result<Identity>> {
+            Box::pin(async { Ok(Identity::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_discovery_misses_share_one_refresh() {
+        let tailnet = Arc::new(PausedDiscovery::default());
+        let state = ServerState::new(AgentConfig::default(), tailnet.clone());
+        let node = Node::default();
+        let first = state.discovered_peers(&node);
+        let second = state.discovered_peers(&node);
+        tokio::pin!(first, second);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("discovery must wait for release"),
+            () = tailnet.started.notified() => {}
+        }
+        // Poll the second miss before allowing the first refresh to finish.
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("discovery must wait for the first refresh"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(tailnet.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tailnet.release.notify_one();
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_empty() && second.is_empty());
+        assert_eq!(tailnet.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn discovery_started_before_invalidation_cannot_repopulate_cache() {
+        let tailnet = Arc::new(PausedDiscovery::default());
+        let state = ServerState::new(AgentConfig::default(), tailnet.clone());
+        let node = Node::default();
+        let refresh = state.discovered_peers(&node);
+        let invalidate = async {
+            tailnet.started.notified().await;
+            state.invalidate_peer_cache().await;
+            tailnet.release.notify_one();
+        };
+        tokio::join!(refresh, invalidate);
+        assert!(state.hosts.lock().await.peers.is_none());
+
+        tailnet.release.notify_one();
+        state.discovered_peers(&node).await;
+        assert!(state.hosts.lock().await.peers.is_some());
+        assert_eq!(tailnet.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn tailnet_polling_requires_all_expected_listeners() {
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
@@ -1260,9 +1419,17 @@ mod tests {
             online: true,
             ..Default::default()
         };
-        assert!(super::probe_peer(peer.clone(), port).await.is_some());
+        assert!(
+            super::probe_peer(peer.clone(), port, Arc::new(Semaphore::new(MAX_IP_PROBES)))
+                .await
+                .is_some()
+        );
         peer.online = false;
-        assert!(super::probe_peer(peer.clone(), port).await.is_none());
+        assert!(
+            super::probe_peer(peer.clone(), port, Arc::new(Semaphore::new(MAX_IP_PROBES)))
+                .await
+                .is_none()
+        );
         peer.online = true;
         let closed_port = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1270,7 +1437,11 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        assert!(super::probe_peer(peer, closed_port).await.is_none());
+        assert!(
+            super::probe_peer(peer, closed_port, Arc::new(Semaphore::new(MAX_IP_PROBES)))
+                .await
+                .is_none()
+        );
     }
     #[test]
     fn self_host_has_stable_identity_fields_and_loopback_fallback() {
@@ -1445,7 +1616,7 @@ mod tests {
             ..Default::default()
         };
         let started = std::time::Instant::now();
-        let found = super::probe_peer(peer, port)
+        let found = super::probe_peer(peer, port, Arc::new(Semaphore::new(MAX_IP_PROBES)))
             .await
             .expect("parallel probe must succeed via reachable candidate");
         assert!(
@@ -1512,7 +1683,7 @@ mod tests {
         state.node.write().await.owner = "owner@example.com".into();
 
         // Pre-populate stale peer cache; a whois failure must invalidate it.
-        *state.hosts.lock().await = Some((std::time::Instant::now(), Vec::new()));
+        state.hosts.lock().await.peers = Some((std::time::Instant::now(), Vec::new()));
         let mut ts_headers = HeaderMap::new();
         ts_headers.insert(header::HOST, "100.64.0.1:7337".parse().unwrap());
         assert!(
@@ -1527,7 +1698,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tailnet.invalidated_whois.load(Ordering::SeqCst), 1);
-        assert!(state.hosts.lock().await.is_none());
+        assert!(state.hosts.lock().await.peers.is_none());
 
         // Failed /v1/hosts discovery must NOT cache an empty list for 15s.
         let mut headers = HeaderMap::new();
@@ -1541,7 +1712,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(state.hosts.lock().await.is_none());
+        assert!(state.hosts.lock().await.peers.is_none());
 
         // Immediately recovering Tailscale must populate peers on the next call.
         tailnet.fail_peers.store(false, Ordering::SeqCst);
@@ -1555,8 +1726,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(tailnet.peer_calls.load(Ordering::SeqCst), 2);
         let cached = state.hosts.lock().await;
-        assert_eq!(cached.as_ref().unwrap().1.len(), 1);
-        assert_eq!(cached.as_ref().unwrap().1[0].host_name, "peer-a");
+        assert_eq!(cached.peers.as_ref().unwrap().1.len(), 1);
+        assert_eq!(cached.peers.as_ref().unwrap().1[0].host_name, "peer-a");
     }
 
     #[cfg(feature = "udp")]

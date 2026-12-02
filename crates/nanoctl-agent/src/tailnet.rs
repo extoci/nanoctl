@@ -72,9 +72,15 @@ pub trait Tailnet: Send + Sync {
     }
 }
 
+#[derive(Default)]
+struct WhoisCache {
+    generation: u64,
+    entries: HashMap<IpAddr, (Instant, Identity)>,
+}
+
 pub struct CliTailnet {
     path: PathBuf,
-    cache: Mutex<HashMap<IpAddr, (Instant, Identity)>>,
+    cache: Mutex<WhoisCache>,
     whois_flights: Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>,
 }
 
@@ -108,9 +114,70 @@ impl CliTailnet {
         };
         Ok(Self {
             path,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(WhoisCache::default()),
             whois_flights: Mutex::new(HashMap::new()),
         })
+    }
+
+    async fn cached_whois(
+        &self,
+        peer: SocketAddr,
+        lookup: impl Future<Output = Result<Identity>>,
+    ) -> Result<Identity> {
+        // Tailscale identity belongs to the node address, not the ephemeral
+        // source port. Keying the cache by SocketAddr made every reconnect a
+        // cache miss and put a tailscale CLI subprocess back in the connect path.
+        let key = peer.ip();
+        if let Some((time, identity)) = self.cache.lock().await.entries.get(&key)
+            && time.elapsed() < WHOIS_CACHE_TTL
+        {
+            return Ok(identity.clone());
+        }
+        let flight = {
+            let mut flights = self.whois_flights.lock().await;
+            if flights.len() >= 1024 {
+                flights.clear();
+            }
+            flights.entry(key).or_default().clone()
+        };
+        // /v1/info and /v1/connect can authenticate in parallel. Single-flight
+        // the subprocess per node so only the loser of that race waits; it then
+        // uses the winner's cached identity instead of spawning whois again.
+        let _flight = flight.lock().await;
+        let generation = {
+            let cache = self.cache.lock().await;
+            if let Some((time, identity)) = cache.entries.get(&key)
+                && time.elapsed() < WHOIS_CACHE_TTL
+            {
+                return Ok(identity.clone());
+            }
+            cache.generation
+        };
+        let result = lookup.await;
+        let identity = match result {
+            Ok(identity) => identity,
+            Err(error) => {
+                let mut cache = self.cache.lock().await;
+                if cache.generation == generation {
+                    cache.entries.remove(&key);
+                }
+                return Err(error);
+            }
+        };
+        let mut cache = self.cache.lock().await;
+        if cache.generation == generation {
+            cache
+                .entries
+                .retain(|_, (time, _)| time.elapsed() < WHOIS_CACHE_TTL);
+            if cache.entries.len() >= 1024 {
+                cache.generation += 1;
+                cache.entries.clear();
+            }
+            cache
+                .entries
+                .insert(key, (Instant::now(), identity.clone()));
+        }
+        Ok(identity)
     }
 
     async fn command(&self, args: &[&str]) -> Result<Value> {
@@ -168,61 +235,29 @@ impl Tailnet for CliTailnet {
 
     fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>> {
         Box::pin(async move {
-            // Tailscale identity belongs to the node address, not the ephemeral
-            // source port. Keying the cache by SocketAddr made every reconnect a
-            // cache miss and put a tailscale CLI subprocess back in the connect path.
-            let key = peer.ip();
-            if let Some((time, identity)) = self.cache.lock().await.get(&key)
-                && time.elapsed() < WHOIS_CACHE_TTL
-            {
-                return Ok(identity.clone());
-            }
-            let flight = {
-                let mut flights = self.whois_flights.lock().await;
-                if flights.len() >= 1024 {
-                    flights.clear();
-                }
-                flights.entry(key).or_default().clone()
-            };
-            // /v1/info and /v1/connect can authenticate in parallel. Single-flight
-            // the subprocess per node so only the loser of that race waits; it then
-            // uses the winner's cached identity instead of spawning whois again.
-            let _flight = flight.lock().await;
-            if let Some((time, identity)) = self.cache.lock().await.get(&key)
-                && time.elapsed() < WHOIS_CACHE_TTL
-            {
-                return Ok(identity.clone());
-            }
-            let result = match self.command(&["whois", "--json", &peer.to_string()]).await {
-                Ok(value) => parse_whois(value),
-                Err(error) => Err(error),
-            };
-            let identity = match result {
-                Ok(identity) => identity,
-                Err(error) => {
-                    self.cache.lock().await.remove(&key);
-                    return Err(error);
-                }
-            };
-            let mut cache = self.cache.lock().await;
-            cache.retain(|_, (time, _)| time.elapsed() < WHOIS_CACHE_TTL);
-            if cache.len() >= 1024 {
-                cache.clear();
-            }
-            cache.insert(key, (Instant::now(), identity.clone()));
-            Ok(identity)
+            self.cached_whois(peer, async {
+                parse_whois(
+                    self.command(&["whois", "--json", &peer.to_string()])
+                        .await?,
+                )
+            })
+            .await
         })
     }
 
     fn invalidate_whois(&self, ip: IpAddr) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.cache.lock().await.remove(&ip);
+            let mut cache = self.cache.lock().await;
+            cache.generation += 1;
+            cache.entries.remove(&ip);
         })
     }
 
     fn invalidate_cache(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.cache.lock().await.clear();
+            let mut cache = self.cache.lock().await;
+            cache.generation += 1;
+            cache.entries.clear();
         })
     }
 }
@@ -489,6 +524,55 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn whois_started_before_invalidation_cannot_repopulate_cache() {
+        for invalidate_all in [false, true] {
+            let tailnet = CliTailnet {
+                path: PathBuf::from("unused-tailscale"),
+                cache: Mutex::new(WhoisCache::default()),
+                whois_flights: Mutex::new(HashMap::new()),
+            };
+            let peer: SocketAddr = "100.64.1.2:40000".parse().unwrap();
+            let started = tokio::sync::Notify::new();
+            let release = tokio::sync::Notify::new();
+            let lookup = tailnet.cached_whois(peer, async {
+                started.notify_one();
+                release.notified().await;
+                Ok(Identity {
+                    login: "old@example.com".into(),
+                    ..Default::default()
+                })
+            });
+            let invalidate = async {
+                started.notified().await;
+                if invalidate_all {
+                    tailnet.invalidate_cache().await;
+                } else {
+                    tailnet.invalidate_whois(peer.ip()).await;
+                }
+                release.notify_one();
+            };
+            let (result, ()) = tokio::join!(lookup, invalidate);
+            assert_eq!(result.unwrap().login, "old@example.com");
+            assert!(tailnet.cache.lock().await.entries.is_empty());
+
+            let fresh = tailnet
+                .cached_whois(peer, async {
+                    Ok(Identity {
+                        login: "new@example.com".into(),
+                        ..Default::default()
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(fresh.login, "new@example.com");
+            assert_eq!(
+                tailnet.cache.lock().await.entries[&peer.ip()].1.login,
+                "new@example.com"
+            );
+        }
+    }
+
     #[test]
     fn peer_samples() {
         assert!(parse_peers(json!({"Peer":null})).unwrap().is_empty());
@@ -525,7 +609,7 @@ mod tests {
             } else {
                 "/missing/tailscale"
             }),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(WhoisCache::default()),
             whois_flights: Mutex::new(HashMap::new()),
         };
         let ip: IpAddr = "100.64.1.2".parse().unwrap();
@@ -537,6 +621,7 @@ mod tests {
             .cache
             .lock()
             .await
+            .entries
             .insert(ip, (Instant::now(), identity));
         for port in [40_000, 40_001] {
             let cached = tailnet.whois(SocketAddr::new(ip, port)).await.unwrap();
@@ -574,7 +659,7 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let tailnet = CliTailnet {
             path: script,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(WhoisCache::default()),
             whois_flights: Mutex::new(HashMap::new()),
         };
         let ip: IpAddr = "100.64.1.2".parse().unwrap();
@@ -595,7 +680,7 @@ mod tests {
             } else {
                 "/missing/tailscale"
             }),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(WhoisCache::default()),
             whois_flights: Mutex::new(HashMap::new()),
         };
         let ip1: IpAddr = "100.64.1.2".parse().unwrap();
@@ -606,8 +691,10 @@ mod tests {
         };
         {
             let mut cache = tailnet.cache.lock().await;
-            cache.insert(ip1, (Instant::now(), identity.clone()));
-            cache.insert(ip2, (Instant::now(), identity));
+            cache
+                .entries
+                .insert(ip1, (Instant::now(), identity.clone()));
+            cache.entries.insert(ip2, (Instant::now(), identity));
         }
 
         tailnet.invalidate_whois(ip1).await;
@@ -633,11 +720,11 @@ mod tests {
             } else {
                 "/missing/tailscale"
             }),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(WhoisCache::default()),
             whois_flights: Mutex::new(HashMap::new()),
         };
         let ip: IpAddr = "100.64.1.9".parse().unwrap();
-        tailnet.cache.lock().await.insert(
+        tailnet.cache.lock().await.entries.insert(
             ip,
             (
                 Instant::now() - WHOIS_CACHE_TTL - Duration::from_secs(1),
@@ -648,7 +735,7 @@ mod tests {
             ),
         );
         assert!(tailnet.whois(SocketAddr::new(ip, 50_000)).await.is_err());
-        assert!(!tailnet.cache.lock().await.contains_key(&ip));
+        assert!(!tailnet.cache.lock().await.entries.contains_key(&ip));
     }
 
     #[test]
