@@ -354,8 +354,9 @@ impl GpuDevice {
 }
 
 /// A lost device can cause an MFT to return a generic failure instead of DXGI's
-/// original HRESULT. Check both the error chain and the capture device itself.
-pub fn is_device_lost(error: &anyhow::Error, device: &GpuDevice) -> bool {
+/// original HRESULT. Check the error chain even after capture switches to CPU
+/// input, and check the capture device itself when one is available.
+pub fn is_device_lost(error: &anyhow::Error, device: Option<&GpuDevice>) -> bool {
     let is_loss = |error: &windows::core::Error| {
         matches!(
             error.code(),
@@ -366,9 +367,11 @@ pub fn is_device_lost(error: &anyhow::Error, device: &GpuDevice) -> bool {
         .chain()
         .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
         .any(is_loss)
-        || unsafe { device.device.GetDeviceRemovedReason() }
-            .as_ref()
-            .is_err_and(is_loss)
+        || device.is_some_and(|device| {
+            unsafe { device.device.GetDeviceRemovedReason() }
+                .as_ref()
+                .is_err_and(is_loss)
+        })
 }
 
 /// The pool holds the only application reference when this returns true.

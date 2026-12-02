@@ -415,6 +415,9 @@ impl WindowsEncoder {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
+        // CPU damage is relative to the preceding frame, including GPU input.
+        // The next sparse CPU frame must rebuild pixels that changed on the GPU.
+        self.nv12_scratch_valid = false;
         let device = gpu.device().clone();
         device.check_health()?;
         let dimensions_changed = self
@@ -1206,6 +1209,63 @@ mod tests {
         assert_eq!(parse_h264_ref_frames(Some("17")), DEFAULT_H264_REF_FRAMES);
         assert_eq!(parse_h264_ref_frames(Some("bad")), DEFAULT_H264_REF_FRAMES);
     }
+
+    #[test]
+    fn gpu_input_invalidates_sparse_cpu_pixels() {
+        use crate::display::{ImageBuffer, Rgba, RgbaImage};
+        use crate::media::PixelFormat;
+
+        let Ok(runtime) = super::MediaFoundationRuntime::start() else {
+            return;
+        };
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
+        // No hardware MFT is required. A failed GPU submission must also
+        // invalidate the CPU cache before capture returns to CPU input.
+        let mut encoder = super::WindowsEncoder {
+            h264_high: false,
+            _runtime: runtime,
+            codec: crate::codec::VideoCodec::H264,
+            active: None,
+            bitrate_kbps: 4_000,
+            max_fps: 30,
+            latency_mode: LatencyMode::Balanced,
+            reconfigure: false,
+            force_keyframe: false,
+            timestamp: 0,
+            nv12_scratch: Vec::new(),
+            nv12_scratch_valid: false,
+            gpu: None,
+        };
+        let before = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255]));
+        let before = ImageBuffer::from_raw(64, 64, before.as_raw()).unwrap();
+        let unchanged_mb = [1; 16];
+        let nv12_len = 64 * 64 * 3 / 2;
+        encoder
+            .prepare_sparse_nv12(&before, PixelFormat::Rgba, &unchanged_mb, nv12_len)
+            .unwrap();
+        assert!(encoder.nv12_scratch_valid);
+
+        // Even a rejected GPU submission must invalidate the old CPU pixels.
+        let _ = encoder.encode_gpu_frame(&gpu, 64, 64);
+        assert!(!encoder.nv12_scratch_valid);
+
+        // The next CPU frame has no damage relative to the GPU frame, but its
+        // pixels differ from the CPU image cached before GPU input.
+        let after = RgbaImage::from_pixel(64, 64, Rgba([255, 255, 255, 255]));
+        let after = ImageBuffer::from_raw(64, 64, after.as_raw()).unwrap();
+        let mut expected = vec![0; nv12_len];
+        crate::nv12::pixels_to_nv12_slice(after.as_raw(), 64, 64, PixelFormat::Rgba, &mut expected)
+            .unwrap();
+        assert_ne!(encoder.nv12_scratch, expected);
+        encoder
+            .prepare_sparse_nv12(&after, PixelFormat::Rgba, &unchanged_mb, nv12_len)
+            .unwrap();
+        assert_eq!(encoder.nv12_scratch, expected);
+    }
+
     #[test]
     fn dxgi_nv12_surface_can_feed_a_media_foundation_sample() {
         use super::{MediaFoundationRuntime, create_dxgi_input_sample};
