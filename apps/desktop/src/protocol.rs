@@ -645,6 +645,13 @@ pub fn encode_wheel(x: f64, y: f64, dx: f64, dy: f64) -> Vec<u8> {
     out.extend(yb);
     out
 }
+pub fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+    let mut out = encode_wheel(0.0, 0.0, dx, dy);
+    // Wire v3 bit 6 scrolls at the host's current cursor position.
+    out.push(0x40);
+    out
+}
+
 pub fn encode_quality(
     max_fps: Option<u32>,
     max_bitrate: Option<u32>,
@@ -714,6 +721,28 @@ mod tests {
         assert_eq!(
             encode_pointer_button_relative(false, 2),
             vec![3, 0xc2, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn relative_wheel_flags_follow_the_compact_delta_payload() {
+        for (dx, dy) in [
+            (0.0, 0.0),
+            (0.0, -100.0),
+            (2.5, 12.25),
+            (f64::MIN_POSITIVE, -0.0),
+        ] {
+            let legacy = encode_wheel(0.0, 0.0, dx, dy);
+            let relative = encode_wheel_relative(dx, dy);
+            let payload_len = 6 + usize::from(relative[5] & 0x0f) + usize::from(relative[5] >> 4);
+            // The host parser reads only an optional flags byte after both deltas.
+            assert_eq!(relative.len(), payload_len + 1);
+            assert_eq!(&relative[..payload_len], legacy);
+            assert_eq!(relative[payload_len], 0x40);
+        }
+        assert_eq!(
+            encode_wheel_relative(0.0, -100.0),
+            [4, 0, 0, 0, 0, 0x20, 0xc0, 0x59, 0x40]
         );
     }
 

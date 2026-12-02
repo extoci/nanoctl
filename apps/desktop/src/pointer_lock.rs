@@ -1,16 +1,16 @@
-//! OS-level pointer lock and raw relative mouse delta capture for 3D/FPS games.
-//!
-//! - macOS: dissociates the cursor with `CGAssociateMouseAndMouseCursorPosition(0)`,
-//!   hides the cursor with `CGDisplayHideCursor`, and drains hardware deltas via
-//!   `CGGetLastMouseDelta`.
-//! - Windows: confines the cursor to the active window with `ClipCursor`, hides it,
-//!   and re-centers it on each poll to extract unbounded relative deltas.
-//! - `Drop` always unlocks so the OS cursor is never left trapped on exit or panic.
+//! Pointer confinement and event-based relative motion for game mouse mode.
+//! Each platform owns its capture source until unlock or drop. Polling only
+//! drains accumulated events; it never samples or re-centers the cursor.
+
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(target_os = "windows")]
+use windows as platform;
 
 pub struct PointerLock {
     active: bool,
-    #[cfg(target_os = "windows")]
-    center: Option<(i32, i32)>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    capture: Option<platform::Capture>,
 }
 
 impl Default for PointerLock {
@@ -23,8 +23,8 @@ impl PointerLock {
     pub fn new() -> Self {
         Self {
             active: false,
-            #[cfg(target_os = "windows")]
-            center: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            capture: None,
         }
     }
 
@@ -36,18 +36,10 @@ impl PointerLock {
         if self.active {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            macos::drain_raw_delta();
-            macos::set_locked(true);
-            self.active = true;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(center) = windows::lock_foreground() {
-                self.center = Some(center);
-                self.active = true;
-            }
+            self.capture = platform::Capture::lock();
+            self.active = self.capture.is_some();
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -56,49 +48,52 @@ impl PointerLock {
     }
 
     pub fn unlock(&mut self) {
-        if !self.active {
-            return;
-        }
         self.active = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            macos::set_locked(false);
-            macos::drain_raw_delta();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            windows::unlock_foreground();
-            self.center = None;
+            self.capture = None;
         }
     }
 
     pub fn drain_deltas(&mut self) -> Vec<(i16, i16)> {
-        if !self.active {
-            return Vec::new();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(capture) = &self.capture {
+            let (dx, dy) = capture.drain();
+            return split_i16_deltas(dx, dy);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let (dx, dy) = macos::drain_raw_delta();
-            split_i16_deltas(dx, dy)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let Some(center) = self.center else {
-                return Vec::new();
-            };
-            let (dx, dy) = windows::drain_centered_delta(center);
-            split_i16_deltas(dx, dy)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            Vec::new()
-        }
+        Vec::new()
     }
 }
 
 impl Drop for PointerLock {
     fn drop(&mut self) {
         self.unlock();
+    }
+}
+
+// Keep both axes in one critical section so event dispatch and frame polling
+// cannot consume half an event each. Preserve subpixel motion between polls.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[derive(Default)]
+struct DeltaAccumulator(std::sync::Mutex<(f64, f64)>);
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl DeltaAccumulator {
+    fn add(&self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let mut delta = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        delta.0 += dx;
+        delta.1 += dy;
+    }
+
+    fn drain(&self) -> (i32, i32) {
+        let mut delta = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let out = (delta.0 as i32, delta.1 as i32);
+        delta.0 -= f64::from(out.0);
+        delta.1 -= f64::from(out.1);
+        out
     }
 }
 
@@ -114,115 +109,277 @@ pub fn split_i16_deltas(mut dx: i32, mut dy: i32) -> Vec<(i16, i16)> {
     out
 }
 
-pub fn is_toggle_hotkey(key: &str, control: bool, alt: bool, shift: bool) -> bool {
-    control && alt && shift && key.eq_ignore_ascii_case("m")
-}
-
 #[cfg(target_os = "macos")]
 mod macos {
+    use super::DeltaAccumulator;
+    use block2::RcBlock;
+    use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::{ptr::NonNull, sync::Arc};
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
         fn CGMainDisplayID() -> u32;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
-        fn CGGetLastMouseDelta(delta_x: *mut i32, delta_y: *mut i32);
     }
 
-    pub fn set_locked(locked: bool) {
-        unsafe {
-            let display = CGMainDisplayID();
-            if locked {
-                let _ = CGAssociateMouseAndMouseCursorPosition(0);
-                let _ = CGDisplayHideCursor(display);
-            } else {
+    pub struct Capture {
+        monitor: Retained<AnyObject>,
+        deltas: Arc<DeltaAccumulator>,
+        display: u32,
+        // AppKit monitors must be installed and removed on the main thread.
+        _main_thread: MainThreadMarker,
+    }
+
+    impl Capture {
+        pub fn lock() -> Option<Self> {
+            let main_thread = MainThreadMarker::new()?;
+            let deltas = Arc::new(DeltaAccumulator::default());
+            let captured = deltas.clone();
+            let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
+                // AppKit supplies a live event for the duration of this call.
+                let event_ref = unsafe { event.as_ref() };
+                captured.add(event_ref.deltaX(), event_ref.deltaY());
+                // Keep forwarding the original event to GPUI for button/drag handling.
+                event.as_ptr()
+            });
+            let mask = NSEventMask::MouseMoved
+                | NSEventMask::LeftMouseDragged
+                | NSEventMask::RightMouseDragged
+                | NSEventMask::OtherMouseDragged;
+            // AppKit copies the block, retaining its owned Arc until removal.
+            let monitor =
+                unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }?;
+            let display = unsafe { CGMainDisplayID() };
+            unsafe {
+                if CGAssociateMouseAndMouseCursorPosition(0) != 0 {
+                    NSEvent::removeMonitor(&monitor);
+                    return None;
+                }
+                if CGDisplayHideCursor(display) != 0 {
+                    let _ = CGAssociateMouseAndMouseCursorPosition(1);
+                    NSEvent::removeMonitor(&monitor);
+                    return None;
+                }
+            }
+            Some(Self {
+                monitor,
+                deltas,
+                display,
+                _main_thread: main_thread,
+            })
+        }
+
+        pub fn drain(&self) -> (i32, i32) {
+            self.deltas.drain()
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            unsafe {
+                NSEvent::removeMonitor(&self.monitor);
                 let _ = CGAssociateMouseAndMouseCursorPosition(1);
-                let _ = CGDisplayShowCursor(display);
+                let _ = CGDisplayShowCursor(self.display);
             }
         }
-    }
-
-    pub fn drain_raw_delta() -> (i32, i32) {
-        let mut dx = 0i32;
-        let mut dy = 0i32;
-        unsafe {
-            CGGetLastMouseDelta(&mut dx, &mut dy);
-        }
-        (dx, dy)
     }
 }
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::ffi::c_void;
+    use super::DeltaAccumulator;
+    use std::{marker::PhantomData, mem::size_of, ptr, rc::Rc};
+    use windows_sys::{
+        Win32::{
+            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                Input::{
+                    GetRawInputData, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+                    RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
+                    RegisterRawInputDevices,
+                },
+                WindowsAndMessaging::{
+                    CREATESTRUCTW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                    HWND_MESSAGE, RegisterClassW, SetWindowLongPtrW, ShowCursor, UnregisterClassW,
+                    WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
+                },
+            },
+        },
+        core::w,
+    };
 
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    const CLASS_NAME: *const u16 = w!("NanoctlGameMouseRawInput");
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+
+    pub struct Capture {
+        hwnd: HWND,
+        instance: HINSTANCE,
+        // Box keeps the callback address stable when Capture moves.
+        deltas: Box<DeltaAccumulator>,
+        registered: bool,
+        confined: bool,
+        hide_calls: u32,
+        // Window callbacks and destruction belong to the creating UI thread.
+        _ui_thread: PhantomData<Rc<()>>,
     }
 
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetForegroundWindow() -> *mut c_void;
-        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
-        fn ClipCursor(rect: *const Rect) -> i32;
-        fn GetCursorPos(point: *mut Point) -> i32;
-        fn SetCursorPos(x: i32, y: i32) -> i32;
-        fn ShowCursor(show: i32) -> i32;
-    }
-
-    pub fn lock_foreground() -> Option<(i32, i32)> {
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
-                return None;
+    impl Capture {
+        pub fn lock() -> Option<Self> {
+            unsafe {
+                let foreground = GetForegroundWindow();
+                let mut rect = RECT::default();
+                if foreground.is_null() || GetWindowRect(foreground, &mut rect) == 0 {
+                    return None;
+                }
+                let instance = GetModuleHandleW(ptr::null());
+                if instance.is_null() {
+                    return None;
+                }
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_proc),
+                    hInstance: instance,
+                    lpszClassName: CLASS_NAME,
+                    ..Default::default()
+                };
+                if RegisterClassW(&class) == 0 {
+                    return None;
+                }
+                let mut capture = Self {
+                    hwnd: ptr::null_mut(),
+                    instance,
+                    deltas: Box::default(),
+                    registered: false,
+                    confined: false,
+                    hide_calls: 0,
+                    _ui_thread: PhantomData,
+                };
+                capture.hwnd = CreateWindowExW(
+                    0,
+                    CLASS_NAME,
+                    w!(""),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    instance,
+                    (&*capture.deltas as *const DeltaAccumulator).cast(),
+                );
+                if capture.hwnd.is_null() {
+                    return None;
+                }
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: HID_USAGE_PAGE_GENERIC,
+                    usUsage: HID_USAGE_GENERIC_MOUSE,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: capture.hwnd,
+                };
+                if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    return None;
+                }
+                capture.registered = true;
+                if ClipCursor(&rect) == 0 {
+                    return None;
+                }
+                capture.confined = true;
+                loop {
+                    capture.hide_calls += 1;
+                    if ShowCursor(0) < 0 {
+                        break;
+                    }
+                }
+                Some(capture)
             }
-            let mut rect = Rect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(hwnd, &mut rect) == 0 {
-                return None;
-            }
-            let cx = rect.left + (rect.right - rect.left) / 2;
-            let cy = rect.top + (rect.bottom - rect.top) / 2;
-            let _ = ClipCursor(&rect);
-            let _ = SetCursorPos(cx, cy);
-            while ShowCursor(0) >= 0 {}
-            Some((cx, cy))
+        }
+
+        pub fn drain(&self) -> (i32, i32) {
+            self.deltas.drain()
         }
     }
 
-    pub fn unlock_foreground() {
-        unsafe {
-            let _ = ClipCursor(std::ptr::null());
-            while ShowCursor(1) < 0 {}
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            unsafe {
+                if self.registered {
+                    let device = RAWINPUTDEVICE {
+                        usUsagePage: HID_USAGE_PAGE_GENERIC,
+                        usUsage: HID_USAGE_GENERIC_MOUSE,
+                        dwFlags: RIDEV_REMOVE,
+                        hwndTarget: ptr::null_mut(),
+                    };
+                    let _ = RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
+                }
+                if !self.hwnd.is_null() {
+                    // DestroyWindow runs WM_NCDESTROY before the Box is freed.
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                let _ = UnregisterClassW(CLASS_NAME, self.instance);
+                if self.confined {
+                    let _ = ClipCursor(ptr::null());
+                }
+                // Balance only our own cursor visibility changes.
+                for _ in 0..self.hide_calls {
+                    let _ = ShowCursor(1);
+                }
+            }
         }
     }
 
-    pub fn drain_centered_delta((cx, cy): (i32, i32)) -> (i32, i32) {
-        let mut pt = Point { x: cx, y: cy };
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // The window and the Box are created, dispatched and destroyed on one UI
+        // thread. Never unwind from this callback into Win32.
         unsafe {
-            if GetCursorPos(&mut pt) == 0 {
-                return (0, 0);
+            match message {
+                WM_NCCREATE => {
+                    let create = &*(lparam as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                }
+                WM_INPUT => {
+                    let deltas = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DeltaAccumulator;
+                    if !deltas.is_null() {
+                        let mut input = RAWINPUT::default();
+                        let mut size = size_of::<RAWINPUT>() as u32;
+                        let copied = GetRawInputData(
+                            lparam as _,
+                            RID_INPUT,
+                            (&mut input as *mut RAWINPUT).cast(),
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        );
+                        if copied != u32::MAX
+                            && copied as usize
+                                >= size_of::<RAWINPUTHEADER>() + size_of::<RAWMOUSE>()
+                            && input.header.dwType == RIM_TYPEMOUSE
+                        {
+                            let mouse = input.data.mouse;
+                            // Other flags can coexist with relative movement. Bit 0
+                            // selects absolute devices, which do not report deltas.
+                            if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+                                (*deltas).add(f64::from(mouse.lLastX), f64::from(mouse.lLastY));
+                            }
+                        }
+                    }
+                }
+                WM_NCDESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                _ => {}
             }
-            let dx = pt.x - cx;
-            let dy = pt.y - cy;
-            if dx != 0 || dy != 0 {
-                let _ = SetCursorPos(cx, cy);
-            }
-            (dx, dy)
+            // Foreground WM_INPUT requires DefWindowProc for system cleanup.
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
     }
 }
@@ -242,12 +399,26 @@ mod tests {
     }
 
     #[test]
-    fn toggle_hotkey_matches_ctrl_alt_shift_m() {
-        assert!(is_toggle_hotkey("m", true, true, true));
-        assert!(is_toggle_hotkey("M", true, true, true));
-        assert!(!is_toggle_hotkey("m", true, true, false));
-        assert!(!is_toggle_hotkey("m", true, false, true));
-        assert!(!is_toggle_hotkey("m", false, true, true));
-        assert!(!is_toggle_hotkey("n", true, true, true));
+    fn event_deltas_are_consumed_once_across_dispatch_and_frame_polls() {
+        let deltas = DeltaAccumulator::default();
+        deltas.add(12.0, -7.0);
+        deltas.add(4.0, -2.0);
+        assert_eq!(deltas.drain(), (16, -9));
+        assert_eq!(deltas.drain(), (0, 0));
+        deltas.add(-3.0, 6.0);
+        assert_eq!(deltas.drain(), (-3, 6));
+        assert_eq!(deltas.drain(), (0, 0));
+    }
+
+    #[test]
+    fn fractional_event_motion_survives_polling() {
+        let deltas = DeltaAccumulator::default();
+        for _ in 0..3 {
+            deltas.add(0.25, -0.25);
+            assert_eq!(deltas.drain(), (0, 0));
+        }
+        deltas.add(0.25, -0.25);
+        assert_eq!(deltas.drain(), (1, -1));
+        assert_eq!(deltas.drain(), (0, 0));
     }
 }
