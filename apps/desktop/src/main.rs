@@ -2869,6 +2869,83 @@ mod windowing_tests {
     }
 
     #[test]
+    fn reconnect_hud_waits_for_decoded_video_and_clears_on_terminal_close() {
+        let closed = |reconnecting| Event::Closed {
+            reason: "Transport closed".into(),
+            reconnecting,
+        };
+        let host = Event::Host(Box::new(HostInfo {
+            hostName: "Studio".into(),
+            platform: None,
+            version: None,
+            displays: None,
+            remoteInput: true,
+            udp_transport: Some(true),
+            viewer: ViewerInfo { mayControl: true },
+            capabilities: Capabilities::default(),
+        }));
+        assert!(!reconnecting_after_event(false, &host));
+        let mut reconnecting = reconnecting_after_event(false, &closed(true));
+        assert!(reconnecting);
+        for event in [
+            Event::Progress("Signaling"),
+            host,
+            Event::Progress("Media"),
+            Event::InputReady,
+            Event::Stats("0 fps".into()),
+            Event::Error("Waiting for video".into()),
+        ] {
+            reconnecting = reconnecting_after_event(reconnecting, &event);
+            assert!(reconnecting);
+        }
+        #[cfg(target_os = "macos")]
+        let frame = decoder::SendFrame(
+            core_video::pixel_buffer::CVPixelBuffer::new(
+                core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+                2,
+                2,
+                None,
+            )
+            .expect("test video frame"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = decoder::SendFrame;
+        reconnecting = reconnecting_after_event(reconnecting, &Event::Frame(frame));
+        assert!(!reconnecting);
+        reconnecting = reconnecting_after_event(reconnecting, &closed(true));
+        assert!(reconnecting);
+        assert!(!reconnecting_after_event(reconnecting, &closed(false)));
+    }
+
+    #[test]
+    fn surface_paint_bounds_match_snapped_rect_and_pointer_mapping() {
+        // Contain would shrink this snapped width to 1000.8889 and shift its left edge.
+        let rect = fit_video_rect(1001.0, 600.0, 1600.0, 900.0, 2.0);
+        assert_eq!(
+            rect,
+            VideoRect {
+                x: 0.0,
+                y: 18.5,
+                w: 1001.0,
+                h: 563.0
+            }
+        );
+        let bounds = Bounds {
+            origin: gpui::point(px(rect.x as f32), px(rect.y as f32)),
+            size: size(px(rect.w as f32), px(rect.h as f32)),
+        };
+        let painted = VIDEO_OBJECT_FIT.get_bounds(bounds, size(1600u32.into(), 900u32.into()));
+        assert_eq!(painted, bounds);
+        for (u, v) in [(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)] {
+            let x = f64::from(f32::from(painted.origin.x))
+                + u * f64::from(f32::from(painted.size.width));
+            let y = f64::from(f32::from(painted.origin.y))
+                + v * f64::from(f32::from(painted.size.height));
+            assert_eq!(normalize_pointer_in_rect(x, y, rect), (u, v));
+        }
+    }
+
+    #[test]
     fn fit_video_rect_letterboxes_and_snaps_to_retina_pixels() {
         // 16:9 frame inside 16:10 window (1280x800 @ 2x) -> horizontal bars top/bottom (1280x720)
         let r = fit_video_rect(1280.0, 800.0, 1920.0, 1080.0, 2.0);
