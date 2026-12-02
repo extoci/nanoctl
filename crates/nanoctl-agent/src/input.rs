@@ -14,17 +14,18 @@ mod x11_text;
 
 #[cfg(target_os = "macos")]
 mod mac_send {
-    //! Raw `CGEvent` relative mouse motion. `enigo`'s relative move only shifts
-    //! the cursor position without setting `kCGMouseEventDeltaX`/`Y`, which 3D
-    //! and FPS games read when the cursor is dissociated/locked, and it always
-    //! emits `kCGEventMouseMoved` even while a mouse button is held (e.g.
-    //! aiming/shooting while turning).
+    //! Relative mouse motion with session-tracked buttons and modifiers.
+    //! Enigo 0.6.1 sets delta fields and emits left/right drag events, but
+    //! selects those events from global button state. Use our held buttons
+    //! here, including middle-button drags, and apply our held modifier flags.
 
     use std::collections::HashSet;
     use std::ffi::c_void;
 
     use anyhow::Result;
-    use enigo::Button;
+    use enigo::{Button, Key};
+
+    use super::InjectedKey;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -46,6 +47,11 @@ mod mac_send {
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_FLAG_NON_COALESCED: u64 = 0x0000_0100;
+    const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -58,12 +64,22 @@ mod mac_send {
             mouse_button: u32,
         ) -> *mut c_void;
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    struct OwnedEvent(*mut c_void);
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            // Each non-null Create result owns one Core Foundation reference.
+            unsafe { CFRelease(self.0) };
+        }
     }
 
     pub fn event_type_and_button(held_buttons: &HashSet<Button>) -> (u32, u32) {
@@ -78,28 +94,101 @@ mod mac_send {
         }
     }
 
-    pub fn move_rel(dx: i32, dy: i32, held_buttons: &HashSet<Button>) -> Result<()> {
+    fn modifier_flags(held_keys: &HashSet<InjectedKey>) -> u64 {
+        // map_key maps both sides of each browser modifier to these keys.
+        held_keys.iter().fold(0, |flags, key| {
+            flags
+                | match key {
+                    InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
+                    InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
+                    InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
+                    InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
+                    _ => 0,
+                }
+        })
+    }
+
+    fn relative_event(
+        dx: i32,
+        dy: i32,
+        held_buttons: &HashSet<Button>,
+        held_keys: &HashSet<InjectedKey>,
+    ) -> Result<OwnedEvent> {
         let current = unsafe {
             let ev = CGEventCreate(std::ptr::null());
             anyhow::ensure!(!ev.is_null(), "CGEventCreate returned null");
-            let loc = CGEventGetLocation(ev);
-            CFRelease(ev);
-            loc
+            let event = OwnedEvent(ev);
+            CGEventGetLocation(event.0)
         };
         let target = CGPoint {
             x: current.x + f64::from(dx),
             y: current.y + f64::from(dy),
         };
         let (event_type, button) = event_type_and_button(held_buttons);
-        unsafe {
+        let event = unsafe {
             let ev = CGEventCreateMouseEvent(std::ptr::null(), event_type, target, button);
             anyhow::ensure!(!ev.is_null(), "CGEventCreateMouseEvent returned null");
+            OwnedEvent(ev)
+        };
+        unsafe {
+            let ev = event.0;
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
-            CFRelease(ev);
+            // CGEventFlags is uint64_t. Replace the default source's flags
+            // with session state, as Enigo does for its own mouse events.
+            CGEventSetFlags(
+                ev,
+                modifier_flags(held_keys) | K_CG_EVENT_FLAG_NON_COALESCED,
+            );
         }
+        Ok(event)
+    }
+
+    pub(super) fn move_rel(
+        dx: i32,
+        dy: i32,
+        held_buttons: &HashSet<Button>,
+        held_keys: &HashSet<InjectedKey>,
+    ) -> Result<()> {
+        let event = relative_event(dx, dy, held_buttons, held_keys)?;
+        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventGetFlags(event: *const c_void) -> u64;
+        }
+
+        #[test]
+        fn relative_mouse_event_preserves_held_modifiers() {
+            let modifiers = [
+                ("ShiftLeft", "Shift", K_CG_EVENT_FLAG_SHIFT),
+                ("ControlLeft", "Control", K_CG_EVENT_FLAG_CONTROL),
+                ("AltLeft", "Alt", K_CG_EVENT_FLAG_ALTERNATE),
+                ("MetaLeft", "Meta", K_CG_EVENT_FLAG_COMMAND),
+            ];
+            let mut held_keys = HashSet::new();
+            let mut expected = K_CG_EVENT_FLAG_NON_COALESCED;
+            for (code, value, flag) in modifiers {
+                held_keys.insert(super::super::injected_key(code, value).unwrap());
+                expected |= flag;
+            }
+            // Inspect real Quartz events without posting input to the host.
+            let event = relative_event(12, -8, &HashSet::new(), &held_keys).unwrap();
+            assert_eq!(unsafe { CGEventGetFlags(event.0) }, expected);
+
+            for (code, value, flag) in modifiers {
+                held_keys.remove(&super::super::injected_key(code, value).unwrap());
+                expected &= !flag;
+                let event = relative_event(12, -8, &HashSet::new(), &held_keys).unwrap();
+                assert_eq!(unsafe { CGEventGetFlags(event.0) }, expected);
+            }
+        }
     }
 }
 
@@ -892,7 +981,7 @@ impl InputController {
         }
         #[cfg(target_os = "macos")]
         {
-            mac_send::move_rel(dx, dy, &self.held_buttons)
+            mac_send::move_rel(dx, dy, &self.held_buttons, &self.held_keys)
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {

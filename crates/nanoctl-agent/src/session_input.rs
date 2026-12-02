@@ -1,9 +1,7 @@
 use bytes::Bytes;
+use std::sync::Arc;
 #[cfg(feature = "media")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
@@ -43,6 +41,18 @@ impl RelativePointerState {
             pending.1 = pending.1.saturating_add(dy);
         }
         self.notify.notify_one();
+    }
+
+    fn send_absolute(
+        &self,
+        sender: &tokio::sync::watch::Sender<LatestReport>,
+        bytes: Bytes,
+    ) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // An absolute move ends the previous relative-motion sequence.
+        // Publish it under the same lock so no older delta survives it.
+        *pending = (0, 0);
+        sender.send(Some(bytes)).is_ok()
     }
 
     fn take_step(&self) -> Option<Bytes> {
@@ -280,7 +290,12 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
                 };
                 (accepted, "pointer", 1, true)
             } else {
-                (slots.pointer.send(Some(bytes)).is_ok(), "pointer", 1, true)
+                (
+                    slots.relative_pointer.send_absolute(&slots.pointer, bytes),
+                    "pointer",
+                    1,
+                    true,
+                )
             }
         }
     };
@@ -594,6 +609,30 @@ mod tests {
             receiver.recv().await.unwrap().as_ref(),
             499_u32.to_be_bytes()
         );
+    }
+    #[tokio::test]
+    async fn absolute_pointer_discards_older_relative_motion() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        for report in [
+            Bytes::from_static(&[14, 10, 0, 20, 0]),
+            Bytes::from_static(&[1, 100, 0, 200, 0]),
+        ] {
+            assert_eq!(
+                admit_input_message(&sender, report).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(
+            receiver.recv().await.unwrap(),
+            Bytes::from_static(&[1, 100, 0, 200, 0])
+        );
+        tokio::select! {
+            biased;
+            extra = receiver.recv() => panic!("stale relative motion after absolute move: {extra:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
     }
     #[tokio::test]
     async fn relative_pointer_deltas_sum_when_coalesced() {
