@@ -7,13 +7,16 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
+use crate::windows_encode_state::SurfacePool;
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -26,6 +29,7 @@ use windows::core::Interface;
 const MFT_STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
 const DEFAULT_H264_REF_FRAMES: u32 = 4;
+const MAX_NV12_SURFACES: usize = 8;
 
 fn parse_h264_ref_frames(value: Option<&str>) -> u32 {
     value
@@ -189,6 +193,12 @@ impl Drop for ActivatedTransformGuard {
     }
 }
 
+struct GpuEncoderState {
+    device: Arc<crate::windows_gpu::GpuDevice>,
+    manager: IMFDXGIDeviceManager,
+    nv12_pool: SurfacePool<ID3D11Texture2D>,
+}
+
 pub struct WindowsEncoder {
     h264_high: bool,
     _runtime: MediaFoundationRuntime,
@@ -202,6 +212,7 @@ pub struct WindowsEncoder {
     timestamp: i64,
     nv12_scratch: Vec<u8>,
     nv12_scratch_valid: bool,
+    gpu: Option<GpuEncoderState>,
 }
 
 impl Drop for WindowsEncoder {
@@ -212,6 +223,7 @@ impl Drop for WindowsEncoder {
         if let Some(mut active) = self.active.take() {
             let _ = active.shutdown();
         }
+        self.gpu = None;
     }
 }
 
@@ -238,6 +250,7 @@ impl WindowsEncoder {
             timestamp: 0,
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
+            gpu: None,
         };
         // `doctor` calls this constructor. Configure a real encoder rather than treating an
         // enumeration result as proof that its media types and buffers work.
@@ -250,6 +263,18 @@ impl WindowsEncoder {
 }
 
 impl FrameEncoder for WindowsEncoder {
+    fn device_lost(&mut self) {
+        // A removed device can also make shutdown fail. Release its objects
+        // without treating that failure as a permanent loss of the backend.
+        if let Some(mut active) = self.active.take() {
+            let _ = active.shutdown();
+        }
+        self.gpu = None;
+        self.reconfigure = true;
+        self.force_keyframe = true;
+        self.nv12_scratch_valid = false;
+    }
+
     fn force_keyframe(&mut self) {
         self.force_keyframe = true;
     }
@@ -300,6 +325,15 @@ impl FrameEncoder for WindowsEncoder {
     ) -> Result<EncodedFrame> {
         self.encode_frame(image, format, constant_mb)
     }
+
+    fn encode_d3d11(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        self.encode_gpu_frame(gpu, target_width, target_height)
+    }
 }
 
 impl WindowsEncoder {
@@ -315,8 +349,9 @@ impl WindowsEncoder {
             .active
             .as_ref()
             .is_none_or(|active| active.width != width || active.height != height);
-        if self.reconfigure || dimensions_changed {
+        if self.reconfigure || dimensions_changed || self.gpu.is_some() {
             self.recreate_active(width, height)?;
+            self.gpu = None;
             self.reconfigure = false;
             self.force_keyframe = false;
         } else if self.force_keyframe {
@@ -363,47 +398,118 @@ impl WindowsEncoder {
             .active
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
-        let deadline = Instant::now() + MFT_FRAME_BUDGET;
-        wait_until_input_needed(active, deadline)?;
-
-        // SAFETY: stream zero and the sample are configured for this transform; all pointer
-        // ownership is held by projected COM wrappers.
-        unsafe {
-            active
-                .transform
-                .ProcessInput(0, &sample, 0)
-                .context("Media Foundation rejected an NV12 frame")?;
-        }
-        active.needs_input = false;
-        let mut bytes = wait_for_output(active, deadline)?;
-        if self.codec != VideoCodec::Av1 {
-            validate_annex_b(&bytes)?;
-        }
-        // Decoder configuration is not just a startup concern. Most vendor
-        // MFTs emit sequence headers only in their first access unit, while a
-        // forced IDR later contains the slice but no SPS/PPS/AV1 sequence
-        // header. If the opening frame is lost or superseded, every recovery
-        // keyframe then remains undecodable and the viewer black-screens
-        // forever. Prepend the cached configuration to every keyframe that
-        // does not already carry it; the cost is tens/hundreds of bytes on an
-        // IDR and makes each repair frame independently decodable.
-        if crate::codec::is_keyframe(self.codec, &bytes)
-            && !crate::codec::has_parameter_sets(self.codec, &bytes)
-        {
-            if active.sequence_header.is_none() {
-                active.sequence_header = sequence_header(self.codec, &active.transform);
-            }
-            if let Some(headers) = &active.sequence_header {
-                let mut prefixed = headers.clone();
-                prefixed.append(&mut bytes);
-                bytes = prefixed;
-            }
-        }
+        let bytes = submit_and_receive(active, &sample, self.codec)?;
         Ok(EncodedFrame {
             bytes,
             width,
             height,
         })
+    }
+
+    fn encode_gpu_frame(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("Media Foundation encoder dimensions must be non-zero and even");
+        }
+        // CPU damage is relative to the preceding frame, including GPU input.
+        // The next sparse CPU frame must rebuild pixels that changed on the GPU.
+        self.nv12_scratch_valid = false;
+        let device = gpu.device().clone();
+        device.check_health()?;
+        let dimensions_changed = self
+            .active
+            .as_ref()
+            .is_none_or(|active| active.width != width || active.height != height);
+        let device_changed = self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| !Arc::ptr_eq(&state.device, &device));
+        if device_changed
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|state| state.device.check_health().is_err())
+        {
+            // Capture may have recovered before this worker sees the TDR.
+            // A failed shutdown on the old device must not reject the new one.
+            self.device_lost();
+        }
+        if self.reconfigure || dimensions_changed || device_changed {
+            let mut reset_token = 0;
+            let mut manager = None;
+            unsafe {
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
+                    .context("cannot allocate the Media Foundation DXGI device manager")?;
+            }
+            let manager = manager.context("DXGI device manager creation returned no object")?;
+            unsafe {
+                manager
+                    .ResetDevice(device.device(), reset_token)
+                    .context("cannot bind DXGI capture device to Media Foundation")?;
+                self.recreate_active_with_manager(width, height, Some(&manager))?;
+            }
+            self.gpu = Some(GpuEncoderState {
+                device: device.clone(),
+                manager,
+                nv12_pool: SurfacePool::new(MAX_NV12_SURFACES),
+            });
+            self.reconfigure = false;
+            self.force_keyframe = false;
+        } else if self.force_keyframe {
+            let forced_in_place = self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.request_keyframe().is_ok());
+            if !forced_in_place {
+                let manager = self
+                    .gpu
+                    .as_ref()
+                    .map(|state| state.manager.clone())
+                    .context("GPU encoder device manager is unavailable")?;
+                self.recreate_active_with_manager(width, height, Some(&manager))?;
+            }
+            self.force_keyframe = false;
+        }
+
+        let state = self
+            .gpu
+            .as_mut()
+            .context("GPU encoder state is unavailable")?;
+        let surface = state
+            .nv12_pool
+            .acquire(crate::windows_gpu::texture_is_unshared, || {
+                device.create_texture(
+                    width,
+                    height,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+                    D3D11_BIND_RENDER_TARGET.0 as u32,
+                )
+            })?;
+        let Some(surface) = surface else {
+            // Do not overwrite an in-flight input or allocate without a limit.
+            // Return to CPU input on this hardware backend if it retains the
+            // entire pool. Capture will stop sending GPU frames after this.
+            return Ok(None);
+        };
+        device.convert_bgra_to_nv12(gpu.texture(), &surface)?;
+
+        let duration = 10_000_000_i64 / i64::from(self.max_fps);
+        let sample = create_dxgi_input_sample(&surface, self.timestamp, duration)?;
+        self.timestamp = self.timestamp.saturating_add(duration);
+        let active = self
+            .active
+            .as_mut()
+            .context("Media Foundation encoder was not initialized")?;
+        let bytes = submit_and_receive(active, &sample, self.codec)?;
+        Ok(Some(EncodedFrame {
+            bytes,
+            width,
+            height,
+        }))
     }
 
     /// Maintains the persistent NV12 image used only for sparse damage. Media
@@ -446,6 +552,15 @@ impl WindowsEncoder {
     }
 
     fn recreate_active(&mut self, width: u32, height: u32) -> Result<()> {
+        self.recreate_active_with_manager(width, height, None)
+    }
+
+    fn recreate_active_with_manager(
+        &mut self,
+        width: u32,
+        height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<()> {
         // `Option::take` is deliberately a separate statement: evaluating `Some(create_active())`
         // first leaves two hardware MFT sessions alive at once and fails on single-session GPUs.
         if let Some(mut active) = self.active.take() {
@@ -453,11 +568,20 @@ impl WindowsEncoder {
                 .shutdown()
                 .context("cannot release previous hardware MFT before replacement")?;
         }
-        self.active = Some(self.create_active(width, height)?);
+        let active = self.create_active(width, height, dxgi_manager)?;
+        // Request an IDR for a new session, including replacement after a TDR.
+        // Drivers without this optional control still start with an initial IDR.
+        let _ = active.request_keyframe();
+        self.active = Some(active);
         Ok(())
     }
 
-    fn create_active(&self, width: u32, height: u32) -> Result<ActiveEncoder> {
+    fn create_active(
+        &self,
+        width: u32,
+        height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<ActiveEncoder> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
@@ -473,6 +597,7 @@ impl WindowsEncoder {
                     ActivatedTransformGuard::new(activation, transform),
                     width,
                     height,
+                    dxgi_manager,
                 ) {
                     Ok(active) => return Ok(active),
                     Err(error) => last_error = error,
@@ -491,6 +616,7 @@ impl WindowsEncoder {
         activated: ActivatedTransformGuard,
         width: u32,
         height: u32,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
     ) -> Result<ActiveEncoder> {
         let transform = activated.transform();
         let attributes = unsafe {
@@ -579,6 +705,16 @@ impl WindowsEncoder {
                 if self.codec == VideoCodec::H264 && self.h264_high {
                     let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &low_latency);
                 }
+            }
+        }
+        if let Some(manager) = dxgi_manager {
+            unsafe {
+                transform
+                    .ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        Interface::as_raw(manager) as usize,
+                    )
+                    .context("hardware MFT rejected the DXGI device manager")?;
             }
         }
         let events: IMFMediaEventGenerator = transform
@@ -834,6 +970,67 @@ fn create_video_type(
     Ok(media_type)
 }
 
+fn create_dxgi_input_sample(
+    texture: &ID3D11Texture2D,
+    timestamp: i64,
+    duration: i64,
+) -> Result<IMFSample> {
+    unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+            .context("cannot wrap the NV12 GPU surface in a media buffer")?;
+        if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>()
+            && let Ok(length) = buffer2d.GetContiguousLength()
+        {
+            buffer
+                .SetCurrentLength(length)
+                .context("cannot set the NV12 GPU surface buffer length")?;
+        }
+        let sample = MFCreateSample().context("cannot allocate an input media sample")?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(timestamp)?;
+        sample.SetSampleDuration(duration)?;
+        Ok(sample)
+    }
+}
+
+fn submit_and_receive(
+    active: &mut ActiveEncoder,
+    sample: &IMFSample,
+    codec: VideoCodec,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + MFT_FRAME_BUDGET;
+    wait_until_input_needed(active, deadline)?;
+
+    // SAFETY: stream zero and the sample are configured for this transform; all pointer
+    // ownership is held by projected COM wrappers.
+    unsafe {
+        active
+            .transform
+            .ProcessInput(0, sample, 0)
+            .context("Media Foundation rejected an NV12 frame")?;
+    }
+    active.needs_input = false;
+    let mut bytes = wait_for_output(active, deadline)?;
+    if codec != VideoCodec::Av1 {
+        validate_annex_b(&bytes)?;
+    }
+    // Decoder configuration is not just a startup concern. Most vendor MFTs emit
+    // sequence headers only in their first access unit, so repair IDRs must have
+    // the cached configuration prepended when the driver omits it.
+    if crate::codec::is_keyframe(codec, &bytes) && !crate::codec::has_parameter_sets(codec, &bytes)
+    {
+        if active.sequence_header.is_none() {
+            active.sequence_header = sequence_header(codec, &active.transform);
+        }
+        if let Some(headers) = &active.sequence_header {
+            let mut prefixed = headers.clone();
+            prefixed.append(&mut bytes);
+            bytes = prefixed;
+        }
+    }
+    Ok(bytes)
+}
+
 fn create_input_sample(
     byte_len: usize,
     timestamp: i64,
@@ -1012,6 +1209,117 @@ mod tests {
         assert_eq!(parse_h264_ref_frames(Some("17")), DEFAULT_H264_REF_FRAMES);
         assert_eq!(parse_h264_ref_frames(Some("bad")), DEFAULT_H264_REF_FRAMES);
     }
+
+    #[test]
+    fn gpu_input_invalidates_sparse_cpu_pixels() {
+        use crate::display::{ImageBuffer, Rgba, RgbaImage};
+        use crate::media::PixelFormat;
+
+        let Ok(runtime) = super::MediaFoundationRuntime::start() else {
+            return;
+        };
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
+        // No hardware MFT is required. A failed GPU submission must also
+        // invalidate the CPU cache before capture returns to CPU input.
+        let mut encoder = super::WindowsEncoder {
+            h264_high: false,
+            _runtime: runtime,
+            codec: crate::codec::VideoCodec::H264,
+            active: None,
+            bitrate_kbps: 4_000,
+            max_fps: 30,
+            latency_mode: LatencyMode::Balanced,
+            reconfigure: false,
+            force_keyframe: false,
+            timestamp: 0,
+            nv12_scratch: Vec::new(),
+            nv12_scratch_valid: false,
+            gpu: None,
+        };
+        let before = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255]));
+        let before = ImageBuffer::from_raw(64, 64, before.as_raw()).unwrap();
+        let unchanged_mb = [1; 16];
+        let nv12_len = 64 * 64 * 3 / 2;
+        encoder
+            .prepare_sparse_nv12(&before, PixelFormat::Rgba, &unchanged_mb, nv12_len)
+            .unwrap();
+        assert!(encoder.nv12_scratch_valid);
+
+        // Even a rejected GPU submission must invalidate the old CPU pixels.
+        let _ = encoder.encode_gpu_frame(&gpu, 64, 64);
+        assert!(!encoder.nv12_scratch_valid);
+
+        // The next CPU frame has no damage relative to the GPU frame, but its
+        // pixels differ from the CPU image cached before GPU input.
+        let after = RgbaImage::from_pixel(64, 64, Rgba([255, 255, 255, 255]));
+        let after = ImageBuffer::from_raw(64, 64, after.as_raw()).unwrap();
+        let mut expected = vec![0; nv12_len];
+        crate::nv12::pixels_to_nv12_slice(after.as_raw(), 64, 64, PixelFormat::Rgba, &mut expected)
+            .unwrap();
+        assert_ne!(encoder.nv12_scratch, expected);
+        encoder
+            .prepare_sparse_nv12(&after, PixelFormat::Rgba, &unchanged_mb, nv12_len)
+            .unwrap();
+        assert_eq!(encoder.nv12_scratch, expected);
+    }
+
+    #[test]
+    fn dxgi_nv12_surface_can_feed_a_media_foundation_sample() {
+        use super::{MediaFoundationRuntime, create_dxgi_input_sample};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+        use windows::core::Interface;
+
+        let Ok(_runtime) = MediaFoundationRuntime::start() else {
+            return;
+        };
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let Ok(surface) = device.create_texture(
+            64,
+            64,
+            DXGI_FORMAT_NV12,
+            super::D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) else {
+            return;
+        };
+        assert!(crate::windows_gpu::texture_is_unshared(&surface));
+        let sample = create_dxgi_input_sample(&surface, 123, 456).expect("DXGI sample");
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
+        unsafe {
+            assert_eq!(sample.GetSampleTime().unwrap(), 123);
+            assert_eq!(sample.GetSampleDuration().unwrap(), 456);
+            assert_eq!(sample.GetBufferCount().unwrap(), 1);
+        }
+        let buffer = unsafe { sample.GetBufferByIndex(0).unwrap() };
+        assert!(
+            buffer
+                .cast::<super::IMF2DBuffer>()
+                .and_then(|buffer2d| unsafe { buffer2d.GetContiguousLength() })
+                .is_ok_and(|length| length >= 64 * 64 * 3 / 2)
+        );
+        let mut raw_texture = std::ptr::null_mut();
+        unsafe {
+            buffer
+                .cast::<super::IMFDXGIBuffer>()
+                .unwrap()
+                .GetResource(&super::ID3D11Texture2D::IID, &mut raw_texture)
+                .unwrap();
+        }
+        // SAFETY: GetResource returned an owned texture reference.
+        let encoder_texture = unsafe { super::ID3D11Texture2D::from_raw(raw_texture) };
+        // Model a vendor that retains the buffer independently of the sample.
+        drop(sample);
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
+        drop(buffer);
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
+        drop(encoder_texture);
+        assert!(crate::windows_gpu::texture_is_unshared(&surface));
+    }
+
     #[test]
     fn quality_mode_requests_higher_encoder_complexity() {
         assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));

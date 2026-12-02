@@ -1,0 +1,514 @@
+//! Shared D3D11 device helpers for GPU-resident Windows capture and encode input.
+//!
+//! Desktop Duplication returns textures whose lifetime is owned by the duplication session.
+//! The capture thread copies each frame into an independently owned texture on the same
+//! device; downstream consumers can then either encode it on the GPU or explicitly read it
+//! back for a CPU fallback. All immediate-context work is serialized because capture and
+//! encoder workers run on different threads.
+
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
+use windows::core::Interface;
+
+const MAX_GPU_FRAME_TEXTURES: usize = 4;
+
+pub struct GpuDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    context_lock: Mutex<()>,
+}
+
+impl GpuDevice {
+    pub fn create() -> Result<Arc<Self>> {
+        unsafe {
+            for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+                let mut device = None;
+                let mut context = None;
+                if let Ok(()) = D3D11CreateDevice(
+                    None,
+                    driver,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                ) && let (Some(device), Some(context)) = (device, context)
+                {
+                    let multithread = context
+                        .cast::<ID3D11Multithread>()
+                        .context("D3D11 immediate context has no multithread protection")?;
+                    // This call returns the previous setting, not a success flag.
+                    let _ = multithread.SetMultithreadProtected(true);
+                    if !multithread.GetMultithreadProtected().as_bool() {
+                        bail!("D3D11 immediate context multithread protection is disabled");
+                    }
+                    let video_device = device
+                        .cast::<ID3D11VideoDevice>()
+                        .context("D3D11 device does not expose video processing")?;
+                    let video_context = context
+                        .cast::<ID3D11VideoContext>()
+                        .context("D3D11 context does not expose video processing")?;
+                    return Ok(Arc::new(Self {
+                        device,
+                        context,
+                        video_device,
+                        video_context,
+                        context_lock: Mutex::new(()),
+                    }));
+                }
+            }
+        }
+        bail!("D3D11CreateDevice failed for hardware and WARP drivers")
+    }
+
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    pub fn check_health(&self) -> Result<()> {
+        unsafe { self.device.GetDeviceRemovedReason() }.context("D3D11 device is unavailable")
+    }
+
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
+    }
+
+    pub fn lock_context(&self) -> MutexGuard<'_, ()> {
+        self.context_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn create_texture(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        bind_flags: u32,
+    ) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .context("D3D11 texture creation failed")?;
+        }
+        texture.context("D3D11 texture creation returned no texture")
+    }
+
+    pub fn copy_texture(&self, destination: &ID3D11Texture2D, source: &ID3D11Texture2D) {
+        let _guard = self.lock_context();
+        unsafe {
+            self.context.CopyResource(destination, source);
+        }
+    }
+
+    /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
+    /// matching the software fallback conversion in `nv12.rs`. Scaling is performed
+    /// when the output dimensions differ from the input dimensions.
+    pub fn convert_bgra_to_nv12(
+        &self,
+        input: &ID3D11Texture2D,
+        output: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut input_desc = D3D11_TEXTURE2D_DESC::default();
+        let mut output_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            input.GetDesc(&mut input_desc);
+            output.GetDesc(&mut output_desc);
+        }
+        if input_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            bail!("GPU input texture is not BGRA");
+        }
+        if output_desc.Format != DXGI_FORMAT_NV12 {
+            bail!("GPU output texture is not NV12");
+        }
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: input_desc.Width,
+            InputHeight: input_desc.Height,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: output_desc.Width,
+            OutputHeight: output_desc.Height,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = unsafe {
+            self.video_device
+                .CreateVideoProcessorEnumerator(&content)
+                .context("cannot create a D3D11 video processor enumerator")?
+        };
+        let input_caps = unsafe {
+            enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+                .context("cannot query D3D11 BGRA video input support")?
+        };
+        let output_caps = unsafe {
+            enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+                .context("cannot query D3D11 NV12 video output support")?
+        };
+        if input_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0
+            || output_caps & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0
+        {
+            bail!("D3D11 video processor does not support BGRA to NV12 conversion");
+        }
+        let processor = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("cannot create a D3D11 video processor")?
+        };
+        let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut input_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(
+                input,
+                &enumerator,
+                &input_view_desc,
+                Some(&mut input_view),
+            )?;
+        }
+        let input_view = input_view.context("D3D11 input view creation returned no view")?;
+        let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut output_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorOutputView(
+                output,
+                &enumerator,
+                &output_view_desc,
+                Some(&mut output_view),
+            )?;
+        }
+        let output_view = output_view.context("D3D11 output view creation returned no view")?;
+
+        let input_rect = RECT {
+            left: 0,
+            top: 0,
+            right: input_desc.Width as i32,
+            bottom: input_desc.Height as i32,
+        };
+        let output_rect = RECT {
+            left: 0,
+            top: 0,
+            right: output_desc.Width as i32,
+            bottom: output_desc.Height as i32,
+        };
+        // Bitfield layout documented by D3D11_VIDEO_PROCESSOR_COLOR_SPACE:
+        // bit 2 clear = BT.601, bits 4..5 = nominal range (1 limited, 2 full).
+        let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        let _guard = self.lock_context();
+        unsafe {
+            self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            self.video_context
+                .VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
+            self.video_context
+                .VideoProcessorSetOutputColorSpace(&processor, &output_color);
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &processor,
+                0,
+                true,
+                Some(&input_rect),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &processor,
+                0,
+                true,
+                Some(&output_rect),
+            );
+            self.video_context.VideoProcessorSetOutputTargetRect(
+                &processor,
+                true,
+                Some(&output_rect),
+            );
+            let result = self.video_context.VideoProcessorBlt(
+                &processor,
+                &output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
+            result.context("D3D11 BGRA to NV12 conversion failed")?;
+        }
+        Ok(())
+    }
+
+    /// Reads a BGRA or NV12 texture into tightly packed CPU memory. This is the
+    /// deliberate compatibility fallback; production GPU-direct encode paths do
+    /// not call it.
+    pub fn read_texture(&self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
+        self.check_health()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            texture.GetDesc(&mut desc);
+        }
+        let (row_bytes, rows) = match desc.Format {
+            DXGI_FORMAT_B8G8R8A8_UNORM => (desc.Width as usize * 4, desc.Height as usize),
+            DXGI_FORMAT_NV12 => (
+                desc.Width as usize,
+                desc.Height as usize + desc.Height as usize / 2,
+            ),
+            format => bail!("unsupported GPU readback format {format:?}"),
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..desc
+        };
+        let mut staging = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .context("cannot allocate a GPU readback texture")?;
+        }
+        let staging = staging.context("GPU readback texture creation returned no texture")?;
+        let _guard = self.lock_context();
+        unsafe {
+            self.context.CopyResource(&staging, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("cannot map GPU readback texture")?;
+            let source = mapped.pData as *const u8;
+            if source.is_null() || (mapped.RowPitch as usize) < row_bytes {
+                self.context.Unmap(&staging, 0);
+                bail!("GPU readback texture has an invalid row pitch");
+            }
+            let mut output = vec![0; row_bytes * rows];
+            for row in 0..rows {
+                let source_row = std::slice::from_raw_parts(
+                    source.add(row * mapped.RowPitch as usize),
+                    row_bytes,
+                );
+                output[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source_row);
+            }
+            self.context.Unmap(&staging, 0);
+            self.check_health()?;
+            Ok(output)
+        }
+    }
+}
+
+/// A lost device can cause an MFT to return a generic failure instead of DXGI's
+/// original HRESULT. Check the error chain even after capture switches to CPU
+/// input, and check the capture device itself when one is available.
+pub fn is_device_lost(error: &anyhow::Error, device: Option<&GpuDevice>) -> bool {
+    let is_loss = |error: &windows::core::Error| {
+        matches!(
+            error.code(),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG
+        )
+    };
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+        .any(is_loss)
+        || device.is_some_and(|device| {
+            unsafe { device.device.GetDeviceRemovedReason() }
+                .as_ref()
+                .is_err_and(is_loss)
+        })
+}
+
+/// The pool holds the only application reference when this returns true.
+/// DXGI media buffers retain the texture, so samples, separately retained buffers,
+/// and textures obtained by the MFT all prevent reuse. Check before cloning.
+pub fn texture_is_unshared(texture: &ID3D11Texture2D) -> bool {
+    // SAFETY: balance this temporary reference without releasing the pool's owner.
+    // With no external owner there is no other thread that can acquire a reference.
+    unsafe {
+        let unknown = &texture.vtable().base__.base__.base__;
+        let references = (unknown.AddRef)(texture.as_raw());
+        (unknown.Release)(texture.as_raw());
+        references == 2
+    }
+}
+
+pub struct GpuTexture {
+    device: Arc<GpuDevice>,
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+}
+
+impl GpuTexture {
+    pub fn new(device: Arc<GpuDevice>, width: u32, height: u32) -> Result<Arc<Self>> {
+        let texture = device.create_texture(
+            width,
+            height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        )?;
+        Ok(Arc::new(Self {
+            device,
+            texture,
+            width,
+            height,
+        }))
+    }
+
+    pub fn device(&self) -> &Arc<GpuDevice> {
+        &self.device
+    }
+
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+pub fn gpu_texture_capacity() -> usize {
+    MAX_GPU_FRAME_TEXTURES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_bgra_to_nv12_matches_software_conversion_on_warp() {
+        let Ok(device) = GpuDevice::create() else {
+            return;
+        };
+        let width = 64;
+        let height = 64;
+        let input = match device.create_texture(
+            width,
+            height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) {
+            Ok(texture) => texture,
+            Err(_) => return,
+        };
+        let output = match device.create_texture(
+            width,
+            height,
+            DXGI_FORMAT_NV12,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) {
+            Ok(texture) => texture,
+            Err(_) => return,
+        };
+        // Fill through a staging texture because default textures are not CPU writable.
+        let bgra = vec![[32_u8, 96, 160, 255]; (width * height) as usize]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let mut upload_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { input.GetDesc(&mut upload_desc) };
+        upload_desc.Usage = D3D11_USAGE_STAGING;
+        upload_desc.BindFlags = 0;
+        upload_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+        let mut upload = None;
+        unsafe {
+            device
+                .device()
+                .CreateTexture2D(&upload_desc, None, Some(&mut upload))
+                .unwrap();
+        }
+        let upload = upload.unwrap();
+        {
+            let _guard = device.lock_context();
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                device
+                    .context
+                    .Map(&upload, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                    .unwrap();
+                for row in 0..height as usize {
+                    let dst = (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize);
+                    let src = &bgra[row * width as usize * 4..(row + 1) * width as usize * 4];
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                }
+                device.context.Unmap(&upload, 0);
+                device.context.CopyResource(&input, &upload);
+            }
+        }
+        device.convert_bgra_to_nv12(&input, &output).unwrap();
+        let gpu_nv12 = device.read_texture(&output).unwrap();
+        let mut cpu_nv12 = Vec::new();
+        crate::nv12::pixels_to_nv12(
+            &bgra,
+            width,
+            height,
+            crate::pixel_format::PixelFormat::Bgra,
+            &mut cpu_nv12,
+        )
+        .unwrap();
+        assert_eq!(gpu_nv12.len(), cpu_nv12.len());
+        for (index, (gpu, cpu)) in gpu_nv12.iter().zip(cpu_nv12.iter()).enumerate() {
+            assert!(
+                gpu.abs_diff(*cpu) <= 3,
+                "byte {index}: gpu {gpu} != cpu {cpu}"
+            );
+        }
+    }
+}
