@@ -190,6 +190,9 @@ impl InputReceiver {
                     e15,
                 ] = &mut slots.extended_gamepads;
                 let lane = tokio::select! {
+                    // Publishing an absolute move clears older deltas. When
+                    // both are pending, deliver the absolute move first.
+                    biased;
                     changed = slots.pointer.changed() => changed.ok().map(|()| Lane::Pointer),
                     () = slots.relative_pointer.notify.notified() => Some(Lane::RelativePointer),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
@@ -632,6 +635,25 @@ mod tests {
             biased;
             extra = receiver.recv() => panic!("stale relative motion after absolute move: {extra:?}"),
             _ = tokio::task::yield_now() => {}
+        }
+    }
+    #[tokio::test]
+    async fn absolute_pointer_precedes_newer_relative_motion() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let absolute = Bytes::from_static(&[1, 100, 0, 200, 0]);
+        let relative = Bytes::from_static(&[14, 10, 0, 20, 0]);
+        // Repeat with both lanes ready to catch randomized select ordering.
+        for _ in 0..256 {
+            for report in [&absolute, &relative] {
+                assert_eq!(
+                    admit_input_message(&sender, report.clone()).await,
+                    InputAdmission::Accepted
+                );
+            }
+            assert_eq!(receiver.recv().await.unwrap(), absolute);
+            assert_eq!(receiver.recv().await.unwrap(), relative);
         }
     }
     #[tokio::test]

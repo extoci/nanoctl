@@ -47,6 +47,7 @@ mod mac_send {
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
     const K_CG_EVENT_FLAG_NON_COALESCED: u64 = 0x0000_0100;
     const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
     const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
@@ -55,6 +56,7 @@ mod mac_send {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
         fn CGEventCreateMouseEvent(
@@ -80,6 +82,25 @@ mod mac_send {
             // Each non-null Create result owns one Core Foundation reference.
             unsafe { CFRelease(self.0) };
         }
+    }
+
+    struct OwnedEventSource(*mut c_void);
+
+    impl Drop for OwnedEventSource {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // CGEventSourceCreate transfers one reference to this owner.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    thread_local! {
+        // Retain a private source for each input worker thread. A null result
+        // falls back to Quartz's default source.
+        static EVENT_SOURCE: OwnedEventSource = OwnedEventSource(unsafe {
+            CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE)
+        });
     }
 
     pub fn event_type_and_button(held_buttons: &HashSet<Button>) -> (u32, u32) {
@@ -126,7 +147,8 @@ mod mac_send {
         };
         let (event_type, button) = event_type_and_button(held_buttons);
         let event = unsafe {
-            let ev = CGEventCreateMouseEvent(std::ptr::null(), event_type, target, button);
+            let ev = EVENT_SOURCE
+                .with(|source| CGEventCreateMouseEvent(source.0, event_type, target, button));
             anyhow::ensure!(!ev.is_null(), "CGEventCreateMouseEvent returned null");
             OwnedEvent(ev)
         };
@@ -134,7 +156,7 @@ mod mac_send {
             let ev = event.0;
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
-            // CGEventFlags is uint64_t. Replace the default source's flags
+            // CGEventFlags is uint64_t. Replace the private source's flags
             // with session state, as Enigo does for its own mouse events.
             CGEventSetFlags(
                 ev,
@@ -162,6 +184,20 @@ mod mac_send {
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
             fn CGEventGetFlags(event: *const c_void) -> u64;
+            fn CGEventCreateSourceFromEvent(event: *const c_void) -> *mut c_void;
+            fn CGEventSourceGetSourceStateID(source: *const c_void) -> i32;
+        }
+
+        #[test]
+        fn relative_mouse_event_uses_private_source() {
+            EVENT_SOURCE.with(|source| assert!(!source.0.is_null()));
+            let event = relative_event(12, -8, &HashSet::new(), &HashSet::new()).unwrap();
+            let source = OwnedEventSource(unsafe { CGEventCreateSourceFromEvent(event.0) });
+            assert!(!source.0.is_null());
+            assert_eq!(
+                unsafe { CGEventSourceGetSourceStateID(source.0) },
+                K_CG_EVENT_SOURCE_STATE_PRIVATE
+            );
         }
 
         #[test]
