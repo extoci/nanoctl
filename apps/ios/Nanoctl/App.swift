@@ -28,6 +28,7 @@ final class ViewerModel {
     var displays: [DisplayInfo] = []
     var toast: String?
     var touchMode = TouchMode.trackpad
+    var mouseMode = MouseMode.desktop
     var pointerSensitivity = 1.0
     var scrollSpeed = 1.0
     var keyboardVisible = false
@@ -113,6 +114,7 @@ final class Desktop {
         assign(\.clipboard, host?.capabilities.clipboard == true && session.inputReady)
         assign(\.displays, host?.displayList ?? [])
         assign(\.touchMode, stage.touchMode)
+        assign(\.mouseMode, stage.mouseMode)
         assign(\.pointerSensitivity, stage.pointerSensitivity)
         assign(\.scrollSpeed, stage.scrollSpeed)
         assign(\.codec, session.codecPreference)
@@ -242,6 +244,16 @@ final class Desktop {
         update()
     }
 
+    func setMouseMode(_ mode: MouseMode) {
+        stage.setMouseMode(mode)
+        update()
+    }
+
+    func releasePointerLock() {
+        stage.releasePointerLock()
+        update()
+    }
+
     func setPointerSensitivity(_ sensitivity: Double) {
         stage.pointerSensitivity = sensitivity
         update()
@@ -295,6 +307,17 @@ final class Desktop {
 @MainActor
 private var desktop: Desktop { (UIApplication.shared.delegate as! App).desktop }
 
+final class PointerLockHostingController<Content: View>: UIHostingController<Content> {
+    var pointerLocked = false {
+        didSet {
+            guard pointerLocked != oldValue else { return }
+            setNeedsUpdateOfPrefersPointerLocked()
+        }
+    }
+
+    override var prefersPointerLocked: Bool { pointerLocked }
+}
+
 final class PhoneScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var resume = false
@@ -304,8 +327,13 @@ final class PhoneScene: UIResponder, UIWindowSceneDelegate {
         desktop.gamepad.onChange = {
             if desktop.session.wantsConnection { desktop.show(desktop.gamepad.status) }
         }
+        let hosting = PointerLockHostingController(rootView: RootView(desktop: desktop))
+        desktop.stage.onPointerLockChange = { [weak hosting] locked in
+            hosting?.pointerLocked = locked
+            desktop.model.mouseMode = locked ? .game : .desktop
+        }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: RootView(desktop: desktop))
+        window.rootViewController = hosting
         window.makeKeyAndVisible()
         self.window = window
         desktop.update()
@@ -325,9 +353,13 @@ final class PhoneScene: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) { desktop.gamepad.setActive(true) }
-    func sceneWillResignActive(_ scene: UIScene) { desktop.gamepad.setActive(false) }
+    func sceneWillResignActive(_ scene: UIScene) {
+        desktop.releasePointerLock()
+        desktop.gamepad.setActive(false)
+    }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        desktop.releasePointerLock()
         resume = desktop.session.wantsConnection
         desktop.session.stop()
     }

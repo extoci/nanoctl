@@ -1,8 +1,52 @@
 import CoreGraphics
+import Foundation
+
+enum MouseMode: String, CaseIterable, Equatable {
+    case desktop
+    case game
+}
 
 struct MouseButtonTransition: Equatable {
     let down: Bool
     let button: Int
+}
+
+struct RelativeMouseDelta: Equatable {
+    let dx: Int
+    let dy: Int
+}
+
+/// Accumulates sub-pixel relative mouse deltas from `GCMouse` (which reports
+/// `Float` deltas with positive-Y up) into screen-space integer deltas
+/// (positive-Y down) for wire v3 kind 14 without losing fractional motion.
+struct RelativeMouseAccumulator {
+    private(set) var remainderX: Double = 0
+    private(set) var remainderY: Double = 0
+
+    mutating func add(rawDeltaX: Double, rawDeltaY: Double, invertY: Bool = true,
+                      sensitivity: Double = 1) -> RelativeMouseDelta? {
+        guard rawDeltaX.isFinite, rawDeltaY.isFinite, sensitivity.isFinite, sensitivity > 0 else {
+            return nil
+        }
+        let nextX = remainderX + rawDeltaX * sensitivity
+        let nextY = remainderY + (invertY ? -rawDeltaY : rawDeltaY) * sensitivity
+        guard nextX.isFinite, nextY.isFinite else { return nil }
+        // Bound before integer conversion. Drop motion beyond one wire packet
+        // so an extreme report cannot leave a backlog of phantom movement.
+        let boundedX = min(Double(Int16.max), max(Double(Int16.min), nextX))
+        let boundedY = min(Double(Int16.max), max(Double(Int16.min), nextY))
+        let dx = Int(boundedX.rounded(.towardZero))
+        let dy = Int(boundedY.rounded(.towardZero))
+        remainderX = boundedX - Double(dx)
+        remainderY = boundedY - Double(dy)
+        guard dx != 0 || dy != 0 else { return nil }
+        return RelativeMouseDelta(dx: dx, dy: dy)
+    }
+
+    mutating func reset() {
+        remainderX = 0
+        remainderY = 0
+    }
 }
 
 /// UIKit mouse-event mapping shared by the touch surface and unit tests.
@@ -10,6 +54,10 @@ struct MouseButtonTransition: Equatable {
 /// the physical right button second and the middle button third, while nanoctl's
 /// host wire format uses 0=left, 1=middle, 2=right.
 enum MouseInput {
+    static let binaryPointerRelativeKind: UInt8 = 14
+    static let binaryPointerButtonKind: UInt8 = 3
+    static let relativeButtonFlag: UInt8 = 0x40
+
     private static let buttons: [(mask: Int, button: Int)] = [
         (1 << 0, 0),
         (1 << 1, 2),
@@ -50,5 +98,71 @@ enum MouseInput {
     static func discreteScrollPixels(delta: CGFloat) -> Double {
         guard delta != 0 else { return 0 }
         return delta > 0 ? -100 : 100
+    }
+
+    /// `GCMouseInput.scroll` reports positive Y up and positive X right.
+    /// nanoctl's wire format uses positive deltaY down and positive deltaX right.
+    static func gcScrollPixels(deltaX: Float, deltaY: Float) -> (Double, Double) {
+        let sx = deltaX.isFinite ? Double(deltaX) * 100 : 0
+        let sy = deltaY.isFinite ? Double(-deltaY) * 100 : 0
+        return (sx, sy)
+    }
+
+    /// Encodes wire v3 kind `14` relative pointer motion (5 bytes, little-endian i16).
+    static func encodeRelativeMove(dx: Int, dy: Int) -> Data? {
+        let clampedX = Int16(min(Int(Int16.max), max(Int(Int16.min), dx)))
+        let clampedY = Int16(min(Int(Int16.max), max(Int(Int16.min), dy)))
+        guard clampedX != 0 || clampedY != 0 else { return nil }
+        let ux = UInt16(bitPattern: clampedX)
+        let uy = UInt16(bitPattern: clampedY)
+        return Data([
+            binaryPointerRelativeKind,
+            UInt8(ux & 0xff), UInt8(ux >> 8),
+            UInt8(uy & 0xff), UInt8(uy >> 8),
+        ])
+    }
+
+    /// Encodes wire v3 kind `3` pointer button down/up. Setting `relative: true`
+    /// sets flag bit `0x40` so the host clicks without warping the cursor.
+    static func encodeButton(down: Bool, button: Int, x: Double = 0, y: Double = 0,
+                             relative: Bool = false) -> Data? {
+        guard (0...2).contains(button) else { return nil }
+        let flags = UInt8(down ? 0 : 0x80) | (relative ? relativeButtonFlag : 0) | UInt8(button)
+        let xu = relative ? 0 : UInt16((min(1, max(0, x)) * 65535).rounded())
+        let yu = relative ? 0 : UInt16((min(1, max(0, y)) * 65535).rounded())
+        return Data([
+            binaryPointerButtonKind,
+            flags,
+            UInt8(xu & 0xff), UInt8(xu >> 8),
+            UInt8(yu & 0xff), UInt8(yu >> 8),
+        ])
+    }
+
+    /// Kind `4` keeps the legacy position and compact f64 layout. An optional
+    /// trailing flags byte selects scrolling at the current cursor position.
+    static func encodeWheel(x: Double, y: Double, deltaX: Double, deltaY: Double,
+                            relative: Bool = false) -> Data {
+        let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
+        let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
+        let xBytes = compactF64Bytes(deltaX)
+        let yBytes = compactF64Bytes(deltaY)
+        var data = Data([
+            4,
+            UInt8(xu & 0xff), UInt8(xu >> 8),
+            UInt8(yu & 0xff), UInt8(yu >> 8),
+            UInt8(xBytes.count | (yBytes.count << 4)),
+        ])
+        data.append(contentsOf: xBytes)
+        data.append(contentsOf: yBytes)
+        if relative { data.append(relativeButtonFlag) }
+        return data
+    }
+
+    private static func compactF64Bytes(_ value: Double) -> [UInt8] {
+        var bytes = stride(from: 56, through: 0, by: -8).map {
+            UInt8((value.bitPattern >> UInt64($0)) & 0xff)
+        }
+        while bytes.last == 0 { bytes.removeLast() }
+        return bytes
     }
 }

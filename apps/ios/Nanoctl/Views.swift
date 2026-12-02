@@ -448,6 +448,18 @@ struct SessionView: View {
                     }
                     .glassID("touch", in: glass)
 
+                    ChromeButton(model.mouseMode == .game ? "Game mouse" : "Desktop mouse",
+                                 systemImage: model.mouseMode == .game ? "scope" : "cursorarrow",
+                                 active: model.mouseMode == .game) {
+                        let next: MouseMode = model.mouseMode == .game ? .desktop : .game
+                        desktop.setMouseMode(next)
+                        desktop.show(desktop.model.mouseMode == .game
+                                     ? "Game mouse: relative pointer locked"
+                                     : "Desktop mouse: absolute pointer")
+                        poke()
+                    }
+                    .glassID("mouse", in: glass)
+
                     ChromeButton(model.keyboardVisible ? "Hide keyboard" : "Keyboard",
                                  systemImage: model.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
                                  active: model.keyboardVisible) {
@@ -458,6 +470,7 @@ struct SessionView: View {
                     .glassID("keyboard", in: glass)
 
                     ChromeButton("Controllers", systemImage: "gamecontroller.fill") {
+                        desktop.releasePointerLock()
                         showControllers = true
                         poke()
                     }
@@ -468,7 +481,10 @@ struct SessionView: View {
 
                     Menu {
                         menu(model)
-                            .onAppear { collapseTask?.cancel() }
+                            .onAppear {
+                                desktop.releasePointerLock()
+                                collapseTask?.cancel()
+                            }
                             .onDisappear {
                                 desktop.restoreInputFocus()
                                 poke()
@@ -482,6 +498,9 @@ struct SessionView: View {
                     .glass(in: Circle())
                     .glassID("more", in: glass)
                     .accessibilityLabel("More")
+                    .simultaneousGesture(TapGesture().onEnded {
+                        desktop.releasePointerLock()
+                    })
                 }
 
                 ChromeButton(expanded ? "Hide controls" : "Show controls",
@@ -499,6 +518,11 @@ struct SessionView: View {
     @ViewBuilder
     private func menu(_ model: ViewerModel) -> some View {
         Menu {
+            Picker("Mouse", selection: Binding(get: { model.mouseMode }, set: { desktop.setMouseMode($0) })) {
+                Label("Desktop (absolute)", systemImage: "cursorarrow").tag(MouseMode.desktop)
+                Label("Game (relative lock)", systemImage: "scope").tag(MouseMode.game)
+            }
+            .pickerStyle(.menu)
             Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
                 Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
                 Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)

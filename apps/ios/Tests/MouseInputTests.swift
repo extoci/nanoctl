@@ -108,5 +108,96 @@ final class MouseInputTests: XCTestCase {
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: 8), -100)
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: -8), 100)
         XCTAssertEqual(MouseInput.discreteScrollPixels(delta: 0), 0)
+        let (gx, gy) = MouseInput.gcScrollPixels(deltaX: 0.5, deltaY: 1.0)
+        XCTAssertEqual(gx, 50)
+        XCTAssertEqual(gy, -100)
+    }
+
+    func testRelativeMouseAccumulatorInvertsYAndRetainsFractionalMotion() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertNil(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4))
+        XCTAssertEqual(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4), nil)
+        XCTAssertEqual(acc.add(rawDeltaX: 0.4, rawDeltaY: 0.4), RelativeMouseDelta(dx: 1, dy: -1))
+        XCTAssertEqual(acc.add(rawDeltaX: -2.0, rawDeltaY: -3.0, sensitivity: 1.5), RelativeMouseDelta(dx: -2, dy: 4))
+        XCTAssertNil(acc.add(rawDeltaX: .nan, rawDeltaY: 1.0))
+        acc.reset()
+        XCTAssertEqual(acc.remainderX, 0)
+        XCTAssertEqual(acc.remainderY, 0)
+    }
+
+    func testRelativePointerWireEncodingMatchesHostProtocol() {
+        XCTAssertNil(MouseInput.encodeRelativeMove(dx: 0, dy: 0))
+        XCTAssertEqual(
+            MouseInput.encodeRelativeMove(dx: -12, dy: 300),
+            Data([14, 0xf4, 0xff, 0x2c, 0x01])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeButton(down: true, button: 0, relative: true),
+            Data([3, 0x40, 0, 0, 0, 0])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeButton(down: false, button: 2, relative: true),
+            Data([3, 0xc2, 0, 0, 0, 0])
+        )
+        XCTAssertNil(MouseInput.encodeButton(down: true, button: 3, relative: true))
+    }
+
+    func testWheelEncodingKeepsLegacyBytesAndFlagsScrollingAtCurrentPosition() {
+        let legacy = Data([4, 0, 0, 0xff, 0xff, 0x22, 0xc0, 0x29, 0x40, 0x5e])
+        XCTAssertEqual(MouseInput.encodeWheel(x: 0, y: 1, deltaX: -12.5, deltaY: 120), legacy)
+        XCTAssertEqual(
+            MouseInput.encodeWheel(x: 0, y: 1, deltaX: -12.5, deltaY: 120, relative: true),
+            legacy + Data([0x40])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeWheel(x: 0, y: 0, deltaX: 0, deltaY: 0, relative: true),
+            Data([4, 0, 0, 0, 0, 0, 0x40])
+        )
+    }
+
+    func testRelativeAccumulatorBoundsExtremeFiniteValuesAndRecovers() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertEqual(
+            acc.add(rawDeltaX: .greatestFiniteMagnitude, rawDeltaY: .greatestFiniteMagnitude),
+            RelativeMouseDelta(dx: Int(Int16.max), dy: Int(Int16.min))
+        )
+        XCTAssertNil(acc.add(rawDeltaX: 0, rawDeltaY: 0))
+        XCTAssertEqual(acc.add(rawDeltaX: 1, rawDeltaY: 1), RelativeMouseDelta(dx: 1, dy: -1))
+        XCTAssertEqual(
+            acc.add(rawDeltaX: -.greatestFiniteMagnitude, rawDeltaY: -.greatestFiniteMagnitude),
+            RelativeMouseDelta(dx: Int(Int16.min), dy: Int(Int16.max))
+        )
+        XCTAssertNil(acc.add(rawDeltaX: .greatestFiniteMagnitude, rawDeltaY: 1, sensitivity: 2))
+        XCTAssertEqual(acc.remainderX, 0)
+        XCTAssertEqual(acc.remainderY, 0)
+        XCTAssertEqual(acc.add(rawDeltaX: 1, rawDeltaY: 1), RelativeMouseDelta(dx: 1, dy: -1))
+    }
+
+    func testRelativeAccumulatorRejectsNonFiniteValuesWithoutChangingRemainders() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertNil(acc.add(rawDeltaX: 0.25, rawDeltaY: 0.5))
+        for invalid in [Double.nan, .infinity, -.infinity] {
+            XCTAssertNil(acc.add(rawDeltaX: invalid, rawDeltaY: 1))
+            XCTAssertNil(acc.add(rawDeltaX: 1, rawDeltaY: invalid))
+            XCTAssertNil(acc.add(rawDeltaX: 1, rawDeltaY: 1, sensitivity: invalid))
+            XCTAssertEqual(acc.remainderX, 0.25)
+            XCTAssertEqual(acc.remainderY, -0.5)
+        }
+    }
+
+    @MainActor
+    func testTouchSurfaceIgnoresIndirectPointerWhilePointerLocked() {
+        let surface = TouchSurface()
+        surface.mouseGeometry = { CGRect(x: 0, y: 0, width: 200, height: 100) }
+        var events: [PointerEvent] = []
+        surface.sendMouse = { events.append($0) }
+        surface.pointerLocked = true
+
+        XCTAssertNil(surface.pointerInteraction(
+            UIPointerInteraction(delegate: surface),
+            regionFor: UIPointerRegionRequest(),
+            defaultRegion: UIPointerRegion(rect: .zero)
+        ))
+        XCTAssertTrue(events.isEmpty)
     }
 }
