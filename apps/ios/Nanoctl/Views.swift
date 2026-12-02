@@ -349,8 +349,8 @@ enum SessionOverlayMode: Equatable {
 /// The desktop fills the whole screen; controls live in one glass button
 /// that expands on tap and gets out of the way otherwise.
 struct SessionView: View {
-    static func overlayMode(stage: ConnectStage, external: Bool) -> SessionOverlayMode {
-        if stage != .live { return .connecting }
+    static func overlayMode(progress: ConnectProgress, external: Bool) -> SessionOverlayMode {
+        if progress.stage != .live || progress.failure != nil { return .connecting }
         if external { return .externalDisplay }
         return .live
     }
@@ -369,7 +369,7 @@ struct SessionView: View {
             StageView(stage: desktop.stage)
                 .ignoresSafeArea()
 
-            switch Self.overlayMode(stage: model.connectProgress.stage, external: model.external) {
+            switch Self.overlayMode(progress: model.connectProgress, external: model.external) {
             case .connecting:
                 VStack(spacing: 18) {
                     VStack(alignment: .leading, spacing: 4) {
