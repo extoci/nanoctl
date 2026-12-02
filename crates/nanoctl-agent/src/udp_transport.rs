@@ -407,15 +407,24 @@ impl UdpVideoSink {
         pacing.finish_frame(Instant::now());
     }
 
-    async fn pace_video(&self, bytes: usize) {
+    async fn pace_video(&self, bytes: usize, is_repair: bool) {
         loop {
-            let delay = {
+            let (delay, rate_bps) = {
                 let mut pacing = self.pacing.lock().unwrap();
-                pacing.delay_for(bytes, Instant::now())
+                (
+                    pacing.delay_for(bytes, Instant::now()),
+                    pacing.rate() as u64,
+                )
             };
             if delay.is_zero() {
                 return;
             }
+            crate::flight_recorder::record_udp_pacing(crate::flight_recorder::UdpPacingMeta {
+                bytes: bytes as u32,
+                delay_us: delay.as_micros().min(u64::MAX as u128) as u64,
+                rate_bps,
+                is_repair,
+            });
             tokio::time::sleep(delay).await;
         }
     }
@@ -426,8 +435,18 @@ impl UdpVideoSink {
         };
         let flags = u8::from(is_keyframe);
         let datagram = encode_packet(PacketKind::Video, flags, self.token, video_msg);
-        self.pace_video(datagram.len()).await;
-        self.socket.send_to(&datagram, peer).await?;
+        self.pace_video(datagram.len(), false).await;
+        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+            crate::flight_recorder::record_udp_socket_error(
+                crate::flight_recorder::UdpSocketErrorMeta {
+                    op: "send_video",
+                    kind: io_error_kind_label(error.kind()),
+                    raw_os_error: error.raw_os_error(),
+                    bytes: datagram.len() as u32,
+                },
+            );
+            return Err(error);
+        }
         self.repair
             .lock()
             .unwrap()
@@ -439,12 +458,34 @@ impl UdpVideoSink {
         let Some(peer) = *self.peer_addr.read().await else {
             return;
         };
+        let sequence = request
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0);
+        let parts_requested = request.len().saturating_sub(4) / 2;
         let now = Instant::now();
         if now.duration_since(arrival) >= KEYFRAME_REPAIR_BUDGET {
+            crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
+                kind: "expired",
+                frame_seq: sequence,
+                part: 0,
+                parts_requested: parts_requested as u16,
+                parts_sent: 0,
+                bytes: 0,
+            });
             return;
         }
         let messages = self.repair.lock().unwrap().requested(request, arrival, now);
         let Some((_, first)) = messages.first() else {
+            crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
+                kind: "miss",
+                frame_seq: sequence,
+                part: 0,
+                parts_requested: parts_requested as u16,
+                parts_sent: 0,
+                bytes: 0,
+            });
             return;
         };
         let is_keyframe = first[4] & 1 != 0;
@@ -458,28 +499,57 @@ impl UdpVideoSink {
                 .unwrap()
                 .start_repair(bytes, is_keyframe, arrival, now)
         else {
+            crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
+                kind: "expired",
+                frame_seq: sequence,
+                part: 0,
+                parts_requested: parts_requested as u16,
+                parts_sent: 0,
+                bytes: 0,
+            });
             return;
         };
-        let sequence = u32::from_le_bytes(request[..4].try_into().unwrap());
+        let mut parts_sent = 0_u16;
+        let mut bytes_sent = 0_u32;
         let _ = tokio::time::timeout_at(deadline.into(), async {
             for (part, message) in messages {
                 let flags = u8::from(message[4] & 1 != 0);
                 let packet = encode_packet(PacketKind::Video, flags, self.token, &message);
-                self.pace_video(packet.len()).await;
+                self.pace_video(packet.len(), true).await;
                 if Instant::now() >= deadline {
                     break;
                 }
-                self.socket.send_to(&packet, peer).await?;
+                if let Err(error) = self.socket.send_to(&packet, peer).await {
+                    crate::flight_recorder::record_udp_socket_error(
+                        crate::flight_recorder::UdpSocketErrorMeta {
+                            op: "resend_video",
+                            kind: io_error_kind_label(error.kind()),
+                            raw_os_error: error.raw_os_error(),
+                            bytes: packet.len() as u32,
+                        },
+                    );
+                    return Err(error);
+                }
                 self.repair
                     .lock()
                     .unwrap()
                     .mark_repair_sent(sequence, part, Instant::now());
                 self.repair_bytes
                     .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                parts_sent = parts_sent.saturating_add(1);
+                bytes_sent = bytes_sent.saturating_add(packet.len() as u32);
             }
             Ok::<_, std::io::Error>(())
         })
         .await;
+        crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
+            kind: "sent",
+            frame_seq: sequence,
+            part: 0,
+            parts_requested: parts_requested as u16,
+            parts_sent,
+            bytes: bytes_sent,
+        });
         self.pacing
             .lock()
             .unwrap()
@@ -496,7 +566,17 @@ impl UdpVideoSink {
         };
         let payload = encode_audio_payload(seq, timestamp, opus);
         let datagram = encode_packet(PacketKind::Audio, 0, self.token, &payload);
-        self.socket.send_to(&datagram, peer).await?;
+        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+            crate::flight_recorder::record_udp_socket_error(
+                crate::flight_recorder::UdpSocketErrorMeta {
+                    op: "send_audio",
+                    kind: io_error_kind_label(error.kind()),
+                    raw_os_error: error.raw_os_error(),
+                    bytes: datagram.len() as u32,
+                },
+            );
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -510,17 +590,60 @@ impl UdpVideoSink {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
-        let feedback = encode_feedback(feedback).map_err(std::io::Error::other)?;
+        let encoded_feedback = encode_feedback(feedback).map_err(std::io::Error::other)?;
         let sequence = {
             let mut sequences = self.gamepad_feedback_sequences.lock().unwrap();
             sequences[lane] = sequences[lane].wrapping_add(1);
             sequences[lane]
         };
-        let mut payload = Vec::with_capacity(UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + feedback.len());
+        let mut payload =
+            Vec::with_capacity(UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + encoded_feedback.len());
         payload.extend_from_slice(&sequence.to_le_bytes());
-        payload.extend_from_slice(&feedback);
+        payload.extend_from_slice(&encoded_feedback);
         let datagram = encode_packet(PacketKind::GamepadFeedback, 0, self.token, &payload);
-        self.socket.send_to(&datagram, peer).await?;
+        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+            crate::flight_recorder::record_udp_socket_error(
+                crate::flight_recorder::UdpSocketErrorMeta {
+                    op: "send_gamepad_feedback",
+                    kind: io_error_kind_label(error.kind()),
+                    raw_os_error: error.raw_os_error(),
+                    bytes: datagram.len() as u32,
+                },
+            );
+            return Err(error);
+        }
+        if crate::flight_recorder::enabled() {
+            let (slot, lane_name, left_motor, right_motor) = match feedback {
+                FeedbackMessage::Rumble {
+                    slot,
+                    low_frequency,
+                    high_frequency,
+                    ..
+                } => (
+                    *slot,
+                    "rumble",
+                    (*low_frequency >> 8) as u8,
+                    (*high_frequency >> 8) as u8,
+                ),
+                FeedbackMessage::TriggerRumble { slot, left, right } => (
+                    *slot,
+                    "trigger_rumble",
+                    (*left >> 8) as u8,
+                    (*right >> 8) as u8,
+                ),
+                _ => (0, "other", 0, 0),
+            };
+            crate::flight_recorder::record_gamepad_feedback(
+                crate::flight_recorder::GamepadFeedbackMeta {
+                    slot,
+                    seq: sequence,
+                    lane: lane_name,
+                    dropped_stale: false,
+                    left_motor,
+                    right_motor,
+                },
+            );
+        }
         Ok(true)
     }
 }
@@ -534,33 +657,63 @@ const UDP_RECV_BUF_TIERS: [usize; 2] = [512 * 1024, 256 * 1024];
 #[cfg(unix)]
 const UDP_DSCP_CS4_TOS: u32 = 0x80;
 
+fn io_error_kind_label(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::WouldBlock => "would_block",
+        std::io::ErrorKind::Interrupted => "interrupted",
+        std::io::ErrorKind::ConnectionReset => "connection_reset",
+        std::io::ErrorKind::ConnectionRefused => "connection_refused",
+        std::io::ErrorKind::TimedOut => "timed_out",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::OutOfMemory => "out_of_memory",
+        _ => "other",
+    }
+}
+
 fn tune_udp_socket(socket: &socket2::Socket, bind_ip: IpAddr) {
+    let mut send_buf_set = None;
     for size in UDP_SEND_BUF_TIERS {
         if socket.set_send_buffer_size(size).is_ok() {
+            send_buf_set = Some(size);
             break;
         }
     }
+    let mut recv_buf_set = None;
     for size in UDP_RECV_BUF_TIERS {
         if socket.set_recv_buffer_size(size).is_ok() {
+            recv_buf_set = Some(size);
             break;
         }
     }
-    set_udp_traffic_class(socket, bind_ip);
+    let dscp_ok = set_udp_traffic_class(socket, bind_ip);
+    crate::flight_recorder::record_json(
+        "udp",
+        "udp.socket_tuned",
+        serde_json::json!({
+            "send_buf_requested": send_buf_set,
+            "send_buf_actual": socket.send_buffer_size().ok(),
+            "recv_buf_requested": recv_buf_set,
+            "recv_buf_actual": socket.recv_buffer_size().ok(),
+            "dscp_ok": dscp_ok,
+            "ipv4": bind_ip.is_ipv4(),
+        }),
+    );
 }
 
 #[cfg(unix)]
-fn set_udp_traffic_class(socket: &socket2::Socket, bind_ip: IpAddr) {
+fn set_udp_traffic_class(socket: &socket2::Socket, bind_ip: IpAddr) -> bool {
     if bind_ip.is_ipv4() {
-        let _ = socket.set_tos_v4(UDP_DSCP_CS4_TOS);
+        socket.set_tos_v4(UDP_DSCP_CS4_TOS).is_ok()
     } else {
-        let _ = socket.set_tclass_v6(UDP_DSCP_CS4_TOS);
+        socket.set_tclass_v6(UDP_DSCP_CS4_TOS).is_ok()
     }
 }
 
 #[cfg(not(unix))]
-fn set_udp_traffic_class(_socket: &socket2::Socket, _bind_ip: IpAddr) {
+fn set_udp_traffic_class(_socket: &socket2::Socket, _bind_ip: IpAddr) -> bool {
     // Windows ignores IP_TOS/IPV6_TCLASS unless a qWave QoS policy applies.
     // Leave packets unmarked there rather than claiming unsupported DSCP behavior.
+    false
 }
 
 /// Bind a UDP socket on the Tailscale IPv4 address (or loopback in dev mode).
@@ -900,6 +1053,14 @@ impl UdpHostSession {
                         res = socket.recv_from(&mut buf) => match res {
                             Ok(pair) => pair,
                             Err(error) => {
+                                crate::flight_recorder::record_udp_socket_error(
+                                    crate::flight_recorder::UdpSocketErrorMeta {
+                                        op: "recv_from",
+                                        kind: io_error_kind_label(error.kind()),
+                                        raw_os_error: error.raw_os_error(),
+                                        bytes: 0,
+                                    },
+                                );
                                 tracing::debug!(%error, "UDP recv error");
                                 continue;
                             }
@@ -921,14 +1082,21 @@ impl UdpHostSession {
                     {
                         let mut guard = peer_addr.write().await;
                         if *guard != Some(from) {
-                            tracing::info!(
-                                peer_class = if from.ip().is_loopback() {
-                                    "loopback"
-                                } else {
-                                    "tailnet"
-                                },
-                                "UDP peer endpoint locked"
+                            let peer_class = if from.ip().is_loopback() {
+                                "loopback"
+                            } else {
+                                "tailnet"
+                            };
+                            crate::flight_recorder::record_json(
+                                "udp",
+                                "udp.peer_changed",
+                                serde_json::json!({
+                                    "peer_class": peer_class,
+                                    "port": from.port(),
+                                    "initial": guard.is_none(),
+                                }),
                             );
+                            tracing::info!(peer_class, "UDP peer endpoint locked");
                             *guard = Some(from);
                         }
                     }
@@ -953,6 +1121,11 @@ impl UdpHostSession {
                             let _ = socket.send_to(&pong, from).await;
                         }
                         PacketKind::KeyframeReq => {
+                            crate::flight_recorder::record_json(
+                                "udp",
+                                "udp.keyframe_req",
+                                serde_json::json!({}),
+                            );
                             #[cfg(feature = "media")]
                             {
                                 video_stream.needs_keyframe.store(true, Ordering::Release);
@@ -961,8 +1134,25 @@ impl UdpHostSession {
                         }
                         PacketKind::VideoRepair => {
                             if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
-                                let _ =
-                                    repair_requests.try_send((Instant::now(), payload.to_vec()));
+                                let seq = payload
+                                    .get(..4)
+                                    .and_then(|b| b.try_into().ok())
+                                    .map(u32::from_le_bytes)
+                                    .unwrap_or(0);
+                                let parts = payload.len().saturating_sub(4) / 2;
+                                let dropped = repair_requests
+                                    .try_send((Instant::now(), payload.to_vec()))
+                                    .is_err();
+                                crate::flight_recorder::record_udp_repair(
+                                    crate::flight_recorder::UdpRepairMeta {
+                                        kind: if dropped { "queue_full" } else { "nack_rx" },
+                                        frame_seq: seq,
+                                        part: 0,
+                                        parts_requested: parts as u16,
+                                        parts_sent: 0,
+                                        bytes: payload.len() as u32,
+                                    },
+                                );
                             }
                         }
                         PacketKind::LinkStats | PacketKind::RttReport => {
@@ -977,6 +1167,14 @@ impl UdpHostSession {
                                 parse_link_stats(payload)
                             };
                             if let Some((received, lost, rtt_ms)) = report {
+                                crate::flight_recorder::record_udp_link_stats(
+                                    crate::flight_recorder::UdpLinkStatsMeta {
+                                        received,
+                                        lost,
+                                        rtt_ms,
+                                        repair_bytes: udp_sink.repair_bytes.load(Ordering::Relaxed),
+                                    },
+                                );
                                 let total = received.saturating_add(lost);
                                 let fraction_lost = if total > 0 {
                                     f64::from(lost) / f64::from(total)

@@ -238,6 +238,9 @@ pub fn dangerous_log_paths() -> Vec<PathBuf> {
 /// counters, sizes, states and correlation identifiers — never pixels,
 /// compressed bitstream contents, clipboard text, key contents or credentials.
 pub fn event(event: &str, fields: serde_json::Value) {
+    if crate::flight_recorder::enabled() {
+        crate::flight_recorder::record_dynamic_json("diagnostics", event, fields.clone());
+    }
     if !dangerously_enabled() {
         return;
     }
@@ -554,6 +557,26 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
             out,
             "\nZip these `.ndjson` files (including numbered rotations) for offline performance analysis.\n"
         );
+    }
+
+    if crate::flight_recorder::enabled() {
+        let _ = writeln!(out, "\n## Flight recorder\n");
+        if let Some(path) = crate::flight_recorder::active_path() {
+            let _ = writeln!(out, "- active log: `{}`", path.display());
+        }
+        let _ = writeln!(
+            out,
+            "- dropped records: {}",
+            crate::flight_recorder::dropped_count()
+        );
+        let _ = writeln!(
+            out,
+            "- writer errors: {}",
+            crate::flight_recorder::writer_error_count()
+        );
+        if let Some(error) = crate::flight_recorder::last_writer_error() {
+            let _ = writeln!(out, "- last writer error: {error}");
+        }
     }
 
     let _ = writeln!(out, "\n## Configuration\n");

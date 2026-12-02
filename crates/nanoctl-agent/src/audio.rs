@@ -553,26 +553,79 @@ fn encode_audio(
                 continue;
             }
             if !*encode_enabled.borrow() {
+                crate::flight_recorder::record_audio_packet(
+                    crate::flight_recorder::AudioPacketMeta {
+                        seq: sequence,
+                        timestamp,
+                        encode_us: 0,
+                        encoded_bytes: 0,
+                        bitrate_kbps: encoder_kbps,
+                        queue_depth: ENCODED_QUEUE_CAPACITY.saturating_sub(encoded.capacity())
+                            as u32,
+                        dropped: true,
+                        drop_reason: Some("muted"),
+                    },
+                );
                 continue;
             }
             if let Some(sample) = *video_network.borrow() {
                 let target = adaptive.observe(sample);
                 if target != encoder_kbps {
                     match encoder.set_bitrate(opus::Bitrate::Bits(target as i32 * 1_000)) {
-                        Ok(()) => encoder_kbps = target,
+                        Ok(()) => {
+                            encoder_kbps = target;
+                            crate::flight_recorder::record_json(
+                                "audio",
+                                "audio.reconfig",
+                                serde_json::json!({ "bitrate_kbps": target }),
+                            );
+                        }
                         Err(error) => tracing::warn!(%error, target, "Opus bitrate update failed"),
                     }
                 }
             }
+            let encode_started = Instant::now();
             match encoder.encode(&frame, &mut output) {
                 Ok(size) => {
-                    let _ = encoded.try_send(EncodedAudio {
-                        sequence,
-                        timestamp,
-                        data: output[..size].to_vec(),
-                    });
+                    let encode_us =
+                        encode_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                    let queue_depth =
+                        ENCODED_QUEUE_CAPACITY.saturating_sub(encoded.capacity()) as u32;
+                    let dropped = encoded
+                        .try_send(EncodedAudio {
+                            sequence,
+                            timestamp,
+                            data: output[..size].to_vec(),
+                        })
+                        .is_err();
+                    crate::flight_recorder::record_audio_packet(
+                        crate::flight_recorder::AudioPacketMeta {
+                            seq: sequence,
+                            timestamp,
+                            encode_us,
+                            encoded_bytes: size as u32,
+                            bitrate_kbps: encoder_kbps,
+                            queue_depth,
+                            dropped,
+                            drop_reason: dropped.then_some("queue_full"),
+                        },
+                    );
                 }
                 Err(error) => {
+                    crate::flight_recorder::record_audio_packet(
+                        crate::flight_recorder::AudioPacketMeta {
+                            seq: sequence,
+                            timestamp,
+                            encode_us: encode_started.elapsed().as_micros().min(u32::MAX as u128)
+                                as u32,
+                            encoded_bytes: 0,
+                            bitrate_kbps: encoder_kbps,
+                            queue_depth: ENCODED_QUEUE_CAPACITY.saturating_sub(encoded.capacity())
+                                as u32,
+                            dropped: true,
+                            drop_reason: Some("encode_error"),
+                        },
+                    );
                     tracing::warn!(%error, "Opus encode failed");
                     break;
                 }

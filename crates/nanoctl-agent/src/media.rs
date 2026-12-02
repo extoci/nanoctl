@@ -2595,11 +2595,33 @@ impl EncoderBackend {
         };
         let active = self.active.as_mut().context("no active video encoder")?;
         self.settings.bitrate_kbps = target_kbps;
+        if crate::flight_recorder::enabled() {
+            crate::flight_recorder::record_json(
+                "video",
+                "video.reconfig",
+                serde_json::json!({
+                    "kind": "bitrate",
+                    "target_kbps": target_kbps,
+                    "ceiling_kbps": ceiling_kbps,
+                    "network_constrained": self.network_constrained,
+                }),
+            );
+        }
         if let Err(error) = active.encoder.set_bitrate(target_kbps) {
             let Some(hardware) = active.hardware else {
                 return Err(error);
             };
             tracing::warn!(backend = hardware.name, %error, "hardware bitrate change failed; switching encoder backend");
+            if crate::flight_recorder::enabled() {
+                crate::flight_recorder::record_json(
+                    "video",
+                    "video.reconfig",
+                    serde_json::json!({
+                        "kind": "encoder_fallback",
+                        "failed_backend": hardware.name,
+                    }),
+                );
+            }
             self.activate_next(Some(error.context(hardware.name)))?;
         }
         Ok(true)
@@ -3516,12 +3538,19 @@ pub struct EncodedFrame {
     pub height: u32,
 }
 
+struct QueuedEncodedFrame {
+    frame: EncodedFrame,
+    // Encode identity travels with the frame even when transport drops earlier frames.
+    frame_id: Option<u32>,
+}
+
 /// A bounded handoff that always retains the newest encoded frame. A full FIFO is the wrong
 /// shape for remote desktop video: keeping an obsolete frame adds latency and can discard the
 /// IDR requested for recovery.
 struct EncodedFrameSlot {
     codec: VideoCodec,
-    frame: Mutex<Option<EncodedFrame>>,
+    frame: Mutex<Option<QueuedEncodedFrame>>,
+    occupied: AtomicBool,
     ready: tokio::sync::Notify,
     closed: AtomicBool,
     dropped: AtomicU16,
@@ -3537,6 +3566,7 @@ impl EncodedFrameSlot {
         Self {
             codec,
             frame: Mutex::new(None),
+            occupied: AtomicBool::new(false),
             ready: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             dropped: AtomicU16::new(0),
@@ -3544,10 +3574,14 @@ impl EncodedFrameSlot {
     }
 
     fn is_occupied(&self) -> bool {
-        self.frame.lock().is_ok_and(|slot| slot.is_some())
+        self.occupied.load(Ordering::Acquire)
     }
 
     fn replace(&self, frame: EncodedFrame) -> bool {
+        self.replace_with_id(frame, None)
+    }
+
+    fn replace_with_id(&self, frame: EncodedFrame, frame_id: Option<u32>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -3561,17 +3595,19 @@ impl EncodedFrameSlot {
         // backpressured while Chromium requests an IDR; dropping that IDR would leave the peer
         // waiting for the next periodic keyframe and turn a transient loss into visible outage.
         let incoming_is_keyframe = is_keyframe(self.codec, &frame.bytes);
-        if slot
-            .as_ref()
-            .is_some_and(|current| is_keyframe(self.codec, &current.bytes) && !incoming_is_keyframe)
-        {
+        if slot.as_ref().is_some_and(|current| {
+            is_keyframe(self.codec, &current.frame.bytes) && !incoming_is_keyframe
+        }) {
             self.record_drop();
+            record_handoff_drop(&frame, frame_id, "handoff_recovery_keyframe");
             return true;
         }
-        if slot.is_some() {
+        if let Some(previous) = slot.as_ref() {
             self.record_drop();
+            record_handoff_drop(&previous.frame, previous.frame_id, "handoff_overwritten");
         }
-        *slot = Some(frame);
+        *slot = Some(QueuedEncodedFrame { frame, frame_id });
+        self.occupied.store(true, Ordering::Release);
         self.ready.notify_one();
         true
     }
@@ -3589,7 +3625,14 @@ impl EncodedFrameSlot {
             });
     }
 
+    #[cfg(test)]
     async fn take(&self) -> Option<(EncodedFrame, u16)> {
+        self.take_with_id()
+            .await
+            .map(|(queued, dropped)| (queued.frame, dropped))
+    }
+
+    async fn take_with_id(&self) -> Option<(QueuedEncodedFrame, u16)> {
         loop {
             // Register the notification before checking the condition. Notify is not a counting
             // semaphore, so creating the future afterwards has a close/notify lost-wakeup race.
@@ -3597,6 +3640,7 @@ impl EncodedFrameSlot {
             match self.frame.lock() {
                 Ok(mut slot) => {
                     if let Some(frame) = slot.take() {
+                        self.occupied.store(false, Ordering::Release);
                         let dropped = self.dropped.swap(0, Ordering::AcqRel);
                         return Some((frame, dropped));
                     }
@@ -3611,6 +3655,18 @@ impl EncodedFrameSlot {
             }
             notified.await;
         }
+    }
+}
+
+fn record_handoff_drop(frame: &EncodedFrame, frame_id: Option<u32>, reason: &'static str) {
+    if crate::flight_recorder::enabled() {
+        crate::flight_recorder::record_video_drop(crate::flight_recorder::VideoDropMeta {
+            frame_id,
+            reason,
+            queue_depth: 1,
+            width: frame.width,
+            height: frame.height,
+        });
     }
 }
 
@@ -4447,6 +4503,7 @@ fn spawn_video_inner(
                     .store(startup.fps, Ordering::Relaxed);
                 let mut viewport_bitrate_scale = 1.0;
                 let mut waiting_since = Instant::now();
+                let mut next_frame_id = 0_u32;
                 loop {
                     if producer_stopped.load(Ordering::Acquire) {
                         break;
@@ -4674,6 +4731,17 @@ fn spawn_video_inner(
                             producer_stats
                                 .skipped_unchanged
                                 .fetch_add(1, Ordering::Relaxed);
+                            if crate::flight_recorder::enabled() {
+                                crate::flight_recorder::record_video_drop(
+                                    crate::flight_recorder::VideoDropMeta {
+                                        frame_id: None,
+                                        reason: "unchanged",
+                                        queue_depth: u32::from(producer_slot.0.is_occupied()),
+                                        width: fresh.frame.width,
+                                        height: fresh.frame.height,
+                                    },
+                                );
+                            }
                         }
                         last = Some(fresh);
                     }
@@ -4691,6 +4759,17 @@ fn spawn_video_inner(
                         producer_stats
                             .backpressure_skips
                             .fetch_add(1, Ordering::Relaxed);
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id: None,
+                                    reason: "backpressure",
+                                    queue_depth: 1,
+                                    width: captured.frame.width,
+                                    height: captured.frame.height,
+                                },
+                            );
+                        }
                         continue;
                     }
                     // Forced IDRs must be rate-limited: each one costs
@@ -4717,6 +4796,17 @@ fn spawn_video_inner(
                     let action = pacer.on_frame(Instant::now(), changed, force_now);
                     if action == PaceAction::Skip {
                         producer_stats.pacer_skips.fetch_add(1, Ordering::Relaxed);
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id: None,
+                                    reason: "pacer_skip",
+                                    queue_depth: u32::from(producer_slot.0.is_occupied()),
+                                    width: captured.frame.width,
+                                    height: captured.frame.height,
+                                },
+                            );
+                        }
                         continue;
                     }
                     // Idle liveness is a five-byte sequence watermark emitted
@@ -4724,6 +4814,17 @@ fn spawn_video_inner(
                     // pays for loss detection, not new image data.
                     if keepalive {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id: None,
+                                    reason: "idle_keepalive",
+                                    queue_depth: u32::from(producer_slot.0.is_occupied()),
+                                    width: captured.frame.width,
+                                    height: captured.frame.height,
+                                },
+                            );
+                        }
                         continue;
                     }
                     let (scale_width, scale_height) =
@@ -4755,17 +4856,78 @@ fn spawn_video_inner(
                             .target_kbps
                             .store(target_kbps, Ordering::Relaxed);
                     }
-                    let (frame, _timing) = encoder.encode_captured_frame_with_damage(
+                    let frame_id = next_frame_id;
+                    next_frame_id = next_frame_id.wrapping_add(1);
+                    let recording = crate::flight_recorder::enabled();
+                    let color_before_ns = if recording {
+                        encoder.color_convert_ns()
+                    } else {
+                        0
+                    };
+                    let encode_submit_mono_us = if recording {
+                        crate::flight_recorder::mono_us()
+                    } else {
+                        0
+                    };
+                    let (frame, timing) = encoder.encode_captured_frame_with_damage(
                         captured,
                         max_width,
                         max_height,
                         damage_since_encode.as_deref(),
                     )?;
+                    let encode_complete_mono_us = if recording {
+                        crate::flight_recorder::mono_us()
+                    } else {
+                        0
+                    };
                     if frame.bytes.is_empty() {
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id: Some(frame_id),
+                                    reason: "empty_encoded",
+                                    queue_depth: u32::from(producer_slot.0.is_occupied()),
+                                    width: captured.frame.width,
+                                    height: captured.frame.height,
+                                },
+                            );
+                        }
                         continue;
                     }
-                    if is_keyframe(quality.codec, &frame.bytes) {
+                    let frame_is_idr = is_keyframe(quality.codec, &frame.bytes);
+                    if frame_is_idr {
                         last_idr_at = Instant::now();
+                    }
+                    if recording {
+                        let resize_nv12_us = encoder
+                            .color_convert_ns()
+                            .saturating_sub(color_before_ns)
+                            .saturating_div(1_000)
+                            .min(u32::MAX as u64)
+                            as u32;
+                        let capture_mono_us = encode_complete_mono_us.saturating_sub(
+                            timing.capture_to_encode.as_micros().min(u64::MAX as u128) as u64,
+                        );
+                        crate::flight_recorder::record_video_frame(
+                            crate::flight_recorder::VideoFrameMeta {
+                                frame_id,
+                                capture_mono_us,
+                                dirty: changed,
+                                resize_nv12_us,
+                                encode_submit_mono_us,
+                                encode_complete_mono_us,
+                                encode_us: timing.encode.as_micros().min(u32::MAX as u128) as u32,
+                                codec: quality.codec.id(),
+                                profile: encoder.encoder.id(),
+                                is_keyframe: frame_is_idr,
+                                encoded_bytes: frame.bytes.len() as u32,
+                                target_kbps: producer_stats.target_kbps.load(Ordering::Relaxed),
+                                target_fps: controller.decision().fps,
+                                width: frame.width,
+                                height: frame.height,
+                                queue_depth: u32::from(producer_slot.0.is_occupied()),
+                            },
+                        );
                     }
                     if let Some(damage) = damage_since_encode.as_mut() {
                         damage.clear();
@@ -4790,7 +4952,7 @@ fn spawn_video_inner(
                             );
                             producer_stats
                                 .first_change_encode_ns
-                                .store(_timing.encode.as_nanos() as u64, Ordering::Relaxed);
+                                .store(timing.encode.as_nanos() as u64, Ordering::Relaxed);
                             producer_stats
                                 .first_change_samples
                                 .fetch_add(1, Ordering::Relaxed);
@@ -4822,7 +4984,7 @@ fn spawn_video_inner(
                     if keepalive {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                     }
-                    if !producer_slot.0.replace(frame) {
+                    if !producer_slot.0.replace_with_id(frame, Some(frame_id)) {
                         break;
                     }
                 }
@@ -4869,16 +5031,45 @@ fn spawn_video_inner(
                     }
                     last_activity = Instant::now();
                 }
-                frame = encoded_slot.take() => {
-                    let Some((frame, dropped)) = frame else { break; };
+                frame = encoded_slot.take_with_id() => {
+                    let Some((queued, dropped)) = frame else { break; };
+                    let QueuedEncodedFrame { frame, frame_id } = queued;
                     if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
+                        record_handoff_drop(&frame, frame_id, "disconnected");
                         delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
                         continue;
                     }
-                    if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) { continue; }
+                    if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) {
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id,
+                                    reason: "reference_recovery",
+                                    queue_depth: dropped as u32,
+                                    width: frame.width,
+                                    height: frame.height,
+                                },
+                            );
+                        }
+                        continue;
+                    }
                     let is_idr = is_keyframe(quality.codec, &frame.bytes);
-                    if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr { continue; }
+                    if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr {
+                        if crate::flight_recorder::enabled() {
+                            crate::flight_recorder::record_video_drop(
+                                crate::flight_recorder::VideoDropMeta {
+                                    frame_id,
+                                    reason: "waiting_keyframe",
+                                    queue_depth: 0,
+                                    width: frame.width,
+                                    height: frame.height,
+                                },
+                            );
+                        }
+                        continue;
+                    }
                     let sink = &video_stream.udp_sink;
+                    let udp_seq = seq;
                     let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
@@ -4910,6 +5101,14 @@ fn spawn_video_inner(
                     sink.finish_video_frame();
                     let Some(result) = result else { break 'writer; };
                     let failed = result.is_err();
+                    if crate::flight_recorder::enabled() && let Some(frame_id) = frame_id {
+                        crate::flight_recorder::record_json_with_frame(
+                            "video", "video.transport", frame_id,
+                            serde_json::json!({"udp_seq": udp_seq, "parts": messages.len(),
+                                "bytes_sent": sent, "failed": failed,
+                                "send_us": sent_at.elapsed().as_micros().min(u64::MAX as u128) as u64}),
+                        );
+                    }
                     if let Err(error) = result {
                         tracing::warn!(%error, "UDP video send failed");
                     }
@@ -6129,20 +6328,30 @@ mod tests {
     #[tokio::test]
     async fn encoded_frame_slot_replaces_stale_frames() {
         let slot = EncodedFrameSlot::new();
-        assert!(slot.replace(EncodedFrame {
-            bytes: vec![1],
-            width: 2,
-            height: 2,
-        }));
-        assert!(slot.replace(EncodedFrame {
-            bytes: vec![2],
-            width: 2,
-            height: 2,
-        }));
+        assert!(!slot.is_occupied());
+        assert!(slot.replace_with_id(
+            EncodedFrame {
+                bytes: vec![1],
+                width: 2,
+                height: 2,
+            },
+            Some(41),
+        ));
+        assert!(slot.is_occupied());
+        assert!(slot.replace_with_id(
+            EncodedFrame {
+                bytes: vec![2],
+                width: 2,
+                height: 2,
+            },
+            Some(42),
+        ));
 
-        let (frame, dropped) = slot.take().await.expect("newest frame");
-        assert_eq!(frame.bytes, vec![2]);
+        let (queued, dropped) = slot.take_with_id().await.expect("newest frame");
+        assert_eq!(queued.frame.bytes, vec![2]);
+        assert_eq!(queued.frame_id, Some(42));
         assert_eq!(dropped, 1);
+        assert!(!slot.is_occupied());
         slot.close();
         assert!(slot.take().await.is_none());
     }
@@ -7249,7 +7458,7 @@ mod tests {
             prop_assert_eq!(current.is_some(), !operations.is_empty());
             if let Some(frame) = current {
                 prop_assert_eq!(
-                    crate::codec::is_keyframe(VideoCodec::H264, &frame.bytes),
+                    crate::codec::is_keyframe(VideoCodec::H264, &frame.frame.bytes),
                     operations.iter().any(|keyframe| *keyframe)
                 );
             }

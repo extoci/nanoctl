@@ -187,6 +187,16 @@ impl RateController {
         self.fps = Self::tier(self.rate, self.max_fps);
         self.low_fps_since = None;
         self.reported = self.decision();
+        crate::flight_recorder::record_json(
+            "adaptive",
+            "adaptive.limits_changed",
+            serde_json::json!({
+                "ceiling_kbps": self.ceiling,
+                "max_fps": self.max_fps,
+                "target_kbps": self.reported.bitrate_kbps,
+                "target_fps": self.reported.fps,
+            }),
+        );
         self.reported
     }
 
