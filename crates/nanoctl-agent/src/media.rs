@@ -7458,7 +7458,7 @@ mod tests {
             prop_assert_eq!(current.is_some(), !operations.is_empty());
             if let Some(frame) = current {
                 prop_assert_eq!(
-                    crate::codec::is_keyframe(VideoCodec::H264, &frame.bytes),
+                    crate::codec::is_keyframe(VideoCodec::H264, &frame.frame.bytes),
                     operations.iter().any(|keyframe| *keyframe)
                 );
             }
