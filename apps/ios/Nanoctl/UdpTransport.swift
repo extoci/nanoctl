@@ -106,22 +106,172 @@ struct UdpGamepadFeedbackSequenceValidator {
     }
 }
 
+enum NetworkInterfaceKind: String, Hashable {
+    case wifi
+    case cellular
+    case wiredEthernet
+    case loopback
+    case other
+
+    init(_ type: NWInterface.InterfaceType) {
+        switch type {
+        case .wifi: self = .wifi
+        case .cellular: self = .cellular
+        case .wiredEthernet: self = .wiredEthernet
+        case .loopback: self = .loopback
+        case .other: self = .other
+        @unknown default: self = .other
+        }
+    }
+}
+
+struct NetworkPathSnapshot: Equatable {
+    let isSatisfied: Bool
+    let interfaceTypes: [NetworkInterfaceKind]
+    let interfaceNames: [String]
+    let usedInterfaceTypes: [NetworkInterfaceKind]
+    let isExpensive: Bool
+    let isConstrained: Bool
+
+    init(
+        isSatisfied: Bool,
+        interfaceTypes: [NetworkInterfaceKind],
+        interfaceNames: [String],
+        usedInterfaceTypes: [NetworkInterfaceKind]? = nil,
+        isExpensive: Bool = false,
+        isConstrained: Bool = false
+    ) {
+        self.isSatisfied = isSatisfied
+        // NWPath lists interfaces in preference order. Keep the type/name
+        // association and order, including multiple interfaces of one type.
+        self.interfaceTypes = interfaceTypes
+        self.interfaceNames = interfaceNames
+        self.usedInterfaceTypes = usedInterfaceTypes ?? interfaceTypes
+        self.isExpensive = isExpensive
+        self.isConstrained = isConstrained
+    }
+
+    init(nwPath: NWPath) {
+        let interfaces = nwPath.availableInterfaces
+        self.init(
+            isSatisfied: nwPath.status == .satisfied,
+            interfaceTypes: interfaces.map { NetworkInterfaceKind($0.type) },
+            interfaceNames: interfaces.map(\.name),
+            usedInterfaceTypes: interfaces.filter { nwPath.usesInterfaceType($0.type) }
+                .map { NetworkInterfaceKind($0.type) },
+            isExpensive: nwPath.isExpensive,
+            isConstrained: nwPath.isConstrained
+        )
+    }
+
+    /// Physical / tunnel interface signature; ignores transient metadata changes
+    /// that do not require rebinding the UDP socket.
+    var routingChangedSignature: ([NetworkInterfaceKind], [String], [NetworkInterfaceKind]) {
+        (interfaceTypes, interfaceNames, usedInterfaceTypes)
+    }
+}
+
+/// Deterministic state machine for detecting Wi-Fi ↔ 5G and interface changes
+/// from `NWPathMonitor` updates without spinning during rapid OS flapping.
+struct NetworkRoamDetector {
+    enum Action: Equatable {
+        case none
+        case networkLost
+        case rebind(reason: String)
+    }
+
+    static let defaultDebounceMs: UInt64 = 250
+
+    private let debounceMs: UInt64
+    private var lastSatisfiedPath: NetworkPathSnapshot?
+    private var wasUnsatisfied = false
+    private var lastRoamAtMs: UInt64?
+    private var pendingPath: NetworkPathSnapshot?
+
+    var pendingUpdateAtMs: UInt64? {
+        guard pendingPath != nil, let lastRoamAtMs else { return nil }
+        return lastRoamAtMs + debounceMs
+    }
+
+    init(debounceMs: UInt64 = defaultDebounceMs) {
+        self.debounceMs = debounceMs
+    }
+
+    mutating func observe(_ path: NetworkPathSnapshot, nowMs: UInt64) -> Action {
+        pendingPath = nil
+        guard path.isSatisfied else {
+            wasUnsatisfied = true
+            return .networkLost
+        }
+
+        guard wasUnsatisfied || lastSatisfiedPath != nil else {
+            lastSatisfiedPath = path
+            return .none
+        }
+
+        let routeChanged = lastSatisfiedPath.map { $0.routingChangedSignature != path.routingChangedSignature } ?? true
+        guard wasUnsatisfied || routeChanged else {
+            lastSatisfiedPath = path
+            return .none
+        }
+
+        if let lastRoamAtMs, nowMs >= lastRoamAtMs, nowMs - lastRoamAtMs < debounceMs {
+            pendingPath = path
+            return .none
+        }
+        let reason = wasUnsatisfied ? "network-restored" : "interface-changed"
+        wasUnsatisfied = false
+        lastSatisfiedPath = path
+        lastRoamAtMs = nowMs
+        return .rebind(reason: reason)
+    }
+
+    /// Called by Session's timer even if NWPathMonitor sends no further update.
+    mutating func flushPending(nowMs: UInt64) -> Action {
+        guard let pendingPath, let dueAtMs = pendingUpdateAtMs, nowMs >= dueAtMs else { return .none }
+        return observe(pendingPath, nowMs: nowMs)
+    }
+}
+
+/// Fast exponential reconnect backoff: 250 ms first retry (vs 1 s previously),
+/// doubling up to 10 s (vs 30 s), and 0 ms when a network path transition
+/// indicates connectivity just changed or returned.
+enum ReconnectBackoff {
+    static let scheduleMs: [UInt64] = [250, 500, 1_000, 2_000, 4_000, 8_000, 10_000]
+
+    static func delayMilliseconds(attempt: Int, pathChanged: Bool = false) -> UInt64 {
+        if pathChanged { return 0 }
+        let index = max(0, min(attempt - 1, scheduleMs.count - 1))
+        return scheduleMs[index]
+    }
+}
+
 /// Direct UDP media and low-latency input transport over Tailscale (or loopback),
 /// replacing WebRTC ICE/DTLS/SCTP for native clients.
 final class UdpTransport {
     private let log = AppLogger(subsystem: "ai.nanoctl.viewer", category: "udp")
     private let queue = DispatchQueue(label: "nanoctl.udp.transport", qos: .userInteractive)
+    private let host: NWEndpoint.Host
+    private let port: NWEndpoint.Port
     private let token: UInt64
-    private let connection: NWConnection
+    let tokenHex: String
+    private var connection: NWConnection
+    private var connectionGeneration: UInt64 = 0
     private var helloTimer: DispatchSourceTimer?
     private var pingTimer: DispatchSourceTimer?
     private var connected = false
+    private var rebindPending = false
+    private var rebindStartedAtMs: UInt64 = 0
+    private var lastAutoRebindAtMs: UInt64 = 0
     private var stopped = false
     private var feedbackSequenceValidator = UdpGamepadFeedbackSequenceValidator()
     private var startedAtMs: UInt64 = 0
     private var lastReceivedAtMs: UInt64 = 0
     private let rttLock = NSLock()
     private var latestPong: (sentMs: UInt64, receivedMs: UInt64, rttMs: Double)?
+    private static let handshakeTimeoutMs: UInt64 = 6_000
+    private static let rebindTimeoutMs: UInt64 = 4_000
+    private static let silenceTimeoutMs: UInt64 = 8_000
     var rttMs: Double? {
         rttLock.withLock {
             guard let latestPong, Self.monotonicNowMs() - latestPong.receivedMs <= 2_000 else { return nil }
@@ -142,7 +292,16 @@ final class UdpTransport {
         return Double(delta)
     }
 
+    private static func makeParameters() -> NWParameters {
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVideo
+        return params
+    }
+
     var onConnected: (() -> Void)?
+    /// Fired on the main queue after an in-place UDP socket rebind migrates
+    /// the authenticated session token onto a new network interface.
+    var onRebound: (() -> Void)?
     var onDisconnected: ((String) -> Void)?
     var onVideo: ((Data) -> Void)?
     /// Accepted pong samples, delivered on the transport queue like video.
@@ -154,32 +313,90 @@ final class UdpTransport {
         guard (1...65535).contains(port),
               let portNum = NWEndpoint.Port(rawValue: UInt16(port)),
               let parsedToken = UInt64(tokenHex, radix: 16) else { return nil }
+        self.host = NWEndpoint.Host(host)
+        self.port = portNum
         self.token = parsedToken
-        let params = NWParameters.udp
-        params.serviceClass = .interactiveVideo
-        self.connection = NWConnection(host: NWEndpoint.Host(host), port: portNum, using: params)
+        self.tokenHex = tokenHex
+        self.connection = NWConnection(host: self.host, port: self.port, using: Self.makeParameters())
     }
 
     func start() {
         queue.async {
             guard !self.stopped else { return }
             self.startedAtMs = Self.monotonicNowMs()
-            self.connection.stateUpdateHandler = { [weak self] state in
-                guard let self, !self.stopped else { return }
-                switch state {
-                case .ready:
-                    self.log.info("UDP socket ready; sending HELLO")
-                    self.startHelloLoop()
-                    self.receiveNext()
-                case .failed(let error):
-                    self.log.error("UDP connection failed: \(error.localizedDescription)")
-                    self.handleFailure("UDP connection failed.")
-                default:
-                    break
-                }
-            }
-            self.connection.start(queue: self.queue)
+            self.connectionGeneration &+= 1
+            self.attachAndStart(self.connection, generation: self.connectionGeneration, isRebind: false)
         }
+    }
+
+    /// Rebinds the underlying UDP socket onto the active network interface
+    /// while preserving the authenticated 64-bit session token and callbacks.
+    func rebind(reason: String) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.rebindLocked(reason: reason)
+        }
+    }
+
+    private func rebindLocked(reason: String) {
+        let now = Self.monotonicNowMs()
+        self.connectionGeneration &+= 1
+        let gen = self.connectionGeneration
+        self.helloTimer?.cancel()
+        self.helloTimer = nil
+
+        let previous = self.connection
+        previous.stateUpdateHandler = nil
+        previous.betterPathUpdateHandler = nil
+        previous.viabilityUpdateHandler = nil
+        previous.cancel()
+
+        let fresh = NWConnection(host: self.host, port: self.port, using: Self.makeParameters())
+        self.connection = fresh
+        self.rebindPending = true
+        self.rebindStartedAtMs = now
+        self.log.info("UDP socket rebinding (reason=\(reason), gen=\(gen))")
+        self.attachAndStart(fresh, generation: gen, isRebind: true)
+    }
+
+    private func attachAndStart(_ conn: NWConnection, generation: UInt64, isRebind: Bool) {
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.stopped, self.connectionGeneration == generation else { return }
+            switch state {
+            case .ready:
+                self.log.info(isRebind ? "UDP rebound socket ready; migrating session token" : "UDP socket ready; sending HELLO")
+                self.startHelloLoop(for: conn, generation: generation, isRebind: isRebind)
+                self.receiveNext(for: conn, generation: generation)
+            case .failed(let error):
+                self.log.error("UDP connection failed: \(error.localizedDescription)")
+                let now = Self.monotonicNowMs()
+                if self.connected && !self.rebindPending && now - self.lastAutoRebindAtMs > 1_000 {
+                    self.lastAutoRebindAtMs = now
+                    self.rebindLocked(reason: "socket-failed")
+                } else {
+                    self.handleFailure("UDP connection failed.")
+                }
+            default:
+                break
+            }
+        }
+        conn.betterPathUpdateHandler = { [weak self] betterPathAvailable in
+            guard let self, betterPathAvailable, !self.stopped,
+                  self.connectionGeneration == generation, self.connected else { return }
+            let now = Self.monotonicNowMs()
+            guard now - self.lastAutoRebindAtMs > 500 else { return }
+            self.lastAutoRebindAtMs = now
+            self.rebindLocked(reason: "better-path")
+        }
+        conn.viabilityUpdateHandler = { [weak self] isViable in
+            guard let self, !isViable, !self.stopped,
+                  self.connectionGeneration == generation, self.connected, !self.rebindPending else { return }
+            let now = Self.monotonicNowMs()
+            guard now - self.lastAutoRebindAtMs > 500 else { return }
+            self.lastAutoRebindAtMs = now
+            self.rebindLocked(reason: "path-not-viable")
+        }
+        conn.start(queue: self.queue)
     }
 
     func stop() {
@@ -191,11 +408,14 @@ final class UdpTransport {
             self.pingTimer?.cancel()
             self.pingTimer = nil
             self.connection.stateUpdateHandler = nil
+            self.connection.betterPathUpdateHandler = nil
+            self.connection.viabilityUpdateHandler = nil
             self.connection.cancel()
             self.onVideo = nil
             self.onRttUpdate = nil
             self.onAudio = nil
             self.onConnected = nil
+            self.onRebound = nil
             self.onDisconnected = nil
             self.onGamepadFeedback = nil
         }
@@ -251,23 +471,31 @@ final class UdpTransport {
         }
     }
 
-    private func startHelloLoop() {
+    private func startHelloLoop(for conn: NWConnection, generation: UInt64, isRebind: Bool) {
         helloTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(50))
         timer.setEventHandler { [weak self] in
-            guard let self, !self.stopped else { return }
-            if self.connected {
+            guard let self, !self.stopped, self.connectionGeneration == generation else { return }
+            if !isRebind && self.connected {
                 self.helloTimer?.cancel()
                 self.helloTimer = nil
                 return
             }
-            if Self.monotonicNowMs() - self.startedAtMs > 8_000 {
-                self.handleFailure("UDP handshake timed out.")
+            if isRebind && !self.rebindPending {
+                self.helloTimer?.cancel()
+                self.helloTimer = nil
+                return
+            }
+            let now = Self.monotonicNowMs()
+            let origin = isRebind ? self.rebindStartedAtMs : self.startedAtMs
+            let budget = isRebind ? Self.rebindTimeoutMs : Self.handshakeTimeoutMs
+            if now - origin > budget {
+                self.handleFailure(isRebind ? "UDP roam timed out." : "UDP handshake timed out.")
                 return
             }
             let hello = UdpWire.encode(kind: .hello, flags: UdpWire.Cap.videoFec, token: self.token)
-            self.connection.send(content: hello, completion: .idempotent)
+            conn.send(content: hello, completion: .idempotent)
         }
         timer.resume()
         helloTimer = timer
@@ -280,7 +508,7 @@ final class UdpTransport {
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped, self.connected else { return }
             let now = Self.monotonicNowMs()
-            if now - self.lastReceivedAtMs > 8_000 {
+            if !self.rebindPending && now - self.lastReceivedAtMs > Self.silenceTimeoutMs {
                 self.handleFailure("UDP connection lost.")
                 return
             }
@@ -293,9 +521,9 @@ final class UdpTransport {
         pingTimer = timer
     }
 
-    private func receiveNext() {
-        connection.receiveMessage { [weak self] content, _, _, error in
-            guard let self, !self.stopped else { return }
+    private func receiveNext(for conn: NWConnection, generation: UInt64) {
+        conn.receiveMessage { [weak self] content, _, _, error in
+            guard let self, !self.stopped, self.connectionGeneration == generation else { return }
             if let data = content, !data.isEmpty {
                 self.handleDatagram(data)
             }
@@ -305,7 +533,7 @@ final class UdpTransport {
                     return
                 }
             }
-            self.receiveNext()
+            self.receiveNext(for: conn, generation: generation)
         }
     }
 
@@ -313,6 +541,26 @@ final class UdpTransport {
         guard let (header, payload) = UdpWire.decode(data), header.token == token else { return }
         let arrivedAtMs = Self.monotonicNowMs()
         lastReceivedAtMs = arrivedAtMs
+
+        if rebindPending {
+            rebindPending = false
+            helloTimer?.cancel()
+            helloTimer = nil
+            if !connected {
+                connected = true
+                startPingLoop()
+                let cb = onConnected
+                DispatchQueue.main.async { cb?() }
+            } else {
+                // Request an immediate keyframe so video recovers on the next frame after roaming.
+                let kf = UdpWire.encode(kind: .keyframeReq, token: token)
+                connection.send(content: kf, completion: .idempotent)
+                if pingTimer == nil { startPingLoop() }
+                log.info("UDP session migrated onto rebound socket")
+                let cb = onRebound
+                DispatchQueue.main.async { cb?() }
+            }
+        }
 
         switch header.kind {
         case .helloAck:
@@ -365,6 +613,9 @@ final class UdpTransport {
         helloTimer = nil
         pingTimer?.cancel()
         pingTimer = nil
+        connection.stateUpdateHandler = nil
+        connection.betterPathUpdateHandler = nil
+        connection.viabilityUpdateHandler = nil
         connection.cancel()
         let cb = onDisconnected
         DispatchQueue.main.async { cb?(reason) }

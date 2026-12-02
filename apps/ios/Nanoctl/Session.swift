@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import Network
 import OSLog
 import UIKit
 import VideoToolbox
@@ -88,6 +89,11 @@ final class Session {
     private var timeout: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var pathMonitorGeneration = UUID()
+    private var pathDebounceTask: Task<Void, Never>?
+    private let pathMonitorQueue = DispatchQueue(label: "nanoctl.session.pathmonitor", qos: .utility)
+    private var roamDetector = NetworkRoamDetector()
     private(set) var endpoint: HostEndpoint?
     /// The user wants a session (connecting, live or retrying).
     private(set) var wantsConnection = false
@@ -147,6 +153,7 @@ final class Session {
     var onClipboard: ((String) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
     var onControlClosed: (() -> Void)?
+    var onInputReset: (() -> Void)?
 
     var host: HostInfo? { connection?.host }
     var hasVideo: Bool { connection?.udpConnected == true }
@@ -195,6 +202,7 @@ final class Session {
         return nil
     }
     var inputReady: Bool {
+        connection?.resumePolicy.isRecovering == false &&
         connection?.host?.canControl == true &&
         (connection?.udpConnected == true)
     }
@@ -255,6 +263,8 @@ final class Session {
     }
 
     deinit {
+        pathDebounceTask?.cancel()
+        pathMonitor?.cancel()
         for observer in sceneObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -296,7 +306,86 @@ final class Session {
         reconnectAttempts = 0
         udpRecovery = UdpVideoRecovery()
         udpRecoveryCodecs = nil
+        startPathMonitor()
         connect(endpoint)
+    }
+
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        roamDetector = NetworkRoamDetector()
+        let monitor = NWPathMonitor()
+        let generation = UUID()
+        pathMonitorGeneration = generation
+        monitor.pathUpdateHandler = { [weak self] path in
+            let snapshot = NetworkPathSnapshot(nwPath: path)
+            let nowMs = UdpTransport.monotonicNowMs()
+            Task { @MainActor [weak self] in
+                guard let self, self.pathMonitorGeneration == generation, self.wantsConnection else { return }
+                self.handleNetworkPath(snapshot, nowMs: nowMs)
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopPathMonitor() {
+        pathMonitorGeneration = UUID()
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        roamDetector = NetworkRoamDetector()
+    }
+
+    /// Handles `NWPathMonitor` transitions immediately (Wi-Fi ↔ 5G, interface swap,
+    /// or connectivity return) instead of waiting for the 8–12 s silence timeouts.
+    func handleNetworkPath(_ snapshot: NetworkPathSnapshot, nowMs: UInt64 = UdpTransport.monotonicNowMs()) {
+        let action = roamDetector.observe(snapshot, nowMs: nowMs)
+        schedulePendingPathUpdate()
+        handleRoamAction(action)
+    }
+
+    private func schedulePendingPathUpdate() {
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        guard let dueAtMs = roamDetector.pendingUpdateAtMs else { return }
+        let nowMs = UdpTransport.monotonicNowMs()
+        let delayMs = dueAtMs > nowMs ? dueAtMs - nowMs : 0
+        pathDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self else { return }
+            self.pathDebounceTask = nil
+            let action = self.roamDetector.flushPending(nowMs: UdpTransport.monotonicNowMs())
+            self.schedulePendingPathUpdate()
+            self.handleRoamAction(action)
+        }
+    }
+
+    private func handleRoamAction(_ action: NetworkRoamDetector.Action) {
+        switch action {
+        case .none:
+            return
+        case .networkLost:
+            sessionLog.notice("network path unsatisfied; awaiting interface recovery")
+        case .rebind(let reason):
+            guard wantsConnection, let endpoint else { return }
+            if let current = connection, current.udpConnected, let udp = current.udp {
+                sessionLog.notice("network path changed (\(reason)); rebinding UDP and resuming control without media teardown")
+                current.videoSilentSeconds = 0
+                udp.rebind(reason: reason)
+                resumeControlSocket(current, endpoint: endpoint, reason: reason)
+            } else if reconnectTask != nil {
+                sessionLog.notice("network path changed (\(reason)); cancelling reconnect backoff")
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                reconnectAttempts = 0
+                connect(endpoint)
+            } else if connection != nil {
+                sessionLog.notice("network path changed (\(reason)) while connecting; restarting attempt immediately")
+                connect(endpoint)
+            }
+        }
     }
 
     private func connect(_ endpoint: HostEndpoint) {
@@ -308,30 +397,7 @@ final class Session {
         let current = Connection(socket: socket)
         connection = current
         sessionLog.info("connecting to \(endpoint.socket.absoluteString)")
-        state = "Connecting…"
-        connectProgress = ConnectProgress()
-        transport = .udp
-        sessionLog.notice("video transport: UDP")
-        codec = nil
-        audioOutputs = []
-        onChange?()
-        timeout = Task { [weak self, weak current] in
-            // Progress-driven, not a fixed budget: signaling alone can take
-            // seconds on a slow path and connectivity checks retransmit
-            // silently, so any static limit either strangles slow-but-working
-            // attempts or leaves wedged ones hanging. Any state transition,
-            // candidate, track or channel event is proof of life; the attempt
-            // only dies after twelve seconds of total silence.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self, let current, self.connection === current else { return }
-                if Date().timeIntervalSince(current.lastProgress) > 12 {
-                    sessionLog.error("no connection progress for 12s; abandoning attempt")
-                    self.fail("The host did not establish a connection.", current)
-                    return
-                }
-            }
-        }
+        prepareFreshConnection(current)
         // Signaling runs detached from the main actor: reconnects previously
         // inherited main-actor isolation, so while the UI thread was still
         // busy tearing the old session down the new connection could not even
@@ -349,12 +415,180 @@ final class Session {
                     let message = try await socket.receive()
                     guard case .string(let json) = message else { throw ViewerError("Expected JSON from host.") }
                     let decoded = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
-                    try await self.receive(decoded, current)
+                    try await self.receive(decoded, current, socket: socket)
                 }
             } catch {
-                await self.failIfCurrent(error.localizedDescription, current)
+                await self.handleSocketDrop(error.localizedDescription, socket: socket, current: current)
             }
         }
+    }
+
+    private func prepareFreshConnection(_ current: Connection) {
+        state = "Connecting…"
+        connectProgress = ConnectProgress()
+        transport = .udp
+        sessionLog.notice("video transport: UDP")
+        codec = nil
+        audioOutputs = []
+        selectedAudioOutput = nil
+        lastSentDisplayMaxFps = nil
+        gamepadSequence = 0
+        statsLine = ""
+        lastLoggedGaps = -1
+        lastLoggedKf = -1
+        onChange?()
+        timeout?.cancel()
+        timeout = Task { [weak self, weak current] in
+            // Progress-driven watchdog: poll at 500 ms so stalled attempts fail
+            // promptly without stranding the user for 12–14 s on a dead route.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self, let current, self.connection === current else { return }
+                if Date().timeIntervalSince(current.lastProgress) > 8 {
+                    sessionLog.error("no connection progress for 8s; abandoning attempt")
+                    self.fail("The host did not establish a connection.", current)
+                    return
+                }
+            }
+        }
+    }
+
+    /// Reattaches the WebSocket control channel with `?resume=<token>` while
+    /// keeping the live UDP media transport, decoder, and audio player intact.
+    private func resumeControlSocket(_ current: Connection, endpoint: HostEndpoint, reason: String) {
+        guard connection === current, wantsConnection, current.udpConnected,
+              let token = current.udpTokenHex, !token.isEmpty,
+              current.resumeSocket == nil, current.resumeRetryTask == nil else { return }
+        let nowMs = UdpTransport.monotonicNowMs()
+        if !current.resumePolicy.isRecovering {
+            current.resumePolicy.begin(nowMs: nowMs)
+            // Retire the old receiver before the host can send `end: replaced`.
+            // The receive guard also rejects callbacks already queued on MainActor.
+            task?.cancel()
+            task = nil
+            current.socket.cancel(with: .goingAway, reason: nil)
+            onChange?()
+            current.resumeDeadlineTask = Task { [weak self, weak current] in
+                try? await Task.sleep(for: .milliseconds(ControlResumePolicy.deadlineMs))
+                guard !Task.isCancelled, let self, let current,
+                      self.connection === current, current.resumePolicy.isRecovering else { return }
+                self.fallbackFromControlResume(current)
+            }
+        }
+        guard current.resumePolicy.startAttempt(nowMs: nowMs) else {
+            fallbackFromControlResume(current)
+            return
+        }
+        var request = URLRequest(url: endpoint.socketURL(resumeToken: token))
+        request.setValue(endpoint.origin, forHTTPHeaderField: "Origin")
+        let newSocket = network.webSocketTask(with: request)
+        newSocket.maximumMessageSize = 1_100_000
+        current.resumeSocket = newSocket
+        sessionLog.info("resuming control WebSocket (\(reason)), attempt \(current.resumePolicy.attempts)")
+        current.resumeTask = Task.detached { [weak self] in
+            var acceptedConnection: Connection?
+            do {
+                newSocket.resume()
+                let first = try await newSocket.receive()
+                guard case .string(let json) = first else { throw ViewerError("Expected JSON from host.") }
+                let decoded = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
+                guard let accepted = try await self?.completeControlResume(decoded, newSocket: newSocket, current: current) else { return }
+                acceptedConnection = accepted
+                while !Task.isCancelled {
+                    let message = try await newSocket.receive()
+                    guard case .string(let json) = message else { throw ViewerError("Expected JSON from host.") }
+                    let next = try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8))
+                    try await self?.receive(next, accepted, socket: newSocket)
+                }
+            } catch {
+                if let acceptedConnection {
+                    await self?.handleSocketDrop(error.localizedDescription, socket: newSocket, current: acceptedConnection)
+                } else {
+                    await self?.handleResumeFailure(error.localizedDescription, newSocket: newSocket, current: current)
+                }
+            }
+        }
+    }
+
+    private func completeControlResume(
+        _ message: ServerMessage,
+        newSocket: URLSessionWebSocketTask,
+        current: Connection
+    ) async throws -> Connection {
+        try requireCurrent(current)
+        guard current.resumeSocket === newSocket else { throw CancellationError() }
+        if message.type == "udp-resumed" {
+            // Input remains blocked until local held state is cleared and the
+            // accepted socket has sent release-all. Lost key/button-up events
+            // on the retired socket must not leave host input held.
+            try await current.acceptControlResume(newSocket, resetHeldInput: {
+                onInputReset?()
+                onControlClosed?()
+            })
+            try requireCurrent(current)
+            task = current.resumeTask
+            current.resumeTask = nil
+            current.lastProgress = Date()
+            current.sentDisplayQualityCap = false
+            onControlOpen(current)
+            onChange?()
+            sessionLog.notice("control WebSocket resumed without media teardown")
+            return current
+        }
+        // A rejected/expired token can yield a fresh hello. Keep the accepted
+        // socket but use the same new Connection, UI reset and watchdog as connect().
+        guard message.type == "hello" else { throw ViewerError("Expected a resume acknowledgement or host hello.") }
+        let acceptedTask = current.resumeTask
+        current.resumeTask = nil
+        current.resumeSocket = nil
+        teardown()
+        let fresh = Connection(socket: newSocket)
+        connection = fresh
+        task = acceptedTask
+        prepareFreshConnection(fresh)
+        do {
+            try await receive(message, fresh, socket: newSocket)
+        } catch {
+            failIfCurrent(error.localizedDescription, fresh)
+            throw error
+        }
+        return fresh
+    }
+
+    private func handleSocketDrop(_ reason: String, socket: URLSessionWebSocketTask, current: Connection) {
+        guard connection === current, current.acceptsControlMessages(from: socket) else { return }
+        if wantsConnection, current.udpConnected, current.udpTokenHex != nil, let endpoint {
+            sessionLog.notice("control WebSocket dropped while UDP live (\(reason)); attempting resume")
+            resumeControlSocket(current, endpoint: endpoint, reason: "control-socket-dropped")
+            return
+        }
+        fail(reason, current)
+    }
+
+    private func handleResumeFailure(_ reason: String, newSocket: URLSessionWebSocketTask, current: Connection) {
+        guard connection === current, current.resumeSocket === newSocket else { return }
+        current.resumeSocket = nil
+        current.resumeTask = nil
+        newSocket.cancel(with: .goingAway, reason: nil)
+        sessionLog.error("control WebSocket resume failed: \(reason)")
+        guard wantsConnection, current.udpConnected,
+              let delayMs = current.resumePolicy.retryDelayMilliseconds(nowMs: UdpTransport.monotonicNowMs()) else {
+            fallbackFromControlResume(current)
+            return
+        }
+        current.resumeRetryTask = Task { [weak self, weak current] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, let current,
+                  self.connection === current, self.wantsConnection, let endpoint = self.endpoint else { return }
+            current.resumeRetryTask = nil
+            self.resumeControlSocket(current, endpoint: endpoint, reason: "retry")
+        }
+    }
+
+    private func fallbackFromControlResume(_ current: Connection) {
+        guard connection === current, wantsConnection, let endpoint else { return }
+        sessionLog.notice("control resume exhausted its retry budget; opening a fresh session")
+        connect(endpoint)
     }
 
     /// from the background.
@@ -366,6 +600,7 @@ final class Session {
     func stop(_ status: String = "Disconnected") {
         sessionLog.info("stopped (\(status))")
         wantsConnection = false
+        stopPathMonitor()
         teardown()
         state = status
         onChange?()
@@ -386,12 +621,13 @@ final class Session {
         onChange?()
         guard wantsConnection else { return }
         reconnectAttempts += 1
-        let delay = min(30, reconnectAttempts == 1 ? 1 : reconnectAttempts * 3)
-        state = "\(reason) Reconnecting in \(delay)s…"
+        let delayMs = ReconnectBackoff.delayMilliseconds(attempt: reconnectAttempts)
+        let delayLabel = delayMs < 1_000 ? "\(delayMs)ms" : "\(delayMs / 1_000)s"
+        state = "\(reason) Reconnecting in \(delayLabel)…"
         connectProgress.detail = state
         onChange?()
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled, let self, self.wantsConnection, let endpoint = self.endpoint else { return }
             self.connect(endpoint)
         }
@@ -402,6 +638,7 @@ final class Session {
         reconnectTask = nil
         let old = connection
         connection = nil
+        onInputReset?()
         if old?.udp != nil { onControlClosed?() }
         task?.cancel()
         task = nil
@@ -413,6 +650,11 @@ final class Session {
         old?.udp?.stop()
         old?.opusPlayer?.stop()
         old?.gamepadProbeTask?.cancel()
+        old?.resumeTask?.cancel()
+        old?.resumeRetryTask?.cancel()
+        old?.resumeDeadlineTask?.cancel()
+        old?.resumeSocket?.cancel(with: .goingAway, reason: nil)
+        old?.resumeSocket = nil
         old?.socket.cancel(with: .normalClosure, reason: nil)
         statsLine = ""
         pixelMailbox.put(nil)
@@ -620,14 +862,15 @@ final class Session {
     }
 
     private func sendUdpMessage(_ message: [String: Any]) -> Bool {
-        guard let current = connection, current.udpConnected,
+        guard let current = connection, current.udpConnected, !current.resumePolicy.isRecovering,
               let json = try? JSONSerialization.data(withJSONObject: message),
               json.count < 64 * 1024 else { return false }
-        current.socket.send(.string(String(decoding: json, as: UTF8.self))) { [weak self, weak current] error in
+        let socket = current.socket
+        socket.send(.string(String(decoding: json, as: UTF8.self))) { [weak self, weak current] error in
             guard let error else { return }
             Task { @MainActor in
                 guard let self, let current, self.connection === current else { return }
-                self.fail(error.localizedDescription, current)
+                self.handleSocketDrop(error.localizedDescription, socket: socket, current: current)
             }
         }
         return true
@@ -644,7 +887,8 @@ final class Session {
 
     @discardableResult
     func selectAudioOutput(_ outputId: String?) -> Bool {
-        guard let socket = connection?.socket else { return false }
+        guard let current = connection, !current.resumePolicy.isRecovering else { return false }
+        let socket = current.socket
         var message: [String: Any] = ["type": "select-audio-output"]
         message["outputId"] = outputId ?? NSNull()
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
@@ -714,8 +958,9 @@ final class Session {
         }
     }
 
-    private func receive(_ message: ServerMessage, _ current: Connection) async throws {
+    private func receive(_ message: ServerMessage, _ current: Connection, socket: URLSessionWebSocketTask) async throws {
         try requireCurrent(current)
+        guard current.acceptsControlMessages(from: socket) else { return }
         switch message.type {
         case "hello":
             guard current.id == nil, let id = message.sessionId, !id.isEmpty, let host = message.host else {
@@ -821,6 +1066,7 @@ final class Session {
         }
         current.dcVideo = receiver
         current.udp = udp
+        current.udpTokenHex = token
 
         let opusPlayer: OpusAudioPlayer? = (message.audio == true) ? OpusAudioPlayer() : nil
         current.opusPlayer = opusPlayer
@@ -850,6 +1096,12 @@ final class Session {
             receiver.begin()
             opusPlayer?.start(enabled: self.audioEnabled)
             self.onControlOpen(current)
+            self.onChange?()
+        }
+        udp.onRebound = { [weak self, weak current] in
+            guard let self, let current, self.connection === current else { return }
+            current.videoSilentSeconds = 0
+            sessionLog.notice("UDP transport roamed seamlessly onto new interface")
             self.onChange?()
         }
         udp.onDisconnected = { [weak self, weak current] reason in
@@ -972,14 +1224,21 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private final class Connection {
-    let socket: URLSessionWebSocketTask
+@MainActor
+final class Connection {
+    var socket: URLSessionWebSocketTask
     var id: String?
     var host: HostInfo?
     var dcVideo: DCVideoReceiver?
     var udp: UdpTransport?
+    var udpTokenHex: String?
     var udpConnected = false
     var udpRepairEnabled = false
+    var resumePolicy = ControlResumePolicy()
+    var resumeSocket: URLSessionWebSocketTask?
+    var resumeRetryTask: Task<Void, Never>?
+    var resumeDeadlineTask: Task<Void, Never>?
+    var resumeTask: Task<Void, Never>?
     var gamepadProbeTask: Task<Void, Never>?
     var gamepadProbeAt: Date?
     var opusPlayer: OpusAudioPlayer?
@@ -993,5 +1252,34 @@ private final class Connection {
     var videoSilentSeconds: TimeInterval = 0
     var decoderStallSeconds: TimeInterval = 0
     var lastProgress = Date()
+    /// Both receive callbacks and send failures use this gate. A retiring
+    /// socket cannot end a session while its replacement is being accepted.
+    func acceptsControlMessages(from socket: URLSessionWebSocketTask) -> Bool {
+        self.socket === socket && !resumePolicy.isRecovering
+    }
+
+    func acceptControlResume(
+        _ newSocket: URLSessionWebSocketTask,
+        resetHeldInput: () -> Void,
+        sendRelease: (URLSessionWebSocketTask) async throws -> Void = { socket in
+            let release = try JSONSerialization.data(withJSONObject: [
+                "type": "udp-control", "base64": Data([7]).base64EncodedString(),
+            ])
+            try await socket.send(.string(String(decoding: release, as: UTF8.self)))
+        }
+    ) async throws {
+        guard resumeSocket === newSocket, resumePolicy.isRecovering else { throw CancellationError() }
+        resetHeldInput()
+        try await sendRelease(newSocket)
+        try Task.checkCancellation()
+        // Stop, reconnect, or the overall resume deadline can win during send.
+        guard resumeSocket === newSocket else { throw CancellationError() }
+        socket = newSocket
+        resumeSocket = nil
+        resumeDeadlineTask?.cancel()
+        resumeDeadlineTask = nil
+        resumePolicy = ControlResumePolicy()
+    }
+
     init(socket: URLSessionWebSocketTask) { self.socket = socket }
 }
