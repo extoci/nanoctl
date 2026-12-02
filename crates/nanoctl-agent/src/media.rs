@@ -22,7 +22,7 @@ use bytes::Bytes;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
     atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -1405,6 +1405,225 @@ struct I420Frame {
 
 const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
 const I420_MAX_CONVERT_THREADS: usize = 4;
+static I420_BAND_POOL: OnceLock<I420BandPool> = OnceLock::new();
+
+struct I420BandJob {
+    rgba: *const [u8],
+    luma: *mut [u8],
+    u: *mut [u8],
+    v: *mut [u8],
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    #[cfg(test)]
+    panic: bool,
+}
+
+// SAFETY: I420BandPool::convert creates jobs from disjoint, even-row slices. Its
+// I420BandFrame guard waits for every job before those slices can expire or be reused.
+unsafe impl Send for I420BandJob {}
+
+impl I420BandJob {
+    // SAFETY: The caller must keep these buffers live and exclusively reserve
+    // the output band until this method returns. Each job is consumed only once.
+    unsafe fn convert(self) -> Result<()> {
+        // SAFETY: These pointers retain the original slices' lengths. The output
+        // bands are disjoint, and I420BandFrame keeps their buffers live until completion.
+        let (rgba, luma, u, v) =
+            unsafe { (&*self.rgba, &mut *self.luma, &mut *self.u, &mut *self.v) };
+        convert_i420_band(rgba, luma, u, v, self.width, self.height, self.format)
+    }
+}
+
+#[derive(Default)]
+struct I420BandState {
+    jobs: [Option<I420BandJob>; I420_MAX_CONVERT_THREADS - 1],
+    pending: usize,
+    error: Option<anyhow::Error>,
+}
+
+#[derive(Default)]
+struct I420BandWorkers {
+    state: Mutex<I420BandState>,
+    ready: Condvar,
+    done: Condvar,
+}
+
+struct I420BandPool {
+    caller: Mutex<()>,
+    shared: Arc<I420BandWorkers>,
+    workers: usize,
+}
+
+impl I420BandPool {
+    fn new() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |count| count.get().min(I420_MAX_CONVERT_THREADS));
+        Self::with_threads(threads)
+    }
+
+    fn with_threads(threads: usize) -> Self {
+        Self::with_spawner(threads, spawn_i420_worker)
+    }
+
+    fn with_spawner(
+        threads: usize,
+        mut spawn: impl FnMut(Arc<I420BandWorkers>, usize) -> std::io::Result<()>,
+    ) -> Self {
+        let mut pool = Self {
+            caller: Mutex::new(()),
+            shared: Arc::default(),
+            workers: 0,
+        };
+        for index in 0..threads.clamp(1, I420_MAX_CONVERT_THREADS) - 1 {
+            if spawn(Arc::clone(&pool.shared), index).is_err() {
+                // Keep any workers already started, or fall back to the caller.
+                break;
+            }
+            pool.workers += 1;
+        }
+        pool
+    }
+
+    fn convert(&self, rgba: &[u8], output: &mut I420Frame, format: PixelFormat) -> Result<()> {
+        let (width, height) = (output.width, output.height);
+        if self.workers == 0 {
+            return output.read_pixels_rect(rgba, format, 0, 0, width, height);
+        }
+        let pixels = width * height;
+        let (luma, chroma) = output.bytes.split_at_mut(pixels);
+        let (u, v) = chroma.split_at_mut(pixels / 4);
+        // Serialize frames so no call can overwrite another call's jobs/results.
+        // Keep this guard alive through conversion and every error/unwind path.
+        let mut frame = I420BandFrame {
+            shared: &self.shared,
+            _caller: self.caller.lock().unwrap_or_else(PoisonError::into_inner),
+            complete: false,
+        };
+        let pairs_per_band = (height / 2).div_ceil(self.workers + 1);
+        let mut bands = rgba
+            .chunks(pairs_per_band * 2 * width * 4)
+            .zip(luma.chunks_mut(pairs_per_band * 2 * width))
+            .zip(u.chunks_mut(pairs_per_band * width / 2))
+            .zip(v.chunks_mut(pairs_per_band * width / 2));
+        let (((first_rgba, first_luma), first_u), first_v) = bands.next().expect("non-empty frame");
+        let mut jobs = [const { None }; I420_MAX_CONVERT_THREADS - 1];
+        let mut pending = 0;
+        for (index, (((rgba, luma), u), v)) in bands.enumerate() {
+            jobs[index] = Some(I420BandJob {
+                rgba: rgba as *const [u8],
+                luma: luma as *mut [u8],
+                u: u as *mut [u8],
+                v: v as *mut [u8],
+                width,
+                height: luma.len() / width,
+                format,
+                #[cfg(test)]
+                panic: false,
+            });
+            pending += 1;
+        }
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.jobs = jobs;
+            state.pending = pending;
+            state.error = None;
+        }
+        self.shared.ready.notify_all();
+        let first_height = first_luma.len() / width;
+        let result = convert_i420_band(
+            first_rgba,
+            first_luma,
+            first_u,
+            first_v,
+            width,
+            first_height,
+            format,
+        );
+        // Wait even when band 0 failed. Drop also waits if band 0 panics.
+        let worker_error = frame.wait();
+        result?;
+        match worker_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct I420BandFrame<'a> {
+    shared: &'a I420BandWorkers,
+    _caller: MutexGuard<'a, ()>,
+    complete: bool,
+}
+
+impl I420BandFrame<'_> {
+    fn wait(&mut self) -> Option<anyhow::Error> {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .shared
+            .done
+            .wait_while(state, |state| state.pending != 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        self.complete = true;
+        state.error.take()
+    }
+}
+
+impl Drop for I420BandFrame<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            drop(self.wait());
+        }
+    }
+}
+
+fn spawn_i420_worker(shared: Arc<I420BandWorkers>, index: usize) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("i420-band-{index}"))
+        .spawn(move || i420_band_worker(&shared, index))
+        .map(drop)
+}
+
+fn i420_band_worker(shared: &I420BandWorkers, index: usize) {
+    loop {
+        let job = {
+            let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = shared
+                .ready
+                .wait_while(state, |state| state.jobs[index].is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            state.jobs[index].take().expect("worker has a job")
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if job.panic {
+                panic!("injected I420 worker panic");
+            }
+            // SAFETY: The publishing caller holds I420BandFrame until all jobs finish.
+            unsafe { job.convert() }
+        }))
+        .unwrap_or_else(|payload| {
+            // A custom panic payload could panic again in Drop. Do not let it
+            // kill a persistent worker and strand this or a later frame.
+            std::mem::forget(payload);
+            Err(anyhow::anyhow!("I420 worker panicked"))
+        });
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = result {
+            state.error = Some(error);
+        }
+        state.pending -= 1;
+        shared.done.notify_one();
+    }
+}
 
 fn convert_i420_band(
     pixels_in: &[u8],
@@ -1477,65 +1696,14 @@ impl I420Frame {
         if Some(pixels_in.len()) != pixels.checked_mul(4) {
             bail!("pixel buffer does not match I420 dimensions");
         }
-        let threads = if pixels >= I420_PARALLEL_PIXEL_THRESHOLD && self.height >= 64 {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get().min(I420_MAX_CONVERT_THREADS))
-        } else {
-            1
-        };
-        if threads <= 1 {
+        if pixels < I420_PARALLEL_PIXEL_THRESHOLD || self.height < 64 {
             return self.read_pixels_rect(pixels_in, format, 0, 0, self.width, self.height);
         }
-
-        // Split along even-row boundaries (2-row chroma pairs) so every band is
-        // bit-identical to single-threaded SIMD conversion.
-        let width = self.width;
-        let chroma_stride = width / 2;
-        let row_pairs = self.height / 2;
-        let pairs_per_band = row_pairs.div_ceil(threads);
-        let (y, uv) = self.bytes.split_at_mut(pixels);
-        let (u, v) = uv.split_at_mut(pixels / 4);
-        let mut bands = pixels_in
-            .chunks(pairs_per_band * 2 * width * 4)
-            .zip(y.chunks_mut(pairs_per_band * 2 * width))
-            .zip(u.chunks_mut(pairs_per_band * chroma_stride))
-            .zip(v.chunks_mut(pairs_per_band * chroma_stride));
-        let Some((((first_in, first_y), first_u), first_v)) = bands.next() else {
-            return Ok(());
-        };
-        let first_height = first_y.len() / width;
-
-        let results: Vec<Result<()>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads - 1);
-            for (((band_in, band_y), band_u), band_v) in bands {
-                let band_height = band_y.len() / width;
-                handles.push(scope.spawn(move || {
-                    convert_i420_band(band_in, band_y, band_u, band_v, width, band_height, format)
-                }));
-            }
-            let mut out = Vec::with_capacity(threads);
-            out.push(convert_i420_band(
-                first_in,
-                first_y,
-                first_u,
-                first_v,
-                width,
-                first_height,
-                format,
-            ));
-            for handle in handles {
-                out.push(
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow!("I420 worker panicked"))),
-                );
-            }
-            out
-        });
-        for res in results {
-            res?;
-        }
-        Ok(())
+        // Persistent workers split on even rows so each 2x2 chroma block stays
+        // in one band. Dispatch uses a fixed array and allocates no frame jobs.
+        I420_BAND_POOL
+            .get_or_init(I420BandPool::new)
+            .convert(pixels_in, self, format)
     }
 
     /// Converts one even-aligned rectangle while preserving the rest of the
@@ -5181,6 +5349,142 @@ mod tests {
         }
     }
 
+    fn persistent_i420_test_pool() -> &'static super::I420BandPool {
+        static POOL: super::OnceLock<super::I420BandPool> = super::OnceLock::new();
+        let pool =
+            POOL.get_or_init(|| super::I420BandPool::with_threads(super::I420_MAX_CONVERT_THREADS));
+        // Force every worker to run even when the test host exposes one CPU.
+        assert_eq!(pool.workers, super::I420_MAX_CONVERT_THREADS - 1);
+        pool
+    }
+
+    #[test]
+    fn i420_persistent_pool_handles_repeated_frames_and_concurrent_callers() {
+        let pool = persistent_i420_test_pool();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for caller in 0..3 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for frame in 0..6 {
+                        let (width, height) =
+                            [(1_280, 720), (1_922, 1_082), (18, 66)][(caller + frame) % 3];
+                        let format = if (caller + frame) % 2 == 0 {
+                            PixelFormat::Rgba
+                        } else {
+                            PixelFormat::Bgra
+                        };
+                        let input: Vec<u8> = (0..width * height * 4)
+                            .map(|byte| (byte * 71 + byte / 997 + caller * 13 + frame * 29) as u8)
+                            .collect();
+                        let mut expected = super::I420Frame::new(width, height).unwrap();
+                        expected
+                            .read_pixels_rect(&input, format, 0, 0, width, height)
+                            .unwrap();
+                        let mut output = super::I420Frame::new(width, height).unwrap();
+                        output.bytes.fill(0xa5);
+                        pool.convert(&input, &mut output, format).unwrap();
+                        assert_eq!(
+                            output.bytes, expected.bytes,
+                            "caller {caller}, frame {frame}"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn i420_persistent_pool_keeps_started_workers_or_falls_back_to_serial() {
+        for available_workers in [0, 1] {
+            let mut attempts = 0;
+            let pool = super::I420BandPool::with_spawner(
+                super::I420_MAX_CONVERT_THREADS,
+                |shared, index| {
+                    attempts += 1;
+                    if index == available_workers {
+                        Err(std::io::Error::other("injected thread creation failure"))
+                    } else {
+                        super::spawn_i420_worker(shared, index)
+                    }
+                },
+            );
+            assert_eq!(pool.workers, available_workers);
+            let (width, height) = (1_280, 720);
+            let mut input = i420_benchmark_scene(width, height);
+            let mut output = super::I420Frame::new(width, height).unwrap();
+            let mut expected = super::I420Frame::new(width, height).unwrap();
+            for frame in 0..3 {
+                scroll_i420_benchmark_scene(&mut input, width, height, 0, 5 * (frame + 1));
+                for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                    pool.convert(&input, &mut output, format).unwrap();
+                    expected
+                        .read_pixels_rect(&input, format, 0, 0, width, height)
+                        .unwrap();
+                    assert_eq!(output.bytes, expected.bytes);
+                }
+            }
+            assert_eq!(attempts, available_workers + 1);
+        }
+    }
+
+    #[test]
+    fn i420_persistent_pool_finishes_jobs_on_worker_and_caller_panics() {
+        let pool = persistent_i420_test_pool();
+        let (width, height) = (1_280, 720);
+        let pixels = width * height;
+        let input = i420_benchmark_scene(width, height);
+        let mut output = super::I420Frame::new(width, height).unwrap();
+        let mut expected = super::I420Frame::new(width, height).unwrap();
+        expected
+            .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+            .unwrap();
+        for worker_panics in [true, false] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut frame = super::I420BandFrame {
+                    shared: &pool.shared,
+                    _caller: pool
+                        .caller
+                        .lock()
+                        .unwrap_or_else(super::PoisonError::into_inner),
+                    complete: false,
+                };
+                let (luma, chroma) = output.bytes.split_at_mut(pixels);
+                let (u, v) = chroma.split_at_mut(pixels / 4);
+                {
+                    let mut state = pool.shared.state.lock().unwrap();
+                    state.jobs[0] = Some(super::I420BandJob {
+                        rgba: input.as_slice() as *const [u8],
+                        luma: luma as *mut [u8],
+                        u: u as *mut [u8],
+                        v: v as *mut [u8],
+                        width,
+                        height,
+                        format: PixelFormat::Bgra,
+                        panic: worker_panics,
+                    });
+                    state.pending = 1;
+                }
+                pool.shared.ready.notify_all();
+                if worker_panics {
+                    assert_eq!(frame.wait().unwrap().to_string(), "I420 worker panicked");
+                } else {
+                    panic!("injected I420 caller panic");
+                }
+            }));
+            assert_eq!(result.is_err(), !worker_panics);
+            if !worker_panics {
+                // Unwinding must wait for every borrowed output byte to be written.
+                assert_eq!(output.bytes, expected.bytes);
+            }
+            output.bytes.fill(0xa5);
+            pool.convert(&input, &mut output, PixelFormat::Bgra)
+                .unwrap();
+            assert_eq!(output.bytes, expected.bytes);
+        }
+    }
+
     #[test]
     fn i420_parallel_bands_and_tall_bottom_strip_are_bit_exact() {
         for (width, height) in [(1_280_usize, 720_usize), (1_920, 1_080), (2_560, 1_440)] {
@@ -5200,6 +5504,10 @@ mod tests {
                     .unwrap();
                 let mut parallel = super::I420Frame::new(width, height).unwrap();
                 parallel.read_pixels(&input, format).unwrap();
+                assert_eq!(parallel.bytes, single.bytes);
+                persistent_i420_test_pool()
+                    .convert(&input, &mut parallel, format)
+                    .unwrap();
                 assert_eq!(parallel.bytes, single.bytes, "{width}x{height} {format:?}");
             }
         }
@@ -5233,53 +5541,118 @@ mod tests {
         assert_eq!(sparse.bytes, full.bytes);
     }
 
+    // A scrolling document with glyphs, alternating UI rows, colored badges,
+    // and textured thumbnails. Coordinates belong to the document, not the viewport.
+    fn i420_benchmark_pixel(x: usize, y: usize) -> [u8; 4] {
+        const GLYPHS: [[u8; 7]; 8] = [
+            [14, 17, 17, 31, 17, 17, 17], // A
+            [30, 17, 17, 30, 17, 17, 30], // B
+            [15, 16, 16, 16, 16, 16, 15], // C
+            [31, 16, 16, 30, 16, 16, 31], // E
+            [17, 17, 17, 31, 17, 17, 17], // H
+            [16, 16, 16, 16, 16, 16, 31], // L
+            [14, 17, 17, 17, 17, 17, 14], // O
+            [31, 4, 4, 4, 4, 4, 4],       // T
+        ];
+        let row = y / 48;
+        let (cell_x, cell_y) = (x % 320, y % 48);
+        if cell_y == 47 {
+            return [180, 184, 190, 255];
+        }
+        if cell_x < 48 {
+            let texture = ((x * 17 + y * 31 + (x ^ y) * 7) % 96) as u8;
+            return [40 + texture, 60 + texture, 100 + texture, 255];
+        }
+        if cell_x > 272 && (12..36).contains(&cell_y) {
+            return [190, (row * 37 % 150) as u8, 36, 255];
+        }
+        let (text_x, text_y) = (cell_x.saturating_sub(60), cell_y.saturating_sub(12));
+        if (60..260).contains(&cell_x) && (12..26).contains(&cell_y) {
+            let glyph = &GLYPHS[(text_x / 12 + row * 3 + x / 320) % GLYPHS.len()];
+            if text_x % 12 < 10 && glyph[text_y / 2] & (1 << (4 - text_x % 12 / 2)) != 0 {
+                return [24, 28, 32, 255];
+            }
+        }
+        let background = if row.is_multiple_of(2) { 248 } else { 224 };
+        [background, background, background, 255]
+    }
+
+    fn i420_benchmark_scene(width: usize, height: usize) -> Vec<u8> {
+        let mut input = vec![0; width * height * 4];
+        for (y, row) in input.chunks_exact_mut(width * 4).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&i420_benchmark_pixel(x, y));
+            }
+        }
+        input
+    }
+
+    fn scroll_i420_benchmark_scene(
+        input: &mut [u8],
+        width: usize,
+        height: usize,
+        left: usize,
+        scroll: usize,
+    ) {
+        // Shift the viewport by five pixels. Only the requested column changes.
+        for y in 0..height - 5 {
+            let start = ((y + 5) * width + left) * 4;
+            let end = (y + 6) * width * 4;
+            input.copy_within(start..end, (y * width + left) * 4);
+        }
+        for y in height - 5..height {
+            for x in left..width {
+                let offset = (y * width + x) * 4;
+                input[offset..offset + 4].copy_from_slice(&i420_benchmark_pixel(x, y + scroll));
+            }
+        }
+    }
+
     #[test]
-    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_i420_realistic -- --ignored --nocapture"]
+    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_i420_realistic -- --ignored --nocapture --test-threads=1"]
     fn benchmark_i420_realistic() {
+        let pool = super::I420_BAND_POOL.get_or_init(super::I420BandPool::new);
+        println!("I420 conversion threads: {}", pool.workers + 1);
         for (label, width, height) in [
+            ("720p ", 1_280_usize, 720_usize),
             ("1080p", 1_920_usize, 1_080_usize),
             ("1440p", 2_560_usize, 1_440_usize),
             ("4K   ", 3_840_usize, 2_160_usize),
         ] {
-            let mut state = 0x2545_f491_u32;
-            let input: Vec<u8> = (0..width * height * 4)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    state as u8
-                })
-                .collect();
+            let mut input = i420_benchmark_scene(width, height);
             let mut single = super::I420Frame::new(width, height).unwrap();
             let mut parallel = super::I420Frame::new(width, height).unwrap();
-            for _ in 0..5 {
-                single
-                    .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
-                    .unwrap();
-                parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
+            let iters = 80;
+            let warmup = 8;
+            let mut samples = [Vec::with_capacity(iters), Vec::with_capacity(iters)];
+            for frame in 0..warmup + iters {
+                scroll_i420_benchmark_scene(&mut input, width, height, 0, 5 * (frame + 1));
+                // Alternate order to distribute cache and scheduling bias. Both
+                // conversions see the exact same frame before the next scroll.
+                for position in 0..2 {
+                    let variant = (frame + position) % 2;
+                    let started = Instant::now();
+                    if variant == 0 {
+                        single
+                            .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+                            .unwrap();
+                        std::hint::black_box(&single.bytes);
+                    } else {
+                        parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
+                        std::hint::black_box(&parallel.bytes);
+                    }
+                    let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                    if frame >= warmup {
+                        samples[variant].push(elapsed);
+                    }
+                }
+                assert_eq!(parallel.bytes, single.bytes, "{label}, frame {frame}");
             }
-            assert_eq!(parallel.bytes, single.bytes);
-            let iters = 40;
-            let mut single_ms = Vec::with_capacity(iters);
-            for _ in 0..iters {
-                let t = Instant::now();
-                single
-                    .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
-                    .unwrap();
-                std::hint::black_box(&single.bytes);
-                single_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
-            }
-            let mut par_ms = Vec::with_capacity(iters);
-            for _ in 0..iters {
-                let t = Instant::now();
-                parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
-                std::hint::black_box(&parallel.bytes);
-                par_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
-            }
-            single_ms.sort_by(|a, b| a.total_cmp(b));
-            par_ms.sort_by(|a, b| a.total_cmp(b));
+            let [mut single_ms, mut par_ms] = samples;
+            single_ms.sort_by(f64::total_cmp);
+            par_ms.sort_by(f64::total_cmp);
             println!(
-                "{label} BGRA->I420 | single-SIMD P50={:.3}ms P95={:.3}ms | band-parallel SIMD P50={:.3}ms P95={:.3}ms ({:.2}x)",
+                "{label} scrolling BGRA->I420 | single-SIMD P50={:.3}ms P95={:.3}ms | persistent SIMD P50={:.3}ms P95={:.3}ms ({:.2}x)",
                 single_ms[iters / 2],
                 single_ms[(iters * 95) / 100],
                 par_ms[iters / 2],
@@ -5287,40 +5660,49 @@ mod tests {
                 single_ms[iters / 2] / par_ms[iters / 2],
             );
         }
-        // Tall bottom-edge right-hand scrolling column (160x1080) on 1080p:
+        // Tall bottom-edge right-hand scrolling column (160x1080) on 1080p.
+        // The old path widens this rectangle to the full frame. Start both
+        // persistent outputs with the same image and verify every changed frame.
         let (width, height) = (1_920_usize, 1_080_usize);
-        let input = vec![128_u8; width * height * 4];
-        let mut frame = super::I420Frame::new(width, height).unwrap();
-        for _ in 0..5 {
-            frame
-                .read_pixels_rect(&input, PixelFormat::Bgra, 1760, 0, 1920, height)
-                .unwrap();
+        let mut input = i420_benchmark_scene(width, height);
+        let mut strip = super::I420Frame::new(width, height).unwrap();
+        let mut wide = super::I420Frame::new(width, height).unwrap();
+        strip.read_pixels(&input, PixelFormat::Bgra).unwrap();
+        wide.read_pixels(&input, PixelFormat::Bgra).unwrap();
+        let iters = 80;
+        let warmup = 8;
+        let mut samples = [Vec::with_capacity(iters), Vec::with_capacity(iters)];
+        for frame in 0..warmup + iters {
+            scroll_i420_benchmark_scene(&mut input, width, height, 1760, 5 * (frame + 1));
+            for position in 0..2 {
+                let variant = (frame + position) % 2;
+                let started = Instant::now();
+                if variant == 0 {
+                    wide.read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+                        .unwrap();
+                    std::hint::black_box(&wide.bytes);
+                } else {
+                    strip
+                        .read_pixels_rect(&input, PixelFormat::Bgra, 1760, 0, width, height)
+                        .unwrap();
+                    std::hint::black_box(&strip.bytes);
+                }
+                let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+                if frame >= warmup {
+                    samples[variant].push(elapsed);
+                }
+            }
+            assert_eq!(strip.bytes, wide.bytes, "scrolling strip, frame {frame}");
         }
-        let iters = 60;
-        let mut strip_ms = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            let t = Instant::now();
-            frame
-                .read_pixels_rect(&input, PixelFormat::Bgra, 1760, 0, 1920, height)
-                .unwrap();
-            std::hint::black_box(&frame.bytes);
-            strip_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
-        }
-        let mut wide_ms = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            let t = Instant::now();
-            frame
-                .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, 1920, height)
-                .unwrap();
-            std::hint::black_box(&frame.bytes);
-            wide_ms.push(t.elapsed().as_secs_f64() * 1_000.0);
-        }
-        strip_ms.sort_by(|a, b| a.total_cmp(b));
-        wide_ms.sort_by(|a, b| a.total_cmp(b));
+        let [mut wide_ms, mut strip_ms] = samples;
+        strip_ms.sort_by(f64::total_cmp);
+        wide_ms.sort_by(f64::total_cmp);
         println!(
-            "1080p right-edge 160x1080 strip | old full-width P50={:.3}ms | split-bottom P50={:.3}ms ({:.2}x)",
+            "1080p right-edge 160x1080 scrolling strip | old full-width P50={:.3}ms P95={:.3}ms | split-bottom P50={:.3}ms P95={:.3}ms ({:.2}x)",
             wide_ms[iters / 2],
+            wide_ms[(iters * 95) / 100],
             strip_ms[iters / 2],
+            strip_ms[(iters * 95) / 100],
             wide_ms[iters / 2] / strip_ms[iters / 2],
         );
     }
