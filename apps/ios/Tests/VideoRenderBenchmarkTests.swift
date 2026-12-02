@@ -17,6 +17,12 @@ private func taskMemory() -> (resident: UInt64, physical: UInt64, physicalPeak: 
 }
 
 final class VideoRenderBenchmarkTests: XCTestCase {
+    private enum BenchmarkError: Error {
+        case encodingFailed
+        case commandTimedOut
+        case commandFailed(status: MTLCommandBufferStatus, error: Error?)
+    }
+
     private let width = 1920
     private let height = 1080
     private let frames = 120
@@ -152,16 +158,23 @@ final class VideoRenderBenchmarkTests: XCTestCase {
         let target = try makeTarget(device: device)
         let buffers = try (0..<3).map { try makeNV12(width: width, height: height, seed: UInt8($0 + 1)) }
 
-        func render(_ index: Int) -> (wall: Double, submit: Double, gpu: Double) {
-            let command = queue.makeCommandBuffer()!
+        func render(_ index: Int) throws -> (wall: Double, submit: Double, gpu: Double) {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
             let start = CACurrentMediaTime()
-            XCTAssertTrue(renderFrame(buffers[index % buffers.count], target, command))
+            guard renderFrame(buffers[index % buffers.count], target, command) else {
+                throw BenchmarkError.encodingFailed
+            }
             let submitted = CACurrentMediaTime()
             let semaphore = DispatchSemaphore(value: 0)
             command.addCompletedHandler { _ in semaphore.signal() }
             command.commit()
-            XCTAssertEqual(semaphore.wait(timeout: .now() + 2), .success)
+            guard semaphore.wait(timeout: .now() + 2) == .success else {
+                throw BenchmarkError.commandTimedOut
+            }
             let end = CACurrentMediaTime()
+            guard command.status == .completed, command.error == nil else {
+                throw BenchmarkError.commandFailed(status: command.status, error: command.error)
+            }
             let gpuStart = command.gpuStartTime
             let gpuEnd = command.gpuEndTime
             return (
@@ -171,14 +184,14 @@ final class VideoRenderBenchmarkTests: XCTestCase {
             )
         }
 
-        for index in 0..<warmup { _ = render(index) }
+        for index in 0..<warmup { _ = try render(index) }
         let allocatedBefore = device.currentAllocatedSize
         let memoryBefore = taskMemory()
         var wall: [Double] = []
         var submit: [Double] = []
         var gpu: [Double] = []
         for index in warmup..<(warmup + frames) {
-            let sample = render(index)
+            let sample = try render(index)
             wall.append(sample.wall)
             submit.append(sample.submit)
             gpu.append(sample.gpu)
@@ -217,6 +230,10 @@ final class VideoRenderBenchmarkTests: XCTestCase {
 
     @MainActor
     func testBenchmarkCoreImageNV12Render() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["NANOCTL_RUN_BENCHMARKS"] == "1",
+            "Set NANOCTL_RUN_BENCHMARKS=1 to run NV12 render benchmarks"
+        )
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
         var context: CIContext?
         try benchmark(implementation: "core-image") { buffer, target, command in
@@ -234,6 +251,10 @@ final class VideoRenderBenchmarkTests: XCTestCase {
 
     @MainActor
     func testBenchmarkMetalNV12Render() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["NANOCTL_RUN_BENCHMARKS"] == "1",
+            "Set NANOCTL_RUN_BENCHMARKS=1 to run NV12 render benchmarks"
+        )
         var renderer: MetalNV12Renderer?
         try benchmark(implementation: "metal-nv12") { buffer, target, command in
             if renderer == nil {
