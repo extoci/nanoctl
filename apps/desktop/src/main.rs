@@ -103,8 +103,7 @@ struct AppView {
     keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
     pointer_lock: pointer_lock::PointerLock,
-    focus_subscription: Option<Subscription>,
-    window_active: bool,
+    _activation_subscription: Subscription,
     last_input: Instant,
     controls_touched: Instant,
     more_open: bool,
@@ -121,10 +120,6 @@ impl Render for AppView {
         self.view_h = f32::from(vp.height) as f64;
         self.scale_factor = f64::from(window.scale_factor()).max(1.0);
         let active = window.is_window_active();
-        if self.window_active && !active {
-            self.release_remote_inputs();
-        }
-        self.window_active = active;
         if active && self.session.is_some() && self.pointer_lock.is_active() {
             self.flush_relative_mouse();
         }
@@ -278,6 +273,20 @@ impl Render for AppView {
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
                     this.pointer(f32::from(e.position.x), f32::from(e.position.y))
                 }))
+                // Locked clicks belong to the host, even over local HUD buttons.
+                .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if !this.pointer_lock.is_active() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let button = match e.button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => return,
+                    };
+                    this.mouse(e, button);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -303,7 +312,10 @@ impl Render for AppView {
                     }),
                 )
                 // Release forwarded buttons before controls can stop the bubble phase.
-                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, _| {
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                    if this.pointer_lock.is_active() {
+                        cx.stop_propagation();
+                    }
                     let button = match e.button {
                         MouseButton::Left => 0,
                         MouseButton::Middle => 1,
@@ -2365,8 +2377,15 @@ fn main() {
                         keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
                         pointer_lock: pointer_lock::PointerLock::new(),
-                        focus_subscription: None,
-                        window_active: true,
+                        _activation_subscription: cx.observe_window_activation(
+                            window,
+                            |this, window, cx| {
+                                if !window.is_window_active() {
+                                    this.release_remote_inputs();
+                                    cx.notify();
+                                }
+                            },
+                        ),
                         last_input: Instant::now(),
                         controls_touched: Instant::now(),
                         more_open: false,

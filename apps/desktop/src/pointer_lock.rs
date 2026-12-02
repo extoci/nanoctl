@@ -194,7 +194,8 @@ mod windows {
     use std::{marker::PhantomData, mem::size_of, ptr, rc::Rc};
     use windows_sys::{
         Win32::{
-            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
             System::LibraryLoader::GetModuleHandleW,
             UI::{
                 Input::{
@@ -204,9 +205,9 @@ mod windows {
                 },
                 WindowsAndMessaging::{
                     CREATESTRUCTW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                    GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-                    HWND_MESSAGE, RegisterClassW, SetWindowLongPtrW, ShowCursor, UnregisterClassW,
-                    WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
+                    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
+                    HWND_MESSAGE, RegisterClassW, SetCursorPos, SetWindowLongPtrW, ShowCursor,
+                    UnregisterClassW, WM_INPUT, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
                 },
             },
         },
@@ -234,9 +235,26 @@ mod windows {
             unsafe {
                 let foreground = GetForegroundWindow();
                 let mut rect = RECT::default();
-                if foreground.is_null() || GetWindowRect(foreground, &mut rect) == 0 {
+                if foreground.is_null()
+                    || GetClientRect(foreground, &mut rect) == 0
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                {
                     return None;
                 }
+                let mut center = POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                };
+                if ClientToScreen(foreground, &mut center) == 0 {
+                    return None;
+                }
+                let rect = RECT {
+                    left: center.x,
+                    top: center.y,
+                    right: center.x + 1,
+                    bottom: center.y + 1,
+                };
                 let instance = GetModuleHandleW(ptr::null());
                 if instance.is_null() {
                     return None;
@@ -286,7 +304,8 @@ mod windows {
                     return None;
                 }
                 capture.registered = true;
-                if ClipCursor(&rect) == 0 {
+                // Keep gameplay clicks away from the title bar and window controls.
+                if SetCursorPos(center.x, center.y) == 0 || ClipCursor(&rect) == 0 {
                     return None;
                 }
                 capture.confined = true;
