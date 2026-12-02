@@ -81,7 +81,7 @@ struct AppView {
     status: String,
     stats: String,
     connecting: bool,
-    reconnecting: bool,
+    reconnect: ReconnectState,
     controls: bool,
     view_w: f64,
     view_h: f64,
@@ -124,8 +124,11 @@ impl Render for AppView {
         }
         self.window_active = active;
         while let Ok(e) = self.events.try_recv() {
-            let video_recovered = self.reconnecting && matches!(&e, Event::Frame(_));
-            self.reconnecting = reconnecting_after_event(self.reconnecting, &e);
+            let was_reconnecting = self.reconnect.reconnecting;
+            if !self.reconnect.observe(&e) {
+                continue;
+            }
+            let video_recovered = was_reconnecting && !self.reconnect.reconnecting;
             match e {
                 Event::Progress(s) => {
                     self.status = s.into();
@@ -133,13 +136,13 @@ impl Render for AppView {
                 }
                 Event::Host(h) => {
                     self.host = Some(*h);
-                    if !self.reconnecting {
+                    if !self.reconnect.reconnecting {
                         self.status = "Connected".into();
                         push_log(&mut self.logs, self.status.clone());
                     }
                     self.connecting = false;
                 }
-                Event::Frame(_f) => {
+                Event::Frame { frame: _f, .. } => {
                     if video_recovered {
                         self.status = "Connected".into();
                         push_log(&mut self.logs, self.status.clone());
@@ -159,6 +162,7 @@ impl Render for AppView {
                 Event::Closed {
                     reason: s,
                     reconnecting: false,
+                    ..
                 } => {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
@@ -167,12 +171,13 @@ impl Render for AppView {
                 Event::Closed {
                     reason: s,
                     reconnecting: true,
+                    ..
                 } => {
                     self.status = format!("Reconnecting: {s}");
                     push_log(&mut self.logs, self.status.clone());
                 }
                 Event::InputReady => {
-                    if !self.reconnecting {
+                    if !self.reconnect.reconnecting {
                         self.status = "Connected".into();
                     }
                     self.connecting = false;
@@ -320,7 +325,7 @@ impl Render for AppView {
                             .child(surface(_f).object_fit(VIDEO_OBJECT_FIT).size_full()),
                     );
                 }
-                if self.reconnecting {
+                if self.reconnect.reconnecting {
                     let detail = if self.status.is_empty() {
                         "Reconnecting to host…".to_string()
                     } else {
@@ -1808,7 +1813,7 @@ impl AppView {
         self.frame_h = 0.0;
         self.stats.clear();
         self.connecting = false;
-        self.reconnecting = false;
+        self.reconnect = ReconnectState::default();
         self.more_open = false;
         self.clipboard_prompt = false;
         self.pending_clipboard = None;
@@ -1991,12 +1996,37 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<Event>) {
 // Paint exactly the rectangle used to normalize remote pointer coordinates.
 const VIDEO_OBJECT_FIT: gpui::ObjectFit = gpui::ObjectFit::Fill;
 
-fn reconnecting_after_event(reconnecting: bool, event: &Event) -> bool {
-    match event {
-        Event::Closed { reconnecting, .. } => *reconnecting,
-        Event::Frame(_) => false,
-        // Signaling and input can recover while video is still stalled.
-        _ => reconnecting,
+#[derive(Default)]
+struct ReconnectState {
+    reconnecting: bool,
+    minimum_generation: u64,
+}
+
+impl ReconnectState {
+    // Reject late decoder output before it can change the HUD or displayed frame.
+    fn observe(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Closed {
+                generation,
+                reconnecting,
+                ..
+            } => {
+                self.minimum_generation = self
+                    .minimum_generation
+                    .max(generation.saturating_add(u64::from(*reconnecting)));
+                self.reconnecting = *reconnecting;
+            }
+            Event::Frame { generation, .. } => {
+                if *generation < self.minimum_generation {
+                    return false;
+                }
+                self.minimum_generation = *generation;
+                self.reconnecting = false;
+            }
+            // Signaling and input can recover while video is still stalled.
+            _ => {}
+        }
+        true
     }
 }
 
@@ -2192,7 +2222,7 @@ fn main() {
                         status: String::new(),
                         stats: String::new(),
                         connecting: false,
-                        reconnecting: false,
+                        reconnect: ReconnectState::default(),
                         controls: false,
                         view_w: 1120.0,
                         view_h: 760.0,
@@ -2858,6 +2888,49 @@ mod input_tests {
 mod windowing_tests {
     use super::*;
 
+    #[test]
+    fn reconnect_hud_ignores_frames_from_the_closed_connection() {
+        #[cfg(target_os = "macos")]
+        let frame = decoder::SendFrame(
+            core_video::pixel_buffer::CVPixelBuffer::new(
+                core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+                2,
+                2,
+                None,
+            )
+            .expect("test video frame"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = decoder::SendFrame;
+        let mut state = ReconnectState::default();
+        assert!(state.observe(&Event::Frame {
+            generation: 7,
+            frame: frame.clone()
+        }));
+        state.observe(&Event::Closed {
+            generation: 7,
+            reason: "Transport closed".into(),
+            reconnecting: true,
+        });
+        assert!(state.reconnecting);
+        assert!(!state.observe(&Event::Frame {
+            generation: 7,
+            frame: frame.clone()
+        }));
+        assert!(state.reconnecting);
+        assert!(state.observe(&Event::Frame {
+            generation: 8,
+            frame: frame.clone()
+        }));
+        assert!(!state.reconnecting);
+        // Old callbacks stay rejected after the new connection has recovered.
+        assert!(!state.observe(&Event::Frame {
+            generation: 7,
+            frame
+        }));
+        assert!(!state.reconnecting);
+    }
+
     fn host(name: &str, url: &str, online: bool) -> DiscoveredHost {
         DiscoveredHost {
             hostName: name.to_string(),
@@ -2871,6 +2944,7 @@ mod windowing_tests {
     #[test]
     fn reconnect_hud_waits_for_decoded_video_and_clears_on_terminal_close() {
         let closed = |reconnecting| Event::Closed {
+            generation: 1,
             reason: "Transport closed".into(),
             reconnecting,
         };
@@ -2884,9 +2958,11 @@ mod windowing_tests {
             viewer: ViewerInfo { mayControl: true },
             capabilities: Capabilities::default(),
         }));
-        assert!(!reconnecting_after_event(false, &host));
-        let mut reconnecting = reconnecting_after_event(false, &closed(true));
-        assert!(reconnecting);
+        let mut state = ReconnectState::default();
+        state.observe(&host);
+        assert!(!state.reconnecting);
+        state.observe(&closed(true));
+        assert!(state.reconnecting);
         for event in [
             Event::Progress("Signaling"),
             host,
@@ -2895,8 +2971,8 @@ mod windowing_tests {
             Event::Stats("0 fps".into()),
             Event::Error("Waiting for video".into()),
         ] {
-            reconnecting = reconnecting_after_event(reconnecting, &event);
-            assert!(reconnecting);
+            state.observe(&event);
+            assert!(state.reconnecting);
         }
         #[cfg(target_os = "macos")]
         let frame = decoder::SendFrame(
@@ -2910,11 +2986,15 @@ mod windowing_tests {
         );
         #[cfg(not(target_os = "macos"))]
         let frame = decoder::SendFrame;
-        reconnecting = reconnecting_after_event(reconnecting, &Event::Frame(frame));
-        assert!(!reconnecting);
-        reconnecting = reconnecting_after_event(reconnecting, &closed(true));
-        assert!(reconnecting);
-        assert!(!reconnecting_after_event(reconnecting, &closed(false)));
+        state.observe(&Event::Frame {
+            generation: 2,
+            frame,
+        });
+        assert!(!state.reconnecting);
+        state.observe(&closed(true));
+        assert!(state.reconnecting);
+        state.observe(&closed(false));
+        assert!(!state.reconnecting);
     }
 
     #[test]

@@ -24,11 +24,18 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 pub enum Event {
     Progress(&'static str),
     Host(Box<HostInfo>),
-    Frame(SendFrame),
+    Frame {
+        generation: u64,
+        frame: SendFrame,
+    },
     Stats(String),
     Log(String),
     Error(String),
-    Closed { reason: String, reconnecting: bool },
+    Closed {
+        generation: u64,
+        reason: String,
+        reconnecting: bool,
+    },
     ClipboardAvailable,
     ClipboardText(String),
     Hosts(Vec<DiscoveredHost>),
@@ -97,12 +104,20 @@ async fn connect_loop(
     wants: Arc<AtomicBool>,
 ) {
     let mut attempt = 0u32;
+    let mut generation = 0u64;
     while wants.load(Ordering::SeqCst) {
         attempt += 1;
+        generation += 1;
         let mut gamepad_task = SessionTask(None);
         let result = {
-            let connection =
-                connect_once(&endpoint, &events, &settings, &commands, &mut gamepad_task);
+            let connection = connect_once(
+                &endpoint,
+                &events,
+                &settings,
+                &commands,
+                &mut gamepad_task,
+                generation,
+            );
             tokio::pin!(connection);
             loop {
                 tokio::select! {
@@ -121,6 +136,7 @@ async fn connect_loop(
             Some(Ok(reason)) => {
                 let _ = events
                     .send(Event::Closed {
+                        generation,
                         reason,
                         reconnecting: false,
                     })
@@ -138,6 +154,7 @@ async fn connect_loop(
                     || !wants.load(Ordering::SeqCst);
                 let _ = events
                     .send(Event::Closed {
+                        generation,
                         reason: text,
                         reconnecting: !fatal,
                     })
@@ -353,6 +370,7 @@ async fn connect_once(
     settings: &HostSettings,
     commands: &Receiver<Command>,
     gamepad_task: &mut SessionTask,
+    generation: u64,
 ) -> Result<String> {
     let _ = events.send(Event::Progress("Signaling")).await;
     let mut request = endpoint
@@ -525,7 +543,10 @@ async fn connect_once(
                     state.frames += 1;
                     state.fault = false;
                     drop(state);
-                    let _ = ev.try_send(Event::Frame(f));
+                    let _ = ev.try_send(Event::Frame {
+                        generation,
+                        frame: f,
+                    });
                 }
                 Err(e) => {
                     output.lock().unwrap().fault = true;
