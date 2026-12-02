@@ -340,9 +340,21 @@ private struct StatsOverlay: View {
     }
 }
 
+enum SessionOverlayMode: Equatable {
+    case connecting
+    case externalDisplay
+    case live
+}
+
 /// The desktop fills the whole screen; controls live in one glass button
 /// that expands on tap and gets out of the way otherwise.
 struct SessionView: View {
+    static func overlayMode(progress: ConnectProgress, external: Bool) -> SessionOverlayMode {
+        if progress.stage != .live || progress.failure != nil { return .connecting }
+        if external { return .externalDisplay }
+        return .live
+    }
+
     let desktop: Desktop
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
@@ -357,19 +369,8 @@ struct SessionView: View {
             StageView(stage: desktop.stage)
                 .ignoresSafeArea()
 
-            if model.external {
-                VStack(spacing: 8) {
-                    Text("Showing on your TV")
-                        .font(.headline)
-                    Text("Use this screen as a trackpad.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(28)
-                .glass(in: RoundedRectangle(cornerRadius: 30, style: .continuous), interactive: false)
-                .foregroundStyle(.white.opacity(0.82))
-                .allowsHitTesting(false)
-            } else if model.connectProgress.stage != .live {
+            switch Self.overlayMode(progress: model.connectProgress, external: model.external) {
+            case .connecting:
                 VStack(spacing: 18) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.hostName ?? "nanoctl")
@@ -400,6 +401,20 @@ struct SessionView: View {
                 .frame(maxWidth: 342)
                 .glass(in: RoundedRectangle(cornerRadius: 34, style: .continuous), interactive: false)
                 .shadow(color: .black.opacity(0.34), radius: 30, y: 14)
+            case .externalDisplay:
+                VStack(spacing: 8) {
+                    Text("Showing on your TV")
+                        .font(.headline)
+                    Text("Use this screen as a trackpad.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(28)
+                .glass(in: RoundedRectangle(cornerRadius: 30, style: .continuous), interactive: false)
+                .foregroundStyle(.white.opacity(0.82))
+                .allowsHitTesting(false)
+            case .live:
+                EmptyView()
             }
         }
         .overlay(alignment: .bottomLeading) {
