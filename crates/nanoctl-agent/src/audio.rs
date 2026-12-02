@@ -552,6 +552,13 @@ where
             }
         },
         move |error| {
+            // WASAPI loopback emits BufferUnderrun periodically when output audio is
+            // silent or momentarily starved; treat it as transient instead of tearing
+            // down and restarting the loopback stream every two seconds.
+            if matches!(error, cpal::StreamError::BufferUnderrun) {
+                tracing::debug!(%error, "loopback capture buffer underrun");
+                return;
+            }
             tracing::warn!(%error, "loopback capture failed");
             if let Some(failed) = failed.take() {
                 let _ = failed.send(());

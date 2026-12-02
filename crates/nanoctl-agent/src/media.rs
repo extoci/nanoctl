@@ -2979,47 +2979,45 @@ impl EncoderBackend {
         target_width: u32,
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
-        loop {
-            let active = self.active.as_mut().context("no active video encoder")?;
-            let encoded = active
-                .encoder
-                .encode_d3d11(gpu, target_width, target_height)
-                .and_then(|frame| {
-                    if let Some(frame) = frame {
-                        if active.needs_initial_idr {
-                            crate::codec::validate_initial_access_unit(
-                                self.settings.codec,
-                                &frame.bytes,
-                            )?;
-                            active.needs_initial_idr = false;
-                        }
-                        Ok(Some(frame))
-                    } else {
-                        Ok(None)
+        let active = self.active.as_mut().context("no active video encoder")?;
+        let encoded = active
+            .encoder
+            .encode_d3d11(gpu, target_width, target_height)
+            .and_then(|frame| {
+                if let Some(frame) = frame {
+                    if active.needs_initial_idr {
+                        crate::codec::validate_initial_access_unit(
+                            self.settings.codec,
+                            &frame.bytes,
+                        )?;
+                        active.needs_initial_idr = false;
                     }
-                });
-            match encoded {
-                Ok(frame) => return Ok(frame),
-                Err(error) => {
-                    // A TDR is temporary. Keep the hardware backend selected
-                    // and let capture recover before binding a new device.
-                    if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) {
-                        return Err(error);
-                    }
-                    let Some(hardware) = active.hardware else {
-                        return Err(error);
-                    };
-                    tracing::warn!(backend = hardware.name, %error, "GPU-direct hardware encode failed; switching encoder backend");
-                    self.activate_next(Some(error.context(hardware.name)))?;
-                    if self
-                        .active
-                        .as_ref()
-                        .and_then(|active| active.hardware)
-                        .is_none()
-                    {
-                        return Ok(None);
-                    }
+                    Ok(Some(frame))
+                } else {
+                    Ok(None)
                 }
+            });
+        match encoded {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                // A TDR is temporary. Keep the hardware backend selected
+                // and let capture recover before binding a new device.
+                if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) {
+                    return Err(error);
+                }
+                let Some(hardware) = active.hardware else {
+                    return Err(error);
+                };
+                // Keep the hardware backend selected and fall back to CPU-uploaded
+                // hardware encode rather than disqualifying the only hardware
+                // encoder for AV1/HEVC. If CPU-uploaded encode also fails, the
+                // CPU path will advance to the next backend.
+                tracing::warn!(
+                    backend = hardware.name,
+                    %error,
+                    "GPU-direct hardware encode failed; falling back to CPU-uploaded hardware encode"
+                );
+                Ok(None)
             }
         }
     }
@@ -6996,6 +6994,56 @@ mod tests {
             assert_eq!(backend.id(), FAILING_HARDWARE.id);
             assert_eq!(backend.remaining_hardware.len(), 1);
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gpu_direct_failure_falls_back_to_cpu_on_same_hardware_backend() {
+        struct FailingDirectHardware;
+
+        impl FrameEncoder for FailingDirectHardware {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                Ok(EncodedFrame {
+                    bytes: vec![
+                        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65,
+                    ],
+                    width: 64,
+                    height: 64,
+                })
+            }
+            fn encode_d3d11(
+                &mut self,
+                _: &crate::windows_gpu::GpuTexture,
+                _: u32,
+                _: u32,
+            ) -> anyhow::Result<Option<EncodedFrame>> {
+                anyhow::bail!("hardware MFT produced no output before the watchdog deadline")
+            }
+        }
+
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
+        let mut backend = EncoderBackend {
+            active: Some(super::ActiveEncoder {
+                hardware: Some(&FAILING_HARDWARE),
+                encoder: Box::new(FailingDirectHardware),
+                needs_initial_idr: true,
+            }),
+            remaining_hardware: &[ALTERNATE],
+            preference: EncoderPreference::Auto,
+            settings: TEST_SETTINGS,
+            dimensions: (64, 64),
+            network_constrained: false,
+        };
+        assert!(backend.encode_d3d11(&gpu, 64, 64).unwrap().is_none());
+        assert_eq!(backend.id(), FAILING_HARDWARE.id);
+        assert_eq!(backend.remaining_hardware.len(), 1);
     }
 
     #[test]

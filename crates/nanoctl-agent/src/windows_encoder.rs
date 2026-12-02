@@ -412,6 +412,36 @@ impl WindowsEncoder {
         width: u32,
         height: u32,
     ) -> Result<Option<EncodedFrame>> {
+        match self.encode_gpu_frame_inner(gpu, width, height) {
+            Ok(frame) => Ok(frame),
+            Err(error) if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) => {
+                Err(error)
+            }
+            Err(error) => {
+                // Fall back to CPU-uploaded input on the same Media Foundation hardware
+                // encoder instead of disqualifying hardware encoding for AV1/HEVC/H.264.
+                tracing::warn!(
+                    codec = self.codec.label(),
+                    %error,
+                    "GPU-direct hardware encode failed; falling back to CPU-uploaded hardware encode"
+                );
+                if let Some(mut active) = self.active.take() {
+                    let _ = active.shutdown();
+                }
+                self.gpu = None;
+                self.reconfigure = true;
+                self.force_keyframe = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn encode_gpu_frame_inner(
+        &mut self,
+        gpu: &crate::windows_gpu::GpuTexture,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<EncodedFrame>> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
