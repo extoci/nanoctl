@@ -95,6 +95,9 @@ struct AppView {
     frame_w: f64,
     frame_h: f64,
     mods: (bool, bool, bool, bool),
+    capslock: bool,
+    keys: RemoteKeys,
+    mouse_buttons: RemoteMouseButtons,
     focus_subscription: Option<Subscription>,
     window_active: bool,
     last_input: Instant,
@@ -113,9 +116,7 @@ impl Render for AppView {
         self.view_h = f32::from(vp.height) as f64;
         let active = window.is_window_active();
         if self.window_active && !active {
-            if let Some(session) = &self.session {
-                session.send_input(vec![7]);
-            }
+            self.release_remote_inputs();
         }
         self.window_active = active;
         while let Ok(e) = self.events.try_recv() {
@@ -150,6 +151,9 @@ impl Render for AppView {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
                     self.session = None;
+                    self.mods = (false, false, false, false);
+                    self.keys.clear();
+                    self.mouse_buttons.clear();
                     #[cfg(target_os = "macos")]
                     {
                         self.frame = None;
@@ -211,7 +215,7 @@ impl Render for AppView {
             .bg(rgb(0x050505))
             .text_color(rgb(0xf2f2f2))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.key(e, true, cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, w, cx)))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
             .on_modifiers_changed(
                 cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)),
@@ -241,14 +245,36 @@ impl Render for AppView {
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.more_open = false;
-                        this.mouse(e, true, 0);
+                        this.mouse(e, 0);
                         cx.notify();
                     }),
                 )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e, 0)),
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.more_open = false;
+                        this.mouse(e, 1);
+                        cx.notify();
+                    }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.more_open = false;
+                        this.mouse(e, 2);
+                        cx.notify();
+                    }),
+                )
+                // Release forwarded buttons before controls can stop the bubble phase.
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, _| {
+                    let button = match e.button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => return,
+                    };
+                    this.mouse_up(e, button);
+                }))
                 .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| this.wheel(e)));
             #[cfg(target_os = "macos")]
             let rendered_frame = self.frame.clone();
@@ -364,6 +390,22 @@ impl Render for AppView {
                     MouseButton::Left,
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
             if show_controls {
                 chrome = chrome
@@ -452,6 +494,22 @@ impl Render for AppView {
                             MouseButton::Left,
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Middle,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
                         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                         .child(menu_value_row(
                             cx,
@@ -505,6 +563,7 @@ impl Render for AppView {
                             "Disconnect",
                             "menu-disconnect",
                             |this, _, cx| {
+                                this.release_remote_inputs();
                                 if let Some(s) = this.session.take() {
                                     s.disconnect()
                                 }
@@ -1495,51 +1554,18 @@ impl AppView {
         }
         cx.notify()
     }
-    fn key_code(key: &str) -> String {
-        match key {
-            "space" => "Space".into(),
-            "enter" => "Enter".into(),
-            "tab" => "Tab".into(),
-            "backspace" => "Backspace".into(),
-            "escape" => "Escape".into(),
-            "delete" => "Delete".into(),
-            "home" => "Home".into(),
-            "end" => "End".into(),
-            "left" => "ArrowLeft".into(),
-            "right" => "ArrowRight".into(),
-            "up" => "ArrowUp".into(),
-            "down" => "ArrowDown".into(),
-            x if x.len() == 1 => {
-                let c = x.chars().next().unwrap();
-                if c.is_ascii_alphabetic() {
-                    format!("Key{}", c.to_ascii_uppercase())
-                } else if c.is_ascii_digit() {
-                    format!("Digit{c}")
-                } else {
-                    format!("Key{}", c.to_ascii_uppercase())
-                }
+    fn release_remote_inputs(&mut self) {
+        self.mods = (false, false, false, false);
+        self.mouse_buttons.clear();
+        let releases = self.keys.release_all();
+        if let Some(session) = &self.session {
+            for release in releases {
+                session.send_input(release);
             }
-            x => x.into(),
+            session.send_input(encode_release());
         }
     }
-    fn key_name(s: &str) -> &str {
-        match s {
-            "cmd" | "super" => "Meta",
-            "ctrl" => "Control",
-            "alt" => "Alt",
-            "shift" => "Shift",
-            "enter" => "Enter",
-            "backspace" => "Backspace",
-            "escape" => "Escape",
-            "space" => " ",
-            "left" => "ArrowLeft",
-            "right" => "ArrowRight",
-            "up" => "ArrowUp",
-            "down" => "ArrowDown",
-            x => x,
-        }
-    }
-    fn key(&mut self, e: &KeyDownEvent, down: bool, cx: &mut Context<Self>) {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.more_open && e.keystroke.key == "escape" {
             self.more_open = false;
             cx.notify();
@@ -1555,7 +1581,31 @@ impl AppView {
                 }
                 return;
             }
+            if self.show_logs {
+                if e.keystroke.key == "escape" {
+                    self.show_logs = false;
+                    self.editing = true;
+                    cx.notify();
+                }
+                return;
+            }
             if self.editing {
+                let mods = e.keystroke.modifiers;
+                if (mods.platform || mods.control) && e.keystroke.key.eq_ignore_ascii_case("v") {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|x| x.text()) {
+                        let pasted = sanitize_pasted_address(&text);
+                        if !pasted.is_empty() {
+                            self.address.push_str(&pasted);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                if mods.platform && e.keystroke.key == "backspace" {
+                    self.address.clear();
+                    cx.notify();
+                    return;
+                }
                 if e.keystroke.key == "enter" {
                     self.start(cx);
                     return;
@@ -1563,49 +1613,71 @@ impl AppView {
                 if e.keystroke.key == "backspace" {
                     self.address.pop();
                 } else if let Some(c) = &e.keystroke.key_char {
-                    self.address.push_str(c)
+                    if !mods.control && !mods.platform {
+                        self.address.push_str(c);
+                    }
                 }
                 cx.notify()
             }
             return;
         }
-        let k = e.keystroke.key.clone();
-        let key = e
-            .keystroke
-            .key_char
-            .clone()
-            .unwrap_or_else(|| Self::key_name(&k).to_string());
-        let key = if k == "cmd"
-            && self
-                .host
-                .as_ref()
-                .is_some_and(|h| h.platform.as_deref() == Some("windows"))
-            && self.store.command_to_control
-        {
-            "Control".into()
-        } else {
-            key
-        };
-        let code = Self::key_code(&k);
-        if let Some(b) = encode_key(down, e.is_held, &code, &key) {
+        if let Some(press) = session_shortcut_press(e) {
+            let SessionShortcutPress::Fresh(shortcut) = press else {
+                return;
+            };
+            self.release_remote_inputs();
+            match shortcut {
+                SessionShortcut::Disconnect => {
+                    if let Some(s) = self.session.take() {
+                        s.disconnect();
+                    }
+                    self.status.clear();
+                }
+                SessionShortcut::ToggleStats => {
+                    self.store.show_stats = !self.store.show_stats;
+                    self.store.save();
+                }
+                SessionShortcut::ToggleFullscreen => {
+                    window.toggle_fullscreen();
+                }
+                SessionShortcut::PasteClipboard => {
+                    self.paste_host(cx);
+                }
+                SessionShortcut::ToggleAudio => {
+                    self.toggle_audio(cx);
+                    return;
+                }
+                SessionShortcut::ToggleControls => {
+                    self.controls = !self.controls;
+                    self.controls_touched = Instant::now();
+                    if !self.controls {
+                        self.more_open = false;
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let windows_host = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.platform.as_deref() == Some("windows"));
+        if let Some(b) = self.keys.press(
+            &e.keystroke.key,
+            e.keystroke.key_char.as_deref(),
+            windows_host,
+            self.store.command_to_control,
+            e.is_held,
+        ) {
             if let Some(s) = &self.session {
                 s.send_input(b)
             }
         }
     }
     fn key_up(&mut self, e: &gpui::KeyUpEvent, _: &mut Context<Self>) {
-        if self.session.is_some() {
-            let k = e.keystroke.key.clone();
-            let key = e
-                .keystroke
-                .key_char
-                .clone()
-                .unwrap_or_else(|| Self::key_name(&k).to_string());
-            let code = Self::key_code(&k);
-            if let Some(b) = encode_key(false, false, &code, &key) {
-                if let Some(s) = &self.session {
-                    s.send_input(b)
-                }
+        if let Some(b) = self.keys.release(&e.keystroke.key) {
+            if let Some(s) = &self.session {
+                s.send_input(b)
             }
         }
     }
@@ -1635,6 +1707,12 @@ impl AppView {
         }
     }
     fn modifiers_changed(&mut self, e: &ModifiersChangedEvent, _: &mut Context<Self>) {
+        let capslock = capslock_changed(&mut self.capslock, e);
+        if let (Some(session), Some(keys)) = (&self.session, capslock) {
+            for key in keys {
+                session.send_input(key);
+            }
+        }
         if self.session.is_none() {
             self.mods = (
                 e.modifiers.control,
@@ -1678,36 +1756,27 @@ impl AppView {
         }
         self.mods = current;
     }
-    fn mouse(&mut self, e: &MouseDownEvent, down: bool, b: u8) {
-        if let Some(s) = &self.session {
-            s.send_input(encode_pointer_button(
-                down,
-                b,
-                self.normalized(e.position.x.into(), e.position.y.into()).0,
-                self.normalized(e.position.x.into(), e.position.y.into()).1,
-            ))
+    fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
+        if let Some(session) = &self.session {
+            let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+            session.send_input(self.mouse_buttons.press(button, x, y));
         }
     }
-    fn mouse_up(&mut self, e: &MouseUpEvent, b: u8) {
-        if let Some(s) = &self.session {
-            s.send_input(encode_pointer_button(
-                false,
-                b,
-                self.normalized(e.position.x.into(), e.position.y.into()).0,
-                self.normalized(e.position.x.into(), e.position.y.into()).1,
-            ))
+    fn mouse_up(&mut self, e: &MouseUpEvent, button: u8) {
+        let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+        if let Some(bytes) = self.mouse_buttons.release(button, x, y) {
+            if let Some(session) = &self.session {
+                session.send_input(bytes);
+            }
         }
     }
     fn wheel(&mut self, e: &ScrollWheelEvent) {
         if let Some(s) = &self.session {
-            let d = e.delta.pixel_delta(gpui::px(20.));
+            let Some((dx, dy)) = scroll_delta_pixels(e.delta) else {
+                return;
+            };
             let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-            s.send_input(encode_wheel(
-                x,
-                y,
-                f64::from(f32::from(d.x)),
-                f64::from(f32::from(d.y)),
-            ))
+            s.send_input(encode_wheel(x, y, dx, dy))
         }
     }
     fn controls_click(&mut self, cx: &mut Context<Self>) {
@@ -1804,7 +1873,7 @@ fn main() {
                     window_min_size: Some(size(px(560.), px(600.))),
                     ..Default::default()
                 },
-                |_, cx| {
+                |window, cx| {
                     let (tx, rx) = async_channel::unbounded();
                     let recents = store.recents.clone();
                     discover_hosts(recents, tx.clone());
@@ -1839,6 +1908,9 @@ fn main() {
                         frame_w: 0.0,
                         frame_h: 0.0,
                         mods: (false, false, false, false),
+                        capslock: window.capslock().on,
+                        keys: RemoteKeys::default(),
+                        mouse_buttons: RemoteMouseButtons::default(),
                         focus_subscription: None,
                         window_active: true,
                         last_input: Instant::now(),
@@ -1858,4 +1930,625 @@ fn main() {
         })
         .unwrap();
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionShortcut {
+    Disconnect,
+    ToggleStats,
+    ToggleFullscreen,
+    PasteClipboard,
+    ToggleAudio,
+    ToggleControls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionShortcutPress {
+    Fresh(SessionShortcut),
+    Held,
+}
+
+fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> {
+    let mods = event.keystroke.modifiers;
+    let shortcut = match_session_shortcut(
+        &event.keystroke.key,
+        mods.control,
+        mods.alt,
+        mods.shift,
+        mods.platform,
+    )?;
+    Some(if event.is_held {
+        SessionShortcutPress::Held
+    } else {
+        SessionShortcutPress::Fresh(shortcut)
+    })
+}
+
+#[derive(Default)]
+struct RemoteKeys(std::collections::BTreeMap<String, (String, String)>);
+
+impl RemoteKeys {
+    fn press(
+        &mut self,
+        raw_key: &str,
+        key_char: Option<&str>,
+        windows_host: bool,
+        command_to_control: bool,
+        repeat: bool,
+    ) -> Option<Vec<u8>> {
+        let physical_code = dom_key_code(raw_key);
+        if let Some((code, key)) = self.0.get(&physical_code) {
+            return encode_key(true, repeat, code, key);
+        }
+        let (code, key) = map_key_for_host(raw_key, key_char, windows_host, command_to_control);
+        let bytes = encode_key(true, repeat, &code, &key)?;
+        self.0.insert(physical_code, (code, key));
+        Some(bytes)
+    }
+
+    fn release(&mut self, raw_key: &str) -> Option<Vec<u8>> {
+        let (code, key) = self.0.remove(&dom_key_code(raw_key))?;
+        encode_key(false, false, &code, &key)
+    }
+
+    fn release_all(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.0)
+            .into_values()
+            .filter_map(|(code, key)| encode_key(false, false, &code, &key))
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[derive(Default)]
+struct RemoteMouseButtons([bool; 3]);
+
+impl RemoteMouseButtons {
+    fn press(&mut self, button: u8, x: f64, y: f64) -> Vec<u8> {
+        self.0[button as usize] = true;
+        encode_pointer_button(true, button, x, y)
+    }
+
+    fn release(&mut self, button: u8, x: f64, y: f64) -> Option<Vec<u8>> {
+        std::mem::take(&mut self.0[button as usize])
+            .then(|| encode_pointer_button(false, button, x, y))
+    }
+
+    fn clear(&mut self) {
+        self.0 = [false; 3];
+    }
+}
+
+fn capslock_changed(previous: &mut bool, event: &ModifiersChangedEvent) -> Option<[Vec<u8>; 2]> {
+    if std::mem::replace(previous, event.capslock.on) == event.capslock.on {
+        return None;
+    }
+    // Caps Lock is a latch. Each state change needs a complete press and release.
+    Some([
+        encode_key(true, false, "CapsLock", "CapsLock")?,
+        encode_key(false, false, "CapsLock", "CapsLock")?,
+    ])
+}
+
+fn match_session_shortcut(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Option<SessionShortcut> {
+    if ctrl && platform && !alt && !shift && key.eq_ignore_ascii_case("f") {
+        return Some(SessionShortcut::ToggleFullscreen);
+    }
+    if ctrl && alt && shift && !platform {
+        return match key.to_ascii_lowercase().as_str() {
+            "q" => Some(SessionShortcut::Disconnect),
+            "s" => Some(SessionShortcut::ToggleStats),
+            "f" => Some(SessionShortcut::ToggleFullscreen),
+            "v" => Some(SessionShortcut::PasteClipboard),
+            "m" => Some(SessionShortcut::ToggleAudio),
+            "h" => Some(SessionShortcut::ToggleControls),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn sanitize_pasted_address(text: &str) -> String {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn dom_key_code(key: &str) -> String {
+    match key {
+        "space" => "Space".into(),
+        "enter" => "Enter".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "Backspace".into(),
+        "escape" => "Escape".into(),
+        "delete" => "Delete".into(),
+        "insert" => "Insert".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "capslock" => "CapsLock".into(),
+        "left" => "ArrowLeft".into(),
+        "right" => "ArrowRight".into(),
+        "up" => "ArrowUp".into(),
+        "down" => "ArrowDown".into(),
+        "cmd" | "super" => "MetaLeft".into(),
+        "ctrl" => "ControlLeft".into(),
+        "alt" => "AltLeft".into(),
+        "shift" => "ShiftLeft".into(),
+        "!" => "Digit1".into(),
+        "@" => "Digit2".into(),
+        "#" => "Digit3".into(),
+        "$" => "Digit4".into(),
+        "%" => "Digit5".into(),
+        "^" => "Digit6".into(),
+        "&" => "Digit7".into(),
+        "*" => "Digit8".into(),
+        "(" => "Digit9".into(),
+        ")" => "Digit0".into(),
+        "-" | "_" => "Minus".into(),
+        "=" | "+" => "Equal".into(),
+        "[" | "{" => "BracketLeft".into(),
+        "]" | "}" => "BracketRight".into(),
+        "\\" | "|" => "Backslash".into(),
+        ";" | ":" => "Semicolon".into(),
+        "'" | "\"" => "Quote".into(),
+        "`" | "~" => "Backquote".into(),
+        "," | "<" => "Comma".into(),
+        "." | ">" => "Period".into(),
+        "/" | "?" => "Slash".into(),
+        "f1" => "F1".into(),
+        "f2" => "F2".into(),
+        "f3" => "F3".into(),
+        "f4" => "F4".into(),
+        "f5" => "F5".into(),
+        "f6" => "F6".into(),
+        "f7" => "F7".into(),
+        "f8" => "F8".into(),
+        "f9" => "F9".into(),
+        "f10" => "F10".into(),
+        "f11" => "F11".into(),
+        "f12" => "F12".into(),
+        x if x.len() == 1 => {
+            let c = x.chars().next().unwrap();
+            if c.is_ascii_alphabetic() {
+                format!("Key{}", c.to_ascii_uppercase())
+            } else if c.is_ascii_digit() {
+                format!("Digit{c}")
+            } else {
+                x.into()
+            }
+        }
+        x => x.into(),
+    }
+}
+
+fn dom_key_name(s: &str) -> &str {
+    match s {
+        "cmd" | "super" => "Meta",
+        "ctrl" => "Control",
+        "alt" => "Alt",
+        "shift" => "Shift",
+        "enter" => "Enter",
+        "tab" => "Tab",
+        "backspace" => "Backspace",
+        "delete" => "Delete",
+        "insert" => "Insert",
+        "escape" => "Escape",
+        "space" => " ",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "capslock" => "CapsLock",
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        x => x,
+    }
+}
+
+fn map_key_for_host(
+    raw_key: &str,
+    key_char: Option<&str>,
+    windows_host: bool,
+    command_to_control: bool,
+) -> (String, String) {
+    if matches!(raw_key, "cmd" | "super") && windows_host && command_to_control {
+        return ("ControlLeft".into(), "Control".into());
+    }
+    let key = key_char
+        .map(str::to_string)
+        .unwrap_or_else(|| dom_key_name(raw_key).to_string());
+    let code = dom_key_code(raw_key);
+    (code, key)
+}
+
+/// Converts a GPUI scroll delta into host-compatible pixel deltas.
+/// Standard 3-line mouse wheel notches map to 100px (matching `nanoctl-agent`'s
+/// `PIXELS_PER_NOTCH`). Negate both axes to convert GPUI's up-positive,
+/// left-positive deltas to the host's browser-style down-positive, right-positive deltas.
+fn scroll_delta_pixels(delta: gpui::ScrollDelta) -> Option<(f64, f64)> {
+    const PIXELS_PER_LINE: f32 = 100.0 / 3.0;
+    const MAX_DELTA: f64 = 2400.0;
+    let d = delta.pixel_delta(gpui::px(PIXELS_PER_LINE));
+    let dx = -f64::from(f32::from(d.x));
+    let dy = -f64::from(f32::from(d.y));
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+        return None;
+    }
+    Some((
+        dx.clamp(-MAX_DELTA, MAX_DELTA),
+        dy.clamp(-MAX_DELTA, MAX_DELTA),
+    ))
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn stream_buttons_release_during_capture_before_overlay_stops_bubbling() {
+        let mut buttons = RemoteMouseButtons::default();
+        for button in 0..3 {
+            // A press on an overlay never reaches the stream's press handler.
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+            let down = buttons.press(button, 0.25, 0.75);
+            assert_eq!(&down[..2], &[3, button]);
+
+            // Capture runs before the overlay's stop_propagation on mouse-up.
+            let up = buttons
+                .release(button, 0.5, 0.5)
+                .expect("release over overlay");
+            assert_eq!(&up[..2], &[3, 0x80 | button]);
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+        }
+        // Focus loss or a session shortcut releases all host inputs.
+        for button in 0..3 {
+            buttons.press(button, 0.5, 0.5);
+        }
+        buttons.clear();
+        for button in 0..3 {
+            assert_eq!(buttons.release(button, 0.5, 0.5), None);
+        }
+    }
+
+    #[test]
+    fn capslock_modifier_transitions_toggle_once_and_never_leave_the_key_held() {
+        let mut previous = false;
+        let mut packets = vec![];
+        for (on, shift, expected_toggle) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+            (true, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let event = ModifiersChangedEvent {
+                capslock: gpui::Capslock { on },
+                modifiers: gpui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            };
+            let toggle = capslock_changed(&mut previous, &event);
+            assert_eq!(toggle.is_some(), expected_toggle);
+            assert_eq!(previous, on);
+            if let Some(keys) = toggle {
+                packets.extend(keys);
+            }
+        }
+        assert_eq!(packets.len(), 6);
+        for pair in packets.chunks_exact(2) {
+            assert_eq!(
+                pair[0],
+                encode_key(true, false, "CapsLock", "CapsLock").unwrap()
+            );
+            assert_eq!(
+                pair[1],
+                encode_key(false, false, "CapsLock", "CapsLock").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn held_session_shortcuts_are_consumed_without_an_action() {
+        for (key, shortcut) in [
+            ("q", SessionShortcut::Disconnect),
+            ("s", SessionShortcut::ToggleStats),
+            ("f", SessionShortcut::ToggleFullscreen),
+            ("v", SessionShortcut::PasteClipboard),
+            ("m", SessionShortcut::ToggleAudio),
+            ("h", SessionShortcut::ToggleControls),
+        ] {
+            let mut event = KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    key: key.into(),
+                    modifiers: gpui::Modifiers {
+                        control: true,
+                        alt: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                is_held: false,
+            };
+            assert_eq!(
+                session_shortcut_press(&event),
+                Some(SessionShortcutPress::Fresh(shortcut))
+            );
+            event.is_held = true;
+            assert_eq!(
+                session_shortcut_press(&event),
+                Some(SessionShortcutPress::Held)
+            );
+            event.keystroke.modifiers = gpui::Modifiers::default();
+            assert_eq!(session_shortcut_press(&event), None);
+        }
+        let mut fullscreen = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "f".into(),
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    platform: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            is_held: false,
+        };
+        assert_eq!(
+            session_shortcut_press(&fullscreen),
+            Some(SessionShortcutPress::Fresh(
+                SessionShortcut::ToggleFullscreen
+            ))
+        );
+        fullscreen.is_held = true;
+        assert_eq!(
+            session_shortcut_press(&fullscreen),
+            Some(SessionShortcutPress::Held)
+        );
+    }
+
+    #[test]
+    fn scroll_directions_reach_the_wire_with_browser_signs() {
+        fn decoded_deltas(packet: &[u8]) -> (f64, f64) {
+            assert_eq!(packet[0], 4);
+            let x_len = (packet[5] & 0x0f) as usize;
+            let y_len = (packet[5] >> 4) as usize;
+            assert_eq!(packet.len(), 6 + x_len + y_len);
+            let decode = |bytes: &[u8]| {
+                let mut wide = [0; 8];
+                wide[..bytes.len()].copy_from_slice(bytes);
+                f64::from_be_bytes(wide)
+            };
+            (decode(&packet[6..6 + x_len]), decode(&packet[6 + x_len..]))
+        }
+        // The host accepts positive Y for down and positive X for right.
+        for (gpui_x, gpui_y, host_x, host_y) in [
+            (0.0, 3.0, 0.0, -100.0),    // up
+            (0.0, -3.0, 0.0, 100.0),    // down
+            (3.0, 0.0, -100.0, 0.0),    // left
+            (-3.0, 0.0, 100.0, 0.0),    // right
+            (-3.0, 3.0, 100.0, -100.0), // diagonal
+        ] {
+            for delta in [
+                gpui::ScrollDelta::Lines(gpui::point(gpui_x, gpui_y)),
+                gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(gpui_x * 100.0 / 3.0),
+                    gpui::px(gpui_y * 100.0 / 3.0),
+                )),
+            ] {
+                let (dx, dy) = scroll_delta_pixels(delta).unwrap();
+                let packet = encode_wheel(0.5, 0.5, dx, dy);
+                let (decoded_x, decoded_y) = decoded_deltas(&packet);
+                assert!((decoded_x - host_x).abs() < 0.01);
+                assert!((decoded_y - host_y).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn dom_key_code_maps_punctuation_function_and_nav_keys() {
+        assert_eq!(dom_key_code("-"), "Minus");
+        assert_eq!(dom_key_code("="), "Equal");
+        assert_eq!(dom_key_code("["), "BracketLeft");
+        assert_eq!(dom_key_code("]"), "BracketRight");
+        assert_eq!(dom_key_code("."), "Period");
+        assert_eq!(dom_key_code("/"), "Slash");
+        assert_eq!(dom_key_code("`"), "Backquote");
+        assert_eq!(dom_key_code("f1"), "F1");
+        assert_eq!(dom_key_code("f12"), "F12");
+        assert_eq!(dom_key_code("pageup"), "PageUp");
+        assert_eq!(dom_key_code("pagedown"), "PageDown");
+        assert_eq!(dom_key_code("a"), "KeyA");
+        assert_eq!(dom_key_code("7"), "Digit7");
+    }
+
+    #[test]
+    fn shifted_keys_release_the_same_identity_after_shift_is_released() {
+        for (shifted, plain, code) in [
+            ("!", "1", "Digit1"),
+            ("@", "2", "Digit2"),
+            ("#", "3", "Digit3"),
+            ("$", "4", "Digit4"),
+            ("%", "5", "Digit5"),
+            ("^", "6", "Digit6"),
+            ("&", "7", "Digit7"),
+            ("*", "8", "Digit8"),
+            ("(", "9", "Digit9"),
+            (")", "0", "Digit0"),
+            ("_", "-", "Minus"),
+            ("+", "=", "Equal"),
+            ("{", "[", "BracketLeft"),
+            ("}", "]", "BracketRight"),
+            ("|", "\\", "Backslash"),
+            (":", ";", "Semicolon"),
+            ("\"", "'", "Quote"),
+            ("~", "`", "Backquote"),
+            ("<", ",", "Comma"),
+            (">", ".", "Period"),
+            ("?", "/", "Slash"),
+            ("A", "a", "KeyA"),
+        ] {
+            let mut keys = RemoteKeys::default();
+            keys.press("shift", None, false, false, false).unwrap();
+            let down = keys
+                .press(shifted, Some(shifted), false, false, false)
+                .unwrap();
+            keys.release("shift").unwrap();
+            let up = keys.release(plain).unwrap();
+            assert_eq!(down[1], 0);
+            assert_eq!(up[1], 1);
+            assert_eq!(&down[4..4 + down[2] as usize], code.as_bytes());
+            assert_eq!(&up[4..4 + up[2] as usize], code.as_bytes());
+            assert_eq!(&down[4 + down[2] as usize..], shifted.as_bytes());
+            assert_eq!(&down[4 + down[2] as usize..], &up[4 + up[2] as usize..]);
+            assert_eq!(keys.release(plain), None);
+        }
+    }
+
+    #[test]
+    fn repeated_keys_and_focus_loss_keep_the_initial_identity() {
+        let mut keys = RemoteKeys::default();
+        let down = keys.press("!", Some("!"), false, false, false).unwrap();
+        let repeat = keys.press("1", Some("1"), false, false, true).unwrap();
+        assert_eq!(repeat[1], 2);
+        assert_eq!(&down[2..], &repeat[2..]);
+        let letter = keys.press("A", Some("A"), false, false, false).unwrap();
+        let releases = keys.release_all();
+        assert_eq!(releases.len(), 2);
+        for press in [down, letter] {
+            assert!(
+                releases
+                    .iter()
+                    .any(|up| up[1] == 1 && up[2..] == press[2..])
+            );
+        }
+        assert!(keys.release_all().is_empty());
+        assert_eq!(keys.release("1"), None);
+        assert_eq!(keys.release("a"), None);
+        keys.press("1", Some("1"), false, false, false).unwrap();
+        keys.clear();
+        assert_eq!(keys.release("1"), None);
+    }
+
+    #[test]
+    fn remapped_keys_release_the_identity_sent_before_the_setting_changed() {
+        let mut keys = RemoteKeys::default();
+        let down = keys.press("cmd", None, true, true, false).unwrap();
+        let repeat = keys.press("cmd", None, true, false, true).unwrap();
+        let up = keys.release("cmd").unwrap();
+        assert_eq!(&down[4..], b"ControlLeftControl");
+        assert_eq!(&down[2..], &repeat[2..]);
+        assert_eq!(&down[2..], &up[2..]);
+    }
+
+    #[test]
+    fn map_key_for_host_maps_cmd_to_control_for_windows() {
+        assert_eq!(
+            map_key_for_host("cmd", None, true, true),
+            ("ControlLeft".into(), "Control".into())
+        );
+        assert_eq!(
+            map_key_for_host("cmd", None, true, false),
+            ("MetaLeft".into(), "Meta".into())
+        );
+        assert_eq!(
+            map_key_for_host("cmd", None, false, true),
+            ("MetaLeft".into(), "Meta".into())
+        );
+        assert_eq!(
+            map_key_for_host("tab", None, true, true),
+            ("Tab".into(), "Tab".into())
+        );
+    }
+
+    #[test]
+    fn session_shortcuts_match_moonlight_combos() {
+        assert_eq!(
+            match_session_shortcut("q", true, true, true, false),
+            Some(SessionShortcut::Disconnect)
+        );
+        assert_eq!(
+            match_session_shortcut("S", true, true, true, false),
+            Some(SessionShortcut::ToggleStats)
+        );
+        assert_eq!(
+            match_session_shortcut("f", true, false, false, true),
+            Some(SessionShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            match_session_shortcut("v", true, true, true, false),
+            Some(SessionShortcut::PasteClipboard)
+        );
+        assert_eq!(
+            match_session_shortcut("m", true, true, true, false),
+            Some(SessionShortcut::ToggleAudio)
+        );
+        assert_eq!(
+            match_session_shortcut("h", true, true, true, false),
+            Some(SessionShortcut::ToggleControls)
+        );
+        assert_eq!(match_session_shortcut("q", true, false, false, false), None);
+    }
+
+    #[test]
+    fn scroll_delta_pixels_scales_lines_preserves_pixels_and_filters_zeros() {
+        let (dx, dy) = scroll_delta_pixels(gpui::ScrollDelta::Lines(gpui::point(0.0, 3.0)))
+            .expect("line delta");
+        assert_eq!(dx, 0.0);
+        assert!((dy + 100.0).abs() < 0.01);
+
+        let (px_x, px_y) = scroll_delta_pixels(gpui::ScrollDelta::Pixels(gpui::point(
+            gpui::px(2.5),
+            gpui::px(-12.25),
+        )))
+        .expect("pixel delta");
+        assert!((px_x + 2.5).abs() < 0.001);
+        assert!((px_y - 12.25).abs() < 0.001);
+
+        assert_eq!(
+            scroll_delta_pixels(gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.0),
+                gpui::px(0.0)
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitize_pasted_address_trims_and_picks_first_non_empty_line() {
+        assert_eq!(
+            sanitize_pasted_address("\n  https://host.tailnet.ts.net:7337 \nsecond-line"),
+            "https://host.tailnet.ts.net:7337"
+        );
+        assert_eq!(sanitize_pasted_address("   \n  "), "");
+    }
 }
