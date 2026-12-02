@@ -138,7 +138,7 @@ final class Desktop {
         }
         if previousActive, !model.active, !model.status.isEmpty, model.status != "Disconnected" {
             NanoHaptics.notify(.warning)
-            show(model.status)
+            show(model.status, tone: .warning)
         }
     }
 

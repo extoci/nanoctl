@@ -112,15 +112,17 @@ struct ConnectView: View {
                                         .controlSize(.small)
                                         .padding(.trailing, 10)
                                 } else {
-                                    Button("Refresh") {
+                                    Button {
                                         focused = false
                                         NanoHaptics.selection()
                                         desktop.refreshHosts(extraSeed: address)
+                                    } label: {
+                                        Text("Refresh")
+                                            .font(.caption.weight(.medium))
+                                            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                                            .contentShape(Rectangle())
                                     }
-                                    .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
-                                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                                    .contentShape(Rectangle())
                                     .buttonStyle(NanoPressButtonStyle(scale: 0.96))
                                     .padding(.trailing, 10)
                                 }
