@@ -7,6 +7,10 @@ enum UdpWire {
     static let version: UInt8 = 1
     static let headerLength = 10
 
+    enum Cap {
+        static let videoFec: UInt8 = 1 << 0
+    }
+
     enum Kind: UInt8 {
         case hello = 0x01
         case helloAck = 0x02
@@ -14,6 +18,7 @@ enum UdpWire {
         case pong = 0x04
         case video = 0x10
         case audio = 0x11
+        case videoFec = 0x12
         case input = 0x20
         case keyframeReq = 0x21
         case linkStats = 0x22
@@ -261,7 +266,7 @@ final class UdpTransport {
                 self.handleFailure("UDP handshake timed out.")
                 return
             }
-            let hello = UdpWire.encode(kind: .hello, token: self.token)
+            let hello = UdpWire.encode(kind: .hello, flags: UdpWire.Cap.videoFec, token: self.token)
             self.connection.send(content: hello, completion: .idempotent)
         }
         timer.resume()
@@ -336,7 +341,7 @@ final class UdpTransport {
                     if updated { onRttUpdate?(sampleMs) }
                 }
             }
-        case .video:
+        case .video, .videoFec:
             onVideo?(payload)
         case .audio:
             // Audio payload: [u32 seq LE][u32 ts LE][opus bytes]

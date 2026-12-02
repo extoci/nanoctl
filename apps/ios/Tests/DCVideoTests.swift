@@ -2,6 +2,135 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    private func fecPacket(_ seq: UInt32, keyframe: Bool = false, index: UInt16 = 0,
+                           parts: UInt16, parityCount: UInt8 = 1, shard: Data) -> Data {
+        var seqLE = seq.littleEndian
+        var indexLE = index.littleEndian
+        var partsLE = parts.littleEndian
+        var data = Data(bytes: &seqLE, count: 4)
+        data.append(keyframe ? 0x11 : 0x10)
+        withUnsafeBytes(of: &indexLE) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &partsLE) { data.append(contentsOf: $0) }
+        data.append(parityCount)
+        data.append(shard)
+        return data
+    }
+
+    func testFecPendingLimitEvictsOldestFrameAndKeepsRecentParity() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.requestRepair = { _, _ in }
+        receiver.receive(message(0, keyframe: true))
+        _ = receiver.takeLinkStats()
+        let chunks = [Data([1]), Data([2]), Data([3])]
+        let shard = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 1)[0]
+        for seq in UInt32(1)...UInt32(33) {
+            receiver.receive(fecPacket(seq, parts: 3, shard: shard))
+        }
+        XCTAssertEqual(receiver.statusSnapshot().pendingCount, 32)
+        // The oldest frame has lost its parity. A recent frame still recovers.
+        for seq in [UInt32(1), UInt32(33)] {
+            for part in 0..<2 {
+                receiver.receive(fragment(seq, keyframe: false, part: UInt16(part), parts: 3,
+                                          payload: Array(chunks[part])))
+            }
+        }
+        XCTAssertEqual(receiver.statusSnapshot().stats.fecRecovered, 1)
+        receiver.receive(fragment(1, keyframe: false, part: 2, parts: 3, payload: [3]))
+        XCTAssertEqual(receiver.statusSnapshot().stats.fecRecovered, 1)
+        XCTAssertEqual(receiver.takeLinkStats().frames, 1, "the evicted frame was already counted as lost")
+    }
+
+    func testDataAndFecSharePendingByteBudget() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.requestRepair = { _, _ in }
+        let payload = [UInt8](repeating: 7, count: 1160)
+        let shard = Data(repeating: 7, count: 1162)
+        // Keyframes retain their full 1.2 s assembly window during this test.
+        for seq in UInt32(1)...UInt32(8) {
+            for part in UInt16(0)..<UInt16(200) {
+                receiver.receive(fragment(seq, keyframe: true, part: part, parts: 239, payload: payload))
+            }
+            for parity in UInt16(0)..<UInt16(16) {
+                receiver.receive(fecPacket(seq, keyframe: true, index: parity, parts: 239,
+                                           parityCount: 16, shard: shard))
+            }
+        }
+        // Fill the remaining budget with valid data chunks, leaving 1000 bytes.
+        // One parity shard must then evict the oldest frame, below the count cap.
+        let metadataBytes = 239 * MemoryLayout<Data?>.stride
+        let room = DCVideoReceiver.pendingByteLimit - receiver.statusSnapshot().pendingBytes - metadataBytes - 1000
+        XCTAssertGreaterThan(room, 0)
+        guard room > 0 else { return }
+        var remaining = room
+        var part: UInt16 = 0
+        while remaining > 0 {
+            let count = min(remaining, 1160)
+            receiver.receive(fragment(9, keyframe: true, part: part, parts: 239,
+                                      payload: Array(payload.prefix(count))))
+            remaining -= count
+            part += 1
+        }
+        let before = receiver.statusSnapshot()
+        XCTAssertEqual(before.pendingCount, 9)
+        XCTAssertEqual(before.pendingBytes, DCVideoReceiver.pendingByteLimit - 1000)
+        receiver.receive(fecPacket(9, keyframe: true, parts: 239, parityCount: 16, shard: shard))
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.pendingCount, 8)
+        XCTAssertLessThanOrEqual(status.pendingBytes, DCVideoReceiver.pendingByteLimit)
+        XCTAssertGreaterThan(status.pendingBytes, DCVideoReceiver.pendingByteLimit / 2)
+        receiver.stop()
+        XCTAssertEqual(receiver.statusSnapshot().pendingBytes, 0)
+    }
+
+    func testOversizedFecShardIsRejectedBeforeCreatingOrChangingPendingFrame() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        let valid = fecPacket(1, parts: 3, shard: Data(repeating: 0, count: 1162))
+        receiver.receive(valid)
+        let before = receiver.statusSnapshot()
+        XCTAssertEqual(before.pendingCount, 1)
+        let oversized = Data(repeating: 0, count: 1163)
+        receiver.receive(fecPacket(1, parts: 3, shard: oversized))
+        receiver.receive(fecPacket(2, parts: 3, shard: oversized))
+        let after = receiver.statusSnapshot()
+        XCTAssertEqual(after.pendingCount, before.pendingCount)
+        XCTAssertEqual(after.pendingBytes, before.pendingBytes)
+        XCTAssertEqual(after.stats.msgs, before.stats.msgs)
+    }
+
+    func testUnprotectedDeltaKeepsEarlyNackAfterFecKeyframe() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        let chunks = [Data([1]), Data([2])]
+        let shard = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 1)[0]
+        receiver.receive(fecPacket(0, keyframe: true, parts: 2, shard: shard))
+        receiver.receive(fragment(0, keyframe: true, part: 0, parts: 2, payload: [1]))
+        XCTAssertEqual(receiver.statusSnapshot().stats.fecRecovered, 1)
+        let requested = expectation(description: "interior hole repaired while delta tail is still arriving")
+        var firstRequest = true // Accessed only by the receiver queue.
+        let lock = NSLock()
+        var tailQueued = false
+        let repair = fragment(1, keyframe: false, part: 1, parts: 60, payload: [1])
+        receiver.requestRepair = { [weak receiver] seq, missing in
+            guard firstRequest else { return }
+            firstRequest = false
+            XCTAssertEqual(seq, 1)
+            XCTAssertFalse(lock.withLock { tailQueued }, "repair must start before the tail arrives")
+            XCTAssertEqual(missing, [1], "an early NACK must exclude the unsent tail")
+            receiver?.receive(repair)
+            requested.fulfill()
+        }
+        for part in UInt16(0)..<UInt16(60) where part != 1 {
+            if part == 59 { lock.withLock { tailQueued = true } }
+            receiver.receive(fragment(1, keyframe: false, part: part, parts: 60, payload: [1]))
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        wait(for: [requested], timeout: 0.3)
+        XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 2)
+    }
+
     func testUdpWaitsForCellularRttBeforeRetryingRepair() {
         let receiver = DCVideoReceiver()
         defer { receiver.stop() }

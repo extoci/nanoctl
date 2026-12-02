@@ -1,6 +1,6 @@
 #![cfg_attr(not(feature = "media"), allow(dead_code))]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,9 @@ use crate::gamepad_wire::{FeedbackMessage, encode_feedback, transient_feedback_l
 
 /// Wire protocol version encoded in the top 2 bits of byte 0.
 pub const UDP_PROTO_VERSION: u8 = 1;
+/// Client capability flag in `Hello.flags` (and echoed in `HelloAck.flags`):
+/// receiver understands `PacketKind::VideoFec` GF(2^8) Reed-Solomon parity shards.
+pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 /// Fixed header size: `[u8 version_and_kind][u8 flags][u64 session_token LE]`.
 pub const UDP_HEADER_LEN: usize = 10;
 /// Maximum video chunk payload inside a UDP `Video` packet so the complete
@@ -150,6 +153,7 @@ pub enum PacketKind {
     Pong = 0x04,
     Video = 0x10,
     Audio = 0x11,
+    VideoFec = 0x12,
     Input = 0x20,
     KeyframeReq = 0x21,
     LinkStats = 0x22,
@@ -167,6 +171,7 @@ impl PacketKind {
             0x04 => Some(Self::Pong),
             0x10 => Some(Self::Video),
             0x11 => Some(Self::Audio),
+            0x12 => Some(Self::VideoFec),
             0x20 => Some(Self::Input),
             0x21 => Some(Self::KeyframeReq),
             0x22 => Some(Self::LinkStats),
@@ -359,15 +364,255 @@ impl VideoRepairCache {
     }
 }
 
+const VIDEO_FEC_FLAG: u8 = 0x10;
+const VIDEO_FEC_HEADER_LEN: usize = 10;
+const VIDEO_FEC_MAX_DATA_SHARDS: usize = 239;
+const VIDEO_FEC_MAX_PARITY_SHARDS: usize = 16;
+const VIDEO_FEC_LOSS_MEMORY: Duration = Duration::from_secs(10);
+
+struct Gf256Tables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+fn gf256_tables() -> &'static Gf256Tables {
+    static TABLES: std::sync::OnceLock<Gf256Tables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut exp = [0_u8; 512];
+        let mut log = [0_u8; 256];
+        let mut x: u16 = 1;
+        for i in 0..255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if x & 0x100 != 0 {
+                x ^= 0x11d;
+            }
+        }
+        exp[510] = exp[0];
+        exp[511] = exp[1];
+        Gf256Tables { exp, log }
+    })
+}
+
+#[inline]
+fn gf256_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let t = gf256_tables();
+    t.exp[usize::from(t.log[usize::from(a)]) + usize::from(t.log[usize::from(b)])]
+}
+
+#[inline]
+fn gf256_inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0);
+    let t = gf256_tables();
+    t.exp[255 - usize::from(t.log[usize::from(a)])]
+}
+
+#[inline]
+fn cauchy_coef(parity_idx: usize, data_idx: usize, parity_count: usize) -> u8 {
+    let x = parity_idx as u8;
+    let y = (parity_count + data_idx) as u8;
+    gf256_inv(x ^ y)
+}
+
+fn parse_video_fragment_header(video_msg: &[u8]) -> Option<(u32, bool, u16, u16, &[u8])> {
+    if video_msg.len() < 5 {
+        return None;
+    }
+    let flags = video_msg[4];
+    // Skip heartbeats or unfragmented single-datagram frames.
+    if flags & 8 != 0 || flags & 2 == 0 {
+        return None;
+    }
+    if video_msg.len() < 9 {
+        return None;
+    }
+    let seq = u32::from_le_bytes(video_msg[0..4].try_into().ok()?);
+    let is_keyframe = flags & 1 != 0;
+    let part = u16::from_le_bytes(video_msg[5..7].try_into().ok()?);
+    let parts = u16::from_le_bytes(video_msg[7..9].try_into().ok()?);
+    let mut offset = 9;
+    if flags & 4 != 0 {
+        offset += 8;
+    }
+    if parts < 2 || part >= parts || video_msg.len() <= offset {
+        return None;
+    }
+    Some((seq, is_keyframe, part, parts, &video_msg[offset..]))
+}
+
+#[derive(Default)]
+struct VideoFecPolicy {
+    last_loss_at: Option<Instant>,
+    smoothed_loss_bps: u16,
+}
+
+impl VideoFecPolicy {
+    fn note_repair_request(&mut self, now: Instant) {
+        self.last_loss_at = Some(now);
+        self.smoothed_loss_bps = self.smoothed_loss_bps.max(200);
+    }
+
+    fn note_link_stats(&mut self, received: u32, lost: u32, now: Instant) {
+        let total = received.saturating_add(lost);
+        if total == 0 {
+            return;
+        }
+        let sample_bps = ((u64::from(lost) * 10_000) / u64::from(total)).min(10_000) as u16;
+        if lost > 0 {
+            self.last_loss_at = Some(now);
+            self.smoothed_loss_bps = if self.smoothed_loss_bps == 0 {
+                sample_bps.max(200)
+            } else {
+                ((u32::from(self.smoothed_loss_bps) * 3 + u32::from(sample_bps) * 5) / 8).max(200)
+                    as u16
+            };
+        } else if self
+            .last_loss_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_FEC_LOSS_MEMORY)
+        {
+            self.smoothed_loss_bps = 0;
+        } else {
+            self.smoothed_loss_bps = (self.smoothed_loss_bps / 2).max(100);
+        }
+    }
+
+    fn parity_count(&self, parts: usize, is_keyframe: bool, now: Instant) -> usize {
+        if !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts) {
+            return 0;
+        }
+        let max_allowed = VIDEO_FEC_MAX_PARITY_SHARDS.min(255 - parts);
+        if max_allowed == 0 {
+            return 0;
+        }
+        if is_keyframe {
+            return parts.saturating_mul(15).div_ceil(100).clamp(2, max_allowed);
+        }
+        let loss_active = self
+            .last_loss_at
+            .is_some_and(|at| now.saturating_duration_since(at) < VIDEO_FEC_LOSS_MEMORY);
+        if !loss_active {
+            return 0;
+        }
+        let pct = ((u32::from(self.smoothed_loss_bps) * 25).div_ceil(1_000)).clamp(10, 25) as usize;
+        parts
+            .saturating_mul(pct)
+            .div_ceil(100)
+            .clamp(1, 12.min(max_allowed))
+    }
+}
+
+#[derive(Default)]
+struct VideoFecAccumulator {
+    seq: u32,
+    is_keyframe: bool,
+    parts: usize,
+    parity_count: usize,
+    max_chunk_len: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+}
+
+impl VideoFecAccumulator {
+    fn reset(&mut self) {
+        self.parts = 0;
+        self.parity_count = 0;
+        self.max_chunk_len = 0;
+        self.chunks.clear();
+        self.received = 0;
+    }
+
+    fn push_and_maybe_encode(
+        &mut self,
+        seq: u32,
+        is_keyframe: bool,
+        part: u16,
+        parts: u16,
+        chunk: &[u8],
+        parity_count: usize,
+    ) -> Option<Vec<Vec<u8>>> {
+        let parts_usize = usize::from(parts);
+        let part_usize = usize::from(part);
+        if parity_count == 0
+            || !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts_usize)
+            || part_usize >= parts_usize
+            || chunk.len() > UDP_VIDEO_CHUNK
+        {
+            return None;
+        }
+        if self.parts != parts_usize || self.seq != seq || self.chunks.len() != parts_usize {
+            self.seq = seq;
+            self.is_keyframe = is_keyframe;
+            self.parts = parts_usize;
+            self.parity_count = parity_count;
+            self.max_chunk_len = 0;
+            self.chunks = vec![None; parts_usize];
+            self.received = 0;
+        }
+        if self.chunks[part_usize].is_none() {
+            self.received += 1;
+        }
+        self.max_chunk_len = self.max_chunk_len.max(chunk.len());
+        self.chunks[part_usize] = Some(chunk.to_vec());
+        if self.received < self.parts {
+            return None;
+        }
+        let shard_len = 2 + self.max_chunk_len;
+        let mut parity_packets = Vec::with_capacity(self.parity_count);
+        let mut data_buf = vec![0_u8; shard_len];
+        for p in 0..self.parity_count {
+            let mut packet = vec![0_u8; VIDEO_FEC_HEADER_LEN + shard_len];
+            packet[0..4].copy_from_slice(&self.seq.to_le_bytes());
+            packet[4] = VIDEO_FEC_FLAG | u8::from(self.is_keyframe);
+            packet[5..7].copy_from_slice(&(p as u16).to_le_bytes());
+            packet[7..9].copy_from_slice(&(self.parts as u16).to_le_bytes());
+            packet[9] = self.parity_count as u8;
+            let dst = &mut packet[VIDEO_FEC_HEADER_LEN..];
+            for (c, maybe_chunk) in self.chunks.iter().enumerate() {
+                let Some(src) = maybe_chunk.as_deref() else {
+                    continue;
+                };
+                let coef = cauchy_coef(p, c, self.parity_count);
+                if coef == 0 {
+                    continue;
+                }
+                data_buf[0..2].copy_from_slice(&(src.len() as u16).to_le_bytes());
+                data_buf[2..2 + src.len()].copy_from_slice(src);
+                data_buf[2 + src.len()..shard_len].fill(0);
+                if coef == 1 {
+                    for (d, s) in dst.iter_mut().zip(&data_buf[..shard_len]) {
+                        *d ^= *s;
+                    }
+                } else {
+                    for (d, s) in dst.iter_mut().zip(&data_buf[..shard_len]) {
+                        *d ^= gf256_mul(coef, *s);
+                    }
+                }
+            }
+            parity_packets.push(packet);
+        }
+        self.reset();
+        Some(parity_packets)
+    }
+}
+
 /// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
 pub struct UdpVideoSink {
     socket: Arc<UdpSocket>,
     peer_addr: Arc<RwLock<Option<SocketAddr>>>,
     token: u64,
     connected: AtomicBool,
+    peer_caps: AtomicU8,
     pacing: Mutex<UdpPacer>,
     repair: Mutex<VideoRepairCache>,
     repair_bytes: AtomicU64,
+    fec_policy: Mutex<VideoFecPolicy>,
+    fec_accumulator: Mutex<VideoFecAccumulator>,
+    fec_bytes: AtomicU64,
     gamepad_feedback_sequences: Mutex<[u32; UDP_GAMEPAD_FEEDBACK_LANES]>,
 }
 
@@ -382,11 +627,43 @@ impl UdpVideoSink {
             peer_addr,
             token,
             connected: AtomicBool::new(false),
+            peer_caps: AtomicU8::new(0),
             pacing: Mutex::new(UdpPacer::new(Instant::now())),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
+            fec_policy: Default::default(),
+            fec_accumulator: Default::default(),
+            fec_bytes: AtomicU64::new(0),
             gamepad_feedback_sequences: Mutex::new([0; UDP_GAMEPAD_FEEDBACK_LANES]),
         }
+    }
+
+    pub fn set_peer_caps(&self, caps: u8) {
+        self.peer_caps.store(caps, Ordering::Release);
+    }
+
+    pub fn peer_supports_video_fec(&self) -> bool {
+        self.peer_caps.load(Ordering::Acquire) & UDP_CAP_VIDEO_FEC != 0
+    }
+
+    pub fn note_repair_request(&self, now: Instant) {
+        self.fec_policy.lock().unwrap().note_repair_request(now);
+    }
+
+    pub fn note_link_stats(&self, received: u32, lost: u32, now: Instant) {
+        self.fec_policy
+            .lock()
+            .unwrap()
+            .note_link_stats(received, lost, now);
+    }
+
+    pub fn take_fec_bytes(&self) -> u64 {
+        self.fec_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    /// Drain parity and repair traffic into the production sender rate window.
+    pub fn take_video_overhead_bytes(&self) -> u64 {
+        self.take_repair_bytes() + self.take_fec_bytes()
     }
 
     pub fn mark_connected(&self) {
@@ -447,10 +724,50 @@ impl UdpVideoSink {
             );
             return Err(error);
         }
-        self.repair
-            .lock()
-            .unwrap()
-            .remember(video_msg, Instant::now());
+        let now = Instant::now();
+        self.repair.lock().unwrap().remember(video_msg, now);
+        if self.peer_supports_video_fec()
+            && let Some((seq, frag_key, part, parts, chunk)) =
+                parse_video_fragment_header(video_msg)
+        {
+            let parity_count =
+                self.fec_policy
+                    .lock()
+                    .unwrap()
+                    .parity_count(usize::from(parts), frag_key, now);
+            let parity_packets = if parity_count > 0 {
+                self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
+                    seq,
+                    frag_key,
+                    part,
+                    parts,
+                    chunk,
+                    parity_count,
+                )
+            } else {
+                None
+            };
+            if let Some(packets) = parity_packets {
+                for payload in packets {
+                    let fec_datagram =
+                        encode_packet(PacketKind::VideoFec, flags, self.token, &payload);
+                    self.pace_video(fec_datagram.len(), false).await;
+                    if let Err(error) = self.socket.send_to(&fec_datagram, peer).await {
+                        crate::flight_recorder::record_udp_socket_error(
+                            crate::flight_recorder::UdpSocketErrorMeta {
+                                op: "send_video_fec",
+                                kind: io_error_kind_label(error.kind()),
+                                raw_os_error: error.raw_os_error(),
+                                bytes: fec_datagram.len() as u32,
+                            },
+                        );
+                        return Err(error);
+                    }
+                    self.fec_bytes
+                        .fetch_add(fec_datagram.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
         Ok(true)
     }
 
@@ -1122,7 +1439,10 @@ impl UdpHostSession {
 
                     match hdr.kind {
                         PacketKind::Hello => {
-                            let ack = encode_packet(PacketKind::HelloAck, 0, token, &[]);
+                            let negotiated_caps = hdr.flags & UDP_CAP_VIDEO_FEC;
+                            udp_sink.set_peer_caps(negotiated_caps);
+                            let ack =
+                                encode_packet(PacketKind::HelloAck, negotiated_caps, token, &[]);
                             let _ = socket.send_to(&ack, from).await;
                             if !udp_sink.is_connected() {
                                 udp_sink.mark_connected();
@@ -1152,6 +1472,8 @@ impl UdpHostSession {
                             }
                         }
                         PacketKind::VideoRepair => {
+                            let now = Instant::now();
+                            udp_sink.note_repair_request(now);
                             if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
                                 let seq = payload
                                     .get(..4)
@@ -1159,9 +1481,8 @@ impl UdpHostSession {
                                     .map(u32::from_le_bytes)
                                     .unwrap_or(0);
                                 let parts = payload.len().saturating_sub(4) / 2;
-                                let dropped = repair_requests
-                                    .try_send((Instant::now(), payload.to_vec()))
-                                    .is_err();
+                                let dropped =
+                                    repair_requests.try_send((now, payload.to_vec())).is_err();
                                 crate::flight_recorder::record_udp_repair(
                                     crate::flight_recorder::UdpRepairMeta {
                                         kind: if dropped { "queue_full" } else { "nack_rx" },
@@ -1203,6 +1524,9 @@ impl UdpHostSession {
                                 let rtt =
                                     (rtt_ms > 0).then(|| Duration::from_millis(u64::from(rtt_ms)));
                                 let at = Instant::now();
+                                if hdr.kind == PacketKind::LinkStats {
+                                    udp_sink.note_link_stats(received, lost, at);
+                                }
                                 let sample = crate::adaptive::LinkSample {
                                     fraction_lost,
                                     rtt,
@@ -2225,6 +2549,277 @@ mod tests {
 
         session.close().await;
     }
+
+    pub(super) fn fec_recover_chunks(
+        parts: usize,
+        parity_count: usize,
+        received_data: &[Option<Vec<u8>>],
+        received_parity: &[(usize, Vec<u8>)],
+    ) -> Option<Vec<Vec<u8>>> {
+        let missing: Vec<usize> = (0..parts).filter(|&i| received_data[i].is_none()).collect();
+        if missing.is_empty() {
+            return Some(received_data.iter().map(|c| c.clone().unwrap()).collect());
+        }
+        let r = missing.len();
+        if received_parity.len() < r {
+            return None;
+        }
+        let shard_len = received_parity[0].1.len();
+        let mut matrix = vec![vec![0_u8; r]; r];
+        let mut rhs = vec![vec![0_u8; shard_len]; r];
+        let mut data_buf = vec![0_u8; shard_len];
+        for (row, (parity_idx, parity_bytes)) in received_parity.iter().take(r).enumerate() {
+            rhs[row].copy_from_slice(parity_bytes);
+            for (c, maybe_chunk) in received_data.iter().enumerate() {
+                let Some(chunk) = maybe_chunk else { continue };
+                let coef = cauchy_coef(*parity_idx, c, parity_count);
+                if coef == 0 {
+                    continue;
+                }
+                data_buf[0..2].copy_from_slice(&(chunk.len() as u16).to_le_bytes());
+                data_buf[2..2 + chunk.len()].copy_from_slice(chunk);
+                data_buf[2 + chunk.len()..shard_len].fill(0);
+                for (d, s) in rhs[row].iter_mut().zip(&data_buf) {
+                    *d ^= gf256_mul(coef, *s);
+                }
+            }
+            for (col, &missing_idx) in missing.iter().enumerate() {
+                matrix[row][col] = cauchy_coef(*parity_idx, missing_idx, parity_count);
+            }
+        }
+        // Gauss-Jordan elimination over GF(2^8).
+        for col in 0..r {
+            let pivot_row = (col..r).find(|&row| matrix[row][col] != 0)?;
+            if pivot_row != col {
+                matrix.swap(pivot_row, col);
+                rhs.swap(pivot_row, col);
+            }
+            let inv_pivot = gf256_inv(matrix[col][col]);
+            if inv_pivot != 1 {
+                for v in &mut matrix[col][col..r] {
+                    *v = gf256_mul(*v, inv_pivot);
+                }
+                for b in &mut rhs[col] {
+                    *b = gf256_mul(*b, inv_pivot);
+                }
+            }
+            for row in 0..r {
+                if row == col {
+                    continue;
+                }
+                let factor = matrix[row][col];
+                if factor == 0 {
+                    continue;
+                }
+                let (src_mat, dst_mat) = if row < col {
+                    let (a, b) = matrix.split_at_mut(col);
+                    (&b[0], &mut a[row])
+                } else {
+                    let (a, b) = matrix.split_at_mut(row);
+                    (&a[col], &mut b[0])
+                };
+                for (d, &s) in dst_mat[col..r].iter_mut().zip(&src_mat[col..r]) {
+                    *d ^= gf256_mul(factor, s);
+                }
+                let (src_row, dst_row) = if row < col {
+                    let (a, b) = rhs.split_at_mut(col);
+                    (&b[0], &mut a[row])
+                } else {
+                    let (a, b) = rhs.split_at_mut(row);
+                    (&a[col], &mut b[0])
+                };
+                for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *d ^= gf256_mul(factor, s);
+                }
+            }
+        }
+        let mut out: Vec<Option<Vec<u8>>> = received_data.to_vec();
+        for (i, &missing_idx) in missing.iter().enumerate() {
+            let len = u16::from_le_bytes([rhs[i][0], rhs[i][1]]) as usize;
+            if 2 + len > shard_len {
+                return None;
+            }
+            out[missing_idx] = Some(rhs[i][2..2 + len].to_vec());
+        }
+        Some(out.into_iter().map(Option::unwrap).collect())
+    }
+
+    #[test]
+    fn video_fec_recovers_arbitrary_multi_packet_losses_with_variable_tail() {
+        let mut acc = VideoFecAccumulator::default();
+        let parts = 24_u16;
+        let parity_count = 4_usize;
+        let chunks: Vec<Vec<u8>> = (0..parts)
+            .map(|p| {
+                let len = if p == parts - 1 { 317 } else { UDP_VIDEO_CHUNK };
+                (0..len)
+                    .map(|i| ((usize::from(p) * 37 + i * 13) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut parity_packets = None;
+        for (p, chunk) in chunks.iter().enumerate() {
+            let res = acc.push_and_maybe_encode(42, true, p as u16, parts, chunk, parity_count);
+            if p + 1 < usize::from(parts) {
+                assert!(res.is_none());
+            } else {
+                parity_packets = res;
+            }
+        }
+        let parity_packets = parity_packets.expect("last fragment should emit parity shards");
+        assert_eq!(parity_packets.len(), parity_count);
+        for (idx, pkt) in parity_packets.iter().enumerate() {
+            assert_eq!(u32::from_le_bytes(pkt[0..4].try_into().unwrap()), 42);
+            assert_eq!(pkt[4], VIDEO_FEC_FLAG | 1);
+            assert_eq!(
+                u16::from_le_bytes(pkt[5..7].try_into().unwrap()),
+                idx as u16
+            );
+            assert_eq!(u16::from_le_bytes(pkt[7..9].try_into().unwrap()), parts);
+            assert_eq!(pkt[9], parity_count as u8);
+            assert!(
+                UDP_HEADER_LEN + pkt.len() <= 1280,
+                "FEC datagram {} must fit inside 1280B WireGuard MTU",
+                UDP_HEADER_LEN + pkt.len()
+            );
+        }
+
+        // Drop 4 fragments including the short tail fragment and recover bit-for-bit.
+        let dropped = [0_usize, 7, 15, 23];
+        let received_data: Vec<Option<Vec<u8>>> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (!dropped.contains(&i)).then(|| c.clone()))
+            .collect();
+        let received_parity: Vec<(usize, Vec<u8>)> = parity_packets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p[VIDEO_FEC_HEADER_LEN..].to_vec()))
+            .collect();
+        let recovered = fec_recover_chunks(
+            usize::from(parts),
+            parity_count,
+            &received_data,
+            &received_parity,
+        )
+        .expect("GF(2^8) Cauchy RS should recover any 4 dropped shards");
+        assert_eq!(recovered, chunks);
+    }
+
+    #[test]
+    fn video_fec_policy_zero_overhead_on_clean_lan_and_adapts_to_loss() {
+        let mut policy = VideoFecPolicy::default();
+        let t0 = Instant::now();
+        // Clean LAN: keyframes get ~15% parity (min 2), deltas get 0.
+        assert_eq!(policy.parity_count(20, true, t0), 3);
+        assert_eq!(policy.parity_count(20, false, t0), 0);
+
+        // Loss / repair request immediately activates delta FEC.
+        policy.note_repair_request(t0 + Duration::from_millis(50));
+        let delta_parity = policy.parity_count(20, false, t0 + Duration::from_millis(60));
+        assert!(
+            delta_parity >= 2,
+            "expected delta parity >= 2, got {delta_parity}"
+        );
+
+        // Higher packet loss scales delta FEC up without exceeding cap.
+        policy.note_link_stats(90, 10, t0 + Duration::from_millis(200));
+        let heavy_parity = policy.parity_count(20, false, t0 + Duration::from_millis(250));
+        assert!(heavy_parity >= delta_parity);
+        assert!(heavy_parity <= 12);
+
+        // After 10s of clean delivery, delta FEC decays back to 0.
+        assert_eq!(
+            policy.parity_count(20, false, t0 + Duration::from_secs(11)),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_sink_negotiates_fec_and_accounts_parity_and_repair_wire_bytes() {
+        fn make_video_fragment(seq: u32, is_key: bool, part: u16, parts: u16) -> Bytes {
+            let mut msg = Vec::with_capacity(9 + 64);
+            msg.extend_from_slice(&seq.to_le_bytes());
+            msg.push(2 | u8::from(is_key));
+            msg.extend_from_slice(&part.to_le_bytes());
+            msg.extend_from_slice(&parts.to_le_bytes());
+            msg.extend_from_slice(&[part as u8; 64]);
+            Bytes::from(msg)
+        }
+
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let session_id = 42_u64;
+        let sink = UdpVideoSink::new(host, peer_addr, session_id);
+
+        // Without capability flag: 0 VideoFec packets sent.
+        for part in 0..4_u16 {
+            let frag = make_video_fragment(10, true, part, 4);
+            sink.send_video(&frag, true).await.unwrap();
+        }
+        assert_eq!(sink.take_fec_bytes(), 0);
+        let mut buf = [0_u8; 2048];
+        for _ in 0..4 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (hdr, _) = decode_packet(&buf[..n]).unwrap();
+            assert_eq!(hdr.kind, PacketKind::Video);
+        }
+
+        // With UDP_CAP_VIDEO_FEC negotiated: keyframe emits >= 2 VideoFec packets.
+        sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+        for part in 0..4_u16 {
+            let frag = make_video_fragment(11, true, part, 4);
+            sink.send_video(&frag, true).await.unwrap();
+        }
+        let mut parity_wire_bytes = 0_u64;
+        let mut video_count = 0;
+        let mut fec_count = 0;
+        for _ in 0..6 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (hdr, _) = decode_packet(&buf[..n]).unwrap();
+            match hdr.kind {
+                PacketKind::Video => video_count += 1,
+                PacketKind::VideoFec => {
+                    fec_count += 1;
+                    parity_wire_bytes += n as u64;
+                }
+                other => panic!("unexpected packet kind {other:?}"),
+            }
+        }
+        assert_eq!(video_count, 4);
+        assert_eq!(fec_count, 2);
+        assert!(parity_wire_bytes > 0);
+        let mut request = 11_u32.to_le_bytes().to_vec();
+        request.extend_from_slice(&0_u16.to_le_bytes());
+        sink.resend_video(&request, Instant::now()).await;
+        let (repair_bytes, _) =
+            tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            decode_packet(&buf[..repair_bytes]).unwrap().0.kind,
+            PacketKind::Video
+        );
+        // This is the same drain the producer adds to bytes_sent and send_window
+        // before passing its measured rate to the congestion controller.
+        assert_eq!(
+            sink.take_video_overhead_bytes(),
+            parity_wire_bytes + repair_bytes as u64
+        );
+        assert_eq!(sink.take_video_overhead_bytes(), 0);
+    }
 }
 
 #[cfg(feature = "media")]
@@ -2240,3 +2835,7 @@ pub(crate) struct VideoStream {
     pub udp_sink: Arc<UdpVideoSink>,
     pub needs_keyframe: AtomicBool,
 }
+
+#[cfg(test)]
+#[path = "udp_fec_benchmark.rs"]
+mod fec_benchmark;
