@@ -3,7 +3,7 @@ import SwiftUI
 struct GamepadStatusList: View {
     let statuses: [GamepadStatus]
     var onEmulation: ((Int, GamepadEmulation) -> Void)? = nil
-    var emptyMessage = "Pair a controller with this iPhone to see it here."
+    var emptyMessage = "Pair a controller with this device to see it here."
 
     var body: some View {
         if statuses.isEmpty {
@@ -56,6 +56,8 @@ struct GamepadStatusRow: View {
                         .lineLimit(2)
                 }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(status.recognition), player \(status.slot), maps to \(status.hostDevice), \(status.batteryLabel)")
             Spacer(minLength: 8)
             Menu {
                 ForEach([GamepadEmulation.auto, .dualShock4, .xbox360], id: \.self) { emulation in
@@ -69,17 +71,18 @@ struct GamepadStatusRow: View {
                     .background(.white.opacity(0.08), in: Capsule())
             }
             .menuIndicator(.hidden)
+            .accessibilityLabel("Controller emulation")
+            .accessibilityValue(emulationLabel(status.emulation))
             if let shortBatteryLabel {
                 Label(shortBatteryLabel, systemImage: batteryIcon)
                     .font(.caption)
                     .foregroundStyle(batteryColor)
                     .labelStyle(.titleAndIcon)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 54)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(status.recognition), player \(status.slot), maps to \(status.hostDevice), \(status.batteryLabel)")
     }
 
     private func emulationLabel(_ emulation: GamepadEmulation) -> String {
