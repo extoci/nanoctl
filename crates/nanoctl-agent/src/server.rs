@@ -466,7 +466,7 @@ async fn session(
     mut stop: watch::Receiver<String>,
 ) {
     let id = uuid::Uuid::new_v4().to_string();
-    crate::flight_recorder::set_session_id(Some(&id));
+    let _recorder_session = crate::flight_recorder::set_session_id(&id);
     crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
     let info = state.info(&identity, control).await;
     if send(
@@ -476,7 +476,6 @@ async fn session(
     .await
     .is_err()
     {
-        crate::flight_recorder::set_session_id(None);
         return;
     }
     tracing::info!(target: "nanoctl::status", "Viewer connected");
@@ -702,7 +701,6 @@ async fn session(
     let _ = send(&mut socket, json!({"type":"end","reason":reason})).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
     crate::flight_recorder::record_json("session", "session.end", json!({ "reason": reason }));
-    crate::flight_recorder::set_session_id(None);
     tracing::info!(target: "nanoctl::status", %reason, "Viewer disconnected");
 }
 

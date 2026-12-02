@@ -159,10 +159,11 @@ pub fn mono_us() -> u64 {
     GLOBAL.get().map_or(0, |instance| instance.mono_us())
 }
 
-pub fn set_session_id(session_id: Option<&str>) {
-    if let Some(instance) = GLOBAL.get() {
-        instance.set_session_id(session_id);
-    }
+#[must_use]
+pub fn set_session_id(session_id: &str) -> Option<SessionGuard> {
+    GLOBAL
+        .get()
+        .map(|instance| instance.set_session_id(session_id))
 }
 
 pub fn flush() {
@@ -631,7 +632,26 @@ enum EventPayload {
 
 struct SessionTable {
     current_slot: AtomicU64,
+    next_slot: AtomicU64,
     entries: RwLock<HashMap<u64, Arc<str>>>,
+}
+
+#[must_use = "keep the guard until the session ends"]
+pub struct SessionGuard {
+    sessions: Arc<SessionTable>,
+    slot: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // A replaced session can finish after its successor has started.
+        let _ = self.sessions.current_slot.compare_exchange(
+            self.slot,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
 }
 
 impl SessionTable {
@@ -640,25 +660,30 @@ impl SessionTable {
         map.insert(0, Arc::<str>::from("host"));
         Self {
             current_slot: AtomicU64::new(0),
+            next_slot: AtomicU64::new(1),
             entries: RwLock::new(map),
         }
     }
 
-    fn set(&self, session_id: Option<&str>) {
-        let next = self.current_slot.fetch_add(1, Ordering::AcqRel) + 1;
-        let label: Arc<str> = match session_id {
-            Some(id) if !id.is_empty() => Arc::from(id),
-            _ => Arc::from("host"),
-        };
+    fn set(&self, session_id: &str) -> u64 {
         let mut entries = self
             .entries
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
+        let next = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        let label: Arc<str> = if session_id.is_empty() {
+            Arc::from("host")
+        } else {
+            Arc::from(session_id)
+        };
         if entries.len() > 128 {
             let min_keep = next.saturating_sub(32);
             entries.retain(|&slot, _| slot == 0 || slot >= min_keep);
         }
         entries.insert(next, label);
+        // Publish only after the label exists, and serialize concurrent setters.
+        self.current_slot.store(next, Ordering::Release);
+        next
     }
 
     #[inline]
@@ -769,12 +794,14 @@ impl FlightRecorderInstance {
                 writer_loop(
                     &mut writer,
                     rx,
-                    config.flush_interval,
-                    &writer_anchor,
-                    &writer_dropped,
-                    &writer_total_dropped,
-                    &writer_sessions,
-                    &diagnostics,
+                    WriterState {
+                        flush_interval: config.flush_interval,
+                        anchor: &writer_anchor,
+                        dropped_since_report: &writer_dropped,
+                        total_dropped: &writer_total_dropped,
+                        sessions: &writer_sessions,
+                        diagnostics: &diagnostics,
+                    },
                 );
             })
             .map_err(std::io::Error::other)?;
@@ -805,8 +832,11 @@ impl FlightRecorderInstance {
         self.total_dropped.load(Ordering::Relaxed)
     }
 
-    pub fn set_session_id(&self, session_id: Option<&str>) {
-        self.sessions.set(session_id);
+    pub fn set_session_id(&self, session_id: &str) -> SessionGuard {
+        SessionGuard {
+            sessions: Arc::clone(&self.sessions),
+            slot: self.sessions.set(session_id),
+        }
     }
 
     pub fn flush(&self) {
@@ -964,16 +994,28 @@ impl Drop for FlightRecorderInstance {
 // Background writer loop & rotating JSONL writer
 // ---------------------------------------------------------------------------
 
+struct WriterState<'a> {
+    flush_interval: Duration,
+    anchor: &'a ClockAnchor,
+    dropped_since_report: &'a AtomicU64,
+    total_dropped: &'a AtomicU64,
+    sessions: &'a SessionTable,
+    diagnostics: &'a WriterDiagnostics,
+}
+
 fn writer_loop<W: Write>(
     writer: &mut W,
     rx: mpsc::Receiver<WriterMessage>,
-    flush_interval: Duration,
-    anchor: &ClockAnchor,
-    dropped_since_report: &AtomicU64,
-    total_dropped: &AtomicU64,
-    sessions: &SessionTable,
-    diagnostics: &WriterDiagnostics,
+    state: WriterState<'_>,
 ) {
+    let WriterState {
+        flush_interval,
+        anchor,
+        dropped_since_report,
+        total_dropped,
+        sessions,
+        diagnostics,
+    } = state;
     let mut pending_since_flush = 0_usize;
     let mut last_flush = Instant::now();
     let mut line_buf = Vec::<u8>::with_capacity(1024);
@@ -1576,12 +1618,14 @@ mod tests {
             writer_loop(
                 &mut writer,
                 rx,
-                Duration::from_secs(60),
-                &ClockAnchor::now(),
-                &AtomicU64::new(0),
-                &total_dropped,
-                &SessionTable::new(),
-                &diagnostics,
+                WriterState {
+                    flush_interval: Duration::from_secs(60),
+                    anchor: &ClockAnchor::now(),
+                    dropped_since_report: &AtomicU64::new(0),
+                    total_dropped: &total_dropped,
+                    sessions: &SessionTable::new(),
+                    diagnostics: &diagnostics,
+                },
             );
             assert_eq!(total_dropped.load(Ordering::Relaxed), 2);
             assert!(diagnostics.errors.load(Ordering::Relaxed) > 0);
@@ -1679,11 +1723,37 @@ mod tests {
     }
 
     #[test]
+    fn replaced_session_teardown_preserves_active_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder =
+            FlightRecorderInstance::start(test_config(dir.path(), 1024 * 1024, 4, 256)).unwrap();
+        let session_a = recorder.set_session_id("session-a");
+        recorder.record_json("session", "test.session_a", None, serde_json::json!({}));
+        let session_b = recorder.set_session_id("session-b");
+        drop(session_a);
+        recorder.record_json("session", "test.session_b", None, serde_json::json!({}));
+        drop(session_b);
+        recorder.record_json("session", "test.host", None, serde_json::json!({}));
+        recorder.flush();
+
+        let text = std::fs::read_to_string(recorder.active_path()).unwrap();
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["session_id"], "session-a");
+        assert_eq!(records[1]["session_id"], "session-b");
+        assert_eq!(records[2]["session_id"], "host");
+    }
+
+    #[test]
     fn header_and_schema_serialization() {
         let dir = tempfile::tempdir().unwrap();
         let recorder =
             FlightRecorderInstance::start(test_config(dir.path(), 1024 * 1024, 4, 256)).unwrap();
-        recorder.set_session_id(Some("sess-42"));
+        let _session = recorder.set_session_id("sess-42");
 
         recorder.record_video_frame(VideoFrameMeta {
             frame_id: 7,
