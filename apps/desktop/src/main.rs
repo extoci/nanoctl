@@ -47,6 +47,7 @@ mod decoder {
 }
 mod dualsense;
 mod gamepad;
+mod pointer_lock;
 mod protocol;
 mod session;
 #[cfg(target_os = "macos")]
@@ -101,8 +102,8 @@ struct AppView {
     capslock: bool,
     keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
-    focus_subscription: Option<Subscription>,
-    window_active: bool,
+    pointer_lock: pointer_lock::PointerLock,
+    _activation_subscription: Subscription,
     last_input: Instant,
     controls_touched: Instant,
     more_open: bool,
@@ -119,10 +120,9 @@ impl Render for AppView {
         self.view_h = f32::from(vp.height) as f64;
         self.scale_factor = f64::from(window.scale_factor()).max(1.0);
         let active = window.is_window_active();
-        if self.window_active && !active {
-            self.release_remote_inputs();
+        if active && self.session.is_some() && self.pointer_lock.is_active() {
+            self.flush_relative_mouse();
         }
-        self.window_active = active;
         while let Ok(event) = self.events.try_recv() {
             let (session_id, e) = match event {
                 AppEvent::Session { session_id, event } => (session_id, event),
@@ -171,6 +171,7 @@ impl Render for AppView {
                     reconnecting: false,
                     ..
                 } => {
+                    self.unlock_pointer_lock();
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
                     self.reset_session_state();
@@ -180,6 +181,7 @@ impl Render for AppView {
                     reconnecting: true,
                     ..
                 } => {
+                    self.unlock_pointer_lock();
                     self.status = format!("Reconnecting: {s}");
                     push_log(&mut self.logs, self.status.clone());
                 }
@@ -222,6 +224,7 @@ impl Render for AppView {
                     if allowed == Some(true) {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(t))
                     } else if allowed.is_none() {
+                        self.release_remote_inputs();
                         self.pending_clipboard = Some(t);
                         self.clipboard_prompt = true
                     }
@@ -270,6 +273,20 @@ impl Render for AppView {
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
                     this.pointer(f32::from(e.position.x), f32::from(e.position.y))
                 }))
+                // Locked clicks belong to the host, even over local HUD buttons.
+                .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if !this.pointer_lock.is_active() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let button = match e.button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        _ => return,
+                    };
+                    this.mouse(e, button);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -295,7 +312,10 @@ impl Render for AppView {
                     }),
                 )
                 // Release forwarded buttons before controls can stop the bubble phase.
-                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, _| {
+                .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                    if this.pointer_lock.is_active() {
+                        cx.stop_propagation();
+                    }
                     let button = match e.button {
                         MouseButton::Left => 0,
                         MouseButton::Middle => 1,
@@ -516,6 +536,16 @@ impl Render for AppView {
                 chrome = chrome
                     .child(chrome_button(
                         cx,
+                        "⌖",
+                        "mouse-mode",
+                        self.pointer_lock.is_active(),
+                        |this, _, cx| {
+                            let next = !this.pointer_lock.is_active();
+                            this.set_relative_mouse(next, cx);
+                        },
+                    ))
+                    .child(chrome_button(
+                        cx,
                         "♪",
                         "sound",
                         self.audio_enabled,
@@ -536,6 +566,9 @@ impl Render for AppView {
                         "more",
                         self.more_open,
                         |this, _, cx| {
+                            if !this.more_open {
+                                this.release_remote_inputs();
+                            }
                             this.more_open = !this.more_open;
                             cx.notify()
                         },
@@ -547,6 +580,9 @@ impl Render for AppView {
                 "toggle-controls",
                 false,
                 |this, _, cx| {
+                    if !this.controls {
+                        this.release_remote_inputs();
+                    }
                     this.controls = !this.controls;
                     this.controls_touched = Instant::now();
                     if !this.controls {
@@ -616,6 +652,21 @@ impl Render for AppView {
                             cx.listener(|_, _, _, cx| cx.stop_propagation()),
                         )
                         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(menu_label("Game mouse: Ctrl+Alt+Shift+G"))
+                        .child(menu_value_row(
+                            cx,
+                            "Mouse mode",
+                            if self.pointer_lock.is_active() {
+                                "Game (locked)".into()
+                            } else {
+                                "Desktop".into()
+                            },
+                            "menu-mouse-mode",
+                            |this, _, cx| {
+                                let next = !this.pointer_lock.is_active();
+                                this.set_relative_mouse(next, cx);
+                            },
+                        ))
                         .child(menu_value_row(
                             cx,
                             "Host output",
@@ -1687,6 +1738,7 @@ impl AppView {
         cx.notify()
     }
     fn release_remote_inputs(&mut self) {
+        self.unlock_pointer_lock();
         self.mods = (false, false, false, false);
         self.mouse_buttons.clear();
         let releases = self.keys.release_all();
@@ -1757,7 +1809,9 @@ impl AppView {
             let SessionShortcutPress::Fresh(shortcut) = press else {
                 return;
             };
-            self.release_remote_inputs();
+            if shortcut != SessionShortcut::ToggleGameMouse {
+                self.release_remote_inputs();
+            }
             match shortcut {
                 SessionShortcut::Disconnect => self.disconnect_session(cx),
                 SessionShortcut::ToggleStats => {
@@ -1773,6 +1827,9 @@ impl AppView {
                 SessionShortcut::ToggleAudio => {
                     self.toggle_audio(cx);
                     return;
+                }
+                SessionShortcut::ToggleGameMouse => {
+                    self.set_relative_mouse(!self.pointer_lock.is_active(), cx);
                 }
                 SessionShortcut::ToggleControls => {
                     self.controls = !self.controls;
@@ -1848,7 +1905,52 @@ impl AppView {
         );
         normalize_pointer_in_rect(f64::from(x), f64::from(y), rect)
     }
+    fn set_relative_mouse(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let enabled = enabled && self.session.is_some() && !self.clipboard_prompt;
+        if enabled == self.pointer_lock.is_active() {
+            return;
+        }
+        self.release_remote_inputs();
+        if enabled {
+            self.more_open = false;
+            self.controls = false;
+            self.pointer_lock.lock();
+            if self.pointer_lock.is_active() {
+                self.status = "Game mouse (Ctrl+Alt+Shift+G to unlock)".into();
+            }
+        }
+        cx.notify();
+    }
+    fn unlock_pointer_lock(&mut self) {
+        if self.pointer_lock.is_active() {
+            self.pointer_lock.unlock();
+            if self.session.is_some() {
+                self.status = "Connected".into();
+            }
+        }
+    }
+    fn flush_relative_mouse(&mut self) {
+        if !self.pointer_lock.is_active() {
+            return;
+        }
+        let deltas = self.pointer_lock.drain_deltas();
+        if deltas.is_empty() {
+            return;
+        }
+        self.last_input = Instant::now();
+        if let Some(s) = &self.session {
+            for (dx, dy) in deltas {
+                if let Some(bytes) = encode_pointer_relative(dx, dy) {
+                    s.send_input(bytes);
+                }
+            }
+        }
+    }
     fn pointer(&mut self, x: f32, y: f32) {
+        if self.pointer_lock.is_active() {
+            self.flush_relative_mouse();
+            return;
+        }
         self.last_input = Instant::now();
         if let Some(s) = &self.session {
             let (x, y) = self.normalized(x, y);
@@ -1907,13 +2009,22 @@ impl AppView {
     }
     fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
         if let Some(session) = &self.session {
-            let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-            session.send_input(self.mouse_buttons.press(button, x, y));
+            if self.pointer_lock.is_active() {
+                session.send_input(self.mouse_buttons.press_relative(button));
+            } else {
+                let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+                session.send_input(self.mouse_buttons.press(button, x, y));
+            }
         }
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, button: u8) {
-        let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-        if let Some(bytes) = self.mouse_buttons.release(button, x, y) {
+        let bytes = if self.pointer_lock.is_active() {
+            self.mouse_buttons.release_relative(button)
+        } else {
+            let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+            self.mouse_buttons.release(button, x, y)
+        };
+        if let Some(bytes) = bytes {
             if let Some(session) = &self.session {
                 session.send_input(bytes);
             }
@@ -1924,8 +2035,13 @@ impl AppView {
             let Some((dx, dy)) = scroll_delta_pixels(e.delta) else {
                 return;
             };
-            let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-            s.send_input(encode_wheel(x, y, dx, dy))
+            let bytes = if self.pointer_lock.is_active() {
+                encode_wheel_relative(dx, dy)
+            } else {
+                let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
+                encode_wheel(x, y, dx, dy)
+            };
+            s.send_input(bytes)
         }
     }
     fn controls_click(&mut self, cx: &mut Context<Self>) {
@@ -2260,8 +2376,16 @@ fn main() {
                         capslock: window.capslock().on,
                         keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
-                        focus_subscription: None,
-                        window_active: true,
+                        pointer_lock: pointer_lock::PointerLock::new(),
+                        _activation_subscription: cx.observe_window_activation(
+                            window,
+                            |this: &mut AppView, window, cx| {
+                                if !window.is_window_active() {
+                                    this.release_remote_inputs();
+                                    cx.notify();
+                                }
+                            },
+                        ),
                         last_input: Instant::now(),
                         controls_touched: Instant::now(),
                         more_open: false,
@@ -2288,6 +2412,7 @@ enum SessionShortcut {
     ToggleFullscreen,
     PasteClipboard,
     ToggleAudio,
+    ToggleGameMouse,
     ToggleControls,
 }
 
@@ -2361,9 +2486,19 @@ impl RemoteMouseButtons {
         encode_pointer_button(true, button, x, y)
     }
 
+    fn press_relative(&mut self, button: u8) -> Vec<u8> {
+        self.0[button as usize] = true;
+        encode_pointer_button_relative(true, button)
+    }
+
     fn release(&mut self, button: u8, x: f64, y: f64) -> Option<Vec<u8>> {
         std::mem::take(&mut self.0[button as usize])
             .then(|| encode_pointer_button(false, button, x, y))
+    }
+
+    fn release_relative(&mut self, button: u8) -> Option<Vec<u8>> {
+        std::mem::take(&mut self.0[button as usize])
+            .then(|| encode_pointer_button_relative(false, button))
     }
 
     fn clear(&mut self) {
@@ -2399,6 +2534,7 @@ fn match_session_shortcut(
             "f" => Some(SessionShortcut::ToggleFullscreen),
             "v" => Some(SessionShortcut::PasteClipboard),
             "m" => Some(SessionShortcut::ToggleAudio),
+            "g" => Some(SessionShortcut::ToggleGameMouse),
             "h" => Some(SessionShortcut::ToggleControls),
             _ => None,
         };
@@ -2586,6 +2722,28 @@ mod input_tests {
     }
 
     #[test]
+    fn game_mouse_buttons_keep_relative_flags_and_release_only_forwarded_presses() {
+        let mut buttons = RemoteMouseButtons::default();
+        for button in 0..3 {
+            assert_eq!(buttons.release_relative(button), None);
+            assert_eq!(
+                buttons.press_relative(button),
+                encode_pointer_button_relative(true, button)
+            );
+            assert_eq!(
+                buttons.release_relative(button),
+                Some(encode_pointer_button_relative(false, button))
+            );
+            assert_eq!(buttons.release_relative(button), None);
+            buttons.press_relative(button);
+        }
+        buttons.clear();
+        for button in 0..3 {
+            assert_eq!(buttons.release_relative(button), None);
+        }
+    }
+
+    #[test]
     fn capslock_modifier_transitions_toggle_once_and_never_leave_the_key_held() {
         let mut previous = false;
         let mut packets = vec![];
@@ -2633,6 +2791,7 @@ mod input_tests {
             ("f", SessionShortcut::ToggleFullscreen),
             ("v", SessionShortcut::PasteClipboard),
             ("m", SessionShortcut::ToggleAudio),
+            ("g", SessionShortcut::ToggleGameMouse),
             ("h", SessionShortcut::ToggleControls),
         ] {
             let mut event = KeyDownEvent {
@@ -2866,6 +3025,46 @@ mod input_tests {
             Some(SessionShortcut::ToggleControls)
         );
         assert_eq!(match_session_shortcut("q", true, false, false, false), None);
+    }
+
+    #[test]
+    fn game_mouse_shortcut_preserves_mute_and_escape() {
+        assert_eq!(
+            match_session_shortcut("g", true, true, true, false),
+            Some(SessionShortcut::ToggleGameMouse)
+        );
+        assert_eq!(
+            match_session_shortcut("G", true, true, true, false),
+            Some(SessionShortcut::ToggleGameMouse)
+        );
+        assert_eq!(
+            match_session_shortcut("m", true, true, true, false),
+            Some(SessionShortcut::ToggleAudio)
+        );
+        for (ctrl, alt, shift, platform) in [
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            assert_eq!(
+                match_session_shortcut("g", ctrl, alt, shift, platform),
+                None
+            );
+        }
+        assert_eq!(
+            match_session_shortcut("escape", false, false, false, false),
+            None
+        );
+        let mut keys = RemoteKeys::default();
+        assert_eq!(
+            keys.press("escape", None, false, false, false),
+            encode_key(true, false, "Escape", "Escape")
+        );
+        assert_eq!(
+            keys.release("escape"),
+            encode_key(false, false, "Escape", "Escape")
+        );
     }
 
     #[test]

@@ -3641,6 +3641,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "base64 0.22.1",
+ "block2",
  "bytemuck",
  "bytes",
  "core-foundation 0.10.0",
@@ -3653,6 +3654,8 @@ dependencies = [
  "hidapi",
  "image",
  "libc",
+ "objc2",
+ "objc2-app-kit",
  "opus",
  "pollster 0.4.0",
  "reqwest",
@@ -3664,6 +3667,7 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3973,6 +3977,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
