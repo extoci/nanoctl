@@ -189,9 +189,13 @@ enum AV1Bitstream {
     private struct Bits {
         let data: Data
         var offset = 0
+        var overflowed = false
 
         mutating func bit() -> Int {
-            guard offset / 8 < data.count else { return 0 }
+            guard offset / 8 < data.count else {
+                overflowed = true
+                return 0
+            }
             let value = Int((data[offset / 8] >> UInt8(7 - offset % 8)) & 1)
             offset += 1
             return value
@@ -333,8 +337,9 @@ enum AV1Bitstream {
             if info.subsamplingX == 1, info.subsamplingY == 1 {
                 info.chromaSamplePosition = bits.bits(2)
             }
-            _ = bits.bit() // separate_uv_delta_q
         }
-        return info
+        if info.monochrome == 0 { _ = bits.bit() } // separate_uv_delta_q
+        _ = bits.bit() // film_grain_params_present
+        return bits.overflowed ? nil : info
     }
 }

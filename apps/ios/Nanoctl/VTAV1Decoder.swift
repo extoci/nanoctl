@@ -45,14 +45,13 @@ final class VTAV1CoreDecoder {
     var faults: Int { stateLock.withLock { faultCount } }
 
     private var session: VTDecompressionSession?
-    private var format: CMFormatDescription?
+    private(set) var format: CMFormatDescription?
+    private(set) var awaitingKeyframe = false
+    let callbackState = VTDecoderCallbackState()
     private let stateLock = NSLock()
-    private var callbackFaulted = false
     private var decodedCount = 0
     private var droppedCount = 0
     private var faultCount = 0
-    private var inflight = 0
-    private var generation = 0
     private let maxInflight: Int?
 
     init(maxInflight: Int? = nil) { self.maxInflight = maxInflight }
@@ -65,9 +64,7 @@ final class VTAV1CoreDecoder {
     /// invalidated from inside its own callback.
     @discardableResult
     func decode(_ data: Data, timestamp: Int64, timescale: CMTimeScale, isKey: Bool = false) -> Bool {
-        if takeCallbackFault() {
-            return fault()
-        }
+        if callbackState.takeFault() { fault() }
         guard !data.isEmpty else { return false }
         if let discovered = AV1Bitstream.formatDescription(data),
            !(format.map({ CMFormatDescriptionEqual($0, otherFormatDescription: discovered) }) ?? false) {
@@ -76,12 +73,17 @@ final class VTAV1CoreDecoder {
             } else {
                 invalidate()
                 format = discovered
+                if !isKey { return fault() }
             }
+        }
+        if !isKey && (awaitingKeyframe || session == nil) {
+            if !awaitingKeyframe { fault() }
+            return false
         }
         if session == nil {
             guard let format, createSession(format: format) else { return fault() }
         }
-        if let maxInflight, inflightCount() > maxInflight, !isKey {
+        if let maxInflight, callbackState.inflightCount > maxInflight, !isKey {
             stateLock.withLock { droppedCount += 1 }
             // A dropped delta breaks the reference chain just like packet loss.
             // Resynchronize instead of smearing every following frame.
@@ -156,17 +158,17 @@ final class VTAV1CoreDecoder {
             av1Log.error("AV1 decode submit status=\(status)")
             return fault()
         }
-        if takeCallbackFault() {
+        if callbackState.takeFault() {
             return fault()
         }
+        awaitingKeyframe = false
         return true
     }
 
     private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
-        let decodeGeneration = generationValue()
-        incrementInflight()
+        let decodeGeneration = callbackState.beginFrame()
         guard let session else {
-            decrementInflight(generation: decodeGeneration)
+            callbackState.finishFrame(generation: decodeGeneration)
             return kVTInvalidSessionErr
         }
         let status = VTDecompressionSessionDecodeFrame(
@@ -176,11 +178,11 @@ final class VTAV1CoreDecoder {
             infoFlagsOut: nil
         ) { [weak self] status, _, imageBuffer, presentation, _ in
             guard let self else { return }
-            self.decrementInflight(generation: decodeGeneration)
-            guard self.isCurrentGeneration(decodeGeneration) else { return }
+            self.callbackState.finishFrame(generation: decodeGeneration)
+            guard self.callbackState.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 av1Log.error("AV1 decode callback status=\(status)")
-                self.markCallbackFault()
+                self.callbackState.markFault(generation: decodeGeneration)
                 return
             }
             guard let imageBuffer else { return }
@@ -188,27 +190,24 @@ final class VTAV1CoreDecoder {
             self.onFrame?(imageBuffer, presentation)
         }
         if status != noErr {
-            decrementInflight(generation: decodeGeneration)
+            callbackState.finishFrame(generation: decodeGeneration)
         }
         return status
     }
 
     func invalidate() {
-        if let session { VTDecompressionSessionInvalidate(session) }
-        session = nil
-        format = nil
-        stateLock.withLock {
-            generation += 1
-            inflight = 0
+        callbackState.invalidate {
+            if let session { VTDecompressionSessionInvalidate(session) }
         }
+        session = nil
+        // Keep the sequence format for a recovery keyframe that omits it.
     }
 
+    @discardableResult
     private func fault() -> Bool {
-        stateLock.withLock {
-            callbackFaulted = false
-            faultCount += 1
-        }
         invalidate()
+        awaitingKeyframe = true
+        stateLock.withLock { faultCount += 1 }
         onFault?()
         return false
     }
@@ -234,41 +233,6 @@ final class VTAV1CoreDecoder {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         self.session = session
         return true
-    }
-
-    private func takeCallbackFault() -> Bool {
-        stateLock.withLock {
-            let faulted = callbackFaulted
-            callbackFaulted = false
-            return faulted
-        }
-    }
-
-    private func markCallbackFault() {
-        stateLock.withLock { callbackFaulted = true }
-    }
-
-    private func incrementInflight() {
-        stateLock.withLock { inflight += 1 }
-    }
-
-    private func decrementInflight(generation: Int) {
-        stateLock.withLock {
-            guard self.generation == generation else { return }
-            inflight -= 1
-        }
-    }
-
-    private func inflightCount() -> Int {
-        stateLock.withLock { inflight }
-    }
-
-    private func generationValue() -> Int {
-        stateLock.withLock { generation }
-    }
-
-    private func isCurrentGeneration(_ generation: Int) -> Bool {
-        stateLock.withLock { self.generation == generation }
     }
 }
 
