@@ -69,6 +69,7 @@ final class Stage: UIView {
     init(desktop: Desktop) {
         self.desktop = desktop
         super.init(frame: .zero)
+        desktop.session.onInputReset = { [weak self] in self?.releaseHeldInput() }
         backgroundColor = .black
         clipsToBounds = true
         for child in [video, surface] {

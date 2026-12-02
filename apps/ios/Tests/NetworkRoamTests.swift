@@ -48,10 +48,11 @@ final class NetworkRoamTests: XCTestCase {
         XCTAssertEqual(detector.observe(wifiConstrained, nowMs: 1_100), .none)
         // Interface switch triggers immediately.
         XCTAssertEqual(detector.observe(cellular, nowMs: 1_200), .rebind(reason: "interface-changed"))
-        // Flap back within 250 ms debounce window is suppressed.
+        // Flap back within 250 ms waits for the trailing update.
         XCTAssertEqual(detector.observe(wifi, nowMs: 1_300), .none)
-        // Subsequent change past debounce window triggers.
-        XCTAssertEqual(detector.observe(cellular, nowMs: 1_500), .rebind(reason: "interface-changed"))
+        // Returning to the already delivered route cancels the pending flap.
+        XCTAssertEqual(detector.observe(cellular, nowMs: 1_500), .none)
+        XCTAssertNil(detector.pendingUpdateAtMs)
     }
 
     func testRoamDetectorHandlesUnsatisfiedToRestoredTransition() {
@@ -70,6 +71,71 @@ final class NetworkRoamTests: XCTestCase {
         XCTAssertEqual(detector.observe(wifi, nowMs: 1_000), .none)
         XCTAssertEqual(detector.observe(offline, nowMs: 1_500), .networkLost)
         XCTAssertEqual(detector.observe(wifi, nowMs: 2_000), .rebind(reason: "network-restored"))
+    }
+
+    func testPathSnapshotPreservesInterfacePreferenceOrder() {
+        let wifiFirst = NetworkPathSnapshot(isSatisfied: true,
+                                            interfaceTypes: [.wifi, .cellular],
+                                            interfaceNames: ["en0", "pdp_ip0"],
+                                            usedInterfaceTypes: [.wifi, .cellular])
+        let cellularFirst = NetworkPathSnapshot(isSatisfied: true,
+                                                interfaceTypes: [.cellular, .wifi],
+                                                interfaceNames: ["pdp_ip0", "en0"],
+                                                usedInterfaceTypes: [.wifi, .cellular])
+        XCTAssertEqual(wifiFirst.interfaceNames, ["en0", "pdp_ip0"])
+        XCTAssertNotEqual(wifiFirst, cellularFirst)
+        var detector = NetworkRoamDetector()
+        XCTAssertEqual(detector.observe(wifiFirst, nowMs: 1_000), .none)
+        XCTAssertEqual(detector.observe(cellularFirst, nowMs: 1_100), .rebind(reason: "interface-changed"))
+    }
+
+    func testPathSnapshotDetectsChangedInterfaceUseWithSameAvailableInterfaces() {
+        let wifi = NetworkPathSnapshot(isSatisfied: true,
+                                       interfaceTypes: [.wifi, .cellular],
+                                       interfaceNames: ["en0", "pdp_ip0"],
+                                       usedInterfaceTypes: [.wifi])
+        let cellular = NetworkPathSnapshot(isSatisfied: true,
+                                           interfaceTypes: [.wifi, .cellular],
+                                           interfaceNames: ["en0", "pdp_ip0"],
+                                           usedInterfaceTypes: [.cellular])
+        var detector = NetworkRoamDetector()
+        XCTAssertEqual(detector.observe(wifi, nowMs: 1_000), .none)
+        XCTAssertEqual(detector.observe(cellular, nowMs: 1_100), .rebind(reason: "interface-changed"))
+    }
+
+    func testTrailingUpdateDeliversLatestPathWithoutAnotherMonitorCallback() {
+        let initial = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.loopback], interfaceNames: ["lo0"])
+        let a = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.wifi], interfaceNames: ["en0"])
+        let b = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.cellular], interfaceNames: ["pdp_ip0"])
+        let c = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.wiredEthernet], interfaceNames: ["en1"])
+        var detector = NetworkRoamDetector(debounceMs: 250)
+        XCTAssertEqual(detector.observe(initial, nowMs: 900), .none)
+        XCTAssertEqual(detector.observe(a, nowMs: 1_000), .rebind(reason: "interface-changed"))
+        XCTAssertEqual(detector.observe(b, nowMs: 1_050), .none)
+        XCTAssertEqual(detector.observe(c, nowMs: 1_100), .none)
+        XCTAssertEqual(detector.pendingUpdateAtMs, 1_250)
+        XCTAssertEqual(detector.flushPending(nowMs: 1_249), .none)
+        XCTAssertEqual(detector.flushPending(nowMs: 1_250), .rebind(reason: "interface-changed"))
+        XCTAssertNil(detector.pendingUpdateAtMs)
+        // C was delivered, so observing it again must not schedule another rebind.
+        XCTAssertEqual(detector.observe(c, nowMs: 1_300), .none)
+        XCTAssertNil(detector.pendingUpdateAtMs)
+    }
+
+    func testOfflinePathCancelsPendingRebindAndRestorationStillDelivers() {
+        let wifi = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.wifi], interfaceNames: ["en0"])
+        let cellular = NetworkPathSnapshot(isSatisfied: true, interfaceTypes: [.cellular], interfaceNames: ["pdp_ip0"])
+        let offline = NetworkPathSnapshot(isSatisfied: false, interfaceTypes: [], interfaceNames: [])
+        var detector = NetworkRoamDetector()
+        XCTAssertEqual(detector.observe(wifi, nowMs: 900), .none)
+        XCTAssertEqual(detector.observe(cellular, nowMs: 1_000), .rebind(reason: "interface-changed"))
+        XCTAssertEqual(detector.observe(wifi, nowMs: 1_050), .none)
+        XCTAssertEqual(detector.observe(offline, nowMs: 1_100), .networkLost)
+        XCTAssertNil(detector.pendingUpdateAtMs)
+        XCTAssertEqual(detector.flushPending(nowMs: 1_150), .none)
+        XCTAssertEqual(detector.observe(cellular, nowMs: 1_200), .none)
+        XCTAssertEqual(detector.pendingUpdateAtMs, 1_250)
+        XCTAssertEqual(detector.flushPending(nowMs: 1_250), .rebind(reason: "network-restored"))
     }
 
     func testReconnectBackoffIsFastAndImmediateOnPathChange() {

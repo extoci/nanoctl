@@ -106,16 +106,12 @@ struct UdpGamepadFeedbackSequenceValidator {
     }
 }
 
-enum NetworkInterfaceKind: String, Hashable, Comparable {
+enum NetworkInterfaceKind: String, Hashable {
     case wifi
     case cellular
     case wiredEthernet
     case loopback
     case other
-
-    static func < (lhs: NetworkInterfaceKind, rhs: NetworkInterfaceKind) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
 
     init(_ type: NWInterface.InterfaceType) {
         switch type {
@@ -133,6 +129,7 @@ struct NetworkPathSnapshot: Equatable {
     let isSatisfied: Bool
     let interfaceTypes: [NetworkInterfaceKind]
     let interfaceNames: [String]
+    let usedInterfaceTypes: [NetworkInterfaceKind]
     let isExpensive: Bool
     let isConstrained: Bool
 
@@ -140,12 +137,16 @@ struct NetworkPathSnapshot: Equatable {
         isSatisfied: Bool,
         interfaceTypes: [NetworkInterfaceKind],
         interfaceNames: [String],
+        usedInterfaceTypes: [NetworkInterfaceKind]? = nil,
         isExpensive: Bool = false,
         isConstrained: Bool = false
     ) {
         self.isSatisfied = isSatisfied
-        self.interfaceTypes = Array(Set(interfaceTypes)).sorted()
-        self.interfaceNames = Array(Set(interfaceNames)).sorted()
+        // NWPath lists interfaces in preference order. Keep the type/name
+        // association and order, including multiple interfaces of one type.
+        self.interfaceTypes = interfaceTypes
+        self.interfaceNames = interfaceNames
+        self.usedInterfaceTypes = usedInterfaceTypes ?? interfaceTypes
         self.isExpensive = isExpensive
         self.isConstrained = isConstrained
     }
@@ -156,6 +157,8 @@ struct NetworkPathSnapshot: Equatable {
             isSatisfied: nwPath.status == .satisfied,
             interfaceTypes: interfaces.map { NetworkInterfaceKind($0.type) },
             interfaceNames: interfaces.map(\.name),
+            usedInterfaceTypes: interfaces.filter { nwPath.usesInterfaceType($0.type) }
+                .map { NetworkInterfaceKind($0.type) },
             isExpensive: nwPath.isExpensive,
             isConstrained: nwPath.isConstrained
         )
@@ -163,8 +166,8 @@ struct NetworkPathSnapshot: Equatable {
 
     /// Physical / tunnel interface signature; ignores transient metadata changes
     /// that do not require rebinding the UDP socket.
-    var routingChangedSignature: ([NetworkInterfaceKind], [String]) {
-        (interfaceTypes, interfaceNames)
+    var routingChangedSignature: ([NetworkInterfaceKind], [String], [NetworkInterfaceKind]) {
+        (interfaceTypes, interfaceNames, usedInterfaceTypes)
     }
 }
 
@@ -183,43 +186,50 @@ struct NetworkRoamDetector {
     private var lastSatisfiedPath: NetworkPathSnapshot?
     private var wasUnsatisfied = false
     private var lastRoamAtMs: UInt64?
+    private var pendingPath: NetworkPathSnapshot?
+
+    var pendingUpdateAtMs: UInt64? {
+        guard pendingPath != nil, let lastRoamAtMs else { return nil }
+        return lastRoamAtMs + debounceMs
+    }
 
     init(debounceMs: UInt64 = defaultDebounceMs) {
         self.debounceMs = debounceMs
     }
 
     mutating func observe(_ path: NetworkPathSnapshot, nowMs: UInt64) -> Action {
+        pendingPath = nil
         guard path.isSatisfied else {
             wasUnsatisfied = true
             return .networkLost
         }
 
-        if wasUnsatisfied {
-            wasUnsatisfied = false
-            lastSatisfiedPath = path
-            if let lastRoamAtMs, nowMs >= lastRoamAtMs, nowMs - lastRoamAtMs < debounceMs {
-                return .none
-            }
-            lastRoamAtMs = nowMs
-            return .rebind(reason: "network-restored")
-        }
-
-        guard let previous = lastSatisfiedPath else {
+        guard wasUnsatisfied || lastSatisfiedPath != nil else {
             lastSatisfiedPath = path
             return .none
         }
 
-        guard previous.routingChangedSignature != path.routingChangedSignature else {
+        let routeChanged = lastSatisfiedPath.map { $0.routingChangedSignature != path.routingChangedSignature } ?? true
+        guard wasUnsatisfied || routeChanged else {
             lastSatisfiedPath = path
             return .none
         }
 
-        lastSatisfiedPath = path
         if let lastRoamAtMs, nowMs >= lastRoamAtMs, nowMs - lastRoamAtMs < debounceMs {
+            pendingPath = path
             return .none
         }
+        let reason = wasUnsatisfied ? "network-restored" : "interface-changed"
+        wasUnsatisfied = false
+        lastSatisfiedPath = path
         lastRoamAtMs = nowMs
-        return .rebind(reason: "interface-changed")
+        return .rebind(reason: reason)
+    }
+
+    /// Called by Session's timer even if NWPathMonitor sends no further update.
+    mutating func flushPending(nowMs: UInt64) -> Action {
+        guard let pendingPath, let dueAtMs = pendingUpdateAtMs, nowMs >= dueAtMs else { return .none }
+        return observe(pendingPath, nowMs: nowMs)
     }
 }
 
