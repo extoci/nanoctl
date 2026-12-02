@@ -2379,7 +2379,7 @@ fn main() {
                         pointer_lock: pointer_lock::PointerLock::new(),
                         _activation_subscription: cx.observe_window_activation(
                             window,
-                            |this, window, cx| {
+                            |this: &mut AppView, window, cx| {
                                 if !window.is_window_active() {
                                     this.release_remote_inputs();
                                     cx.notify();
