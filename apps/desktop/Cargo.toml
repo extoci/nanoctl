@@ -1,6 +1,6 @@
 [package]
 name = "nanoctl-desktop"
-version = "3.0.0-alpha.40"
+version = "3.0.0-alpha.41"
 edition = "2024"
 license = "MIT"
 description = "Native nanoctl desktop app"
