@@ -567,7 +567,8 @@ final class Session {
             resumeControlSocket(current, endpoint: endpoint, reason: "control-socket-dropped")
             return
         }
-        fail(reason, current)
+        let httpStatus = (socket.response as? HTTPURLResponse)?.statusCode
+        fail(reason, current, httpStatus: httpStatus)
     }
 
     private func handleResumeFailure(_ reason: String, newSocket: URLSessionWebSocketTask, current: Connection) {
@@ -617,12 +618,12 @@ final class Session {
         if connection === current { fail(reason, current) }
     }
 
-    private func fail(_ reason: String, _ current: Connection) {
+    private func fail(_ reason: String, _ current: Connection, httpStatus: Int? = nil) {
         guard connection === current else { return }
         sessionLog.error("connection failed: \(reason)")
         teardown()
         state = reason
-        connectProgress.fail(reason)
+        connectProgress.fail(reason, httpStatus: httpStatus)
         onChange?()
         guard wantsConnection else { return }
         reconnectAttempts += 1
