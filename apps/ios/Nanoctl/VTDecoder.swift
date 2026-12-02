@@ -28,7 +28,6 @@ final class VTDecoder {
     var onFault: (() -> Void)?
 
     private let stateLock = NSLock()
-    private var faultPending = false
     private var decodedCount = 0
     private var droppedCount = 0
     private var faultCount = 0
@@ -36,25 +35,32 @@ final class VTDecoder {
     private var session: VTDecompressionSession?
     private var av1Core: VTAV1CoreDecoder?
     private var format: CMFormatDescription?
-    private var parameters: [Data] = []
-    private var inflight = 0
-    private var generation = 0
+    private(set) var parameters: [Data] = []
+    private(set) var awaitingKeyframe = false
+    let callbackState = VTDecoderCallbackState()
     private let maxInflight = 3
+    private let canAcceptFormat: (VTDecompressionSession, CMFormatDescription) -> Bool
 
     var decoded: Int { stateLock.withLock { decodedCount } }
     var dropped: Int { stateLock.withLock { droppedCount } }
     var faults: Int { stateLock.withLock { faultCount } }
 
-    init(codec: Codec) { self.codec = codec }
-
-    deinit {
-        if let session { VTDecompressionSessionInvalidate(session) }
+    init(
+        codec: Codec,
+        canAcceptFormat: @escaping (VTDecompressionSession, CMFormatDescription) -> Bool = {
+            VTDecompressionSessionCanAcceptFormatDescription($0, formatDescription: $1)
+        }
+    ) {
+        self.codec = codec
+        self.canAcceptFormat = canAcceptFormat
     }
+
+    deinit { invalidate() }
 
     /// Feeds one Annex-B access unit. `seq` drives presentation ordering and
     /// timestamps, mirroring the browser's `seq * 16_000` microseconds.
     func decode(_ au: Data, isKey: Bool, seq: UInt32) {
-        if takeCallbackFault() { fault() }
+        if callbackState.takeFault() { fault() }
         if codec == .av1 {
             if av1Core == nil {
                 let core = VTAV1CoreDecoder(maxInflight: maxInflight)
@@ -77,31 +83,50 @@ final class VTDecoder {
             return
         }
         var parameters: [Data] = []
-        guard let avcc = Self.avcc(au, codec: codec, parameters: &parameters) else {
+        let avcc = Self.avcc(au, codec: codec, parameters: &parameters)
+        let merged = Self.mergeParameters(existing: self.parameters, incoming: parameters, codec: codec)
+        if sortedHex(merged) != sortedHex(self.parameters) {
+            self.parameters = merged
+            format = nil
+            if let session {
+                // Parameter sets changed (resize/encoder reset/VUI update).
+                // Reuse the existing session in-place when VideoToolbox accepts
+                // the new format description; otherwise wait for a keyframe.
+                guard let newFormat = Self.format(codec: codec, sets: merged) else {
+                    fault()
+                    return
+                }
+                if canAcceptFormat(session, newFormat) {
+                    self.format = newFormat
+                } else if !isKey {
+                    fault()
+                } else {
+                    invalidate()
+                    self.format = newFormat
+                }
+            } else if !isKey {
+                fault()
+            }
+        }
+        // Parameter-only packets must update the cached configuration before
+        // this return. The next keyframe may carry no parameter sets.
+        guard let avcc else {
+            stateLock.withLock { droppedCount += 1 }
+            return
+        }
+        if !isKey && (awaitingKeyframe || session == nil) {
+            if !awaitingKeyframe { fault() }
             stateLock.withLock { droppedCount += 1 }
             return
         }
         if session == nil {
-            guard ensureSession(parameters: parameters) else {
-                let head = au.prefix(12).map { String(format: "%02x", $0) }.joined()
-                log.error("no session: \(parameters.count) param sets, codec=\(self.codec.rawValue), head=\(head), isKey=\(isKey)")
-                if isKey { fault() }
+            guard ensureSession(parameters: self.parameters, prebuiltFormat: format) else {
+                fault()
                 stateLock.withLock { droppedCount += 1 }
                 return
             }
-        } else if !parameters.isEmpty && sortedHex(parameters) != sortedHex(self.parameters) {
-            // Parameter sets changed (resize/encoder reset): rebuild on the spot.
-            // The comparison is order-independent because the encoder does not
-            // guarantee stable VPS/SPS/PPS ordering inside the access unit, and
-            // an order-only difference is not a format change — rebuilding the
-            // decode session every keyframe was a once-a-second visible hitch.
-            invalidate()
-            guard ensureSession(parameters: parameters) else {
-                fault()
-                return
-            }
         }
-        if inflightCount() > maxInflight && !isKey {
+        if callbackState.inflightCount > maxInflight && !isKey {
             stateLock.withLock { droppedCount += 1 }
             // The dropped delta is a reference-frame loss. Decode errors are
             // not the only resync trigger: silently continuing here would
@@ -145,11 +170,31 @@ final class VTDecoder {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
 
-        let decodeGeneration = generationValue()
-        incrementInflight()
+        var status = submitDecode(sample: sample)
+        if status == kVTInvalidSessionErr && isKey && !self.parameters.isEmpty {
+            // App foregrounding or mediaserverd reset invalidates the session.
+            // Rebuild immediately and retry this keyframe so we avoid waiting
+            // an extra RTT for another IDR.
+            let savedParameters = self.parameters
+            invalidate()
+            if ensureSession(parameters: savedParameters) {
+                status = submitDecode(sample: sample)
+            }
+        }
+        if status != noErr {
+            fault()
+        } else if callbackState.takeFault() {
+            fault()
+        } else {
+            awaitingKeyframe = false
+        }
+    }
+
+    private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
+        let decodeGeneration = callbackState.beginFrame()
         guard let session else {
-            decrementInflight(generation: decodeGeneration)
-            return
+            callbackState.finishFrame(generation: decodeGeneration)
+            return kVTInvalidSessionErr
         }
         let status = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sample,
@@ -157,85 +202,47 @@ final class VTDecoder {
             infoFlagsOut: nil
         ) { [weak self] status, _, buffer, _, _ in
             guard let self else { return }
-            self.decrementInflight(generation: decodeGeneration)
+            self.callbackState.finishFrame(generation: decodeGeneration)
+            // Ignore callbacks from invalidated sessions so their teardown
+            // errors cannot poison a freshly recreated session.
+            guard self.callbackState.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 log.error("decode callback status=\(status)")
                 // Invalidating here would wait on this very callback.
-                self.markCallbackFault()
+                self.callbackState.markFault(generation: decodeGeneration)
                 return
             }
-            guard self.isCurrentGeneration(decodeGeneration), let buffer else { return }
+            guard let buffer else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
             self.onFrame?(buffer)
         }
         if status != noErr {
-            decrementInflight(generation: decodeGeneration)
-            fault()
-        } else if takeCallbackFault() {
-            fault()
+            callbackState.finishFrame(generation: decodeGeneration)
         }
+        return status
     }
 
     func invalidate() {
-        if let session { VTDecompressionSessionInvalidate(session) }
+        callbackState.invalidate {
+            if let session { VTDecompressionSessionInvalidate(session) }
+        }
         session = nil
         format = nil
-        parameters = []
-        stateLock.withLock {
-            generation += 1
-            inflight = 0
-        }
+        // Keep parameter sets for a recovery keyframe that omits them.
     }
 
     private func fault() {
-        stateLock.withLock {
-            faultPending = false
-            faultCount += 1
-        }
         invalidate()
+        awaitingKeyframe = true
+        stateLock.withLock { faultCount += 1 }
         onFault?()
     }
 
-    private func takeCallbackFault() -> Bool {
-        stateLock.withLock {
-            let faulted = faultPending
-            faultPending = false
-            return faulted
-        }
-    }
-
-    private func markCallbackFault() {
-        stateLock.withLock { faultPending = true }
-    }
-
-    private func incrementInflight() {
-        stateLock.withLock { inflight += 1 }
-    }
-
-    private func decrementInflight(generation: Int) {
-        stateLock.withLock {
-            guard self.generation == generation else { return }
-            inflight -= 1
-        }
-    }
-
-    private func inflightCount() -> Int {
-        stateLock.withLock { inflight }
-    }
-
-    private func generationValue() -> Int {
-        stateLock.withLock { generation }
-    }
-
-    private func isCurrentGeneration(_ generation: Int) -> Bool {
-        stateLock.withLock { self.generation == generation }
-    }
-
-    private func ensureSession(parameters: [Data]) -> Bool {
+    private func ensureSession(parameters: [Data], prebuiltFormat: CMFormatDescription? = nil) -> Bool {
         // Reuse the stream's own parameter sets; fall back to the previous ones
         // when this access unit carried none.
         let sets = parameters.isEmpty ? self.parameters : parameters
-        guard !sets.isEmpty, let format = Self.format(codec: codec, sets: sets) else {
+        guard !sets.isEmpty, let format = prebuiltFormat ?? Self.format(codec: codec, sets: sets) else {
             return false
         }
         self.format = format
@@ -256,6 +263,20 @@ final class VTDecoder {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         self.session = session
         return true
+    }
+
+    /// Merges incoming parameter sets into `existing` by NAL unit type so a
+    /// partial update (e.g. a new PPS without resending SPS) preserves the
+    /// remaining active parameter sets.
+    static func mergeParameters(existing: [Data], incoming: [Data], codec: Codec) -> [Data] {
+        guard !incoming.isEmpty else { return existing }
+        var merged = existing
+        for nal in incoming {
+            let rank = parameterSetRank(nal, codec: codec)
+            merged.removeAll { parameterSetRank($0, codec: codec) == rank }
+            merged.append(nal)
+        }
+        return merged
     }
 
     private static func parameterSetRank(_ set: Data, codec: Codec) -> Int {
@@ -423,6 +444,60 @@ final class VTDecoder {
             }
         }
         return out.isEmpty ? nil : out
+    }
+}
+
+/// Callback state shared by both VideoToolbox decode paths. Session teardown
+/// can invoke callbacks synchronously, so retire their generation first.
+final class VTDecoderCallbackState {
+    private let stateLock = NSLock()
+    private var generation = 0
+    private var inflight = 0
+    private var faultPending = false
+
+    var inflightCount: Int { stateLock.withLock { inflight } }
+
+    func beginFrame() -> Int {
+        stateLock.withLock {
+            inflight += 1
+            return generation
+        }
+    }
+
+    func finishFrame(generation: Int) {
+        stateLock.withLock {
+            guard self.generation == generation else { return }
+            inflight -= 1
+        }
+    }
+
+    func isCurrentGeneration(_ generation: Int) -> Bool {
+        stateLock.withLock { self.generation == generation }
+    }
+
+    func markFault(generation: Int) {
+        stateLock.withLock {
+            guard self.generation == generation else { return }
+            faultPending = true
+        }
+    }
+
+    func takeFault() -> Bool {
+        stateLock.withLock {
+            let faulted = faultPending
+            faultPending = false
+            return faulted
+        }
+    }
+
+    func invalidate(_ teardown: () -> Void) {
+        stateLock.withLock {
+            generation += 1
+            inflight = 0
+            faultPending = false
+        }
+        // Never hold stateLock while VideoToolbox waits for its callbacks.
+        teardown()
     }
 }
 

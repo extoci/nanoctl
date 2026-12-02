@@ -129,8 +129,11 @@ enum AV1Bitstream {
     private static func colorPrimaries(_ value: Int) -> CFString? {
         switch value {
         case 1: kCVImageBufferColorPrimaries_ITU_R_709_2
+        case 5: kCVImageBufferColorPrimaries_EBU_3213
+        case 6: kCVImageBufferColorPrimaries_SMPTE_C
         case 9: kCVImageBufferColorPrimaries_ITU_R_2020
-        case 12: kCVImageBufferColorPrimaries_DCI_P3
+        case 11: kCVImageBufferColorPrimaries_DCI_P3
+        case 12: kCVImageBufferColorPrimaries_P3_D65
         default: nil
         }
     }
@@ -138,7 +141,9 @@ enum AV1Bitstream {
     private static func transferFunction(_ value: Int) -> CFString? {
         switch value {
         case 1, 6: kCVImageBufferTransferFunction_ITU_R_709_2
+        case 8: kCVImageBufferTransferFunction_Linear
         case 13: kCVImageBufferTransferFunction_sRGB
+        case 14, 15: kCVImageBufferTransferFunction_ITU_R_2020
         case 16: kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
         case 18: kCVImageBufferTransferFunction_ITU_R_2100_HLG
         default: nil
@@ -149,7 +154,8 @@ enum AV1Bitstream {
         switch value {
         case 1: kCVImageBufferYCbCrMatrix_ITU_R_709_2
         case 5, 6: kCVImageBufferYCbCrMatrix_ITU_R_601_4
-        case 9: kCVImageBufferYCbCrMatrix_ITU_R_2020
+        case 7: kCVImageBufferYCbCrMatrix_SMPTE_240M_1995
+        case 9, 10: kCVImageBufferYCbCrMatrix_ITU_R_2020
         default: nil
         }
     }
@@ -183,9 +189,13 @@ enum AV1Bitstream {
     private struct Bits {
         let data: Data
         var offset = 0
+        var overflowed = false
 
         mutating func bit() -> Int {
-            guard offset / 8 < data.count else { return 0 }
+            guard offset / 8 < data.count else {
+                overflowed = true
+                return 0
+            }
             let value = Int((data[offset / 8] >> UInt8(7 - offset % 8)) & 1)
             offset += 1
             return value
@@ -207,7 +217,7 @@ enum AV1Bitstream {
         }
     }
 
-    private static func parseSequenceHeader(_ payload: Data) -> SequenceInfo? {
+    static func parseSequenceHeader(_ payload: Data) -> SequenceInfo? {
         var bits = Bits(data: payload)
         var info = SequenceInfo()
         info.profile = bits.bits(3)
@@ -305,9 +315,10 @@ enum AV1Bitstream {
         if info.monochrome == 1 {
             info.colorRange = bits.bit()
         } else if info.colorPrimaries == 1, info.transferCharacteristics == 13, info.matrixCoefficients == 0 {
+            // AV1 §5.5.2: sRGB identity implies full range without reading a color_range bit.
+            info.colorRange = 1
             info.subsamplingX = 0
             info.subsamplingY = 0
-            info.colorRange = bits.bit()
         } else {
             info.colorRange = bits.bit()
             if info.profile == 0 {
@@ -326,8 +337,9 @@ enum AV1Bitstream {
             if info.subsamplingX == 1, info.subsamplingY == 1 {
                 info.chromaSamplePosition = bits.bits(2)
             }
-            _ = bits.bit() // separate_uv_delta_q
         }
-        return info
+        if info.monochrome == 0 { _ = bits.bit() } // separate_uv_delta_q
+        _ = bits.bit() // film_grain_params_present
+        return bits.overflowed ? nil : info
     }
 }
