@@ -639,7 +639,7 @@ struct SessionView: View {
                             set: { displayId in
                                 guard !displayId.isEmpty else { return }
                                 if !desktop.session.selectDisplay(displayId) {
-                                    desktop.show("Could not switch the host display")
+                                    desktop.show("Could not switch the host display", tone: .warning)
                                 }
                             }
                         )) {

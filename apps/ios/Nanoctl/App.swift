@@ -71,7 +71,7 @@ final class Desktop {
         }
         session.onWarning = { [weak self] message in
             NanoHaptics.notify(.warning)
-            self?.show(message)
+            self?.show(message, tone: .warning)
         }
         gamepad.onStatuses = { [weak self] statuses in
             self?.model.gamepads = statuses
