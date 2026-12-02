@@ -50,4 +50,11 @@ final class StreamSettingsTests: XCTestCase {
         XCTAssertEqual(StreamPreset.infer(maxFps: 30, maxBitrateKbps: nil), .custom)
         XCTAssertEqual(StreamPreset.infer(maxFps: 60, maxBitrateKbps: nil), .custom)
     }
+
+    func testSelectablePresetsOmitsCustomUnlessActive() {
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .performance), [.performance, .balanced, .quality])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .balanced), [.performance, .balanced, .quality])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .quality), [.performance, .balanced, .quality])
+        XCTAssertEqual(StreamPreset.selectablePresets(current: .custom), [.performance, .balanced, .quality, .custom])
+    }
 }

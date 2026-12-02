@@ -470,6 +470,7 @@ struct SessionView: View {
                 desktop.gamepad.setEmulation(emulation, slot: slot)
             }
         }
+        .onDisappear { collapseTask?.cancel() }
     }
 
     @ViewBuilder
@@ -530,7 +531,7 @@ struct SessionView: View {
                     .opacity(viewOnly ? 0.55 : (model.keyboardVisible ? 1 : 0.92))
                     .glassID("keyboard", in: glass)
 
-                    ChromeButton("Controllers", systemImage: "gamecontroller.fill") {
+                    ChromeButton("Controllers", systemImage: "gamecontroller.fill", active: !model.gamepads.isEmpty) {
                         desktop.releasePointerLock()
                         showControllers = true
                         poke()
@@ -578,141 +579,144 @@ struct SessionView: View {
 
     @ViewBuilder
     private func menu(_ model: ViewerModel) -> some View {
-        Menu {
-            Picker("Mouse", selection: Binding(get: { model.mouseMode }, set: { desktop.setMouseMode($0) })) {
-                Label("Desktop (absolute)", systemImage: "cursorarrow").tag(MouseMode.desktop)
-                Label("Game (relative lock)", systemImage: "scope").tag(MouseMode.game)
-            }
-            .pickerStyle(.menu)
-            Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
-                Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
-                Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)
-            }
-            .pickerStyle(.menu)
-            .disabled(model.external)
-            Picker("Trackpad speed", selection: Binding(get: { model.pointerSensitivity }, set: {
-                desktop.setPointerSensitivity($0)
-            })) {
-                ForEach([0.5, 0.75, 1.0, 1.25, 1.5], id: \.self) { value in
-                    Text("\(Int(value * 100))%").tag(value)
-                }
-            }
-            .pickerStyle(.menu)
-            Picker("Scroll speed", selection: Binding(get: { model.scrollSpeed }, set: {
-                desktop.setScrollSpeed($0)
-            })) {
-                ForEach([0.5, 0.75, 1.0, 1.25, 1.5], id: \.self) { value in
-                    Text("\(Int(value * 100))%").tag(value)
-                }
-            }
-            .pickerStyle(.menu)
-        } label: {
-            Label("Input feel", systemImage: "hand.draw")
-        }
-
-        if model.audioAvailable || !model.audioOutputs.isEmpty || model.clipboard || model.displays.count > 1 {
-            Menu {
-                if model.audioAvailable {
-                    Toggle(isOn: Binding(get: { model.audioEnabled }, set: {
-                        desktop.session.audioEnabled = $0
-                        desktop.update()
-                    })) {
-                        Label("Sound", systemImage: "speaker.wave.2")
-                    }
-                }
-                if !model.audioOutputs.isEmpty {
-                    Menu {
-                        Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
-                            if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
-                                desktop.show("Could not change the host audio output", tone: .warning)
-                            }
-                        })) {
-                            Text("System default").tag("")
-                            ForEach(model.audioOutputs) { output in
-                                Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
-                                    .tag(output.id)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    } label: {
-                        Label("Host output", systemImage: "hifispeaker")
-                    }
-                }
-                if model.clipboard {
-                    Button("Paste to host", systemImage: "doc.on.clipboard") {
-                        let result = desktop.session.sendClipboard()
-                        switch result {
-                        case .sent:
-                            desktop.show(result.message, tone: .success)
-                        case .empty, .tooLarge, .unavailable:
-                            desktop.show(result.message, tone: .warning)
-                        }
-                    }
-                }
-                if model.displays.count > 1 {
-                    Menu {
-                        Picker("Display", selection: Binding(
-                            get: { model.selectedDisplayId ?? "" },
-                            set: { displayId in
-                                guard !displayId.isEmpty else { return }
-                                if !desktop.session.selectDisplay(displayId) {
-                                    desktop.show("Could not switch the host display", tone: .warning)
-                                }
-                            }
-                        )) {
-                            ForEach(model.displays) { display in
-                                Text("\(display.name)  \(display.width)×\(display.height)")
-                                    .tag(display.id)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    } label: {
-                        Label("Display", systemImage: "rectangle.on.rectangle")
-                    }
-                }
-            } label: {
-                Label("Host", systemImage: "desktopcomputer")
-            }
-        }
-
-        Menu {
-            Picker("Preset", selection: Binding(
-                get: { StreamPreset.infer(maxFps: model.maxFps, maxBitrateKbps: model.maxBitrateKbps) },
-                set: { preset in
-                    guard let caps = preset.caps else { return }
-                    desktop.session.maxFps = caps.maxFps
-                    desktop.session.maxBitrateKbps = caps.maxBitrateKbps
+        let currentPreset = StreamPreset.infer(maxFps: model.maxFps, maxBitrateKbps: model.maxBitrateKbps)
+        Section {
+            if model.audioAvailable {
+                Toggle(isOn: Binding(get: { model.audioEnabled }, set: {
+                    desktop.session.audioEnabled = $0
                     desktop.update()
-                }
-            )) {
-                ForEach(StreamPreset.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.menu)
-            Picker("Frame rate", selection: Binding(get: { model.maxFps }, set: {
-                desktop.session.maxFps = $0
-                desktop.update()
-            })) {
-                Text("Display maximum").tag(Int?.none)
-                ForEach(streamFrameRateOptions(displayMaximum: model.displayMaxFps), id: \.self) {
-                    Text("\($0) fps").tag(Int?.some($0))
+                })) {
+                    Label("Sound", systemImage: model.audioEnabled ? "speaker.wave.2" : "speaker.slash")
                 }
             }
-            .pickerStyle(.menu)
-            Picker("Bitrate", selection: Binding(get: { model.maxBitrateKbps }, set: {
-                desktop.session.maxBitrateKbps = $0
-                desktop.update()
-            })) {
-                Text("Host maximum").tag(Int?.none)
-                ForEach([20_000, 10_000, 5_000], id: \.self) { Text("\($0 / 1000) Mbps").tag(Int?.some($0)) }
+            if model.clipboard {
+                Button("Paste to host", systemImage: "doc.on.clipboard") {
+                    let result = desktop.session.sendClipboard()
+                    switch result {
+                    case .sent:
+                        desktop.show(result.message, tone: .success)
+                    case .empty, .tooLarge, .unavailable:
+                        desktop.show(result.message, tone: .warning)
+                    }
+                }
             }
-            .pickerStyle(.menu)
-            Picker("Codec", selection: Binding(get: { model.codec }, set: { desktop.setCodec($0) })) {
-                ForEach(CodecPreference.allCases, id: \.self) { Text($0.label).tag($0) }
+            Toggle(isOn: Binding(get: { model.showStats }, set: { model.showStats = $0 })) {
+                Label("Show stats", systemImage: "gauge.with.dots.needle.67percent")
             }
-            .pickerStyle(.menu)
-            Toggle("Show stats", isOn: Binding(get: { model.showStats }, set: { model.showStats = $0 }))
-        } label: {
-            Label("Stream", systemImage: "slider.horizontal.3")
+        }
+
+        Section {
+            if model.displays.count > 1 {
+                Menu {
+                    Picker("Display", selection: Binding(
+                        get: { model.selectedDisplayId ?? "" },
+                        set: { displayId in
+                            guard !displayId.isEmpty else { return }
+                            if !desktop.session.selectDisplay(displayId) {
+                                desktop.show("Could not switch the host display", tone: .warning)
+                            }
+                        }
+                    )) {
+                        ForEach(model.displays) { display in
+                            Text("\(display.name)  \(display.width)×\(display.height)")
+                                .tag(display.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                } label: {
+                    Label("Display", systemImage: "rectangle.on.rectangle")
+                }
+            }
+            if !model.audioOutputs.isEmpty {
+                Menu {
+                    Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
+                        if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
+                            desktop.show("Could not change the host audio output", tone: .warning)
+                        }
+                    })) {
+                        Text("System default").tag("")
+                        ForEach(model.audioOutputs) { output in
+                            Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
+                                .tag(output.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                } label: {
+                    Label("Host output", systemImage: "hifispeaker")
+                }
+            }
+            Menu {
+                Picker("Mouse", selection: Binding(get: { model.mouseMode }, set: { desktop.setMouseMode($0) })) {
+                    Label("Desktop (absolute)", systemImage: "cursorarrow").tag(MouseMode.desktop)
+                    Label("Game (relative lock)", systemImage: "scope").tag(MouseMode.game)
+                }
+                .pickerStyle(.menu)
+                Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
+                    Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
+                    Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)
+                }
+                .pickerStyle(.menu)
+                .disabled(model.external)
+                Picker("Trackpad speed", selection: Binding(get: { model.pointerSensitivity }, set: {
+                    desktop.setPointerSensitivity($0)
+                })) {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5], id: \.self) { value in
+                        Text("\(Int(value * 100))%").tag(value)
+                    }
+                }
+                .pickerStyle(.menu)
+                Picker("Scroll speed", selection: Binding(get: { model.scrollSpeed }, set: {
+                    desktop.setScrollSpeed($0)
+                })) {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5], id: \.self) { value in
+                        Text("\(Int(value * 100))%").tag(value)
+                    }
+                }
+                .pickerStyle(.menu)
+            } label: {
+                Label("Input feel", systemImage: "hand.draw")
+            }
+
+            Menu {
+                Picker("Preset", selection: Binding(
+                    get: { currentPreset },
+                    set: { preset in
+                        guard let caps = preset.caps else { return }
+                        desktop.session.maxFps = caps.maxFps
+                        desktop.session.maxBitrateKbps = caps.maxBitrateKbps
+                        desktop.update()
+                    }
+                )) {
+                    ForEach(StreamPreset.selectablePresets(current: currentPreset), id: \.self) {
+                        Text($0.label).tag($0)
+                    }
+                }
+                .pickerStyle(.menu)
+                Picker("Frame rate", selection: Binding(get: { model.maxFps }, set: {
+                    desktop.session.maxFps = $0
+                    desktop.update()
+                })) {
+                    Text("Display maximum").tag(Int?.none)
+                    ForEach(streamFrameRateOptions(displayMaximum: model.displayMaxFps), id: \.self) {
+                        Text("\($0) fps").tag(Int?.some($0))
+                    }
+                }
+                .pickerStyle(.menu)
+                Picker("Bitrate", selection: Binding(get: { model.maxBitrateKbps }, set: {
+                    desktop.session.maxBitrateKbps = $0
+                    desktop.update()
+                })) {
+                    Text("Host maximum").tag(Int?.none)
+                    ForEach([20_000, 10_000, 5_000], id: \.self) { Text("\($0 / 1000) Mbps").tag(Int?.some($0)) }
+                }
+                .pickerStyle(.menu)
+                Picker("Codec", selection: Binding(get: { model.codec }, set: { desktop.setCodec($0) })) {
+                    ForEach(CodecPreference.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.menu)
+            } label: {
+                Label("Stream", systemImage: "slider.horizontal.3")
+            }
         }
 
         Button("Debug logs and flight recorder", systemImage: "doc.text.magnifyingglass") {

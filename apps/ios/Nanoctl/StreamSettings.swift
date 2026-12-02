@@ -50,6 +50,11 @@ enum StreamPreset: String, CaseIterable {
         }
         return .custom
     }
+
+    static func selectablePresets(current: StreamPreset) -> [StreamPreset] {
+        let standard: [StreamPreset] = [.performance, .balanced, .quality]
+        return current == .custom ? standard + [.custom] : standard
+    }
 }
 
 /// Per-host stream preferences. Hosts differ too much for one global cap to
