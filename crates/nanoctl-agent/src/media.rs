@@ -5248,8 +5248,8 @@ fn spawn_video_inner(
                                 .is_none_or(|previous| captured.differs_from(previous)));
                     if changed_output {
                         pending_drain_frames = encoder.encoder.buffered_frames();
-                    } else if pending_drain_frames > 0 {
-                        pending_drain_frames -= 1;
+                    } else {
+                        pending_drain_frames = pending_drain_frames.saturating_sub(1);
                     }
                     if changed_output {
                         #[cfg(target_os = "linux")]
