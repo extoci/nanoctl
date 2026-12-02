@@ -4,7 +4,6 @@ import Darwin
 import SwiftUI
 import UIKit
 import os
-import libkern.OSAtomic
 
 /// Opt-in, high-volume, zero-hot-path-stall JSONL flight recorder for iOS sessions.
 ///
