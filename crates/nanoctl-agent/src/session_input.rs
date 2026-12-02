@@ -1,4 +1,5 @@
 use bytes::Bytes;
+#[cfg(feature = "media")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

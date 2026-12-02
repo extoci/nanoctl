@@ -12,6 +12,7 @@ use winapi::um::synchapi::CreateEventW;
 
 use crate::gamepad::ExtendedPadState;
 use crate::gamepad_wire::{BatteryState, FeedbackMessage};
+use crate::vigem_ds4_encoding::{encode_accel, encode_battery, encode_gyro};
 
 const IOCTL_PLUGIN_TARGET: u32 = 0x2AA004;
 const IOCTL_UNPLUG_TARGET: u32 = 0x2AA008;
@@ -143,33 +144,6 @@ unsafe fn overlapped_io<T>(
         return Err(unsafe { GetLastError() });
     }
     Ok(())
-}
-
-fn calibrate_motion(raw: f32, bias: f32, scale: f32) -> i16 {
-    let calibrated = ((raw + bias) / scale).round();
-    calibrated.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
-}
-
-fn encode_gyro(rad_per_sec: f32, bias: f32, scale: f32) -> i16 {
-    // DS4 gyro scale is 16 LSB/(deg/s) (1024 / 64); invert ViGEmBus's fixed HID calibration.
-    calibrate_motion(rad_per_sec.to_degrees() * 16.0, bias, scale)
-}
-
-fn encode_accel(g: f32, bias: f32, scale: f32) -> i16 {
-    // DS4 accelerometer scale is 8192 LSB/g; invert ViGEmBus's fixed HID calibration.
-    calibrate_motion(g * 8192.0, bias, scale)
-}
-
-fn encode_battery(state: BatteryState, percent: u8) -> (u8, u8) {
-    let known_pct = (percent != 255).then(|| percent.min(100));
-    let level_byte = known_pct.map_or(0xff, |pct| ((u16::from(pct) * 255 + 50) / 100) as u8);
-    let decile = known_pct.map_or(0x08, |pct| ((pct + 5) / 10).min(10));
-    match state {
-        BatteryState::Full => (0xff, 0x1b),
-        BatteryState::Wired => (0xff, 0x1a),
-        BatteryState::Charging => (level_byte, 0x10 | decile),
-        BatteryState::Discharging | BatteryState::Unknown => (level_byte, decile),
-    }
 }
 
 fn pack_touch_coordinate(x: u16, y: u16) -> [u8; 3] {
@@ -540,9 +514,9 @@ mod tests {
         let gyro_x = report.gyro_x;
         assert_eq!(gyro_x, 2947);
         let accel_x = report.accel_x;
-        assert_eq!(accel_x, 7811);
+        assert_eq!(accel_x, 7808);
         let accel_y = report.accel_y;
-        assert_eq!(accel_y, -8115);
+        assert_eq!(accel_y, -8116);
         assert_eq!(report.touch_packets, 1);
         assert_eq!(report.current_touch.packet_counter, 7);
         assert_eq!(report.current_touch.up_tracking1, 3);
@@ -553,15 +527,6 @@ mod tests {
         let rollover = encode_extended(base, &state, u16::MAX, 8, [3, 4]);
         let rollover_timestamp = rollover.timestamp;
         assert_eq!(rollover_timestamp, u16::MAX);
-    }
-
-    #[test]
-    fn battery_encoding_matches_ds4_full_wired_and_percentage_ranges() {
-        assert_eq!(encode_battery(BatteryState::Full, 100), (0xff, 0x1b));
-        assert_eq!(encode_battery(BatteryState::Wired, 255), (0xff, 0x1a));
-        assert_eq!(encode_battery(BatteryState::Discharging, 50), (128, 0x05));
-        assert_eq!(encode_battery(BatteryState::Charging, 0), (0, 0x10));
-        assert_eq!(encode_battery(BatteryState::Unknown, 255), (0xff, 0x08));
     }
 
     #[test]

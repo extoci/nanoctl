@@ -1,8 +1,11 @@
-use std::sync::{OnceLock, mpsc};
+#[cfg(feature = "media")]
+use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 
+#[cfg(feature = "media")]
 #[derive(Clone)]
 pub struct Backend {
     sets: mpsc::SyncSender<String>,
@@ -10,6 +13,7 @@ pub struct Backend {
     current: watch::Receiver<Option<String>>,
 }
 
+#[cfg(feature = "media")]
 pub fn backend() -> Option<Backend> {
     static BACKEND: OnceLock<Option<Backend>> = OnceLock::new();
     BACKEND.get_or_init(start).clone()
@@ -35,20 +39,21 @@ struct State {
 }
 
 impl State {
-    fn changed(&mut self, text: String) -> Option<String> {
+    fn changed(&mut self, text: String, current: &watch::Sender<Option<String>>) -> Option<String> {
         if self.last.as_ref() == Some(&text) {
             return None;
         }
         self.last = Some(text.clone());
-        if let Some(message) = encode(&text) {
-            Some(message)
-        } else {
+        let message = encode(&text);
+        if message.is_none() {
             tracing::warn!("skipping oversized host clipboard text");
-            None
         }
+        current.send_replace(message.clone());
+        message
     }
 }
 
+#[cfg(feature = "media")]
 impl Backend {
     pub fn current(&self) -> Option<String> {
         self.current.borrow().clone()
@@ -59,7 +64,9 @@ impl Backend {
     }
 }
 
+#[cfg(feature = "media")]
 const SET_RETRY_ATTEMPTS: usize = 5;
+#[cfg(feature = "media")]
 const SET_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 fn set_text_with_retry<E>(
@@ -87,6 +94,7 @@ fn drain_latest(first: String, receiver: &mpsc::Receiver<String>) -> String {
     latest
 }
 
+#[cfg(feature = "media")]
 fn start() -> Option<Backend> {
     let (sets, requests) = mpsc::sync_channel::<String>(16);
     let (changes, receiver) = watch::channel(None);
@@ -101,8 +109,7 @@ fn start() -> Option<Backend> {
             };
             let mut state = State::default();
             if let Ok(text) = clipboard.get_text() {
-                current.send_replace(encode(&text));
-                changes.send_replace(state.changed(text));
+                changes.send_replace(state.changed(text, &current));
             }
             let _ = ready.send(true);
             loop {
@@ -124,9 +131,8 @@ fn start() -> Option<Backend> {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 if let Ok(text) = clipboard.get_text()
-                    && let Some(message) = state.changed(text)
+                    && let Some(message) = state.changed(text, &current)
                 {
-                    current.send_replace(Some(message.clone()));
                     changes.send_replace(Some(message));
                 }
             }
@@ -164,13 +170,40 @@ mod tests {
     }
 
     #[test]
+    fn oversized_host_text_clears_current_snapshot() {
+        let mut state = State::default();
+        let (current, mut snapshot) = watch::channel(None);
+        let (changes, mut updates) = watch::channel(None);
+        let mut poll = |text| {
+            if let Some(message) = state.changed(text, &current) {
+                changes.send_replace(Some(message));
+            }
+        };
+        poll("host".into());
+        assert_eq!(
+            parse(snapshot.borrow_and_update().as_ref().unwrap().as_bytes()).as_deref(),
+            Some("host")
+        );
+        updates.borrow_and_update();
+        let oversized = "x".repeat(crate::session_input::MAX_CONTROL_MESSAGE_BYTES);
+        poll(oversized.clone());
+        assert!(snapshot.borrow_and_update().is_none());
+        assert!(!updates.has_changed().unwrap());
+        poll(oversized.clone());
+        assert!(!snapshot.has_changed().unwrap());
+        assert!(!updates.has_changed().unwrap());
+        assert_eq!(state.last.as_ref(), Some(&oversized));
+    }
+
+    #[test]
     fn suppresses_repeated_and_viewer_text() {
         let mut state = State::default();
-        assert!(state.changed("host".into()).is_some());
-        assert!(state.changed("host".into()).is_none());
+        let (current, _snapshot) = watch::channel(None);
+        assert!(state.changed("host".into(), &current).is_some());
+        assert!(state.changed("host".into(), &current).is_none());
         state.last = Some("viewer".into());
-        assert!(state.changed("viewer".into()).is_none());
-        assert!(state.changed(String::new()).is_some());
+        assert!(state.changed("viewer".into(), &current).is_none());
+        assert!(state.changed(String::new(), &current).is_some());
     }
 
     #[test]
@@ -212,6 +245,7 @@ mod tests {
         assert_eq!(drain_latest(first, &rx), "latest");
     }
 
+    #[cfg(feature = "media")]
     #[test]
     #[ignore = "requires a desktop clipboard; DISPLAY=:0 cargo test --features media manual_x_clipboard -- --ignored --nocapture"]
     fn manual_x_clipboard() {
