@@ -10,7 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,16 +24,52 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 pub enum Event {
     Progress(&'static str),
     Host(Box<HostInfo>),
-    Frame(SendFrame),
+    Frame {
+        generation: u64,
+        frame: SendFrame,
+    },
     Stats(String),
     Log(String),
     Error(String),
-    Closed { reason: String, reconnecting: bool },
+    Closed {
+        generation: u64,
+        reason: String,
+        reconnecting: bool,
+    },
     ClipboardAvailable,
     ClipboardText(String),
-    Hosts(Vec<DiscoveredHost>),
     AudioOutputs(Vec<AudioOutput>, Option<String>),
     InputReady,
+}
+
+// Discovery is independent of the currently connected session.
+pub enum AppEvent {
+    Session { session_id: u64, event: Event },
+    Hosts(Vec<DiscoveredHost>),
+}
+
+#[derive(Clone)]
+struct SessionEvents {
+    session_id: u64,
+    sender: Sender<AppEvent>,
+}
+
+impl SessionEvents {
+    async fn send(&self, event: Event) -> Result<(), async_channel::SendError<AppEvent>> {
+        self.sender
+            .send(AppEvent::Session {
+                session_id: self.session_id,
+                event,
+            })
+            .await
+    }
+
+    fn try_send(&self, event: Event) -> Result<(), async_channel::TrySendError<AppEvent>> {
+        self.sender.try_send(AppEvent::Session {
+            session_id: self.session_id,
+            event,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -47,6 +83,7 @@ pub enum Command {
 
 #[derive(Clone)]
 pub struct SessionHandle {
+    pub session_id: u64,
     pub commands: Sender<Command>,
     pub wants: Arc<AtomicBool>,
 }
@@ -73,12 +110,19 @@ impl SessionHandle {
 
 pub async fn run(
     endpoint: Endpoint,
-    events: Sender<Event>,
+    events: Sender<AppEvent>,
     settings: HostSettings,
 ) -> SessionHandle {
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let events = SessionEvents {
+        session_id,
+        sender: events,
+    };
     let (tx, rx) = async_channel::bounded(1024);
     let wants = Arc::new(AtomicBool::new(true));
     let h = SessionHandle {
+        session_id,
         commands: tx,
         wants: wants.clone(),
     };
@@ -91,18 +135,26 @@ pub async fn run(
 
 async fn connect_loop(
     endpoint: Endpoint,
-    events: Sender<Event>,
+    events: SessionEvents,
     settings: HostSettings,
     commands: Receiver<Command>,
     wants: Arc<AtomicBool>,
 ) {
     let mut attempt = 0u32;
+    let mut generation = 0u64;
     while wants.load(Ordering::SeqCst) {
         attempt += 1;
+        generation += 1;
         let mut gamepad_task = SessionTask(None);
         let result = {
-            let connection =
-                connect_once(&endpoint, &events, &settings, &commands, &mut gamepad_task);
+            let connection = connect_once(
+                &endpoint,
+                &events,
+                &settings,
+                &commands,
+                &mut gamepad_task,
+                generation,
+            );
             tokio::pin!(connection);
             loop {
                 tokio::select! {
@@ -121,6 +173,7 @@ async fn connect_loop(
             Some(Ok(reason)) => {
                 let _ = events
                     .send(Event::Closed {
+                        generation,
                         reason,
                         reconnecting: false,
                     })
@@ -138,6 +191,7 @@ async fn connect_loop(
                     || !wants.load(Ordering::SeqCst);
                 let _ = events
                     .send(Event::Closed {
+                        generation,
                         reason: text,
                         reconnecting: !fatal,
                     })
@@ -349,10 +403,11 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
 
 async fn connect_once(
     endpoint: &Endpoint,
-    events: &Sender<Event>,
+    events: &SessionEvents,
     settings: &HostSettings,
     commands: &Receiver<Command>,
     gamepad_task: &mut SessionTask,
+    generation: u64,
 ) -> Result<String> {
     let _ = events.send(Event::Progress("Signaling")).await;
     let mut request = endpoint
@@ -525,7 +580,10 @@ async fn connect_once(
                     state.frames += 1;
                     state.fault = false;
                     drop(state);
-                    let _ = ev.try_send(Event::Frame(f));
+                    let _ = ev.try_send(Event::Frame {
+                        generation,
+                        frame: f,
+                    });
                 }
                 Err(e) => {
                     output.lock().unwrap().fault = true;

@@ -55,10 +55,10 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     ScrollWheelEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
 use protocol::*;
-use session::{Event, SessionHandle};
+use session::{AppEvent, Event, SessionHandle};
 use std::{sync::OnceLock, time::Instant};
 fn rt() -> &'static tokio::runtime::Runtime {
     static R: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -70,8 +70,8 @@ struct AppView {
     editing: bool,
     focus: FocusHandle,
     session: Option<SessionHandle>,
-    events: async_channel::Receiver<Event>,
-    event_tx: async_channel::Sender<Event>,
+    events: async_channel::Receiver<AppEvent>,
+    event_tx: async_channel::Sender<AppEvent>,
     discovered: Vec<DiscoveredHost>,
     agent_child: Option<std::process::Child>,
     agent_status: String,
@@ -81,9 +81,12 @@ struct AppView {
     status: String,
     stats: String,
     connecting: bool,
+    reconnect: ReconnectState,
     controls: bool,
     view_w: f64,
     view_h: f64,
+    scale_factor: f64,
+    window_title: String,
     pending_clipboard: Option<String>,
     clipboard_prompt: bool,
     host_key: String,
@@ -114,12 +117,25 @@ impl Render for AppView {
         let vp = window.viewport_size();
         self.view_w = f32::from(vp.width) as f64;
         self.view_h = f32::from(vp.height) as f64;
+        self.scale_factor = f64::from(window.scale_factor()).max(1.0);
         let active = window.is_window_active();
         if self.window_active && !active {
             self.release_remote_inputs();
         }
         self.window_active = active;
-        while let Ok(e) = self.events.try_recv() {
+        while let Ok(event) = self.events.try_recv() {
+            let (session_id, e) = match event {
+                AppEvent::Session { session_id, event } => (session_id, event),
+                AppEvent::Hosts(hosts) => {
+                    self.discovered = hosts;
+                    continue;
+                }
+            };
+            let was_reconnecting = self.reconnect.reconnecting;
+            if !self.reconnect.observe(session_id, &e) {
+                continue;
+            }
+            let video_recovered = was_reconnecting && !self.reconnect.reconnecting;
             match e {
                 Event::Progress(s) => {
                     self.status = s.into();
@@ -127,11 +143,17 @@ impl Render for AppView {
                 }
                 Event::Host(h) => {
                     self.host = Some(*h);
-                    self.status = "Connected".into();
-                    push_log(&mut self.logs, self.status.clone());
-                    self.connecting = false
+                    if !self.reconnect.reconnecting {
+                        self.status = "Connected".into();
+                        push_log(&mut self.logs, self.status.clone());
+                    }
+                    self.connecting = false;
                 }
-                Event::Frame(_f) => {
+                Event::Frame { frame: _f, .. } => {
+                    if video_recovered {
+                        self.status = "Connected".into();
+                        push_log(&mut self.logs, self.status.clone());
+                    }
                     #[cfg(target_os = "macos")]
                     {
                         self.frame_w = _f.0.get_width() as f64;
@@ -147,25 +169,24 @@ impl Render for AppView {
                 Event::Closed {
                     reason: s,
                     reconnecting: false,
+                    ..
                 } => {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
-                    self.session = None;
-                    self.mods = (false, false, false, false);
-                    self.keys.clear();
-                    self.mouse_buttons.clear();
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.frame = None;
-                    }
-                    self.connecting = false
+                    self.reset_session_state();
                 }
                 Event::Closed {
                     reason: s,
                     reconnecting: true,
-                } => self.status = format!("Reconnecting: {s}"),
+                    ..
+                } => {
+                    self.status = format!("Reconnecting: {s}");
+                    push_log(&mut self.logs, self.status.clone());
+                }
                 Event::InputReady => {
-                    self.status = "Connected".into();
+                    if !self.reconnect.reconnecting {
+                        self.status = "Connected".into();
+                    }
                     self.connecting = false;
                     if let Some(s) = &self.session {
                         s.send_input(encode_audio(self.audio_enabled));
@@ -182,7 +203,6 @@ impl Render for AppView {
                     }
                 }
                 Event::ClipboardAvailable => {}
-                Event::Hosts(h) => self.discovered = h,
                 Event::AudioOutputs(o, sel) => {
                     self.audio_outputs = o;
                     if let Some(sel) = sel {
@@ -209,6 +229,15 @@ impl Render for AppView {
             }
         }
         let connected = self.session.is_some();
+        let desired_title = window_title_for_session(
+            connected,
+            self.host.as_ref().map(|h| h.hostName.as_str()),
+            &self.address,
+        );
+        if desired_title != self.window_title {
+            window.set_window_title(&desired_title);
+            self.window_title = desired_title;
+        }
         let root = div()
             .id("root")
             .size_full()
@@ -283,7 +312,90 @@ impl Render for AppView {
             if let Some(_f) = rendered_frame {
                 #[cfg(target_os = "macos")]
                 {
-                    area = area.child(surface(_f).size_full());
+                    let rect = fit_video_rect(
+                        self.view_w,
+                        self.view_h,
+                        self.frame_w,
+                        self.frame_h,
+                        self.scale_factor,
+                    );
+                    area = area.child(
+                        div()
+                            .absolute()
+                            .left(px(rect.x as f32))
+                            .top(px(rect.y as f32))
+                            .w(px(rect.w as f32))
+                            .h(px(rect.h as f32))
+                            // The wrapper already fits and snaps the video. A second fit
+                            // would move the painted edges away from pointer bounds.
+                            .child(surface(_f).object_fit(VIDEO_OBJECT_FIT).size_full()),
+                    );
+                }
+                if self.reconnect.reconnecting {
+                    let detail = if self.status.is_empty() {
+                        "Reconnecting to host…".to_string()
+                    } else {
+                        self.status.clone()
+                    };
+                    area = area.child(
+                        div()
+                            .absolute()
+                            .top(px(14.))
+                            .left(px(0.))
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .bg(rgba(0x1c1e22e6))
+                                    .border_1()
+                                    .border_color(rgb(0x4a5058))
+                                    .rounded_full()
+                                    .px_4()
+                                    .py_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .on_scroll_wheel(
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .child(div().size(px(8.)).rounded_full().bg(rgb(0xf59e0b)))
+                                    .child(div().text_xs().text_color(rgb(0xf2f2f2)).child(detail))
+                                    .child(
+                                        div()
+                                            .id("reconnect-disconnect")
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xff6b62))
+                                            .child("Disconnect")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.disconnect_session(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    );
                 }
             } else {
                 let pending_host = self
@@ -359,14 +471,7 @@ impl Render for AppView {
                                     cx,
                                     "Cancel",
                                     "cancel-connect",
-                                    |this, _, cx| {
-                                        if let Some(s) = this.session.take() {
-                                            s.disconnect()
-                                        }
-                                        this.status.clear();
-                                        this.connecting = false;
-                                        cx.notify()
-                                    },
+                                    |this, _, cx| this.disconnect_session(cx),
                                 ))),
                         ),
                 )
@@ -554,22 +659,24 @@ impl Render for AppView {
                             },
                         ))
                         .child(menu_separator())
-                        .child(menu_row(cx, "Fullscreen", "menu-fullscreen", |_, w, cx| {
-                            w.toggle_fullscreen();
-                            cx.notify()
-                        }))
+                        .child(menu_row(
+                            cx,
+                            if window.is_fullscreen() {
+                                "Exit fullscreen"
+                            } else {
+                                "Fullscreen"
+                            },
+                            "menu-fullscreen",
+                            |_, w, cx| {
+                                w.toggle_fullscreen();
+                                cx.notify()
+                            },
+                        ))
                         .child(menu_danger_row(
                             cx,
                             "Disconnect",
                             "menu-disconnect",
-                            |this, _, cx| {
-                                this.release_remote_inputs();
-                                if let Some(s) = this.session.take() {
-                                    s.disconnect()
-                                }
-                                this.status.clear();
-                                cx.notify()
-                            },
+                            |this, _, cx| this.disconnect_session(cx),
                         )),
                 )
             }
@@ -622,25 +729,30 @@ impl Render for AppView {
                 )
             }
             if self.store.show_stats {
-                area = area.child(
-                    div()
-                        .absolute()
-                        .bottom(px(14.))
-                        .left(px(14.))
-                        .bg(rgb(0x24262a))
-                        .border_1()
-                        .border_color(rgb(0x383c42))
-                        .rounded(px(16.))
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(rgb(0xb8b8b8))
-                        .child(if self.stats.is_empty() {
-                            self.status.clone()
-                        } else {
-                            format!("{}  {}", self.stats, self.status)
-                        }),
-                )
+                let hud = format_stats_hud(
+                    &self.stats,
+                    &self.status,
+                    self.frame_w,
+                    self.frame_h,
+                    window.scale_factor(),
+                );
+                if !hud.is_empty() {
+                    area = area.child(
+                        div()
+                            .absolute()
+                            .bottom(px(14.))
+                            .left(px(14.))
+                            .bg(rgba(0x14161acc))
+                            .border_1()
+                            .border_color(rgba(0xffffff22))
+                            .rounded(px(12.))
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(0xd4d8de))
+                            .child(hud),
+                    );
+                }
             }
             root.child(area)
         } else if self.show_controllers {
@@ -830,31 +942,50 @@ impl Render for AppView {
                                             div()
                                                 .h(px(56.))
                                                 .px_3()
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(rgb(0x2a2d32)))
+                                                .when(online, |d| {
+                                                    d.cursor_pointer()
+                                                        .hover(|d| d.bg(rgb(0x2a2d32)))
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .when(index + 1 < host_count, |d| {
                                                     d.border_b_1().border_color(rgb(0x22262b))
                                                 })
-                                                .opacity(if online { 1.0 } else { 0.5 })
+                                                .opacity(if online { 1.0 } else { 0.55 })
                                                 .child(
                                                     div()
                                                         .flex()
-                                                        .flex_col()
-                                                        .gap_1()
+                                                        .items_center()
+                                                        .gap_3()
                                                         .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .child(display),
+                                                            div().size(px(8.)).rounded_full().bg(
+                                                                if online {
+                                                                    rgb(0x34d399)
+                                                                } else {
+                                                                    rgb(0x626972)
+                                                                },
+                                                            ),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_xs()
-                                                                .text_color(secondary)
-                                                                .child(endpoint),
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .child(display),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(secondary)
+                                                                        .child(endpoint),
+                                                                ),
                                                         ),
                                                 )
                                                 .when(!online, |d| {
@@ -1458,6 +1589,7 @@ impl AppView {
         self.status = "Connecting".into();
         let settings = self.store.hosts.get(&ep.key()).cloned().unwrap_or_default();
         let handle = rt().block_on(session::run(ep, self.event_tx.clone(), settings));
+        self.reconnect = ReconnectState::new(handle.session_id);
         self.session = Some(handle);
         cx.notify()
     }
@@ -1627,12 +1759,7 @@ impl AppView {
             };
             self.release_remote_inputs();
             match shortcut {
-                SessionShortcut::Disconnect => {
-                    if let Some(s) = self.session.take() {
-                        s.disconnect();
-                    }
-                    self.status.clear();
-                }
+                SessionShortcut::Disconnect => self.disconnect_session(cx),
                 SessionShortcut::ToggleStats => {
                     self.store.show_stats = !self.store.show_stats;
                     self.store.save();
@@ -1681,23 +1808,45 @@ impl AppView {
             }
         }
     }
+    fn reset_session_state(&mut self) {
+        self.release_remote_inputs();
+        self.session = None;
+        self.host = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.frame = None;
+        }
+        self.frame_w = 0.0;
+        self.frame_h = 0.0;
+        self.stats.clear();
+        self.connecting = false;
+        self.reconnect = ReconnectState::default();
+        self.more_open = false;
+        self.clipboard_prompt = false;
+        self.pending_clipboard = None;
+        self.editing = true;
+    }
+    fn disconnect_session(&mut self, cx: &mut Context<Self>) {
+        self.release_remote_inputs();
+        if let Some(s) = self.session.take() {
+            s.disconnect();
+        }
+        self.reset_session_state();
+        self.status.clear();
+        cx.notify();
+    }
     fn normalized(&self, x: f32, y: f32) -> (f64, f64) {
         if self.frame_w <= 0.0 || self.frame_h <= 0.0 || self.view_w <= 0.0 || self.view_h <= 0.0 {
             return (0.5, 0.5);
         }
-        let image_ratio = self.frame_w / self.frame_h;
-        let view_ratio = self.view_w / self.view_h;
-        let (w, h) = if view_ratio > image_ratio {
-            (self.view_h * image_ratio, self.view_h)
-        } else {
-            (self.view_w, self.view_w / image_ratio)
-        };
-        let ox = (self.view_w - w) / 2.0;
-        let oy = (self.view_h - h) / 2.0;
-        (
-            ((x as f64 - ox) / w).clamp(0.0, 1.0),
-            ((y as f64 - oy) / h).clamp(0.0, 1.0),
-        )
+        let rect = fit_video_rect(
+            self.view_w,
+            self.view_h,
+            self.frame_w,
+            self.frame_h,
+            self.scale_factor,
+        );
+        normalize_pointer_in_rect(f64::from(x), f64::from(y), rect)
     }
     fn pointer(&mut self, x: f32, y: f32) {
         self.last_input = Instant::now();
@@ -1783,10 +1932,7 @@ impl AppView {
         if self.clipboard_prompt {
             return;
         }
-        if let Some(s) = self.session.take() {
-            s.disconnect()
-        }
-        cx.notify()
+        self.disconnect_session(cx)
     }
     fn paste_host(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = cx.read_from_clipboard().and_then(|x| x.text()) {
@@ -1822,6 +1968,7 @@ impl AppView {
 }
 impl Drop for AppView {
     fn drop(&mut self) {
+        self.release_remote_inputs();
         self.controllers.close();
         if let Some(mut child) = self.agent_child.take() {
             let _ = child.kill();
@@ -1829,7 +1976,7 @@ impl Drop for AppView {
         }
     }
 }
-fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<Event>) {
+fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
     rt().spawn(async move {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(2))
@@ -1849,11 +1996,210 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<Event>) {
                 }
             }
         }
-        all.retain(|h| h.online && !h.url.is_empty());
-        all.sort_by(|a, b| a.hostName.cmp(&b.hostName));
-        all.dedup_by(|a, b| a.url == b.url);
-        let _ = tx.send(Event::Hosts(all)).await;
+        let all = normalize_discovered_hosts(all);
+        let _ = tx.send(AppEvent::Hosts(all)).await;
     });
+}
+// Paint exactly the rectangle used to normalize remote pointer coordinates.
+const VIDEO_OBJECT_FIT: gpui::ObjectFit = gpui::ObjectFit::Fill;
+
+#[derive(Default)]
+struct ReconnectState {
+    session_id: Option<u64>,
+    reconnecting: bool,
+    minimum_generation: u64,
+}
+
+impl ReconnectState {
+    fn new(session_id: u64) -> Self {
+        Self {
+            session_id: Some(session_id),
+            ..Self::default()
+        }
+    }
+
+    // Reject late decoder output before it can change the HUD or displayed frame.
+    fn observe(&mut self, session_id: u64, event: &Event) -> bool {
+        if self.session_id != Some(session_id) {
+            return false;
+        }
+        match event {
+            Event::Closed {
+                generation,
+                reconnecting,
+                ..
+            } => {
+                self.minimum_generation = self
+                    .minimum_generation
+                    .max(generation.saturating_add(u64::from(*reconnecting)));
+                self.reconnecting = *reconnecting;
+            }
+            Event::Frame { generation, .. } => {
+                if *generation < self.minimum_generation {
+                    return false;
+                }
+                self.minimum_generation = *generation;
+                self.reconnecting = false;
+            }
+            // Signaling and input can recover while video is still stalled.
+            _ => {}
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VideoRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+fn snap_to_device_pixel(value: f64, scale_factor: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (value * scale).round() / scale
+}
+
+fn fit_video_rect(
+    view_w: f64,
+    view_h: f64,
+    frame_w: f64,
+    frame_h: f64,
+    scale_factor: f64,
+) -> VideoRect {
+    let vw = if view_w.is_finite() && view_w > 0.0 {
+        view_w
+    } else {
+        0.0
+    };
+    let vh = if view_h.is_finite() && view_h > 0.0 {
+        view_h
+    } else {
+        0.0
+    };
+    if vw == 0.0 || vh == 0.0 {
+        return VideoRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        };
+    }
+    if !frame_w.is_finite() || !frame_h.is_finite() || frame_w <= 0.0 || frame_h <= 0.0 {
+        return VideoRect {
+            x: 0.0,
+            y: 0.0,
+            w: vw,
+            h: vh,
+        };
+    }
+    let image_ratio = frame_w / frame_h;
+    let view_ratio = vw / vh;
+    let (raw_w, raw_h) = if view_ratio > image_ratio {
+        (vh * image_ratio, vh)
+    } else {
+        (vw, vw / image_ratio)
+    };
+    let w = snap_to_device_pixel(raw_w, scale_factor).clamp(0.0, vw);
+    let h = snap_to_device_pixel(raw_h, scale_factor).clamp(0.0, vh);
+    let x = snap_to_device_pixel((vw - w) / 2.0, scale_factor).clamp(0.0, (vw - w).max(0.0));
+    let y = snap_to_device_pixel((vh - h) / 2.0, scale_factor).clamp(0.0, (vh - h).max(0.0));
+    VideoRect { x, y, w, h }
+}
+
+fn normalize_pointer_in_rect(x: f64, y: f64, rect: VideoRect) -> (f64, f64) {
+    if !x.is_finite() || !y.is_finite() || rect.w <= 0.0 || rect.h <= 0.0 {
+        return (0.5, 0.5);
+    }
+    (
+        ((x - rect.x) / rect.w).clamp(0.0, 1.0),
+        ((y - rect.y) / rect.h).clamp(0.0, 1.0),
+    )
+}
+
+fn format_stats_hud(
+    stats: &str,
+    status: &str,
+    frame_w: f64,
+    frame_h: f64,
+    scale_factor: f32,
+) -> String {
+    let mut parts = Vec::new();
+    if frame_w.is_finite() && frame_h.is_finite() && frame_w > 0.0 && frame_h > 0.0 {
+        let res = format!("{}×{}", frame_w.round() as u32, frame_h.round() as u32);
+        if scale_factor.is_finite() && scale_factor > 1.01 {
+            let rounded = (scale_factor * 10.0).round() / 10.0;
+            if (rounded - rounded.round()).abs() < 0.05 {
+                parts.push(format!("{res} @{}x", rounded.round() as u32));
+            } else {
+                parts.push(format!("{res} @{rounded:.1}x"));
+            }
+        } else {
+            parts.push(res);
+        }
+    }
+    let stats = stats.trim();
+    if !stats.is_empty() {
+        parts.push(stats.to_string());
+    }
+    let status = status.trim();
+    if !status.is_empty() && (stats.is_empty() || !status.eq_ignore_ascii_case("connected")) {
+        parts.push(status.to_string());
+    }
+    parts.join(" · ")
+}
+
+fn window_title_for_session(connected: bool, host_name: Option<&str>, address: &str) -> String {
+    if !connected {
+        return "nanoctl".to_string();
+    }
+    let label = host_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| endpoint_label(address));
+    if label.is_empty() {
+        "nanoctl".to_string()
+    } else {
+        format!("nanoctl — {label}")
+    }
+}
+
+fn normalize_discovered_hosts(hosts: Vec<DiscoveredHost>) -> Vec<DiscoveredHost> {
+    let mut by_key: std::collections::BTreeMap<String, DiscoveredHost> =
+        std::collections::BTreeMap::new();
+    for host in hosts {
+        if host.url.trim().is_empty() {
+            continue;
+        }
+        let key = dedupe_host_key(&host.url);
+        match by_key.get(&key) {
+            Some(existing) if existing.online && !host.online => {}
+            _ => {
+                by_key.insert(key, host);
+            }
+        }
+    }
+    let mut out: Vec<DiscoveredHost> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| {
+                host_display_name(a)
+                    .to_ascii_lowercase()
+                    .cmp(&host_display_name(b).to_ascii_lowercase())
+            })
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    out
 }
 fn main() {
     Application::new().run(|cx: &mut App| {
@@ -1894,9 +2240,12 @@ fn main() {
                         status: String::new(),
                         stats: String::new(),
                         connecting: false,
+                        reconnect: ReconnectState::default(),
                         controls: false,
                         view_w: 1120.0,
                         view_h: 760.0,
+                        scale_factor: 1.0,
+                        window_title: "nanoctl".into(),
                         pending_clipboard: None,
                         clipboard_prompt: false,
                         host_key: String::new(),
@@ -2550,5 +2899,315 @@ mod input_tests {
             "https://host.tailnet.ts.net:7337"
         );
         assert_eq!(sanitize_pasted_address("   \n  "), "");
+    }
+}
+
+#[cfg(test)]
+mod windowing_tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_hud_ignores_frames_from_the_closed_connection() {
+        #[cfg(target_os = "macos")]
+        let frame = decoder::SendFrame(
+            core_video::pixel_buffer::CVPixelBuffer::new(
+                core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+                2,
+                2,
+                None,
+            )
+            .expect("test video frame"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = decoder::SendFrame;
+        let mut state = ReconnectState::new(1);
+        assert!(state.observe(
+            1,
+            &Event::Frame {
+                generation: 7,
+                frame: frame.clone()
+            }
+        ));
+        state.observe(
+            1,
+            &Event::Closed {
+                generation: 7,
+                reason: "Transport closed".into(),
+                reconnecting: true,
+            },
+        );
+        assert!(state.reconnecting);
+        assert!(!state.observe(
+            1,
+            &Event::Frame {
+                generation: 7,
+                frame: frame.clone()
+            }
+        ));
+        assert!(state.reconnecting);
+        assert!(state.observe(
+            1,
+            &Event::Frame {
+                generation: 8,
+                frame: frame.clone()
+            }
+        ));
+        assert!(!state.reconnecting);
+        // Old callbacks stay rejected after the new connection has recovered.
+        assert!(!state.observe(
+            1,
+            &Event::Frame {
+                generation: 7,
+                frame
+            }
+        ));
+        assert!(!state.reconnecting);
+    }
+
+    #[test]
+    fn new_session_renders_generation_one_after_late_previous_session_frame() {
+        #[cfg(target_os = "macos")]
+        let frame = decoder::SendFrame(
+            core_video::pixel_buffer::CVPixelBuffer::new(
+                core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+                2,
+                2,
+                None,
+            )
+            .expect("test video frame"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = decoder::SendFrame;
+        let previous_frame = Event::Frame {
+            generation: 2,
+            frame: frame.clone(),
+        };
+        let mut state = ReconnectState::new(1);
+        assert!(state.observe(1, &previous_frame));
+        // Disconnect resets the UI before the old decoder callback arrives.
+        state = ReconnectState::default();
+        assert!(!state.observe(1, &previous_frame));
+        state = ReconnectState::new(2);
+        for event in [
+            previous_frame,
+            Event::Closed {
+                generation: 2,
+                reason: "Previous session closed".into(),
+                reconnecting: false,
+            },
+            Event::Progress("Media"),
+            Event::Stats("Old session stats".into()),
+            Event::ClipboardText("Old clipboard".into()),
+        ] {
+            assert!(!state.observe(1, &event));
+        }
+        assert!(
+            state.observe(
+                2,
+                &Event::Frame {
+                    generation: 1,
+                    frame,
+                }
+            ),
+            "the new session must render its first decoded frame"
+        );
+    }
+
+    fn host(name: &str, url: &str, online: bool) -> DiscoveredHost {
+        DiscoveredHost {
+            hostName: name.to_string(),
+            url: url.to_string(),
+            dnsName: None,
+            online,
+            os: None,
+        }
+    }
+
+    #[test]
+    fn reconnect_hud_waits_for_decoded_video_and_clears_on_terminal_close() {
+        let closed = |reconnecting| Event::Closed {
+            generation: 1,
+            reason: "Transport closed".into(),
+            reconnecting,
+        };
+        let host = Event::Host(Box::new(HostInfo {
+            hostName: "Studio".into(),
+            platform: None,
+            version: None,
+            displays: None,
+            remoteInput: true,
+            udp_transport: Some(true),
+            viewer: ViewerInfo { mayControl: true },
+            capabilities: Capabilities::default(),
+        }));
+        let mut state = ReconnectState::new(1);
+        state.observe(1, &host);
+        assert!(!state.reconnecting);
+        state.observe(1, &closed(true));
+        assert!(state.reconnecting);
+        for event in [
+            Event::Progress("Signaling"),
+            host,
+            Event::Progress("Media"),
+            Event::InputReady,
+            Event::Stats("0 fps".into()),
+            Event::Error("Waiting for video".into()),
+        ] {
+            state.observe(1, &event);
+            assert!(state.reconnecting);
+        }
+        #[cfg(target_os = "macos")]
+        let frame = decoder::SendFrame(
+            core_video::pixel_buffer::CVPixelBuffer::new(
+                core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+                2,
+                2,
+                None,
+            )
+            .expect("test video frame"),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = decoder::SendFrame;
+        state.observe(
+            1,
+            &Event::Frame {
+                generation: 2,
+                frame,
+            },
+        );
+        assert!(!state.reconnecting);
+        state.observe(1, &closed(true));
+        assert!(state.reconnecting);
+        state.observe(1, &closed(false));
+        assert!(!state.reconnecting);
+    }
+
+    #[test]
+    fn surface_paint_bounds_match_snapped_rect_and_pointer_mapping() {
+        // Contain would shrink this snapped width to 1000.8889 and shift its left edge.
+        let rect = fit_video_rect(1001.0, 600.0, 1600.0, 900.0, 2.0);
+        assert_eq!(
+            rect,
+            VideoRect {
+                x: 0.0,
+                y: 18.5,
+                w: 1001.0,
+                h: 563.0
+            }
+        );
+        let bounds = Bounds {
+            origin: gpui::point(px(rect.x as f32), px(rect.y as f32)),
+            size: size(px(rect.w as f32), px(rect.h as f32)),
+        };
+        let painted = VIDEO_OBJECT_FIT.get_bounds(bounds, size(1600u32.into(), 900u32.into()));
+        assert_eq!(painted, bounds);
+        for (u, v) in [(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)] {
+            let x = f64::from(f32::from(painted.origin.x))
+                + u * f64::from(f32::from(painted.size.width));
+            let y = f64::from(f32::from(painted.origin.y))
+                + v * f64::from(f32::from(painted.size.height));
+            assert_eq!(normalize_pointer_in_rect(x, y, rect), (u, v));
+        }
+    }
+
+    #[test]
+    fn fit_video_rect_letterboxes_and_snaps_to_retina_pixels() {
+        // 16:9 frame inside 16:10 window (1280x800 @ 2x) -> horizontal bars top/bottom (1280x720)
+        let r = fit_video_rect(1280.0, 800.0, 1920.0, 1080.0, 2.0);
+        assert_eq!(
+            r,
+            VideoRect {
+                x: 0.0,
+                y: 40.0,
+                w: 1280.0,
+                h: 720.0
+            }
+        );
+
+        // 4:3 frame inside 16:9 window (1600x900 @ 2x) -> vertical pillarbox (1200x900)
+        let p = fit_video_rect(1600.0, 900.0, 1024.0, 768.0, 2.0);
+        assert_eq!(
+            p,
+            VideoRect {
+                x: 200.0,
+                y: 0.0,
+                w: 1200.0,
+                h: 900.0
+            }
+        );
+
+        // Retina 2x snapping keeps 0.5 logical px steps (exact device pixels)
+        let odd = fit_video_rect(1001.0, 600.0, 1600.0, 900.0, 2.0);
+        assert_eq!((odd.x * 2.0).fract(), 0.0);
+        assert_eq!((odd.y * 2.0).fract(), 0.0);
+        assert_eq!((odd.w * 2.0).fract(), 0.0);
+        assert_eq!((odd.h * 2.0).fract(), 0.0);
+        assert!(odd.x + odd.w <= 1001.0);
+        assert!(odd.y + odd.h <= 600.0);
+    }
+
+    #[test]
+    fn normalize_pointer_in_rect_clamps_letterbox_margins() {
+        let rect = fit_video_rect(1280.0, 800.0, 1920.0, 1080.0, 2.0);
+        // Inside top letterbox bar clamps y to 0.0
+        assert_eq!(normalize_pointer_in_rect(640.0, 10.0, rect), (0.5, 0.0));
+        // Exact center of video rect maps to (0.5, 0.5)
+        assert_eq!(normalize_pointer_in_rect(640.0, 400.0, rect), (0.5, 0.5));
+        // Bottom-right corner of video rect maps to (1.0, 1.0)
+        assert_eq!(normalize_pointer_in_rect(1280.0, 760.0, rect), (1.0, 1.0));
+        // Non-finite falls back safely to center
+        assert_eq!(normalize_pointer_in_rect(f64::NAN, 100.0, rect), (0.5, 0.5));
+    }
+
+    #[test]
+    fn format_stats_hud_shows_resolution_scale_and_non_redundant_status() {
+        assert_eq!(
+            format_stats_hud("60 fps · 14 ms", "Connected", 1920.0, 1080.0, 2.0),
+            "1920×1080 @2x · 60 fps · 14 ms"
+        );
+        assert_eq!(
+            format_stats_hud("60 fps", "Reconnecting: ICE", 2560.0, 1440.0, 1.5),
+            "2560×1440 @1.5x · 60 fps · Reconnecting: ICE"
+        );
+        assert_eq!(
+            format_stats_hud("", "Connecting", 0.0, 0.0, 1.0),
+            "Connecting"
+        );
+    }
+
+    #[test]
+    fn window_title_reflects_active_host_or_defaults() {
+        assert_eq!(
+            window_title_for_session(false, Some("Mac"), "https://a"),
+            "nanoctl"
+        );
+        assert_eq!(
+            window_title_for_session(true, Some("Studio Mac"), "https://studio.ts.net"),
+            "nanoctl — Studio Mac"
+        );
+        assert_eq!(
+            window_title_for_session(true, None, "https://box.tailnet.ts.net/"),
+            "nanoctl — box.tailnet.ts.net"
+        );
+    }
+
+    #[test]
+    fn normalize_discovered_hosts_preserves_offline_and_prefers_online_duplicates() {
+        let hosts = vec![
+            host("Zeta", "https://zeta.ts.net", false),
+            host("Alpha", "https://alpha.ts.net/", false),
+            host("Alpha", "https://alpha.ts.net", true),
+            host("Beta", "https://beta.ts.net", true),
+            host("Empty", "   ", true),
+        ];
+        let normalized = normalize_discovered_hosts(hosts);
+        let summary: Vec<(&str, bool)> = normalized
+            .iter()
+            .map(|h| (h.hostName.as_str(), h.online))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("Alpha", true), ("Beta", true), ("Zeta", false)]
+        );
     }
 }
