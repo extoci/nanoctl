@@ -1241,6 +1241,11 @@ pub(crate) trait FrameEncoder {
     fn adapt_state(&self) -> Option<(u8, u32)> {
         None
     }
+    /// Number of input/output frames currently buffered inside the encoder.
+    fn buffered_frames(&self) -> usize {
+        0
+    }
+
     fn software_backend(&self) -> (&'static str, &'static str) {
         ("OpenH264", "software-openh264")
     }
@@ -3030,6 +3035,12 @@ impl EncoderBackend {
         self.active.as_ref().and_then(|active| active.hardware)
     }
 
+    fn buffered_frames(&self) -> usize {
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.encoder.buffered_frames())
+    }
+
     fn name(&self) -> &'static str {
         self.selected_hardware()
             .map_or_else(|| self.software_backend().0, |hardware| hardware.name)
@@ -4784,6 +4795,7 @@ fn spawn_video_inner(
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
+                let mut pending_drain_frames: usize = 0;
                 // Damage for captures the pacer dropped still has to reach the
                 // next encoded frame; x264's constant-macroblock hints must be
                 // relative to the last frame the decoder actually saw.
@@ -5078,11 +5090,12 @@ fn spawn_video_inner(
                         last_forced_idr = Some(now);
                         forced_keyframe = false;
                     }
-                    let keepalive = pacer.idle() && !changed && !force_now;
+                    let encode_demand = changed || pending_drain_frames > 0;
+                    let keepalive = pacer.idle() && !encode_demand && !force_now;
                     #[cfg(target_os = "windows")]
-                    let action = pacer.on_capture_frame(Instant::now(), changed, force_now);
+                    let action = pacer.on_capture_frame(Instant::now(), encode_demand, force_now);
                     #[cfg(not(target_os = "windows"))]
-                    let action = pacer.on_frame(Instant::now(), changed, force_now);
+                    let action = pacer.on_frame(Instant::now(), encode_demand, force_now);
                     if action == PaceAction::Skip {
                         producer_stats.pacer_skips.fetch_add(1, Ordering::Relaxed);
                         if crate::flight_recorder::enabled() {
@@ -5170,6 +5183,8 @@ fn spawn_video_inner(
                         0
                     };
                     if frame.bytes.is_empty() {
+                        pending_drain_frames =
+                            pending_drain_frames.max(encoder.encoder.buffered_frames());
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
                                 crate::flight_recorder::VideoDropMeta {
@@ -5227,6 +5242,11 @@ fn spawn_video_inner(
                         || last_encoded
                             .as_ref()
                             .is_none_or(|previous| captured.differs_from(previous));
+                    if changed_output {
+                        pending_drain_frames = encoder.encoder.buffered_frames();
+                    } else if pending_drain_frames > 0 {
+                        pending_drain_frames -= 1;
+                    }
                     if changed_output {
                         #[cfg(target_os = "linux")]
                         if let Some(started) = producer_stats.damage_started.lock().unwrap().take()
@@ -7044,23 +7064,22 @@ mod tests {
         };
         let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
         let captured = super::CapturedFrame {
-            frame: crate::display::Frame::new(64, 64, Vec::new()),
-            format: PixelFormat::Bgra,
-            dirty: vec![crate::display::DirtyRect {
-                x: 0,
-                y: 0,
-                width: 64,
-                height: 64,
-            }],
-            captured_at: Instant::now(),
+            frame: Frame::new(64, 64, Vec::new()),
             native: None,
+            content_dimensions: None,
+            format: PixelFormat::Bgra,
+            captured_at: Instant::now(),
+            backend_changed: None,
+            emit_gen: 0,
+            dirty_rects: None,
             gpu: Some(gpu),
             recycle: None,
         };
-        let mut encoder = super::VideoEncoder {
-            latest_frame: std::sync::Arc::new(super::LatestFrame::new(std::sync::Arc::new(
-                super::PipelineStats::default(),
-            ))),
+        let mut encoder = super::CaptureEncoder {
+            recorder: None,
+            forwarder: None,
+            latest_frame: std::sync::Arc::default(),
+            display_id: String::new(),
             encoder: EncoderBackend {
                 active: Some(super::ActiveEncoder {
                     hardware: Some(&FAILING_HARDWARE),

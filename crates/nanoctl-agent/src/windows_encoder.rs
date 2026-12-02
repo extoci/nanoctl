@@ -4,6 +4,7 @@
 // deliberately not used here: `quality.encoder = "hardware"` must never be a mislabeled software
 // path, while `auto` can still fall back to OpenH264 in `media.rs`.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::slice;
@@ -90,6 +91,7 @@ struct ActiveEncoder {
     provides_output_samples: bool,
     needs_input: bool,
     buffered_inputs: u8,
+    pending_outputs: VecDeque<Vec<u8>>,
     peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
@@ -337,6 +339,12 @@ impl FrameEncoder for WindowsEncoder {
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
         self.encode_gpu_frame(gpu, target_width, target_height)
+    }
+
+    fn buffered_frames(&self) -> usize {
+        self.active.as_ref().map_or(0, |active| {
+            usize::from(active.buffered_inputs) + active.pending_outputs.len()
+        })
     }
 }
 
@@ -836,6 +844,7 @@ impl WindowsEncoder {
             provides_output_samples,
             needs_input: false,
             buffered_inputs: 0,
+            pending_outputs: VecDeque::new(),
             peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
@@ -1121,7 +1130,8 @@ fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Res
                 return Ok(());
             }
             Some(event_type) if event_type == METransformHaveOutput.0 as u32 => {
-                let _ = pull_output(active)?;
+                let bytes = pull_output(active)?;
+                active.pending_outputs.push_back(bytes);
             }
             Some(_) | None => {}
         }
@@ -1130,6 +1140,9 @@ fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Res
 }
 
 fn wait_for_output(active: &mut ActiveEncoder, deadline: Instant) -> Result<Vec<u8>> {
+    if let Some(bytes) = active.pending_outputs.pop_front() {
+        return Ok(bytes);
+    }
     while Instant::now() < deadline {
         match next_transform_event(active)? {
             Some(event_type) if event_type == METransformHaveOutput.0 as u32 => {
