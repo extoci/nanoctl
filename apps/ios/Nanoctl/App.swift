@@ -26,6 +26,7 @@ final class ViewerModel {
     var selectedAudioOutput: String?
     var clipboard = false
     var displays: [DisplayInfo] = []
+    var selectedDisplayId: String?
     var toast: ToastMessage?
     var touchMode = TouchMode.trackpad
     var mouseMode = MouseMode.desktop
@@ -67,6 +68,10 @@ final class Desktop {
         session.onChange = { [weak self] in self?.update() }
         session.onClipboard = { [weak self] _ in
             self?.show("Host clipboard copied to this device", tone: .success)
+        }
+        session.onWarning = { [weak self] message in
+            NanoHaptics.notify(.warning)
+            self?.show(message, tone: .warning)
         }
         gamepad.onStatuses = { [weak self] statuses in
             self?.model.gamepads = statuses
@@ -113,6 +118,7 @@ final class Desktop {
         assign(\.selectedAudioOutput, session.selectedAudioOutput)
         assign(\.clipboard, host?.capabilities.clipboard == true && session.inputReady)
         assign(\.displays, host?.displayList ?? [])
+        assign(\.selectedDisplayId, session.selectedDisplayId)
         assign(\.touchMode, stage.touchMode)
         assign(\.mouseMode, stage.mouseMode)
         assign(\.pointerSensitivity, stage.pointerSensitivity)

@@ -110,6 +110,7 @@ final class Session {
     private(set) var codec: String?
     private(set) var audioOutputs: [AudioOutput] = []
     private(set) var selectedAudioOutput: String?
+    private(set) var selectedDisplayId: String?
     private(set) var statsLine = ""
     private var lastLoggedGaps = -1
     private var lastLoggedKf = -1
@@ -151,6 +152,7 @@ final class Session {
     }
     var onChange: (() -> Void)?
     var onClipboard: ((String) -> Void)?
+    var onWarning: ((String) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
     var onControlClosed: (() -> Void)?
     var onInputReset: (() -> Void)?
@@ -436,6 +438,7 @@ final class Session {
         codec = nil
         audioOutputs = []
         selectedAudioOutput = nil
+        selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
         gamepadSequence = 0
         statsLine = ""
@@ -786,10 +789,14 @@ final class Session {
         _ = send(data, pointer: action == "move", limitBacklog: action == "move", binary: true)
     }
 
+    static func defaultDisplayId(in displays: [DisplayInfo]) -> String? {
+        displays.first(where: { $0.primary == true })?.id ?? displays.first?.id
+    }
+
     @discardableResult
     func selectDisplay(_ displayId: String) -> Bool {
         let bytes = Array(displayId.utf8)
-        guard bytes.count <= 255 else { return false }
+        guard !bytes.isEmpty, bytes.count <= 128 else { return false }
         var data = [UInt8]()
         data.reserveCapacity(bytes.count + 2)
         data.append(10)
@@ -801,7 +808,28 @@ final class Session {
                 "display_id": displayId,
             ])
         }
-        return sendControlBytesFree(data)
+        if connection?.host?.capabilities.displaySelection == true {
+            return sendUdpMessage(["type": "select-display", "displayId": displayId])
+        }
+        let sent = sendControlBytesFree(data)
+        if sent {
+            // Older hosts cannot confirm the capture target after a request.
+            selectedDisplayId = nil
+            onChange?()
+        }
+        return sent
+    }
+
+    func applyDisplaySelection(_ message: ServerMessage) {
+        guard message.type == "display", let selectedId = message.selectedId, !selectedId.isEmpty,
+              let requestedId = message.requestedId, !requestedId.isEmpty,
+              let accepted = message.accepted,
+              !accepted || selectedId == requestedId else { return }
+        selectedDisplayId = selectedId
+        onChange?()
+        if !accepted {
+            onWarning?("The host could not switch displays.")
+        }
     }
 
     /// Reports the physical pixels visible to the rendered video. Nil restores
@@ -1005,6 +1033,7 @@ final class Session {
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
+            selectedDisplayId = Self.defaultDisplayId(in: host.displayList)
             if audioOutputs.isEmpty == false { _ = selectAudioOutput(nil) }
             guard host.udpTransport == true else {
                 throw ViewerError("Update the host to a version that supports native UDP streaming.")
@@ -1026,6 +1055,8 @@ final class Session {
                   current.host?.capabilities.clipboard == true, let text = message.text else { return }
             UIPasteboard.general.string = text
             onClipboard?(text)
+        case "display":
+            applyDisplaySelection(message)
         case "audio-outputs":
             audioOutputs = message.outputs ?? []
             selectedAudioOutput = message.selectedId

@@ -151,6 +151,7 @@ struct HostInfo: Decodable {
         let input: Bool?
         let clipboard: Bool?
         let displays: [DisplayInfo]?
+        let displaySelection: Bool?
         let binaryInput: Bool?
         let gamepadExtended: Bool?
     }
@@ -175,6 +176,8 @@ struct ServerMessage: Decodable {
     let reason: String?
     let outputs: [AudioOutput]?
     let selectedId: String?
+    let requestedId: String?
+    let accepted: Bool?
     let port: Int?
     let token: String?
     let codec: String?

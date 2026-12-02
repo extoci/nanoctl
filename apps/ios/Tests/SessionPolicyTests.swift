@@ -77,4 +77,46 @@ final class SessionPolicyTests: XCTestCase {
             60
         )
     }
+
+    @MainActor
+    func testDefaultDisplayIdPrefersPrimaryThenFirst() {
+        let secondary = DisplayInfo(id: "d2", name: "Side", width: 1920, height: 1080, scaleFactor: 1, primary: false)
+        let primary = DisplayInfo(id: "d1", name: "Main", width: 2560, height: 1440, scaleFactor: 2, primary: true)
+        XCTAssertEqual(Session.defaultDisplayId(in: [secondary, primary]), "d1")
+        XCTAssertEqual(Session.defaultDisplayId(in: [secondary]), "d2")
+        XCTAssertNil(Session.defaultDisplayId(in: []))
+    }
+
+    @MainActor
+    func testDisplaySelectionCommitsHostConfirmationAndRetainsSelectionOnRejection() throws {
+        let session = Session()
+        var warnings: [String] = []
+        session.onWarning = { warnings.append($0) }
+        @MainActor func receive(_ json: String) throws {
+            session.applyDisplaySelection(try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8)))
+        }
+
+        try receive(#"{"type":"display","requestedId":"d1","selectedId":"d1","accepted":true}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d1")
+        try receive(#"{"type":"display","requestedId":"removed","selectedId":"d1","accepted":false}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d1")
+        XCTAssertEqual(warnings, ["The host could not switch displays."])
+        try receive(#"{"type":"display","requestedId":"d2","selectedId":"d2","accepted":true}"#)
+        XCTAssertEqual(session.selectedDisplayId, "d2")
+        XCTAssertEqual(warnings.count, 1)
+    }
+
+    @MainActor
+    func testDisplaySelectionIgnoresUnconfirmedOrInconsistentMessages() throws {
+        let session = Session()
+        for json in [
+            #"{"type":"display","selectedId":"d2"}"#,
+            #"{"type":"display","requestedId":"d2","selectedId":"d1","accepted":true}"#,
+        ] {
+            session.applyDisplaySelection(try JSONDecoder().decode(ServerMessage.self, from: Data(json.utf8)))
+        }
+        XCTAssertNil(session.selectedDisplayId)
+        XCTAssertFalse(session.selectDisplay("d2"))
+        XCTAssertNil(session.selectedDisplayId)
+    }
 }
