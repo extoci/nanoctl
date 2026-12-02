@@ -1931,7 +1931,6 @@ impl CaptureEncoder {
 
         #[cfg(target_os = "macos")]
         if captured.native.is_some()
-            && (target_width != source_width || target_height != source_height)
             && let Some(recorder) = self.recorder.as_mut()
             && let Err(error) = recorder.set_screen_output_dimensions(target_width, target_height)
         {

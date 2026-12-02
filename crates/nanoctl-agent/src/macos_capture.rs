@@ -26,7 +26,7 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 use std::{
-    sync::{Arc, Weak, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, Weak, atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -232,9 +232,34 @@ fn native_frame(
 pub(super) struct ScreenRecorder {
     stream: Retained<SCStream>,
     native_dimensions: (u32, u32),
-    output_dimensions: (u32, u32),
+    output_dimensions: Arc<Mutex<OutputDimensions>>,
     _output: Retained<ScreenOutput>,
     _queue: DispatchRetained<DispatchQueue>,
+}
+
+struct OutputDimensions {
+    applied: (u32, u32),
+    pending: Option<(u32, u32)>,
+}
+
+impl OutputDimensions {
+    fn request(&mut self, dimensions: (u32, u32)) -> bool {
+        // Keep only one configuration update in flight so completions cannot apply
+        // an older target after a newer one. The next frame requests the latest size.
+        if self.pending.is_some() || self.applied == dimensions {
+            return false;
+        }
+        self.pending = Some(dimensions);
+        true
+    }
+
+    fn complete(&mut self, succeeded: bool) {
+        if let Some(dimensions) = self.pending.take()
+            && succeeded
+        {
+            self.applied = dimensions;
+        }
+    }
 }
 
 fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfiguration> {
@@ -330,7 +355,10 @@ impl ScreenRecorder {
                 Self {
                     stream,
                     native_dimensions: (native_width, native_height),
-                    output_dimensions,
+                    output_dimensions: Arc::new(Mutex::new(OutputDimensions {
+                        applied: output_dimensions,
+                        pending: None,
+                    })),
                     _output: output,
                     _queue: queue,
                 }
@@ -364,14 +392,26 @@ impl ScreenRecorder {
     /// changes. Frames already in flight keep their old dimensions and use the CPU
     /// fallback; subsequent frames resume the direct IOSurface encode path.
     pub(super) fn set_output_dimensions(&mut self, width: u32, height: u32) -> Result<bool> {
-        if self.output_dimensions == (width, height) {
+        if !self
+            .output_dimensions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ScreenCaptureKit resize state was poisoned"))?
+            .request((width, height))
+        {
             return Ok(false);
         }
         let config = stream_configuration(width, height);
         // Resize reconfiguration is asynchronous. Do not stall the encode thread behind
         // the capture compositor; transitional frames use the CPU fallback until the new
         // IOSurface size arrives.
+        let output_dimensions = Arc::clone(&self.output_dimensions);
         let done = RcBlock::new(move |error: *mut NSError| {
+            // ScreenCaptureKit owns this block until completion. It must not borrow
+            // the recorder, which may already have been dropped on another thread.
+            output_dimensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .complete(error.is_null());
             if !error.is_null() {
                 tracing::warn!(
                     error = error_message(error),
@@ -383,7 +423,6 @@ impl ScreenRecorder {
             self.stream
                 .updateConfiguration_completionHandler(&config, Some(&done));
         }
-        self.output_dimensions = (width, height);
         tracing::debug!(
             width,
             height,
@@ -498,6 +537,39 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 #[cfg(test)]
 mod tests {
     use super::CGRect;
+
+    #[test]
+    fn failed_resize_retries_without_changing_applied_dimensions() {
+        let mut dimensions = super::OutputDimensions {
+            applied: (1920, 1080),
+            pending: None,
+        };
+        assert!(dimensions.request((1280, 720)));
+        assert!(!dimensions.request((1280, 720)));
+        dimensions.complete(false);
+        assert_eq!(dimensions.applied, (1920, 1080));
+        assert!(dimensions.request((1280, 720)));
+        dimensions.complete(true);
+        assert_eq!(dimensions.applied, (1280, 720));
+        assert!(!dimensions.request((1280, 720)));
+    }
+
+    #[test]
+    fn resize_target_can_revert_while_an_update_is_pending() {
+        let mut dimensions = super::OutputDimensions {
+            applied: (1920, 1080),
+            pending: None,
+        };
+        assert!(dimensions.request((1280, 720)));
+        assert!(!dimensions.request((1920, 1080)));
+        dimensions.complete(true);
+        // The latest requested target wins after the previous update completes,
+        // even if an old frame already has the desired dimensions.
+        assert!(dimensions.request((1920, 1080)));
+        dimensions.complete(true);
+        assert_eq!(dimensions.applied, (1920, 1080));
+        assert_eq!(dimensions.pending, None);
+    }
 
     #[test]
     fn clips_fractional_and_empty_dirty_rects() {
