@@ -449,6 +449,73 @@ fn windows_capture(
     Ok(stream)
 }
 
+#[cfg(any(target_os = "windows", test))]
+struct StereoResampler {
+    source_rate: u64,
+    phase: f64,
+    prev: [f32; 2],
+    has_prev: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl StereoResampler {
+    const TARGET_RATE: u64 = 48_000;
+
+    fn new(source_rate: u64) -> Self {
+        Self {
+            source_rate: source_rate.max(1),
+            phase: 0.0,
+            prev: [0.0; 2],
+            has_prev: false,
+        }
+    }
+
+    #[inline]
+    fn to_i16(sample: f32) -> i16 {
+        (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+    }
+
+    /// Resamples one interleaved stereo input sample `[left, right]` into 48 kHz
+    /// stereo `i16` samples appended to `out`, using linear interpolation when
+    /// `source_rate != 48_000` and zero-overhead passthrough when `source_rate == 48_000`.
+    #[inline]
+    fn push_stereo(&mut self, curr: [f32; 2], out: &mut Vec<i16>) {
+        if self.source_rate == Self::TARGET_RATE {
+            out.push(Self::to_i16(curr[0]));
+            out.push(Self::to_i16(curr[1]));
+            return;
+        }
+        if !self.has_prev {
+            self.prev = curr;
+            self.has_prev = true;
+            return;
+        }
+        let step = self.source_rate as f64 / Self::TARGET_RATE as f64;
+        while self.phase < 1.0 {
+            let t = self.phase as f32;
+            let l = self.prev[0] + (curr[0] - self.prev[0]) * t;
+            let r = self.prev[1] + (curr[1] - self.prev[1]) * t;
+            out.push(Self::to_i16(l));
+            out.push(Self::to_i16(r));
+            self.phase += step;
+        }
+        self.phase -= 1.0;
+        self.prev = curr;
+    }
+}
+
+// Keep framing separate from the device callback so capacity and sample order
+// can be checked without a WASAPI device.
+#[cfg(any(target_os = "windows", test))]
+fn take_pcm_frame(accumulator: &mut Vec<i16>) -> Option<Vec<i16>> {
+    if accumulator.len() < SAMPLES {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(SAMPLES);
+    frame.extend(accumulator.drain(..SAMPLES));
+    Some(frame)
+}
+
 #[cfg(target_os = "windows")]
 fn windows_stream<T>(
     device: &cpal::Device,
@@ -462,8 +529,7 @@ where
 {
     use cpal::traits::DeviceTrait;
     let channels = usize::from(config.channels);
-    let rate = u64::from(config.sample_rate);
-    let mut phase = 0_u64;
+    let mut resampler = StereoResampler::new(u64::from(config.sample_rate));
     let mut frame = Vec::with_capacity(SAMPLES);
     let mut failed = Some(failed);
     let mut mmcss = None;
@@ -477,17 +543,11 @@ where
                 mmcss = crate::media::register_mmcss();
             }
             for input in data.chunks_exact(channels) {
-                phase += 48_000;
-                while phase >= rate {
-                    phase -= rate;
-                    for channel in 0..2 {
-                        let sample: f32 = input[channel.min(channels - 1)].to_sample();
-                        frame.push((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16);
-                    }
-                    if frame.len() == SAMPLES {
-                        let _ = sender
-                            .try_send(std::mem::replace(&mut frame, Vec::with_capacity(SAMPLES)));
-                    }
+                let left: f32 = input[0].to_sample();
+                let right: f32 = input[1.min(channels - 1)].to_sample();
+                resampler.push_stereo([left, right], &mut frame);
+                while let Some(ready) = take_pcm_frame(&mut frame) {
+                    let _ = sender.try_send(ready);
                 }
             }
         },
@@ -1000,5 +1060,115 @@ mod tests {
         println!(
             "PulseAudio capture: {frames} Opus frames (20ms stereo 48kHz), PCM energy={energy}; parec child stopped"
         );
+    }
+
+    #[test]
+    fn pcm_accumulator_retains_capacity_and_stereo_order_across_sample_rates() {
+        for source_rate in [44_100, 48_000, 96_000] {
+            let mut resampler = StereoResampler::new(source_rate);
+            let mut accumulator = Vec::with_capacity(SAMPLES + 4);
+            let capacity = accumulator.capacity();
+            let allocation = accumulator.as_ptr();
+            let mut frames = 0;
+            let mut sample_count = 0;
+            // One second of distinct stereo channels, in 10 ms capture callbacks.
+            for _ in 0..100 {
+                for _ in 0..source_rate / 100 {
+                    let before = accumulator.len();
+                    resampler.push_stereo([0.25, -0.5], &mut accumulator);
+                    sample_count += accumulator.len() - before;
+                    while let Some(frame) = take_pcm_frame(&mut accumulator) {
+                        assert_eq!(frame.len(), SAMPLES);
+                        assert!(frame.chunks_exact(2).all(|pair| {
+                            pair == [StereoResampler::to_i16(0.25), StereoResampler::to_i16(-0.5)]
+                        }));
+                        assert_eq!(accumulator.capacity(), capacity);
+                        assert_eq!(accumulator.as_ptr(), allocation);
+                        frames += 1;
+                    }
+                }
+            }
+            assert!(frames >= 49);
+            assert_eq!(frames * SAMPLES + accumulator.len(), sample_count);
+            assert!(accumulator.len() < SAMPLES);
+        }
+    }
+
+    #[test]
+    fn stereo_resampler_passthrough_at_48khz_is_bit_exact() {
+        let mut resampler = StereoResampler::new(48_000);
+        let mut out = Vec::new();
+        for i in 0..960 {
+            let l = ((i as f32) / 960.0 * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let r = -l;
+            resampler.push_stereo([l, r], &mut out);
+        }
+        assert_eq!(out.len(), SAMPLES);
+        assert_eq!(out[0], -i16::MAX);
+        assert_eq!(out[1], i16::MAX);
+    }
+
+    #[test]
+    fn benchmark_linear_resampler_snr_vs_nearest_neighbor_on_44_1khz_and_96khz() {
+        // Measure SNR on a 1 kHz stereo tone resampled from 44.1 kHz -> 48 kHz
+        // and 96 kHz -> 48 kHz, comparing the old sample-hold phase accumulator
+        // against linear interpolation.
+        fn snr_db(actual: &[i16], freq_hz: f64) -> f64 {
+            let mut signal_power = 0.0_f64;
+            let mut noise_power = 0.0_f64;
+            // Skip first/last 16 samples for startup boundary.
+            let frames = actual.len() / 2;
+            for i in 16..frames.saturating_sub(16) {
+                let t = i as f64 / 48_000.0;
+                let expected =
+                    (2.0 * std::f64::consts::PI * freq_hz * t).sin() * 0.8 * f64::from(i16::MAX);
+                let got = f64::from(actual[i * 2]);
+                signal_power += expected * expected;
+                let err = got - expected;
+                noise_power += err * err;
+            }
+            10.0 * (signal_power / noise_power.max(1e-12)).log10()
+        }
+
+        for &source_rate in &[44_100_u64, 96_000_u64] {
+            let freq_hz = 1_000.0_f64;
+            let num_in = (source_rate / 10) as usize; // 100 ms
+            let mut linear = StereoResampler::new(source_rate);
+            let mut linear_out = Vec::new();
+            let mut nn_phase = 0_u64;
+            let mut nn_out = Vec::new();
+
+            for n in 0..num_in {
+                let t = n as f64 / source_rate as f64;
+                let s = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * 0.8) as f32;
+                linear.push_stereo([s, s], &mut linear_out);
+
+                nn_phase += 48_000;
+                while nn_phase >= source_rate {
+                    nn_phase -= source_rate;
+                    let q = (s.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+                    nn_out.push(q);
+                    nn_out.push(q);
+                }
+            }
+
+            let linear_snr = snr_db(&linear_out, freq_hz);
+            let nn_snr = snr_db(&nn_out, freq_hz);
+            eprintln!(
+                "[bench] WASAPI resampler {source_rate}Hz -> 48000Hz (1kHz tone): \
+                 nearest-neighbor SNR={nn_snr:.1} dB vs linear SNR={linear_snr:.1} dB \
+                 (gain={:+.1} dB)",
+                linear_snr - nn_snr
+            );
+            assert!(
+                linear_snr > 50.0,
+                "expected linear resampler SNR > 50 dB at {source_rate}Hz, got {linear_snr:.1} dB"
+            );
+            assert!(
+                linear_snr > nn_snr + 15.0,
+                "expected linear resampler to beat nearest-neighbor by > 15 dB at {source_rate}Hz \
+                 (linear={linear_snr:.1} dB, nn={nn_snr:.1} dB)"
+            );
+        }
     }
 }
