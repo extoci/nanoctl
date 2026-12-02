@@ -2,13 +2,14 @@
 mod adaptive;
 #[cfg(feature = "media")]
 mod audio;
-#[cfg(feature = "media")]
+#[cfg(any(feature = "media", test))]
 mod clipboard;
 #[cfg(feature = "udp")]
 mod codec;
 mod config;
 mod diagnostics;
-#[cfg(feature = "media")]
+#[cfg(any(feature = "media", test))]
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod display;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod dxgi_recovery;
@@ -37,7 +38,7 @@ mod platform;
 mod server;
 mod service;
 mod service_control;
-#[cfg(feature = "media")]
+#[cfg(any(feature = "media", test))]
 mod session_input;
 #[cfg(any(windows, test))]
 mod supervisor;
@@ -48,6 +49,8 @@ mod udp_transport;
 mod update;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod vigem_ds4;
+#[cfg(any(all(feature = "media", target_os = "windows"), test))]
+mod vigem_ds4_encoding;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_encoder;
 

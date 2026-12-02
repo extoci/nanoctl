@@ -7,6 +7,7 @@
 
 use std::ops::Deref;
 
+#[cfg(feature = "media")]
 use anyhow::Result;
 
 #[repr(transparent)]
@@ -40,7 +41,7 @@ impl Frame {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "media", target_os = "linux"))]
 impl From<xcap::Frame> for Frame {
     fn from(frame: xcap::Frame) -> Self {
         Self {
@@ -188,7 +189,7 @@ impl RgbaImage {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "media", target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub struct Monitor {
     id: u32,
@@ -202,7 +203,7 @@ pub struct Monitor {
     primary: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "media", target_os = "macos"))]
 impl Monitor {
     pub fn all() -> Result<Vec<Self>> {
         use objc2_core_graphics::{
@@ -308,7 +309,7 @@ impl Monitor {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 #[derive(Clone, Debug)]
 pub struct Monitor {
     id: u32,
@@ -323,13 +324,13 @@ pub struct Monitor {
     primary: bool,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 fn utf16_z_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 impl Monitor {
     pub fn all() -> Result<Vec<Self>> {
         use std::mem::size_of;
@@ -403,11 +404,7 @@ impl Monitor {
             let (x, y, width, height, frequency) = if has_mode {
                 // SAFETY: `EnumDisplaySettingsW` populates the display position variant.
                 let pos = unsafe { dev_mode.Anonymous1.Anonymous2.dmPosition };
-                let freq = if dev_mode.dmDisplayFrequency > 0 {
-                    dev_mode.dmDisplayFrequency as f32
-                } else {
-                    60.0
-                };
+                let freq = crate::display::normalize_display_frequency(dev_mode.dmDisplayFrequency);
                 (
                     pos.x,
                     pos.y,
@@ -529,7 +526,7 @@ impl Monitor {
 
 /// Lightweight Win32 GDI desktop capturer used as the Windows fallback when
 /// DXGI Desktop Duplication is unavailable or disabled via `NANOCTL_DXGI_CAPTURE=0`.
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 pub struct GdiCapture {
     screen_dc: windows::Win32::Graphics::Gdi::HDC,
     mem_dc: windows::Win32::Graphics::Gdi::HDC,
@@ -541,7 +538,7 @@ pub struct GdiCapture {
     height: u32,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 impl GdiCapture {
     pub fn new(x: i32, y: i32, width: u32, height: u32) -> Result<Self> {
         use anyhow::ensure;
@@ -644,7 +641,7 @@ impl GdiCapture {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 impl Drop for GdiCapture {
     fn drop(&mut self) {
         use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC, SelectObject};
@@ -658,17 +655,17 @@ impl Drop for GdiCapture {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "media", target_os = "linux"))]
 #[derive(Clone)]
 pub struct Monitor(xcap::Monitor);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "media", target_os = "linux"))]
 impl Monitor {
     pub fn all() -> Result<Vec<Self>> {
         Ok(xcap::Monitor::all()?.into_iter().map(Self).collect())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "media", target_os = "linux"))]
     pub fn inner(&self) -> &xcap::Monitor {
         &self.0
     }
@@ -717,5 +714,24 @@ impl Monitor {
         &self,
     ) -> Result<(xcap::VideoRecorder, std::sync::mpsc::Receiver<xcap::Frame>)> {
         Ok(self.0.video_recorder()?)
+    }
+}
+
+/// Win32 `DEVMODEW.dmDisplayFrequency` reports `0` or `1` for "hardware default".
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn normalize_display_frequency(hz: u32) -> f32 {
+    if hz > 1 { hz as f32 } else { 60.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_display_frequency;
+
+    #[test]
+    fn windows_default_refresh_sentinels_fall_back_to_60hz() {
+        assert_eq!(normalize_display_frequency(0), 60.0);
+        assert_eq!(normalize_display_frequency(1), 60.0);
+        assert_eq!(normalize_display_frequency(60), 60.0);
+        assert_eq!(normalize_display_frequency(144), 144.0);
     }
 }

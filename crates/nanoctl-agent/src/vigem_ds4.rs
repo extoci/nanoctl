@@ -12,6 +12,7 @@ use winapi::um::synchapi::CreateEventW;
 
 use crate::gamepad::ExtendedPadState;
 use crate::gamepad_wire::{BatteryState, FeedbackMessage};
+use crate::vigem_ds4_encoding::{encode_accel, encode_battery, encode_gyro};
 
 const IOCTL_PLUGIN_TARGET: u32 = 0x2AA004;
 const IOCTL_UNPLUG_TARGET: u32 = 0x2AA008;
@@ -145,15 +146,6 @@ unsafe fn overlapped_io<T>(
     Ok(())
 }
 
-fn scale_motion(value: f32, full_scale: f32) -> i16 {
-    let magnitude = if value.is_sign_negative() {
-        32768.0
-    } else {
-        32767.0
-    };
-    (value.clamp(-full_scale, full_scale) / full_scale * magnitude) as i16
-}
-
 fn pack_touch_coordinate(x: u16, y: u16) -> [u8; 3] {
     let x = (u32::from(x) * 1919 / 65535) as u16;
     let y = (u32::from(y) * 942 / 65535) as u16;
@@ -197,11 +189,7 @@ pub(crate) fn encode_extended(
     let gyro = state.gyro.unwrap_or((0, 0.0, 0.0, 0.0));
     let accel = state.accel.unwrap_or((0, 0.0, 0.0, 0.0));
     let (battery_state, percent) = state.battery.unwrap_or((BatteryState::Unknown, 255));
-    let battery_level = if percent == 255 {
-        8
-    } else {
-        percent.min(100) / 10
-    };
+    let (battery_level, battery_special) = encode_battery(battery_state, percent);
     Ds4ReportEx {
         thumb_lx: base.sticks[0],
         thumb_ly: base.sticks[1],
@@ -213,19 +201,14 @@ pub(crate) fn encode_extended(
         trigger_r: base.triggers[1],
         timestamp,
         battery_level,
-        gyro_x: scale_motion(gyro.1.to_degrees(), 2000.0),
-        gyro_y: scale_motion(gyro.2.to_degrees(), 2000.0),
-        gyro_z: scale_motion(gyro.3.to_degrees(), 2000.0),
-        accel_x: scale_motion(accel.1, 4.0),
-        accel_y: scale_motion(accel.2, 4.0),
-        accel_z: scale_motion(accel.3, 4.0),
+        gyro_x: encode_gyro(gyro.1, 1.0, 0.977_596),
+        gyro_y: encode_gyro(gyro.2, 0.0, 0.972_370),
+        gyro_z: encode_gyro(gyro.3, 0.0, 0.971_550),
+        accel_x: encode_accel(accel.1, -297.0, 1.010_796),
+        accel_y: encode_accel(accel.2, -42.0, 1.014_614),
+        accel_z: encode_accel(accel.3, -512.0, 1.024_768),
         unknown1: [0; 5],
-        battery_special: match battery_state {
-            BatteryState::Charging | BatteryState::Full | BatteryState::Wired => {
-                0x10 | battery_level
-            }
-            BatteryState::Unknown | BatteryState::Discharging => battery_level,
-        },
+        battery_special,
         unknown2: [0; 2],
         touch_packets: 1,
         current_touch: encode_touch(&state.touches, packet_counter, tracking),
@@ -526,14 +509,14 @@ mod tests {
         assert_eq!(report.sticks(), [1, 2, 3, 4]);
         let timestamp = report.timestamp;
         assert_eq!(timestamp, 3_392);
-        assert_eq!(report.battery_level, 8);
+        assert_eq!(report.battery_level, 209);
         assert_eq!(report.battery_special, 0x18);
         let gyro_x = report.gyro_x;
-        assert_eq!(gyro_x, 2949);
+        assert_eq!(gyro_x, 2947);
         let accel_x = report.accel_x;
-        assert_eq!(accel_x, 8191);
+        assert_eq!(accel_x, 7808);
         let accel_y = report.accel_y;
-        assert_eq!(accel_y, -8192);
+        assert_eq!(accel_y, -8116);
         assert_eq!(report.touch_packets, 1);
         assert_eq!(report.current_touch.packet_counter, 7);
         assert_eq!(report.current_touch.up_tracking1, 3);
