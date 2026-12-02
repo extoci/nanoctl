@@ -33,18 +33,24 @@ struct ConnectProgress: Equatable {
         failureHint = nil
     }
 
-    mutating func fail(_ reason: String) {
+    mutating func fail(_ reason: String, httpStatus: Int? = nil) {
         failure = reason
-        failureHint = Self.hint(for: reason)
+        failureHint = Self.hint(for: reason, httpStatus: httpStatus)
         detail = reason
     }
 
-    static func hint(for reason: String) -> String {
+    static func hint(for reason: String, httpStatus: Int? = nil) -> String {
         let text = reason.lowercased()
+        if httpStatus == 401 || httpStatus == 403
+            || text.contains("http 401") || text.contains("http 403")
+            || text.contains("forbidden") || text.contains("unauthorized")
+            || text.contains("not allowed") || text.contains("access denied") {
+            return "Sign both devices into the same Tailscale network and check your tailnet ACLs."
+        }
         if text.contains("protocol") {
             return "Update nanoctl on both this device and the host."
         }
-        if text.contains("native udp") || text.contains("udp transport") {
+        if text == "update the host to a version that supports native udp streaming." {
             return "Update the host to a newer nanoctl build that supports native UDP streaming."
         }
         if text.contains("decoder") {
@@ -52,10 +58,6 @@ struct ConnectProgress: Equatable {
         }
         if text.contains("host shut down") || text.contains("host ended") {
             return "Start the host agent again, then reconnect."
-        }
-        if text.contains("forbidden") || text.contains("unauthorized") || text.contains("access denied")
-            || text.contains("401") || text.contains("403") {
-            return "Sign both devices into the same Tailscale network and check your tailnet ACLs."
         }
         if text.contains("certificate") || text.contains("ssl") || text.contains("tls")
             || text.contains("secure connection") {
