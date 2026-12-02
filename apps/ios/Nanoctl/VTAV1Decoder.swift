@@ -191,6 +191,10 @@ final class VTAV1CoreDecoder {
                 return
             }
             guard let imageBuffer else { return }
+            if presentation.isValid,
+               !self.callbackState.acceptPresentation(generation: decodeGeneration, pts: presentation.value) {
+                return
+            }
             self.stateLock.withLock { self.decodedCount += 1 }
             if FlightRecorder.isEnabled {
                 let done = FlightRecorder.shared.monoUs()

@@ -102,6 +102,7 @@ final class DCVideoReceiver {
     }
 
     private var expectedSeq: UInt32?
+    private var lastDeliveredSeq: UInt32?
     private var waitingForKey = true
     private var kfRequestedAt: CFAbsoluteTime = 0
     private var keyframeSeqsInFlight: Set<UInt32> = []
@@ -254,7 +255,7 @@ final class DCVideoReceiver {
         }
         for (seq, entry) in pending {
             let stale = expectedSeq.map { Int32(bitPattern: seq &- $0) < 0 } ?? false
-            if stale && !(entry.isKey && waitingForKey) {
+            if stale && !(entry.isKey && canAcceptOlderKey(seq)) {
                 include(now)
                 continue
             }
@@ -307,6 +308,15 @@ final class DCVideoReceiver {
         maintenanceTimer = timer
         maintenanceDeadline = deadline
         timer.resume()
+    }
+
+    /// Allows an older in-flight keyframe to initialize playback before any
+    /// frame has been delivered, or after a gap above `lastDeliveredSeq`, while
+    /// preventing delayed older keyframes from moving playback backward.
+    private func canAcceptOlderKey(_ seq: UInt32) -> Bool {
+        guard waitingForKey else { return false }
+        guard let lastDeliveredSeq else { return true }
+        return Int32(bitPattern: seq &- lastDeliveredSeq) > 0
     }
 
     private func isKeyframeInFlight(now: CFAbsoluteTime) -> Bool {
@@ -377,7 +387,7 @@ final class DCVideoReceiver {
         refreshRepairState(at: now)
         for (seq, entry) in pending {
             if let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0,
-               !(entry.isKey && waitingForKey) { continue }
+               !(entry.isKey && canAcceptOlderKey(seq)) { continue }
             let tailDue = now >= repairDeadline(for: seq, initial: entry.lastSeen + repairInitialDelay)
             let holeDue = entry.holeExposedAt.map {
                 now >= repairDeadline(for: seq, initial: $0 + repairInitialDelay)
@@ -416,7 +426,7 @@ final class DCVideoReceiver {
             // in-flight reliable IDR can initialize `expectedSeq` before the
             // remaining IDR fragments arrive. Keep that IDR alive for its full
             // reassembly window.
-            if entry.isKey, waitingForKey, now - entry.firstSeen < keyframeReorderAge { continue }
+            if entry.isKey, canAcceptOlderKey(seq), now - entry.firstSeen < keyframeReorderAge { continue }
             // Partial fragments older than expectedSeq were already superseded
             // by a newer keyframe. Drop them silently so stale pre-recovery
             // partials never trigger a spurious reference-chain loss.
@@ -535,7 +545,7 @@ final class DCVideoReceiver {
         // chunks from before an IDR linger in `pending` and fire a false gap.
         // While waiting for a keyframe, allow reliable IDR fragments through
         // even if faster unordered deltas already initialized `expectedSeq`.
-        if !(isKey && waitingForKey), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+        if !(isKey && canAcceptOlderKey(seq)), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
             stats.late += 1
             return
         }
@@ -649,7 +659,7 @@ final class DCVideoReceiver {
             guard requestRepair != nil, let expected = expectedSeq,
                   Int32(bitPattern: seq &- expected) >= 0, reordered[seq] == nil else { return }
         }
-        if !(isKey && waitingForKey), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
+        if !(isKey && canAcceptOlderKey(seq)), let expected = expectedSeq, Int32(bitPattern: seq &- expected) < 0 {
             stats.late += 1
             return
         }
@@ -726,7 +736,7 @@ final class DCVideoReceiver {
 
         if expectedSeq == nil { expectedSeq = seq }
         var diff = Int32(bitPattern: seq &- expectedSeq!)
-        if diff < 0, isKey, waitingForKey {
+        if diff < 0, isKey, canAcceptOlderKey(seq) {
             expectedSeq = seq
             diff = 0
         }
@@ -801,6 +811,7 @@ final class DCVideoReceiver {
             kfRequestedAt = 0
         }
         stats.fed += 1
+        lastDeliveredSeq = seq
         guard let decoder = ensureDecoder(au) else { return }
         decoder.decode(au, isKey: isKey, seq: seq)
     }

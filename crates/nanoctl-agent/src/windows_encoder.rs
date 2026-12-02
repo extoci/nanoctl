@@ -28,6 +28,7 @@ use windows::core::Interface;
 
 const MFT_STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
+const MAX_BUFFERED_MFT_INPUTS: u8 = 4;
 const DEFAULT_H264_REF_FRAMES: u32 = 4;
 const MAX_NV12_SURFACES: usize = 8;
 
@@ -88,6 +89,7 @@ struct ActiveEncoder {
     output_buffer_size: u32,
     provides_output_samples: bool,
     needs_input: bool,
+    buffered_inputs: u8,
     peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
@@ -213,6 +215,7 @@ pub struct WindowsEncoder {
     nv12_scratch: Vec<u8>,
     nv12_scratch_valid: bool,
     gpu: Option<GpuEncoderState>,
+    gpu_disabled: bool,
 }
 
 impl Drop for WindowsEncoder {
@@ -251,6 +254,7 @@ impl WindowsEncoder {
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
             gpu: None,
+            gpu_disabled: false,
         };
         // `doctor` calls this constructor. Configure a real encoder rather than treating an
         // enumeration result as proof that its media types and buffers work.
@@ -412,8 +416,15 @@ impl WindowsEncoder {
         width: u32,
         height: u32,
     ) -> Result<Option<EncodedFrame>> {
+        if self.gpu_disabled {
+            return Ok(None);
+        }
         match self.encode_gpu_frame_inner(gpu, width, height) {
-            Ok(frame) => Ok(frame),
+            Ok(Some(frame)) => Ok(Some(frame)),
+            Ok(None) => {
+                self.gpu_disabled = true;
+                Ok(None)
+            }
             Err(error) if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) => {
                 Err(error)
             }
@@ -429,6 +440,7 @@ impl WindowsEncoder {
                     let _ = active.shutdown();
                 }
                 self.gpu = None;
+                self.gpu_disabled = true;
                 self.reconfigure = true;
                 self.force_keyframe = true;
                 Ok(None)
@@ -823,6 +835,7 @@ impl WindowsEncoder {
             output_buffer_size,
             provides_output_samples,
             needs_input: false,
+            buffered_inputs: 0,
             peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
@@ -1040,14 +1053,19 @@ fn submit_and_receive(
             .context("Media Foundation rejected an NV12 frame")?;
     }
     active.needs_input = false;
+    active.buffered_inputs = active.buffered_inputs.saturating_add(1);
     let mut bytes = wait_for_output(active, deadline)?;
+    if bytes.is_empty() {
+        return Ok(bytes);
+    }
     if codec != VideoCodec::Av1 {
         validate_annex_b(&bytes)?;
     }
     // Decoder configuration is not just a startup concern. Most vendor MFTs emit
     // sequence headers only in their first access unit, so repair IDRs must have
     // the cached configuration prepended when the driver omits it.
-    if crate::codec::is_keyframe(codec, &bytes) && !crate::codec::has_parameter_sets(codec, &bytes)
+    if crate::codec::is_coded_keyframe(codec, &bytes)
+        && !crate::codec::has_parameter_sets(codec, &bytes)
     {
         if active.sequence_header.is_none() {
             active.sequence_header = sequence_header(codec, &active.transform);
@@ -1119,6 +1137,13 @@ fn wait_for_output(active: &mut ActiveEncoder, deadline: Instant) -> Result<Vec<
             }
             Some(event_type) if event_type == METransformNeedInput.0 as u32 => {
                 active.needs_input = true;
+                // Some vendor MFTs buffer a bounded number of input frames before
+                // emitting output even when low-latency mode is requested. Yield an
+                // empty frame so the caller can feed the next input instead of
+                // starving until the watchdog deadline.
+                if active.buffered_inputs < MAX_BUFFERED_MFT_INPUTS {
+                    return Ok(Vec::new());
+                }
             }
             Some(_) | None => {}
         }
@@ -1197,6 +1222,7 @@ fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
     unsafe {
         contiguous.Unlock()?;
     }
+    active.buffered_inputs = active.buffered_inputs.saturating_sub(1);
     Ok(bytes)
 }
 
@@ -1268,6 +1294,7 @@ mod tests {
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
             gpu: None,
+            gpu_disabled: false,
         };
         let before = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255]));
         let before = ImageBuffer::from_raw(64, 64, before.as_raw()).unwrap();

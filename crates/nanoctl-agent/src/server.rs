@@ -1080,7 +1080,9 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         match state.tailnet.status().await {
             Ok(node) => {
                 waiting_for_tailscale = false;
-                wanted.extend(node.ips.iter().copied());
+                // Bind IPv4 tailnet addresses only; UDP media transport already requires
+                // IPv4, and IPv6 tailnet addresses frequently fail to bind on Windows hosts.
+                wanted.extend(node.ips.iter().copied().filter(IpAddr::is_ipv4));
                 if cert_node != node.dns_name
                     || cert_checked.is_none_or(|checked| {
                         checked.elapsed() >= Duration::from_secs(24 * 60 * 60)
@@ -1133,7 +1135,6 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         }
         if state.config.tailnet.serve_loopback || dev_user().is_some() {
             wanted.insert("127.0.0.1".parse().unwrap());
-            wanted.insert("::1".parse().unwrap());
         }
         let old = listeners
             .keys()

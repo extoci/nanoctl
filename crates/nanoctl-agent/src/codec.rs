@@ -195,6 +195,17 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
     Ok(summary)
 }
 
+/// Whether an encoded access unit starts with a coded keyframe, even if the
+/// encoder omitted in-band sequence headers (e.g. a forced AV1 IDR from a
+/// Windows MFT that needs cached parameter sets prepended).
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+pub fn is_coded_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
+    match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => is_keyframe(codec, bytes),
+        VideoCodec::Av1 => av1_summary(bytes).is_ok_and(|summary| summary.key_frame),
+    }
+}
+
 /// Whether an encoded access unit can start decoding without earlier frames.
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub fn is_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {

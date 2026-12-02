@@ -2422,6 +2422,10 @@ impl CaptureEncoder {
 
         #[cfg(target_os = "windows")]
         if self.psnr.is_none()
+            && !self
+                .latest_frame
+                .gpu_capture_disabled
+                .load(Ordering::Acquire)
             && let Some(gpu) = captured.gpu.as_deref()
         {
             let encode_started = Instant::now();
@@ -2905,7 +2909,7 @@ impl EncoderBackend {
                 .encoder
                 .encode_format_with_constant_mb(image, format, constant_mb)
                 .and_then(|frame| {
-                    if active.needs_initial_idr {
+                    if active.needs_initial_idr && !frame.bytes.is_empty() {
                         crate::codec::validate_initial_access_unit(
                             self.settings.codec,
                             &frame.bytes,
@@ -2985,7 +2989,7 @@ impl EncoderBackend {
             .encode_d3d11(gpu, target_width, target_height)
             .and_then(|frame| {
                 if let Some(frame) = frame {
-                    if active.needs_initial_idr {
+                    if active.needs_initial_idr && !frame.bytes.is_empty() {
                         crate::codec::validate_initial_access_unit(
                             self.settings.codec,
                             &frame.bytes,
@@ -6999,7 +7003,13 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn gpu_direct_failure_falls_back_to_cpu_on_same_hardware_backend() {
-        struct FailingDirectHardware;
+        let direct_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cpu_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct FailingDirectHardware {
+            direct_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            cpu_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
 
         impl FrameEncoder for FailingDirectHardware {
             fn force_keyframe(&mut self) {}
@@ -7007,6 +7017,8 @@ mod tests {
                 Ok(())
             }
             fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                self.cpu_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(EncodedFrame {
                     bytes: vec![
                         0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65,
@@ -7021,6 +7033,8 @@ mod tests {
                 _: u32,
                 _: u32,
             ) -> anyhow::Result<Option<EncodedFrame>> {
+                self.direct_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 anyhow::bail!("hardware MFT produced no output before the watchdog deadline")
             }
         }
@@ -7029,21 +7043,64 @@ mod tests {
             return;
         };
         let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
-        let mut backend = EncoderBackend {
-            active: Some(super::ActiveEncoder {
-                hardware: Some(&FAILING_HARDWARE),
-                encoder: Box::new(FailingDirectHardware),
-                needs_initial_idr: true,
-            }),
-            remaining_hardware: &[ALTERNATE],
-            preference: EncoderPreference::Auto,
-            settings: TEST_SETTINGS,
-            dimensions: (64, 64),
-            network_constrained: false,
+        let captured = super::CapturedFrame {
+            frame: crate::display::Frame::new(64, 64, Vec::new()),
+            format: PixelFormat::Bgra,
+            dirty: vec![crate::display::DirtyRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            }],
+            captured_at: Instant::now(),
+            native: None,
+            gpu: Some(gpu),
+            recycle: None,
         };
-        assert!(backend.encode_d3d11(&gpu, 64, 64).unwrap().is_none());
-        assert_eq!(backend.id(), FAILING_HARDWARE.id);
-        assert_eq!(backend.remaining_hardware.len(), 1);
+        let mut encoder = super::VideoEncoder {
+            latest_frame: std::sync::Arc::new(super::LatestFrame::new(std::sync::Arc::new(
+                super::PipelineStats::default(),
+            ))),
+            encoder: EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(FailingDirectHardware {
+                        direct_calls: direct_calls.clone(),
+                        cpu_calls: cpu_calls.clone(),
+                    }),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[ALTERNATE],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: false,
+            },
+            psnr: None,
+            resizer: super::resize::RgbaResizer::default(),
+            gpu_recovery: Default::default(),
+        };
+
+        let (first, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
+        assert!(!first.bytes.is_empty());
+        assert!(
+            encoder
+                .latest_frame
+                .gpu_capture_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cpu_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(encoder.encoder.id(), FAILING_HARDWARE.id);
+        assert_eq!(encoder.encoder.remaining_hardware.len(), 1);
+
+        // Re-encoding the same cached GPU frame (e.g. idle recovery keyframe)
+        // must stay on CPU input and never re-enter the failed GPU-direct path.
+        let (second, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
+        assert!(!second.bytes.is_empty());
+        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cpu_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(encoder.encoder.id(), FAILING_HARDWARE.id);
     }
 
     #[test]
