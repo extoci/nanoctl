@@ -237,6 +237,11 @@ final class HapticLane {
     private func handleInvalidation(_ generation: UInt64) {
         guard generation > handledGeneration else { return }
         handledGeneration = generation
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "haptics", event: "haptics.engine_invalidated", fields: [
+                "generation": generation,
+            ])
+        }
         stop()
         needsStart = true
     }
@@ -249,8 +254,19 @@ final class HapticLane {
         do {
             try engine.start()
             needsStart = false
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "haptics", event: "haptics.engine_start", fields: [
+                    "ok": true,
+                ])
+            }
             return true
         } catch {
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "haptics", event: "haptics.engine_start", fields: [
+                    "ok": false,
+                    "error": error.localizedDescription,
+                ])
+            }
             stop()
             needsStart = true
             return false
@@ -766,6 +782,21 @@ final class Gamepad {
         guard active else { return }
         let slot = Int(feedbackSlot(feedback))
         guard (0..<4).contains(slot) else { return }
+        if FlightRecorder.isEnabled {
+            let kind: String
+            switch feedback {
+            case .rumble: kind = "rumble"
+            case .triggerRumble: kind = "trigger_rumble"
+            case .led: kind = "led"
+            case .sensorRate: kind = "sensor_rate"
+            case .adaptiveTriggers: kind = "adaptive_triggers"
+            case .unknown: kind = "unknown"
+            }
+            FlightRecorder.shared.record(cat: "haptics", event: "haptics.feedback", fields: [
+                "slot": slot,
+                "kind": kind,
+            ])
+        }
         switch feedback {
         case let .rumble(_, lowFrequency, highFrequency, durationMs):
             playRumble(slot: slot, lowFrequency: lowFrequency, highFrequency: highFrequency, durationMs: durationMs)

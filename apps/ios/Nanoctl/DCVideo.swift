@@ -359,6 +359,11 @@ final class DCVideoReceiver {
         waitingForKey = true
         reordered.removeAll()
         consecutiveFaults += 1
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "video", event: "video.decoder_fault", fields: [
+                "consecutive_faults": consecutiveFaults,
+            ])
+        }
         requestKeyframeThrottled()
         if consecutiveFaults >= maxConsecutiveFaults {
             consecutiveFaults = 0
@@ -449,6 +454,12 @@ final class DCVideoReceiver {
             }
         }
         if expired, !waitingForKey {
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "video", event: "video.reorder_expired", fields: [
+                    "pending_count": pending.count,
+                    "reordered_count": reordered.count,
+                ])
+            }
             noteReferenceChainLoss()
         }
     }
@@ -538,6 +549,7 @@ final class DCVideoReceiver {
         // unless a reliable IDR is already in flight.
         if waitingForKey { requestKeyframeThrottled(respectInFlight: true) }
         var chunk = data.subdata(in: offset..<data.count)
+        var firstSeen: CFAbsoluteTime? = nil
 
         if parts > 1 {
             let now = CFAbsoluteTimeGetCurrent()
@@ -551,6 +563,7 @@ final class DCVideoReceiver {
                 highestPart: part
             )
             guard entry.parts == parts, entry.isKey == isKey, part < entry.got.count else { return }
+            firstSeen = entry.firstSeen
             entry.lastSeen = now
             if part > entry.highestPart { entry.highestPart = part }
             if entry.got[part] == nil {
@@ -564,7 +577,8 @@ final class DCVideoReceiver {
                     pending.removeValue(forKey: seq)
                     repairRequests.removeValue(forKey: seq)
                     stats.fecRecovered += 1
-                    deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered)
+                    deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered, parts: entry.parts,
+                                 firstSeen: entry.firstSeen, fecRecovered: true)
                     return
                 }
                 storePending(entry, for: seq)
@@ -576,7 +590,7 @@ final class DCVideoReceiver {
             chunk = joined
         }
 
-        deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk)
+        deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk, parts: parts, firstSeen: firstSeen)
     }
 
     private func updateHoleExposure(_ entry: inout PendingFrame, at now: CFAbsoluteTime) {
@@ -663,7 +677,8 @@ final class DCVideoReceiver {
             pending.removeValue(forKey: seq)
             repairRequests.removeValue(forKey: seq)
             stats.fecRecovered += 1
-            deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered)
+            deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered, parts: entry.parts,
+                                 firstSeen: entry.firstSeen, fecRecovered: true)
             return
         }
         storePending(entry, for: seq)
@@ -684,10 +699,24 @@ final class DCVideoReceiver {
             countMissingVideoFrame(oldest.key)
             evicted = true
         }
-        if evicted, !waitingForKey { noteReferenceChainLoss() }
+        if evicted {
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "video", event: "video.pending_overflow", frameId: seq,
+                    fields: ["pending_count": pending.count, "pending_bytes": bytes])
+            }
+            if !waitingForKey { noteReferenceChainLoss() }
+        }
     }
 
-    private func deliverCompleteFrame(seq: UInt32, isKey: Bool, chunk: Data) {
+    private func deliverCompleteFrame(seq: UInt32, isKey: Bool, chunk: Data, parts: Int,
+                                      firstSeen: CFAbsoluteTime?, fecRecovered: Bool = false) {
+        if FlightRecorder.isEnabled {
+            let reassemblyUs = firstSeen.map { Int64(max(0, (CFAbsoluteTimeGetCurrent() - $0) * 1_000_000)) } ?? 0
+            FlightRecorder.shared.record(cat: "video", event: "video.reassembled", frameId: seq, fields: [
+                "bytes": chunk.count, "keyframe": isKey, "parts": parts,
+                "reassembly_us": reassemblyUs, "fec_recovered": fecRecovered,
+            ])
+        }
 
         if isKey {
             stats.keys += 1
@@ -713,6 +742,12 @@ final class DCVideoReceiver {
         }
         if diff < 0 {
             stats.late += 1
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "video", event: "video.late_drop", frameId: seq, fields: [
+                    "diff": diff,
+                    "keyframe": isKey,
+                ])
+            }
             return
         }
         if isKey {

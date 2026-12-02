@@ -170,7 +170,7 @@ final class VTDecoder {
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
 
-        var status = submitDecode(sample: sample)
+        var status = submitDecode(sample: sample, seq: seq, isKey: isKey, auBytes: au.count)
         if status == kVTInvalidSessionErr && isKey && !self.parameters.isEmpty {
             // App foregrounding or mediaserverd reset invalidates the session.
             // Rebuild immediately and retry this keyframe so we avoid waiting
@@ -178,7 +178,7 @@ final class VTDecoder {
             let savedParameters = self.parameters
             invalidate()
             if ensureSession(parameters: savedParameters) {
-                status = submitDecode(sample: sample)
+                status = submitDecode(sample: sample, seq: seq, isKey: isKey, auBytes: au.count)
             }
         }
         if status != noErr {
@@ -190,7 +190,9 @@ final class VTDecoder {
         }
     }
 
-    private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
+    private func submitDecode(sample: CMSampleBuffer, seq: UInt32, isKey: Bool, auBytes: Int) -> OSStatus {
+        let submitMonoUs = FlightRecorder.isEnabled ? FlightRecorder.shared.monoUs() : 0
+        let codecName = codec.rawValue
         let decodeGeneration = callbackState.beginFrame()
         guard let session else {
             callbackState.finishFrame(generation: decodeGeneration)
@@ -208,16 +210,39 @@ final class VTDecoder {
             guard self.callbackState.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 log.error("decode callback status=\(status)")
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "video", event: "video.decode_error", frameId: seq, fields: [
+                        "codec": codecName,
+                        "status": status,
+                        "stage": "callback",
+                    ])
+                }
                 // Invalidating here would wait on this very callback.
                 self.callbackState.markFault(generation: decodeGeneration)
                 return
             }
             guard let buffer else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
+            if FlightRecorder.isEnabled {
+                let doneMonoUs = FlightRecorder.shared.monoUs()
+                let decodeUs = doneMonoUs >= submitMonoUs ? doneMonoUs - submitMonoUs : 0
+                FlightRecorder.shared.record(cat: "video", event: "video.decode_complete", frameId: seq, fields: [
+                    "codec": codecName,
+                    "keyframe": isKey,
+                    "bytes": auBytes,
+                    "decode_us": decodeUs,
+                    "width": CVPixelBufferGetWidth(buffer),
+                    "height": CVPixelBufferGetHeight(buffer),
+                ])
+            }
             self.onFrame?(buffer)
         }
         if status != noErr {
             callbackState.finishFrame(generation: decodeGeneration)
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "video", event: "video.decode_error", frameId: seq,
+                    fields: ["codec": codecName, "status": status, "stage": "submit"])
+            }
         }
         return status
     }
@@ -234,7 +259,11 @@ final class VTDecoder {
     private func fault() {
         invalidate()
         awaitingKeyframe = true
-        stateLock.withLock { faultCount += 1 }
+        let count = stateLock.withLock { faultCount += 1; return faultCount }
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "video", event: "video.decode_reset",
+                fields: ["codec": codec.rawValue, "faults": count])
+        }
         onFault?()
     }
 

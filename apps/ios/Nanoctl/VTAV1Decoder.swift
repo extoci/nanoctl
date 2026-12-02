@@ -145,13 +145,13 @@ final class VTAV1CoreDecoder {
             )
         }
 
-        var status = submitDecode(sample: sample)
+        var status = submitDecode(sample: sample, isKey: isKey, auBytes: data.count)
         if status == kVTInvalidSessionErr && isKey {
             let savedFormat = format
             invalidate()
             self.format = savedFormat
             if createSession(format: savedFormat) {
-                status = submitDecode(sample: sample)
+                status = submitDecode(sample: sample, isKey: isKey, auBytes: data.count)
             }
         }
         if status != noErr {
@@ -165,7 +165,8 @@ final class VTAV1CoreDecoder {
         return true
     }
 
-    private func submitDecode(sample: CMSampleBuffer) -> OSStatus {
+    private func submitDecode(sample: CMSampleBuffer, isKey: Bool, auBytes: Int) -> OSStatus {
+        let submitMonoUs = FlightRecorder.isEnabled ? FlightRecorder.shared.monoUs() : 0
         let decodeGeneration = callbackState.beginFrame()
         guard let session else {
             callbackState.finishFrame(generation: decodeGeneration)
@@ -182,15 +183,31 @@ final class VTAV1CoreDecoder {
             guard self.callbackState.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
                 av1Log.error("AV1 decode callback status=\(status)")
+                if FlightRecorder.isEnabled {
+                    FlightRecorder.shared.record(cat: "video", event: "video.decode_error",
+                        fields: ["codec": "av1", "status": status, "stage": "callback"])
+                }
                 self.callbackState.markFault(generation: decodeGeneration)
                 return
             }
             guard let imageBuffer else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
+            if FlightRecorder.isEnabled {
+                let done = FlightRecorder.shared.monoUs()
+                FlightRecorder.shared.record(cat: "video", event: "video.decode_complete", fields: [
+                    "codec": "av1", "keyframe": isKey, "bytes": auBytes,
+                    "decode_us": done >= submitMonoUs ? done - submitMonoUs : 0,
+                    "width": CVPixelBufferGetWidth(imageBuffer), "height": CVPixelBufferGetHeight(imageBuffer),
+                ])
+            }
             self.onFrame?(imageBuffer, presentation)
         }
         if status != noErr {
             callbackState.finishFrame(generation: decodeGeneration)
+            if FlightRecorder.isEnabled {
+                FlightRecorder.shared.record(cat: "video", event: "video.decode_error",
+                    fields: ["codec": "av1", "status": status, "stage": "submit"])
+            }
         }
         return status
     }
@@ -207,7 +224,11 @@ final class VTAV1CoreDecoder {
     private func fault() -> Bool {
         invalidate()
         awaitingKeyframe = true
-        stateLock.withLock { faultCount += 1 }
+        let count = stateLock.withLock { faultCount += 1; return faultCount }
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "video", event: "video.decode_reset",
+                fields: ["codec": "av1", "faults": count])
+        }
         onFault?()
         return false
     }

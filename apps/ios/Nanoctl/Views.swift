@@ -360,6 +360,7 @@ struct SessionView: View {
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var expanded = false
     @State private var showControllers = false
+    @State private var showDebugLogs = false
     @State private var collapseTask: Task<Void, Never>?
     @Namespace private var glass
 
@@ -429,6 +430,12 @@ struct SessionView: View {
         .persistentSystemOverlays(.hidden)
         .defersSystemGestures(on: .all)
         .animation(.spring(response: 0.38, dampingFraction: 0.78), value: expanded)
+        .sheet(isPresented: $showDebugLogs, onDismiss: {
+            desktop.restoreInputFocus()
+            poke()
+        }) {
+            DebugLogView()
+        }
         .sheet(isPresented: $showControllers) {
             GamepadSheet(statuses: model.gamepads, notice: model.gamepadNotice) { slot, emulation in
                 desktop.gamepad.setEmulation(emulation, slot: slot)
@@ -651,6 +658,12 @@ struct SessionView: View {
             Toggle("Show stats", isOn: Binding(get: { model.showStats }, set: { model.showStats = $0 }))
         } label: {
             Label("Stream", systemImage: "slider.horizontal.3")
+        }
+
+        Button("Debug logs and flight recorder", systemImage: "doc.text.magnifyingglass") {
+            desktop.releasePointerLock()
+            collapseTask?.cancel()
+            showDebugLogs = true
         }
 
         Section {

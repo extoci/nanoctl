@@ -83,3 +83,13 @@ struct StreamSettingsStore {
         return stored
     }
 }
+
+/// Persisted opt-in toggle for the full-session JSONL flight recorder.
+enum FlightRecorderSettings {
+    private static let enabledKey = "flightRecorderEnabled"
+
+    static var isEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+}
