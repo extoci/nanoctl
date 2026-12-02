@@ -154,8 +154,9 @@ final class MetalNV12Renderer {
     }
 
     float bt709ToLinear(float value) {
-        if (value <= 0.081) { return value / 4.5; }
-        return pow((value + 0.099) / 1.099, 1.0 / 0.45);
+        // Match Core Image's Rec. 709 color management, which uses the
+        // platform's gamma-1.961 curve rather than the studio-signal inverse.
+        return pow(value, 1.961);
     }
 
     float linearToSrgb(float value) {

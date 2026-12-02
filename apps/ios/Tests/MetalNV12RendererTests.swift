@@ -305,6 +305,19 @@ final class MetalNV12RendererTests: XCTestCase {
         }
     }
 
+    func testBT709TransferMatchesCoreImageAcrossNeutralTones() throws {
+        for y: UInt8 in [20, 40, 100, 180, 235] {
+            let buffer = try makeNV12(y: y, cb: 128, cr: 128)
+            attachColor(buffer, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                        transfer: kCVImageBufferTransferFunction_ITU_R_709_2)
+            let direct = try renderCenter(buffer: buffer)
+            let reference = try renderCenterCoreImage(buffer: buffer)
+            XCTAssertEqual(direct.r, reference.r, accuracy: 5, "red y \(y)")
+            XCTAssertEqual(direct.g, reference.g, accuracy: 5, "green y \(y)")
+            XCTAssertEqual(direct.b, reference.b, accuracy: 5, "blue y \(y)")
+        }
+    }
+
     func testRendersFullRangeNeutralRampWithoutVideoRangeExpansion() throws {
         let black = try makeNV12(y: 0, cb: 128, cr: 128, fullRange: true)
         attachColor(black, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
