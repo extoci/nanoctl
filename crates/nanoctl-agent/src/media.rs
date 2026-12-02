@@ -827,6 +827,7 @@ struct LatestFrame {
     /// Set when the active encoder cannot consume GPU-resident DXGI frames;
     /// capture then returns to the cheaper direct CPU path instead of adding
     /// a GPU copy before every compatibility readback.
+    #[cfg(target_os = "windows")]
     gpu_capture_disabled: AtomicBool,
     stats: Arc<PipelineStats>,
     /// Pixel buffers released by fully-dropped `CapturedFrame`s, tagged with
@@ -859,6 +860,7 @@ struct CapturedFrame {
     dirty_rects: Option<Arc<Vec<DirtyRect>>>,
     /// GPU-resident BGRA pixels when DXGI capture is feeding a hardware
     /// encoder directly. CPU fallback consumers read this texture back lazily.
+    #[cfg(target_os = "windows")]
     gpu: Option<GpuFrameRef>,
     /// Sink this frame returns its pixel buffer to on drop, when it came from
     /// a recycling backend.
@@ -950,7 +952,6 @@ impl LatestFrame {
             Some(native),
             content_dimensions,
             captured_at,
-            None,
         )
     }
 
@@ -973,6 +974,7 @@ impl LatestFrame {
             native,
             None,
             Instant::now(),
+            #[cfg(target_os = "windows")]
             None,
         )
     }
@@ -1012,7 +1014,7 @@ impl LatestFrame {
         native: Option<NativeVideoFrame>,
         content_dimensions: Option<(u32, u32)>,
         captured_at: Instant,
-        gpu: Option<GpuFrameRef>,
+        #[cfg(target_os = "windows")] gpu: Option<GpuFrameRef>,
     ) -> bool {
         let Ok(mut slot) = self.slot.lock() else {
             return false;
@@ -1039,6 +1041,7 @@ impl LatestFrame {
             backend_changed,
             emit_gen,
             dirty_rects,
+            #[cfg(target_os = "windows")]
             gpu,
             recycle: (emit_gen > 0).then(|| self.recycled.clone()),
         });
@@ -1132,6 +1135,10 @@ pub struct CaptureEncoder {
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
+    #[cfg(target_os = "windows")]
+    gpu_recovery: crate::windows_encode_state::DeviceRecovery<
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    >,
 }
 
 enum CaptureRecorder {
@@ -1164,9 +1171,6 @@ pub(crate) use crate::pixel_format::PixelFormat;
 
 #[cfg(target_os = "windows")]
 pub(crate) type GpuFrameRef = Arc<crate::windows_gpu::GpuTexture>;
-#[cfg(not(target_os = "windows"))]
-pub(crate) type GpuFrameRef = ();
-
 pub(crate) type RgbaFrame<'a> = crate::display::RgbaFrame<'a>;
 
 pub(crate) trait FrameEncoder {
@@ -1228,6 +1232,10 @@ pub(crate) trait FrameEncoder {
         _target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
         Ok(None)
+    }
+    #[cfg(target_os = "windows")]
+    fn device_lost(&mut self) {
+        self.force_keyframe();
     }
     /// (tier, switches) for encoders with content-driven parameter negotiation.
     fn adapt_state(&self) -> Option<(u8, u32)> {
@@ -2101,6 +2109,8 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            #[cfg(target_os = "windows")]
+            gpu_recovery: Default::default(),
         })
     }
 
@@ -2141,6 +2151,8 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            #[cfg(target_os = "windows")]
+            gpu_recovery: Default::default(),
         })
     }
 
@@ -2244,6 +2256,63 @@ impl CaptureEncoder {
     }
 
     fn encode_captured_frame_with_damage(
+        &mut self,
+        captured: &CapturedFrame,
+        max_width: u32,
+        max_height: u32,
+        dirty_rects: Option<&[DirtyRect]>,
+    ) -> Result<(EncodedFrame, TimingSample)> {
+        #[cfg(target_os = "windows")]
+        if let Some(gpu) = captured.gpu.as_deref()
+            && !self.gpu_recovery.accepts(gpu.device().device())
+        {
+            return Ok(Self::dropped_gpu_frame(captured, max_width, max_height));
+        }
+        let result = self.encode_captured_frame_inner(captured, max_width, max_height, dirty_rects);
+        #[cfg(target_os = "windows")]
+        if let Err(error) = &result
+            && let Some(gpu) = captured.gpu.as_deref()
+            && crate::windows_gpu::is_device_lost(error, gpu.device())
+        {
+            tracing::warn!(%error, "GPU device lost; resetting encoder and dropping stale frames");
+            // Hold the old COM device so its identity cannot be reused while we
+            // reject cached frames. The Windows encoder binds the replacement
+            // capture device on its next input and creates a new MFT session.
+            if gpu.device().check_health().is_err() {
+                self.gpu_recovery.record_loss(gpu.device().device().clone());
+            }
+            if let Some(active) = self.encoder.active.as_mut() {
+                active.needs_initial_idr = true;
+                active.encoder.device_lost();
+            }
+            return Ok(Self::dropped_gpu_frame(captured, max_width, max_height));
+        }
+        result
+    }
+
+    #[cfg(target_os = "windows")]
+    fn dropped_gpu_frame(
+        captured: &CapturedFrame,
+        max_width: u32,
+        max_height: u32,
+    ) -> (EncodedFrame, TimingSample) {
+        let (width, height) = captured.content_dimensions();
+        let (width, height) = fit_dimensions(width, height, max_width, max_height);
+        (
+            EncodedFrame {
+                bytes: Vec::new(),
+                width,
+                height,
+            },
+            TimingSample {
+                capture_to_encode: captured.captured_at.elapsed(),
+                encode: Duration::ZERO,
+                queue: Duration::ZERO,
+            },
+        )
+    }
+
+    fn encode_captured_frame_inner(
         &mut self,
         captured: &CapturedFrame,
         max_width: u32,
@@ -2476,9 +2545,13 @@ impl CaptureEncoder {
                 )
             })
             .flatten();
-        let encoded =
-            self.encoder
-                .encode_format_with_constant_mb(&image, *format, constant_mb.as_deref())?;
+        let encoded = self.encoder.encode_format_with_constant_mb_inner(
+            &image,
+            *format,
+            constant_mb.as_deref(),
+            #[cfg(target_os = "windows")]
+            captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
+        )?;
         let encoded_at = Instant::now();
         if let Some(probe) = self.psnr.as_mut() {
             probe.observe(&image, *format, &encoded.bytes);
@@ -2775,11 +2848,28 @@ impl EncoderBackend {
         self.encode_format_with_constant_mb(image, format, None)
     }
 
+    #[cfg(test)]
     fn encode_format_with_constant_mb(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
         format: PixelFormat,
         constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        self.encode_format_with_constant_mb_inner(
+            image,
+            format,
+            constant_mb,
+            #[cfg(target_os = "windows")]
+            None,
+        )
+    }
+
+    fn encode_format_with_constant_mb_inner(
+        &mut self,
+        image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
+        format: PixelFormat,
+        constant_mb: Option<&[u8]>,
+        #[cfg(target_os = "windows")] gpu_device: Option<&crate::windows_gpu::GpuDevice>,
     ) -> Result<EncodedFrame> {
         let view = ImageBuffer::from_raw(image.width(), image.height(), image.as_raw())
             .context("invalid RGBA frame")?;
@@ -2808,6 +2898,12 @@ impl EncoderBackend {
             match encoded {
                 Ok(frame) => return Ok(frame),
                 Err(error) => {
+                    #[cfg(target_os = "windows")]
+                    if gpu_device
+                        .is_some_and(|device| crate::windows_gpu::is_device_lost(&error, device))
+                    {
+                        return Err(error);
+                    }
                     let Some(hardware) = active.hardware else {
                         return Err(error);
                     };
@@ -2888,6 +2984,11 @@ impl EncoderBackend {
             match encoded {
                 Ok(frame) => return Ok(frame),
                 Err(error) => {
+                    // A TDR is temporary. Keep the hardware backend selected
+                    // and let capture recover before binding a new device.
+                    if crate::windows_gpu::is_device_lost(&error, gpu.device()) {
+                        return Err(error);
+                    }
                     let Some(hardware) = active.hardware else {
                         return Err(error);
                     };
@@ -5666,6 +5767,7 @@ mod tests {
             backend_changed: None,
             emit_gen: 0,
             dirty_rects: None,
+            #[cfg(target_os = "windows")]
             gpu: None,
             recycle: None,
         };
@@ -6240,6 +6342,8 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            #[cfg(target_os = "windows")]
+            gpu_recovery: Default::default(),
         };
         let mut captured = super::CapturedFrame {
             frame: Frame::new(64, 64, vec![128; 64 * 64 * 4]),
@@ -6250,6 +6354,7 @@ mod tests {
             backend_changed: None,
             emit_gen: 0,
             dirty_rects: None,
+            #[cfg(target_os = "windows")]
             gpu: None,
             recycle: None,
         };
@@ -6686,6 +6791,74 @@ mod tests {
         max_fps: 30,
         latency_mode: LatencyMode::Balanced,
     };
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn device_loss_preserves_hardware_for_direct_and_readback_input() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        };
+        use windows::core::HRESULT;
+
+        struct LostDevice(HRESULT);
+
+        impl FrameEncoder for LostDevice {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                Err(windows::core::Error::from_hresult(self.0).into())
+            }
+            fn encode_d3d11(
+                &mut self,
+                _: &crate::windows_gpu::GpuTexture,
+                _: u32,
+                _: u32,
+            ) -> anyhow::Result<Option<EncodedFrame>> {
+                Err(windows::core::Error::from_hresult(self.0).into())
+            }
+        }
+
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let gpu = crate::windows_gpu::GpuTexture::new(device.clone(), 64, 64).unwrap();
+        let image = crate::display::RgbaImage::from_pixel(64, 64, crate::display::Rgba([0; 4]));
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+        ] {
+            let mut backend = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(LostDevice(code)),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[ALTERNATE],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: false,
+            };
+            assert!(backend.encode_d3d11(&gpu, 64, 64).is_err());
+            assert_eq!(backend.id(), FAILING_HARDWARE.id);
+            assert!(backend.active.as_ref().unwrap().needs_initial_idr);
+            assert!(
+                backend
+                    .encode_format_with_constant_mb_inner(
+                        &image,
+                        PixelFormat::Rgba,
+                        None,
+                        Some(&device),
+                    )
+                    .is_err()
+            );
+            assert_eq!(backend.id(), FAILING_HARDWARE.id);
+            assert_eq!(backend.remaining_hardware.len(), 1);
+        }
+    }
 
     #[test]
     fn adaptive_hardware_receives_bitrate_updates_and_borrowed_pixels() {

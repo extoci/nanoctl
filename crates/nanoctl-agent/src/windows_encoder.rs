@@ -7,14 +7,16 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
+use crate::windows_encode_state::SurfacePool;
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -27,6 +29,7 @@ use windows::core::Interface;
 const MFT_STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
 const DEFAULT_H264_REF_FRAMES: u32 = 4;
+const MAX_NV12_SURFACES: usize = 8;
 
 fn parse_h264_ref_frames(value: Option<&str>) -> u32 {
     value
@@ -191,10 +194,9 @@ impl Drop for ActivatedTransformGuard {
 }
 
 struct GpuEncoderState {
-    device_key: usize,
+    device: Arc<crate::windows_gpu::GpuDevice>,
     manager: IMFDXGIDeviceManager,
-    nv12_ring: Vec<ID3D11Texture2D>,
-    next_nv12: usize,
+    nv12_pool: SurfacePool<ID3D11Texture2D>,
 }
 
 pub struct WindowsEncoder {
@@ -221,6 +223,7 @@ impl Drop for WindowsEncoder {
         if let Some(mut active) = self.active.take() {
             let _ = active.shutdown();
         }
+        self.gpu = None;
     }
 }
 
@@ -260,6 +263,18 @@ impl WindowsEncoder {
 }
 
 impl FrameEncoder for WindowsEncoder {
+    fn device_lost(&mut self) {
+        // A removed device can also make shutdown fail. Release its objects
+        // without treating that failure as a permanent loss of the backend.
+        if let Some(mut active) = self.active.take() {
+            let _ = active.shutdown();
+        }
+        self.gpu = None;
+        self.reconfigure = true;
+        self.force_keyframe = true;
+        self.nv12_scratch_valid = false;
+    }
+
     fn force_keyframe(&mut self) {
         self.force_keyframe = true;
     }
@@ -318,7 +333,6 @@ impl FrameEncoder for WindowsEncoder {
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
         self.encode_gpu_frame(gpu, target_width, target_height)
-            .map(Some)
     }
 }
 
@@ -335,8 +349,9 @@ impl WindowsEncoder {
             .active
             .as_ref()
             .is_none_or(|active| active.width != width || active.height != height);
-        if self.reconfigure || dimensions_changed {
+        if self.reconfigure || dimensions_changed || self.gpu.is_some() {
             self.recreate_active(width, height)?;
+            self.gpu = None;
             self.reconfigure = false;
             self.force_keyframe = false;
         } else if self.force_keyframe {
@@ -396,12 +411,12 @@ impl WindowsEncoder {
         gpu: &crate::windows_gpu::GpuTexture,
         width: u32,
         height: u32,
-    ) -> Result<EncodedFrame> {
+    ) -> Result<Option<EncodedFrame>> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("Media Foundation encoder dimensions must be non-zero and even");
         }
         let device = gpu.device().clone();
-        let device_key = device.key();
+        device.check_health()?;
         let dimensions_changed = self
             .active
             .as_ref()
@@ -409,7 +424,17 @@ impl WindowsEncoder {
         let device_changed = self
             .gpu
             .as_ref()
-            .is_none_or(|state| state.device_key != device_key);
+            .is_none_or(|state| !Arc::ptr_eq(&state.device, &device));
+        if device_changed
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|state| state.device.check_health().is_err())
+        {
+            // Capture may have recovered before this worker sees the TDR.
+            // A failed shutdown on the old device must not reject the new one.
+            self.device_lost();
+        }
         if self.reconfigure || dimensions_changed || device_changed {
             let mut reset_token = 0;
             let mut manager = None;
@@ -425,10 +450,9 @@ impl WindowsEncoder {
                 self.recreate_active_with_manager(width, height, Some(&manager))?;
             }
             self.gpu = Some(GpuEncoderState {
-                device_key,
+                device: device.clone(),
                 manager,
-                nv12_ring: Vec::new(),
-                next_nv12: 0,
+                nv12_pool: SurfacePool::new(MAX_NV12_SURFACES),
             });
             self.reconfigure = false;
             self.force_keyframe = false;
@@ -452,20 +476,22 @@ impl WindowsEncoder {
             .gpu
             .as_mut()
             .context("GPU encoder state is unavailable")?;
-        // Output is drained before the next input is submitted, and the ring adds
-        // slack for vendor MFTs that briefly retain input samples after producing
-        // their low-latency output.
-        if state.nv12_ring.len() < 4 {
-            let surface = device.create_texture(
-                width,
-                height,
-                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
-                0,
-            )?;
-            state.nv12_ring.push(surface);
-        }
-        let surface = state.nv12_ring[state.next_nv12 % state.nv12_ring.len()].clone();
-        state.next_nv12 = (state.next_nv12 + 1) % state.nv12_ring.len();
+        let surface = state
+            .nv12_pool
+            .acquire(crate::windows_gpu::texture_is_unshared, || {
+                device.create_texture(
+                    width,
+                    height,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+                    D3D11_BIND_RENDER_TARGET.0 as u32,
+                )
+            })?;
+        let Some(surface) = surface else {
+            // Do not overwrite an in-flight input or allocate without a limit.
+            // Return to CPU input on this hardware backend if it retains the
+            // entire pool. Capture will stop sending GPU frames after this.
+            return Ok(None);
+        };
         device.convert_bgra_to_nv12(gpu.texture(), &surface)?;
 
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
@@ -476,11 +502,11 @@ impl WindowsEncoder {
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
         let bytes = submit_and_receive(active, &sample, self.codec)?;
-        Ok(EncodedFrame {
+        Ok(Some(EncodedFrame {
             bytes,
             width,
             height,
-        })
+        }))
     }
 
     /// Maintains the persistent NV12 image used only for sparse damage. Media
@@ -539,7 +565,11 @@ impl WindowsEncoder {
                 .shutdown()
                 .context("cannot release previous hardware MFT before replacement")?;
         }
-        self.active = Some(self.create_active(width, height, dxgi_manager)?);
+        let active = self.create_active(width, height, dxgi_manager)?;
+        // Request an IDR for a new session, including replacement after a TDR.
+        // Drivers without this optional control still start with an initial IDR.
+        let _ = active.request_keyframe();
+        self.active = Some(active);
         Ok(())
     }
 
@@ -1188,10 +1218,17 @@ mod tests {
         let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
             return;
         };
-        let Ok(surface) = device.create_texture(64, 64, DXGI_FORMAT_NV12, 0) else {
+        let Ok(surface) = device.create_texture(
+            64,
+            64,
+            DXGI_FORMAT_NV12,
+            super::D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) else {
             return;
         };
+        assert!(crate::windows_gpu::texture_is_unshared(&surface));
         let sample = create_dxgi_input_sample(&surface, 123, 456).expect("DXGI sample");
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
         unsafe {
             assert_eq!(sample.GetSampleTime().unwrap(), 123);
             assert_eq!(sample.GetSampleDuration().unwrap(), 456);
@@ -1204,6 +1241,23 @@ mod tests {
                 .and_then(|buffer2d| unsafe { buffer2d.GetContiguousLength() })
                 .is_ok_and(|length| length >= 64 * 64 * 3 / 2)
         );
+        let mut raw_texture = std::ptr::null_mut();
+        unsafe {
+            buffer
+                .cast::<super::IMFDXGIBuffer>()
+                .unwrap()
+                .GetResource(&super::ID3D11Texture2D::IID, &mut raw_texture)
+                .unwrap();
+        }
+        // SAFETY: GetResource returned an owned texture reference.
+        let encoder_texture = unsafe { super::ID3D11Texture2D::from_raw(raw_texture) };
+        // Model a vendor that retains the buffer independently of the sample.
+        drop(sample);
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
+        drop(buffer);
+        assert!(!crate::windows_gpu::texture_is_unshared(&surface));
+        drop(encoder_texture);
+        assert!(crate::windows_gpu::texture_is_unshared(&surface));
     }
 
     #[test]

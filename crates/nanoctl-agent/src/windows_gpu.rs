@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
 use windows::core::Interface;
 
 const MAX_GPU_FRAME_TEXTURES: usize = 4;
@@ -46,8 +49,13 @@ impl GpuDevice {
                     Some(&mut context),
                 ) && let (Some(device), Some(context)) = (device, context)
                 {
-                    if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
-                        let _ = multithread.SetMultithreadProtected(true);
+                    let multithread = context
+                        .cast::<ID3D11Multithread>()
+                        .context("D3D11 immediate context has no multithread protection")?;
+                    // This call returns the previous setting, not a success flag.
+                    let _ = multithread.SetMultithreadProtected(true);
+                    if !multithread.GetMultithreadProtected().as_bool() {
+                        bail!("D3D11 immediate context multithread protection is disabled");
                     }
                     let video_device = device
                         .cast::<ID3D11VideoDevice>()
@@ -68,12 +76,12 @@ impl GpuDevice {
         bail!("D3D11CreateDevice failed for hardware and WARP drivers")
     }
 
-    pub fn key(&self) -> usize {
-        Interface::as_raw(&self.device) as usize
-    }
-
     pub fn device(&self) -> &ID3D11Device {
         &self.device
+    }
+
+    pub fn check_health(&self) -> Result<()> {
+        unsafe { self.device.GetDeviceRemovedReason() }.context("D3D11 device is unavailable")
     }
 
     pub fn context(&self) -> &ID3D11DeviceContext {
@@ -292,6 +300,7 @@ impl GpuDevice {
     /// deliberate compatibility fallback; production GPU-direct encode paths do
     /// not call it.
     pub fn read_texture(&self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
+        self.check_health()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
             texture.GetDesc(&mut desc);
@@ -338,8 +347,41 @@ impl GpuDevice {
                 output[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source_row);
             }
             self.context.Unmap(&staging, 0);
+            self.check_health()?;
             Ok(output)
         }
+    }
+}
+
+/// A lost device can cause an MFT to return a generic failure instead of DXGI's
+/// original HRESULT. Check both the error chain and the capture device itself.
+pub fn is_device_lost(error: &anyhow::Error, device: &GpuDevice) -> bool {
+    let is_loss = |error: &windows::core::Error| {
+        matches!(
+            error.code(),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG
+        )
+    };
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+        .any(is_loss)
+        || unsafe { device.device.GetDeviceRemovedReason() }
+            .as_ref()
+            .is_err_and(is_loss)
+}
+
+/// The pool holds the only application reference when this returns true.
+/// DXGI media buffers retain the texture, so samples, separately retained buffers,
+/// and textures obtained by the MFT all prevent reuse. Check before cloning.
+pub fn texture_is_unshared(texture: &ID3D11Texture2D) -> bool {
+    // SAFETY: balance this temporary reference without releasing the pool's owner.
+    // With no external owner there is no other thread that can acquire a reference.
+    unsafe {
+        let unknown = &texture.vtable().base__.base__.base__;
+        let references = (unknown.AddRef)(texture.as_raw());
+        (unknown.Release)(texture.as_raw());
+        references == 2
     }
 }
 
@@ -403,7 +445,12 @@ mod tests {
             Ok(texture) => texture,
             Err(_) => return,
         };
-        let output = match device.create_texture(width, height, DXGI_FORMAT_NV12, 0) {
+        let output = match device.create_texture(
+            width,
+            height,
+            DXGI_FORMAT_NV12,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) {
             Ok(texture) => texture,
             Err(_) => return,
         };

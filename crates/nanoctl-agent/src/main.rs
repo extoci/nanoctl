@@ -53,6 +53,8 @@ mod update;
 mod vigem_ds4;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]
 mod vigem_ds4_encoding;
+#[cfg(any(all(feature = "media", target_os = "windows"), test))]
+mod windows_encode_state;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_encoder;
 #[cfg(all(feature = "media", target_os = "windows"))]

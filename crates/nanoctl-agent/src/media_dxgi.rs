@@ -22,10 +22,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use crate::windows_gpu::{GpuDevice, GpuTexture, gpu_texture_capacity};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
-    IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{HRESULT, Interface};
@@ -623,6 +623,7 @@ fn is_recoverable_dxgi_error(code: HRESULT) -> bool {
         DXGI_ERROR_ACCESS_LOST
             | DXGI_ERROR_ACCESS_DENIED
             | DXGI_ERROR_SESSION_DISCONNECTED
+            | DXGI_ERROR_DEVICE_HUNG
             | DXGI_ERROR_DEVICE_REMOVED
             | DXGI_ERROR_DEVICE_RESET
     )
@@ -936,6 +937,7 @@ mod tests {
             DXGI_ERROR_ACCESS_LOST,
             DXGI_ERROR_ACCESS_DENIED,
             DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_DEVICE_HUNG,
             DXGI_ERROR_DEVICE_REMOVED,
             DXGI_ERROR_DEVICE_RESET,
         ] {
