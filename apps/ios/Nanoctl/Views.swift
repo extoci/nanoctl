@@ -474,6 +474,7 @@ struct SessionView: View {
 
     @ViewBuilder
     private func chrome(_ model: ViewerModel) -> some View {
+        let viewOnly = model.connectProgress.stage == .live && !model.inputReady
         GlassGroup(spacing: 8) {
             HStack(spacing: 8) {
                 if expanded {
@@ -486,8 +487,8 @@ struct SessionView: View {
                     ChromeButton(model.touchMode == .trackpad ? "Trackpad" : "Direct touch",
                                  systemImage: model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left"
                                                                            : "hand.point.up.left") {
-                        if model.connectProgress.stage == .live, !model.inputReady {
-                            desktop.show("This session is view-only")
+                        if viewOnly {
+                            showViewOnlyNotice()
                         } else if model.external {
                             desktop.show("Trackpad input is required on an external display")
                         } else {
@@ -499,7 +500,8 @@ struct SessionView: View {
                         }
                         poke()
                     }
-                    .opacity(model.connectProgress.stage == .live && !model.inputReady ? 0.55 : 1)
+                    .accessibilityValue(viewOnly ? "View-only" : "")
+                    .opacity(viewOnly ? 0.55 : 1)
                     .glassID("touch", in: glass)
 
                     ChromeButton(model.mouseMode == .game ? "Game mouse" : "Desktop mouse",
@@ -517,14 +519,15 @@ struct SessionView: View {
                     ChromeButton(model.keyboardVisible ? "Hide keyboard" : "Keyboard",
                                  systemImage: model.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
                                  active: model.keyboardVisible) {
-                        if model.connectProgress.stage == .live, !model.inputReady {
-                            desktop.show("This session is view-only")
+                        if viewOnly {
+                            showViewOnlyNotice()
                         } else {
                             desktop.setKeyboardVisible(!model.keyboardVisible)
                         }
                         poke()
                     }
-                    .opacity(model.connectProgress.stage == .live && !model.inputReady ? 0.55 : (model.keyboardVisible ? 1 : 0.92))
+                    .accessibilityValue(viewOnly ? "View-only" : "")
+                    .opacity(viewOnly ? 0.55 : (model.keyboardVisible ? 1 : 0.92))
                     .glassID("keyboard", in: glass)
 
                     ChromeButton("Controllers", systemImage: "gamecontroller.fill") {
@@ -724,6 +727,12 @@ struct SessionView: View {
                 desktop.session.stop()
             }
         }
+    }
+
+    private func showViewOnlyNotice() {
+        let message = "This session is view-only"
+        desktop.show(message)
+        AccessibilityNotification.Announcement(message).post()
     }
 
     /// Collapses the controls after a few idle seconds.
