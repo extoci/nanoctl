@@ -169,7 +169,7 @@ final class MetalNV12Renderer {
                                  constant FragmentUniforms &uniforms [[buffer(0)]]) {
         constexpr sampler sample(address::clamp_to_edge, filter::linear);
         float y = luma.sample(sample, in.uv).r;
-        float2 cbCr = chroma.sample(sample, in.uv + uniforms.chromaOffset.xy).rg - float2(0.5);
+        float2 cbCr = chroma.sample(sample, in.uv + uniforms.chromaOffset.xy).rg - float2(128.0 / 255.0);
         float scaledY = (y - uniforms.range.x) * uniforms.range.y;
         float cb = cbCr.x * uniforms.range.z;
         float cr = cbCr.y * uniforms.range.z;
@@ -306,18 +306,20 @@ final class MetalNV12Renderer {
         }
         var x: Float = 0
         var y: Float = 0
+        // The shader adds this to the sampling coordinate, so left/top siting
+        // moves the lookup half a luma pixel right/down from centered chroma.
         if location == kCVImageBufferChromaLocation_Left as String {
-            x = -0.5 / Float(width)
+            x = 0.5 / Float(width)
         } else if location == kCVImageBufferChromaLocation_Top as String {
-            y = -0.5 / Float(height)
+            y = 0.5 / Float(height)
         } else if location == kCVImageBufferChromaLocation_TopLeft as String {
-            x = -0.5 / Float(width)
-            y = -0.5 / Float(height)
+            x = 0.5 / Float(width)
+            y = 0.5 / Float(height)
         } else if location == kCVImageBufferChromaLocation_BottomLeft as String {
-            x = -0.5 / Float(width)
-            y = 0.5 / Float(height)
+            x = 0.5 / Float(width)
+            y = -0.5 / Float(height)
         } else if location == kCVImageBufferChromaLocation_Bottom as String {
-            y = 0.5 / Float(height)
+            y = -0.5 / Float(height)
         }
         return SIMD2(x, y)
     }

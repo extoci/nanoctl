@@ -105,15 +105,15 @@ final class MetalNV12RendererTests: XCTestCase {
         XCTAssertEqual(MetalNV12Renderer.support(for: try XCTUnwrap(bgra)), .notNV12)
     }
 
-    private func renderCenter(
+    private func renderPixels(
         buffer: CVPixelBuffer,
         size: Int = 16
-    ) throws -> (r: Int, g: Int, b: Int) {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let renderer = MetalNV12Renderer(device: device) else {
+    ) throws -> [UInt8] {
+        guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal is unavailable")
         }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let renderer = try XCTUnwrap(MetalNV12Renderer(device: device))
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: size,
@@ -134,14 +134,23 @@ final class MetalNV12RendererTests: XCTestCase {
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
 
-        var bytes = [UInt8](repeating: 0, count: 4)
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
         target.getBytes(
             &bytes,
             bytesPerRow: size * 4,
-            from: MTLRegionMake2D(size / 2, size / 2, 1, 1),
+            from: MTLRegionMake2D(0, 0, size, size),
             mipmapLevel: 0
         )
-        return (Int(bytes[2]), Int(bytes[1]), Int(bytes[0]))
+        return bytes
+    }
+
+    private func renderCenter(
+        buffer: CVPixelBuffer,
+        size: Int = 16
+    ) throws -> (r: Int, g: Int, b: Int) {
+        let bytes = try renderPixels(buffer: buffer, size: size)
+        let index = (size / 2 * size + size / 2) * 4
+        return (Int(bytes[index + 2]), Int(bytes[index + 1]), Int(bytes[index]))
     }
 
     private func renderCenterCoreImage(
@@ -204,8 +213,8 @@ final class MetalNV12RendererTests: XCTestCase {
             let pixel = try renderCenter(buffer: buffer)
             let conversion = VideoColorConversion(matrix: matrix, fullRange: false)
             let yy = (Float(y) / 255 - conversion.yOffset) * conversion.yScale
-            let cbCentered = (Float(cb) / 255 - 0.5) * conversion.chromaScale
-            let crCentered = (Float(cr) / 255 - 0.5) * conversion.chromaScale
+            let cbCentered = (Float(cb) / 255 - 128.0 / 255.0) * conversion.chromaScale
+            let crCentered = (Float(cr) / 255 - 128.0 / 255.0) * conversion.chromaScale
             let expected = (
                 r: Int((yy + conversion.rCr * crCentered).clamped(to: 0...1) * 255),
                 g: Int((yy + conversion.gCb * cbCentered + conversion.gCr * crCentered).clamped(to: 0...1) * 255),
@@ -214,6 +223,70 @@ final class MetalNV12RendererTests: XCTestCase {
             XCTAssertEqual(pixel.r, expected.r, accuracy: 4, "matrix \(matrix)")
             XCTAssertEqual(pixel.g, expected.g, accuracy: 4, "matrix \(matrix)")
             XCTAssertEqual(pixel.b, expected.b, accuracy: 4, "matrix \(matrix)")
+        }
+    }
+
+    func testChromaSitingAlignsHorizontalAndVerticalEdges() throws {
+        let buffer = try makeNV12()
+        attachColor(buffer, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+        do {
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 1))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            for row in 0..<8 {
+                let line = base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
+                for column in 0..<8 {
+                    line[column * 2] = column < 4 ? 96 : 160
+                    line[column * 2 + 1] = row < 4 ? 96 : 160
+                }
+            }
+        }
+
+        // For left/top siting, luma pixel 7 is halfway between chroma samples
+        // at luma pixels 6 and 8. Pixel 8 lands on the first high chroma sample.
+        let cases: [(location: CFString, cb: [Float], cr: [Float])] = [
+            (kCVImageBufferChromaLocation_Center, [112, 144], [112, 144]),
+            (kCVImageBufferChromaLocation_Left, [128, 160], [112, 144]),
+            (kCVImageBufferChromaLocation_Top, [112, 144], [128, 160]),
+            (kCVImageBufferChromaLocation_TopLeft, [128, 160], [128, 160]),
+            (kCVImageBufferChromaLocation_BottomLeft, [128, 160], [96, 128]),
+            (kCVImageBufferChromaLocation_Bottom, [112, 144], [96, 128]),
+        ]
+        for testCase in cases {
+            CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, testCase.location, .shouldPropagate)
+            let bytes = try renderPixels(buffer: buffer)
+            for sample in 0..<2 {
+                let coordinate = 7 + sample
+                let index = (coordinate * 16 + coordinate) * 4
+                let y: Float = (128.0 - 16.0) / 219.0
+                let cb = (testCase.cb[sample] - 128) / 224
+                let cr = (testCase.cr[sample] - 128) / 224
+                let expected = [
+                    y + 1.8556 * cb,
+                    y - 0.187324 * cb - 0.468124 * cr,
+                    y + 1.5748 * cr,
+                ]
+                for channel in 0..<3 {
+                    XCTAssertEqual(
+                        Int(bytes[index + channel]),
+                        Int((expected[channel].clamped(to: 0...1) * 255).rounded()),
+                        accuracy: 2,
+                        "siting \(testCase.location), pixel \(coordinate), BGR channel \(channel)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testRendersLimitedRangeNeutralBlackExactly() throws {
+        for transfer in [kCVImageBufferTransferFunction_sRGB, kCVImageBufferTransferFunction_ITU_R_709_2] {
+            let buffer = try makeNV12(y: 16, cb: 128, cr: 128)
+            attachColor(buffer, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2, transfer: transfer)
+            let pixel = try renderCenter(buffer: buffer)
+            XCTAssertEqual(pixel.r, 0)
+            XCTAssertEqual(pixel.g, 0)
+            XCTAssertEqual(pixel.b, 0)
         }
     }
 
@@ -236,9 +309,9 @@ final class MetalNV12RendererTests: XCTestCase {
         let black = try makeNV12(y: 0, cb: 128, cr: 128, fullRange: true)
         attachColor(black, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         let blackPixel = try renderCenter(buffer: black)
-        XCTAssertLessThanOrEqual(blackPixel.r, 2)
-        XCTAssertLessThanOrEqual(blackPixel.g, 2)
-        XCTAssertLessThanOrEqual(blackPixel.b, 2)
+        XCTAssertEqual(blackPixel.r, 0)
+        XCTAssertEqual(blackPixel.g, 0)
+        XCTAssertEqual(blackPixel.b, 0)
 
         let white = try makeNV12(y: 255, cb: 128, cr: 128, fullRange: true)
         attachColor(white, matrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
