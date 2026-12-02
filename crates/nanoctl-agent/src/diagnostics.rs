@@ -569,6 +569,14 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
             "- dropped records: {}",
             crate::flight_recorder::dropped_count()
         );
+        let _ = writeln!(
+            out,
+            "- writer errors: {}",
+            crate::flight_recorder::writer_error_count()
+        );
+        if let Some(error) = crate::flight_recorder::last_writer_error() {
+            let _ = writeln!(out, "- last writer error: {error}");
+        }
     }
 
     let _ = writeln!(out, "\n## Configuration\n");

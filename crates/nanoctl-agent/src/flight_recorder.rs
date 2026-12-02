@@ -30,8 +30,13 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_subscriber::{
+    Layer,
+    filter::LevelFilter,
+    layer::{Context, Filter},
+    registry::LookupSpan,
+};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_MB: u64 = 1024;
@@ -128,6 +133,23 @@ pub fn active_path() -> Option<PathBuf> {
         .map(|instance| instance.active_path().to_path_buf())
 }
 
+pub fn writer_error_count() -> u64 {
+    GLOBAL.get().map_or(0, |instance| {
+        instance.writer_diagnostics.errors.load(Ordering::Relaxed)
+    })
+}
+
+pub fn last_writer_error() -> Option<String> {
+    GLOBAL.get().and_then(|instance| {
+        instance
+            .writer_diagnostics
+            .last_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    })
+}
+
 pub fn dropped_count() -> u64 {
     GLOBAL.get().map_or(0, |instance| instance.dropped_count())
 }
@@ -162,6 +184,8 @@ pub fn shutdown() {
 
 #[derive(Debug, Clone, Copy)]
 pub struct VideoFrameMeta {
+    /// Encode attempt ID, retained through the transport handoff. Transport records
+    /// map this ID to `udp_seq`; repair records use only the wire `frame_seq`.
     pub frame_id: u32,
     pub capture_mono_us: u64,
     pub dirty: bool,
@@ -511,6 +535,20 @@ impl tracing::field::Visit for TracingVisitor {
     }
 }
 
+struct FlightTracingFilter;
+
+impl<S: Subscriber> Filter<S> for FlightTracingFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
+        enabled()
+            && *metadata.level() <= Level::WARN
+            && !metadata.target().starts_with("nanoctl::flight_recorder")
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::WARN)
+    }
+}
+
 pub struct FlightTracingLayer;
 
 impl<S> Layer<S> for FlightTracingLayer
@@ -554,7 +592,7 @@ pub fn tracing_layer<S>() -> impl Layer<S>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    FlightTracingLayer
+    FlightTracingLayer.with_filter(FlightTracingFilter)
 }
 
 // ---------------------------------------------------------------------------
@@ -666,6 +704,23 @@ impl ClockAnchor {
     }
 }
 
+#[derive(Default)]
+struct WriterDiagnostics {
+    errors: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl WriterDiagnostics {
+    fn failed(&self, error: std::io::Error, lost_records: usize, total_dropped: &AtomicU64) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        total_dropped.fetch_add(lost_records as u64, Ordering::Relaxed);
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(error.to_string());
+    }
+}
+
 pub struct FlightRecorderInstance {
     active_path: PathBuf,
     tx: SyncSender<WriterMessage>,
@@ -674,6 +729,7 @@ pub struct FlightRecorderInstance {
     dropped_since_report: Arc<AtomicU64>,
     total_dropped: Arc<AtomicU64>,
     sessions: Arc<SessionTable>,
+    writer_diagnostics: Arc<WriterDiagnostics>,
     join_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -681,7 +737,13 @@ impl FlightRecorderInstance {
     pub fn start(config: FlightRecorderConfig) -> std::io::Result<Self> {
         create_private_dir(&config.dir)?;
         let anchor = Arc::new(ClockAnchor::now());
-        let file_name = format!("flight-host-{}.jsonl", anchor.epoch_us / 1_000);
+        static FILE_ID: AtomicU64 = AtomicU64::new(0);
+        let file_name = format!(
+            "flight-host-{}-{}-{}.jsonl",
+            anchor.epoch_us,
+            std::process::id(),
+            FILE_ID.fetch_add(1, Ordering::Relaxed)
+        );
         let active_path = config.dir.join(file_name);
 
         let (tx, rx) = mpsc::sync_channel::<WriterMessage>(config.channel_capacity.max(1));
@@ -694,6 +756,8 @@ impl FlightRecorderInstance {
         let writer_dropped = Arc::clone(&dropped_since_report);
         let writer_total_dropped = Arc::clone(&total_dropped);
         let writer_sessions = Arc::clone(&sessions);
+        let writer_diagnostics = Arc::new(WriterDiagnostics::default());
+        let diagnostics = Arc::clone(&writer_diagnostics);
 
         // Open the initial file synchronously so start() returns an error immediately
         // if the directory is unwritable.
@@ -710,6 +774,7 @@ impl FlightRecorderInstance {
                     &writer_dropped,
                     &writer_total_dropped,
                     &writer_sessions,
+                    &diagnostics,
                 );
             })
             .map_err(std::io::Error::other)?;
@@ -722,6 +787,7 @@ impl FlightRecorderInstance {
             dropped_since_report,
             total_dropped,
             sessions,
+            writer_diagnostics,
             join_handle: Mutex::new(Some(handle)),
         })
     }
@@ -828,12 +894,7 @@ impl FlightRecorderInstance {
 
     #[inline]
     pub fn record_udp_repair(&self, meta: UdpRepairMeta) {
-        self.enqueue(
-            "udp",
-            "udp.repair",
-            Some(meta.frame_seq),
-            EventPayload::UdpRepair(meta),
-        );
+        self.enqueue("udp", "udp.repair", None, EventPayload::UdpRepair(meta));
     }
 
     #[inline]
@@ -903,21 +964,22 @@ impl Drop for FlightRecorderInstance {
 // Background writer loop & rotating JSONL writer
 // ---------------------------------------------------------------------------
 
-fn writer_loop(
-    writer: &mut RotatingJsonlWriter,
+fn writer_loop<W: Write>(
+    writer: &mut W,
     rx: mpsc::Receiver<WriterMessage>,
     flush_interval: Duration,
     anchor: &ClockAnchor,
     dropped_since_report: &AtomicU64,
     total_dropped: &AtomicU64,
     sessions: &SessionTable,
+    diagnostics: &WriterDiagnostics,
 ) {
     let mut pending_since_flush = 0_usize;
     let mut last_flush = Instant::now();
     let mut line_buf = Vec::<u8>::with_capacity(1024);
 
     loop {
-        let msg = match rx.recv_timeout(flush_interval) {
+        let msg = match receive_message(&rx, pending_since_flush > 0, flush_interval) {
             Ok(msg) => Some(msg),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -941,8 +1003,13 @@ fn writer_loop(
             line_buf.clear();
             if serde_json::to_writer(&mut line_buf, &drop_json).is_ok() {
                 line_buf.push(b'\n');
-                let _ = writer.write_line(&line_buf);
-                pending_since_flush += 1;
+                write_record(
+                    writer,
+                    &line_buf,
+                    &mut pending_since_flush,
+                    diagnostics,
+                    total_dropped,
+                );
             }
         }
 
@@ -950,17 +1017,21 @@ fn writer_loop(
             Some(WriterMessage::Record(record)) => {
                 line_buf.clear();
                 format_record(&mut line_buf, &record, anchor, sessions);
-                let _ = writer.write_line(&line_buf);
-                pending_since_flush += 1;
+                write_record(
+                    writer,
+                    &line_buf,
+                    &mut pending_since_flush,
+                    diagnostics,
+                    total_dropped,
+                );
             }
             Some(WriterMessage::Flush(ack)) => {
-                let _ = writer.flush();
-                pending_since_flush = 0;
+                flush_writer(writer, &mut pending_since_flush, diagnostics, total_dropped);
                 last_flush = Instant::now();
                 let _ = ack.send(());
             }
             Some(WriterMessage::Shutdown(ack)) => {
-                let _ = writer.flush();
+                flush_writer(writer, &mut pending_since_flush, diagnostics, total_dropped);
                 let _ = ack.send(());
                 break;
             }
@@ -970,13 +1041,52 @@ fn writer_loop(
         if pending_since_flush >= FLUSH_EVERY_RECORDS
             || (pending_since_flush > 0 && last_flush.elapsed() >= flush_interval)
         {
-            let _ = writer.flush();
-            pending_since_flush = 0;
+            flush_writer(writer, &mut pending_since_flush, diagnostics, total_dropped);
             last_flush = Instant::now();
         }
     }
 
-    let _ = writer.flush();
+    flush_writer(writer, &mut pending_since_flush, diagnostics, total_dropped);
+}
+
+fn receive_message(
+    rx: &mpsc::Receiver<WriterMessage>,
+    pending: bool,
+    interval: Duration,
+) -> Result<WriterMessage, mpsc::RecvTimeoutError> {
+    if pending {
+        rx.recv_timeout(interval)
+    } else {
+        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+    }
+}
+
+fn write_record<W: Write>(
+    writer: &mut W,
+    line: &[u8],
+    pending: &mut usize,
+    diagnostics: &WriterDiagnostics,
+    total_dropped: &AtomicU64,
+) {
+    match writer.write_all(line) {
+        Ok(()) => *pending += 1,
+        Err(error) => {
+            diagnostics.failed(error, *pending + 1, total_dropped);
+            *pending = 0;
+        }
+    }
+}
+
+fn flush_writer<W: Write>(
+    writer: &mut W,
+    pending: &mut usize,
+    diagnostics: &WriterDiagnostics,
+    total_dropped: &AtomicU64,
+) {
+    if let Err(error) = writer.flush() {
+        diagnostics.failed(error, *pending, total_dropped);
+    }
+    *pending = 0;
 }
 
 fn format_record(
@@ -1135,6 +1245,8 @@ struct RotatingJsonlWriter {
     max_total_bytes: u64,
     writer: BufWriter<File>,
     current_bytes: u64,
+    directory_bytes: u64,
+    failed: bool,
     segment_index: u64,
     header_template: serde_json::Value,
     anchor: Arc<ClockAnchor>,
@@ -1184,11 +1296,15 @@ impl RotatingJsonlWriter {
             max_total_bytes: config.max_total_bytes,
             writer: BufWriter::with_capacity(WRITER_BUF_BYTES, file),
             current_bytes: 0,
+            directory_bytes: 0,
+            failed: false,
             segment_index: 0,
             header_template,
             anchor: Arc::clone(anchor),
         };
+        this.enforce_total_budget(0)?;
         this.write_header()?;
+        this.flush()?;
         Ok(this)
     }
 
@@ -1205,24 +1321,53 @@ impl RotatingJsonlWriter {
         }
         let mut line = serde_json::to_vec(&header).unwrap_or_default();
         line.push(b'\n');
+        self.reserve_bytes(line.len() as u64)?;
         self.writer.write_all(&line)?;
         self.current_bytes += line.len() as u64;
+        self.directory_bytes += line.len() as u64;
         Ok(())
     }
 
     fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        if self.failed {
+            return Err(std::io::Error::other(
+                "flight recorder writer stopped after a disk error",
+            ));
+        }
+        let result = self.append_line(line);
+        if result.is_err() {
+            // Do not append again after a partial write or a failed rotation.
+            self.failed = true;
+        }
+        result
+    }
+
+    fn append_line(&mut self, line: &[u8]) -> std::io::Result<()> {
         if self.current_bytes > 0
             && self.current_bytes.saturating_add(line.len() as u64) > self.segment_bytes
         {
             self.rotate()?;
         }
+        self.reserve_bytes(line.len() as u64)?;
         self.writer.write_all(line)?;
         self.current_bytes += line.len() as u64;
+        self.directory_bytes += line.len() as u64;
+        Ok(())
+    }
+
+    fn reserve_bytes(&mut self, additional: u64) -> std::io::Result<()> {
+        if self.directory_bytes.saturating_add(additional) > self.max_total_bytes {
+            self.enforce_total_budget(additional)?;
+        }
         Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+        let result = self.writer.flush();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 
     fn rotated_path(&self, generation: usize) -> PathBuf {
@@ -1235,53 +1380,98 @@ impl RotatingJsonlWriter {
     }
 
     fn rotate(&mut self) -> std::io::Result<()> {
-        self.writer.flush()?;
+        self.flush()?;
         let keep_rotated = self.max_segments.saturating_sub(1);
         if keep_rotated == 0 {
             let file = truncate_private_file(&self.path)?;
             self.writer = BufWriter::with_capacity(WRITER_BUF_BYTES, file);
             self.current_bytes = 0;
             self.segment_index += 1;
+            self.enforce_total_budget(0)?;
             self.write_header()?;
             return Ok(());
         }
 
         let oldest = self.rotated_path(keep_rotated);
         if oldest.exists() {
-            let _ = std::fs::remove_file(&oldest);
+            std::fs::remove_file(&oldest)?;
         }
         for generation in (1..keep_rotated).rev() {
             let from = self.rotated_path(generation);
             let to = self.rotated_path(generation + 1);
             if from.exists() {
-                let _ = std::fs::rename(&from, &to);
+                std::fs::rename(&from, &to)?;
             }
         }
         if self.path.exists() {
-            let _ = std::fs::rename(&self.path, self.rotated_path(1));
+            std::fs::rename(&self.path, self.rotated_path(1))?;
         }
         let file = open_private_file(&self.path)?;
         self.writer = BufWriter::with_capacity(WRITER_BUF_BYTES, file);
         self.current_bytes = 0;
         self.segment_index += 1;
+        self.enforce_total_budget(0)?;
         self.write_header()?;
-        self.enforce_total_budget();
         Ok(())
     }
 
-    fn enforce_total_budget(&self) {
+    fn enforce_total_budget(&mut self, additional: u64) -> std::io::Result<()> {
         let mut total = self.current_bytes;
-        for generation in 1..self.max_segments {
-            let candidate = self.rotated_path(generation);
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if total.saturating_add(meta.len()) > self.max_total_bytes {
-                    let _ = std::fs::remove_file(&candidate);
-                } else {
-                    total = total.saturating_add(meta.len());
-                }
+        let mut candidates = Vec::new();
+        for entry in std::fs::read_dir(self.path.parent().unwrap())? {
+            let entry = entry?;
+            if entry.path() == self.path || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            total = total.saturating_add(meta.len());
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_recorder_file(&name) {
+                candidates.push((meta.modified()?, entry.path(), meta.len()));
             }
         }
+        candidates.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        for (_, path, bytes) in candidates {
+            if total.saturating_add(additional) <= self.max_total_bytes {
+                break;
+            }
+            std::fs::remove_file(path)?;
+            total = total.saturating_sub(bytes);
+        }
+        self.directory_bytes = total;
+        if total.saturating_add(additional) > self.max_total_bytes {
+            return Err(std::io::Error::other(
+                "flight recorder disk budget exhausted",
+            ));
+        }
+        Ok(())
     }
+}
+
+impl Write for RotatingJsonlWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_line(buf).map(|()| buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        RotatingJsonlWriter::flush(self)
+    }
+}
+
+fn is_recorder_file(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("flight-host-") else {
+        return false;
+    };
+    let Some((stamp, suffix)) = rest.split_once(".jsonl") else {
+        return false;
+    };
+    !stamp.is_empty()
+        && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && (suffix.is_empty()
+            || suffix.strip_prefix('.').is_some_and(|generation| {
+                !generation.is_empty() && generation.bytes().all(|b| b.is_ascii_digit())
+            }))
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -1296,7 +1486,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 fn open_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
@@ -1313,6 +1503,165 @@ fn truncate_private_file(path: &Path) -> std::io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_receive_blocks_until_a_message_arrives() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = receive_message(&rx, false, Duration::ZERO);
+            result_tx.send(result.is_ok()).unwrap();
+        });
+        let idle = result_rx.recv_timeout(Duration::from_millis(30));
+        let (ack, _) = mpsc::sync_channel(1);
+        tx.send(WriterMessage::Flush(ack)).unwrap();
+        handle.join().unwrap();
+        assert!(matches!(idle, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(result_rx.recv().unwrap());
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        assert!(matches!(
+            receive_message(&rx, true, Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
+
+    struct FaultWriter {
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl Write for FaultWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                Err(std::io::Error::other("injected write failure"))
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Err(std::io::Error::other("injected flush failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn writer_loop_accounts_for_write_and_flush_failures() {
+        for fail_write in [true, false] {
+            let mut writer = FaultWriter {
+                fail_write,
+                fail_flush: !fail_write,
+            };
+            let (tx, rx) = mpsc::sync_channel(4);
+            for seq in 1..=2 {
+                tx.send(WriterMessage::Record(Record {
+                    seq,
+                    mono_us: 0,
+                    session_slot: 0,
+                    cat: "test",
+                    event: "test.record".into(),
+                    frame_id: None,
+                    payload: EventPayload::Json(serde_json::json!({})),
+                }))
+                .unwrap();
+            }
+            let (ack, _) = mpsc::sync_channel(1);
+            tx.send(WriterMessage::Shutdown(ack)).unwrap();
+            let diagnostics = WriterDiagnostics::default();
+            let total_dropped = AtomicU64::new(0);
+            writer_loop(
+                &mut writer,
+                rx,
+                Duration::from_secs(60),
+                &ClockAnchor::now(),
+                &AtomicU64::new(0),
+                &total_dropped,
+                &SessionTable::new(),
+                &diagnostics,
+            );
+            assert_eq!(total_dropped.load(Ordering::Relaxed), 2);
+            assert!(diagnostics.errors.load(Ordering::Relaxed) > 0);
+            let last_error = diagnostics.last_error.lock().unwrap();
+            assert_eq!(
+                last_error.as_deref(),
+                Some(if fail_write {
+                    "injected write failure"
+                } else {
+                    "injected flush failure"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_recorder_does_not_enable_debug() {
+        use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt};
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_filter(LevelFilter::INFO))
+            .with(tracing_layer());
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!enabled());
+            assert!(!tracing::enabled!(tracing::Level::DEBUG));
+            assert!(tracing::enabled!(tracing::Level::INFO));
+        });
+    }
+
+    #[test]
+    fn retention_covers_prior_process_file_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path(), 16 * 1024, 4, 32);
+        let anchor = Arc::new(ClockAnchor::now());
+        let oldest = dir.path().join("flight-host-1000.jsonl.1");
+        std::fs::write(&oldest, vec![b'x'; 8100]).unwrap();
+        let newer = dir.path().join("flight-host-2000.jsonl");
+        std::fs::write(&newer, vec![b'x'; 8100]).unwrap();
+        for start in 3000..3004 {
+            let path = dir.path().join(format!("flight-host-{start}.jsonl"));
+            let mut writer = RotatingJsonlWriter::open(path, &config, &anchor).unwrap();
+            if start == 3000 {
+                assert!(!oldest.exists(), "prune the oldest file first");
+                assert!(newer.exists(), "retain newer files while space permits");
+            }
+            for _ in 0..6 {
+                writer.write_line(&[b'x'; 2000]).unwrap();
+            }
+            writer.flush().unwrap();
+            let total: u64 = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .sum();
+            assert!(
+                total <= config.max_total_bytes,
+                "directory contains {total} bytes"
+            );
+        }
+        assert!(!oldest.exists());
+        assert!(!newer.exists());
+    }
+
+    #[test]
+    fn failed_rotation_preserves_accounting_and_stops_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path(), 8192, 2, 32);
+        let anchor = Arc::new(ClockAnchor::now());
+        let path = dir.path().join("flight-host-3000.jsonl");
+        let mut writer = RotatingJsonlWriter::open(path.clone(), &config, &anchor).unwrap();
+        writer.write_line(&[b'x'; 3000]).unwrap();
+        writer.flush().unwrap();
+        let before = writer.current_bytes;
+        // A directory at a segment destination makes rotation fail on every supported OS.
+        std::fs::create_dir(writer.rotated_path(1)).unwrap();
+        for _ in 0..10 {
+            assert!(writer.write_line(&[b'x'; 3000]).is_err());
+            assert_eq!(writer.current_bytes, before);
+        }
+        assert_eq!(std::fs::metadata(path).unwrap().len(), before);
+        assert!(before <= config.max_total_bytes);
+    }
 
     fn test_config(
         dir: &Path,
