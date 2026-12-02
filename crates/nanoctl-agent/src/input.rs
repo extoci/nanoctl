@@ -190,13 +190,18 @@ mod mac_send {
 
         #[test]
         fn relative_mouse_event_uses_private_source() {
-            EVENT_SOURCE.with(|source| assert!(!source.0.is_null()));
+            let expected_id = EVENT_SOURCE.with(|source| {
+                assert!(!source.0.is_null());
+                unsafe { CGEventSourceGetSourceStateID(source.0) }
+            });
+            assert_ne!(expected_id, 0);
+            assert_ne!(expected_id, 1);
             let event = relative_event(12, -8, &HashSet::new(), &HashSet::new()).unwrap();
             let source = OwnedEventSource(unsafe { CGEventCreateSourceFromEvent(event.0) });
             assert!(!source.0.is_null());
             assert_eq!(
                 unsafe { CGEventSourceGetSourceStateID(source.0) },
-                K_CG_EVENT_SOURCE_STATE_PRIVATE
+                expected_id
             );
         }
 
