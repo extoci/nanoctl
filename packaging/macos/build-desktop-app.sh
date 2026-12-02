@@ -19,7 +19,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Nanoctl</string>
 <key>CFBundleIdentifier</key><string>dev.nanoctl.desktop</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>3.0.0-alpha.41</string>
+<key>CFBundleShortVersionString</key><string>3.0.0-alpha.42</string>
 <key>CFBundleExecutable</key><string>nanoctl-desktop</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
