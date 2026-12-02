@@ -214,13 +214,35 @@ impl MacOsEncoder {
         let sparse = constant_mb.filter(|map| self.surface_valid && sparse_constant_mb(map));
         copy_pixels_to_bgra_surface(image, format, &surface, sparse)?;
         self.surface_valid = true;
+        let pixel_buffer = wrap_iosurface(&surface)?;
+        let result = self.encode_pixel_buffer(pixel_buffer, dimensions);
+        // SAFETY: the pixel buffer was created by CVPixelBufferCreateWithIOSurface.
+        unsafe { ffi::CFRelease(pixel_buffer.cast()) };
+        result
+    }
+
+    fn encode_pixel_buffer(
+        &mut self,
+        pixel_buffer: ffi::CVPixelBufferRef,
+        dimensions: (u32, u32),
+    ) -> Result<EncodedFrame> {
+        if dimensions.0 == 0
+            || dimensions.1 == 0
+            || !dimensions.0.is_multiple_of(2)
+            || !dimensions.1.is_multiple_of(2)
+        {
+            bail!("VideoToolbox input dimensions must be non-zero and even");
+        }
+        if self.restart_session || self.dimensions != dimensions {
+            self.recreate_session(dimensions)?;
+        }
         let force_keyframe = self.keyframe.pending;
         let presentation_time = self.clock.timestamp(Instant::now());
         let encoded = match self
             .session
             .as_ref()
             .context("VideoToolbox session is unavailable")?
-            .encode(&surface, presentation_time, force_keyframe)
+            .encode_pixel_buffer(pixel_buffer, presentation_time, force_keyframe)
         {
             Ok(encoded) => encoded,
             Err(error) if force_keyframe => {
@@ -232,7 +254,7 @@ impl MacOsEncoder {
                 self.session
                     .as_ref()
                     .context("VideoToolbox session is unavailable")?
-                    .encode(&surface, presentation_time, false)
+                    .encode_pixel_buffer(pixel_buffer, presentation_time, false)
                     .map_err(|restart_error| {
                         restart_error
                             .context("VideoToolbox encode failed after keyframe session restart")
@@ -246,8 +268,8 @@ impl MacOsEncoder {
         self.restart_session |= self.keyframe.needs_restart();
         Ok(EncodedFrame {
             bytes: bytes?,
-            width: image.width(),
-            height: image.height(),
+            width: dimensions.0,
+            height: dimensions.1,
         })
     }
 }
@@ -288,6 +310,20 @@ impl FrameEncoder for MacOsEncoder {
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         self.encode_pixels(image, format, constant_mb)
+    }
+
+    fn encode_native_macos(
+        &mut self,
+        frame: &crate::media::NativeVideoFrame,
+    ) -> Result<Option<EncodedFrame>> {
+        // Direct submission does not update the reusable BGRA CPU-input surface. Force
+        // the next CPU fallback to perform a full upload instead of applying only the
+        // damage accumulated since that fallback surface was last written.
+        self.surface_valid = false;
+        Ok(Some(self.encode_pixel_buffer(
+            frame.vt_pixel_buffer(),
+            frame.dimensions(),
+        )?))
     }
 }
 
@@ -461,24 +497,23 @@ impl VtSession {
         unsafe { self.set_property(ffi::kVTCompressionPropertyKey_ProfileLevel, profile.cast()) }
     }
 
-    fn encode(
+    fn encode_pixel_buffer(
         &self,
-        surface: &IOSurface,
+        pixel_buffer: ffi::CVPixelBufferRef,
         presentation_time: (i64, i32),
         force_keyframe: bool,
     ) -> Result<VtEncoded> {
-        let pixel_buffer = wrap_iosurface(surface)?;
         let pts = ffi::CMTime::new(presentation_time.0, presentation_time.1);
         // The next captured frame may arrive after an idle gap or a pacing change.
         // Its duration is unknown at submission time.
         let duration = ffi::CMTime::INVALID;
         let options = force_keyframe.then(keyframe_options).flatten();
         if force_keyframe && options.is_none() {
-            unsafe { ffi::CFRelease(pixel_buffer.cast()) };
             bail!("cannot allocate VideoToolbox keyframe options");
         }
         // SAFETY: the session, pixel buffer and optional frame-options dictionary are valid
-        // for this call; the dictionary stays alive until encoding completion below.
+        // for this call; the dictionary stays alive until encoding completion below. The
+        // caller keeps the pixel buffer alive until this synchronous encode returns.
         let status = unsafe {
             ffi::VTCompressionSessionEncodeFrame(
                 self.session,
@@ -490,8 +525,6 @@ impl VtSession {
                 ptr::null_mut(),
             )
         };
-        // SAFETY: the pixel buffer was created by CVPixelBufferCreateWithIOSurface.
-        unsafe { ffi::CFRelease(pixel_buffer.cast()) };
         if status != 0 {
             if let Some(options) = options {
                 // SAFETY: created in keyframe_options and still owned here.
@@ -1321,6 +1354,200 @@ mod tests {
             sparse.as_secs_f64() * 1e3 / iterations as f64,
             full.as_secs_f64() / sparse.as_secs_f64()
         );
+    }
+
+    fn process_cpu_ns() -> u64 {
+        // SAFETY: `usage` is a valid writable rusage structure for this process query.
+        let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+        // SAFETY: as above.
+        let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        assert_eq!(status, 0);
+        let user =
+            usage.ru_utime.tv_sec as u64 * 1_000_000_000 + usage.ru_utime.tv_usec as u64 * 1_000;
+        let system =
+            usage.ru_stime.tv_sec as u64 * 1_000_000_000 + usage.ru_stime.tv_usec as u64 * 1_000;
+        user + system
+    }
+
+    fn create_nv12_surface(width: usize, height: usize) -> IOSurface {
+        use apple_cf::iosurface::PlaneProperties;
+        let row_bytes = (width + 15) & !15;
+        let y_size = row_bytes * height;
+        let uv_size = row_bytes * height.div_ceil(2);
+        let planes = [
+            PlaneProperties {
+                width,
+                height,
+                bytes_per_row: row_bytes,
+                bytes_per_element: 1,
+                offset: 0,
+                size: y_size,
+            },
+            PlaneProperties {
+                width: width / 2,
+                height: height.div_ceil(2),
+                bytes_per_row: row_bytes,
+                bytes_per_element: 2,
+                offset: y_size,
+                size: uv_size,
+            },
+        ];
+        IOSurface::create_with_properties(
+            width,
+            height,
+            u32::from_be_bytes(*b"420v"),
+            1,
+            row_bytes,
+            y_size + uv_size,
+            Some(&planes),
+        )
+        .expect("cannot allocate NV12 IOSurface")
+    }
+
+    fn fill_nv12_surface(surface: &IOSurface, width: usize, height: usize, data: &[u8]) {
+        let y_size = width * height;
+        let uv_size = width * height.div_ceil(2);
+        assert_eq!(data.len(), y_size + uv_size);
+        let mut guard = surface.lock_read_write().unwrap();
+        for (plane, plane_height, source) in [
+            (0, height, &data[..y_size]),
+            (1, height.div_ceil(2), &data[y_size..]),
+        ] {
+            let destination = guard.base_address_of_plane_mut(plane).unwrap();
+            let destination_stride = surface.bytes_per_row_of_plane(plane);
+            for row in 0..plane_height {
+                let source = &source[row * width..(row + 1) * width];
+                // SAFETY: the plane base and stride come from this locked surface; each
+                // row copies exactly the tightly packed source row into that plane row.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.as_ptr(),
+                        destination.add(row * destination_stride),
+                        width,
+                    );
+                }
+            }
+        }
+    }
+
+    fn native_from_nv12_surface(surface: &IOSurface) -> crate::media::NativeVideoFrame {
+        let pixel_buffer = wrap_iosurface(surface).unwrap();
+        // SAFETY: wrap_iosurface returns a retained CVPixelBuffer object. from_raw takes
+        // ownership of that retain so the benchmark does not leak one object per frame.
+        let pixels = unsafe {
+            objc2_core_foundation::CFRetained::from_raw(
+                std::ptr::NonNull::new(pixel_buffer.cast::<objc2_core_video::CVPixelBuffer>())
+                    .unwrap(),
+            )
+        };
+        crate::media::NativeVideoFrame::new(pixels).expect("NV12 IOSurface pixel buffer")
+    }
+
+    /// Compares the old CPU BGRA submission path with direct NV12 IOSurface submission
+    /// using identical real-video frames. Generate inputs with ffmpeg as tightly packed
+    /// `.bgra` and `.nv12` files, then run with NANOCTL_ZERO_COPY_BENCH_PREFIX.
+    #[test]
+    #[ignore = "real-video zero-copy benchmark; requires generated raw inputs"]
+    fn benchmark_zero_copy_nv12_submission() {
+        use std::io::Read;
+        let Some(prefix) = std::env::var_os("NANOCTL_ZERO_COPY_BENCH_PREFIX") else {
+            eprintln!("NANOCTL_ZERO_COPY_BENCH_PREFIX is not set");
+            return;
+        };
+        let prefix = std::path::PathBuf::from(prefix);
+        let width = std::env::var("NANOCTL_ZERO_COPY_BENCH_WIDTH")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1920);
+        let height = std::env::var("NANOCTL_ZERO_COPY_BENCH_HEIGHT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1080);
+        let frame_count = std::env::var("NANOCTL_ZERO_COPY_BENCH_FRAMES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(60);
+        let input_fps = std::env::var("NANOCTL_ZERO_COPY_BENCH_FPS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(60.0);
+        let frame_interval = std::time::Duration::from_secs_f64(1.0 / input_fps);
+        let mut reports = Vec::new();
+        for mode in ["cpu-bgra", "native-nv12"] {
+            let mut next_due = Instant::now();
+            let path = prefix.with_extension(if mode == "cpu-bgra" { "bgra" } else { "nv12" });
+            let frame_len = if mode == "cpu-bgra" {
+                width * height * 4
+            } else {
+                width * height * 3 / 2
+            };
+            let mut input = std::fs::File::open(&path).unwrap();
+            let mut encoder = MacOsEncoder::with_codec(
+                VideoCodec::H264,
+                true,
+                100_000,
+                60,
+                LatencyMode::Responsiveness,
+                (width as u32, height as u32),
+            )
+            .unwrap();
+            let nv12_surface = create_nv12_surface(width, height);
+            let mut wall_ns = 0_u64;
+            let mut cpu_ns = 0_u64;
+            let mut encoded_bytes = 0_u64;
+            for _ in 0..frame_count {
+                let mut data = vec![0_u8; frame_len];
+                input.read_exact(&mut data).unwrap();
+                // VideoToolbox rate control consumes the presentation clock. Pace
+                // submissions like capture instead of letting the faster path compress
+                // an unrealistically small bitrate window.
+                if let Some(remaining) = next_due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(remaining);
+                }
+                next_due += frame_interval;
+                let (wall_elapsed, cpu_elapsed, encoded) = if mode == "cpu-bgra" {
+                    let image = crate::display::ImageBuffer::from_raw(
+                        width as u32,
+                        height as u32,
+                        data.as_slice(),
+                    )
+                    .unwrap();
+                    let wall_started = Instant::now();
+                    let cpu_started = process_cpu_ns();
+                    let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
+                    (
+                        wall_started.elapsed(),
+                        process_cpu_ns() - cpu_started,
+                        encoded,
+                    )
+                } else {
+                    fill_nv12_surface(&nv12_surface, width, height, &data);
+                    let native = native_from_nv12_surface(&nv12_surface);
+                    let wall_started = Instant::now();
+                    let cpu_started = process_cpu_ns();
+                    let encoded = encoder.encode_native_macos(&native).unwrap().unwrap();
+                    (
+                        wall_started.elapsed(),
+                        process_cpu_ns() - cpu_started,
+                        encoded,
+                    )
+                };
+                cpu_ns += cpu_elapsed;
+                wall_ns += wall_elapsed.as_nanos() as u64;
+                encoded_bytes += encoded.bytes.len() as u64;
+            }
+            reports.push(serde_json::json!({
+                "mode": mode,
+                "width": width,
+                "height": height,
+                "frames": frame_count,
+                "input_fps": input_fps,
+                "wall_ms_per_frame": wall_ns as f64 / frame_count as f64 / 1e6,
+                "cpu_ms_per_frame": cpu_ns as f64 / frame_count as f64 / 1e6,
+                "encoded_bytes": encoded_bytes,
+            }));
+        }
+        println!("{}", serde_json::to_string_pretty(&reports).unwrap());
     }
 
     /// Generates production-encoder benchmark streams when NANOCTL_VT_BENCH_DIR is set.

@@ -66,6 +66,140 @@ const VIDEO_FLAG_FRAGMENTED: u8 = 2;
 const VIDEO_FLAG_TIMESTAMP: u8 = 4;
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVPixelBufferGetIOSurface(buffer: *const std::ffi::c_void) -> *const std::ffi::c_void;
+}
+
+/// A retained ScreenCaptureKit pixel buffer that can be submitted to VideoToolbox
+/// without copying its pixels through CPU memory.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) struct NativeVideoFrame {
+    pixels: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    width: u32,
+    height: u32,
+}
+
+// VideoToolbox and CoreVideo pixel buffers are safe to share for read-only encoding;
+// the retained object keeps the IOSurface allocation alive on every pipeline thread.
+#[cfg(target_os = "macos")]
+unsafe impl Send for NativeVideoFrame {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for NativeVideoFrame {}
+
+#[cfg(target_os = "macos")]
+impl NativeVideoFrame {
+    pub(crate) fn new(
+        pixels: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    ) -> Option<Self> {
+        use objc2_core_video::{
+            CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        };
+
+        if CVPixelBufferGetPixelFormatType(&pixels)
+            != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        {
+            return None;
+        }
+        // ScreenCaptureKit writes into an output IOSurface. Require that backing store here
+        // so an unexpected CPU-backed buffer never silently reintroduces the copy path.
+        if unsafe {
+            CVPixelBufferGetIOSurface(std::ptr::from_ref(&*pixels).cast::<std::ffi::c_void>())
+        }
+        .is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            width: CVPixelBufferGetWidth(&pixels).try_into().ok()?,
+            height: CVPixelBufferGetHeight(&pixels).try_into().ok()?,
+            pixels,
+        })
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn vt_pixel_buffer(&self) -> videotoolbox::ffi::CVPixelBufferRef {
+        std::ptr::from_ref(&*self.pixels).cast_mut() as videotoolbox::ffi::CVPixelBufferRef
+    }
+
+    /// CPU fallback for scaling, quality probing, or a non-VideoToolbox encoder. The
+    /// production unscaled hardware path must not call this: it is intentionally a copy.
+    pub(crate) fn to_bgra_frame(&self) -> Result<Frame> {
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+            CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+            CVPixelBufferUnlockBaseAddress,
+        };
+
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut raw = vec![0_u8; width * height * 4];
+        let access = CVPixelBufferLockFlags::ReadOnly;
+        if unsafe { CVPixelBufferLockBaseAddress(&self.pixels, access) } != 0 {
+            bail!("cannot lock captured NV12 pixel buffer");
+        }
+        let result = (|| {
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 0);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 1);
+            let y_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 0);
+            let uv_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 1);
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 0);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 1);
+            if y_base.is_null()
+                || uv_base.is_null()
+                || y_stride < width
+                || uv_stride < width
+                || y_height < height
+                || uv_height < height.div_ceil(2)
+            {
+                bail!("captured NV12 planes are incomplete");
+            }
+            let y_plane =
+                unsafe { std::slice::from_raw_parts(y_base.cast::<u8>(), y_stride * y_height) };
+            let uv_plane =
+                unsafe { std::slice::from_raw_parts(uv_base.cast::<u8>(), uv_stride * uv_height) };
+            let image = yuv::YuvBiPlanarImage {
+                y_plane,
+                y_stride: y_stride as u32,
+                uv_plane,
+                uv_stride: uv_stride as u32,
+                width: self.width,
+                height: self.height,
+            };
+            yuv::yuv_nv12_to_bgra(
+                &image,
+                &mut raw,
+                (width * 4) as u32,
+                yuv::YuvRange::Limited,
+                yuv::YuvStandardMatrix::Bt709,
+                yuv::YuvConversionMode::Balanced,
+            )
+            .map_err(|error| anyhow!("captured NV12 to BGRA conversion failed: {error}"))?;
+            Ok(())
+        })();
+        unsafe { CVPixelBufferUnlockBaseAddress(&self.pixels, access) };
+        result?;
+        Ok(Frame::new(self.width, self.height, raw))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct NativeVideoFrame;
+
+#[cfg(not(target_os = "macos"))]
+impl NativeVideoFrame {
+    fn to_bgra_frame(&self) -> Result<Frame> {
+        bail!("native capture frames are unavailable on this platform")
+    }
+}
+
 #[cfg(test)]
 fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     let chunk = crate::udp_transport::UDP_VIDEO_CHUNK;
@@ -191,6 +325,10 @@ pub struct PipelineStats {
     pub sample_writes: AtomicU64,
     pub encode_attempts: AtomicU64,
     pub empty_encodes: AtomicU64,
+    /// Frames submitted to VideoToolbox as their original capture IOSurface.
+    pub native_zero_copy_encodes: AtomicU64,
+    /// Native captures materialized to CPU pixels for scaling, probing, or software encode.
+    pub native_cpu_fallbacks: AtomicU64,
     pub pacer_skips: AtomicU64,
     pub backpressure_skips: AtomicU64,
     pub udp_backpressure_events: AtomicU64,
@@ -696,6 +834,13 @@ struct LatestFrame {
 #[derive(Clone)]
 struct CapturedFrame {
     frame: Frame,
+    /// Zero-copy native pixel buffer when the platform capture backend can provide one.
+    /// CPU-backed captures leave this empty; native captures keep dimensions in `frame`
+    /// but leave `frame.raw` empty unless a CPU fallback materializes the pixels.
+    native: Option<NativeVideoFrame>,
+    /// Unscaled display content dimensions when the capture backend scaled this
+    /// frame in hardware. `None` means `frame` dimensions are the content dimensions.
+    content_dimensions: Option<(u32, u32)>,
     format: PixelFormat,
     captured_at: Instant,
     /// `Some(true)`/`Some(false)` when the capture backend itself knows whether
@@ -727,6 +872,11 @@ impl Drop for CapturedFrame {
 }
 
 impl CapturedFrame {
+    fn content_dimensions(&self) -> (u32, u32) {
+        self.content_dimensions
+            .unwrap_or((self.frame.width, self.frame.height))
+    }
+
     fn differs_from(&self, previous: &Self) -> bool {
         if self.frame.width != previous.frame.width
             || self.frame.height != previous.frame.height
@@ -736,6 +886,11 @@ impl CapturedFrame {
         }
         if let Some(changed) = self.backend_changed {
             return changed;
+        }
+        if self.native.is_some() || previous.native.is_some() {
+            // Native pixel buffers are opaque to the CPU differ. Without a backend
+            // damage answer, conservatively encode rather than dropping real motion.
+            return true;
         }
         frame_changed(&previous.frame.raw, &self.frame.raw)
     }
@@ -757,6 +912,7 @@ impl LatestFrame {
             .unwrap_or_default()
     }
 
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     fn replace_hint(
         &self,
         frame: Frame,
@@ -764,6 +920,66 @@ impl LatestFrame {
         backend_changed: Option<bool>,
         emit_gen: u64,
         dirty_rects: Option<Vec<DirtyRect>>,
+    ) -> bool {
+        self.replace_impl(frame, format, backend_changed, emit_gen, dirty_rects, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn replace_native(
+        &self,
+        frame: Frame,
+        native: NativeVideoFrame,
+        backend_changed: Option<bool>,
+        dirty_rects: Option<Vec<DirtyRect>>,
+        content_dimensions: Option<(u32, u32)>,
+        captured_at: Instant,
+    ) -> bool {
+        self.replace_impl_at(
+            frame,
+            PixelFormat::Bgra,
+            backend_changed,
+            0,
+            dirty_rects,
+            Some(native),
+            content_dimensions,
+            captured_at,
+        )
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    #[allow(clippy::too_many_arguments)]
+    fn replace_impl(
+        &self,
+        frame: Frame,
+        format: PixelFormat,
+        backend_changed: Option<bool>,
+        emit_gen: u64,
+        dirty_rects: Option<Vec<DirtyRect>>,
+        native: Option<NativeVideoFrame>,
+    ) -> bool {
+        self.replace_impl_at(
+            frame,
+            format,
+            backend_changed,
+            emit_gen,
+            dirty_rects,
+            native,
+            None,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_impl_at(
+        &self,
+        frame: Frame,
+        format: PixelFormat,
+        backend_changed: Option<bool>,
+        emit_gen: u64,
+        dirty_rects: Option<Vec<DirtyRect>>,
+        native: Option<NativeVideoFrame>,
+        content_dimensions: Option<(u32, u32)>,
+        captured_at: Instant,
     ) -> bool {
         let Ok(mut slot) = self.slot.lock() else {
             return false;
@@ -783,8 +999,10 @@ impl LatestFrame {
         });
         let captured = Arc::new(CapturedFrame {
             frame,
+            native,
+            content_dimensions,
             format,
-            captured_at: Instant::now(),
+            captured_at,
             backend_changed,
             emit_gen,
             dirty_rects,
@@ -900,6 +1118,12 @@ impl CaptureRecorder {
             Self::ScreenCaptureKit(recorder) => drop(recorder),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn set_screen_output_dimensions(&mut self, width: u32, height: u32) -> Result<bool> {
+        let Self::ScreenCaptureKit(recorder) = self;
+        recorder.set_output_dimensions(width, height)
+    }
 }
 
 pub(crate) use crate::pixel_format::PixelFormat;
@@ -947,6 +1171,12 @@ pub(crate) trait FrameEncoder {
         _constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         self.encode_format(image, format)
+    }
+    /// Attempts a platform-native zero-copy encode. `Ok(None)` means this backend
+    /// only accepts CPU pixels and the caller should materialize its fallback frame.
+    #[cfg(target_os = "macos")]
+    fn encode_native_macos(&mut self, _frame: &NativeVideoFrame) -> Result<Option<EncodedFrame>> {
+        Ok(None)
     }
     /// (tier, switches) for encoders with content-driven parameter negotiation.
     fn adapt_state(&self) -> Option<(u8, u32)> {
@@ -1525,7 +1755,8 @@ impl CaptureEncoder {
             .id()
             .context("cannot read primary display identifier")?
             .to_string();
-        let (recorder, latest_frame, forwarder) = start_capture(&monitor, stats)?;
+        let (recorder, latest_frame, forwarder) =
+            start_capture(&monitor, stats, Some((max_width, max_height)))?;
         Ok(Self {
             recorder,
             forwarder,
@@ -1593,7 +1824,7 @@ impl CaptureEncoder {
         // cannot be opened, the caller keeps the current stream instead of losing video merely
         // because a display-selection request was invalid or temporarily unavailable.
         let (recorder, latest_frame, forwarder) =
-            start_capture(&monitor, self.latest_frame.stats.clone())?;
+            start_capture(&monitor, self.latest_frame.stats.clone(), None)?;
         self.latest_frame.stopped.store(true, Ordering::Release);
         if let Some(old_recorder) = self.recorder.take() {
             old_recorder.stop();
@@ -1692,10 +1923,80 @@ impl CaptureEncoder {
                 .as_nanos() as u64,
             Ordering::Relaxed,
         );
-        let source = rgba_view(frame)?;
-        let (source_width, source_height) = source.dimensions();
+        let source_width = frame.width;
+        let source_height = frame.height;
+        let (content_width, content_height) = captured.content_dimensions();
         let (target_width, target_height) =
-            fit_dimensions(source_width, source_height, max_width, max_height);
+            fit_dimensions(content_width, content_height, max_width, max_height);
+
+        #[cfg(target_os = "macos")]
+        if captured.native.is_some()
+            && let Some(recorder) = self.recorder.as_mut()
+            && let Err(error) = recorder.set_screen_output_dimensions(target_width, target_height)
+        {
+            tracing::debug!(%error, "ScreenCaptureKit resize update failed; using CPU fallback");
+        }
+
+        #[cfg(target_os = "macos")]
+        if target_width == source_width
+            && target_height == source_height
+            && let Some(native) = captured.native.as_ref()
+        {
+            let encode_started = Instant::now();
+            if let Some(encoded) = self.encoder.encode_native_macos(native)? {
+                let encoded_at = Instant::now();
+                if let Some(probe) = self.psnr.as_mut() {
+                    let source_frame = native.to_bgra_frame()?;
+                    let source = rgba_view(&source_frame)?;
+                    probe.observe(&source, PixelFormat::Bgra, &encoded.bytes);
+                }
+                self.latest_frame.stats.preprocess_ns.fetch_add(
+                    encode_started.duration_since(preprocess_started).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                self.latest_frame
+                    .stats
+                    .encode_attempts
+                    .fetch_add(1, Ordering::Relaxed);
+                self.latest_frame.stats.backend_ns.fetch_add(
+                    encoded_at.duration_since(encode_started).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                self.latest_frame
+                    .stats
+                    .native_zero_copy_encodes
+                    .fetch_add(1, Ordering::Relaxed);
+                if encoded.bytes.is_empty() {
+                    self.latest_frame
+                        .stats
+                        .empty_encodes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok((
+                    encoded,
+                    TimingSample {
+                        capture_to_encode: encoded_at.saturating_duration_since(*captured_at),
+                        encode: encoded_at.saturating_duration_since(encode_started),
+                        queue: preprocess_started.saturating_duration_since(*captured_at),
+                    },
+                ));
+            }
+        }
+
+        let cpu_fallback;
+        let frame = if frame.raw.is_empty()
+            && let Some(native) = captured.native.as_ref()
+        {
+            self.latest_frame
+                .stats
+                .native_cpu_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            cpu_fallback = native.to_bgra_frame()?;
+            &cpu_fallback
+        } else {
+            frame
+        };
+        let source = rgba_view(frame)?;
         let image = if target_width == source_width && target_height == source_height {
             source
         } else {
@@ -1744,10 +2045,17 @@ impl CaptureEncoder {
             .encode_attempts
             .fetch_add(1, Ordering::Relaxed);
         let color_before = self.encoder.color_convert_ns();
+        let capture_was_scaled = captured.content_dimensions() != (source_width, source_height);
         let constant_mb = (target_width == source_width && target_height == source_height)
             .then(|| {
                 constant_mb_map(
-                    dirty_rects,
+                    // Keep sparse CPU uploads in one coordinate space. Capture-side
+                    // scaling uses a conservative full upload instead.
+                    if capture_was_scaled {
+                        None
+                    } else {
+                        dirty_rects
+                    },
                     source_width,
                     source_height,
                     target_width,
@@ -2075,6 +2383,47 @@ impl EncoderBackend {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn encode_native_macos(&mut self, native: &NativeVideoFrame) -> Result<Option<EncodedFrame>> {
+        let dimensions = native.dimensions();
+        if self.dimensions != dimensions
+            && let Some(active) = &mut self.active
+        {
+            active.needs_initial_idr = true;
+        }
+        self.dimensions = dimensions;
+        loop {
+            let active = self.active.as_mut().context("no active video encoder")?;
+            let encoded = active
+                .encoder
+                .encode_native_macos(native)
+                .and_then(|frame| {
+                    if let Some(frame) = frame {
+                        if active.needs_initial_idr {
+                            crate::codec::validate_initial_access_unit(
+                                self.settings.codec,
+                                &frame.bytes,
+                            )?;
+                            active.needs_initial_idr = false;
+                        }
+                        Ok(Some(frame))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            match encoded {
+                Ok(frame) => return Ok(frame),
+                Err(error) => {
+                    let Some(hardware) = active.hardware else {
+                        return Err(error);
+                    };
+                    tracing::warn!(backend = hardware.name, %error, "hardware zero-copy encode failed; switching encoder backend");
+                    self.activate_next(Some(error.context(hardware.name)))?;
+                }
+            }
+        }
+    }
+
     fn selected_hardware(&self) -> Option<&'static HardwareBackend> {
         self.active.as_ref().and_then(|active| active.hardware)
     }
@@ -2371,7 +2720,12 @@ type StartedCapture = (
     Option<std::thread::JoinHandle<()>>,
 );
 
-fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<StartedCapture> {
+fn start_capture(
+    monitor: &Monitor,
+    stats: Arc<PipelineStats>,
+    max_dimensions: Option<(u32, u32)>,
+) -> Result<StartedCapture> {
+    let _ = max_dimensions;
     #[cfg(target_os = "windows")]
     {
         if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
@@ -2403,8 +2757,9 @@ fn start_capture(monitor: &Monitor, stats: Arc<PipelineStats>) -> Result<Started
             stats,
             ..Default::default()
         });
-        let recorder = macos_capture::ScreenRecorder::start(monitor.id()?, &latest_frame)
-            .context("ScreenCaptureKit display capture failed")?;
+        let recorder =
+            macos_capture::ScreenRecorder::start(monitor.id()?, &latest_frame, max_dimensions)
+                .context("ScreenCaptureKit display capture failed")?;
         tracing::debug!("using ScreenCaptureKit for display capture");
         Ok((
             Some(CaptureRecorder::ScreenCaptureKit(recorder)),
@@ -3269,6 +3624,10 @@ pub struct MediaSmokeReport {
     pub capture_copy_mean_milliseconds: f64,
     /// Mean RGBA→I420 conversion time per encoded frame (inside encode time).
     pub color_convert_mean_milliseconds: f64,
+    /// Frames submitted to the encoder without CPU pixel copies.
+    pub native_zero_copy_encodes: u64,
+    /// Native frames that required CPU materialization before encode.
+    pub native_cpu_fallbacks: u64,
     /// Final adaptive-negotiation tier and cumulative tier switches (x264 only).
     pub x264_adapt_tier: Option<u8>,
     pub x264_adapt_switches: u32,
@@ -3522,6 +3881,16 @@ pub fn run_smoke(
         } else {
             0.0
         },
+        native_zero_copy_encodes: encoder
+            .latest_frame
+            .stats
+            .native_zero_copy_encodes
+            .load(Ordering::Relaxed),
+        native_cpu_fallbacks: encoder
+            .latest_frame
+            .stats
+            .native_cpu_fallbacks
+            .load(Ordering::Relaxed),
         x264_adapt_tier: adapt_state.map(|(tier, _)| tier),
         x264_adapt_switches: adapt_state.map_or(0, |(_, switches)| switches),
     })
@@ -4079,15 +4448,16 @@ fn spawn_video_inner(
                         scale.limits(quality.max_width, quality.max_height);
                     let max_width = scale_width.min(viewer_dimensions.0);
                     let max_height = scale_height.min(viewer_dimensions.1);
+                    let (content_width, content_height) = captured.content_dimensions();
                     let (viewer_fit_width, viewer_fit_height) = fit_dimensions(
-                        captured.frame.width,
-                        captured.frame.height,
+                        content_width,
+                        content_height,
                         viewer_dimensions.0,
                         viewer_dimensions.1,
                     );
                     let viewport_scale = (f64::from(viewer_fit_width)
                         * f64::from(viewer_fit_height)
-                        / (f64::from(captured.frame.width) * f64::from(captured.frame.height)))
+                        / (f64::from(content_width) * f64::from(content_height)))
                     .min(1.0);
                     if (viewport_scale - viewport_bitrate_scale).abs() >= 0.005 {
                         viewport_bitrate_scale = viewport_scale;
@@ -4629,6 +4999,8 @@ mod tests {
         let now = Instant::now();
         let previous = super::CapturedFrame {
             frame: Frame::new(2, 2, vec![0; 16]),
+            native: None,
+            content_dimensions: None,
             format: PixelFormat::Rgba,
             captured_at: now,
             backend_changed: None,
@@ -4852,6 +5224,8 @@ mod tests {
         };
         let mut captured = super::CapturedFrame {
             frame: Frame::new(64, 64, vec![128; 64 * 64 * 4]),
+            native: None,
+            content_dimensions: None,
             format: PixelFormat::Rgba,
             captured_at: Instant::now() - Duration::from_secs(10),
             backend_changed: None,
@@ -4877,6 +5251,63 @@ mod tests {
         );
         captured.frame.raw.clear();
         assert!(encoder.encode_captured_frame(&captured, 64, 64).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_until_zero_copy(
+        encoder: &mut super::CaptureEncoder,
+        stats: &std::sync::Arc<super::PipelineStats>,
+        max_width: u32,
+        max_height: u32,
+    ) -> super::EncodedFrame {
+        let before = stats
+            .native_zero_copy_encodes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let (frame, _, fresh) = encoder
+                .next_access_unit_with_timings(max_width, max_height)
+                .unwrap();
+            let zero_copies = stats
+                .native_zero_copy_encodes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if fresh && zero_copies > before {
+                return frame;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("ScreenCaptureKit did not resume zero-copy encode after resizing");
+    }
+
+    /// Exercises both downscale and upscale reconfiguration of the real capture stream.
+    /// Ignored by default because it requires screen-capture permission and visible motion.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "integration benchmark/validation for the real display capture"]
+    fn macos_capture_dynamic_resize_resumes_zero_copy() {
+        let stats = std::sync::Arc::new(super::PipelineStats::default());
+        let mut encoder = super::CaptureEncoder::primary(
+            100_000,
+            60,
+            800,
+            600,
+            LatencyMode::Responsiveness,
+            EncoderPreference::Hardware,
+            VideoCodec::H264,
+            true,
+            false,
+            stats.clone(),
+        )
+        .unwrap();
+        let small = encode_until_zero_copy(&mut encoder, &stats, 800, 600);
+        assert!(small.width <= 800 && small.height <= 600);
+        let large = encode_until_zero_copy(&mut encoder, &stats, 7680, 4320);
+        assert!(large.width > small.width || large.height > small.height);
+        let resized_small = encode_until_zero_copy(&mut encoder, &stats, 800, 600);
+        assert_eq!(
+            (resized_small.width, resized_small.height),
+            (small.width, small.height)
+        );
     }
 
     #[test]
