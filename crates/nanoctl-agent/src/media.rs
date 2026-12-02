@@ -1241,6 +1241,11 @@ pub(crate) trait FrameEncoder {
     fn adapt_state(&self) -> Option<(u8, u32)> {
         None
     }
+    /// Number of input/output frames currently buffered inside the encoder.
+    fn buffered_frames(&self) -> usize {
+        0
+    }
+
     fn software_backend(&self) -> (&'static str, &'static str) {
         ("OpenH264", "software-openh264")
     }
@@ -2422,6 +2427,10 @@ impl CaptureEncoder {
 
         #[cfg(target_os = "windows")]
         if self.psnr.is_none()
+            && !self
+                .latest_frame
+                .gpu_capture_disabled
+                .load(Ordering::Acquire)
             && let Some(gpu) = captured.gpu.as_deref()
         {
             let encode_started = Instant::now();
@@ -2905,7 +2914,7 @@ impl EncoderBackend {
                 .encoder
                 .encode_format_with_constant_mb(image, format, constant_mb)
                 .and_then(|frame| {
-                    if active.needs_initial_idr {
+                    if active.needs_initial_idr && !frame.bytes.is_empty() {
                         crate::codec::validate_initial_access_unit(
                             self.settings.codec,
                             &frame.bytes,
@@ -2979,53 +2988,57 @@ impl EncoderBackend {
         target_width: u32,
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
-        loop {
-            let active = self.active.as_mut().context("no active video encoder")?;
-            let encoded = active
-                .encoder
-                .encode_d3d11(gpu, target_width, target_height)
-                .and_then(|frame| {
-                    if let Some(frame) = frame {
-                        if active.needs_initial_idr {
-                            crate::codec::validate_initial_access_unit(
-                                self.settings.codec,
-                                &frame.bytes,
-                            )?;
-                            active.needs_initial_idr = false;
-                        }
-                        Ok(Some(frame))
-                    } else {
-                        Ok(None)
+        let active = self.active.as_mut().context("no active video encoder")?;
+        let encoded = active
+            .encoder
+            .encode_d3d11(gpu, target_width, target_height)
+            .and_then(|frame| {
+                if let Some(frame) = frame {
+                    if active.needs_initial_idr && !frame.bytes.is_empty() {
+                        crate::codec::validate_initial_access_unit(
+                            self.settings.codec,
+                            &frame.bytes,
+                        )?;
+                        active.needs_initial_idr = false;
                     }
-                });
-            match encoded {
-                Ok(frame) => return Ok(frame),
-                Err(error) => {
-                    // A TDR is temporary. Keep the hardware backend selected
-                    // and let capture recover before binding a new device.
-                    if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) {
-                        return Err(error);
-                    }
-                    let Some(hardware) = active.hardware else {
-                        return Err(error);
-                    };
-                    tracing::warn!(backend = hardware.name, %error, "GPU-direct hardware encode failed; switching encoder backend");
-                    self.activate_next(Some(error.context(hardware.name)))?;
-                    if self
-                        .active
-                        .as_ref()
-                        .and_then(|active| active.hardware)
-                        .is_none()
-                    {
-                        return Ok(None);
-                    }
+                    Ok(Some(frame))
+                } else {
+                    Ok(None)
                 }
+            });
+        match encoded {
+            Ok(frame) => Ok(frame),
+            Err(error) => {
+                // A TDR is temporary. Keep the hardware backend selected
+                // and let capture recover before binding a new device.
+                if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) {
+                    return Err(error);
+                }
+                let Some(hardware) = active.hardware else {
+                    return Err(error);
+                };
+                // Keep the hardware backend selected and fall back to CPU-uploaded
+                // hardware encode rather than disqualifying the only hardware
+                // encoder for AV1/HEVC. If CPU-uploaded encode also fails, the
+                // CPU path will advance to the next backend.
+                tracing::warn!(
+                    backend = hardware.name,
+                    %error,
+                    "GPU-direct hardware encode failed; falling back to CPU-uploaded hardware encode"
+                );
+                Ok(None)
             }
         }
     }
 
     fn selected_hardware(&self) -> Option<&'static HardwareBackend> {
         self.active.as_ref().and_then(|active| active.hardware)
+    }
+
+    fn buffered_frames(&self) -> usize {
+        self.active
+            .as_ref()
+            .map_or(0, |active| active.encoder.buffered_frames())
     }
 
     fn name(&self) -> &'static str {
@@ -4782,6 +4795,7 @@ fn spawn_video_inner(
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
+                let mut pending_drain_frames: usize = 0;
                 // Damage for captures the pacer dropped still has to reach the
                 // next encoded frame; x264's constant-macroblock hints must be
                 // relative to the last frame the decoder actually saw.
@@ -5076,11 +5090,12 @@ fn spawn_video_inner(
                         last_forced_idr = Some(now);
                         forced_keyframe = false;
                     }
-                    let keepalive = pacer.idle() && !changed && !force_now;
+                    let encode_demand = changed || pending_drain_frames > 0;
+                    let keepalive = pacer.idle() && !encode_demand && !force_now;
                     #[cfg(target_os = "windows")]
-                    let action = pacer.on_capture_frame(Instant::now(), changed, force_now);
+                    let action = pacer.on_capture_frame(Instant::now(), encode_demand, force_now);
                     #[cfg(not(target_os = "windows"))]
-                    let action = pacer.on_frame(Instant::now(), changed, force_now);
+                    let action = pacer.on_frame(Instant::now(), encode_demand, force_now);
                     if action == PaceAction::Skip {
                         producer_stats.pacer_skips.fetch_add(1, Ordering::Relaxed);
                         if crate::flight_recorder::enabled() {
@@ -5168,6 +5183,8 @@ fn spawn_video_inner(
                         0
                     };
                     if frame.bytes.is_empty() {
+                        pending_drain_frames =
+                            pending_drain_frames.max(encoder.encoder.buffered_frames());
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
                                 crate::flight_recorder::VideoDropMeta {
@@ -5221,10 +5238,19 @@ fn spawn_video_inner(
                     }
                     // `changed` already ran this exact comparison for fresh
                     // frames; only re-compare for keepalive/pace re-encodes.
+                    let same_capture = last_encoded
+                        .as_ref()
+                        .is_some_and(|previous| Arc::ptr_eq(captured, previous));
                     let changed_output = changed
-                        || last_encoded
-                            .as_ref()
-                            .is_none_or(|previous| captured.differs_from(previous));
+                        || (!same_capture
+                            && last_encoded
+                                .as_ref()
+                                .is_none_or(|previous| captured.differs_from(previous)));
+                    if changed_output {
+                        pending_drain_frames = encoder.encoder.buffered_frames();
+                    } else {
+                        pending_drain_frames = pending_drain_frames.saturating_sub(1);
+                    }
                     if changed_output {
                         #[cfg(target_os = "linux")]
                         if let Some(started) = producer_stats.damage_started.lock().unwrap().take()
@@ -6996,6 +7022,108 @@ mod tests {
             assert_eq!(backend.id(), FAILING_HARDWARE.id);
             assert_eq!(backend.remaining_hardware.len(), 1);
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gpu_direct_failure_falls_back_to_cpu_on_same_hardware_backend() {
+        let direct_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cpu_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct FailingDirectHardware {
+            direct_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            cpu_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl FrameEncoder for FailingDirectHardware {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                self.cpu_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(EncodedFrame {
+                    bytes: vec![
+                        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65,
+                    ],
+                    width: 64,
+                    height: 64,
+                })
+            }
+            fn encode_d3d11(
+                &mut self,
+                _: &crate::windows_gpu::GpuTexture,
+                _: u32,
+                _: u32,
+            ) -> anyhow::Result<Option<EncodedFrame>> {
+                self.direct_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("hardware MFT produced no output before the watchdog deadline")
+            }
+        }
+
+        let Ok(device) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
+        let captured = super::CapturedFrame {
+            frame: Frame::new(64, 64, Vec::new()),
+            native: None,
+            content_dimensions: None,
+            format: PixelFormat::Bgra,
+            captured_at: Instant::now(),
+            backend_changed: None,
+            emit_gen: 0,
+            dirty_rects: None,
+            gpu: Some(gpu),
+            recycle: None,
+        };
+        let mut encoder = super::CaptureEncoder {
+            recorder: None,
+            forwarder: None,
+            latest_frame: std::sync::Arc::default(),
+            display_id: String::new(),
+            encoder: EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(FailingDirectHardware {
+                        direct_calls: direct_calls.clone(),
+                        cpu_calls: cpu_calls.clone(),
+                    }),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[ALTERNATE],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: false,
+            },
+            psnr: None,
+            resizer: super::resize::RgbaResizer::default(),
+            gpu_recovery: Default::default(),
+        };
+
+        let (first, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
+        assert!(!first.bytes.is_empty());
+        assert!(
+            encoder
+                .latest_frame
+                .gpu_capture_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cpu_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(encoder.encoder.id(), FAILING_HARDWARE.id);
+        assert_eq!(encoder.encoder.remaining_hardware.len(), 1);
+
+        // Re-encoding the same cached GPU frame (e.g. idle recovery keyframe)
+        // must stay on CPU input and never re-enter the failed GPU-direct path.
+        let (second, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
+        assert!(!second.bytes.is_empty());
+        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(cpu_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(encoder.encoder.id(), FAILING_HARDWARE.id);
     }
 
     #[test]

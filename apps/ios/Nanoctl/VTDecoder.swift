@@ -202,7 +202,7 @@ final class VTDecoder {
             session, sampleBuffer: sample,
             flags: [._EnableAsynchronousDecompression, ._1xRealTimePlayback],
             infoFlagsOut: nil
-        ) { [weak self] status, _, buffer, _, _ in
+        ) { [weak self] status, _, buffer, presentation, _ in
             guard let self else { return }
             self.callbackState.finishFrame(generation: decodeGeneration)
             // Ignore callbacks from invalidated sessions so their teardown
@@ -222,6 +222,8 @@ final class VTDecoder {
                 return
             }
             guard let buffer else { return }
+            let pts = presentation.isValid ? presentation.value : Int64(seq) * 16_000
+            guard self.callbackState.acceptPresentation(generation: decodeGeneration, pts: pts) else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
             if FlightRecorder.isEnabled {
                 let doneMonoUs = FlightRecorder.shared.monoUs()
@@ -483,6 +485,7 @@ final class VTDecoderCallbackState {
     private var generation = 0
     private var inflight = 0
     private var faultPending = false
+    private var lastPresentedPts: Int64?
 
     var inflightCount: Int { stateLock.withLock { inflight } }
 
@@ -502,6 +505,19 @@ final class VTDecoderCallbackState {
 
     func isCurrentGeneration(_ generation: Int) -> Bool {
         stateLock.withLock { self.generation == generation }
+    }
+
+    /// Rejects out-of-order decode callbacks whose presentation timestamp is
+    /// older than the latest frame already presented in this generation.
+    func acceptPresentation(generation: Int, pts: Int64) -> Bool {
+        stateLock.withLock {
+            guard self.generation == generation else { return false }
+            if let last = lastPresentedPts, pts < last {
+                return false
+            }
+            lastPresentedPts = pts
+            return true
+        }
     }
 
     func markFault(generation: Int) {
@@ -524,6 +540,7 @@ final class VTDecoderCallbackState {
             generation += 1
             inflight = 0
             faultPending = false
+            lastPresentedPts = nil
         }
         // Never hold stateLock while VideoToolbox waits for its callbacks.
         teardown()

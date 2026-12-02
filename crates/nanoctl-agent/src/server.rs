@@ -1025,9 +1025,8 @@ async fn bind_listener(
     bind: impl AsyncFnOnce(SocketAddr) -> io::Result<tokio::net::TcpListener>,
 ) -> Option<tokio::net::TcpListener> {
     let ip = addr.ip();
-    // Discovered tailnet addresses remain required even when IPv4 is usable. Only an
-    // unavailable loopback IPv6 address may be skipped while loopback IPv4 is ready.
-    let can_skip = ip.is_loopback() && ip.is_ipv6() && ipv4_ready;
+    // Skip unavailable IPv6 listeners (both tailnet and loopback) once IPv4 is ready.
+    let can_skip = ip.is_ipv6() && ipv4_ready;
     if !can_skip {
         unavailable_ipv6.remove(&ip);
     } else if unavailable_ipv6.contains(&ip) {
@@ -1081,7 +1080,9 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         match state.tailnet.status().await {
             Ok(node) => {
                 waiting_for_tailscale = false;
-                wanted.extend(node.ips.iter().copied());
+                // Bind IPv4 tailnet addresses only; UDP media transport already requires
+                // IPv4, and IPv6 tailnet addresses frequently fail to bind on Windows hosts.
+                wanted.extend(node.ips.iter().copied().filter(IpAddr::is_ipv4));
                 if cert_node != node.dns_name
                     || cert_checked.is_none_or(|checked| {
                         checked.elapsed() >= Duration::from_secs(24 * 60 * 60)
@@ -1134,7 +1135,6 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         }
         if state.config.tailnet.serve_loopback || dev_user().is_some() {
             wanted.insert("127.0.0.1".parse().unwrap());
-            wanted.insert("::1".parse().unwrap());
         }
         let old = listeners
             .keys()
@@ -1205,11 +1205,12 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
             });
             listeners.insert(ip, (stop, task));
         }
-        let listener_ready = |ip: &IpAddr| {
+        let listener_live = |ip: &IpAddr| {
             listeners
                 .get(ip)
                 .is_some_and(|(_, task)| !task.is_finished())
         };
+        let listener_ready = |ip: &IpAddr| listener_live(ip) || unavailable_ipv6.contains(ip);
         let retrying_bind = wanted.iter().any(|ip| !listener_ready(ip));
         if retrying_bind && !waiting_for_listener {
             tracing::warn!(target: "nanoctl::status", port = state.config.tailnet.port, "Could not open all viewer listeners; retrying");
@@ -1219,7 +1220,7 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         let url = node
             .ips
             .iter()
-            .any(listener_ready)
+            .any(listener_live)
             .then(|| crate::tls::viewer_url(&node, state.config.tailnet.port, tls_config.is_some()))
             .flatten();
         if url != announced_url {
@@ -1461,30 +1462,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_loopback_ipv6_is_skipped_until_ipv4_is_lost() {
-        let addr = "[::1]:7337".parse().unwrap();
-        let mut unavailable = HashSet::new();
-        let mut attempts = 0;
-        for ipv4_ready in [true, true, false, false, true, true] {
-            let listener = bind_listener(addr, ipv4_ready, &mut unavailable, async |_| {
-                attempts += 1;
-                Err(io::ErrorKind::AddrNotAvailable.into())
-            })
-            .await;
-            assert!(listener.is_none());
-            assert_eq!(unavailable.contains(&addr.ip()), ipv4_ready);
+    async fn unavailable_ipv6_is_skipped_until_ipv4_is_lost() {
+        for raw in ["[fd7a:115c:a1e0::1234]:7337", "[::1]:7337"] {
+            let addr = raw.parse().unwrap();
+            let mut unavailable = HashSet::new();
+            let mut attempts = 0;
+            for ipv4_ready in [true, true, false, false, true, true] {
+                let listener = bind_listener(addr, ipv4_ready, &mut unavailable, async |_| {
+                    attempts += 1;
+                    Err(io::ErrorKind::AddrNotAvailable.into())
+                })
+                .await;
+                assert!(listener.is_none());
+                assert_eq!(unavailable.contains(&addr.ip()), ipv4_ready);
+            }
+            assert_eq!(attempts, 4);
         }
-        assert_eq!(attempts, 4);
     }
 
     #[tokio::test]
-    async fn transient_and_required_tailnet_bind_errors_are_retried() {
+    async fn transient_and_ipv4_bind_errors_are_retried() {
         for (addr, error) in [
             ("[fd7a:115c:a1e0::1234]:7337", io::ErrorKind::AddrInUse),
-            (
-                "[fd7a:115c:a1e0::1234]:7337",
-                io::ErrorKind::AddrNotAvailable,
-            ),
             ("100.102.202.1:7337", io::ErrorKind::AddrNotAvailable),
         ] {
             let addr = addr.parse().unwrap();

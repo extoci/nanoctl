@@ -23,12 +23,22 @@ use windows::core::Interface;
 
 const MAX_GPU_FRAME_TEXTURES: usize = 4;
 
+struct CachedVideoProcessor {
+    input_width: u32,
+    input_height: u32,
+    output_width: u32,
+    output_height: u32,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
 pub struct GpuDevice {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     context_lock: Mutex<()>,
+    video_processor: Mutex<Option<CachedVideoProcessor>>,
 }
 
 impl GpuDevice {
@@ -69,6 +79,7 @@ impl GpuDevice {
                         video_device,
                         video_context,
                         context_lock: Mutex::new(()),
+                        video_processor: Mutex::new(None),
                     }));
                 }
             }
@@ -129,28 +140,28 @@ impl GpuDevice {
         let _guard = self.lock_context();
         unsafe {
             self.context.CopyResource(destination, source);
+            self.context.Flush();
         }
     }
 
-    /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
-    /// matching the software fallback conversion in `nv12.rs`. Scaling is performed
-    /// when the output dimensions differ from the input dimensions.
-    pub fn convert_bgra_to_nv12(
+    fn video_processor_for(
         &self,
-        input: &ID3D11Texture2D,
-        output: &ID3D11Texture2D,
-    ) -> Result<()> {
-        let mut input_desc = D3D11_TEXTURE2D_DESC::default();
-        let mut output_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            input.GetDesc(&mut input_desc);
-            output.GetDesc(&mut output_desc);
-        }
-        if input_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-            bail!("GPU input texture is not BGRA");
-        }
-        if output_desc.Format != DXGI_FORMAT_NV12 {
-            bail!("GPU output texture is not NV12");
+        input_width: u32,
+        input_height: u32,
+        output_width: u32,
+        output_height: u32,
+    ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+        let mut cache = self
+            .video_processor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.as_ref()
+            && cached.input_width == input_width
+            && cached.input_height == input_height
+            && cached.output_width == output_width
+            && cached.output_height == output_height
+        {
+            return Ok((cached.enumerator.clone(), cached.processor.clone()));
         }
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -158,14 +169,14 @@ impl GpuDevice {
                 Numerator: 60,
                 Denominator: 1,
             },
-            InputWidth: input_desc.Width,
-            InputHeight: input_desc.Height,
+            InputWidth: input_width,
+            InputHeight: input_height,
             OutputFrameRate: DXGI_RATIONAL {
                 Numerator: 60,
                 Denominator: 1,
             },
-            OutputWidth: output_desc.Width,
-            OutputHeight: output_desc.Height,
+            OutputWidth: output_width,
+            OutputHeight: output_height,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let enumerator = unsafe {
@@ -193,6 +204,43 @@ impl GpuDevice {
                 .CreateVideoProcessor(&enumerator, 0)
                 .context("cannot create a D3D11 video processor")?
         };
+        *cache = Some(CachedVideoProcessor {
+            input_width,
+            input_height,
+            output_width,
+            output_height,
+            enumerator: enumerator.clone(),
+            processor: processor.clone(),
+        });
+        Ok((enumerator, processor))
+    }
+
+    /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
+    /// matching the software fallback conversion in `nv12.rs`. Scaling is performed
+    /// when the output dimensions differ from the input dimensions.
+    pub fn convert_bgra_to_nv12(
+        &self,
+        input: &ID3D11Texture2D,
+        output: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut input_desc = D3D11_TEXTURE2D_DESC::default();
+        let mut output_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            input.GetDesc(&mut input_desc);
+            output.GetDesc(&mut output_desc);
+        }
+        if input_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            bail!("GPU input texture is not BGRA");
+        }
+        if output_desc.Format != DXGI_FORMAT_NV12 {
+            bail!("GPU output texture is not NV12");
+        }
+        let (enumerator, processor) = self.video_processor_for(
+            input_desc.Width,
+            input_desc.Height,
+            output_desc.Width,
+            output_desc.Height,
+        )?;
         let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -292,6 +340,9 @@ impl GpuDevice {
             );
             let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
             result.context("D3D11 BGRA to NV12 conversion failed")?;
+            // Flush queued video-processor work so an asynchronous hardware MFT
+            // reading this NV12 surface sees the converted frame immediately.
+            self.context.Flush();
         }
         Ok(())
     }

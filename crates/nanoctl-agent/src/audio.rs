@@ -552,6 +552,13 @@ where
             }
         },
         move |error| {
+            // WASAPI loopback emits Xrun (DATA_DISCONTINUITY) periodically when output
+            // audio is silent or momentarily starved and continues capture; treat it as
+            // transient instead of tearing down and restarting the stream every 2s.
+            if error.kind() == cpal::ErrorKind::Xrun {
+                tracing::debug!(%error, "loopback capture discontinuity");
+                return;
+            }
             tracing::warn!(%error, "loopback capture failed");
             if let Some(failed) = failed.take() {
                 let _ = failed.send(());
