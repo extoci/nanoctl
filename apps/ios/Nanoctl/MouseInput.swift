@@ -28,14 +28,17 @@ struct RelativeMouseAccumulator {
         guard rawDeltaX.isFinite, rawDeltaY.isFinite, sensitivity.isFinite, sensitivity > 0 else {
             return nil
         }
-        remainderX += rawDeltaX * sensitivity
-        remainderY += (invertY ? -rawDeltaY : rawDeltaY) * sensitivity
-        let wholeX = Int(remainderX.rounded(.towardZero))
-        let wholeY = Int(remainderY.rounded(.towardZero))
-        let dx = min(Int(Int16.max), max(Int(Int16.min), wholeX))
-        let dy = min(Int(Int16.max), max(Int(Int16.min), wholeY))
-        remainderX -= Double(dx)
-        remainderY -= Double(dy)
+        let nextX = remainderX + rawDeltaX * sensitivity
+        let nextY = remainderY + (invertY ? -rawDeltaY : rawDeltaY) * sensitivity
+        guard nextX.isFinite, nextY.isFinite else { return nil }
+        // Bound before integer conversion. Drop motion beyond one wire packet
+        // so an extreme report cannot leave a backlog of phantom movement.
+        let boundedX = min(Double(Int16.max), max(Double(Int16.min), nextX))
+        let boundedY = min(Double(Int16.max), max(Double(Int16.min), nextY))
+        let dx = Int(boundedX.rounded(.towardZero))
+        let dy = Int(boundedY.rounded(.towardZero))
+        remainderX = boundedX - Double(dx)
+        remainderY = boundedY - Double(dy)
         guard dx != 0 || dy != 0 else { return nil }
         return RelativeMouseDelta(dx: dx, dy: dy)
     }
@@ -133,5 +136,33 @@ enum MouseInput {
             UInt8(xu & 0xff), UInt8(xu >> 8),
             UInt8(yu & 0xff), UInt8(yu >> 8),
         ])
+    }
+
+    /// Kind `4` keeps the legacy position and compact f64 layout. An optional
+    /// trailing flags byte selects scrolling at the current cursor position.
+    static func encodeWheel(x: Double, y: Double, deltaX: Double, deltaY: Double,
+                            relative: Bool = false) -> Data {
+        let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
+        let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
+        let xBytes = compactF64Bytes(deltaX)
+        let yBytes = compactF64Bytes(deltaY)
+        var data = Data([
+            4,
+            UInt8(xu & 0xff), UInt8(xu >> 8),
+            UInt8(yu & 0xff), UInt8(yu >> 8),
+            UInt8(xBytes.count | (yBytes.count << 4)),
+        ])
+        data.append(contentsOf: xBytes)
+        data.append(contentsOf: yBytes)
+        if relative { data.append(relativeButtonFlag) }
+        return data
+    }
+
+    private static func compactF64Bytes(_ value: Double) -> [UInt8] {
+        var bytes = stride(from: 56, through: 0, by: -8).map {
+            UInt8((value.bitPattern >> UInt64($0)) & 0xff)
+        }
+        while bytes.last == 0 { bytes.removeLast() }
+        return bytes
     }
 }

@@ -726,16 +726,6 @@ final class Session {
         data.append(contentsOf: [UInt8(xu & 0xff), UInt8(xu >> 8), UInt8(yu & 0xff), UInt8(yu >> 8)])
     }
 
-    /// Significant big-endian IEEE-754 bytes; trailing zero bytes are omitted
-    /// and restored by the host, preserving the exact double bit pattern.
-    private func compactF64Bytes(_ value: Double) -> [UInt8] {
-        var bytes = stride(from: 56, through: 0, by: -8).map {
-            UInt8((value.bitPattern >> UInt64($0)) & 0xff)
-        }
-        while bytes.last == 0 { bytes.removeLast() }
-        return bytes
-    }
-
     @discardableResult
     func sendKey(_ down: Bool, key: RemoteKey, repeating: Bool = false) -> Bool {
         guard let data = key.binary(down: down, repeating: repeating) else { return false }
@@ -774,13 +764,7 @@ final class Session {
             data.append(contentsOf: [1])
             appendPosition(&data, x: x, y: y)
         } else if action == "wheel" {
-            let xBytes = compactF64Bytes(deltaX)
-            let yBytes = compactF64Bytes(deltaY)
-            data.append(contentsOf: [4])
-            appendPosition(&data, x: relative ? 0.5 : x, y: relative ? 0.5 : y)
-            data.append(contentsOf: [UInt8(xBytes.count | (yBytes.count << 4))])
-            data.append(contentsOf: xBytes)
-            data.append(contentsOf: yBytes)
+            data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
         } else {
             guard action == "down" || action == "up",
                   let encoded = MouseInput.encodeButton(down: action == "down", button: button,

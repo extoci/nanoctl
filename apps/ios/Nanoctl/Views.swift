@@ -470,6 +470,7 @@ struct SessionView: View {
                     .glassID("keyboard", in: glass)
 
                     ChromeButton("Controllers", systemImage: "gamecontroller.fill") {
+                        desktop.releasePointerLock()
                         showControllers = true
                         poke()
                     }
@@ -480,7 +481,10 @@ struct SessionView: View {
 
                     Menu {
                         menu(model)
-                            .onAppear { collapseTask?.cancel() }
+                            .onAppear {
+                                desktop.releasePointerLock()
+                                collapseTask?.cancel()
+                            }
                             .onDisappear {
                                 desktop.restoreInputFocus()
                                 poke()
@@ -494,6 +498,9 @@ struct SessionView: View {
                     .glass(in: Circle())
                     .glassID("more", in: glass)
                     .accessibilityLabel("More")
+                    .simultaneousGesture(TapGesture().onEnded {
+                        desktop.releasePointerLock()
+                    })
                 }
 
                 ChromeButton(expanded ? "Hide controls" : "Show controls",

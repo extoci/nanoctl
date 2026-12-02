@@ -72,10 +72,9 @@ final class Stage: UIView {
             surface.resetMouseInput()
             relativeAccumulator.reset()
             attachGCMouse()
-            onPointerLockChange?(true)
+            onPointerLockChange?(mouseMode == .game)
         } else {
-            detachGCMouse(releaseButtons: true)
-            relativeAccumulator.reset()
+            detachGCMouse()
             onPointerLockChange?(false)
         }
         placeCursor()
@@ -85,16 +84,20 @@ final class Stage: UIView {
         guard mouseMode == .game || !heldRelativeButtons.isEmpty || attachedMouse != nil else { return }
         mouseMode = .desktop
         surface.pointerLocked = false
-        detachGCMouse(releaseButtons: true)
-        relativeAccumulator.reset()
+        detachGCMouse()
         onPointerLockChange?(false)
         placeCursor()
     }
 
-    private func attachGCMouse() {
-        detachGCMouse(releaseButtons: false)
-        guard mouseMode == .game, let mouse = GCMouse.current ?? GCMouse.mice().first,
-              let input = mouse.mouseInput else { return }
+    private func attachGCMouse(excluding disconnectedMouse: GCMouse? = nil) {
+        detachGCMouse()
+        let mice = GCMouse.mice().filter { $0 !== disconnectedMouse }
+        let mouse = mice.first(where: { $0 === GCMouse.current }) ?? mice.first
+        guard mouseMode == .game, let mouse,
+              let input = mouse.mouseInput else {
+            releasePointerLock()
+            return
+        }
         attachedMouse = mouse
         mouse.handlerQueue = .main
         input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
@@ -116,7 +119,7 @@ final class Stage: UIView {
         }
     }
 
-    private func detachGCMouse(releaseButtons: Bool) {
+    private func detachGCMouse() {
         if let input = attachedMouse?.mouseInput {
             input.mouseMovedHandler = nil
             input.leftButton.pressedChangedHandler = nil
@@ -125,9 +128,8 @@ final class Stage: UIView {
             input.scroll.valueChangedHandler = nil
         }
         attachedMouse = nil
-        if releaseButtons {
-            releaseHeldRelativeButtons()
-        }
+        releaseHeldRelativeButtons()
+        relativeAccumulator.reset()
     }
 
     private func releaseHeldRelativeButtons() {
@@ -161,7 +163,7 @@ final class Stage: UIView {
         guard mouseMode == .game, desktop?.session.inputReady == true else { return }
         let (sx, sy) = MouseInput.gcScrollPixels(deltaX: deltaX, deltaY: deltaY)
         guard sx != 0 || sy != 0 else { return }
-        desktop?.session.sendPointer(x: 0.5, y: 0.5, action: "wheel",
+        desktop?.session.sendPointer(x: 0, y: 0, action: "wheel",
                                      deltaX: sx * scrollSpeed, deltaY: sy * scrollSpeed,
                                      relative: true)
     }
@@ -228,16 +230,18 @@ final class Stage: UIView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if let mouse = notification.object as? GCMouse, mouse === self.attachedMouse {
-                    self.detachGCMouse(releaseButtons: true)
+                    self.detachGCMouse()
                     if self.mouseMode == .game {
-                        self.attachGCMouse()
+                        self.attachGCMouse(excluding: mouse)
                     }
                 }
             }
         }
         surface.gestures = gestures
         surface.onTouchInput = { [weak self] in
-            guard let self, self.mouseActive else { return }
+            guard let self else { return }
+            self.desktop?.releasePointerLock()
+            guard self.mouseActive else { return }
             self.mouseActive = false
             self.placeCursor()
         }

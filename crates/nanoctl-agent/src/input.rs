@@ -444,6 +444,8 @@ enum ControlMessage {
         delta_x: Option<f64>,
         #[serde(rename = "deltaY")]
         delta_y: Option<f64>,
+        #[serde(default)]
+        at_current: bool,
     },
     Key {
         action: KeyAction,
@@ -589,6 +591,7 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 button: None,
                 delta_x: None,
                 delta_y: None,
+                at_current: false,
             })
         }
         BINARY_POINTER_RELATIVE => {
@@ -607,6 +610,7 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 button: None,
                 delta_x: Some(f64::from(dx)),
                 delta_y: Some(f64::from(dy)),
+                at_current: true,
             })
         }
         BINARY_GAMEPAD | BINARY_GAMEPAD_SPARSE => {
@@ -641,6 +645,7 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 button: Some(button),
                 delta_x: (control & 0x40 != 0).then_some(0.0),
                 delta_y: (control & 0x40 != 0).then_some(0.0),
+                at_current: control & 0x40 != 0,
             })
         }
         BINARY_POINTER_WHEEL => {
@@ -649,8 +654,17 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
             }
             let x_len = usize::from(bytes[5] & 0x0f);
             let y_len = usize::from(bytes[5] >> 4);
-            if x_len > 8 || y_len > 8 || bytes.len() != 6 + x_len + y_len {
+            let payload_len = 6 + x_len + y_len;
+            if x_len > 8 || y_len > 8 {
                 anyhow::bail!("invalid binary wheel length");
+            }
+            let flags = match bytes.len() {
+                len if len == payload_len => 0,
+                len if len == payload_len + 1 => bytes[payload_len],
+                _ => anyhow::bail!("invalid binary wheel length"),
+            };
+            if flags & !0x40 != 0 {
+                anyhow::bail!("invalid binary wheel flags");
             }
             let (x, y) = position(u16_at(1)?, u16_at(3)?);
             Ok(ControlMessage::Pointer {
@@ -660,6 +674,7 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 button: None,
                 delta_x: Some(compact_f64_at(6, x_len)?),
                 delta_y: Some(compact_f64_at(6 + x_len, y_len)?),
+                at_current: flags & 0x40 != 0,
             })
         }
         BINARY_KEY => {
@@ -881,8 +896,9 @@ impl InputController {
                 button,
                 delta_x,
                 delta_y,
+                at_current,
             } => {
-                self.pointer(action, x, y, button, delta_x, delta_y)?;
+                self.pointer(action, (x, y), button, delta_x, delta_y, at_current)?;
                 Ok(None)
             }
             ControlMessage::Key {
@@ -956,14 +972,14 @@ impl InputController {
     fn pointer(
         &mut self,
         action: PointerAction,
-        x: f64,
-        y: f64,
+        position: (f64, f64),
         button: Option<u8>,
         delta_x: Option<f64>,
         delta_y: Option<f64>,
+        at_current: bool,
     ) -> Result<()> {
-        let x = display_pixel(x, self.width, self.origin_x);
-        let y = display_pixel(y, self.height, self.origin_y);
+        let x = display_pixel(position.0, self.width, self.origin_x);
+        let y = display_pixel(position.1, self.height, self.origin_y);
         match action {
             PointerAction::Move => {
                 if delta_x.is_some() || delta_y.is_some() {
@@ -973,7 +989,7 @@ impl InputController {
                 }
             }
             PointerAction::Down => {
-                if delta_x.is_none() && delta_y.is_none() {
+                if !at_current {
                     self.move_to(x, y)?;
                 }
                 let button = map_button(button)?;
@@ -981,7 +997,7 @@ impl InputController {
                 self.held_buttons.insert(button);
             }
             PointerAction::Up => {
-                if delta_x.is_none() && delta_y.is_none() {
+                if !at_current {
                     self.move_to(x, y)?;
                 }
                 let button = map_button(button)?;
@@ -989,9 +1005,11 @@ impl InputController {
                 self.enigo.button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
-                // Wheel input reaches the window under the physical cursor,
-                // so it has to arrive where the viewer's pointer is first.
-                self.move_to(x, y)?;
+                // Legacy wheel packets position the cursor first. Game mouse
+                // packets scroll at its current position without warping it.
+                if !at_current {
+                    self.move_to(x, y)?;
+                }
                 self.wheel(delta_x.unwrap_or(0.0), Axis::Horizontal)?;
                 self.wheel(delta_y.unwrap_or(0.0), Axis::Vertical)?;
             }
@@ -1616,6 +1634,59 @@ mod tests {
                 ..
             } if x == -12.5 && y == 120.0
         ));
+    }
+
+    #[test]
+    fn wheel_flags_preserve_legacy_position_and_allow_scrolling_at_current_position() {
+        let legacy = [
+            BINARY_POINTER_WHEEL,
+            0,
+            0,
+            0xff,
+            0xff,
+            0x22,
+            0xc0,
+            0x29,
+            0x40,
+            0x5e,
+        ];
+        for flags in [None, Some(0), Some(0x40)] {
+            let mut bytes = legacy.to_vec();
+            bytes.extend(flags);
+            let message = parse_binary_control(&bytes).unwrap();
+            assert!(matches!(
+                message,
+                ControlMessage::Pointer {
+                    action: PointerAction::Wheel,
+                    x: 0.0,
+                    y: 1.0,
+                    delta_x: Some(-12.5),
+                    delta_y: Some(120.0),
+                    at_current,
+                    ..
+                } if at_current == (flags == Some(0x40))
+            ));
+        }
+        let empty = parse_binary_control(&[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0, 0x40]).unwrap();
+        assert!(matches!(
+            empty,
+            ControlMessage::Pointer {
+                action: PointerAction::Wheel,
+                at_current: true,
+                delta_x: Some(0.0),
+                delta_y: Some(0.0),
+                ..
+            }
+        ));
+        for flags in [0x01, 0x3f, 0x41, 0x80, 0xff] {
+            let mut bytes = legacy.to_vec();
+            bytes.push(flags);
+            assert!(parse_binary_control(&bytes).is_err());
+        }
+        let mut extra = legacy.to_vec();
+        extra.extend([0x40, 0]);
+        assert!(parse_binary_control(&extra).is_err());
+        assert!(parse_binary_control(&legacy[..legacy.len() - 1]).is_err());
     }
 
     #[test]

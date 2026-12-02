@@ -142,6 +142,49 @@ final class MouseInputTests: XCTestCase {
         XCTAssertNil(MouseInput.encodeButton(down: true, button: 3, relative: true))
     }
 
+    func testWheelEncodingKeepsLegacyBytesAndFlagsScrollingAtCurrentPosition() {
+        let legacy = Data([4, 0, 0, 0xff, 0xff, 0x22, 0xc0, 0x29, 0x40, 0x5e])
+        XCTAssertEqual(MouseInput.encodeWheel(x: 0, y: 1, deltaX: -12.5, deltaY: 120), legacy)
+        XCTAssertEqual(
+            MouseInput.encodeWheel(x: 0, y: 1, deltaX: -12.5, deltaY: 120, relative: true),
+            legacy + Data([0x40])
+        )
+        XCTAssertEqual(
+            MouseInput.encodeWheel(x: 0, y: 0, deltaX: 0, deltaY: 0, relative: true),
+            Data([4, 0, 0, 0, 0, 0, 0x40])
+        )
+    }
+
+    func testRelativeAccumulatorBoundsExtremeFiniteValuesAndRecovers() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertEqual(
+            acc.add(rawDeltaX: .greatestFiniteMagnitude, rawDeltaY: .greatestFiniteMagnitude),
+            RelativeMouseDelta(dx: Int(Int16.max), dy: Int(Int16.min))
+        )
+        XCTAssertNil(acc.add(rawDeltaX: 0, rawDeltaY: 0))
+        XCTAssertEqual(acc.add(rawDeltaX: 1, rawDeltaY: 1), RelativeMouseDelta(dx: 1, dy: -1))
+        XCTAssertEqual(
+            acc.add(rawDeltaX: -.greatestFiniteMagnitude, rawDeltaY: -.greatestFiniteMagnitude),
+            RelativeMouseDelta(dx: Int(Int16.min), dy: Int(Int16.max))
+        )
+        XCTAssertNil(acc.add(rawDeltaX: .greatestFiniteMagnitude, rawDeltaY: 1, sensitivity: 2))
+        XCTAssertEqual(acc.remainderX, 0)
+        XCTAssertEqual(acc.remainderY, 0)
+        XCTAssertEqual(acc.add(rawDeltaX: 1, rawDeltaY: 1), RelativeMouseDelta(dx: 1, dy: -1))
+    }
+
+    func testRelativeAccumulatorRejectsNonFiniteValuesWithoutChangingRemainders() {
+        var acc = RelativeMouseAccumulator()
+        XCTAssertNil(acc.add(rawDeltaX: 0.25, rawDeltaY: 0.5))
+        for invalid in [Double.nan, .infinity, -.infinity] {
+            XCTAssertNil(acc.add(rawDeltaX: invalid, rawDeltaY: 1))
+            XCTAssertNil(acc.add(rawDeltaX: 1, rawDeltaY: invalid))
+            XCTAssertNil(acc.add(rawDeltaX: 1, rawDeltaY: 1, sensitivity: invalid))
+            XCTAssertEqual(acc.remainderX, 0.25)
+            XCTAssertEqual(acc.remainderY, -0.5)
+        }
+    }
+
     @MainActor
     func testTouchSurfaceIgnoresIndirectPointerWhilePointerLocked() {
         let surface = TouchSurface()

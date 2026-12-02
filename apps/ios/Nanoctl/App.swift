@@ -330,6 +330,7 @@ final class PhoneScene: UIResponder, UIWindowSceneDelegate {
         let hosting = PointerLockHostingController(rootView: RootView(desktop: desktop))
         desktop.stage.onPointerLockChange = { [weak hosting] locked in
             hosting?.pointerLocked = locked
+            desktop.model.mouseMode = locked ? .game : .desktop
         }
         let window = UIWindow(windowScene: scene)
         window.rootViewController = hosting
