@@ -8,6 +8,8 @@ struct OpusAudioPlayout {
     static let maxReserveDuration: TimeInterval = 0.080
     static let schedulingMargin: TimeInterval = 0.010
     static let maxQueuedBuffers = 3
+    // Two spare frames cover decoder pre-skip and rounding at the 80 ms target.
+    private static let maxPrimingQueuedBuffers = Int(ceil(maxReserveDuration / frameDuration)) + 2
     static let maxPendingPackets = 3
     private static let maxConcealedFrames = 2
     private static let sampleRate: Double = 48_000
@@ -45,7 +47,9 @@ struct OpusAudioPlayout {
     }
 
     private var effectiveMaxQueuedBuffers: Int {
-        effectiveReserveDuration > 0.050 ? Self.maxQueuedBuffers + 1 : Self.maxQueuedBuffers
+        // Keep capacity stable until playback starts, even if jitter falls
+        // while partially primed buffers are waiting for more audio.
+        !isPlaying || effectiveReserveDuration > 0.050 ? Self.maxPrimingQueuedBuffers : Self.maxQueuedBuffers
     }
 
     mutating func receive(sequence: UInt32, timestamp: UInt32, opus: Data, at now: TimeInterval) {
@@ -102,7 +106,7 @@ struct OpusAudioPlayout {
     }
 
     /// Commit only after the player has accepted a buffer. Returns true when
-    /// the two-frame reserve is ready and the player should start or resume.
+    /// the adaptive reserve is ready and the player should start or resume.
     mutating func didSchedule(duration: TimeInterval, concealed: Bool, at now: TimeInterval) -> Bool {
         precondition(queuedBuffers < effectiveMaxQueuedBuffers)
         guard let sequence = expectedSequence else { return false }
@@ -120,8 +124,12 @@ struct OpusAudioPlayout {
         let targetReserve = effectiveReserveDuration
         if primingDeadline == nil { primingDeadline = now + targetReserve }
         // The native decoder can trim the first packet. Count its actual
-        // duration so the reserve still contains at least `targetReserve` of audio.
-        guard primedDuration + 0.000_001 >= targetReserve else { return false }
+        // duration toward the reserve. A full queue must always start playback:
+        // only playback can free a slot if unusually short buffers fill it first.
+        // Exhausting concealment must also play the available reserve.
+        guard primedDuration + 0.000_001 >= targetReserve
+            || queuedBuffers >= effectiveMaxQueuedBuffers
+            || concealedFrames >= Self.maxConcealedFrames else { return false }
         isPlaying = true
         queuedUntil = now + primedDuration
         primingDeadline = nil

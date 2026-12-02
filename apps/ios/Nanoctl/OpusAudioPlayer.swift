@@ -2,6 +2,7 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 import os
+import UIKit
 
 /// Low-latency Opus audio decoder and player for the direct UDP transport.
 /// Decodes 20 ms 48 kHz stereo Opus frames using Apple's built-in AudioToolbox
@@ -21,6 +22,7 @@ final class OpusAudioPlayer {
     private var pcmFormat: AVAudioFormat?
     private var playout = OpusAudioPlayout()
     private var enabled = true
+    // Tracks the requested lifetime. The engine can be absent while recovering.
     private var running = false
     private var generation = 0
     private var playoutTimer: DispatchSourceTimer?
@@ -28,16 +30,25 @@ final class OpusAudioPlayer {
     private var lastTimestamp: UInt32?
     private var sessionObservers: [NSObjectProtocol] = []
     private var interrupted = false
+    private var recoveryTimer: DispatchSourceTimer?
+    private var recoveryAttempts = 0
+    private var recoveryRevision = 0
+    private static let maxRecoveryAttempts = 5
 
     deinit {
+        playoutTimer?.cancel()
+        recoveryTimer?.cancel()
         removeSessionObservers()
     }
 
     func start(enabled: Bool = true) {
         queue.async {
             self.enabled = enabled
-            guard !self.running else { return }
-            self.setupAndStart()
+            if !self.running {
+                self.running = true
+                self.installSessionObservers()
+            }
+            self.resumeAudio()
         }
     }
 
@@ -46,13 +57,28 @@ final class OpusAudioPlayer {
             guard self.enabled != enabled else { return }
             self.enabled = enabled
             self.resetPlayout()
+            if enabled { self.resumeAudio() }
         }
+    }
+
+    /// An interruption begin notification is not guaranteed to have an end.
+    /// Foreground activation and explicit start/unmute requests can resume it.
+    func resumeFromForeground() {
+        queue.async { self.resumeAudio() }
+    }
+
+    private func resumeAudio() {
+        guard running else { return }
+        interrupted = false
+        cancelRecovery()
+        restartEngineAfterRouteOrConfigChange()
     }
 
     func stop() {
         queue.async {
             self.running = false
             self.interrupted = false
+            self.cancelRecovery()
             self.removeSessionObservers()
             self.resetPlayout()
             self.player?.stop()
@@ -60,6 +86,7 @@ final class OpusAudioPlayer {
             self.player = nil
             self.engine = nil
             self.decoder = nil
+            self.pcmFormat = nil
         }
     }
 
@@ -72,7 +99,7 @@ final class OpusAudioPlayer {
         let timestamp = packet.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
         let opus = packet.subdata(in: 8..<packet.count)
         queue.async {
-            guard self.running, self.enabled,
+            guard self.running, self.enabled, !self.interrupted,
                   ProcessInfo.processInfo.systemUptime - arrived < 0.08 else { return }
             self.playout.receive(sequence: sequence, timestamp: timestamp, opus: opus, at: arrived)
             self.drainReady()
@@ -112,9 +139,18 @@ final class OpusAudioPlayer {
     }
 
     private func drainReady() {
-        guard running, enabled, !interrupted, let player, let engine, let decoder, let format = pcmFormat else { return }
+        guard running, enabled, !interrupted else { return }
+        guard let player, let engine, let decoder, let format = pcmFormat else {
+            // Avoid retrying every packet while a rebuild is already scheduled
+            // or its bounded retry budget has been exhausted.
+            if recoveryAttempts == 0 { restartEngineAfterRouteOrConfigChange() }
+            return
+        }
         if !engine.isRunning {
-            do { try engine.start() } catch { return }
+            if recoveryTimer == nil, recoveryAttempts < Self.maxRecoveryAttempts {
+                restartEngineAfterRouteOrConfigChange()
+            }
+            return
         }
         while let frame = playout.nextFrame(at: ProcessInfo.processInfo.systemUptime) {
             let pcm: AVAudioPCMBuffer?
@@ -161,7 +197,7 @@ final class OpusAudioPlayer {
         armPlayoutTimer()
     }
 
-    private func setupAndStart() {
+    private func setupAndStart() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -170,11 +206,12 @@ final class OpusAudioPlayer {
             try session.setActive(true)
         } catch {
             log.error("UDP audio session setup failed: \(error.localizedDescription)")
+            return false
         }
 
         guard let decoder = OpusPacketDecoder() else {
             log.error("UDP Opus AVAudioConverter unavailable")
-            return
+            return false
         }
         let pcmFmt = decoder.pcmFormat
 
@@ -190,13 +227,39 @@ final class OpusAudioPlayer {
             self.engine = eng
             self.player = node
             self.playout = OpusAudioPlayout()
-            self.running = true
-            self.interrupted = false
             self.installSessionObservers(for: eng)
+            self.cancelRecovery()
             log.info("UDP Opus audio player started (48kHz stereo)")
+            return true
         } catch {
             log.error("UDP audio engine start failed: \(error.localizedDescription)")
+            return false
         }
+    }
+
+    private func cancelRecovery() {
+        recoveryRevision &+= 1
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
+        recoveryAttempts = 0
+    }
+
+    private func scheduleRecovery() {
+        guard running, !interrupted, recoveryTimer == nil,
+              recoveryAttempts < Self.maxRecoveryAttempts else { return }
+        let delay = 0.25 * pow(2.0, Double(recoveryAttempts))
+        recoveryAttempts += 1
+        let revision = recoveryRevision
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.recoveryRevision == revision else { return }
+            self.recoveryTimer?.cancel()
+            self.recoveryTimer = nil
+            self.restartEngineAfterRouteOrConfigChange()
+        }
+        recoveryTimer = timer
+        timer.resume()
     }
 
     private func removeSessionObservers() {
@@ -207,11 +270,16 @@ final class OpusAudioPlayer {
         sessionObservers.removeAll(keepingCapacity: true)
     }
 
-    private func installSessionObservers(for engine: AVAudioEngine) {
+    private func installSessionObservers(for engine: AVAudioEngine? = nil) {
         removeSessionObservers()
         let center = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
 
+        sessionObservers.append(
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.resumeFromForeground()
+            }
+        )
         sessionObservers.append(
             center.addObserver(
                 forName: AVAudioSession.routeChangeNotification,
@@ -247,16 +315,22 @@ final class OpusAudioPlayer {
                 self?.queue.async {
                     guard let self, self.running else { return }
                     self.log.warning("Audio media services reset; rebuilding UDP Opus player")
+                    self.cancelRecovery()
+                    self.interrupted = false
                     self.resetPlayout()
                     self.player?.stop()
                     self.engine?.stop()
                     self.player = nil
                     self.engine = nil
                     self.decoder = nil
-                    self.setupAndStart()
+                    self.pcmFormat = nil
+                    self.installSessionObservers()
+                    self.restartEngineAfterRouteOrConfigChange()
                 }
             }
         )
+        // A nil object would observe every engine, including failed setup attempts.
+        guard let engine else { return }
         sessionObservers.append(
             center.addObserver(
                 forName: .AVAudioEngineConfigurationChange,
@@ -275,6 +349,7 @@ final class OpusAudioPlayer {
         switch reason {
         case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .wakeFromSleep:
             log.info("Audio route changed (\(reason?.rawValue ?? 0)); restarting UDP audio engine")
+            cancelRecovery()
             restartEngineAfterRouteOrConfigChange()
         default:
             break
@@ -285,13 +360,13 @@ final class OpusAudioPlayer {
         guard running else { return }
         switch type {
         case .began:
+            cancelRecovery()
             interrupted = true
             resetPlayout()
             engine?.pause()
             log.info("Audio session interrupted; paused UDP audio")
         case .ended:
-            interrupted = false
-            restartEngineAfterRouteOrConfigChange()
+            resumeAudio()
             log.info("Audio session interruption ended; resumed UDP audio")
         default:
             break
@@ -306,23 +381,26 @@ final class OpusAudioPlayer {
 
     private func restartEngineAfterRouteOrConfigChange() {
         guard running, !interrupted else { return }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setPreferredSampleRate(Self.sampleRate)
-        try? session.setPreferredIOBufferDuration(Self.preferredIOBufferDuration)
-        try? session.setActive(true)
-
         resetPlayout()
-        if let engine, let player, let pcmFormat {
+        guard let engine, let player, let pcmFormat, decoder != nil else {
+            if !setupAndStart() { scheduleRecovery() }
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setPreferredSampleRate(Self.sampleRate)
+            try? session.setPreferredIOBufferDuration(Self.preferredIOBufferDuration)
+            try session.setActive(true)
             if !engine.isRunning {
                 engine.disconnectNodeOutput(player)
                 engine.connect(player, to: engine.mainMixerNode, format: pcmFormat)
-                do {
-                    try engine.start()
-                } catch {
-                    log.error("UDP audio engine restart failed: \(error.localizedDescription)")
-                }
+                try engine.start()
             }
+            cancelRecovery()
             drainReady()
+        } catch {
+            log.error("UDP audio engine restart failed: \(error.localizedDescription)")
+            scheduleRecovery()
         }
     }
 }

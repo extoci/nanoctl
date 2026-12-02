@@ -504,6 +504,18 @@ impl StereoResampler {
     }
 }
 
+// Keep framing separate from the device callback so capacity and sample order
+// can be checked without a WASAPI device.
+#[cfg(any(target_os = "windows", test))]
+fn take_pcm_frame(accumulator: &mut Vec<i16>) -> Option<Vec<i16>> {
+    if accumulator.len() < SAMPLES {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(SAMPLES);
+    frame.extend(accumulator.drain(..SAMPLES));
+    Some(frame)
+}
+
 #[cfg(target_os = "windows")]
 fn windows_stream<T>(
     device: &cpal::Device,
@@ -534,9 +546,7 @@ where
                 let left: f32 = input[0].to_sample();
                 let right: f32 = input[1.min(channels - 1)].to_sample();
                 resampler.push_stereo([left, right], &mut frame);
-                while frame.len() >= SAMPLES {
-                    let remainder = frame.split_off(SAMPLES);
-                    let ready = std::mem::replace(&mut frame, remainder);
+                while let Some(ready) = take_pcm_frame(&mut frame) {
                     let _ = sender.try_send(ready);
                 }
             }
@@ -1053,6 +1063,38 @@ mod tests {
     }
 
     #[test]
+    fn pcm_accumulator_retains_capacity_and_stereo_order_across_sample_rates() {
+        for source_rate in [44_100, 48_000, 96_000] {
+            let mut resampler = StereoResampler::new(source_rate);
+            let mut accumulator = Vec::with_capacity(SAMPLES + 4);
+            let capacity = accumulator.capacity();
+            let allocation = accumulator.as_ptr();
+            let mut frames = 0;
+            let mut sample_count = 0;
+            // One second of distinct stereo channels, in 10 ms capture callbacks.
+            for _ in 0..100 {
+                for _ in 0..source_rate / 100 {
+                    let before = accumulator.len();
+                    resampler.push_stereo([0.25, -0.5], &mut accumulator);
+                    sample_count += accumulator.len() - before;
+                    while let Some(frame) = take_pcm_frame(&mut accumulator) {
+                        assert_eq!(frame.len(), SAMPLES);
+                        assert!(frame.chunks_exact(2).all(|pair| {
+                            pair == [StereoResampler::to_i16(0.25), StereoResampler::to_i16(-0.5)]
+                        }));
+                        assert_eq!(accumulator.capacity(), capacity);
+                        assert_eq!(accumulator.as_ptr(), allocation);
+                        frames += 1;
+                    }
+                }
+            }
+            assert!(frames >= 49);
+            assert_eq!(frames * SAMPLES + accumulator.len(), sample_count);
+            assert!(accumulator.len() < SAMPLES);
+        }
+    }
+
+    #[test]
     fn stereo_resampler_passthrough_at_48khz_is_bit_exact() {
         let mut resampler = StereoResampler::new(48_000);
         let mut out = Vec::new();
@@ -1078,7 +1120,8 @@ mod tests {
             let frames = actual.len() / 2;
             for i in 16..frames.saturating_sub(16) {
                 let t = i as f64 / 48_000.0;
-                let expected = (2.0 * std::f64::consts::PI * freq_hz * t).sin() * 0.8 * f64::from(i16::MAX);
+                let expected =
+                    (2.0 * std::f64::consts::PI * freq_hz * t).sin() * 0.8 * f64::from(i16::MAX);
                 let got = f64::from(actual[i * 2]);
                 signal_power += expected * expected;
                 let err = got - expected;

@@ -116,6 +116,63 @@ final class OpusAudioPlayoutTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(state.queuedUntil), 0.0935, accuracy: 0.000_001)
     }
 
+    func testMaximumReserveStartsWithATrimmedFirstBuffer() throws {
+        var state = stateWithMaximumJitterReserve()
+        XCTAssertEqual(state.effectiveReserveDuration, 0.080)
+        for sequence in UInt32(0)..<5 {
+            let time = 10 + Double(sequence) * OpusAudioPlayout.frameDuration
+            state.receive(sequence: sequence, timestamp: sequence * 960, opus: Data([1]), at: time)
+            guard state.nextFrame(at: time) != nil else {
+                return XCTFail("Priming filled the queue before reaching the reserve")
+            }
+            let start = state.didSchedule(duration: sequence == 0 ? 0.0135 : 0.020, concealed: false, at: time)
+            XCTAssertEqual(start, sequence == 4)
+        }
+        XCTAssertTrue(state.isPlaying)
+        XCTAssertEqual(try XCTUnwrap(state.queuedUntil), 10.1735, accuracy: 0.000_001)
+    }
+
+    func testFullPrimingQueueStartsEvenWhenBuffersCannotReachReserve() {
+        var state = stateWithMaximumJitterReserve()
+        // Exercise the last-resort capacity guard with buffers shorter than
+        // normal Opus frames. A full, paused queue can never deliver completions.
+        for sequence in UInt32(0)..<10 {
+            state.receive(sequence: sequence, timestamp: sequence * 960, opus: Data([1]), at: 10)
+            guard state.nextFrame(at: 10) != nil else { break }
+            if state.didSchedule(duration: 0.001, concealed: false, at: 10) { break }
+        }
+        XCTAssertTrue(state.isPlaying)
+        XCTAssertLessThan(state.queuedBuffers, 10)
+        state.didComplete()
+        XCTAssertNotNil(state.nextFrame(at: 10))
+    }
+
+    func testMaximumReserveStartsAfterPrimingExhaustsConcealment() throws {
+        var state = stateWithMaximumJitterReserve()
+        state.receive(sequence: 0, timestamp: 0, opus: Data([1]), at: 10)
+        XCTAssertNotNil(state.nextFrame(at: 10))
+        XCTAssertFalse(state.didSchedule(duration: 0.0135, concealed: false, at: 10))
+        for loss in 1...2 {
+            let deadline = try XCTUnwrap(state.nextWakeup)
+            guard case .concealment? = state.nextFrame(at: deadline) else {
+                return XCTFail("Expected concealment at the priming deadline")
+            }
+            XCTAssertEqual(state.didSchedule(duration: 0.020, concealed: true, at: deadline), loss == 2)
+        }
+        XCTAssertTrue(state.isPlaying)
+    }
+
+    private func stateWithMaximumJitterReserve() -> OpusAudioPlayout {
+        var state = OpusAudioPlayout()
+        // Bursts 140 ms apart keep the sequence window live and raise the
+        // RFC 3550 jitter estimate to the maximum adaptive reserve.
+        for sequence in UInt32(0)..<64 {
+            state.receive(sequence: sequence, timestamp: sequence * 960, opus: Data([1]),
+                          at: Double(sequence / 2) * 0.140)
+        }
+        return state
+    }
+
     func testFirstPacketLossDuringPrimingHasABoundedWait() throws {
         var playback = Playback()
         playback.receive(0, at: 0)
