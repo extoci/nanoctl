@@ -2,8 +2,8 @@
 
 use crate::AppView;
 use crate::controller_hub::{
-    ControllerCommand, ControllerHub, ControllerKind, ControllerState, preview_dualsense_state,
-    preview_dualshock4_state,
+    ControllerCommand, ControllerHub, ControllerKind, ControllerState, OutputPatch, OutputPulses,
+    preview_dualsense_state, preview_dualshock4_state,
 };
 use crate::dualsense::{
     DS4_PREVIEW_COLORWAYS, DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS,
@@ -93,10 +93,7 @@ pub struct ControllersUi {
     pub preview_started: Instant,
     pub preview_output: DualSenseOutput,
     pub preview_rainbow: bool,
-    pub preview_pulse_until: Option<Instant>,
-    pub preview_trigger_until: Option<Instant>,
-    pub preview_rumble_restore: Option<(u8, u8)>,
-    pub preview_trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
+    pub preview_pulses: OutputPulses,
     pub preview_colorway_idx: usize,
     pub trigger_target: TriggerTarget,
     pub active_tab: InspectorTab,
@@ -128,10 +125,7 @@ impl Default for ControllersUi {
             preview_started: Instant::now(),
             preview_output: DualSenseOutput::default(),
             preview_rainbow: false,
-            preview_pulse_until: None,
-            preview_trigger_until: None,
-            preview_rumble_restore: None,
-            preview_trigger_restore: None,
+            preview_pulses: OutputPulses::default(),
             preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
             active_tab: InspectorTab::Overview,
@@ -161,26 +155,26 @@ impl ControllersUi {
         self.preview_started = Instant::now();
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self, cx: &mut gpui::App, window: Option<&mut Window>) {
+        self.shutdown();
+        if let Some(frame) = self.prev_3d_frame.take() {
+            cx.drop_image(frame, window);
+        }
+        self.frame_3d_key = None;
+    }
+
+    pub fn shutdown(&mut self) {
         if let Some(mut hub) = self.hub.take() {
             hub.shutdown();
         }
         self.preview = false;
-        self.preview_pulse_until = None;
-        self.preview_trigger_until = None;
-        self.preview_rumble_restore = None;
-        self.preview_trigger_restore = None;
+        self.preview_pulses = OutputPulses::default();
         self.dragging_3d = false;
         self.last_drag_pos = None;
-        self.prev_3d_frame = None;
-        self.frame_3d_key = None;
     }
 
     pub fn stop_actuators(&mut self) {
-        self.preview_pulse_until = None;
-        self.preview_trigger_until = None;
-        self.preview_rumble_restore = None;
-        self.preview_trigger_restore = None;
+        self.preview_pulses = OutputPulses::default();
         self.preview_output.rumble_left = 0;
         self.preview_output.rumble_right = 0;
         self.preview_output.left_trigger = TriggerEffect::Off;
@@ -193,22 +187,8 @@ impl ControllersUi {
     }
 
     fn expire_preview_effects(&mut self) {
-        let now = Instant::now();
-        if self.preview_pulse_until.is_some_and(|until| now >= until) {
-            self.preview_pulse_until = None;
-            let (left, right) = self.preview_rumble_restore.take().unwrap_or((0, 0));
-            self.preview_output.rumble_left = left;
-            self.preview_output.rumble_right = right;
-        }
-        if self.preview_trigger_until.is_some_and(|until| now >= until) {
-            self.preview_trigger_until = None;
-            let (left, right) = self
-                .preview_trigger_restore
-                .take()
-                .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
-            self.preview_output.left_trigger = left;
-            self.preview_output.right_trigger = right;
-        }
+        self.preview_pulses
+            .expire(&mut self.preview_output, Instant::now());
     }
 
     pub fn active_controller(&mut self) -> (Vec<ControllerState>, Option<ControllerState>) {
@@ -296,32 +276,28 @@ impl ControllersUi {
         }
     }
 
-    pub fn apply_output(&mut self, id: &str, output: DualSenseOutput) {
+    pub fn apply_output(&mut self, id: &str, patch: OutputPatch) {
         if id.starts_with("preview:") {
-            self.preview_pulse_until = None;
-            self.preview_trigger_until = None;
-            self.preview_rumble_restore = None;
-            self.preview_trigger_restore = None;
-            self.preview_output = output;
+            self.preview_pulses
+                .apply_patch(&mut self.preview_output, patch);
             return;
         }
         if let Some(hub) = &self.hub {
             hub.send(ControllerCommand::SetOutput {
                 id: id.to_string(),
-                output,
+                patch,
             });
         }
     }
 
     pub fn pulse_rumble(&mut self, id: &str, left: u8, right: u8, duration_ms: u64) {
         if id.starts_with("preview:") {
-            self.preview_rumble_restore.get_or_insert((
-                self.preview_output.rumble_left,
-                self.preview_output.rumble_right,
-            ));
-            self.preview_output.rumble_left = left;
-            self.preview_output.rumble_right = right;
-            self.preview_pulse_until = Some(Instant::now() + Duration::from_millis(duration_ms));
+            self.preview_pulses.pulse_rumble(
+                &mut self.preview_output,
+                left,
+                right,
+                Instant::now() + Duration::from_millis(duration_ms.max(50)),
+            );
             return;
         }
         if let Some(hub) = &self.hub {
@@ -346,13 +322,12 @@ impl ControllersUi {
             TriggerTarget::Right => (TriggerEffect::Off, effect),
         };
         if id.starts_with("preview:") {
-            self.preview_trigger_restore.get_or_insert((
-                self.preview_output.left_trigger,
-                self.preview_output.right_trigger,
-            ));
-            self.preview_output.left_trigger = left;
-            self.preview_output.right_trigger = right;
-            self.preview_trigger_until = Some(Instant::now() + Duration::from_millis(duration_ms));
+            self.preview_pulses.pulse_triggers(
+                &mut self.preview_output,
+                left,
+                right,
+                Instant::now() + Duration::from_millis(duration_ms.max(50)),
+            );
             return;
         }
         if let Some(hub) = &self.hub {
@@ -380,10 +355,7 @@ impl ControllersUi {
 
     pub fn reset_outputs(&mut self, id: &str) {
         if id.starts_with("preview:") {
-            self.preview_pulse_until = None;
-            self.preview_trigger_until = None;
-            self.preview_rumble_restore = None;
-            self.preview_trigger_restore = None;
+            self.preview_pulses = OutputPulses::default();
             self.preview_output = DualSenseOutput::default();
             self.preview_rainbow = false;
             return;
@@ -461,6 +433,8 @@ fn calibrated_stick(raw: [f32; 2], center: [f32; 2], deadzone_percent: u8) -> [f
 
 fn transformed_controller(ctrl: &ControllerState, ui: &ControllersUi) -> ControllerState {
     let mut out = ctrl.clone();
+    out.left_stick = calibrated_stick(ctrl.left_stick, ui.left_center, ui.deadzone_percent);
+    out.right_stick = calibrated_stick(ctrl.right_stick, ui.right_center, ui.deadzone_percent);
     if ui.swap_sticks {
         std::mem::swap(&mut out.left_stick, &mut out.right_stick);
     }
@@ -468,8 +442,6 @@ fn transformed_controller(ctrl: &ControllerState, ui: &ControllersUi) -> Control
         out.left_stick[1] = -out.left_stick[1];
         out.right_stick[1] = -out.right_stick[1];
     }
-    out.left_stick = calibrated_stick(out.left_stick, ui.left_center, ui.deadzone_percent);
-    out.right_stick = calibrated_stick(out.right_stick, ui.right_center, ui.deadzone_percent);
     out
 }
 
@@ -565,8 +537,10 @@ fn render_cached_3d(
     phase_secs: f32,
 ) -> Option<Arc<RenderImage>> {
     let key = visual_fingerprint(ctrl, ui.orbit_yaw, ui.orbit_pitch, ui.use_imu);
-    let rumble_active = ctrl.output.rumble_left > 0 || ctrl.output.rumble_right > 0;
-    if !rumble_active
+    let animated = ctrl.output.rumble_left > 0
+        || ctrl.output.rumble_right > 0
+        || ctrl.output.mute_led == MuteLedMode::Pulse;
+    if !animated
         && ui.frame_3d_key == Some(key)
         && let Some(frame) = &ui.prev_3d_frame
     {
@@ -732,9 +706,9 @@ pub fn render_controllers_view(
                 .child(if compact { "‹" } else { "‹ Back" })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.show_controllers = false;
-                        this.controllers.close();
+                        this.controllers.close(cx, Some(window));
                         this.editing = true;
                         cx.notify();
                     }),
@@ -1945,22 +1919,18 @@ fn render_triggers_tab(
             label,
             trigger_preset_active(current_effect, effect),
             &id,
-            out,
             target,
             is_ds,
             effect,
         ));
     }
-    let params = render_trigger_params(cx, current_effect, &id, out, target, is_ds, rgb(0x8f98a5));
+    let params = render_trigger_params(cx, current_effect, &id, target, is_ds, rgb(0x8f98a5));
 
     let id_test = id.clone();
     let id_l = id.clone();
     let id_r = id.clone();
     let id_b = id.clone();
     let id_s = id.clone();
-    let mut stop_out = out;
-    stop_out.rumble_left = 0;
-    stop_out.rumble_right = 0;
 
     div()
         .flex()
@@ -2038,7 +2008,6 @@ fn render_triggers_tab(
                     "L",
                     out.rumble_left,
                     &id,
-                    out,
                     hid,
                     true,
                     rgb(0x8f98a5),
@@ -2048,7 +2017,6 @@ fn render_triggers_tab(
                     "R",
                     out.rumble_right,
                     &id,
-                    out,
                     hid,
                     false,
                     rgb(0x8f98a5),
@@ -2082,7 +2050,14 @@ fn render_triggers_tab(
                         ))
                         .child(text_tab(cx, "rumble-stop", "Stop", false, move |this| {
                             if hid {
-                                this.controllers.apply_output(&id_s, stop_out);
+                                this.controllers.apply_output(
+                                    &id_s,
+                                    OutputPatch {
+                                        rumble_left: Some(0),
+                                        rumble_right: Some(0),
+                                        ..Default::default()
+                                    },
+                                );
                             }
                         })),
                 ),
@@ -2108,8 +2083,10 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
     for (color, name) in presets {
         let active = !ctrl.rainbow && out.lightbar_rgb == color;
         let id_c = id.clone();
-        let mut next = out;
-        next.lightbar_rgb = color;
+        let next = OutputPatch {
+            lightbar_rgb: Some(color),
+            ..Default::default()
+        };
         swatches = swatches.child(
             div()
                 .id(SharedString::from(format!("sw-{name}")))
@@ -2139,8 +2116,10 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
         let bit = 1u8 << i;
         let on = (out.player_leds & bit) != 0;
         let id_c = id.clone();
-        let mut next = out;
-        next.player_leds ^= bit;
+        let next = OutputPatch {
+            player_leds: Some(out.player_leds ^ bit),
+            ..Default::default()
+        };
         player_dots = player_dots.child(
             div()
                 .id(SharedString::from(format!("pled-{i}")))
@@ -2351,8 +2330,12 @@ fn color_channel_bar(
     let mut track = div().flex_1().flex().items_center().gap(px(2.));
     for step in 0..=10u8 {
         let id_c = ctrl_id.to_string();
-        let mut next = out;
-        next.lightbar_rgb[channel] = ((step as f32 / 10.0) * 255.0).round() as u8;
+        let mut color = out.lightbar_rgb;
+        color[channel] = ((step as f32 / 10.0) * 255.0).round() as u8;
+        let next = OutputPatch {
+            lightbar_rgb: Some(color),
+            ..Default::default()
+        };
         track = track.child(
             div()
                 .id(SharedString::from(format!("cc-{prefix}-{step}")))
@@ -2690,8 +2673,10 @@ fn brightness_tab(
     mode: LightbarBrightness,
 ) -> impl IntoElement {
     let id_c = id.to_string();
-    let mut next = out;
-    next.lightbar_brightness = mode;
+    let next = OutputPatch {
+        lightbar_brightness: Some(mode),
+        ..Default::default()
+    };
     text_tab(
         cx,
         format!("br-{label}"),
@@ -2714,8 +2699,10 @@ fn mute_tab(
     mode: MuteLedMode,
 ) -> impl IntoElement {
     let id_c = id.to_string();
-    let mut next = out;
-    next.mute_led = mode;
+    let next = OutputPatch {
+        mute_led: Some(mode),
+        ..Default::default()
+    };
     text_tab(
         cx,
         format!("mu-{label}"),
@@ -2729,21 +2716,13 @@ fn mute_tab(
     )
 }
 
-fn apply_trigger_effect(
-    out: DualSenseOutput,
-    target: TriggerTarget,
-    effect: TriggerEffect,
-) -> DualSenseOutput {
-    let mut next = out;
-    match target {
-        TriggerTarget::Both => {
-            next.left_trigger = effect;
-            next.right_trigger = effect;
-        }
-        TriggerTarget::Left => next.left_trigger = effect,
-        TriggerTarget::Right => next.right_trigger = effect,
+fn trigger_patch(target: TriggerTarget, effect: TriggerEffect) -> OutputPatch {
+    OutputPatch {
+        left_trigger: matches!(target, TriggerTarget::Both | TriggerTarget::Left).then_some(effect),
+        right_trigger: matches!(target, TriggerTarget::Both | TriggerTarget::Right)
+            .then_some(effect),
+        ..Default::default()
     }
-    next
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2753,13 +2732,12 @@ fn trigger_preset_tab(
     label: &str,
     active: bool,
     ctrl_id: &str,
-    out: DualSenseOutput,
     target: TriggerTarget,
     enabled: bool,
     effect: TriggerEffect,
 ) -> impl IntoElement {
     let id_c = ctrl_id.to_string();
-    let next = apply_trigger_effect(out, target, effect);
+    let next = trigger_patch(target, effect);
     text_tab(cx, id.to_string(), label, active, move |this| {
         if enabled {
             this.controllers.apply_output(&id_c, next);
@@ -2771,7 +2749,6 @@ fn render_trigger_params(
     cx: &Context<AppView>,
     effect: TriggerEffect,
     ctrl_id: &str,
-    out: DualSenseOutput,
     target: TriggerTarget,
     enabled: bool,
     muted: gpui::Rgba,
@@ -2794,8 +2771,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Feedback {
                                 position: v,
@@ -2815,8 +2791,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Feedback {
                                 position,
@@ -2846,8 +2821,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Weapon {
                                 start: v,
@@ -2868,8 +2842,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Weapon {
                                 start: start.min(v.saturating_sub(1)).max(2),
@@ -2890,8 +2863,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Weapon {
                                 start,
@@ -2924,8 +2896,7 @@ fn render_trigger_params(
                         enabled,
                         muted,
                         move |v| {
-                            apply_trigger_effect(
-                                out,
+                            trigger_patch(
                                 target,
                                 TriggerEffect::Vibration {
                                     position: v,
@@ -2946,8 +2917,7 @@ fn render_trigger_params(
                         enabled,
                         muted,
                         move |v| {
-                            apply_trigger_effect(
-                                out,
+                            trigger_patch(
                                 target,
                                 TriggerEffect::Vibration {
                                     position,
@@ -2969,8 +2939,7 @@ fn render_trigger_params(
                         muted,
                         move |v| {
                             let hz = ((v as f32 / 8.0) * 60.0).round().clamp(5.0, 60.0) as u8;
-                            apply_trigger_effect(
-                                out,
+                            trigger_patch(
                                 target,
                                 TriggerEffect::Vibration {
                                     position,
@@ -3003,8 +2972,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Bow {
                                 start: v,
@@ -3026,8 +2994,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Bow {
                                 start,
@@ -3049,8 +3016,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::Bow {
                                 start,
@@ -3083,8 +3049,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::SlopeFeedback {
                                 start,
@@ -3106,8 +3071,7 @@ fn render_trigger_params(
                     enabled,
                     muted,
                     move |v| {
-                        apply_trigger_effect(
-                            out,
+                        trigger_patch(
                             target,
                             TriggerEffect::SlopeFeedback {
                                 start,
@@ -3133,7 +3097,7 @@ fn step_bar(
     ctrl_id: &str,
     enabled: bool,
     muted: gpui::Rgba,
-    build: impl Fn(u8) -> DualSenseOutput + Copy + 'static,
+    build: impl Fn(u8) -> OutputPatch + Copy + 'static,
 ) -> impl IntoElement {
     let mut track = div().flex_1().flex().items_center().gap(px(2.));
     for v in min..=max {
@@ -3186,7 +3150,6 @@ fn rumble_bar(
     label: &str,
     value: u8,
     id: &str,
-    out: DualSenseOutput,
     enabled: bool,
     is_left: bool,
     muted: gpui::Rgba,
@@ -3198,12 +3161,11 @@ fn rumble_bar(
         let filled = s <= active_step && value > 0;
         let next_val = ((s as f32 / 10.0) * 255.0).round() as u8;
         let id_c = id.to_string();
-        let mut next = out;
-        if is_left {
-            next.rumble_left = next_val;
-        } else {
-            next.rumble_right = next_val;
-        }
+        let next = OutputPatch {
+            rumble_left: is_left.then_some(next_val),
+            rumble_right: (!is_left).then_some(next_val),
+            ..Default::default()
+        };
         track = track.child(
             div()
                 .id(SharedString::from(format!(
@@ -3263,6 +3225,25 @@ mod tests {
         );
         c.id = id.into();
         c
+    }
+
+    #[test]
+    fn neutral_calibration_precedes_stick_swap_and_inversion() {
+        let mut c = sample_controller("hid:test");
+        c.left_stick = [0.0, 0.1];
+        c.right_stick = [-0.05, -0.2];
+        for swap_sticks in [false, true] {
+            let ui = ControllersUi {
+                invert_stick_y: true,
+                swap_sticks,
+                left_center: c.left_stick,
+                right_center: c.right_stick,
+                ..Default::default()
+            };
+            let mapped = transformed_controller(&c, &ui);
+            assert_eq!(mapped.left_stick, [0.0, 0.0]);
+            assert_eq!(mapped.right_stick, [0.0, 0.0]);
+        }
     }
 
     #[test]
@@ -3438,8 +3419,10 @@ mod tests {
             TriggerEffect::Vibration { .. }
         ));
         assert_eq!(ui.preview_output.right_trigger, TriggerEffect::Off);
-        std::thread::sleep(Duration::from_millis(4));
-        ui.expire_preview_effects();
+        ui.preview_pulses.expire(
+            &mut ui.preview_output,
+            Instant::now() + Duration::from_secs(1),
+        );
         assert_eq!(ui.preview_output.left_trigger, held_left);
         assert_eq!(ui.preview_output.right_trigger, held_right);
 
@@ -3447,8 +3430,10 @@ mod tests {
         ui.pulse_rumble("preview:test", 255, 255, 1);
         assert_eq!(ui.preview_output.rumble_left, 255);
         assert_eq!(ui.preview_output.rumble_right, 255);
-        std::thread::sleep(Duration::from_millis(4));
-        ui.expire_preview_effects();
+        ui.preview_pulses.expire(
+            &mut ui.preview_output,
+            Instant::now() + Duration::from_secs(1),
+        );
         assert_eq!(ui.preview_output.rumble_left, 33);
         assert_eq!(ui.preview_output.rumble_right, 44);
     }

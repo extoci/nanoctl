@@ -39,13 +39,11 @@ pub enum Event {
     },
     Stats(StreamStats),
     Log(String),
-    Error(String),
     Closed {
         generation: u64,
         reason: String,
         reconnecting: bool,
     },
-    ClipboardAvailable,
     ClipboardText(String),
     AudioOutputs(Vec<AudioOutput>, Option<String>),
     InputReady,

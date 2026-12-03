@@ -34,16 +34,10 @@ mod decoder {
     }
     #[derive(Clone)]
     pub struct SendFrame;
-    pub struct Decoder {
-        pub decoded: u64,
-        pub dropped: u64,
-    }
+    pub struct Decoder;
     impl Decoder {
         pub fn new(_codec: Codec, _tx: mpsc::Sender<Result<SendFrame, String>>) -> Self {
-            Self {
-                decoded: 0,
-                dropped: 0,
-            }
+            Self
         }
         pub fn decode(&mut self, _au: &[u8], _key: bool, _seq: u32) -> Result<()> {
             Ok(())
@@ -171,7 +165,7 @@ impl Render for AppView {
                     }
                 }
                 Event::Stats(s) => self.stats = Some(s),
-                Event::Log(s) | Event::Error(s) => {
+                Event::Log(s) => {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
                 }
@@ -213,7 +207,6 @@ impl Render for AppView {
                         )
                     }
                 }
-                Event::ClipboardAvailable => {}
                 Event::AudioOutputs(o, sel) => {
                     self.audio_outputs = o;
                     if let Some(sel) = sel {
@@ -1226,10 +1219,10 @@ fn host_card(
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
                 if online {
                     this.address = click_url.clone();
-                    this.start(cx)
+                    this.start(window, cx)
                 }
             }),
         )
@@ -1278,9 +1271,9 @@ fn recent_row(
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, _, window, cx| {
                 this.address = click_recent.clone();
-                this.start(cx)
+                this.start(window, cx)
             }),
         )
 }
@@ -2523,9 +2516,9 @@ impl AppView {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                        cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.start(cx)
+                                            this.start(window, cx)
                                         }),
                                     ),
                             ),
@@ -2608,7 +2601,7 @@ impl AppView {
                     ),
             )
     }
-    fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.address.trim().is_empty() {
             return;
         }
@@ -2619,7 +2612,7 @@ impl AppView {
         };
         self.host_key = ep.key();
         self.show_controllers = false;
-        self.controllers.close();
+        self.controllers.close(cx, Some(window));
         self.manual_connect_open = false;
         self.editing = false;
         self.store.remember(&self.address);
@@ -2746,7 +2739,7 @@ impl AppView {
             if self.show_controllers {
                 if e.keystroke.key == "escape" {
                     self.show_controllers = false;
-                    self.controllers.close();
+                    self.controllers.close(cx, Some(window));
                     self.editing = true;
                     cx.notify();
                 }
@@ -2784,7 +2777,7 @@ impl AppView {
                     return;
                 }
                 if e.keystroke.key == "enter" {
-                    self.start(cx);
+                    self.start(window, cx);
                     return;
                 }
                 if e.keystroke.key == "backspace" {
@@ -3072,7 +3065,7 @@ impl AppView {
 impl Drop for AppView {
     fn drop(&mut self) {
         self.release_remote_inputs();
-        self.controllers.close();
+        self.controllers.shutdown();
         if let Some(mut child) = self.agent_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -3145,6 +3138,7 @@ fn host_tcp_target(url: &url::Url) -> Option<(String, u16)> {
     Some((host, port))
 }
 // Paint exactly the rectangle used to normalize remote pointer coordinates.
+#[cfg(any(target_os = "macos", test))]
 const VIDEO_OBJECT_FIT: gpui::ObjectFit = gpui::ObjectFit::Fill;
 
 #[derive(Default)]
@@ -3466,7 +3460,7 @@ fn main() {
                     let (tx, rx) = async_channel::unbounded();
                     let recents = store.recents.clone();
                     discover_hosts(recents, tx.clone());
-                    cx.new(|cx| AppView {
+                    let view = cx.new(|cx| AppView {
                         store,
                         address: addr,
                         editing: true,
@@ -3522,7 +3516,14 @@ fn main() {
                         controllers: controllers_view::ControllersUi::default(),
                         manual_connect_open: false,
                         hosts_loading: true,
-                    })
+                    });
+                    view.update(cx, |_, cx| {
+                        cx.on_release(|this: &mut AppView, cx| {
+                            this.controllers.close(cx, None);
+                        })
+                        .detach();
+                    });
+                    view
                 },
             )
             .unwrap();
@@ -3600,6 +3601,7 @@ impl RemoteKeys {
             .filter_map(|(code, key)| encode_key(false, false, &code, &key))
             .collect()
     }
+
     #[cfg(test)]
     fn clear(&mut self) {
         self.0.clear();
@@ -4391,7 +4393,7 @@ mod windowing_tests {
             Event::Progress("Media"),
             Event::InputReady,
             Event::Stats(test_stream_stats()),
-            Event::Error("Waiting for video".into()),
+            Event::Log("Waiting for video".into()),
         ] {
             state.observe(1, &event);
             assert!(state.reconnecting);

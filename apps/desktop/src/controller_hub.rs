@@ -88,6 +88,18 @@ pub struct ControllerSnapshot {
     pub hid_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputPatch {
+    pub lightbar_rgb: Option<[u8; 3]>,
+    pub lightbar_brightness: Option<LightbarBrightness>,
+    pub player_leds: Option<u8>,
+    pub mute_led: Option<MuteLedMode>,
+    pub rumble_left: Option<u8>,
+    pub rumble_right: Option<u8>,
+    pub left_trigger: Option<TriggerEffect>,
+    pub right_trigger: Option<TriggerEffect>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ControllerCommand {
     HostFeedback {
@@ -96,7 +108,7 @@ pub enum ControllerCommand {
     },
     SetOutput {
         id: String,
-        output: DualSenseOutput,
+        patch: OutputPatch,
     },
     PulseRumble {
         id: String,
@@ -130,14 +142,114 @@ struct OpenSonyHid {
     state: ControllerState,
     sequence: u8,
     bt_fade_cleared: bool,
-    rumble_until: Option<Instant>,
-    rumble_restore: Option<(u8, u8)>,
-    trigger_until: Option<Instant>,
-    trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
+    pulses: OutputPulses,
     reports_in_window: u32,
     window_start: Instant,
     rainbow_phase: f32,
     last_rainbow_write: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct OutputPulses {
+    rumble_until: Option<Instant>,
+    rumble_restore: Option<(u8, u8)>,
+    trigger_until: Option<Instant>,
+    trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
+}
+
+impl OutputPulses {
+    pub(crate) fn apply_patch(&mut self, output: &mut DualSenseOutput, patch: OutputPatch) {
+        if let Some(rgb) = patch.lightbar_rgb {
+            output.lightbar_rgb = rgb;
+        }
+        if let Some(brightness) = patch.lightbar_brightness {
+            output.lightbar_brightness = brightness;
+        }
+        if let Some(leds) = patch.player_leds {
+            output.player_leds = leds;
+        }
+        if let Some(mode) = patch.mute_led {
+            output.mute_led = mode;
+        }
+        // A manual actuator edit ends that group's test pulse. Restore the
+        // untouched side so it cannot retain a pulse value without a deadline.
+        if patch.rumble_left.is_some() || patch.rumble_right.is_some() {
+            self.rumble_until = None;
+            if let Some((left, right)) = self.rumble_restore.take() {
+                output.rumble_left = left;
+                output.rumble_right = right;
+            }
+            if let Some(left) = patch.rumble_left {
+                output.rumble_left = left;
+            }
+            if let Some(right) = patch.rumble_right {
+                output.rumble_right = right;
+            }
+        }
+        if patch.left_trigger.is_some() || patch.right_trigger.is_some() {
+            self.trigger_until = None;
+            if let Some((left, right)) = self.trigger_restore.take() {
+                output.left_trigger = left;
+                output.right_trigger = right;
+            }
+            if let Some(left) = patch.left_trigger {
+                output.left_trigger = left;
+            }
+            if let Some(right) = patch.right_trigger {
+                output.right_trigger = right;
+            }
+        }
+    }
+
+    pub(crate) fn pulse_rumble(
+        &mut self,
+        output: &mut DualSenseOutput,
+        left: u8,
+        right: u8,
+        until: Instant,
+    ) {
+        self.rumble_restore
+            .get_or_insert((output.rumble_left, output.rumble_right));
+        output.rumble_left = left;
+        output.rumble_right = right;
+        self.rumble_until = Some(until);
+    }
+
+    pub(crate) fn pulse_triggers(
+        &mut self,
+        output: &mut DualSenseOutput,
+        left: TriggerEffect,
+        right: TriggerEffect,
+        until: Instant,
+    ) {
+        self.trigger_restore
+            .get_or_insert((output.left_trigger, output.right_trigger));
+        output.left_trigger = left;
+        output.right_trigger = right;
+        self.trigger_until = Some(until);
+    }
+
+    pub(crate) fn expire(&mut self, output: &mut DualSenseOutput, now: Instant) -> bool {
+        let mut changed = false;
+        if self.trigger_until.is_some_and(|until| now >= until) {
+            self.trigger_until = None;
+            let (left, right) = self
+                .trigger_restore
+                .take()
+                .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
+            output.left_trigger = left;
+            output.right_trigger = right;
+            changed = true;
+        }
+        if self.rumble_until.is_some_and(|until| now >= until) {
+            self.rumble_until = None;
+            let (left, right) = self.rumble_restore.take().unwrap_or((0, 0));
+            output.rumble_left = left;
+            output.rumble_right = right;
+            changed = true;
+        }
+        changed
+    }
 }
 
 impl OpenSonyHid {
@@ -166,10 +278,7 @@ impl OpenSonyHid {
 
     fn reset_and_flush(&mut self) {
         self.state.rainbow = false;
-        self.rumble_until = None;
-        self.rumble_restore = None;
-        self.trigger_until = None;
-        self.trigger_restore = None;
+        self.pulses = OutputPulses::default();
         self.state.output = DualSenseOutput::default();
         self.write_output();
     }
@@ -179,8 +288,7 @@ impl OpenSonyHid {
         self.state.output.rumble_right = 0;
         self.state.output.left_trigger = TriggerEffect::Off;
         self.state.output.right_trigger = TriggerEffect::Off;
-        self.rumble_restore = None;
-        self.trigger_restore = None;
+        self.pulses = OutputPulses::default();
         self.write_output();
     }
 }
@@ -303,11 +411,12 @@ fn run_worker(
                         if apply_host_feedback(&mut dev.state.output, &feedback) {
                             match &feedback {
                                 GamepadFeedback::Rumble { duration_ms, .. } => {
-                                    dev.rumble_until =
+                                    dev.pulses.rumble_until =
                                         Some(Instant::now() + feedback_duration(*duration_ms));
                                 }
                                 GamepadFeedback::TriggerRumble { .. } => {
-                                    dev.trigger_until = Some(Instant::now() + feedback_duration(0));
+                                    dev.pulses.trigger_until =
+                                        Some(Instant::now() + feedback_duration(0));
                                 }
                                 _ => {}
                             }
@@ -365,13 +474,9 @@ fn run_worker(
                         }
                     }
                 }
-                ControllerCommand::SetOutput { id, output } => {
+                ControllerCommand::SetOutput { id, patch } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.state.output = output;
-                        dev.rumble_until = None;
-                        dev.rumble_restore = None;
-                        dev.trigger_until = None;
-                        dev.trigger_restore = None;
+                        dev.pulses.apply_patch(&mut dev.state.output, patch);
                         dev.write_output();
                     }
                 }
@@ -382,14 +487,12 @@ fn run_worker(
                     duration_ms,
                 } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.rumble_restore.get_or_insert((
-                            dev.state.output.rumble_left,
-                            dev.state.output.rumble_right,
-                        ));
-                        dev.state.output.rumble_left = left;
-                        dev.state.output.rumble_right = right;
-                        dev.rumble_until =
-                            Some(Instant::now() + Duration::from_millis(duration_ms.max(50)));
+                        dev.pulses.pulse_rumble(
+                            &mut dev.state.output,
+                            left,
+                            right,
+                            Instant::now() + Duration::from_millis(duration_ms.max(50)),
+                        );
                         dev.write_output();
                     }
                 }
@@ -400,14 +503,12 @@ fn run_worker(
                     duration_ms,
                 } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
-                        dev.trigger_restore.get_or_insert((
-                            dev.state.output.left_trigger,
-                            dev.state.output.right_trigger,
-                        ));
-                        dev.state.output.left_trigger = left;
-                        dev.state.output.right_trigger = right;
-                        dev.trigger_until =
-                            Some(Instant::now() + Duration::from_millis(duration_ms.max(50)));
+                        dev.pulses.pulse_triggers(
+                            &mut dev.state.output,
+                            left,
+                            right,
+                            Instant::now() + Duration::from_millis(duration_ms.max(50)),
+                        );
                         dev.write_output();
                     }
                 }
@@ -426,7 +527,6 @@ fn run_worker(
                 }
                 ControllerCommand::StopActuators => {
                     for dev in sony_devices.values_mut() {
-                        dev.rumble_until = None;
                         dev.stop_actuators_on_close();
                     }
                 }
@@ -560,10 +660,7 @@ fn run_worker(
                                     state,
                                     sequence: 0,
                                     bt_fade_cleared: false,
-                                    rumble_until: None,
-                                    rumble_restore: None,
-                                    trigger_until: None,
-                                    trigger_restore: None,
+                                    pulses: OutputPulses::default(),
                                     reports_in_window: 0,
                                     window_start: Instant::now(),
                                     rainbow_phase: 0.0,
@@ -620,23 +717,7 @@ fn run_worker(
                 dev.reports_in_window = 0;
                 dev.window_start = now;
             }
-            if dev.trigger_until.is_some_and(|until| now >= until) {
-                dev.trigger_until = None;
-                let (left, right) = dev
-                    .trigger_restore
-                    .take()
-                    .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
-                dev.state.output.left_trigger = left;
-                dev.state.output.right_trigger = right;
-                dev.write_output();
-            }
-            if let Some(until) = dev.rumble_until
-                && now >= until
-            {
-                dev.rumble_until = None;
-                let (left, right) = dev.rumble_restore.take().unwrap_or((0, 0));
-                dev.state.output.rumble_left = left;
-                dev.state.output.rumble_right = right;
+            if dev.pulses.expire(&mut dev.state.output, now) {
                 dev.write_output();
             }
             if dev.state.rainbow
@@ -1041,6 +1122,191 @@ mod feedback_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn led_edits_do_not_restart_expired_pulses_or_cancel_active_pulses() {
+        let edits = [
+            OutputPatch {
+                lightbar_rgb: Some([255, 0, 0]),
+                ..Default::default()
+            },
+            OutputPatch {
+                lightbar_brightness: Some(LightbarBrightness::Low),
+                ..Default::default()
+            },
+            OutputPatch {
+                player_leds: Some(0b01010),
+                ..Default::default()
+            },
+            OutputPatch {
+                mute_led: Some(MuteLedMode::Solid),
+                ..Default::default()
+            },
+        ];
+        for expired in [true, false] {
+            for patch in edits {
+                let mut output = DualSenseOutput::default();
+                let mut pulses = OutputPulses::default();
+                let until = Instant::now() + Duration::from_millis(400);
+                let vibration = TriggerEffect::Vibration {
+                    position: 1,
+                    amplitude: 5,
+                    frequency: 32,
+                };
+                pulses.pulse_rumble(&mut output, 100, 120, until);
+                pulses.pulse_triggers(&mut output, vibration, vibration, until);
+                // The click was prepared while the UI still showed the pulse.
+                if expired {
+                    assert!(pulses.expire(&mut output, until));
+                }
+                let before = output;
+                pulses.apply_patch(&mut output, patch);
+                assert_eq!(output.rumble_left, before.rumble_left);
+                assert_eq!(output.rumble_right, before.rumble_right);
+                assert_eq!(output.left_trigger, before.left_trigger);
+                assert_eq!(output.right_trigger, before.right_trigger);
+                assert_eq!(pulses.rumble_until, (!expired).then_some(until));
+                assert_eq!(pulses.trigger_until, (!expired).then_some(until));
+                assert_eq!(
+                    output.lightbar_rgb,
+                    patch.lightbar_rgb.unwrap_or(before.lightbar_rgb)
+                );
+                assert_eq!(
+                    output.lightbar_brightness,
+                    patch
+                        .lightbar_brightness
+                        .unwrap_or(before.lightbar_brightness)
+                );
+                assert_eq!(
+                    output.player_leds,
+                    patch.player_leds.unwrap_or(before.player_leds)
+                );
+                assert_eq!(output.mute_led, patch.mute_led.unwrap_or(before.mute_led));
+                assert_eq!(pulses.expire(&mut output, until), !expired);
+                assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
+                assert_eq!(output.left_trigger, TriggerEffect::Off);
+                assert_eq!(output.right_trigger, TriggerEffect::Off);
+            }
+        }
+    }
+
+    #[test]
+    fn output_updates_preserve_unrelated_trigger_pulses() {
+        for stop_rumble in [false, true] {
+            let mut output = DualSenseOutput {
+                rumble_left: 100,
+                rumble_right: 120,
+                left_trigger: TriggerEffect::Feedback {
+                    position: 2,
+                    strength: 3,
+                },
+                ..Default::default()
+            };
+            let restored_left = output.left_trigger;
+            let effect = TriggerEffect::Vibration {
+                position: 1,
+                amplitude: 5,
+                frequency: 32,
+            };
+            let mut pulses = OutputPulses::default();
+            let until = Instant::now() + Duration::from_millis(400);
+            pulses.pulse_triggers(&mut output, effect, effect, until);
+            let patch = if stop_rumble {
+                OutputPatch {
+                    rumble_left: Some(0),
+                    rumble_right: Some(0),
+                    ..Default::default()
+                }
+            } else {
+                OutputPatch {
+                    lightbar_rgb: Some([255, 0, 0]),
+                    ..Default::default()
+                }
+            };
+            pulses.apply_patch(&mut output, patch);
+            let edited = output;
+            assert_eq!(pulses.trigger_until, Some(until));
+            assert!(!pulses.expire(&mut output, until - Duration::from_millis(1)));
+            assert_eq!(output.left_trigger, effect);
+            assert!(pulses.expire(&mut output, until));
+            assert_eq!(output.left_trigger, restored_left);
+            assert_eq!(output.right_trigger, TriggerEffect::Off);
+            assert_eq!(output.lightbar_rgb, edited.lightbar_rgb);
+            assert_eq!(output.rumble_left, edited.rumble_left);
+            assert_eq!(output.rumble_right, edited.rumble_right);
+        }
+    }
+
+    #[test]
+    fn trigger_updates_preserve_rumble_pulse_and_stop_rumble_cancels_only_rumble() {
+        let mut output = DualSenseOutput::default();
+        let mut pulses = OutputPulses::default();
+        let until = Instant::now() + Duration::from_millis(400);
+        pulses.pulse_rumble(&mut output, 100, 120, until);
+        let effect = TriggerEffect::Feedback {
+            position: 2,
+            strength: 3,
+        };
+        pulses.apply_patch(
+            &mut output,
+            OutputPatch {
+                left_trigger: Some(effect),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pulses.rumble_until, Some(until));
+        assert!(pulses.expire(&mut output, until));
+        assert_eq!((output.rumble_left, output.rumble_right), (0, 0));
+        assert_eq!(output.left_trigger, effect);
+
+        pulses.pulse_rumble(&mut output, 100, 120, until);
+        pulses.apply_patch(
+            &mut output,
+            OutputPatch {
+                rumble_left: Some(0),
+                rumble_right: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pulses.rumble_until, None);
+        assert_eq!(pulses.rumble_restore, None);
+        assert!(!pulses.expire(&mut output, until));
+    }
+
+    #[test]
+    fn manual_actuator_edits_restore_the_untouched_side_of_a_pulse() {
+        let mut output = DualSenseOutput::default();
+        let mut pulses = OutputPulses::default();
+        let until = Instant::now() + Duration::from_millis(400);
+        let vibration = TriggerEffect::Vibration {
+            position: 1,
+            amplitude: 5,
+            frequency: 32,
+        };
+        pulses.pulse_rumble(&mut output, 100, 120, until);
+        pulses.pulse_triggers(&mut output, vibration, vibration, until);
+        pulses.apply_patch(
+            &mut output,
+            OutputPatch {
+                rumble_left: Some(50),
+                ..Default::default()
+            },
+        );
+        assert_eq!((output.rumble_left, output.rumble_right), (50, 0));
+        assert_eq!(pulses.rumble_until, None);
+        assert_eq!(pulses.trigger_until, Some(until));
+        pulses.apply_patch(
+            &mut output,
+            OutputPatch {
+                left_trigger: Some(TriggerEffect::Off),
+                ..Default::default()
+            },
+        );
+        assert_eq!(output.left_trigger, TriggerEffect::Off);
+        assert_eq!(output.right_trigger, TriggerEffect::Off);
+        assert_eq!(pulses.trigger_until, None);
+        assert!(!pulses.expire(&mut output, until));
+    }
 
     #[test]
     fn trigger_z_axis_uses_the_full_signed_range() {
