@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 OUT=${1:-"$ROOT/target/desktop/Nanoctl.app"}
 APP="$OUT"
+VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/apps/desktop/Cargo.toml" | head -n 1)
+if [ -z "$VERSION" ]; then
+  printf 'could not read version from %s\n' "$ROOT/apps/desktop/Cargo.toml" >&2
+  exit 1
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cargo build --manifest-path "$ROOT/apps/desktop/Cargo.toml" --release
@@ -11,7 +16,7 @@ if [ ! -x "$ROOT/crates/nanoctl-agent/target/release/nanoctl" ]; then
   (cd "$ROOT" && bun run scripts/cargo.ts build --release --features media)
 fi
 cp "$ROOT/crates/nanoctl-agent/target/release/nanoctl" "$APP/Contents/MacOS/nanoctl-agent"
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -19,7 +24,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Nanoctl</string>
 <key>CFBundleIdentifier</key><string>dev.nanoctl.desktop</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>3.0.0-alpha.42</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleExecutable</key><string>nanoctl-desktop</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>

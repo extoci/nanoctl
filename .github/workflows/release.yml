@@ -13,14 +13,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Verify tag matches the agent version
+      - name: Verify tag matches the agent and desktop versions
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/nanoctl-agent/Cargo.toml | head -1)"
-          test "$GITHUB_REF_NAME" = "v$version"
+          agent_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/nanoctl-agent/Cargo.toml | head -1)"
+          desktop_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop/Cargo.toml | head -1)"
+          test -n "$agent_version"
+          test -n "$desktop_version"
+          test "$GITHUB_REF_NAME" = "v$agent_version"
+          test "$GITHUB_REF_NAME" = "v$desktop_version"
           if ! master_relation="$(gh api \
               "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...master" \
               --jq '.status')"; then
@@ -115,8 +119,8 @@ jobs:
           echo "Timed out waiting for a successful CI run for $GITHUB_SHA." >&2
           exit 1
 
-      # CI builds each native agent binary. Promote those artifacts;
-      # do not rebuild the agent during tag publication.
+      # CI builds each native agent and desktop release artifact. Promote those artifacts;
+      # do not rebuild them during tag publication.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           run-id: ${{ steps.locate.outputs.run_id }}
@@ -131,12 +135,16 @@ jobs:
           expected=(
             nanoctl-macos-arm64
             nanoctl-macos-arm64.sha256
+            nanoctl-desktop-macos-arm64.zip
+            nanoctl-desktop-macos-arm64.zip.sha256
             nanoctl-windows-x64.exe
             nanoctl-windows-x64.exe.sha256
+            nanoctl-desktop-windows-x64.exe
+            nanoctl-desktop-windows-x64.exe.sha256
           )
           for file in "${expected[@]}"; do
-            test -f "dist/$file" || {
-              echo "Missing release artifact: $file" >&2
+            test -s "dist/$file" || {
+              echo "Missing or empty release artifact: $file" >&2
               exit 1
             }
           done
@@ -144,6 +152,10 @@ jobs:
           for checksum in dist/*.sha256; do
             (cd dist && sha256sum -c "$(basename "$checksum")")
           done
+          version="${GITHUB_REF_NAME#v}"
+          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-desktop'
+          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-agent'
+          unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -qF "<string>${version}</string>"
 
   publish:
     needs: candidate
@@ -164,6 +176,29 @@ jobs:
         run: |
           cp install.sh dist/install.sh
           cp install.ps1 dist/install.ps1
+      - name: Verify release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            install.sh
+            install.ps1
+            nanoctl-macos-arm64
+            nanoctl-macos-arm64.sha256
+            nanoctl-desktop-macos-arm64.zip
+            nanoctl-desktop-macos-arm64.zip.sha256
+            nanoctl-windows-x64.exe
+            nanoctl-windows-x64.exe.sha256
+            nanoctl-desktop-windows-x64.exe
+            nanoctl-desktop-windows-x64.exe.sha256
+          )
+          for file in "${expected[@]}"; do
+            test -s "dist/$file" || {
+              echo "Missing publish asset: $file" >&2
+              exit 1
+            }
+          done
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq "${#expected[@]}"
       - uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2
         with:
           generate_release_notes: true
