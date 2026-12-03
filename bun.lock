@@ -15,7 +15,7 @@
     },
     "packages/protocol": {
       "name": "@nanoctl/protocol",
-      "version": "3.0.0-alpha.42",
+      "version": "3.0.0-alpha.43",
     },
   },
   "overrides": {
