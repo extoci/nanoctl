@@ -3229,6 +3229,135 @@ mod tests {
         assert_eq!(recovered, chunks);
     }
 
+    fn encode_test_parity(
+        seq: u32,
+        is_keyframe: bool,
+        chunks: &[Vec<u8>],
+        parity_count: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut acc = VideoFecAccumulator::default();
+        let mut batch = None;
+        for (part, chunk) in chunks.iter().enumerate() {
+            batch = acc.push_and_maybe_encode(
+                seq,
+                is_keyframe,
+                part as u16,
+                chunks.len() as u16,
+                chunk,
+                parity_count,
+            );
+        }
+        batch
+            .expect("complete frame must emit parity")
+            .iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    fn assert_bit_exact_fec_recovery(
+        seq: u32,
+        chunks: &[Vec<u8>],
+        parity_count: usize,
+        dropped: &[usize],
+    ) {
+        let parity_packets = encode_test_parity(seq, true, chunks, parity_count);
+        assert_eq!(parity_packets.len(), parity_count);
+        for (idx, packet) in parity_packets.iter().enumerate() {
+            assert_eq!(u32::from_le_bytes(packet[0..4].try_into().unwrap()), seq);
+            assert_eq!(packet[4], VIDEO_FEC_FLAG | 1);
+            assert_eq!(
+                u16::from_le_bytes(packet[5..7].try_into().unwrap()),
+                idx as u16
+            );
+            assert_eq!(
+                u16::from_le_bytes(packet[7..9].try_into().unwrap()),
+                chunks.len() as u16
+            );
+            assert_eq!(packet[9], parity_count as u8);
+        }
+        let received_data: Vec<Option<Vec<u8>>> = chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| (!dropped.contains(&index)).then(|| chunk.clone()))
+            .collect();
+        let received_parity: Vec<(usize, Vec<u8>)> = parity_packets
+            .iter()
+            .enumerate()
+            .map(|(index, packet)| (index, packet[VIDEO_FEC_HEADER_LEN..].to_vec()))
+            .collect();
+        let recovered =
+            fec_recover_chunks(chunks.len(), parity_count, &received_data, &received_parity)
+                .expect("enough Cauchy parity shards must recover the burst");
+        assert_eq!(
+            recovered, chunks,
+            "recovered payload must be bit-for-bit exact"
+        );
+    }
+
+    #[test]
+    fn video_fec_bit_exact_for_every_shard_count_variable_tails_and_sequence_wrap() {
+        for parts in 2..=VIDEO_FEC_MAX_DATA_SHARDS {
+            let parity_count = (parts % 7 + 1)
+                .min(VIDEO_FEC_MAX_PARITY_SHARDS)
+                .min(255 - parts);
+            let full_len = if parts % 17 == 0 { UDP_VIDEO_CHUNK } else { 64 };
+            let tail_len = 1 + (parts * 37) % UDP_VIDEO_CHUNK;
+            let chunks: Vec<Vec<u8>> = (0..parts)
+                .map(|part| {
+                    let len = if part + 1 == parts {
+                        tail_len
+                    } else {
+                        full_len
+                    };
+                    (0..len)
+                        .map(|i| (i.wrapping_mul(29) ^ part.wrapping_mul(11) ^ parts) as u8)
+                        .collect()
+                })
+                .collect();
+            let seq = u32::MAX - parts as u32;
+            let burst_len = parity_count.min(parts);
+            let dropped: Vec<usize> = (0..burst_len)
+                .map(|offset| (parts / 3 + offset) % parts)
+                .collect();
+            assert_bit_exact_fec_recovery(seq, &chunks, parity_count, &dropped);
+        }
+        for seq in [0, 1, u32::MAX - 1, u32::MAX] {
+            let chunks: Vec<Vec<u8>> = (0..17)
+                .map(|part| vec![part as u8; if part == 16 { 191 } else { UDP_VIDEO_CHUNK }])
+                .collect();
+            assert_bit_exact_fec_recovery(seq, &chunks, 4, &[3, 4, 5, 16]);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+        #[test]
+        fn video_fec_recovers_bursts_with_variable_tails_proptest(
+            parts in 2..=80_usize,
+            parity_count in 1..=8_usize,
+            tail_len in 1..=UDP_VIDEO_CHUNK,
+            loss_seed in proptest::prelude::any::<usize>(),
+            seq in proptest::prelude::any::<u32>(),
+        ) {
+            let chunks: Vec<Vec<u8>> = (0..parts)
+                .map(|part| {
+                    let len = if part + 1 == parts { tail_len } else { UDP_VIDEO_CHUNK };
+                    (0..len)
+                        .map(|i| (i as u8) ^ (part as u8).wrapping_mul(19) ^ (seq as u8))
+                        .collect()
+                })
+                .collect();
+            let burst_len = 1 + loss_seed % parity_count;
+            let burst_start = (loss_seed / parity_count) % parts;
+            let mut dropped: Vec<usize> = (0..burst_len)
+                .map(|offset| (burst_start + offset) % parts)
+                .collect();
+            dropped.sort_unstable();
+            dropped.dedup();
+            assert_bit_exact_fec_recovery(seq, &chunks, parity_count, &dropped);
+        }
+    }
+
     #[test]
     fn video_fec_policy_zero_overhead_on_clean_lan_and_adapts_to_loss() {
         let mut policy = VideoFecPolicy::default();
