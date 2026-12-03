@@ -55,11 +55,12 @@ final class DCVideoTests: XCTestCase {
         var tailBytes = [UInt8]()
         for byte in 0..<173 { tailBytes.append(UInt8((byte + 11) & 0xff)) }
         chunks[3] = Data(tailBytes)
+        chunks[6] = Data()
         let parity = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 3)
         var received: [Data?] = chunks
         received[1] = nil
         received[3] = nil
-        received[8] = nil
+        received[6] = nil
         let recovered = VideoFecCodec.recover(
             parts: chunks.count,
             parityCount: 3,

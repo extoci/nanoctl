@@ -1003,15 +1003,17 @@ enum VideoFecCodec {
                         let length = UInt16(chunk.count)
                         destination[0] ^= mul(coefficient, UInt8(length & 0xff))
                         destination[1] ^= mul(coefficient, UInt8(length >> 8))
-                        chunk.withUnsafeBytes { raw in
-                            guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                            multiplyXor(
-                                destination: destination.advanced(by: 2),
-                                source: source,
-                                count: chunk.count,
-                                coefficient: coefficient,
-                                multiplyTable: multiplyTable
-                            )
+                        if !chunk.isEmpty {
+                            chunk.withUnsafeBytes { raw in
+                                guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                                multiplyXor(
+                                    destination: destination.advanced(by: 2),
+                                    source: source,
+                                    count: chunk.count,
+                                    coefficient: coefficient,
+                                    multiplyTable: multiplyTable
+                                )
+                            }
                         }
                     }
                 }
@@ -1047,6 +1049,7 @@ enum VideoFecCodec {
 
         var matrix = [UInt8](repeating: 0, count: recoveryCount * recoveryCount)
         var rhs = [UInt8](repeating: 0, count: recoveryCount * shardLen)
+        var singular = false
         tables.multiply.withUnsafeBufferPointer { tableBuffer in
             guard let multiplyTable = tableBuffer.baseAddress else { return }
             rhs.withUnsafeMutableBufferPointer { rhsBuffer in
@@ -1064,15 +1067,17 @@ enum VideoFecCodec {
                         let length = UInt16(chunk.count)
                         rowPtr[0] ^= mul(coefficient, UInt8(length & 0xff))
                         rowPtr[1] ^= mul(coefficient, UInt8(length >> 8))
-                        chunk.withUnsafeBytes { raw in
-                            guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                            multiplyXor(
-                                destination: rowPtr.advanced(by: 2),
-                                source: source,
-                                count: chunk.count,
-                                coefficient: coefficient,
-                                multiplyTable: multiplyTable
-                            )
+                        if !chunk.isEmpty {
+                            chunk.withUnsafeBytes { raw in
+                                guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                                multiplyXor(
+                                    destination: rowPtr.advanced(by: 2),
+                                    source: source,
+                                    count: chunk.count,
+                                    coefficient: coefficient,
+                                    multiplyTable: multiplyTable
+                                )
+                            }
                         }
                     }
                     for (column, missingIdx) in missing.enumerated() {
@@ -1090,7 +1095,10 @@ enum VideoFecCodec {
                 for column in 0..<recoveryCount {
                     guard let pivotRow = (column..<recoveryCount).first(where: {
                         matrix[$0 * recoveryCount + column] != 0
-                    }) else { return }
+                    }) else {
+                        singular = true
+                        return
+                    }
                     if pivotRow != column {
                         for index in 0..<recoveryCount {
                             matrix.swapAt(
@@ -1138,9 +1146,10 @@ enum VideoFecCodec {
             }
         }
 
-        // A singular matrix reaches a zero pivot and exits the closure above, but
-        // Swift cannot propagate nil from the nested buffer closure. Detect that
-        // case by checking that every diagonal element normalized to one.
+        // `return` inside the nested buffer closure cannot directly return nil
+        // from `recover`; carry singularity out explicitly and keep the diagonal
+        // check as a defensive verification of the completed elimination.
+        guard !singular else { return nil }
         for index in 0..<recoveryCount {
             guard matrix[index * recoveryCount + index] == 1 else { return nil }
         }
