@@ -93,10 +93,11 @@ pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
             .with_context(|| format!("cannot write {}", marker.display()))?;
         tracing::info!(%latest, %tag, "Starting nanoctl background auto-update");
         let result = spawn_windows_background_installer(&installer, &tag, &repository, log_file);
-        if result.is_err()
-            && let Some(directory) = installer.parent()
-        {
-            let _ = fs::remove_dir_all(directory);
+        if result.is_err() {
+            let _ = fs::remove_file(&marker);
+            if let Some(directory) = installer.parent() {
+                let _ = fs::remove_dir_all(directory);
+            }
         }
         result
     }
