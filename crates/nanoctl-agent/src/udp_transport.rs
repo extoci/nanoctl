@@ -2847,3 +2847,7 @@ pub(crate) struct VideoStream {
 #[cfg(test)]
 #[path = "udp_fec_benchmark.rs"]
 mod fec_benchmark;
+
+#[cfg(test)]
+#[path = "udp_perf_benchmark.rs"]
+mod perf_benchmark;
