@@ -174,10 +174,10 @@ impl Simulation {
                     frame.key,
                     part as u16,
                     parts as u16,
-                    chunk,
+                    Bytes::copy_from_slice(chunk),
                     parity_count,
                 ) {
-                    frame.parity = parity;
+                    frame.parity = parity.iter().map(<[u8]>::to_vec).collect();
                 }
             }
             frame.encode_time = started.elapsed();

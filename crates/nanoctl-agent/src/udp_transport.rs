@@ -224,6 +224,60 @@ pub fn encode_audio_payload(seq: u32, timestamp: u32, opus: &[u8]) -> Vec<u8> {
     out
 }
 
+fn encode_packet_into(kind: PacketKind, flags: u8, token: u64, payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(UDP_HEADER_LEN + payload.len());
+    out.push((UDP_PROTO_VERSION << 6) | (kind as u8 & 0x3F));
+    out.push(flags);
+    out.extend_from_slice(&token.to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+const UDP_PACKET_POOL_BUFFERS: usize = 16;
+
+struct PooledUdpPacket<'a> {
+    bytes: Option<Vec<u8>>,
+    pool: &'a Mutex<Vec<Vec<u8>>>,
+}
+
+impl PooledUdpPacket<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or_default()
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.as_ref().map_or(0, Vec::len)
+    }
+}
+
+fn encode_pooled_packet<'a>(
+    pool: &'a Mutex<Vec<Vec<u8>>>,
+    kind: PacketKind,
+    flags: u8,
+    token: u64,
+    payload: &[u8],
+) -> PooledUdpPacket<'a> {
+    let mut bytes = pool.lock().unwrap().pop().unwrap_or_default();
+    encode_packet_into(kind, flags, token, payload, &mut bytes);
+    PooledUdpPacket {
+        bytes: Some(bytes),
+        pool,
+    }
+}
+
+impl Drop for PooledUdpPacket<'_> {
+    fn drop(&mut self) {
+        let Some(mut bytes) = self.bytes.take() else {
+            return;
+        };
+        let mut pool = self.pool.lock().unwrap();
+        if pool.len() < UDP_PACKET_POOL_BUFFERS {
+            bytes.clear();
+            pool.push(bytes);
+        }
+    }
+}
+
 pub fn parse_link_stats(payload: &[u8]) -> Option<(u32, u32, u16)> {
     if payload.len() < 10 {
         return None;
@@ -513,8 +567,29 @@ struct VideoFecAccumulator {
     parts: usize,
     parity_count: usize,
     max_chunk_len: usize,
-    chunks: Vec<Option<Vec<u8>>>,
+    chunks: Vec<Option<Bytes>>,
     received: usize,
+    parity_storage: Vec<u8>,
+}
+
+struct VideoFecParityBatch {
+    storage: Vec<u8>,
+    packet_len: usize,
+    count: usize,
+}
+
+impl VideoFecParityBatch {
+    fn iter(&self) -> std::slice::ChunksExact<'_, u8> {
+        self.storage.chunks_exact(self.packet_len)
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn into_storage(self) -> Vec<u8> {
+        self.storage
+    }
 }
 
 impl VideoFecAccumulator {
@@ -526,15 +601,22 @@ impl VideoFecAccumulator {
         self.received = 0;
     }
 
+    fn recycle_parity_storage(&mut self, mut storage: Vec<u8>) {
+        storage.clear();
+        if storage.capacity() > self.parity_storage.capacity() {
+            self.parity_storage = storage;
+        }
+    }
+
     fn push_and_maybe_encode(
         &mut self,
         seq: u32,
         is_keyframe: bool,
         part: u16,
         parts: u16,
-        chunk: &[u8],
+        chunk: Bytes,
         parity_count: usize,
-    ) -> Option<Vec<Vec<u8>>> {
+    ) -> Option<VideoFecParityBatch> {
         let parts_usize = usize::from(parts);
         let part_usize = usize::from(part);
         if parity_count == 0
@@ -550,22 +632,25 @@ impl VideoFecAccumulator {
             self.parts = parts_usize;
             self.parity_count = parity_count;
             self.max_chunk_len = 0;
-            self.chunks = vec![None; parts_usize];
+            self.chunks.clear();
+            self.chunks.resize_with(parts_usize, || None);
             self.received = 0;
         }
         if self.chunks[part_usize].is_none() {
             self.received += 1;
         }
         self.max_chunk_len = self.max_chunk_len.max(chunk.len());
-        self.chunks[part_usize] = Some(chunk.to_vec());
+        self.chunks[part_usize] = Some(chunk);
         if self.received < self.parts {
             return None;
         }
         let shard_len = 2 + self.max_chunk_len;
-        let mut parity_packets = Vec::with_capacity(self.parity_count);
-        let mut data_buf = vec![0_u8; shard_len];
+        let packet_len = VIDEO_FEC_HEADER_LEN + shard_len;
+        let mut storage = std::mem::take(&mut self.parity_storage);
+        storage.clear();
+        storage.resize(packet_len * self.parity_count, 0);
         for p in 0..self.parity_count {
-            let mut packet = vec![0_u8; VIDEO_FEC_HEADER_LEN + shard_len];
+            let packet = &mut storage[p * packet_len..(p + 1) * packet_len];
             packet[0..4].copy_from_slice(&self.seq.to_le_bytes());
             packet[4] = VIDEO_FEC_FLAG | u8::from(self.is_keyframe);
             packet[5..7].copy_from_slice(&(p as u16).to_le_bytes());
@@ -580,24 +665,134 @@ impl VideoFecAccumulator {
                 if coef == 0 {
                     continue;
                 }
-                data_buf[0..2].copy_from_slice(&(src.len() as u16).to_le_bytes());
-                data_buf[2..2 + src.len()].copy_from_slice(src);
-                data_buf[2 + src.len()..shard_len].fill(0);
-                if coef == 1 {
-                    for (d, s) in dst.iter_mut().zip(&data_buf[..shard_len]) {
-                        *d ^= *s;
-                    }
-                } else {
-                    for (d, s) in dst.iter_mut().zip(&data_buf[..shard_len]) {
-                        *d ^= gf256_mul(coef, *s);
-                    }
-                }
+                let len = (src.len() as u16).to_le_bytes();
+                dst[0] ^= gf256_mul(coef, len[0]);
+                dst[1] ^= gf256_mul(coef, len[1]);
+                gf256_xor_mul(&mut dst[2..2 + src.len()], src, coef);
             }
-            parity_packets.push(packet);
         }
+        let batch = VideoFecParityBatch {
+            storage,
+            packet_len,
+            count: self.parity_count,
+        };
         self.reset();
-        Some(parity_packets)
+        Some(batch)
     }
+}
+
+struct Gf256NibbleTables {
+    lo: [u8; 16],
+    hi: [u8; 16],
+}
+
+impl Gf256NibbleTables {
+    #[inline]
+    fn new(coef: u8) -> Self {
+        let mut lo = [0_u8; 16];
+        let mut hi = [0_u8; 16];
+        for i in 0..16_u8 {
+            lo[usize::from(i)] = gf256_mul(coef, i);
+            hi[usize::from(i)] = gf256_mul(coef, i << 4);
+        }
+        Self { lo, hi }
+    }
+}
+
+#[inline]
+fn gf256_xor_mul_scalar(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d ^= tables.lo[usize::from(s & 0x0f)] ^ tables.hi[usize::from(s >> 4)];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_xor_mul_ssse3(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    let len = src.len().min(dst.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm_set1_epi8(0x0f);
+        let lo = _mm_loadu_si128(tables.lo.as_ptr().cast());
+        let hi = _mm_loadu_si128(tables.hi.as_ptr().cast());
+        while offset + 16 <= len {
+            let input = _mm_loadu_si128(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm_and_si128(input, low_mask);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(input, 4), low_mask);
+            let product = _mm_xor_si128(_mm_shuffle_epi8(lo, lo_idx), _mm_shuffle_epi8(hi, hi_idx));
+            let current = _mm_loadu_si128(dst.as_ptr().add(offset).cast());
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(offset).cast(),
+                _mm_xor_si128(current, product),
+            );
+            offset += 16;
+        }
+    }
+    gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn gf256_xor_mul_neon(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+
+    let len = src.len().min(dst.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = vdupq_n_u8(0x0f);
+        let lo = vld1q_u8(tables.lo.as_ptr());
+        let hi = vld1q_u8(tables.hi.as_ptr());
+        while offset + 16 <= len {
+            let input = vld1q_u8(src.as_ptr().add(offset));
+            let lo_idx = vandq_u8(input, low_mask);
+            let hi_idx = vshrq_n_u8::<4>(input);
+            let product = veorq_u8(vqtbl1q_u8(lo, lo_idx), vqtbl1q_u8(hi, hi_idx));
+            let current = vld1q_u8(dst.as_ptr().add(offset));
+            vst1q_u8(dst.as_mut_ptr().add(offset), veorq_u8(current, product));
+            offset += 16;
+        }
+    }
+    gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
+}
+
+#[inline]
+fn gf256_xor_mul(dst: &mut [u8], src: &[u8], coef: u8) {
+    debug_assert_eq!(dst.len(), src.len());
+    if coef == 1 {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d ^= *s;
+        }
+        return;
+    }
+    let tables = Gf256NibbleTables::new(coef);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            unsafe { gf256_xor_mul_ssse3(dst, src, &tables) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { gf256_xor_mul_neon(dst, src, &tables) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    gf256_xor_mul_scalar(dst, src, &tables);
+}
+
+#[inline]
+fn bytes_slice_owner(owner: &Bytes, slice: &[u8]) -> Bytes {
+    let offset = slice.as_ptr() as usize - owner.as_ptr() as usize;
+    debug_assert!(offset + slice.len() <= owner.len());
+    owner.slice(offset..offset + slice.len())
 }
 
 /// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
@@ -613,6 +808,7 @@ pub struct UdpVideoSink {
     fec_policy: Mutex<VideoFecPolicy>,
     fec_accumulator: Mutex<VideoFecAccumulator>,
     fec_bytes: AtomicU64,
+    packet_pool: Mutex<Vec<Vec<u8>>>,
     gamepad_feedback_sequences: Mutex<[u32; UDP_GAMEPAD_FEEDBACK_LANES]>,
 }
 
@@ -634,6 +830,7 @@ impl UdpVideoSink {
             fec_policy: Default::default(),
             fec_accumulator: Default::default(),
             fec_bytes: AtomicU64::new(0),
+            packet_pool: Mutex::new(Vec::new()),
             gamepad_feedback_sequences: Mutex::new([0; UDP_GAMEPAD_FEEDBACK_LANES]),
         }
     }
@@ -711,9 +908,15 @@ impl UdpVideoSink {
             return Ok(false);
         };
         let flags = u8::from(is_keyframe);
-        let datagram = encode_packet(PacketKind::Video, flags, self.token, video_msg);
+        let datagram = encode_pooled_packet(
+            &self.packet_pool,
+            PacketKind::Video,
+            flags,
+            self.token,
+            video_msg,
+        );
         self.pace_video(datagram.len(), false).await;
-        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_video",
@@ -736,6 +939,7 @@ impl UdpVideoSink {
                     .unwrap()
                     .parity_count(usize::from(parts), frag_key, now);
             let parity_packets = if parity_count > 0 {
+                let chunk = bytes_slice_owner(video_msg, chunk);
                 self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
                     seq,
                     frag_key,
@@ -747,12 +951,18 @@ impl UdpVideoSink {
             } else {
                 None
             };
-            if let Some(packets) = parity_packets {
-                for payload in packets {
-                    let fec_datagram =
-                        encode_packet(PacketKind::VideoFec, flags, self.token, &payload);
+            if let Some(batch) = parity_packets {
+                let mut send_result = Ok(());
+                for payload in batch.iter() {
+                    let fec_datagram = encode_pooled_packet(
+                        &self.packet_pool,
+                        PacketKind::VideoFec,
+                        flags,
+                        self.token,
+                        payload,
+                    );
                     self.pace_video(fec_datagram.len(), false).await;
-                    if let Err(error) = self.socket.send_to(&fec_datagram, peer).await {
+                    if let Err(error) = self.socket.send_to(fec_datagram.as_slice(), peer).await {
                         crate::flight_recorder::record_udp_socket_error(
                             crate::flight_recorder::UdpSocketErrorMeta {
                                 op: "send_video_fec",
@@ -761,11 +971,17 @@ impl UdpVideoSink {
                                 bytes: fec_datagram.len() as u32,
                             },
                         );
-                        return Err(error);
+                        send_result = Err(error);
+                        break;
                     }
                     self.fec_bytes
                         .fetch_add(fec_datagram.len() as u64, Ordering::Relaxed);
                 }
+                self.fec_accumulator
+                    .lock()
+                    .unwrap()
+                    .recycle_parity_storage(batch.into_storage());
+                send_result?;
             }
         }
         Ok(true)
@@ -831,12 +1047,18 @@ impl UdpVideoSink {
         let _ = tokio::time::timeout_at(deadline.into(), async {
             for (part, message) in messages {
                 let flags = u8::from(message[4] & 1 != 0);
-                let packet = encode_packet(PacketKind::Video, flags, self.token, &message);
+                let packet = encode_pooled_packet(
+                    &self.packet_pool,
+                    PacketKind::Video,
+                    flags,
+                    self.token,
+                    &message,
+                );
                 self.pace_video(packet.len(), true).await;
                 if Instant::now() >= deadline {
                     break;
                 }
-                if let Err(error) = self.socket.send_to(&packet, peer).await {
+                if let Err(error) = self.socket.send_to(packet.as_slice(), peer).await {
                     crate::flight_recorder::record_udp_socket_error(
                         crate::flight_recorder::UdpSocketErrorMeta {
                             op: "resend_video",
@@ -882,8 +1104,14 @@ impl UdpVideoSink {
             return Ok(false);
         };
         let payload = encode_audio_payload(seq, timestamp, opus);
-        let datagram = encode_packet(PacketKind::Audio, 0, self.token, &payload);
-        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+        let datagram = encode_pooled_packet(
+            &self.packet_pool,
+            PacketKind::Audio,
+            0,
+            self.token,
+            &payload,
+        );
+        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_audio",
@@ -917,8 +1145,14 @@ impl UdpVideoSink {
             Vec::with_capacity(UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + encoded_feedback.len());
         payload.extend_from_slice(&sequence.to_le_bytes());
         payload.extend_from_slice(&encoded_feedback);
-        let datagram = encode_packet(PacketKind::GamepadFeedback, 0, self.token, &payload);
-        if let Err(error) = self.socket.send_to(&datagram, peer).await {
+        let datagram = encode_pooled_packet(
+            &self.packet_pool,
+            PacketKind::GamepadFeedback,
+            0,
+            self.token,
+            &payload,
+        );
+        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_gamepad_feedback",
@@ -2667,7 +2901,14 @@ mod tests {
             .collect();
         let mut parity_packets = None;
         for (p, chunk) in chunks.iter().enumerate() {
-            let res = acc.push_and_maybe_encode(42, true, p as u16, parts, chunk, parity_count);
+            let res = acc.push_and_maybe_encode(
+                42,
+                true,
+                p as u16,
+                parts,
+                Bytes::copy_from_slice(chunk),
+                parity_count,
+            );
             if p + 1 < usize::from(parts) {
                 assert!(res.is_none());
             } else {

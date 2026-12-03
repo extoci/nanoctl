@@ -95,13 +95,14 @@ fn packetize_and_fec(
     frame: &BenchFrame,
     parity_count: usize,
     acc: &mut VideoFecAccumulator,
+    packet_pool: &Mutex<Vec<Vec<u8>>>,
 ) -> usize {
     let token = 0x5eed_5eed_5eed_5eed_u64;
     let flags = u8::from(frame.key);
     let mut wire_bytes = 0;
     let mut parity_packets = None;
     for message in &frame.messages {
-        let datagram = encode_packet(PacketKind::Video, flags, token, message);
+        let datagram = encode_pooled_packet(packet_pool, PacketKind::Video, flags, token, message);
         wire_bytes += datagram.len();
         black_box(&datagram);
         if parity_count > 0
@@ -109,12 +110,20 @@ fn packetize_and_fec(
         {
             black_box(seq);
             black_box(key);
-            parity_packets = acc.push_and_maybe_encode(seq, key, part, parts, chunk, parity_count);
+            parity_packets = acc.push_and_maybe_encode(
+                seq,
+                key,
+                part,
+                parts,
+                bytes_slice_owner(message, chunk),
+                parity_count,
+            );
         }
     }
     if let Some(packets) = parity_packets {
-        for payload in packets {
-            let datagram = encode_packet(PacketKind::VideoFec, flags, token, &payload);
+        for payload in packets.iter() {
+            let datagram =
+                encode_pooled_packet(packet_pool, PacketKind::VideoFec, flags, token, payload);
             wire_bytes += datagram.len();
             black_box(&datagram);
         }
@@ -191,10 +200,11 @@ fn measure_packetize(
         policy.note_link_stats(10_000 - lost, lost, now);
     }
     let mut acc = VideoFecAccumulator::default();
+    let packet_pool = Mutex::new(Vec::new());
     // Warm up the GF tables and steady-state capacities outside the measured region.
     for frame in frames.iter().take(8) {
         let parity = policy.parity_count(frame.messages.len(), frame.key, now);
-        black_box(packetize_and_fec(frame, parity, &mut acc));
+        black_box(packetize_and_fec(frame, parity, &mut acc, &packet_pool));
     }
 
     let mut keys = Distribution::default();
@@ -203,7 +213,7 @@ fn measure_packetize(
         let parity = policy.parity_count(frame.messages.len(), frame.key, now);
         let (before_events, _) = allocation_snapshot();
         let started = Instant::now();
-        let bytes = packetize_and_fec(frame, parity, &mut acc);
+        let bytes = packetize_and_fec(frame, parity, &mut acc, &packet_pool);
         let elapsed = started.elapsed();
         let (after_events, _) = allocation_snapshot();
         let allocations = after_events.saturating_sub(before_events);
@@ -340,16 +350,18 @@ fn measure_lossy_side_traffic() {
     let mut allocations = 0_u64;
     let mut elapsed = Duration::ZERO;
     let token = 7;
+    let packet_pool = Mutex::new(Vec::new());
     for seq in 0..180_u32 {
         let (before_events, _) = allocation_snapshot();
         let started = Instant::now();
         // Worst-case interactive second: one 20 ms Opus packet and roughly two
         // input updates per 60 fps frame share the same UDP socket.
         let audio_payload = encode_audio_payload(seq, seq * 960, &[0xaa; 240]);
-        let audio = encode_packet(PacketKind::Audio, 0, token, &audio_payload);
+        let audio = encode_pooled_packet(&packet_pool, PacketKind::Audio, 0, token, &audio_payload);
         black_box(&audio);
         for input_seq in 0..2_u32 {
-            let input = encode_packet(
+            let input = encode_pooled_packet(
+                &packet_pool,
                 PacketKind::Input,
                 0,
                 token,
