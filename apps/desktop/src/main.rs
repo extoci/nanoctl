@@ -50,6 +50,7 @@ mod gamepad;
 mod pointer_lock;
 mod protocol;
 mod session;
+mod theme;
 #[cfg(target_os = "macos")]
 use gpui::surface;
 use gpui::{
@@ -244,8 +245,8 @@ impl Render for AppView {
         let root = div()
             .id("root")
             .size_full()
-            .bg(rgb(0x050505))
-            .text_color(rgb(0xf2f2f2))
+            .bg(rgb(theme::APP_BG))
+            .text_color(rgb(theme::TEXT))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| this.key(e, w, cx)))
             .on_key_up(cx.listener(|this, e: &gpui::KeyUpEvent, _, cx| this.key_up(e, cx)))
@@ -269,7 +270,7 @@ impl Render for AppView {
                 .size_full()
                 .flex()
                 .relative()
-                .bg(rgb(0x000000))
+                .bg(rgb(theme::STREAM_BG))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
                     this.pointer(f32::from(e.position.x), f32::from(e.position.y))
                 }))
@@ -367,9 +368,9 @@ impl Render for AppView {
                             .justify_center()
                             .child(
                                 div()
-                                    .bg(rgba(0x1c1e22e6))
+                                    .bg(rgba(theme::OVERLAY))
                                     .border_1()
-                                    .border_color(rgb(0x4a5058))
+                                    .border_color(rgb(theme::HAIRLINE_STRONG))
                                     .rounded_full()
                                     .px_4()
                                     .py_2()
@@ -396,15 +397,19 @@ impl Render for AppView {
                                     .on_scroll_wheel(
                                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                                     )
-                                    .child(div().size(px(8.)).rounded_full().bg(rgb(0xf59e0b)))
-                                    .child(div().text_xs().text_color(rgb(0xf2f2f2)).child(detail))
+                                    .child(
+                                        div().size(px(8.)).rounded_full().bg(rgb(theme::WARNING)),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(rgb(theme::TEXT)).child(detail),
+                                    )
                                     .child(
                                         div()
                                             .id("reconnect-disconnect")
                                             .cursor_pointer()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xff6b62))
+                                            .text_color(rgb(theme::ERROR))
                                             .child("Disconnect")
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -449,9 +454,9 @@ impl Render for AppView {
                         .child(
                             div()
                                 .w(px(342.))
-                                .bg(rgb(0x24262a))
+                                .bg(rgb(theme::SURFACE_RAISED))
                                 .border_1()
-                                .border_color(rgb(0x383c42))
+                                .border_color(rgb(theme::HAIRLINE))
                                 .rounded(px(34.))
                                 .p_5()
                                 .flex()
@@ -471,7 +476,7 @@ impl Render for AppView {
                                         .child(
                                             div()
                                                 .text_sm()
-                                                .text_color(rgb(0x8f969e))
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
                                                 .child("Preparing your desktop"),
                                         ),
                                 )
@@ -486,7 +491,12 @@ impl Render for AppView {
                                         .child(progress_line(stage > 1))
                                         .child(progress_step("Media", stage == 2, false)),
                                 )
-                                .child(div().text_sm().text_color(rgb(0x8f969e)).child(detail))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(detail),
+                                )
                                 .child(div().flex().justify_center().child(action_button(
                                     cx,
                                     "Cancel",
@@ -615,9 +625,9 @@ impl Render for AppView {
                         .top(px(66.))
                         .right(px(14.))
                         .w(px(272.))
-                        .bg(rgb(0x2c3035))
+                        .bg(rgb(theme::SURFACE_RAISED))
                         .border_1()
-                        .border_color(rgb(0x3f454c))
+                        .border_color(rgb(theme::HAIRLINE_STRONG))
                         .rounded(px(12.))
                         .shadow_lg()
                         .py_1()
@@ -745,9 +755,9 @@ impl Render for AppView {
                         .child(
                             div()
                                 .w(px(360.))
-                                .bg(rgb(0x24262a))
+                                .bg(rgb(theme::SURFACE_RAISED))
                                 .border_1()
-                                .border_color(rgb(0x383c42))
+                                .border_color(rgb(theme::HAIRLINE))
                                 .rounded(px(22.))
                                 .p_4()
                                 .flex()
@@ -762,7 +772,7 @@ impl Render for AppView {
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(0x9a9a9a))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
                                         .child("This computer wants to place text on your clipboard. Nothing is shared until you choose."),
                                 )
                                 .child(
@@ -793,14 +803,14 @@ impl Render for AppView {
                             .absolute()
                             .bottom(px(14.))
                             .left(px(14.))
-                            .bg(rgba(0x14161acc))
+                            .bg(rgba(theme::HUD_BG))
                             .border_1()
-                            .border_color(rgba(0xffffff22))
+                            .border_color(rgba(theme::GLASS_BORDER))
                             .rounded(px(12.))
                             .px_3()
                             .py_1()
                             .text_xs()
-                            .text_color(rgb(0xd4d8de))
+                            .text_color(rgb(theme::TEXT))
                             .child(hud),
                     );
                 }
@@ -809,11 +819,11 @@ impl Render for AppView {
         } else if self.show_controllers {
             root.child(controllers_view::render_controllers_view(self, window, cx))
         } else {
-            let accent = rgb(0x57adff);
-            let glass = rgb(0x24262a);
-            let glass_border = rgb(0x383c42);
-            let secondary = rgb(0x8f969e);
-            let tertiary = rgb(0x626972);
+            let accent = rgb(theme::ACCENT);
+            let glass = rgb(theme::SURFACE_RAISED);
+            let glass_border = rgb(theme::HAIRLINE);
+            let secondary = rgb(theme::TEXT_SECONDARY);
+            let tertiary = rgb(theme::TEXT_TERTIARY);
             let discovered_keys: Vec<String> = self
                 .discovered
                 .iter()
@@ -854,7 +864,7 @@ impl Render for AppView {
                                 .bg(glass)
                                 .border_1()
                                 .border_color(glass_border)
-                                .hover(|d| d.bg(rgb(0x292c31)))
+                                .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
                                 .px_4()
                                 .flex()
                                 .items_center()
@@ -864,7 +874,7 @@ impl Render for AppView {
                                         .text_color(if self.address.is_empty() {
                                             tertiary
                                         } else {
-                                            rgb(0xf2f2f2)
+                                            rgb(theme::TEXT)
                                         })
                                         .child(if self.address.is_empty() {
                                             "host.tailnet.ts.net".into()
@@ -885,9 +895,9 @@ impl Render for AppView {
                                             .id("clear-address")
                                             .size(px(24.))
                                             .rounded_full()
-                                            .bg(rgb(0x363a40))
+                                            .bg(rgb(theme::SURFACE_HOVER))
                                             .cursor_pointer()
-                                            .text_color(rgb(0xd8dce1))
+                                            .text_color(rgb(theme::TEXT))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -909,12 +919,12 @@ impl Render for AppView {
                                 .h(px(56.))
                                 .rounded_full()
                                 .bg(accent)
-                                .hover(|d| d.bg(rgb(0x69baff)))
+                                .hover(|d| d.bg(rgb(theme::ACCENT_HOVER)))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(0xffffff))
+                                .text_color(rgb(theme::TEXT_INVERSE))
                                 .font_weight(FontWeight::BOLD)
                                 .opacity(if self.address.trim().is_empty() {
                                     0.55
@@ -995,13 +1005,14 @@ impl Render for AppView {
                                                 .px_3()
                                                 .when(online, |d| {
                                                     d.cursor_pointer()
-                                                        .hover(|d| d.bg(rgb(0x2a2d32)))
+                                                        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
                                                 })
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
                                                 .when(index + 1 < host_count, |d| {
-                                                    d.border_b_1().border_color(rgb(0x22262b))
+                                                    d.border_b_1()
+                                                        .border_color(rgb(theme::HAIRLINE_SOFT))
                                                 })
                                                 .opacity(if online { 1.0 } else { 0.55 })
                                                 .child(
@@ -1012,9 +1023,9 @@ impl Render for AppView {
                                                         .child(
                                                             div().size(px(8.)).rounded_full().bg(
                                                                 if online {
-                                                                    rgb(0x34d399)
+                                                                    rgb(theme::SUCCESS)
                                                                 } else {
-                                                                    rgb(0x626972)
+                                                                    rgb(theme::TEXT_TERTIARY)
                                                                 },
                                                             ),
                                                         )
@@ -1101,11 +1112,12 @@ impl Render for AppView {
                                                 .h(px(48.))
                                                 .px_3()
                                                 .cursor_pointer()
-                                                .hover(|d| d.bg(rgb(0x2a2d32)))
+                                                .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
                                                 .flex()
                                                 .items_center()
                                                 .when(index + 1 < recent_count, |d| {
-                                                    d.border_b_1().border_color(rgb(0x22262b))
+                                                    d.border_b_1()
+                                                        .border_color(rgb(theme::HAIRLINE_SOFT))
                                                 })
                                                 .child(div().text_sm().child(label))
                                                 .on_mouse_down(
@@ -1150,7 +1162,7 @@ impl Render for AppView {
                                     .h(px(56.))
                                     .px_3()
                                     .border_b_1()
-                                    .border_color(rgb(0x22262b))
+                                    .border_color(rgb(theme::HAIRLINE_SOFT))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1295,7 +1307,7 @@ impl Render for AppView {
                                         .id("logs-scroll")
                                         .overflow_y_scroll()
                                         .rounded(px(14.))
-                                        .bg(rgb(0x17191d))
+                                        .bg(rgb(theme::SURFACE_INSET))
                                         .p_3()
                                         .text_xs()
                                         .text_color(secondary)
@@ -1371,18 +1383,18 @@ fn ctrl(t: &str, id: &str) -> impl IntoElement {
         .id(SharedString::from(id.to_string()))
         .px_3()
         .py_1()
-        .bg(rgb(0x30343a))
+        .bg(rgb(theme::SURFACE_HOVER))
         .rounded_md()
         .cursor_pointer()
         .child(t.to_string())
 }
 fn progress_step(label: &str, active: bool, complete: bool) -> impl IntoElement {
     let color = if complete {
-        rgb(0x3ddb8a)
+        rgb(theme::SUCCESS)
     } else if active {
-        rgb(0x57adff)
+        rgb(theme::ACCENT)
     } else {
-        rgb(0x626972)
+        rgb(theme::TEXT_TERTIARY)
     };
     div()
         .flex()
@@ -1394,18 +1406,18 @@ fn progress_step(label: &str, active: bool, complete: bool) -> impl IntoElement 
             div()
                 .text_xs()
                 .text_color(if active || complete {
-                    rgb(0xf2f2f2)
+                    rgb(theme::TEXT)
                 } else {
-                    rgb(0x626972)
+                    rgb(theme::TEXT_TERTIARY)
                 })
                 .child(label.to_string()),
         )
 }
 fn progress_line(complete: bool) -> impl IntoElement {
     div().w(px(16.)).h(px(2.)).mb_4().bg(if complete {
-        rgb(0x3ddb8a)
+        rgb(theme::SUCCESS)
     } else {
-        rgb(0x383c42)
+        rgb(theme::HAIRLINE)
     })
 }
 
@@ -1420,15 +1432,29 @@ fn chrome_button(
         .id(SharedString::from(id.to_string()))
         .size(px(44.))
         .rounded_full()
-        .bg(if active { rgb(0x57adff) } else { rgb(0x24262a) })
+        .bg(if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::SURFACE_RAISED)
+        })
         .border_1()
-        .border_color(if active { rgb(0x57adff) } else { rgb(0x383c42) })
-        .hover(|d| d.bg(if active { rgb(0x69baff) } else { rgb(0x2d3035) }))
+        .border_color(if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::HAIRLINE)
+        })
+        .hover(|d| {
+            d.bg(if active {
+                rgb(theme::ACCENT_HOVER)
+            } else {
+                rgb(theme::SURFACE_HOVER)
+            })
+        })
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(theme::TEXT_INVERSE))
         .text_size(px(17.))
         .font_weight(FontWeight::BOLD)
         .child(t.to_string())
@@ -1457,11 +1483,15 @@ fn menu_label(t: &str) -> impl IntoElement {
         .pb_1()
         .text_xs()
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(0x8f969e))
+        .text_color(rgb(theme::TEXT_SECONDARY))
         .child(t.to_string())
 }
 fn menu_separator() -> impl IntoElement {
-    div().h(px(1.)).mx_3().my_1().bg(rgb(0x41464d))
+    div()
+        .h(px(1.))
+        .mx_3()
+        .my_1()
+        .bg(rgb(theme::HAIRLINE_STRONG))
 }
 fn menu_row(
     cx: &Context<AppView>,
@@ -1480,7 +1510,7 @@ fn menu_row(
         .flex()
         .items_center()
         .justify_between()
-        .hover(|d| d.bg(rgb(0x57adff)))
+        .hover(|d| d.bg(rgb(theme::ACCENT)))
         .text_sm()
         .child(t.to_string())
         .on_mouse_move(cx.listener(|this, _, _, cx| {
@@ -1521,10 +1551,15 @@ fn menu_value_row(
         .items_center()
         .justify_between()
         .gap_3()
-        .hover(|d| d.bg(rgb(0x57adff)))
+        .hover(|d| d.bg(rgb(theme::ACCENT)))
         .text_sm()
         .child(label.to_string())
-        .child(div().text_xs().text_color(rgb(0x9aa1a9)).child(value))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(value),
+        )
         .on_mouse_move(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.controls_touched = Instant::now();
@@ -1561,9 +1596,9 @@ fn menu_danger_row(
         .cursor_pointer()
         .flex()
         .items_center()
-        .hover(|d| d.bg(rgb(0x57adff)))
+        .hover(|d| d.bg(rgb(theme::ACCENT)))
         .text_sm()
-        .text_color(rgb(0xff6b62))
+        .text_color(rgb(theme::ERROR))
         .child(t.to_string())
         .on_mouse_move(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
@@ -1595,13 +1630,13 @@ fn action_button(
         .id(SharedString::from(id.to_string()))
         .px_4()
         .py_2()
-        .bg(rgb(0x24262a))
+        .bg(rgb(theme::SURFACE_RAISED))
         .border_1()
-        .border_color(rgb(0x383c42))
+        .border_color(rgb(theme::HAIRLINE))
         .rounded_full()
-        .hover(|d| d.bg(rgb(0x2d3035)))
+        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         .cursor_pointer()
-        .text_color(rgb(0xf2f2f2))
+        .text_color(rgb(theme::TEXT))
         .child(t.to_string())
         .on_mouse_move(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
