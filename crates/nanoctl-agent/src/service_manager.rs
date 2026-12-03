@@ -70,7 +70,7 @@ fn scheduler_failure(output: &std::process::Output) -> anyhow::Error {
 
 #[cfg(windows)]
 fn task_status_platform() -> Result<Option<WindowsTaskStatus>> {
-    const QUERY: &str = "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' } | Select-Object -First 1; if ($null -eq $task) { exit 3 }; $signIn=$false; foreach ($trigger in @($task.Triggers)) { if ($trigger.Enabled) { $signIn=$true } }; [pscustomobject]@{ state=[int]$task.State; taskEnabled=[bool]$task.Settings.Enabled; signInEnabled=$signIn } | ConvertTo-Json -Compress";
+    const QUERY: &str = "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' } | Select-Object -First 1; if ($null -eq $task) { exit 3 }; $signIn=$false; foreach ($trigger in @($task.Triggers)) { if ($trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $trigger.Enabled) { $signIn=$true } }; [pscustomobject]@{ state=[int]$task.State; taskEnabled=[bool]$task.Settings.Enabled; signInEnabled=$signIn } | ConvertTo-Json -Compress";
     let output = windows_powershell(QUERY)?;
     if output.status.code() == Some(3) {
         return Ok(None);
@@ -87,7 +87,7 @@ fn task_status_platform() -> Result<Option<WindowsTaskStatus>> {
 fn set_sign_in_enabled_platform(enabled: bool) -> Result<()> {
     let value = if enabled { "$true" } else { "$false" };
     let script = format!(
-        "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object {{ $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' }} | Select-Object -First 1; if ($null -eq $task) {{ exit 3 }}; $task.Settings.Enabled=$true; foreach ($trigger in @($task.Triggers)) {{ $trigger.Enabled={value} }}; $task | Set-ScheduledTask | Out-Null"
+        "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object {{ $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' }} | Select-Object -First 1; if ($null -eq $task) {{ exit 3 }}; $task.Settings.Enabled=$true; foreach ($trigger in @($task.Triggers)) {{ if ($trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger') {{ $trigger.Enabled={value} }} }}; $task | Set-ScheduledTask | Out-Null"
     );
     let output = windows_powershell(&script)?;
     if output.status.code() == Some(3) {
@@ -101,7 +101,7 @@ fn set_sign_in_enabled_platform(enabled: bool) -> Result<()> {
 
 #[cfg(windows)]
 fn start_task_platform() -> Result<()> {
-    const START: &str = "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' } | Select-Object -First 1; if ($null -eq $task) { exit 3 }; $task.Settings.Enabled=$true; $task | Set-ScheduledTask | Out-Null; Start-ScheduledTask -TaskName 'nanoctl Agent' -ErrorAction Stop";
+    const START: &str = "$ErrorActionPreference='Stop'; $task=Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq 'nanoctl Agent' -and $_.TaskPath -eq '\\' } | Select-Object -First 1; if ($null -eq $task) { exit 3 }; $task.Settings.Enabled=$true; $task | Set-ScheduledTask | Out-Null; Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop";
     let output = windows_powershell(START)?;
     if output.status.code() == Some(3) {
         bail!("the nanoctl sign-in task is not installed; reinstall nanoctl");
@@ -150,13 +150,18 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 pub(crate) fn interactive_terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    // Windows PowerShell connects native command output to its pipeline even in an interactive
+    // console. Requiring a terminal stdout would suppress the first-install prompt exactly where
+    // the installer needs it; terminal input is the reliable noninteractive-script signal here.
+    std::io::stdin().is_terminal()
 }
 
 pub(crate) fn prompt_yes_no(question: &str, default: bool) -> Result<bool> {
     let suffix = if default { "Y/n" } else { "y/N" };
     loop {
-        print!("{question} [{suffix}] ");
+        // Native stdout is line-buffered by Windows PowerShell's pipeline. Keep the prompt
+        // newline-terminated so it is visible before the installer blocks for the user's answer.
+        println!("{question} [{suffix}]");
         std::io::stdout().flush().context("cannot write prompt")?;
         let mut answer = String::new();
         let read = std::io::stdin()
@@ -204,8 +209,25 @@ pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
-    fs::write(config_path, rendered)
-        .with_context(|| format!("cannot write configuration at {}", config_path.display()))
+    let temporary_path = config_path.with_file_name(format!(
+        ".{}.{}.tmp",
+        config_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("config.toml"))
+            .to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&temporary_path, rendered).with_context(|| {
+        format!(
+            "cannot write temporary configuration at {}",
+            temporary_path.display()
+        )
+    })?;
+    fs::rename(&temporary_path, config_path)
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temporary_path);
+        })
+        .with_context(|| format!("cannot replace configuration at {}", config_path.display()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +239,13 @@ pub(crate) enum ServiceAction {
 }
 
 pub(crate) async fn run_service_action(action: ServiceAction, config_path: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        if matches!(action, ServiceAction::Status) {
+            println!("background service control is not implemented on this platform yet.");
+            return Ok(());
+        }
+        bail!("background service control is not implemented on this platform yet");
+    }
     match action {
         ServiceAction::Status => print_status(config_path).await,
         ServiceAction::On { auto_update } => service_on(config_path, auto_update).await,
@@ -231,7 +260,9 @@ async fn print_status(config_path: &Path) -> Result<()> {
     let task = task_status()?;
     println!("service: {}", if running { "running" } else { "stopped" });
     match task {
-        Some(task) if task.sign_in_enabled => println!("start when you sign in: on"),
+        Some(task) if task.sign_in_enabled && task.task_enabled => {
+            println!("start when you sign in: on")
+        }
         Some(_) => println!("start when you sign in: off"),
         None => println!("start when you sign in: unavailable (sign-in task is not installed)"),
     }
@@ -250,6 +281,9 @@ async fn print_status(config_path: &Path) -> Result<()> {
 }
 
 async fn service_on(config_path: &Path, flag_auto_update: Option<bool>) -> Result<()> {
+    if task_status()?.is_none() {
+        bail!("the nanoctl sign-in task is not installed; reinstall nanoctl");
+    }
     let config = crate::config::AgentConfig::load_or_default(config_path)?;
     let env_auto_update = env_preference("NANOCTL_AUTO_UPDATE")?;
     let mut selected_auto_update = flag_auto_update.or(env_auto_update);
@@ -299,6 +333,9 @@ async fn service_off() -> Result<()> {
 }
 
 fn onboard(config_path: &Path, fresh_install: bool) -> Result<()> {
+    if config_path.exists() {
+        crate::config::AgentConfig::load(config_path)?;
+    }
     let service_preference = env_preference("NANOCTL_SERVICE")?;
     let auto_update_preference = env_preference("NANOCTL_AUTO_UPDATE")?;
     let can_prompt = fresh_install && !env_flag("NANOCTL_UPDATE") && interactive_terminal();
@@ -329,7 +366,7 @@ fn onboard(config_path: &Path, fresh_install: bool) -> Result<()> {
         Some(true) => println!("nanoctl will start when you sign in to Windows."),
         Some(false) => println!("nanoctl will not start when you sign in to Windows."),
         None if fresh_install && !can_prompt && service_preference.is_none() => {
-            println!("nanoctl is running now, but will not start automatically when you sign in.");
+            println!("nanoctl will run now, but will not start automatically when you sign in.");
         }
         None => {}
     }

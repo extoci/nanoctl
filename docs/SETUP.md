@@ -20,6 +20,14 @@ still starting. `nanoctl stop` stops the agent; `nanoctl run` starts it in the
 current PowerShell window until you press Ctrl+C or stop it from another window.
 If it is already running, `nanoctl run` just shows the link.
 
+Fresh interactive Windows installs ask whether nanoctl should start in the background
+when you sign in; noninteractive installs default that preference off. The follow-up
+prompt can enable background auto-update when the service starts. Change startup with
+`nanoctl service on` or `nanoctl service off`, inspect it with `nanoctl service`, and
+set auto-update explicitly with `nanoctl service on --auto-update` or
+`nanoctl service on --no-auto-update`. Automated installations can opt in with
+`NANOCTL_SERVICE=on` and `NANOCTL_AUTO_UPDATE=on`.
+
 By default, a foreground run prints short, plain-text status messages: the viewer
 link when ready, viewer connections and disconnections, and important problems.
 For detailed console diagnostics, use `nanoctl run --verbose` (or `-v`), or set

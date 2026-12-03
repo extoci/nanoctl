@@ -279,14 +279,25 @@ function Get-NanoctlEnvPreference {
   }
 }
 
+function Test-LogonTriggerEnabled {
+  param($Task)
+
+  foreach ($trigger in @($Task.Triggers)) {
+    if ($trigger.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $trigger.Enabled) {
+      return $true
+    }
+  }
+  return $false
+}
+
 function Register-AgentTask {
   param(
     [Parameter(Mandatory = $true)][string]$ConfigPath,
     [Parameter(Mandatory = $true)][bool]$SignInEnabled
   )
 
-  if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+  if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
   }
   $action = New-HeadlessTaskAction -ConfigPath $ConfigPath
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
@@ -306,7 +317,7 @@ function Register-AgentTask {
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -StartWhenAvailable
   Register-ScheduledTask `
-    -TaskName $taskName `
+    -TaskName $taskName -TaskPath '\' `
     -Action $action `
     -Trigger $trigger `
     -Principal $principal `
@@ -316,8 +327,8 @@ function Register-AgentTask {
 }
 
 function Get-AgentFailureDetails {
-  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-  $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+  $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+  $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
   $action = if ($task) {
     (@($task.Actions) | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join "`n"
   } else {
@@ -386,7 +397,7 @@ function Wait-AgentTask {
   if (Test-Path -LiteralPath $ReadyPath -PathType Leaf) {
     Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction Stop
   }
-  Start-ScheduledTask -TaskName $taskName
+  Start-ScheduledTask -TaskName $taskName -TaskPath '\'
   $deadline = [DateTime]::UtcNow.AddSeconds(90)
   $readyProcess = $null
   while ([DateTime]::UtcNow -lt $deadline) {
@@ -634,7 +645,7 @@ Invoke-Expression (Invoke-RestMethod -UseBasicParsing -Uri '$escapedScriptUri')
 }
 
 function Get-PreflightConfigPath {
-  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
   $taskConfigPath = if ($task) { Get-TaskConfigPath -Task $task } else { $null }
   $taskBinaryPath = if ($task) { Get-TaskBinaryPath -Task $task } else { $null }
   if (-not $taskConfigPath) {
@@ -710,14 +721,14 @@ function Restore-LegacyTask {
     return $false
   }
   $xml = Get-Content -LiteralPath $legacyTaskXmlPath -Raw
-  Register-ScheduledTask -TaskName $taskName -Xml $xml -Force | Out-Null
+  Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Xml $xml -Force | Out-Null
   return $true
 }
 
 function Start-RestoredTask {
-  Start-ScheduledTask -TaskName $taskName
+  Start-ScheduledTask -TaskName $taskName -TaskPath '\'
   Start-Sleep -Seconds 2
-  $restored = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $restored = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
   if (-not $restored -or $restored.State -ne "Running") {
     throw "The previous nanoctl task could not be restarted."
   }
@@ -740,7 +751,9 @@ if (-not (Test-CurrentProcessElevated) -and
 
 try {
   New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
-  New-Item -ItemType File -Path $logPath -Force | Out-Null
+  if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) {
+    New-Item -ItemType File -Path $logPath -Force | Out-Null
+  }
   $lockStream = [IO.File]::Open(
     $lockPath,
     [IO.FileMode]::OpenOrCreate,
@@ -777,14 +790,12 @@ try {
   }
   Remove-Item -LiteralPath $probeLogPath -Force -ErrorAction SilentlyContinue
 
-  $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $existingTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
   $previousSignInEnabled = $false
   if ($existingTask) {
     Assert-ExistingTaskOwner -Task $existingTask
-    Export-ScheduledTask -TaskName $taskName | Set-Content -LiteralPath $legacyTaskXmlPath -Encoding UTF8
-    foreach ($trigger in @($existingTask.Triggers)) {
-      if ($trigger.Enabled) { $previousSignInEnabled = $true }
-    }
+    Export-ScheduledTask -TaskName $taskName -TaskPath '\' | Set-Content -LiteralPath $legacyTaskXmlPath -Encoding UTF8
+    $previousSignInEnabled = Test-LogonTriggerEnabled -Task $existingTask
   }
   $legacyConfigPath = if ($existingTask) { Get-TaskConfigPath -Task $existingTask } else { $null }
   $legacyBinaryPath = if ($existingTask) { Get-TaskBinaryPath -Task $existingTask } else { $null }
@@ -800,9 +811,9 @@ try {
   Set-OwnerProtectedAcl
   if ($existingTask) {
     Wait-AgentProcessExit -Paths @($binaryPath, $legacyBinaryPath)
-    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
     for ($attempt = 0; $attempt -lt 50; $attempt++) {
-      $state = (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State
+      $state = (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue).State
       if ($state -ne "Running") { break }
       Start-Sleep -Milliseconds 100
     }
@@ -835,11 +846,33 @@ try {
   $signInEnabled = if ($null -ne $servicePreference) {
     [bool]$servicePreference
   } elseif ($existingTask) {
-    $previousSignInEnabled
+    # Service preferences can change while the update downloads and stops the agent. Read the
+    # trigger again immediately before replacing the task so the newest explicit choice wins.
+    $currentTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($currentTask) {
+      Test-LogonTriggerEnabled -Task $currentTask
+    } else {
+      $previousSignInEnabled
+    }
   } else {
     $false
   }
   Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled
+
+  # Apply startup preferences before the first service start so the service observes the
+  # auto-update choice in the configuration it reads at startup. Existing installations already
+  # preserved their trigger state, so routine updates do not need this no-op onboarding step.
+  $hasServicePreference = -not [string]::IsNullOrWhiteSpace([string]$env:NANOCTL_SERVICE)
+  $hasAutoUpdatePreference = -not [string]::IsNullOrWhiteSpace([string]$env:NANOCTL_AUTO_UPDATE)
+  if ((-not $existingTask) -or $hasServicePreference -or $hasAutoUpdatePreference) {
+    $onboardArguments = @("--config", $configPath, "service", "onboard")
+    if (-not $existingTask) { $onboardArguments += "--fresh-install" }
+    & $binaryPath @onboardArguments
+    if ($LASTEXITCODE -ne 0) {
+      throw "nanoctl installed, but the service startup preference could not be applied."
+    }
+  }
+
   Wait-AgentTask `
     -ReadyPath $readyPath `
     -BinaryPath $binaryPath `
@@ -848,13 +881,6 @@ try {
   & $binaryPath --config $configPath config | Out-Null
   if ($LASTEXITCODE -ne 0) {
     throw "nanoctl installed but failed its health check. See $logPath for service diagnostics."
-  }
-
-  $onboardArguments = @("--config", $configPath, "service", "onboard")
-  if (-not $existingTask) { $onboardArguments += "--fresh-install" }
-  & $binaryPath @onboardArguments
-  if ($LASTEXITCODE -ne 0) {
-    throw "nanoctl installed, but the service startup preference could not be applied."
   }
 
   try {
@@ -920,9 +946,9 @@ try {
 }
 catch {
   try {
-    if ($script:taskReplaced -and (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
-      Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-      Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    if ($script:taskReplaced -and (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue)) {
+      Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+      Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue
     }
     if ($activated) {
       Wait-AgentProcessExit -Paths @($binaryPath)
@@ -939,8 +965,8 @@ catch {
     if ($existingTask) {
       if (Restore-LegacyTask) {
         Start-RestoredTask
-      } elseif (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
-        Start-ScheduledTask -TaskName $taskName
+      } elseif (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Start-ScheduledTask -TaskName $taskName -TaskPath '\'
       }
     }
   } catch {

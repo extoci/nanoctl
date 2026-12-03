@@ -415,6 +415,16 @@ describe("one-command Windows installer", () => {
       "Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled",
     );
     expect(installer).toContain('"service", "onboard"');
+    expect(installer).toContain("MSFT_TaskLogonTrigger");
+    expect(installer).toContain("-TaskName $taskName -TaskPath '\\'");
+    const registerIndex = installer.indexOf(
+      "Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled",
+    );
+    const onboardIndex = installer.indexOf('"service", "onboard"');
+    const waitIndex = installer.indexOf("Wait-AgentTask `");
+    expect(registerIndex).toBeGreaterThanOrEqual(0);
+    expect(onboardIndex).toBeGreaterThan(registerIndex);
+    expect(waitIndex).toBeGreaterThan(onboardIndex);
     expect(installer).toContain("NANOCTL_AUTO_UPDATE");
     expect(installer).toContain("NANOCTL_UPDATE");
     expect(installer).toContain("nanoctl service on/off");

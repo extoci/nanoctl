@@ -73,11 +73,18 @@ fn spawn_background_update(
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { return; }
+                if changed.is_err() || *shutdown.borrow() {}
             }
         }
-        if let Err(error) = crate::self_update::run_background_update(log_file).await {
-            tracing::error!(target: "nanoctl::status", %error, "nanoctl background auto-update failed");
+        tokio::select! {
+            result = crate::self_update::run_background_update(log_file) => {
+                if let Err(error) = result {
+                    tracing::error!(target: "nanoctl::status", %error, "nanoctl background auto-update failed");
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {}
+            }
         }
     });
 }
