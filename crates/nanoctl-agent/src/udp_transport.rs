@@ -3297,6 +3297,29 @@ mod tests {
         );
     }
 
+    fn test_hex(bytes: &str) -> Vec<u8> {
+        assert!(bytes.len().is_multiple_of(2));
+        (0..bytes.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&bytes[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn video_fec_matches_ios_wire_golden_vectors() {
+        let chunks = vec![
+            (0_u8..16).collect::<Vec<u8>>(),
+            (0_u8..16).map(|i| 255 - i).collect(),
+            vec![0xaa, 0x55, 0x00, 0xff, 0x42],
+        ];
+        let parity = encode_test_parity(0x1234_5678, true, &chunks, 2);
+        let expected = vec![
+            test_hex("78563412110000030002b500f17da12d3eda542ea2d8562c572da3d9"),
+            test_hex("78563412110100030002f200d39a054ce57ef08a067cf288f389077d"),
+        ];
+        assert_eq!(parity, expected);
+    }
+
     #[test]
     fn video_fec_bit_exact_for_every_shard_count_variable_tails_and_sequence_wrap() {
         for parts in 2..=VIDEO_FEC_MAX_DATA_SHARDS {
