@@ -104,7 +104,7 @@ pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = latest;
+        let _ = (latest, tag, log_file);
         Ok(())
     }
 }
@@ -642,6 +642,34 @@ mod tests {
         let current = Version::parse("2.8.0").unwrap();
         let (_, selected) = select_latest_release(releases, &current).unwrap();
         assert_eq!(selected.to_string(), "2.9.0");
+    }
+
+    #[test]
+    fn windows_background_wrapper_uses_hidden_one_off_task_and_logs() {
+        let script = Path::new("/tmp/nanoctl-update/install.ps1");
+        let wrapper = Path::new("/tmp/nanoctl-update/update-nanoctl-background.ps1");
+        let log = Path::new("/tmp/nanoctl/agent.log");
+        let rendered = render_windows_background_update_wrapper(
+            script,
+            wrapper,
+            log,
+            "nanoctl Update test",
+            "v3.0.0-alpha.44",
+            "extoci/nanoctl",
+        );
+        assert!(!rendered.contains("Get-Process -Id"));
+        assert!(rendered.contains("Out-File -FilePath"));
+        assert!(rendered.contains("$env:NANOCTL_UPDATE = '1'"));
+        assert!(rendered.contains("Unregister-ScheduledTask"));
+        let registration = render_windows_background_update_registration(
+            wrapper,
+            Path::new("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "nanoctl Update test",
+        );
+        assert!(registration.contains("-WindowStyle Hidden"));
+        assert!(registration.contains("Register-ScheduledTask"));
+        assert!(registration.contains("Start-ScheduledTask"));
+        assert!(!registration.contains("New-ScheduledTaskTrigger"));
     }
 
     #[test]

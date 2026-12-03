@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
