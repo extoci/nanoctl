@@ -53,7 +53,14 @@ enum UdpWire {
             data.copyBytes(to: dst, from: (data.startIndex + 2)..<(data.startIndex + 10))
         }
         let token = UInt64(littleEndian: rawToken)
-        let payload = data.subdata(in: (data.startIndex + headerLength)..<data.endIndex)
+        let payloadRange = (data.startIndex + headerLength)..<data.endIndex
+        // Video datagrams dominate bandwidth. Keep their payload as a slice of
+        // the received datagram so DCVideo can reassemble without an extra copy;
+        // lower-rate control/audio payloads stay normalized for simpler indexing.
+        let payload = switch kind {
+        case .video, .videoFec: data[payloadRange]
+        default: data.subdata(in: payloadRange)
+        }
         return (Header(kind: kind, flags: flags, token: token), payload)
     }
 

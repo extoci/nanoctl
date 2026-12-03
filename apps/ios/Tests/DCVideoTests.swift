@@ -2,6 +2,13 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    private func nonzeroSlice(_ data: Data) -> Data {
+        var wrapped = Data(repeating: 0xee, count: 10)
+        wrapped.append(data)
+        wrapped.append(0xee)
+        return wrapped[10..<(wrapped.count - 1)]
+    }
+
     private func fecPacket(_ seq: UInt32, keyframe: Bool = false, index: UInt16 = 0,
                            parts: UInt16, parityCount: UInt8 = 1, shard: Data) -> Data {
         var seqLE = seq.littleEndian
@@ -130,6 +137,21 @@ final class DCVideoTests: XCTestCase {
         XCTAssertEqual(receiver.statusSnapshot().pendingBytes, 0)
     }
 
+
+    func testVideoAndFecAcceptNonZeroDataSlices() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.receive(nonzeroSlice(message(0, keyframe: true)))
+        XCTAssertEqual(receiver.takeLinkStats().frames, 1)
+
+        let chunks = [Data([1]), Data([2])]
+        let shard = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 1)[0]
+        receiver.receive(nonzeroSlice(fecPacket(1, parts: 2, shard: shard)))
+        receiver.receive(nonzeroSlice(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1])))
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.stats.fecRecovered, 1)
+        XCTAssertEqual(receiver.takeLinkStats().frames, 1)
+    }
 
     func testSequenceWrapDeliversAcrossZeroWithoutReordering() {
         let receiver = DCVideoReceiver()

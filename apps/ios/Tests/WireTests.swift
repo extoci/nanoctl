@@ -152,6 +152,8 @@ final class WireTests: XCTestCase {
         XCTAssertNotNil(decoded)
         XCTAssertEqual(decoded?.0, UdpWire.Header(kind: .video, flags: 1, token: sessionId))
         XCTAssertEqual(decoded?.1, payload)
+        XCTAssertEqual(decoded?.1.startIndex, encoded.startIndex + UdpWire.headerLength,
+                       "video payloads must remain zero-copy slices of the received datagram")
 
         XCTAssertNil(UdpWire.decode(Data(repeating: 0, count: 9)))
         var badVersion = encoded

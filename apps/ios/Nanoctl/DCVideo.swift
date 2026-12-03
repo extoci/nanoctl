@@ -493,7 +493,10 @@ final class DCVideoReceiver {
 
     private func process(_ data: Data) {
         guard data.count >= 5 else { return }
-        let flags = data[4]
+        // UDP video payloads are zero-copy slices whose first byte is not
+        // necessarily Data index zero.
+        let base = data.startIndex
+        let flags = data[base + 4]
         if flags & 0x10 != 0 {
             processFec(data)
             return
@@ -575,7 +578,7 @@ final class DCVideoReceiver {
         // outstanding, live traffic and the maintenance timer both keep asking
         // unless a reliable IDR is already in flight.
         if waitingForKey { requestKeyframeThrottled(respectInFlight: true) }
-        var chunk = data[offset..<data.endIndex]
+        var chunk = data[(base + offset)..<data.endIndex]
         var firstSeen: CFAbsoluteTime? = nil
 
         if parts > 1 {
@@ -664,12 +667,13 @@ final class DCVideoReceiver {
     private func processFec(_ data: Data) {
         // Wire layout: [seq: u32 LE][flags: u8 (0x10 | isKey)][parity_idx: u16 LE][parts: u16 LE][parity_count: u8][shard_bytes...]
         guard data.count > 12, data.count - 10 <= Self.maxFecShardLength else { return }
-        let flags = data[4]
+        let base = data.startIndex
+        let flags = data[base + 4]
         let isKey = flags & 1 != 0
         let seq = data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         let parityIdx = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 5, as: UInt16.self) })
         let parts = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 7, as: UInt16.self) })
-        let parityCount = Int(data[9])
+        let parityCount = Int(data[base + 9])
         guard parts >= 2, parts <= 239, parityCount >= 1, parityCount <= 16,
               parts + parityCount <= 255, parityIdx < parityCount else { return }
 
@@ -702,7 +706,7 @@ final class DCVideoReceiver {
         entry.lastSeen = now
         entry.fecParityCount = parityCount
         if entry.fecShards[parityIdx] == nil {
-            entry.fecShards[parityIdx] = data[10..<data.endIndex]
+            entry.fecShards[parityIdx] = data[(base + 10)..<data.endIndex]
             entry.payloadBytes += data.count - 10
         }
         updateHoleExposure(&entry, at: now)

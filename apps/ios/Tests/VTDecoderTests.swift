@@ -192,6 +192,20 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertEqual(converted, avcc(aud, firstSlice, sei, secondSlice))
     }
 
+    func testAVCCAcceptsNonZeroDataSliceIndices() {
+        let sps: [UInt8] = [0x67, 0x42, 0xc0]
+        let pps: [UInt8] = [0x68, 0xce]
+        let slice: [UInt8] = [0x65, 0x88, 0x84]
+        var wrapped = Data(repeating: 0xee, count: 10)
+        wrapped.append(annexB(sps, pps, slice))
+        wrapped.append(0xee)
+        let au = wrapped[10..<(wrapped.count - 1)]
+
+        var parameters: [Data] = []
+        XCTAssertEqual(VTDecoder.avcc(au, codec: .h264, parameters: &parameters), avcc(slice))
+        XCTAssertEqual(parameters, [Data(sps), Data(pps)])
+    }
+
     func testAVCCRejectsParameterSetOnlyAccessUnits() {
         var parameters: [Data] = []
         let au = annexB([0x67, 0x42], [0x68, 0xce])

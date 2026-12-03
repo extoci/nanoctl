@@ -533,7 +533,7 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
         withUnsafeBytes(of: &partsLE) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: &sentMs) { out.append(contentsOf: $0) }
         out.append(payload)
-        return out
+        return udpVideoPayloadSlice(out)
     }
 
     private func fecPacket(seq: UInt32, isKey: Bool, index: Int, parts: Int, parityCount: Int, shard: Data) -> Data {
@@ -548,7 +548,16 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
         withUnsafeBytes(of: &partsLE) { out.append(contentsOf: $0) }
         out.append(UInt8(parityCount))
         out.append(shard)
-        return out
+        return udpVideoPayloadSlice(out)
+    }
+
+    private func udpVideoPayloadSlice(_ packet: Data) -> Data {
+        // UdpWire hands DCVideo a zero-copy slice beginning after the 10-byte
+        // transport header. Preserve that nonzero-index shape in the benchmark;
+        // it is the production input representation rather than normalized data.
+        var wire = Data(repeating: 0, count: UdpWire.headerLength)
+        wire.append(packet)
+        return wire[UdpWire.headerLength..<wire.endIndex]
     }
 
     private func mean(_ values: [Double]) -> Double {
