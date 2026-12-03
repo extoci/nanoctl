@@ -67,26 +67,34 @@ async fn run_until(
 
 fn spawn_background_update(
     log_file: Option<PathBuf>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {}
+    tokio::spawn(run_background_update_when_due(
+        shutdown,
+        std::time::Duration::from_secs(20),
+        move || crate::self_update::run_background_update(log_file),
+    ));
+}
+
+async fn run_background_update_when_due<F>(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    delay: std::time::Duration,
+    update: impl FnOnce() -> F,
+) where
+    F: Future<Output = Result<()>>,
+{
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = shutdown.changed() => return,
+    }
+    tokio::select! {
+        result = update() => {
+            if let Err(error) = result {
+                tracing::error!(target: "nanoctl::status", %error, "nanoctl background auto-update failed");
             }
         }
-        tokio::select! {
-            result = crate::self_update::run_background_update(log_file) => {
-                if let Err(error) = result {
-                    tracing::error!(target: "nanoctl::status", %error, "nanoctl background auto-update failed");
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {}
-            }
-        }
-    });
+        _ = shutdown.changed() => {}
+    }
 }
 
 struct ReadyFile {
@@ -154,8 +162,52 @@ pub(crate) fn spawn_media_udp(
 
 #[cfg(test)]
 mod readiness_tests {
-    use super::ReadyFile;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::{ReadyFile, run_background_update_when_due};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn background_update_cancels_during_initial_delay() {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let update_started = started.clone();
+        let task = tokio::spawn(run_background_update_when_due(
+            receiver,
+            Duration::from_secs(3600),
+            move || {
+                update_started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { anyhow::Ok(()) }
+            },
+        ));
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("background update should stop promptly")
+            .unwrap();
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn background_update_cancels_while_downloading() {
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_background_update_when_due(
+            receiver,
+            Duration::ZERO,
+            move || async move {
+                started_tx.send(()).unwrap();
+                std::future::pending::<anyhow::Result<()>>().await
+            },
+        ));
+        tokio::time::timeout(Duration::from_millis(500), started_rx)
+            .await
+            .expect("background update should start")
+            .unwrap();
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("background update should stop promptly")
+            .unwrap();
+    }
 
     #[test]
     fn readiness_marker_is_transaction_bound_and_removed() {

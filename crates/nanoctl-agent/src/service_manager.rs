@@ -150,18 +150,15 @@ pub(crate) fn env_flag(name: &str) -> bool {
 }
 
 pub(crate) fn interactive_terminal() -> bool {
-    // Windows PowerShell connects native command output to its pipeline even in an interactive
-    // console. Requiring a terminal stdout would suppress the first-install prompt exactly where
-    // the installer needs it; terminal input is the reliable noninteractive-script signal here.
+    // Users can still answer a prompt when installer output is redirected or logged, so terminal
+    // input is the reliable noninteractive-script signal here.
     std::io::stdin().is_terminal()
 }
 
 pub(crate) fn prompt_yes_no(question: &str, default: bool) -> Result<bool> {
     let suffix = if default { "Y/n" } else { "y/N" };
     loop {
-        // Native stdout is line-buffered by Windows PowerShell's pipeline. Keep the prompt
-        // newline-terminated so it is visible before the installer blocks for the user's answer.
-        println!("{question} [{suffix}]");
+        print!("{question} [{suffix}] ");
         std::io::stdout().flush().context("cannot write prompt")?;
         let mut answer = String::new();
         let read = std::io::stdin()
