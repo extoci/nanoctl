@@ -265,11 +265,13 @@ fn measure_packetize(
 fn measure_repair_cache(label: &str, frames: &[BenchFrame]) {
     let mut cache = VideoRepairCache::default();
     let now = Instant::now();
-    // Prime the bounded ring and spare-frame pool; measurements represent
-    // sustained traffic rather than one-time cold-cache growth.
-    for frame in frames {
-        for message in &frame.messages {
-            cache.remember(message, now);
+    // Prime enough sustained traffic to fill and wrap the bounded slab ring;
+    // measurements represent steady state rather than one-time slab growth.
+    for _ in 0..3 {
+        for frame in frames {
+            for message in &frame.messages {
+                cache.remember(message, now);
+            }
         }
     }
     let mut remember = Distribution::default();

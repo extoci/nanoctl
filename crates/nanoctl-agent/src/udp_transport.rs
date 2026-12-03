@@ -332,7 +332,7 @@ impl Default for RepairFrame {
     fn default() -> Self {
         Self {
             seq: 0,
-            chunks: Vec::new(),
+            chunks: Vec::with_capacity(1024),
             bytes: 0,
             stored: Instant::now(),
         }
@@ -414,7 +414,9 @@ impl Default for VideoRepairCache {
     fn default() -> Self {
         Self {
             frames: Default::default(),
-            spare_frames: Vec::new(),
+            spare_frames: (0..REPAIR_FRAME_LIMIT + 8)
+                .map(|_| RepairFrame::default())
+                .collect(),
             slabs: (0..REPAIR_SLAB_COUNT)
                 .map(|_| RepairSlab::default())
                 .collect(),
@@ -487,6 +489,7 @@ impl VideoRepairCache {
             frame.bytes = 0;
             frame.stored = now;
             frame.chunks.clear();
+            let parts_hint = parts_hint.min(4096);
             if frame.chunks.capacity() < parts_hint {
                 frame
                     .chunks
