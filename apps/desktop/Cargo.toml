@@ -60,3 +60,14 @@ core-video = "=0.4.3"
 
 [dev-dependencies]
 tempfile = "3.24"
+
+[lints.rust]
+# Protocol DTOs intentionally mirror the camelCase wire format and keep some
+# decoded fields for compatibility even when the viewer does not consume them yet.
+dead_code = "allow"
+non_snake_case = "allow"
+
+[lints.clippy]
+# The desktop UI has several intentionally nested state guards; collapsing them
+# would make already dense event/render flows harder to scan.
+collapsible_if = "allow"

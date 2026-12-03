@@ -101,6 +101,12 @@ pub enum ControllerCommand {
         right: u8,
         duration_ms: u64,
     },
+    PulseTriggers {
+        id: String,
+        left: TriggerEffect,
+        right: TriggerEffect,
+        duration_ms: u64,
+    },
     SetRainbow {
         id: String,
         enabled: bool,
@@ -122,7 +128,9 @@ struct OpenSonyHid {
     sequence: u8,
     bt_fade_cleared: bool,
     rumble_until: Option<Instant>,
+    rumble_restore: Option<(u8, u8)>,
     trigger_until: Option<Instant>,
+    trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
     reports_in_window: u32,
     window_start: Instant,
     rainbow_phase: f32,
@@ -156,7 +164,9 @@ impl OpenSonyHid {
     fn reset_and_flush(&mut self) {
         self.state.rainbow = false;
         self.rumble_until = None;
+        self.rumble_restore = None;
         self.trigger_until = None;
+        self.trigger_restore = None;
         self.state.output = DualSenseOutput::default();
         self.write_output();
     }
@@ -166,6 +176,8 @@ impl OpenSonyHid {
         self.state.output.rumble_right = 0;
         self.state.output.left_trigger = TriggerEffect::Off;
         self.state.output.right_trigger = TriggerEffect::Off;
+        self.rumble_restore = None;
+        self.trigger_restore = None;
         self.write_output();
     }
 }
@@ -354,6 +366,9 @@ fn run_worker(
                     if let Some(dev) = sony_devices.get_mut(&id) {
                         dev.state.output = output;
                         dev.rumble_until = None;
+                        dev.rumble_restore = None;
+                        dev.trigger_until = None;
+                        dev.trigger_restore = None;
                         dev.write_output();
                     }
                 }
@@ -364,9 +379,31 @@ fn run_worker(
                     duration_ms,
                 } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.rumble_restore.get_or_insert((
+                            dev.state.output.rumble_left,
+                            dev.state.output.rumble_right,
+                        ));
                         dev.state.output.rumble_left = left;
                         dev.state.output.rumble_right = right;
                         dev.rumble_until =
+                            Some(Instant::now() + Duration::from_millis(duration_ms.max(50)));
+                        dev.write_output();
+                    }
+                }
+                ControllerCommand::PulseTriggers {
+                    id,
+                    left,
+                    right,
+                    duration_ms,
+                } => {
+                    if let Some(dev) = sony_devices.get_mut(&id) {
+                        dev.trigger_restore.get_or_insert((
+                            dev.state.output.left_trigger,
+                            dev.state.output.right_trigger,
+                        ));
+                        dev.state.output.left_trigger = left;
+                        dev.state.output.right_trigger = right;
+                        dev.trigger_until =
                             Some(Instant::now() + Duration::from_millis(duration_ms.max(50)));
                         dev.write_output();
                     }
@@ -521,7 +558,9 @@ fn run_worker(
                                     sequence: 0,
                                     bt_fade_cleared: false,
                                     rumble_until: None,
+                                    rumble_restore: None,
                                     trigger_until: None,
+                                    trigger_restore: None,
                                     reports_in_window: 0,
                                     window_start: Instant::now(),
                                     rainbow_phase: 0.0,
@@ -553,24 +592,23 @@ fn run_worker(
                     }
                 }
             }
-            if let Some(report) = latest {
-                if let Some(parsed) =
+            if let Some(report) = latest
+                && let Some(parsed) =
                     decode_sony_input(&report, dev.model, dev.calibration.as_ref())
-                {
-                    dev.transport = parsed.transport;
-                    dev.state.transport = Some(parsed.transport);
-                    dev.state.buttons = parsed.buttons;
-                    dev.state.left_stick = parsed.left_stick;
-                    dev.state.right_stick = parsed.right_stick;
-                    dev.state.l2_analog = parsed.l2_analog;
-                    dev.state.r2_analog = parsed.r2_analog;
-                    dev.state.touches = parsed.touches;
-                    dev.state.imu = parsed.imu;
-                    if parsed.battery_percent.is_some() {
-                        dev.state.battery_percent = parsed.battery_percent;
-                    }
-                    dev.state.charging = parsed.charging;
+            {
+                dev.transport = parsed.transport;
+                dev.state.transport = Some(parsed.transport);
+                dev.state.buttons = parsed.buttons;
+                dev.state.left_stick = parsed.left_stick;
+                dev.state.right_stick = parsed.right_stick;
+                dev.state.l2_analog = parsed.l2_analog;
+                dev.state.r2_analog = parsed.r2_analog;
+                dev.state.touches = parsed.touches;
+                dev.state.imu = parsed.imu;
+                if parsed.battery_percent.is_some() {
+                    dev.state.battery_percent = parsed.battery_percent;
                 }
+                dev.state.charging = parsed.charging;
             }
             let elapsed = now.duration_since(dev.window_start);
             if elapsed >= Duration::from_millis(500) {
@@ -581,17 +619,22 @@ fn run_worker(
             }
             if dev.trigger_until.is_some_and(|until| now >= until) {
                 dev.trigger_until = None;
-                dev.state.output.left_trigger = TriggerEffect::Off;
-                dev.state.output.right_trigger = TriggerEffect::Off;
+                let (left, right) = dev
+                    .trigger_restore
+                    .take()
+                    .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
+                dev.state.output.left_trigger = left;
+                dev.state.output.right_trigger = right;
                 dev.write_output();
             }
-            if let Some(until) = dev.rumble_until {
-                if now >= until {
-                    dev.rumble_until = None;
-                    dev.state.output.rumble_left = 0;
-                    dev.state.output.rumble_right = 0;
-                    dev.write_output();
-                }
+            if let Some(until) = dev.rumble_until
+                && now >= until
+            {
+                dev.rumble_until = None;
+                let (left, right) = dev.rumble_restore.take().unwrap_or((0, 0));
+                dev.state.output.rumble_left = left;
+                dev.state.output.rumble_right = right;
+                dev.write_output();
             }
             if dev.state.rainbow
                 && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
