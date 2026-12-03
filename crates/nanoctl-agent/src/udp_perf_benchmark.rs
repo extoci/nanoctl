@@ -289,7 +289,9 @@ fn measure_repair_cache(label: &str, frames: &[BenchFrame]) {
     }
     let remember = remember.finish();
     let warm_seq = frames.len() as u32 - 1;
-    black_box(cache.requested(&warm_seq.to_le_bytes(), now, now));
+    let warm = cache.requested(&warm_seq.to_le_bytes(), now, now);
+    black_box(&warm);
+    cache.recycle_requested(warm);
     let mut lookup_times = Vec::new();
     let mut lookup_allocs = Vec::new();
     for (index, frame) in frames.iter().enumerate().step_by(7) {
@@ -305,6 +307,7 @@ fn measure_repair_cache(label: &str, frames: &[BenchFrame]) {
         let elapsed = started.elapsed();
         let (after_events, _) = allocation_snapshot();
         black_box(&messages);
+        cache.recycle_requested(messages);
         lookup_times.push(elapsed.as_secs_f64() * 1_000_000.0);
         lookup_allocs.push(after_events.saturating_sub(before_events));
     }

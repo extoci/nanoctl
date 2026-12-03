@@ -344,15 +344,68 @@ struct RepairPart {
     chunk: RepairChunk,
 }
 
+#[derive(Clone, Copy)]
 struct RepairChunk {
-    message: Bytes,
+    slab: u8,
+    offset: u32,
+    len: u32,
     last_repair_sent: Option<Instant>,
 }
+
+#[derive(Default)]
+struct RepairSlab {
+    storage: Vec<u8>,
+    used: usize,
+    live_bytes: usize,
+}
+
+#[derive(Default)]
+struct RepairBatchEntry {
+    part: u16,
+    offset: usize,
+    len: usize,
+}
+
+#[derive(Default)]
+struct RepairBatch {
+    storage: Vec<u8>,
+    entries: Vec<RepairBatchEntry>,
+}
+
+impl RepairBatch {
+    fn clear(&mut self) {
+        self.storage.clear();
+        self.entries.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn first_payload(&self) -> Option<&[u8]> {
+        let entry = self.entries.first()?;
+        Some(&self.storage[entry.offset..entry.offset + entry.len])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u16, &[u8])> {
+        self.entries.iter().map(|entry| {
+            (
+                entry.part,
+                &self.storage[entry.offset..entry.offset + entry.len],
+            )
+        })
+    }
+}
+
+const REPAIR_SLAB_LEN: usize = 1024 * 1024;
+const REPAIR_SLAB_COUNT: usize = REPAIR_BYTE_LIMIT / REPAIR_SLAB_LEN + 2;
 
 struct VideoRepairCache {
     frames: std::collections::VecDeque<RepairFrame>,
     spare_frames: Vec<RepairFrame>,
-    requested_scratch: Vec<(u16, Bytes)>,
+    slabs: Vec<RepairSlab>,
+    active_slab: usize,
+    requested_scratch: RepairBatch,
     request_marks: [u64; 1024],
     bytes: usize,
 }
@@ -362,16 +415,46 @@ impl Default for VideoRepairCache {
         Self {
             frames: Default::default(),
             spare_frames: Vec::new(),
-            requested_scratch: Vec::new(),
+            slabs: (0..REPAIR_SLAB_COUNT)
+                .map(|_| RepairSlab::default())
+                .collect(),
+            active_slab: 0,
+            requested_scratch: RepairBatch::default(),
             request_marks: [0; 1024],
             bytes: 0,
         }
     }
 }
 
+fn push_repair_if_eligible(
+    out: &mut RepairBatch,
+    slabs: &[RepairSlab],
+    part: u16,
+    chunk: &RepairChunk,
+    arrival: Instant,
+) {
+    let eligible = chunk
+        .last_repair_sent
+        .is_none_or(|sent| arrival.saturating_duration_since(sent) >= Duration::from_millis(40));
+    if !eligible {
+        return;
+    }
+    let slab = &slabs[usize::from(chunk.slab)];
+    let start = chunk.offset as usize;
+    let end = start + chunk.len as usize;
+    let bytes = &slab.storage[start..end];
+    let offset = out.storage.len();
+    out.storage.extend_from_slice(bytes);
+    out.entries.push(RepairBatchEntry {
+        part,
+        offset,
+        len: bytes.len(),
+    });
+}
+
 impl VideoRepairCache {
     fn remember(&mut self, message: &Bytes, now: Instant) {
-        if message.len() < 5 || message[4] & 8 != 0 {
+        if message.len() < 5 || message[4] & 8 != 0 || message.len() > REPAIR_SLAB_LEN {
             return;
         }
         let seq = u32::from_le_bytes(message[..4].try_into().unwrap());
@@ -411,26 +494,86 @@ impl VideoRepairCache {
             }
             self.frames.push_back(frame);
         }
-        let frame = self.frames.back_mut().unwrap();
+
+        let stored = self.write_to_slab(message);
         let chunk = RepairChunk {
-            message: message.clone(),
+            slab: stored.0,
+            offset: stored.1 as u32,
+            len: message.len() as u32,
             last_repair_sent: None,
         };
-        match frame.chunks.binary_search_by_key(&part, |entry| entry.part) {
-            Ok(index) => {
-                self.bytes -= frame.chunks[index].chunk.message.len();
-                frame.bytes -= frame.chunks[index].chunk.message.len();
-                frame.chunks[index].chunk = chunk;
-            }
-            Err(index) => {
-                frame.chunks.insert(index, RepairPart { part, chunk });
-            }
+        let replaced = {
+            let frame = self.frames.back_mut().unwrap();
+            let replaced = match frame.chunks.binary_search_by_key(&part, |entry| entry.part) {
+                Ok(index) => {
+                    let old = frame.chunks[index].chunk;
+                    frame.bytes -= old.len as usize;
+                    frame.chunks[index].chunk = chunk;
+                    Some(old)
+                }
+                Err(index) => {
+                    frame.chunks.insert(index, RepairPart { part, chunk });
+                    None
+                }
+            };
+            frame.bytes += message.len();
+            replaced
+        };
+        if let Some(old) = replaced {
+            self.release_chunk(old);
+            self.bytes -= old.len as usize;
         }
         self.bytes += message.len();
-        frame.bytes += message.len();
         while self.bytes > REPAIR_BYTE_LIMIT {
             self.remove_oldest();
         }
+    }
+
+    fn write_to_slab(&mut self, message: &[u8]) -> (u8, usize) {
+        let len = message.len();
+        let mut slab_index = self.active_slab;
+        loop {
+            if self.slabs[slab_index].used + len <= REPAIR_SLAB_LEN {
+                break;
+            }
+            if let Some(free) = (0..REPAIR_SLAB_COUNT).find(|&index| {
+                self.slabs[index].live_bytes == 0 && self.slabs[index].used + len <= REPAIR_SLAB_LEN
+            }) {
+                slab_index = free;
+                self.active_slab = free;
+                break;
+            }
+            if let Some(free) =
+                (0..REPAIR_SLAB_COUNT).find(|&index| self.slabs[index].live_bytes == 0)
+            {
+                self.slabs[free].used = 0;
+                slab_index = free;
+                self.active_slab = free;
+                break;
+            }
+            self.remove_oldest();
+        }
+        let slab = &mut self.slabs[slab_index];
+        if slab.storage.len() < REPAIR_SLAB_LEN {
+            slab.storage.resize(REPAIR_SLAB_LEN, 0);
+        }
+        let offset = slab.used;
+        slab.storage[offset..offset + len].copy_from_slice(message);
+        slab.used += len;
+        slab.live_bytes += len;
+        (slab_index as u8, offset)
+    }
+
+    fn release_chunk(&mut self, chunk: RepairChunk) {
+        let slab = &mut self.slabs[usize::from(chunk.slab)];
+        slab.live_bytes = slab.live_bytes.saturating_sub(chunk.len as usize);
+    }
+
+    fn slab_bytes(&self, chunk: RepairChunk) -> &[u8] {
+        let slab = &self.slabs[usize::from(chunk.slab)];
+        let offset = chunk.offset as usize;
+        let len = chunk.len as usize;
+        &slab.storage[offset..offset + len]
     }
 
     fn recycle_frame(&mut self, mut frame: RepairFrame) {
@@ -444,49 +587,44 @@ impl VideoRepairCache {
     fn remove_oldest(&mut self) {
         if let Some(frame) = self.frames.pop_front() {
             self.bytes -= frame.bytes;
+            for part in &frame.chunks {
+                self.release_chunk(part.chunk);
+            }
             self.recycle_frame(frame);
         }
     }
 
-    fn recycle_requested(&mut self, mut messages: Vec<(u16, Bytes)>) {
+    fn recycle_requested(&mut self, mut messages: RepairBatch) {
         messages.clear();
-        if messages.capacity() > self.requested_scratch.capacity() {
+        if messages.storage.capacity() > self.requested_scratch.storage.capacity()
+            || messages.entries.capacity() > self.requested_scratch.entries.capacity()
+        {
             self.requested_scratch = messages;
         }
     }
 
-    fn requested(&mut self, request: &[u8], arrival: Instant, now: Instant) -> Vec<(u16, Bytes)> {
+    fn requested(&mut self, request: &[u8], arrival: Instant, now: Instant) -> RepairBatch {
         if request.len() < 4
             || !(request.len() - 4).is_multiple_of(2)
             || request.len() > 4 + REPAIR_MAX_PARTS * 2
         {
-            return Vec::new();
+            return RepairBatch::default();
         }
         let seq = u32::from_le_bytes(request[..4].try_into().unwrap());
-        let Some(frame) = self.frames.iter().find(|frame| frame.seq == seq) else {
-            return Vec::new();
+        let Some(frame_index) = self.frames.iter().position(|frame| frame.seq == seq) else {
+            return RepairBatch::default();
         };
-        if now.duration_since(frame.stored) > REPAIR_AGE {
-            return Vec::new();
+        if now.duration_since(self.frames[frame_index].stored) > REPAIR_AGE {
+            return RepairBatch::default();
         }
-        let eligible = |part, chunk: &RepairChunk| {
-            chunk
-                .last_repair_sent
-                .is_none_or(|sent| {
-                    arrival.saturating_duration_since(sent) >= Duration::from_millis(40)
-                })
-                .then(|| (part, chunk.message.clone()))
-        };
         let mut out = std::mem::take(&mut self.requested_scratch);
         out.clear();
+        let frame = &self.frames[frame_index];
+        let slabs = &self.slabs;
         if request.len() == 4 {
-            out.extend(
-                frame
-                    .chunks
-                    .iter()
-                    .take(REPAIR_MAX_PARTS)
-                    .filter_map(|entry| eligible(entry.part, &entry.chunk)),
-            );
+            for entry in frame.chunks.iter().take(REPAIR_MAX_PARTS) {
+                push_repair_if_eligible(&mut out, slabs, entry.part, &entry.chunk, arrival);
+            }
             return out;
         }
         let mut marked_positions = [0_usize; REPAIR_MAX_PARTS];
@@ -506,9 +644,7 @@ impl VideoRepairCache {
             self.request_marks[word] |= bit;
             marked_positions[marked] = index;
             marked += 1;
-            if let Some(entry) = eligible(part, &frame.chunks[index].chunk) {
-                out.push(entry);
-            }
+            push_repair_if_eligible(&mut out, slabs, part, &frame.chunks[index].chunk, arrival);
         }
         for &index in &marked_positions[..marked] {
             self.request_marks[index / 64] &= !(1_u64 << (index % 64));
@@ -1159,7 +1295,7 @@ impl UdpVideoSink {
             return;
         }
         let messages = self.repair.lock().unwrap().requested(request, arrival, now);
-        let Some((_, first)) = messages.first() else {
+        let Some(first) = messages.first_payload() else {
             crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
                 kind: "miss",
                 frame_seq: sequence,
@@ -1194,7 +1330,7 @@ impl UdpVideoSink {
         let mut parts_sent = 0_u16;
         let mut bytes_sent = 0_u32;
         let _ = tokio::time::timeout_at(deadline.into(), async {
-            for (part, message) in &messages {
+            for (part, message) in messages.iter() {
                 let flags = u8::from(message[4] & 1 != 0);
                 let packet = encode_pooled_packet(
                     &self.packet_pool,
@@ -1221,7 +1357,7 @@ impl UdpVideoSink {
                 self.repair
                     .lock()
                     .unwrap()
-                    .mark_repair_sent(sequence, *part, Instant::now());
+                    .mark_repair_sent(sequence, part, Instant::now());
                 self.repair_bytes
                     .fetch_add(packet.len() as u64, Ordering::Relaxed);
                 parts_sent = parts_sent.saturating_add(1);
@@ -2439,10 +2575,9 @@ mod tests {
         let mut cache = VideoRepairCache::default();
         let message = Bytes::from_static(&[7, 0, 0, 0, 2, 0, 0, 2, 0, 1]);
         cache.remember(&message, now);
-        assert_eq!(
-            cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now, now),
-            vec![(0, message)]
-        );
+        let batch = cache.requested(&[7, 0, 0, 0, 0, 0, 0, 0], now, now);
+        let repaired: Vec<(u16, &[u8])> = batch.iter().collect();
+        assert_eq!(repaired, vec![(0, message.as_ref())]);
         cache.mark_repair_sent(7, 0, now);
         assert!(cache.requested(&[7, 0, 0, 0], now, now).is_empty());
         assert!(
