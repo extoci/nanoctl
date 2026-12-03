@@ -189,6 +189,7 @@ final class MetalNV12Renderer {
 
     private let pipeline: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
+    private let passDescriptor = MTLRenderPassDescriptor()
 
     init?(device: MTLDevice) {
         var cache: CVMetalTextureCache?
@@ -237,12 +238,11 @@ final class MetalNV12Renderer {
             return false
         }
 
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        passDescriptor.colorAttachments[0].texture = target
+        passDescriptor.colorAttachments[0].loadAction = .clear
+        passDescriptor.colorAttachments[0].storeAction = .store
+        passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else { return false }
         encoder.setRenderPipelineState(pipeline)
 
         var vertexUniforms = VideoVertexUniforms(
@@ -270,9 +270,9 @@ final class MetalNV12Renderer {
         // CVMetalTexture owns the live binding to the decoder's IOSurface. Keep
         // both wrappers alive until the GPU no longer samples them; otherwise the
         // pixel buffer can return to VideoToolbox's pool while the frame is in flight.
-        let textureReferences = [lumaReference, chromaReference]
         commandBuffer.addCompletedHandler { _ in
-            withExtendedLifetime(textureReferences) {}
+            withExtendedLifetime(lumaReference) {}
+            withExtendedLifetime(chromaReference) {}
         }
         return true
     }

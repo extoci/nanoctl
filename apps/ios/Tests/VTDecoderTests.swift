@@ -41,6 +41,33 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertFalse(state.takeFault())
     }
 
+
+    func testOutOfOrderCallbacksNeverMovePresentationBackward() {
+        let state = VTDecoderCallbackState()
+        let older = state.beginFrame()
+        let newer = state.beginFrame()
+        XCTAssertTrue(state.acceptPresentation(generation: newer, pts: 32_000))
+        XCTAssertFalse(state.acceptPresentation(generation: older, pts: 16_000))
+        XCTAssertTrue(state.acceptPresentation(generation: newer, pts: 48_000))
+        state.finishFrame(generation: older)
+        state.finishFrame(generation: newer)
+    }
+
+    func testAV1ParserAcceptsNonZeroDataSliceIndices() throws {
+        let temporalUnit: [UInt8] = [
+            0x12, 0x00,
+            0x0a, 0x0b,
+            0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+        ]
+        var packet = Data([0, 0, 0, 0, 7])
+        packet.append(contentsOf: temporalUnit)
+        let slice = packet[5..<packet.endIndex]
+        let obus = AV1Bitstream.obus(slice)
+        XCTAssertEqual(obus.count, 2)
+        XCTAssertEqual(obus.last?.range.upperBound, slice.endIndex)
+        XCTAssertNotNil(AV1Bitstream.formatDescription(slice))
+    }
+
     func testParameterOnlyPacketsMergeBeforeAnySessionExists() {
         let decoder = VTDecoder(codec: .hevc)
         let vps: [UInt8] = [0x40, 0x01, 0x0c]

@@ -16,6 +16,52 @@ final class DCVideoTests: XCTestCase {
         return data
     }
 
+
+    func testFecEncoderMatchesRustCauchyWireVectors() {
+        let chunks = [Data([1, 2, 3]), Data([4, 5]), Data([6])]
+        let shards = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 2)
+        let expected: [[UInt8]] = [
+            [0x3d, 0x00, 0xf6, 0x02, 0x8f],
+            [0xa7, 0x00, 0x03, 0x79, 0x01],
+        ]
+        XCTAssertEqual(shards.map { Array($0) }, expected)
+        let recovered = VideoFecCodec.recover(
+            parts: 3,
+            parityCount: 2,
+            receivedData: [chunks[0], nil, nil],
+            receivedParity: [0: shards[0], 1: shards[1]]
+        )
+        XCTAssertEqual(recovered ?? [], chunks)
+    }
+
+    func testFecRecoveryHandlesVariableTailSizesAndMultiPacketLoss() {
+        var chunks: [Data] = []
+        for index in 0..<9 {
+            let count = index == 8 ? 37 : 1160
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(count)
+            for byte in 0..<count {
+                bytes.append(UInt8((byte + index * 31) & 0xff))
+            }
+            chunks.append(Data(bytes))
+        }
+        var tailBytes = [UInt8]()
+        for byte in 0..<173 { tailBytes.append(UInt8((byte + 11) & 0xff)) }
+        chunks[3] = Data(tailBytes)
+        let parity = VideoFecCodec.encodeParityShards(chunks: chunks, parityCount: 3)
+        var received: [Data?] = chunks
+        received[1] = nil
+        received[3] = nil
+        received[8] = nil
+        let recovered = VideoFecCodec.recover(
+            parts: chunks.count,
+            parityCount: 3,
+            receivedData: received,
+            receivedParity: [0: parity[0], 1: parity[1], 2: parity[2]]
+        )
+        XCTAssertEqual(recovered ?? [], chunks)
+    }
+
     func testFecPendingLimitEvictsOldestFrameAndKeepsRecentParity() {
         let receiver = DCVideoReceiver()
         defer { receiver.stop() }
@@ -82,6 +128,46 @@ final class DCVideoTests: XCTestCase {
         XCTAssertGreaterThan(status.pendingBytes, DCVideoReceiver.pendingByteLimit / 2)
         receiver.stop()
         XCTAssertEqual(receiver.statusSnapshot().pendingBytes, 0)
+    }
+
+
+    func testSequenceWrapDeliversAcrossZeroWithoutReordering() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.receive(message(UInt32.max, keyframe: true))
+        receiver.receive(message(0))
+        receiver.receive(message(1))
+        let stats = receiver.takeLinkStats()
+        XCTAssertEqual(stats.frames, 3)
+        XCTAssertEqual(stats.lost, 0)
+        XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 2)
+    }
+
+    func testDelayedOlderKeyframeCannotMoveStreamBackward() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.receive(message(10, keyframe: true))
+        receiver.receive(message(20, keyframe: true))
+        receiver.receive(message(15, keyframe: true))
+        receiver.receive(message(21))
+        let stats = receiver.takeLinkStats()
+        XCTAssertEqual(stats.frames, 3)
+        XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 22)
+    }
+
+    func testBurstOf240HighRateFragmentedFramesLeavesNoPendingWork() {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.requestRepair = { _, _ in }
+        for seq in UInt32(0)..<UInt32(240) {
+            for part in (0..<30).reversed() {
+                receiver.receive(fragment(seq, keyframe: seq == 0, part: UInt16(part), parts: 30, payload: [UInt8(part)]))
+            }
+        }
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.pendingCount, 0)
+        XCTAssertEqual(status.stats.gaps, 0)
+        XCTAssertEqual(receiver.takeLinkStats().frames, 240)
     }
 
     func testOversizedFecShardIsRejectedBeforeCreatingOrChangingPendingFrame() {

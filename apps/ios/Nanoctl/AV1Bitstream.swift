@@ -37,9 +37,10 @@ enum AV1Bitstream {
     static func obus(_ data: Data) -> [OBU] {
         var result: [OBU] = []
         var offset = 0
+        let base = data.startIndex
         while offset < data.count {
             let start = offset
-            let header = data[offset]
+            let header = data[base + offset]
             guard header & 0x80 == 0 else { return result }
             let type = (header >> 3) & 0x0f
             let hasExtension = header & 0x04 != 0
@@ -59,7 +60,7 @@ enum AV1Bitstream {
             }
             guard size >= 0, offset + size <= data.count else { return result }
             let end = offset + size
-            result.append(OBU(type: type, range: start..<end, payload: offset..<end, hasSize: hasSize))
+            result.append(OBU(type: type, range: (base + start)..<(base + end), payload: (base + offset)..<(base + end), hasSize: hasSize))
             offset = end
         }
         return result
@@ -164,8 +165,9 @@ enum AV1Bitstream {
         var value = 0
         var shift = 0
         var index = start
+        let base = data.startIndex
         while index < data.count {
-            let byte = data[index]
+            let byte = data[base + index]
             value |= Int(byte & 0x7f) << shift
             index += 1
             if byte & 0x80 == 0 { return (value, index - start) }

@@ -119,7 +119,7 @@ final class VTAV1CoreDecoder {
             presentationTimeStamp: CMTime(value: timestamp, timescale: timescale),
             decodeTimeStamp: CMTime.invalid
         )
-        var sizes = [data.count]
+        var sampleSize = data.count
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreate(
             allocator: kCFAllocatorDefault,
@@ -132,7 +132,7 @@ final class VTAV1CoreDecoder {
             sampleTimingEntryCount: 1,
             sampleTimingArray: &timing,
             sampleSizeEntryCount: 1,
-            sampleSizeArray: &sizes,
+            sampleSizeArray: &sampleSize,
             sampleBufferOut: &sample
         ) == noErr, let sample else { return fault() }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),

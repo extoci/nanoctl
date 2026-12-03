@@ -82,10 +82,14 @@ final class VTDecoder {
             }
             return
         }
-        var parameters: [Data] = []
-        let avcc = Self.avcc(au, codec: codec, parameters: &parameters)
+        let nalRanges = Self.annexBNalRanges(au)
+        let scan = Self.scanAVCC(au, ranges: nalRanges, codec: codec)
+        let parameters = scan.parameters
         let merged = Self.mergeParameters(existing: self.parameters, incoming: parameters, codec: codec)
-        if sortedHex(merged) != sortedHex(self.parameters) {
+        // Most access units carry no parameter sets. Never allocate canonical
+        // arrays for those frames; when sets do arrive, compare the small
+        // rank-unique collection without sorting copies on the decode path.
+        if !parameters.isEmpty && !sameParameterSets(merged, self.parameters) {
             self.parameters = merged
             format = nil
             if let session {
@@ -110,7 +114,7 @@ final class VTDecoder {
         }
         // Parameter-only packets must update the cached configuration before
         // this return. The next keyframe may carry no parameter sets.
-        guard let avcc else {
+        guard scan.outputLength > 0 else {
             stateLock.withLock { droppedCount += 1 }
             return
         }
@@ -136,29 +140,30 @@ final class VTDecoder {
         }
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: scan.outputLength,
             blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: avcc.count, flags: 0, blockBufferOut: &block
+            offsetToData: 0, dataLength: scan.outputLength, flags: CMBlockBufferFlags(kCMBlockBufferAssureMemoryNowFlag), blockBufferOut: &block
         ) == kCMBlockBufferNoErr, let block else { return }
-        let copy = avcc.withUnsafeBytes { raw -> OSStatus in
-            guard let baseAddress = raw.baseAddress else { return -1 }
-            return CMBlockBufferReplaceDataBytes(with: baseAddress, blockBuffer: block,
-                                                 offsetIntoDestination: 0, dataLength: avcc.count)
-        }
-        guard copy == kCMBlockBufferNoErr, let format else { return }
+        var blockPointer: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(
+            block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil, dataPointerOut: &blockPointer
+        ) == kCMBlockBufferNoErr, let blockPointer,
+              Self.writeAVCC(au, ranges: nalRanges, codec: codec, destination: UnsafeMutableRawPointer(blockPointer),
+                             capacity: scan.outputLength) == scan.outputLength,
+              let format else { return }
 
         var timing = CMSampleTimingInfo(
             duration: CMTime.invalid,
             presentationTimeStamp: CMTime(value: Int64(seq) * 16_000, timescale: 1_000_000),
             decodeTimeStamp: CMTime.invalid
         )
-        var sizes = [avcc.count]
+        var sampleSize = scan.outputLength
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreate(
             allocator: kCFAllocatorDefault, dataBuffer: block, dataReady: true,
             makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1, sampleSizeArray: &sizes, sampleBufferOut: &sample
+            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample
         ) == noErr, let sample else { return }
         // Present every frame as soon as it is decoded — never hold for reorder.
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
@@ -327,10 +332,18 @@ final class VTDecoder {
         }
     }
 
-    /// Order-independent comparison key for parameter sets: sorts by content
-    /// so NAL ordering inside the access unit cannot masquerade as a change.
-    private func sortedHex(_ sets: [Data]) -> [Data] {
-        sets.sorted { $0.lexicographicallyPrecedes($1) }
+    /// Order-independent equality for parameter sets. `mergeParameters`
+    /// keeps at most one NAL of each parameter-set rank, so a nested rank
+    /// lookup over two or three entries replaces the old per-frame sorted-copy
+    /// comparison without changing ordering semantics.
+    private func sameParameterSets(_ lhs: [Data], _ rhs: [Data]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for set in lhs {
+            let rank = Self.parameterSetRank(set, codec: codec)
+            guard let match = rhs.first(where: { Self.parameterSetRank($0, codec: codec) == rank }),
+                  match == set else { return false }
+        }
+        return true
     }
 
     /// Builds a format description from the codec's parameter sets.
@@ -434,7 +447,7 @@ final class VTDecoder {
         // sizes; Annex-B streams essentially never do. Check it first because
         // AV1 payloads may legitimately contain 00 00 01 byte patterns.
         let obus = AV1Bitstream.obus(au)
-        if let last = obus.last, last.range.upperBound == au.count,
+        if let last = obus.last, last.range.upperBound == au.endIndex,
            obus.contains(where: { $0.type == 1 }),
            obus.contains(where: { $0.type == 3 || $0.type == 6 }) {
             return .av1
@@ -444,37 +457,91 @@ final class VTDecoder {
         return nil
     }
 
-    /// Converts an Annex-B access unit to the 4-byte length-prefixed framing
-    /// VTDecompressionSession consumes, collecting parameter-set NAL units.
-    static func avcc(_ au: Data, codec: Codec, parameters: inout [Data]) -> Data? {
-        guard codec != .av1 else { return nil }
-        let ranges = annexBNalRanges(au)
-        guard !ranges.isEmpty else { return nil }
-        var out = Data()
-        out.reserveCapacity(au.count + ranges.count)
+    private static func nalType(_ header: UInt8, codec: Codec) -> UInt8 {
+        codec == .h264 ? header & 0x1f : (header >> 1) & 0x3f
+    }
+
+    private static func isParameterSet(_ type: UInt8, codec: Codec) -> Bool {
+        codec == .h264 ? (type == 7 || type == 8) : (type == 32 || type == 33 || type == 34)
+    }
+
+    /// Scans an Annex-B access unit once, collecting parameter sets and the
+    /// exact AVCC payload size. The production decode path uses that size to
+    /// write directly into CMBlockBuffer memory instead of building a temporary
+    /// `Data` and copying it a second time.
+    private static func scanAVCC(
+        _ au: Data,
+        ranges: [Range<Int>],
+        codec: Codec,
+        existingParameters: [Data] = []
+    ) -> (parameters: [Data], outputLength: Int) {
+        guard codec != .av1, !ranges.isEmpty else { return (existingParameters, 0) }
+        var parameters = existingParameters
+        var outputLength = 0
         au.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
-            guard let base = bytes.baseAddress else { return }
-            var length: UInt32 = 0
             for range in ranges where !range.isEmpty {
-                let header = bytes[range.lowerBound]
-                let type = codec == .h264 ? header & 0x1f : (header >> 1) & 0x3f
-                let parameterSet = codec == .h264 ? (type == 7 || type == 8) : (type == 32 || type == 33 || type == 34)
-                if parameterSet {
-                    // Parameter sets belong in the format description, not in an AVCC sample.
-                    parameters.removeAll { existing in
-                        codec == .h264 ? existing[existing.startIndex] & 0x1f == type
-                            : (existing[existing.startIndex] >> 1) & 0x3f == type
-                    }
+                let type = nalType(bytes[range.lowerBound], codec: codec)
+                if isParameterSet(type, codec: codec) {
+                    parameters.removeAll { nalType($0[$0.startIndex], codec: codec) == type }
                     parameters.append(Data(bytes[range]))
-                    continue
+                } else {
+                    outputLength += 4 + range.count
                 }
-                length = UInt32(range.count).bigEndian
-                withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
-                out.append(base.advanced(by: range.lowerBound), count: range.count)
             }
         }
-        return out.isEmpty ? nil : out
+        return (parameters, outputLength)
+    }
+
+    /// Writes 4-byte length-prefixed AVCC payload NAL units into caller-owned
+    /// contiguous memory. `capacity` must be the exact size from `scanAVCC`;
+    /// the caller validates the returned byte count before use.
+    private static func writeAVCC(
+        _ au: Data,
+        ranges: [Range<Int>],
+        codec: Codec,
+        destination: UnsafeMutableRawPointer,
+        capacity: Int
+    ) -> Int? {
+        var output = 0
+        au.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let source = bytes.baseAddress else { return }
+            for range in ranges where !range.isEmpty {
+                let type = nalType(bytes[range.lowerBound], codec: codec)
+                guard !isParameterSet(type, codec: codec) else { continue }
+                guard output + 4 + range.count <= capacity else { return }
+                var length = UInt32(range.count).bigEndian
+                withUnsafeBytes(of: &length) {
+                    guard let base = $0.baseAddress else { return }
+                    destination.advanced(by: output).copyMemory(from: base, byteCount: 4)
+                }
+                output += 4
+                destination.advanced(by: output).copyMemory(
+                    from: source.advanced(by: range.lowerBound),
+                    byteCount: range.count
+                )
+                output += range.count
+            }
+        }
+        return output == capacity ? output : nil
+    }
+
+    /// Converts an Annex-B access unit to the 4-byte length-prefixed framing
+    /// VTDecompressionSession consumes, collecting parameter-set NAL units.
+    /// Kept as a small allocation-independent-testable wrapper; the decode hot
+    /// path uses `writeAVCC` directly into CMBlockBuffer memory.
+    static func avcc(_ au: Data, codec: Codec, parameters: inout [Data]) -> Data? {
+        let ranges = annexBNalRanges(au)
+        let scan = scanAVCC(au, ranges: ranges, codec: codec, existingParameters: parameters)
+        parameters = scan.parameters
+        guard scan.outputLength > 0 else { return nil }
+        var out = Data(count: scan.outputLength)
+        let written = out.withUnsafeMutableBytes { raw -> Int? in
+            guard let base = raw.baseAddress else { return nil }
+            return writeAVCC(au, ranges: ranges, codec: codec, destination: base, capacity: scan.outputLength)
+        }
+        return written == scan.outputLength ? out : nil
     }
 }
 

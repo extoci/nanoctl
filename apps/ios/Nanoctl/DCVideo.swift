@@ -575,7 +575,7 @@ final class DCVideoReceiver {
         // outstanding, live traffic and the maintenance timer both keep asking
         // unless a reliable IDR is already in flight.
         if waitingForKey { requestKeyframeThrottled(respectInFlight: true) }
-        var chunk = data.subdata(in: offset..<data.count)
+        var chunk = data[offset..<data.endIndex]
         var firstSeen: CFAbsoluteTime? = nil
 
         if parts > 1 {
@@ -613,7 +613,9 @@ final class DCVideoReceiver {
             }
             pending.removeValue(forKey: seq)
             var joined = Data(capacity: entry.got.reduce(0) { $0 + ($1?.count ?? 0) })
-            for piece in entry.got.compactMap({ $0 }) { joined.append(piece) }
+            for piece in entry.got {
+                if let piece { joined.append(piece) }
+            }
             chunk = joined
         }
 
@@ -630,7 +632,11 @@ final class DCVideoReceiver {
             entry.holeExposedAt = entry.holeExposedAt ?? now
             return
         }
-        let interiorMissing = (0..<entry.highestPart).reduce(0) { $0 + (entry.got[$1] == nil ? 1 : 0) }
+        // `highestPart` is always a received fragment once any data has
+        // arrived, so the number of holes below it is the inclusive span minus
+        // the unique received count. Avoid a second full fragment scan for
+        // every datagram in large 4K access units.
+        let interiorMissing = entry.n == 0 ? 0 : entry.highestPart + 1 - entry.n
         let fecAllowance = max(entry.fecParityCount, entry.isKey ? 3 : 0)
         if interiorMissing > fecAllowance {
             entry.holeExposedAt = entry.holeExposedAt ?? now
@@ -696,7 +702,7 @@ final class DCVideoReceiver {
         entry.lastSeen = now
         entry.fecParityCount = parityCount
         if entry.fecShards[parityIdx] == nil {
-            entry.fecShards[parityIdx] = data.subdata(in: 10..<data.count)
+            entry.fecShards[parityIdx] = data[10..<data.endIndex]
             entry.payloadBytes += data.count - 10
         }
         updateHoleExposure(&entry, at: now)
@@ -879,7 +885,7 @@ final class DCVideoReceiver {
 
 /// GF(2^8) Cauchy Reed-Solomon decoder (and test encoder) matching `udp_transport.rs`.
 enum VideoFecCodec {
-    private static let tables: (exp: [UInt8], log: [UInt8]) = {
+    private static let tables: (exp: [UInt8], log: [UInt8], multiply: ContiguousArray<UInt8>) = {
         var exp = [UInt8](repeating: 0, count: 512)
         var log = [UInt8](repeating: 0, count: 256)
         var x: UInt16 = 1
@@ -894,13 +900,22 @@ enum VideoFecCodec {
         }
         exp[510] = exp[0]
         exp[511] = exp[1]
-        return (exp, log)
+
+        // One row per coefficient. The row in active use is only 256 bytes, so
+        // the per-byte hot loop stays cache-resident and avoids repeated log/exp
+        // indexing and bounds checks.
+        var multiply = ContiguousArray<UInt8>(repeating: 0, count: 256 * 256)
+        for a in 1..<256 {
+            for b in 1..<256 {
+                multiply[(a << 8) | b] = exp[Int(log[a]) + Int(log[b])]
+            }
+        }
+        return (exp, log, multiply)
     }()
 
     @inline(__always)
     private static func mul(_ a: UInt8, _ b: UInt8) -> UInt8 {
-        if a == 0 || b == 0 { return 0 }
-        return tables.exp[Int(tables.log[Int(a)]) + Int(tables.log[Int(b)])]
+        tables.multiply[(Int(a) << 8) | Int(b)]
     }
 
     @inline(__always)
@@ -913,33 +928,91 @@ enum VideoFecCodec {
         inv(UInt8(parityIdx) ^ UInt8(parityCount + dataIdx))
     }
 
+    @inline(__always)
+    private static func xorBytes(
+        destination: UnsafeMutablePointer<UInt8>,
+        source: UnsafePointer<UInt8>,
+        count: Int
+    ) {
+        var index = 0
+        while index < count {
+            destination[index] ^= source[index]
+            index += 1
+        }
+    }
+
+    @inline(__always)
+    private static func multiplyXor(
+        destination: UnsafeMutablePointer<UInt8>,
+        source: UnsafePointer<UInt8>,
+        count: Int,
+        coefficient: UInt8,
+        multiplyTable: UnsafePointer<UInt8>
+    ) {
+        guard coefficient != 1 else {
+            xorBytes(destination: destination, source: source, count: count)
+            return
+        }
+        let row = Int(coefficient) << 8
+        var index = 0
+        while index < count {
+            destination[index] ^= multiplyTable[row | Int(source[index])]
+            index += 1
+        }
+    }
+
+    @inline(__always)
+    private static func multiplyInPlace(
+        _ bytes: UnsafeMutablePointer<UInt8>,
+        count: Int,
+        coefficient: UInt8,
+        multiplyTable: UnsafePointer<UInt8>
+    ) {
+        guard coefficient != 1 else { return }
+        let row = Int(coefficient) << 8
+        var index = 0
+        while index < count {
+            bytes[index] = multiplyTable[row | Int(bytes[index])]
+            index += 1
+        }
+    }
+
     /// Encodes `parityCount` GF(2^8) Cauchy parity payloads (without the 10-byte FEC header).
     static func encodeParityShards(chunks: [Data], parityCount: Int) -> [Data] {
         guard chunks.count >= 2, parityCount >= 1, chunks.count + parityCount <= 255 else { return [] }
         let maxLen = chunks.reduce(0) { max($0, $1.count) }
         let shardLen = 2 + maxLen
-        var dataBuf = [UInt8](repeating: 0, count: shardLen)
         var out: [Data] = []
         out.reserveCapacity(parityCount)
-        for p in 0..<parityCount {
-            var dst = [UInt8](repeating: 0, count: shardLen)
-            for (c, chunk) in chunks.enumerated() {
-                let coef = cauchyCoef(parityIdx: p, dataIdx: c, parityCount: parityCount)
-                if coef == 0 { continue }
-                let len = UInt16(chunk.count)
-                dataBuf[0] = UInt8(len & 0xFF)
-                dataBuf[1] = UInt8(len >> 8)
-                dataBuf.replaceSubrange(2..<(2 + chunk.count), with: chunk)
-                if 2 + chunk.count < shardLen {
-                    for i in (2 + chunk.count)..<shardLen { dataBuf[i] = 0 }
+        tables.multiply.withUnsafeBufferPointer { tableBuffer in
+            guard let multiplyTable = tableBuffer.baseAddress else { return }
+            for parityIdx in 0..<parityCount {
+                var shard = [UInt8](repeating: 0, count: shardLen)
+                shard.withUnsafeMutableBufferPointer { shardBuffer in
+                    guard let destination = shardBuffer.baseAddress else { return }
+                    for (dataIdx, chunk) in chunks.enumerated() {
+                        let coefficient = cauchyCoef(parityIdx: parityIdx, dataIdx: dataIdx, parityCount: parityCount)
+                        // Cauchy input rows are zero-padded to the shard width. Zero
+                        // coefficients contribute nothing, so only encode the real
+                        // two-byte length prefix and payload instead of copying and
+                        // multiplying a full padded temporary for every fragment.
+                        let length = UInt16(chunk.count)
+                        destination[0] ^= mul(coefficient, UInt8(length & 0xff))
+                        destination[1] ^= mul(coefficient, UInt8(length >> 8))
+                        chunk.withUnsafeBytes { raw in
+                            guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                            multiplyXor(
+                                destination: destination.advanced(by: 2),
+                                source: source,
+                                count: chunk.count,
+                                coefficient: coefficient,
+                                multiplyTable: multiplyTable
+                            )
+                        }
+                    }
                 }
-                if coef == 1 {
-                    for i in 0..<shardLen { dst[i] ^= dataBuf[i] }
-                } else {
-                    for i in 0..<shardLen { dst[i] ^= mul(coef, dataBuf[i]) }
-                }
+                out.append(Data(shard))
             }
-            out.append(Data(dst))
         }
         return out
     }
@@ -953,77 +1026,130 @@ enum VideoFecCodec {
     ) -> [Data]? {
         guard parts >= 2, receivedData.count == parts, parts + parityCount <= 255 else { return nil }
         var missing: [Int] = []
-        for i in 0..<parts where receivedData[i] == nil {
-            missing.append(i)
+        for index in 0..<parts where receivedData[index] == nil {
+            missing.append(index)
         }
         if missing.isEmpty {
             return receivedData.compactMap { $0 }
         }
-        let r = missing.count
-        guard receivedParity.count >= r else { return nil }
-        let chosenParity = receivedParity.sorted { $0.key < $1.key }.prefix(r)
+        let recoveryCount = missing.count
+        guard receivedParity.count >= recoveryCount else { return nil }
+        let chosenParity = Array(receivedParity.sorted { $0.key < $1.key }.prefix(recoveryCount))
         guard let shardLen = chosenParity.first?.value.count, shardLen >= 2 else { return nil }
         for (_, shard) in chosenParity where shard.count != shardLen { return nil }
+        for chunk in receivedData {
+            if let chunk, 2 + chunk.count > shardLen { return nil }
+        }
 
-        var matrix = Array(repeating: [UInt8](repeating: 0, count: r), count: r)
-        var rhs = Array(repeating: [UInt8](repeating: 0, count: shardLen), count: r)
-        var dataBuf = [UInt8](repeating: 0, count: shardLen)
+        var matrix = [UInt8](repeating: 0, count: recoveryCount * recoveryCount)
+        var rhs = [UInt8](repeating: 0, count: recoveryCount * shardLen)
+        tables.multiply.withUnsafeBufferPointer { tableBuffer in
+            guard let multiplyTable = tableBuffer.baseAddress else { return }
+            rhs.withUnsafeMutableBufferPointer { rhsBuffer in
+                guard let rhsBase = rhsBuffer.baseAddress else { return }
+                for (row, entry) in chosenParity.enumerated() {
+                    let parityIdx = entry.key
+                    let rowPtr = rhsBase.advanced(by: row * shardLen)
+                    entry.value.withUnsafeBytes { raw in
+                        guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                        rowPtr.assign(from: source, count: shardLen)
+                    }
+                    for dataIdx in 0..<parts {
+                        guard let chunk = receivedData[dataIdx] else { continue }
+                        let coefficient = cauchyCoef(parityIdx: parityIdx, dataIdx: dataIdx, parityCount: parityCount)
+                        let length = UInt16(chunk.count)
+                        rowPtr[0] ^= mul(coefficient, UInt8(length & 0xff))
+                        rowPtr[1] ^= mul(coefficient, UInt8(length >> 8))
+                        chunk.withUnsafeBytes { raw in
+                            guard let source = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                            multiplyXor(
+                                destination: rowPtr.advanced(by: 2),
+                                source: source,
+                                count: chunk.count,
+                                coefficient: coefficient,
+                                multiplyTable: multiplyTable
+                            )
+                        }
+                    }
+                    for (column, missingIdx) in missing.enumerated() {
+                        matrix[row * recoveryCount + column] = cauchyCoef(
+                            parityIdx: parityIdx,
+                            dataIdx: missingIdx,
+                            parityCount: parityCount
+                        )
+                    }
+                }
 
-        for (row, entry) in chosenParity.enumerated() {
-            let parityIdx = entry.key
-            rhs[row] = Array(entry.value)
-            for c in 0..<parts {
-                guard let chunk = receivedData[c] else { continue }
-                guard 2 + chunk.count <= shardLen else { return nil }
-                let coef = cauchyCoef(parityIdx: parityIdx, dataIdx: c, parityCount: parityCount)
-                if coef == 0 { continue }
-                let len = UInt16(chunk.count)
-                dataBuf[0] = UInt8(len & 0xFF)
-                dataBuf[1] = UInt8(len >> 8)
-                dataBuf.replaceSubrange(2..<(2 + chunk.count), with: chunk)
-                if 2 + chunk.count < shardLen {
-                    for i in (2 + chunk.count)..<shardLen { dataBuf[i] = 0 }
+                // Gauss-Jordan elimination over GF(2^8). Matrix rows and parity
+                // payloads both live in flat contiguous storage; payload row
+                // arithmetic uses raw buffers after the wire-size validation above.
+                for column in 0..<recoveryCount {
+                    guard let pivotRow = (column..<recoveryCount).first(where: {
+                        matrix[$0 * recoveryCount + column] != 0
+                    }) else { return }
+                    if pivotRow != column {
+                        for index in 0..<recoveryCount {
+                            matrix.swapAt(
+                                pivotRow * recoveryCount + index,
+                                column * recoveryCount + index
+                            )
+                        }
+                        let pivotPtr = rhsBase.advanced(by: pivotRow * shardLen)
+                        let columnPtr = rhsBase.advanced(by: column * shardLen)
+                        for index in 0..<shardLen {
+                            let value = pivotPtr[index]
+                            pivotPtr[index] = columnPtr[index]
+                            columnPtr[index] = value
+                        }
+                    }
+                    let inversePivot = inv(matrix[column * recoveryCount + column])
+                    if inversePivot != 1 {
+                        for index in column..<recoveryCount {
+                            let offset = column * recoveryCount + index
+                            matrix[offset] = mul(matrix[offset], inversePivot)
+                        }
+                        multiplyInPlace(
+                            rhsBase.advanced(by: column * shardLen),
+                            count: shardLen,
+                            coefficient: inversePivot,
+                            multiplyTable: multiplyTable
+                        )
+                    }
+                    for row in 0..<recoveryCount where row != column {
+                        let factor = matrix[row * recoveryCount + column]
+                        if factor == 0 { continue }
+                        for index in column..<recoveryCount {
+                            let rowOffset = row * recoveryCount + index
+                            matrix[rowOffset] ^= mul(factor, matrix[column * recoveryCount + index])
+                        }
+                        multiplyXor(
+                            destination: rhsBase.advanced(by: row * shardLen),
+                            source: rhsBase.advanced(by: column * shardLen),
+                            count: shardLen,
+                            coefficient: factor,
+                            multiplyTable: multiplyTable
+                        )
+                    }
                 }
-                if coef == 1 {
-                    for i in 0..<shardLen { rhs[row][i] ^= dataBuf[i] }
-                } else {
-                    for i in 0..<shardLen { rhs[row][i] ^= mul(coef, dataBuf[i]) }
-                }
-            }
-            for (col, missingIdx) in missing.enumerated() {
-                matrix[row][col] = cauchyCoef(parityIdx: parityIdx, dataIdx: missingIdx, parityCount: parityCount)
             }
         }
 
-        // Gauss-Jordan elimination over GF(2^8).
-        for col in 0..<r {
-            guard let pivotRow = (col..<r).first(where: { matrix[$0][col] != 0 }) else { return nil }
-            if pivotRow != col {
-                matrix.swapAt(pivotRow, col)
-                rhs.swapAt(pivotRow, col)
-            }
-            let invPivot = inv(matrix[col][col])
-            if invPivot != 1 {
-                for j in col..<r { matrix[col][j] = mul(matrix[col][j], invPivot) }
-                for b in 0..<shardLen { rhs[col][b] = mul(rhs[col][b], invPivot) }
-            }
-            for row in 0..<r where row != col {
-                let factor = matrix[row][col]
-                if factor == 0 { continue }
-                for j in col..<r {
-                    matrix[row][j] ^= mul(factor, matrix[col][j])
-                }
-                for b in 0..<shardLen {
-                    rhs[row][b] ^= mul(factor, rhs[col][b])
-                }
-            }
+        // A singular matrix reaches a zero pivot and exits the closure above, but
+        // Swift cannot propagate nil from the nested buffer closure. Detect that
+        // case by checking that every diagonal element normalized to one.
+        for index in 0..<recoveryCount {
+            guard matrix[index * recoveryCount + index] == 1 else { return nil }
         }
 
         var result = receivedData
-        for (i, missingIdx) in missing.enumerated() {
-            let len = Int(rhs[i][0]) | (Int(rhs[i][1]) << 8)
-            guard 2 + len <= shardLen else { return nil }
-            result[missingIdx] = Data(rhs[i][2..<(2 + len)])
+        for (index, missingIdx) in missing.enumerated() {
+            let rowOffset = index * shardLen
+            let length = Int(rhs[rowOffset]) | (Int(rhs[rowOffset + 1]) << 8)
+            guard 2 + length <= shardLen else { return nil }
+            result[missingIdx] = rhs.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return Data() }
+                return Data(bytes: base.advanced(by: rowOffset + 2), count: length)
+            }
         }
         return result.compactMap { $0 }
     }
