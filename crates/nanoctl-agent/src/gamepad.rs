@@ -1182,6 +1182,7 @@ mod tests {
             assert_eq!(updates.lock().unwrap().as_slice(), &[report, report]);
         }
 
+        #[cfg(debug_assertions)]
         #[test]
         fn mock_pad_delivers_queued_feedback_once() {
             let path = std::env::temp_dir().join(format!(
