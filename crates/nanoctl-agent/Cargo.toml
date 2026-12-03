@@ -25,6 +25,7 @@ capture = [
   "dep:openh264-sys2",
   "dep:videotoolbox",
   "dep:windows",
+  "dep:windows-core",
   "dep:xcap",
   "dep:xcb",
   "dep:libc",
@@ -177,6 +178,7 @@ winapi = { version = "0.3", features = [
   "errhandlingapi",
   "winerror",
 ], optional = true }
+windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

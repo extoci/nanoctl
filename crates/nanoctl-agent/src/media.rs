@@ -2450,6 +2450,10 @@ impl CaptureEncoder {
                 self.latest_frame
                     .gpu_capture_disabled
                     .store(true, Ordering::Release);
+                self.latest_frame
+                    .stats
+                    .native_cpu_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
             }
             if let Some(encoded) = direct {
                 let encoded_at = Instant::now();
@@ -2461,6 +2465,10 @@ impl CaptureEncoder {
                     self.encoder.color_convert_ns().saturating_sub(color_before),
                     Ordering::Relaxed,
                 );
+                self.latest_frame
+                    .stats
+                    .native_zero_copy_encodes
+                    .fetch_add(1, Ordering::Relaxed);
                 if encoded.bytes.is_empty() {
                     self.latest_frame
                         .stats

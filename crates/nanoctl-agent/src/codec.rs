@@ -132,6 +132,7 @@ pub fn annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
+const AV1_OBU_TEMPORAL_DELIMITER: u8 = 2;
 const AV1_OBU_FRAME_HEADER: u8 = 3;
 const AV1_OBU_FRAME: u8 = 6;
 
@@ -141,7 +142,50 @@ struct Av1Summary {
     frames: usize,
 }
 
+fn next_av1_obu(bytes: &[u8], offset: usize) -> Result<(u8, usize, usize)> {
+    let header = bytes[offset];
+    if header & 0x80 != 0 {
+        bail!("AV1 OBU forbidden bit is set");
+    }
+    let obu_type = (header >> 3) & 0x0f;
+    let has_extension = header & 0x04 != 0;
+    if header & 0x02 == 0 {
+        bail!("AV1 OBU has no size field");
+    }
+    let mut cursor = offset + 1;
+    if has_extension {
+        if cursor >= bytes.len() {
+            bail!("AV1 OBU extension header is truncated");
+        }
+        cursor += 1;
+    }
+    let mut size = 0_usize;
+    let mut shift = 0;
+    loop {
+        let Some(&byte) = bytes.get(cursor) else {
+            bail!("AV1 OBU size is truncated");
+        };
+        cursor += 1;
+        size |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            bail!("AV1 OBU size is too large");
+        }
+    }
+    let end = cursor
+        .checked_add(size)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| anyhow::anyhow!("AV1 OBU exceeds the temporal unit"))?;
+    Ok((obu_type, cursor, end))
+}
+
 fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        bail!("AV1 temporal unit exceeds the size limit");
+    }
     let mut summary = Av1Summary {
         sequence_header: false,
         key_frame: false,
@@ -149,42 +193,14 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
     };
     let mut offset = 0_usize;
     while offset < bytes.len() {
-        let header = bytes[offset];
-        if header & 0x80 != 0 {
-            bail!("AV1 OBU forbidden bit is set");
-        }
-        let obu_type = (header >> 3) & 0x0f;
-        let has_extension = header & 0x04 != 0;
-        if header & 0x02 == 0 {
-            bail!("AV1 OBU has no size field");
-        }
-        offset += 1 + usize::from(has_extension);
-        let mut size = 0_usize;
-        let mut shift = 0;
-        loop {
-            let Some(&byte) = bytes.get(offset) else {
-                bail!("AV1 OBU size is truncated");
-            };
-            offset += 1;
-            size |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-            if shift > 28 {
-                bail!("AV1 OBU size is too large");
-            }
-        }
-        let end = offset
-            .checked_add(size)
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| anyhow::anyhow!("AV1 OBU exceeds the temporal unit"))?;
+        let (obu_type, payload_start, end) = next_av1_obu(bytes, offset)?;
+        let payload_len = end - payload_start;
         match obu_type {
-            AV1_OBU_SEQUENCE_HEADER => summary.sequence_header = true,
-            AV1_OBU_FRAME_HEADER | AV1_OBU_FRAME => {
+            AV1_OBU_SEQUENCE_HEADER if payload_len > 0 => summary.sequence_header = true,
+            AV1_OBU_FRAME_HEADER | AV1_OBU_FRAME if payload_len > 0 => {
                 summary.frames += 1;
                 // show_existing_frame = 0 followed by frame_type = KEY_FRAME (0).
-                if bytes.get(offset).is_some_and(|first| first & 0xe0 == 0) {
+                if bytes[payload_start] & 0xe0 == 0 {
                     summary.key_frame = true;
                 }
             }
@@ -193,6 +209,53 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
         offset = end;
     }
     Ok(summary)
+}
+
+/// Extracts the first non-empty `OBU_SEQUENCE_HEADER` from an AV1 OBU stream or an
+/// `AV1CodecConfigurationRecord` (`av1C`, 4-byte header with marker `0x81` followed by
+/// `configOBUs`, as returned by some Media Foundation AV1 MFTs in `MF_MT_MPEG_SEQUENCE_HEADER`).
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+pub fn extract_av1_sequence_header(bytes: &[u8]) -> Option<Vec<u8>> {
+    fn scan_raw(slice: &[u8]) -> Option<Vec<u8>> {
+        let mut offset = 0_usize;
+        while offset < slice.len() {
+            let (obu_type, payload_start, end) = next_av1_obu(slice, offset).ok()?;
+            if obu_type == AV1_OBU_SEQUENCE_HEADER && end > payload_start {
+                return Some(slice[offset..end].to_vec());
+            }
+            offset = end;
+        }
+        None
+    }
+
+    if let Some(seq) = scan_raw(bytes) {
+        return Some(seq);
+    }
+    // AV1CodecConfigurationRecord (av1C): byte 0 = (marker=1 << 7) | version=1 == 0x81,
+    // followed by 3 bytes of profile/level/bitdepth flags, then configOBUs.
+    if bytes.len() > 4 && bytes[0] == 0x81 {
+        return scan_raw(&bytes[4..]);
+    }
+    None
+}
+
+/// Inserts a cached AV1 `OBU_SEQUENCE_HEADER` into a coded keyframe temporal unit,
+/// placing it immediately after any leading `OBU_TEMPORAL_DELIMITER` so the temporal
+/// unit stays spec-compliant (AV1 §5.6 / §7.5).
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+pub fn prepend_av1_sequence_header(sequence_header: &[u8], access_unit: &mut Vec<u8>) {
+    let insert_at = if !access_unit.is_empty()
+        && let Ok((AV1_OBU_TEMPORAL_DELIMITER, _, end)) = next_av1_obu(access_unit, 0)
+    {
+        end
+    } else {
+        0
+    };
+    let mut rebuilt = Vec::with_capacity(access_unit.len() + sequence_header.len());
+    rebuilt.extend_from_slice(&access_unit[..insert_at]);
+    rebuilt.extend_from_slice(sequence_header);
+    rebuilt.extend_from_slice(&access_unit[insert_at..]);
+    *access_unit = rebuilt;
 }
 
 /// Whether an encoded access unit starts with a coded keyframe, even if the
@@ -351,6 +414,87 @@ mod tests {
         assert!(!is_keyframe(VideoCodec::Av1, &av1_inter));
         assert!(validate_initial_access_unit(VideoCodec::Av1, &av1_inter).is_err());
         assert!(!is_keyframe(VideoCodec::Av1, &[0x32, 0x09, 0x10]));
+    }
+
+    #[test]
+    fn av1_obu_parsing_handles_keyframes_extensions_and_malformed_inputs() {
+        // Forced AV1 IDR without sequence header: coded keyframe, not self-contained keyframe.
+        let forced_idr_with_td = [0x12, 0x00, 0x32, 0x02, 0x00, 0x00];
+        assert!(is_coded_keyframe(VideoCodec::Av1, &forced_idr_with_td));
+        assert!(!is_keyframe(VideoCodec::Av1, &forced_idr_with_td));
+        assert!(!has_parameter_sets(VideoCodec::Av1, &forced_idr_with_td));
+        assert!(validate_initial_access_unit(VideoCodec::Av1, &forced_idr_with_td).is_err());
+
+        // OBU_FRAME_HEADER (type 3 -> 0x1a) with extension byte (0x1e) and multi-byte LEB128 size.
+        let mut ext_key = vec![0x0a, 0x02, 0xaa, 0xbb, 0x1e, 0x00, 0x82, 0x00, 0x10, 0x00];
+        assert!(is_coded_keyframe(VideoCodec::Av1, &ext_key));
+        assert!(is_keyframe(VideoCodec::Av1, &ext_key));
+        assert!(validate_initial_access_unit(VideoCodec::Av1, &ext_key).is_ok());
+
+        // show_existing_frame = 1 (0x80) is not a coded keyframe even when frame_type bits are 0.
+        let show_existing = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x80, 0x00];
+        assert!(!is_coded_keyframe(VideoCodec::Av1, &show_existing));
+        assert!(!is_keyframe(VideoCodec::Av1, &show_existing));
+
+        // Empty 0-byte sequence header or 0-byte frame OBU must be rejected.
+        let empty_seq = [0x0a, 0x00, 0x32, 0x02, 0x10, 0x00];
+        assert!(!has_parameter_sets(VideoCodec::Av1, &empty_seq));
+        assert!(!is_keyframe(VideoCodec::Av1, &empty_seq));
+        let empty_frame = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x00];
+        assert!(!is_coded_keyframe(VideoCodec::Av1, &empty_frame));
+        assert!(validate_initial_access_unit(VideoCodec::Av1, &empty_frame).is_err());
+
+        // Malformed OBUs: forbidden bit, missing size field, truncated extension, truncated/oversized LEB128, overrun.
+        for malformed in [
+            &[0x8a, 0x02, 0xaa, 0xbb][..],                   // forbidden bit set
+            &[0x08, 0xaa, 0xbb][..],                         // obu_has_size_field == 0
+            &[0x1e][..],                                     // truncated extension header
+            &[0x32, 0x80][..],                               // truncated LEB128
+            &[0x32, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01][..], // oversized LEB128 (>28 shift)
+            &[0x32, 0x05, 0x00, 0x00][..],                   // payload exceeds buffer
+        ] {
+            assert!(!is_coded_keyframe(VideoCodec::Av1, malformed));
+            assert!(!has_parameter_sets(VideoCodec::Av1, malformed));
+            assert!(validate_initial_access_unit(VideoCodec::Av1, malformed).is_err());
+        }
+        ext_key.clear();
+        assert!(!is_coded_keyframe(VideoCodec::Av1, &ext_key));
+    }
+
+    #[test]
+    fn av1_sequence_header_extraction_and_prepending_preserve_temporal_delimiter() {
+        let seq_obu = [0x0a, 0x03, 0x11, 0x22, 0x33];
+        // 1) Extract from an in-band temporal unit (TD + Sequence Header + Key Frame).
+        let mut initial_tu = vec![0x12, 0x00];
+        initial_tu.extend_from_slice(&seq_obu);
+        initial_tu.extend_from_slice(&[0x32, 0x02, 0x10, 0x00]);
+        assert_eq!(
+            extract_av1_sequence_header(&initial_tu).as_deref(),
+            Some(seq_obu.as_slice())
+        );
+
+        // 2) Extract from an AV1CodecConfigurationRecord (av1C) blob returned by MF_MT_MPEG_SEQUENCE_HEADER.
+        let mut av1c = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c.extend_from_slice(&seq_obu);
+        assert_eq!(
+            extract_av1_sequence_header(&av1c).as_deref(),
+            Some(seq_obu.as_slice())
+        );
+
+        // 3) Prepending to a forced IDR that starts with OBU_TEMPORAL_DELIMITER places the
+        //    sequence header AFTER the temporal delimiter, not before it.
+        let mut forced_idr = vec![0x12, 0x00, 0x32, 0x02, 0x10, 0x00];
+        prepend_av1_sequence_header(&seq_obu, &mut forced_idr);
+        assert_eq!(&forced_idr[0..2], &[0x12, 0x00]);
+        assert_eq!(&forced_idr[2..7], &seq_obu);
+        assert_eq!(&forced_idr[7..], &[0x32, 0x02, 0x10, 0x00]);
+        assert!(validate_initial_access_unit(VideoCodec::Av1, &forced_idr).is_ok());
+
+        // 4) Prepending to a forced IDR without a leading temporal delimiter places it at offset 0.
+        let mut no_td_idr = vec![0x32, 0x02, 0x10, 0x00];
+        prepend_av1_sequence_header(&seq_obu, &mut no_td_idr);
+        assert_eq!(&no_td_idr[0..5], &seq_obu);
+        assert!(validate_initial_access_unit(VideoCodec::Av1, &no_td_idr).is_ok());
     }
 
     fn reference_annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {

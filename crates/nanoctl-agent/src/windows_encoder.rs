@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::codec::VideoCodec;
@@ -16,7 +16,7 @@ use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder};
 use crate::windows_encode_state::SurfacePool;
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
+use windows::Win32::Foundation::{E_NOTIMPL, S_OK, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -25,7 +25,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows::core::Interface;
+use windows::core::{Interface, Ref};
 
 const MFT_STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
@@ -81,10 +81,164 @@ impl Drop for MediaFoundationRuntime {
     }
 }
 
+/// `IMFAsyncResult` is handed across the Media Foundation MTA work-queue thread
+/// to the encoder thread calling `EndGetEvent`.
+struct SendAsyncResult(IMFAsyncResult);
+
+// SAFETY: Media Foundation's async event contract delivers the `IMFAsyncResult`
+// on a work-queue thread for consumption by `EndGetEvent` on the caller's MTA thread.
+unsafe impl Send for SendAsyncResult {}
+
+#[derive(Default)]
+struct EventSlotState {
+    result: Option<Option<SendAsyncResult>>,
+    closed: bool,
+}
+
+type EventSlot = Arc<(Mutex<EventSlotState>, Condvar)>;
+
+/// Wakes the encoder thread as soon as `METransformNeedInput` or
+/// `METransformHaveOutput` arrives instead of polling with `sleep(1ms)`, whose
+/// Windows timer quantization measured 1.2-6.5 ms (24 ms spikes) on the T4 host.
+///
+/// The waiter closes this slot before shutdown to release any result that holds
+/// a reference back to the callback, and to reject late results.
+#[windows::core::implement(IMFAsyncCallback)]
+struct MftEventCallback {
+    slot: EventSlot,
+}
+
+impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+        let mut guard = self
+            .slot
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return Ok(());
+        }
+        guard.result = Some(result.as_ref().cloned().map(SendAsyncResult));
+        self.slot.1.notify_one();
+        Ok(())
+    }
+}
+
+struct MftEventWaiter {
+    callback: IMFAsyncCallback,
+    slot: EventSlot,
+    pending: bool,
+}
+
+impl MftEventWaiter {
+    fn new() -> Self {
+        let slot: EventSlot = Arc::new((Mutex::new(EventSlotState::default()), Condvar::new()));
+        let callback: IMFAsyncCallback = MftEventCallback { slot: slot.clone() }.into();
+        Self {
+            callback,
+            slot,
+            pending: false,
+        }
+    }
+
+    fn close(&self) {
+        let result = {
+            let mut guard = self
+                .slot
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.closed = true;
+            guard.result.take()
+        };
+        self.slot.1.notify_all();
+        // Release COM references outside the slot lock.
+        drop(result);
+    }
+
+    /// Returns the next event type, or `None` once `deadline` passes. A wait that
+    /// times out stays armed so the late event is consumed by the next call.
+    fn next_event(
+        &mut self,
+        events: &IMFMediaEventGenerator,
+        deadline: Instant,
+    ) -> Result<Option<u32>> {
+        if !self.pending {
+            {
+                let mut guard = self
+                    .slot
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.closed {
+                    return Ok(None);
+                }
+                guard.result = None;
+            }
+            unsafe {
+                events
+                    .BeginGetEvent(&self.callback, None)
+                    .context("cannot arm hardware MFT event wait")?;
+            }
+            self.pending = true;
+        }
+        let async_result = {
+            let mut guard = self
+                .slot
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if guard.closed {
+                    break None;
+                }
+                if let Some(result) = guard.result.take() {
+                    break Some(result);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break None;
+                }
+                guard = self
+                    .slot
+                    .1
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
+        };
+        let Some(async_result) = async_result else {
+            return Ok(None);
+        };
+        self.pending = false;
+        let event = unsafe {
+            events
+                .EndGetEvent(async_result.as_ref().map(|wrapped| &wrapped.0))
+                .context("cannot read a hardware MFT event")?
+        };
+        let status = unsafe { event.GetStatus()? };
+        status
+            .ok()
+            .context("hardware MFT reported a failed media event")?;
+        Ok(Some(unsafe { event.GetType()? }))
+    }
+}
+
+impl Drop for MftEventWaiter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct ActiveEncoder {
     activation: IMFActivate,
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
+    event_waiter: MftEventWaiter,
     width: u32,
     height: u32,
     output_buffer_size: u32,
@@ -103,19 +257,21 @@ impl ActiveEncoder {
             .transform
             .cast()
             .context("hardware MFT does not expose ICodecAPI")?;
-        let value = ui4_variant(1);
         unsafe {
             codec
                 .IsSupported(&CODECAPI_AVEncVideoForceKeyFrame)
                 .context("hardware MFT does not support forced keyframes")?;
-            codec
-                .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value)
-                .context("hardware MFT rejected a forced keyframe")?;
+        }
+        // The safe SetValue wrapper maps S_FALSE (not applied) to Ok; an AV1/HEVC
+        // recovery IDR that silently did not apply would leave the viewer frozen.
+        if !set_ui4_property_exact(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1) {
+            bail!("hardware MFT rejected a forced keyframe");
         }
         Ok(())
     }
 
     fn shutdown(&mut self) -> Result<()> {
+        self.event_waiter.close();
         if self.shut_down {
             return Ok(());
         }
@@ -197,10 +353,22 @@ impl Drop for ActivatedTransformGuard {
     }
 }
 
+#[derive(Clone)]
+struct PooledNv12Surface {
+    // D3D11 video-processor views hold an internal resource reference that does not
+    // bump the public COM refcount checked by `texture_is_unshared`, so caching the
+    // view per pooled texture keeps retention detection exact.
+    output_view: Arc<crate::windows_gpu::CachedOutputView>,
+    texture: ID3D11Texture2D,
+}
+
 struct GpuEncoderState {
-    device: Arc<crate::windows_gpu::GpuDevice>,
+    capture_device: Arc<crate::windows_gpu::GpuDevice>,
+    // Same-adapter device that owns NV12 conversion and the MFT, isolated from
+    // Desktop Duplication's AcquireNextFrame on the capture device.
+    encode_device: Arc<crate::windows_gpu::GpuDevice>,
     manager: IMFDXGIDeviceManager,
-    nv12_pool: SurfacePool<ID3D11Texture2D>,
+    nv12_pool: SurfacePool<PooledNv12Surface>,
 }
 
 pub struct WindowsEncoder {
@@ -293,20 +461,17 @@ impl FrameEncoder for WindowsEncoder {
             };
             let mean = target_kbps.saturating_mul(1_000);
             let peak = target_kbps.saturating_mul(2_000);
-            // SAFETY: the live encoder and scalar VARIANTs are valid for these calls.
-            unsafe {
-                let mean_applied = codec.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) == S_OK
-                    && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMeanBitRate, mean);
-                // A peak accepted at startup remains enforced even when the
-                // driver cannot change it while streaming. Treat that update
-                // as requiring encoder replacement; ignoring it leaves the
-                // opening peak (often only 2x the 2Mbps probe rate) as a
-                // permanent ceiling while the mean keeps increasing.
-                let peak_applied = !active.peak_bitrate_configured
-                    || (codec.IsModifiable(&CODECAPI_AVEncCommonMaxBitRate) == S_OK
-                        && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMaxBitRate, peak));
-                mean_applied && peak_applied
-            }
+            let mean_applied = is_property_modifiable(&codec, &CODECAPI_AVEncCommonMeanBitRate)
+                && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMeanBitRate, mean);
+            // A peak accepted at startup remains enforced even when the
+            // driver cannot change it while streaming. Treat that update
+            // as requiring encoder replacement; ignoring it leaves the
+            // opening peak (often only 2x the 2Mbps probe rate) as a
+            // permanent ceiling while the mean keeps increasing.
+            let peak_applied = !active.peak_bitrate_configured
+                || (is_property_modifiable(&codec, &CODECAPI_AVEncCommonMaxBitRate)
+                    && set_ui4_property_exact(&codec, &CODECAPI_AVEncCommonMaxBitRate, peak));
+            mean_applied && peak_applied
         });
         Ok(())
     }
@@ -433,7 +598,12 @@ impl WindowsEncoder {
                 self.gpu_disabled = true;
                 Ok(None)
             }
-            Err(error) if crate::windows_gpu::is_device_lost(&error, Some(gpu.device())) => {
+            Err(error)
+                if crate::windows_gpu::is_device_lost(&error, Some(gpu.device()))
+                    || self.gpu.as_ref().is_some_and(|state| {
+                        crate::windows_gpu::is_device_lost(&error, Some(&state.encode_device))
+                    }) =>
+            {
                 Err(error)
             }
             Err(error) => {
@@ -468,8 +638,8 @@ impl WindowsEncoder {
         // CPU damage is relative to the preceding frame, including GPU input.
         // The next sparse CPU frame must rebuild pixels that changed on the GPU.
         self.nv12_scratch_valid = false;
-        let device = gpu.device().clone();
-        device.check_health()?;
+        let capture_device = gpu.device().clone();
+        capture_device.check_health()?;
         let dimensions_changed = self
             .active
             .as_ref()
@@ -477,18 +647,28 @@ impl WindowsEncoder {
         let device_changed = self
             .gpu
             .as_ref()
-            .is_none_or(|state| !Arc::ptr_eq(&state.device, &device));
+            .is_none_or(|state| !Arc::ptr_eq(&state.capture_device, &capture_device));
         if device_changed
-            && self
-                .gpu
-                .as_ref()
-                .is_some_and(|state| state.device.check_health().is_err())
+            && self.gpu.as_ref().is_some_and(|state| {
+                state.capture_device.check_health().is_err()
+                    || state.encode_device.check_health().is_err()
+            })
         {
             // Capture may have recovered before this worker sees the TDR.
             // A failed shutdown on the old device must not reject the new one.
             self.device_lost();
         }
         if self.reconfigure || dimensions_changed || device_changed {
+            // Isolate the encoder onto its own D3D11 device on the same DXGI adapter
+            // when the capture texture is shareable, so Desktop Duplication's
+            // AcquireNextFrame timeout never stalls VideoProcessorBlt or the hardware MFT.
+            let encode_device = if gpu.is_shareable() {
+                capture_device
+                    .create_on_same_adapter()
+                    .unwrap_or_else(|_| capture_device.clone())
+            } else {
+                capture_device.clone()
+            };
             let mut reset_token = 0;
             let mut manager = None;
             unsafe {
@@ -498,12 +678,13 @@ impl WindowsEncoder {
             let manager = manager.context("DXGI device manager creation returned no object")?;
             unsafe {
                 manager
-                    .ResetDevice(device.device(), reset_token)
-                    .context("cannot bind DXGI capture device to Media Foundation")?;
+                    .ResetDevice(encode_device.device(), reset_token)
+                    .context("cannot bind DXGI encoder device to Media Foundation")?;
                 self.recreate_active_with_manager(width, height, Some(&manager))?;
             }
             self.gpu = Some(GpuEncoderState {
-                device: device.clone(),
+                capture_device,
+                encode_device,
                 manager,
                 nv12_pool: SurfacePool::new(MAX_NV12_SURFACES),
             });
@@ -529,26 +710,37 @@ impl WindowsEncoder {
             .gpu
             .as_mut()
             .context("GPU encoder state is unavailable")?;
-        let surface = state
-            .nv12_pool
-            .acquire(crate::windows_gpu::texture_is_unshared, || {
-                device.create_texture(
+        let encode_device = state.encode_device.clone();
+        let surface = state.nv12_pool.acquire(
+            |entry| crate::windows_gpu::texture_is_unshared(&entry.texture),
+            || -> Result<PooledNv12Surface> {
+                let texture = encode_device.create_texture(
                     width,
                     height,
                     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
                     D3D11_BIND_RENDER_TARGET.0 as u32,
-                )
-            })?;
+                )?;
+                Ok(PooledNv12Surface {
+                    output_view: Arc::new(Mutex::new(None)),
+                    texture,
+                })
+            },
+        )?;
         let Some(surface) = surface else {
             // Do not overwrite an in-flight input or allocate without a limit.
             // Return to CPU input on this hardware backend if it retains the
             // entire pool. Capture will stop sending GPU frames after this.
             return Ok(None);
         };
-        device.convert_bgra_to_nv12(gpu.texture(), &surface)?;
+        gpu.convert_to_nv12_on(
+            &encode_device,
+            &surface.texture,
+            (width, height),
+            &surface.output_view,
+        )?;
 
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
-        let sample = create_dxgi_input_sample(&surface, self.timestamp, duration)?;
+        let sample = create_dxgi_input_sample(&surface.texture, self.timestamp, duration)?;
         self.timestamp = self.timestamp.saturating_add(duration);
         let active = self
             .active
@@ -838,6 +1030,7 @@ impl WindowsEncoder {
             activation,
             transform,
             events,
+            event_waiter: MftEventWaiter::new(),
             width,
             height,
             output_buffer_size,
@@ -875,7 +1068,46 @@ fn sequence_header(codec: VideoCodec, transform: &IMFTransform) -> Option<Vec<u8
         media_type
             .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut bytes, None)
             .ok()?;
-        crate::codec::has_parameter_sets(codec, &bytes).then_some(bytes)
+        extract_sequence_header_blob(codec, &bytes)
+    }
+}
+
+fn extract_sequence_header_blob(codec: VideoCodec, bytes: &[u8]) -> Option<Vec<u8>> {
+    match codec {
+        VideoCodec::Av1 => crate::codec::extract_av1_sequence_header(bytes),
+        VideoCodec::H264 | VideoCodec::Hevc => {
+            crate::codec::has_parameter_sets(codec, bytes).then(|| bytes.to_vec())
+        }
+    }
+}
+
+fn repair_access_unit_headers(
+    codec: VideoCodec,
+    bytes: &mut Vec<u8>,
+    cached_header: &mut Option<Vec<u8>>,
+    fetch_mft_header: impl FnOnce() -> Option<Vec<u8>>,
+) {
+    if codec == VideoCodec::Av1
+        && cached_header.is_none()
+        && let Some(in_band) = crate::codec::extract_av1_sequence_header(bytes)
+    {
+        *cached_header = Some(in_band);
+    }
+    if crate::codec::is_coded_keyframe(codec, bytes)
+        && !crate::codec::has_parameter_sets(codec, bytes)
+    {
+        if cached_header.is_none() {
+            *cached_header = fetch_mft_header();
+        }
+        if let Some(headers) = cached_header.as_deref() {
+            if codec == VideoCodec::Av1 {
+                crate::codec::prepend_av1_sequence_header(headers, bytes);
+            } else {
+                let mut prefixed = headers.to_vec();
+                prefixed.append(bytes);
+                *bytes = prefixed;
+            }
+        }
     }
 }
 
@@ -891,6 +1123,17 @@ fn ui4_variant(value: u32) -> VARIANT {
             }),
         },
     }
+}
+
+fn is_modifiable_hresult(hr: windows::core::HRESULT) -> bool {
+    hr == S_OK || hr == E_NOTIMPL
+}
+
+fn is_property_modifiable(codec: &ICodecAPI, api: &windows::core::GUID) -> bool {
+    // NVIDIA's hardware MFTs return E_NOTIMPL from IsModifiable even for properties
+    // that SetValue accepts dynamically (such as MeanBitRate). Only treat an explicit
+    // S_FALSE (or unexpected error) as non-modifiable; SetValue still checks S_OK.
+    is_modifiable_hresult(unsafe { codec.IsModifiable(api) })
 }
 
 fn set_ui4_property_exact(codec: &ICodecAPI, api: &windows::core::GUID, value: u32) -> bool {
@@ -1073,18 +1316,10 @@ fn submit_and_receive(
     // Decoder configuration is not just a startup concern. Most vendor MFTs emit
     // sequence headers only in their first access unit, so repair IDRs must have
     // the cached configuration prepended when the driver omits it.
-    if crate::codec::is_coded_keyframe(codec, &bytes)
-        && !crate::codec::has_parameter_sets(codec, &bytes)
-    {
-        if active.sequence_header.is_none() {
-            active.sequence_header = sequence_header(codec, &active.transform);
-        }
-        if let Some(headers) = &active.sequence_header {
-            let mut prefixed = headers.clone();
-            prefixed.append(&mut bytes);
-            bytes = prefixed;
-        }
-    }
+    let transform = &active.transform;
+    repair_access_unit_headers(codec, &mut bytes, &mut active.sequence_header, || {
+        sequence_header(codec, transform)
+    });
     Ok(bytes)
 }
 
@@ -1124,7 +1359,7 @@ fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Res
         return Ok(());
     }
     while Instant::now() < deadline {
-        match next_transform_event(active)? {
+        match next_transform_event(active, deadline)? {
             Some(event_type) if event_type == METransformNeedInput.0 as u32 => {
                 active.needs_input = true;
                 return Ok(());
@@ -1133,7 +1368,8 @@ fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Res
                 let bytes = pull_output(active)?;
                 active.pending_outputs.push_back(bytes);
             }
-            Some(_) | None => {}
+            Some(_) => {}
+            None => break,
         }
     }
     bail!("hardware MFT did not request input before the watchdog deadline")
@@ -1144,7 +1380,7 @@ fn wait_for_output(active: &mut ActiveEncoder, deadline: Instant) -> Result<Vec<
         return Ok(bytes);
     }
     while Instant::now() < deadline {
-        match next_transform_event(active)? {
+        match next_transform_event(active, deadline)? {
             Some(event_type) if event_type == METransformHaveOutput.0 as u32 => {
                 return pull_output(active);
             }
@@ -1158,28 +1394,15 @@ fn wait_for_output(active: &mut ActiveEncoder, deadline: Instant) -> Result<Vec<
                     return Ok(Vec::new());
                 }
             }
-            Some(_) | None => {}
+            Some(_) => {}
+            None => break,
         }
     }
     bail!("hardware MFT produced no output before the watchdog deadline")
 }
 
-fn next_transform_event(active: &ActiveEncoder) -> Result<Option<u32>> {
-    let event = unsafe { active.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
-    match event {
-        Ok(event) => {
-            let status = unsafe { event.GetStatus()? };
-            status
-                .ok()
-                .context("hardware MFT reported a failed media event")?;
-            Ok(Some(unsafe { event.GetType()? }))
-        }
-        Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
-            std::thread::sleep(Duration::from_millis(1));
-            Ok(None)
-        }
-        Err(error) => Err(error).context("cannot read a hardware MFT event"),
-    }
+fn next_transform_event(active: &mut ActiveEncoder, deadline: Instant) -> Result<Option<u32>> {
+    active.event_waiter.next_event(&active.events, deadline)
 }
 
 fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
@@ -1261,6 +1484,42 @@ fn validate_annex_b(bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, validate_annex_b};
     use crate::config::LatencyMode;
+
+    #[test]
+    fn closed_event_waiter_releases_buffered_and_late_results() {
+        use super::{MFCreateAsyncResult, MediaFoundationRuntime, MftEventWaiter};
+        use std::sync::Arc;
+
+        let _runtime = MediaFoundationRuntime::start().expect("MF runtime");
+        for explicit_close in [false, true] {
+            let waiter = MftEventWaiter::new();
+            let slot = Arc::downgrade(&waiter.slot);
+            let callback = waiter.callback.clone();
+            // MF results retain their callback, forming a cycle while stored in its slot.
+            let buffered = unsafe { MFCreateAsyncResult(None, &callback, None).unwrap() };
+            unsafe { callback.Invoke(&buffered).unwrap() };
+            drop(buffered);
+            assert!(waiter.slot.0.lock().unwrap().result.is_some());
+
+            if explicit_close {
+                waiter.close();
+                let guard = waiter.slot.0.lock().unwrap();
+                assert!(guard.closed);
+                assert!(guard.result.is_none());
+            }
+            drop(waiter);
+
+            // Model a callback already queued when the encoder shuts down.
+            let late = unsafe { MFCreateAsyncResult(None, &callback, None).unwrap() };
+            unsafe { callback.Invoke(&late).unwrap() };
+            drop(late);
+            drop(callback);
+            assert!(
+                slot.upgrade().is_none(),
+                "callback retained an async result"
+            );
+        }
+    }
 
     #[test]
     fn validates_only_annex_b_access_units() {
@@ -1395,5 +1654,114 @@ mod tests {
         assert!(quality_speed(LatencyMode::Quality) > quality_speed(LatencyMode::Balanced));
         assert!(quality_speed(LatencyMode::Balanced) > quality_speed(LatencyMode::Responsiveness));
         assert_eq!(quality_speed(LatencyMode::Quality), 85);
+    }
+
+    #[test]
+    fn av1_output_media_type_and_zero_copy_nv12_colorimetry_metadata() {
+        use super::*;
+        let _runtime = MediaFoundationRuntime::start().expect("MF runtime");
+        let (subtype, profile) = output_format(VideoCodec::Av1, false);
+        assert_eq!(subtype, MFVideoFormat_AV1);
+        assert_eq!(profile, eAVEncAV1VProfile_Main_420_8.0 as u32);
+
+        let output =
+            create_encoder_output_type(&subtype, profile, 2560, 1440, 60, 20_000_000).unwrap();
+        tag_video_color_metadata(&output);
+        unsafe {
+            assert_eq!(output.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_AV1);
+            assert_eq!(output.GetUINT32(&MF_MT_COMPRESSED).unwrap(), 1);
+            assert_eq!(
+                output.GetUINT32(&MF_MT_MPEG2_PROFILE).unwrap(),
+                eAVEncAV1VProfile_Main_420_8.0 as u32
+            );
+            assert_eq!(
+                output.GetUINT32(&MF_MT_YUV_MATRIX).unwrap(),
+                MFVideoTransferMatrix_BT601.0 as u32
+            );
+            assert_eq!(
+                output.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap(),
+                MFNominalRange_16_235.0 as u32
+            );
+            assert_eq!(
+                output.GetUINT32(&MF_MT_VIDEO_PRIMARIES).unwrap(),
+                MFVideoPrimaries_BT709.0 as u32
+            );
+            assert_eq!(
+                output.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap(),
+                MFVideoTransFunc_sRGB.0 as u32
+            );
+        }
+
+        // Strict AV1 MFTs that reject color-tagged NV12 input fall back cleanly to untagged NV12.
+        let tagged_input = create_video_type(&MFVideoFormat_NV12, 2560, 1440, 60, None).unwrap();
+        tag_video_color_metadata(&tagged_input);
+        let mut attempts = 0_u32;
+        set_stream_type_with_fallback(
+            &tagged_input,
+            || create_video_type(&MFVideoFormat_NV12, 2560, 1440, 60, None),
+            |media_type| {
+                attempts += 1;
+                if unsafe { media_type.GetUINT32(&MF_MT_YUV_MATRIX).is_ok() } {
+                    Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE))
+                } else {
+                    Ok(())
+                }
+            },
+            "NV12 input",
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn av1_repair_caches_in_band_sequence_header_for_forced_idr_without_mft_blob() {
+        use super::*;
+        let seq_obu = [0x0a, 0x03, 0xaa, 0xbb, 0xcc];
+        let mut opening_idr = vec![0x12, 0x00];
+        opening_idr.extend_from_slice(&seq_obu);
+        opening_idr.extend_from_slice(&[0x32, 0x02, 0x10, 0x00]);
+
+        let mut cached = None;
+        let mut mft_blob_queries = 0_u32;
+        repair_access_unit_headers(VideoCodec::Av1, &mut opening_idr, &mut cached, || {
+            mft_blob_queries += 1;
+            None
+        });
+        assert_eq!(cached.as_deref(), Some(seq_obu.as_slice()));
+        assert_eq!(mft_blob_queries, 0);
+
+        // Subsequent forced IDR omits OBU_SEQUENCE_HEADER and MFT exposes no MF_MT_MPEG_SEQUENCE_HEADER.
+        let mut forced_idr = vec![0x12, 0x00, 0x32, 0x02, 0x10, 0x00];
+        repair_access_unit_headers(VideoCodec::Av1, &mut forced_idr, &mut cached, || {
+            mft_blob_queries += 1;
+            None
+        });
+        assert_eq!(mft_blob_queries, 0);
+        assert_eq!(&forced_idr[0..2], &[0x12, 0x00]);
+        assert_eq!(&forced_idr[2..7], &seq_obu);
+        assert!(crate::codec::validate_initial_access_unit(VideoCodec::Av1, &forced_idr).is_ok());
+
+        // Also verify av1C blob extraction when the opening keyframe itself omitted sequence header.
+        let mut av1c_blob = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c_blob.extend_from_slice(&seq_obu);
+        let mut cached_from_blob = None;
+        let mut bare_idr = vec![0x32, 0x02, 0x10, 0x00];
+        repair_access_unit_headers(
+            VideoCodec::Av1,
+            &mut bare_idr,
+            &mut cached_from_blob,
+            || extract_sequence_header_blob(VideoCodec::Av1, &av1c_blob),
+        );
+        assert_eq!(cached_from_blob.as_deref(), Some(seq_obu.as_slice()));
+        assert!(crate::codec::validate_initial_access_unit(VideoCodec::Av1, &bare_idr).is_ok());
+    }
+
+    #[test]
+    fn icodecapi_modifiable_accepts_s_ok_and_e_notimpl_but_rejects_s_false() {
+        use super::*;
+        assert!(is_modifiable_hresult(S_OK));
+        assert!(is_modifiable_hresult(E_NOTIMPL));
+        assert!(!is_modifiable_hresult(windows::Win32::Foundation::S_FALSE));
+        assert!(!is_modifiable_hresult(windows::Win32::Foundation::E_FAIL));
     }
 }
