@@ -30,7 +30,9 @@ to the agent user, and fix HTTPS configuration; the agent falls back to HTTP mea
   logs: `journalctl --user -u nanoctl.service`.
 - macOS: `launchctl print gui/$(id -u)/dev.nanoctl.agent`;
   registration: `~/Library/LaunchAgents/dev.nanoctl.agent.plist`.
-- Windows: `Get-ScheduledTask -TaskName "nanoctl Agent"`;
+- Windows: `nanoctl service` shows the agent, sign-in startup and background auto-update
+  state; `nanoctl service on` and `nanoctl service off` change startup. The underlying
+  task is `Get-ScheduledTask -TaskName "nanoctl Agent" -TaskPath "\"`;
   logs: `%LOCALAPPDATA%\nanoctl\agent.log`.
 
 Run `nanoctl update` as the same desktop user. The command resolves the latest

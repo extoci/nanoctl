@@ -621,6 +621,10 @@ where
     }
 }
 
+pub(crate) fn service_is_running_default() -> Result<bool> {
+    service_is_running(&ServiceControlPaths::default()?)
+}
+
 fn service_is_running(paths: &ServiceControlPaths) -> Result<bool> {
     let service_lock = paths.open_lock(&paths.service_lock)?;
     let state = try_lock(&service_lock).context("cannot inspect the nanoctl background agent")?;

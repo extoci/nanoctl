@@ -41,6 +41,7 @@ mod self_update;
 mod server;
 mod service;
 mod service_control;
+mod service_manager;
 #[cfg(any(feature = "media", test))]
 mod session_input;
 #[cfg(any(windows, test))]
@@ -110,6 +111,30 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Turn on start-at-sign-in and start the agent now.
+    On {
+        /// Enable auto-update in the background service.
+        #[arg(long, conflicts_with = "no_auto_update")]
+        auto_update: bool,
+        /// Disable auto-update in the background service.
+        #[arg(long)]
+        no_auto_update: bool,
+    },
+    /// Turn off start-at-sign-in and stop the running agent.
+    Off,
+    /// Show the current background service status.
+    Status,
+    /// Apply first-install service preferences.
+    #[command(hide = true)]
+    Onboard {
+        /// Allow the first-install prompts for a fresh installation.
+        #[arg(long)]
+        fresh_install: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
     /// Start the agent in this terminal, or show the viewer URL if it is already running.
@@ -132,6 +157,11 @@ enum Command {
     },
     /// Stop the running agent gracefully.
     Stop,
+    /// Manage the background service that starts when you sign in.
+    Service {
+        #[command(subcommand)]
+        command: Option<ServiceCommand>,
+    },
     /// Check for and install the latest verified nanoctl release.
     Update {
         /// Only report whether a release is available.
@@ -463,7 +493,14 @@ async fn run(cli: Cli) -> Result<()> {
                     if cli.ready_file.is_none() && cli.ready_token.is_none() {
                         return supervisor::run(control).await;
                     }
-                    service::run(config, control, cli.ready_file, cli.ready_token).await?;
+                    service::run(
+                        config,
+                        control,
+                        cli.ready_file,
+                        cli.ready_token,
+                        cli.log_file.clone(),
+                    )
+                    .await?;
                 }
                 service_control::StartOutcome::AlreadyRunning => {
                     if cli.ready_file.is_some() {
@@ -487,6 +524,28 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("nanoctl background agent is already stopped.")
             }
         },
+        Command::Service { command } => {
+            let action = match command.unwrap_or(ServiceCommand::Status) {
+                ServiceCommand::On {
+                    auto_update,
+                    no_auto_update,
+                } => service_manager::ServiceAction::On {
+                    auto_update: if auto_update {
+                        Some(true)
+                    } else if no_auto_update {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                },
+                ServiceCommand::Off => service_manager::ServiceAction::Off,
+                ServiceCommand::Status => service_manager::ServiceAction::Status,
+                ServiceCommand::Onboard { fresh_install } => {
+                    service_manager::ServiceAction::Onboard { fresh_install }
+                }
+            };
+            service_manager::run_service_action(action, &config_path).await?;
+        }
         Command::Update { check, version } => {
             self_update::run_update(check, version).await?;
         }
