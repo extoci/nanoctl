@@ -3,15 +3,21 @@
 //! from `cargo test --release ... -- --nocapture --test-threads=1`.
 use super::*;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::hint::black_box;
 
 static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static THREAD_ALLOC_EVENTS: Cell<u64> = const { Cell::new(0) };
+}
+
 struct CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = THREAD_ALLOC_EVENTS.try_with(|events| events.set(events.get() + 1));
         ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         unsafe { System.alloc(layout) }
@@ -30,6 +36,52 @@ fn allocation_snapshot() -> (u64, u64) {
         ALLOC_EVENTS.load(Ordering::Relaxed),
         ALLOC_BYTES.load(Ordering::Relaxed),
     )
+}
+
+#[test]
+fn gamepad_feedback_encoding_has_no_steady_state_allocations() {
+    let pool = Mutex::new(Vec::new());
+    let session_id: u64 = 1;
+    for slot in 0..4 {
+        for feedback in [
+            FeedbackMessage::Rumble {
+                slot,
+                low_frequency: 0x1234,
+                high_frequency: 0xabcd,
+                duration_ms: 100,
+            },
+            FeedbackMessage::Rumble {
+                slot,
+                low_frequency: 0,
+                high_frequency: 0,
+                duration_ms: 0,
+            },
+            FeedbackMessage::TriggerRumble {
+                slot,
+                left: 0x3456,
+                right: 0xef01,
+            },
+        ] {
+            let expected = encode_feedback(&feedback).unwrap();
+            // Prime the packet buffer and pool capacity before measuring.
+            drop(encode_feedback_pooled_packet(&pool, session_id, 0, &feedback).unwrap());
+            let before = THREAD_ALLOC_EVENTS.with(Cell::get);
+            for seq in 1..=512_u32 {
+                let packet =
+                    encode_feedback_pooled_packet(&pool, session_id, seq, &feedback).unwrap();
+                let (header, payload) = decode_packet(black_box(packet.as_slice())).unwrap();
+                assert_eq!(header.kind, PacketKind::GamepadFeedback);
+                assert_eq!(header.token, session_id);
+                assert_eq!(&payload[..4], seq.to_le_bytes());
+                assert_eq!(&payload[4..], expected);
+            }
+            let allocations = THREAD_ALLOC_EVENTS.with(Cell::get) - before;
+            assert_eq!(
+                allocations, 0,
+                "feedback encoding must reuse the packet buffer"
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -115,9 +167,7 @@ fn packetize_and_fec(
         let datagram = encode_pooled_packet(packet_pool, PacketKind::Video, flags, token, message);
         wire_bytes += datagram.len();
         black_box(&datagram);
-        if parity_count > 0
-            && let Some((seq, key, part, parts, chunk)) = parse_video_fragment_header(message)
-        {
+        if let Some((seq, key, part, parts, chunk)) = parse_video_fragment_header(message) {
             black_box(seq);
             black_box(key);
             parity_packets = acc.push_and_maybe_encode(seq, key, part, parts, chunk, parity_count);

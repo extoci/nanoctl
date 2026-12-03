@@ -389,69 +389,69 @@ pub fn parse_input(data: &[u8]) -> Result<InputMessage, &'static str> {
     }
 }
 
-fn feedback_parts(message: &FeedbackMessage) -> Result<(u8, u8, Vec<u8>), &'static str> {
-    let (tag, slot, payload) = match message {
-        FeedbackMessage::Rumble {
-            slot,
-            low_frequency,
-            high_frequency,
-            duration_ms,
-        } => {
-            let mut payload = Vec::with_capacity(6);
-            payload.extend_from_slice(&low_frequency.to_le_bytes());
-            payload.extend_from_slice(&high_frequency.to_le_bytes());
-            payload.extend_from_slice(&duration_ms.to_le_bytes());
-            (1, *slot, payload)
-        }
-        FeedbackMessage::TriggerRumble { slot, left, right } => {
-            let mut payload = Vec::with_capacity(4);
-            payload.extend_from_slice(&left.to_le_bytes());
-            payload.extend_from_slice(&right.to_le_bytes());
-            (2, *slot, payload)
-        }
-        FeedbackMessage::Led {
-            slot,
-            red,
-            green,
-            blue,
-        } => (3, *slot, vec![*red, *green, *blue]),
-        FeedbackMessage::SensorRate {
-            slot,
-            sensor,
-            rate_hz,
-        } => {
-            let mut payload = vec![sensor.encode()];
-            payload.extend_from_slice(&rate_hz.to_le_bytes());
-            (4, *slot, payload)
-        }
+/// Appends a feedback message to an existing buffer without a temporary payload.
+pub fn encode_feedback_into(
+    message: &FeedbackMessage,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    let (tag, slot, payload_len) = match message {
+        FeedbackMessage::Rumble { slot, .. } => (1, *slot, 6),
+        FeedbackMessage::TriggerRumble { slot, .. } => (2, *slot, 4),
+        FeedbackMessage::Led { slot, .. } => (3, *slot, 3),
+        FeedbackMessage::SensorRate { slot, .. } => (4, *slot, 3),
         FeedbackMessage::AdaptiveTriggers { slot, payload } => {
             if payload.is_empty() || payload.len() > 22 {
                 return Err("invalid adaptive trigger payload");
             }
-            (5, *slot, payload.clone())
+            (5, *slot, payload.len())
         }
         FeedbackMessage::Unknown { tag, slot, payload } => {
             if *tag < 6 {
                 return Err("invalid unknown feedback tag");
             }
-            (*tag, *slot, payload.clone())
+            (*tag, *slot, payload.len())
         }
     };
-    if !valid_slot(slot) || payload.len() > GAMEPAD_FEEDBACK_MAX_PAYLOAD {
+    if !valid_slot(slot) || payload_len > GAMEPAD_FEEDBACK_MAX_PAYLOAD {
         return Err("invalid gamepad feedback message");
     }
-    Ok((tag, slot, payload))
+    out.reserve(4 + payload_len);
+    out.extend_from_slice(&[GAMEPAD_FEEDBACK_KIND, tag, slot, payload_len as u8]);
+    match message {
+        FeedbackMessage::Rumble {
+            low_frequency,
+            high_frequency,
+            duration_ms,
+            ..
+        } => {
+            out.extend_from_slice(&low_frequency.to_le_bytes());
+            out.extend_from_slice(&high_frequency.to_le_bytes());
+            out.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        FeedbackMessage::TriggerRumble { left, right, .. } => {
+            out.extend_from_slice(&left.to_le_bytes());
+            out.extend_from_slice(&right.to_le_bytes());
+        }
+        FeedbackMessage::Led {
+            red, green, blue, ..
+        } => out.extend_from_slice(&[*red, *green, *blue]),
+        FeedbackMessage::SensorRate {
+            sensor, rate_hz, ..
+        } => {
+            out.push(sensor.encode());
+            out.extend_from_slice(&rate_hz.to_le_bytes());
+        }
+        FeedbackMessage::AdaptiveTriggers { payload, .. }
+        | FeedbackMessage::Unknown { payload, .. } => {
+            out.extend_from_slice(payload);
+        }
+    }
+    Ok(())
 }
 
 pub fn encode_feedback(message: &FeedbackMessage) -> Result<Vec<u8>, &'static str> {
-    let (tag, slot, payload) = feedback_parts(message)?;
-    let mut out = vec![
-        GAMEPAD_FEEDBACK_KIND,
-        tag,
-        slot,
-        u8::try_from(payload.len()).map_err(|_| "feedback payload too large")?,
-    ];
-    out.extend_from_slice(&payload);
+    let mut out = Vec::new();
+    encode_feedback_into(message, &mut out)?;
     Ok(out)
 }
 
