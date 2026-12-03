@@ -89,14 +89,20 @@ struct SendAsyncResult(IMFAsyncResult);
 // on a work-queue thread for consumption by `EndGetEvent` on the caller's MTA thread.
 unsafe impl Send for SendAsyncResult {}
 
-type EventSlot = Arc<(Mutex<Option<Option<SendAsyncResult>>>, Condvar)>;
+#[derive(Default)]
+struct EventSlotState {
+    result: Option<Option<SendAsyncResult>>,
+    closed: bool,
+}
+
+type EventSlot = Arc<(Mutex<EventSlotState>, Condvar)>;
 
 /// Wakes the encoder thread as soon as `METransformNeedInput` or
 /// `METransformHaveOutput` arrives instead of polling with `sleep(1ms)`, whose
 /// Windows timer quantization measured 1.2-6.5 ms (24 ms spikes) on the T4 host.
 ///
-/// Holds no COM reference to the transform or event generator so shutdown cannot
-/// form a reference cycle.
+/// The waiter closes this slot before shutdown to release any result that holds
+/// a reference back to the callback, and to reject late results.
 #[windows::core::implement(IMFAsyncCallback)]
 struct MftEventCallback {
     slot: EventSlot,
@@ -113,7 +119,10 @@ impl IMFAsyncCallback_Impl for MftEventCallback_Impl {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(result.as_ref().cloned().map(SendAsyncResult));
+        if guard.closed {
+            return Ok(());
+        }
+        guard.result = Some(result.as_ref().cloned().map(SendAsyncResult));
         self.slot.1.notify_one();
         Ok(())
     }
@@ -127,13 +136,28 @@ struct MftEventWaiter {
 
 impl MftEventWaiter {
     fn new() -> Self {
-        let slot: EventSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let slot: EventSlot = Arc::new((Mutex::new(EventSlotState::default()), Condvar::new()));
         let callback: IMFAsyncCallback = MftEventCallback { slot: slot.clone() }.into();
         Self {
             callback,
             slot,
             pending: false,
         }
+    }
+
+    fn close(&self) {
+        let result = {
+            let mut guard = self
+                .slot
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.closed = true;
+            guard.result.take()
+        };
+        self.slot.1.notify_all();
+        // Release COM references outside the slot lock.
+        drop(result);
     }
 
     /// Returns the next event type, or `None` once `deadline` passes. A wait that
@@ -144,11 +168,17 @@ impl MftEventWaiter {
         deadline: Instant,
     ) -> Result<Option<u32>> {
         if !self.pending {
-            *self
-                .slot
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            {
+                let mut guard = self
+                    .slot
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.closed {
+                    return Ok(None);
+                }
+                guard.result = None;
+            }
             unsafe {
                 events
                     .BeginGetEvent(&self.callback, None)
@@ -163,7 +193,10 @@ impl MftEventWaiter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if let Some(result) = guard.take() {
+                if guard.closed {
+                    break None;
+                }
+                if let Some(result) = guard.result.take() {
                     break Some(result);
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -192,6 +225,12 @@ impl MftEventWaiter {
             .ok()
             .context("hardware MFT reported a failed media event")?;
         Ok(Some(unsafe { event.GetType()? }))
+    }
+}
+
+impl Drop for MftEventWaiter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -232,6 +271,7 @@ impl ActiveEncoder {
     }
 
     fn shutdown(&mut self) -> Result<()> {
+        self.event_waiter.close();
         if self.shut_down {
             return Ok(());
         }
@@ -1444,6 +1484,42 @@ fn validate_annex_b(bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::{DEFAULT_H264_REF_FRAMES, parse_h264_ref_frames, quality_speed, validate_annex_b};
     use crate::config::LatencyMode;
+
+    #[test]
+    fn closed_event_waiter_releases_buffered_and_late_results() {
+        use super::{MFCreateAsyncResult, MediaFoundationRuntime, MftEventWaiter};
+        use std::sync::Arc;
+
+        let _runtime = MediaFoundationRuntime::start().expect("MF runtime");
+        for explicit_close in [false, true] {
+            let waiter = MftEventWaiter::new();
+            let slot = Arc::downgrade(&waiter.slot);
+            let callback = waiter.callback.clone();
+            // MF results retain their callback, forming a cycle while stored in its slot.
+            let buffered = unsafe { MFCreateAsyncResult(None, &callback, None).unwrap() };
+            unsafe { callback.Invoke(&buffered).unwrap() };
+            drop(buffered);
+            assert!(waiter.slot.0.lock().unwrap().result.is_some());
+
+            if explicit_close {
+                waiter.close();
+                let guard = waiter.slot.0.lock().unwrap();
+                assert!(guard.closed);
+                assert!(guard.result.is_none());
+            }
+            drop(waiter);
+
+            // Model a callback already queued when the encoder shuts down.
+            let late = unsafe { MFCreateAsyncResult(None, &callback, None).unwrap() };
+            unsafe { callback.Invoke(&late).unwrap() };
+            drop(late);
+            drop(callback);
+            assert!(
+                slot.upgrade().is_none(),
+                "callback retained an async result"
+            );
+        }
+    }
 
     #[test]
     fn validates_only_annex_b_access_units() {

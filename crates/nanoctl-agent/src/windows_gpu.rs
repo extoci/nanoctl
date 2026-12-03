@@ -560,6 +560,7 @@ impl GpuDevice {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
             ..desc
         };
         let mut staging = None;
@@ -873,6 +874,17 @@ mod tests {
             }
         }
         capture_device.copy_texture(capture_tex.texture(), &upload);
+        // CPU fallback must read the same shared texture used for GPU-direct input.
+        let mut capture_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { capture_tex.texture().GetDesc(&mut capture_desc) };
+        assert_ne!(
+            capture_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            0
+        );
+        assert_eq!(
+            capture_device.read_texture(capture_tex.texture()).unwrap(),
+            bgra
+        );
 
         // Run twice so both cache-miss and cache-hit view paths are exercised.
         for _ in 0..2 {
