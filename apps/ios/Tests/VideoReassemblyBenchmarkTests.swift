@@ -18,6 +18,7 @@ private func benchmarkTaskMemory() -> (resident: UInt64, physical: UInt64, physi
 /// The payload bytes are opaque to reassembly and FEC; realism comes from the
 /// compressed-size distribution, fragmentation, packet ordering, loss bursts,
 /// parity ratios, keyframe sizes, and wire headers of high-motion 1080p60/4K60.
+/// Loss runs condition on FEC-bounded data loss with intact parity packets.
 final class VideoReassemblyBenchmarkTests: XCTestCase {
     private struct Profile {
         let name: String
@@ -64,6 +65,8 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
         let status: DCVideoReceiver.Status
         let repairRequests: Int
         let repairedParts: Int
+        let offeredPackets: Int
+        let droppedPackets: Int
     }
 
     private let profiles = [
@@ -76,6 +79,9 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
     private let benchmarkFrames = 144
 
     private func requireBenchmarks() throws {
+        #if !DEBUG
+        throw XCTSkip("Video reassembly benchmarks require Debug observer and decoder bypass hooks")
+        #else
         // xcodebuild does not reliably forward shell environment variables into
         // hosted iOS tests, so local benchmark runs can opt in with either the
         // conventional variable or a sentinel file.
@@ -84,6 +90,7 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
                 || FileManager.default.fileExists(atPath: "/tmp/NANOCTL_RUN_BENCHMARKS"),
             "Set NANOCTL_RUN_BENCHMARKS=1 to run video reassembly benchmarks"
         )
+        #endif
     }
 
     func testBenchmarkVideoReassemblyFecAndNackPipeline() throws {
@@ -118,7 +125,7 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
                     name: "fec-bursty-recovery", profile: profile,
                     lossRate: lossRate, summary: summary
                 )
-                emitDirectFecResult(profile: profile, frames: frames, lossRate: lossRate)
+                try emitDirectFecResult(profile: profile, frames: frames, lossRate: lossRate)
             }
 
             let nack = runStreamBenchmark(
@@ -149,6 +156,10 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
             ordering: ordering
         )
         let frameLookup = Dictionary(frames.map { ($0.seq, $0) }, uniquingKeysWith: { first, _ in first })
+        let offeredPackets = frames.reduce(0) { $0 + $1.parts + (includeFec ? $1.parity.count : 0) }
+        let completion = XCTestExpectation(description: "All expected frames reassemble")
+        completion.expectedFulfillmentCount = frames.count
+        completion.assertForOverFulfill = true
         let receiver = DCVideoReceiver()
         #if DEBUG
         receiver.disablesDecoderForBenchmarks = true
@@ -156,9 +167,12 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
         receiver.requestRepair = { _, _ in }
         var durations: [Double] = []
         var fecDurations: [Double] = []
+        var completedSequences = Set<UInt32>()
         var bytes = 0
         #if DEBUG
         receiver.reassemblyObserver = { timing in
+            completedSequences.insert(timing.seq)
+            completion.fulfill()
             bytes += timing.bytes
             guard let firstSeen = timing.firstSeen else { return }
             let duration = max(0, (timing.completedAt - firstSeen) * 1000)
@@ -206,18 +220,18 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
             }
             _ = receiver.takeLinkStats()
         }
-        if repairImmediately {
-            // Repairs are intentionally timer-driven. Poll until all retransmitted
-            // access units have been reassembled; overlapping frames repair together.
-            for _ in 0..<80 {
-                Thread.sleep(forTimeInterval: 0.01)
-                _ = receiver.takeLinkStats()
-                if receiver.statusSnapshot().stats.fed >= frames.count { break }
-            }
-        }
+        // Timer-driven repairs must complete every expected access unit before
+        // the run can contribute benchmark measurements.
+        let completionResult = XCTWaiter.wait(for: [completion], timeout: 0.8)
         let after = benchmarkTaskMemory()
         let status = receiver.statusSnapshot()
         receiver.stop()
+        // statusSnapshot synchronizes with the receiver queue. Drain stop() so
+        // callbacks cannot mutate the samples or repair counters during summary reads.
+        _ = receiver.statusSnapshot()
+        XCTAssertEqual(completionResult, .completed, "Timed out before all frames reassembled")
+        XCTAssertEqual(completedSequences, Set(frames.map { $0.seq }))
+        XCTAssertEqual(durations.count, frames.count, "Every frame must have a timing sample")
         return StreamSummary(
             durationsMs: durations,
             fecDurationsMs: fecDurations,
@@ -228,17 +242,21 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
             memoryAfter: after,
             status: status,
             repairRequests: repairRequests,
-            repairedParts: repairedParts
+            repairedParts: repairedParts,
+            offeredPackets: offeredPackets,
+            droppedPackets: offeredPackets - events.count
         )
     }
 
-    private func emitDirectFecResult(profile: Profile, frames: [BenchmarkFrame], lossRate: Double) {
+    private func emitDirectFecResult(profile: Profile, frames: [BenchmarkFrame], lossRate: Double) throws {
         var samples: [Double] = []
         var recoveredBytes = 0
         var recoveredParts = 0
         let candidates = frames.filter { frame in
             !missingIndices(parts: frame.parts, lossRate: lossRate, parityCount: frame.parity.count, seed: frame.seq).isEmpty
         }
+        XCTAssertFalse(candidates.isEmpty, "The direct FEC workload must require recovery")
+        let offeredPackets = candidates.reduce(0) { $0 + $1.parts + $1.parity.count }
         let before = benchmarkTaskMemory()
         for frame in candidates {
             var receivedData: [Data?] = frame.chunks.map { $0 }
@@ -259,21 +277,27 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
                 receivedParity: parity
             )
             let ended = DispatchTime.now().uptimeNanoseconds
-            if let recovered {
-                XCTAssertEqual(recovered.count, frame.parts)
-                recoveredBytes += recovered.reduce(0) { $0 + $1.count }
-                recoveredParts += missing.count
-                samples.append(Double(ended - started) / 1_000_000)
-            }
+            let recoveredChunks = try XCTUnwrap(recovered, "FEC recovery failed for frame \(frame.seq)")
+            XCTAssertEqual(recoveredChunks, frame.chunks, "FEC must recover the original chunks")
+            recoveredBytes += recoveredChunks.reduce(0) { $0 + $1.count }
+            recoveredParts += missing.count
+            samples.append(Double(ended - started) / 1_000_000)
         }
         let after = benchmarkTaskMemory()
+        XCTAssertEqual(samples.count, candidates.count)
         emit([
             "benchmark": "fec-codec-direct",
             "profile": profile.name,
             "width": profile.width,
             "height": profile.height,
             "bitrate_mbps": profile.bitrateMbps,
-            "loss_rate": lossRate,
+            "loss_model": "conditional-fec-bounded-recovery",
+            "nominal_loss_rate": lossRate,
+            "measured_packet_loss_rate": offeredPackets > 0 ? Double(recoveredParts) / Double(offeredPackets) : 0,
+            "offered_packets": offeredPackets,
+            "dropped_packets": recoveredParts,
+            "parity_packets_dropped": 0,
+            "expected_recoveries": candidates.count,
             "recoveries": samples.count,
             "recovered_parts_total": recoveredParts,
             "recovered_bytes_total": recoveredBytes,
@@ -299,7 +323,12 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
             "width": profile.width,
             "height": profile.height,
             "bitrate_mbps": profile.bitrateMbps,
-            "loss_rate": lossRate,
+            "loss_model": "conditional-fec-bounded-recovery",
+            "nominal_loss_rate": lossRate,
+            "measured_packet_loss_rate": summary.offeredPackets > 0 ? Double(summary.droppedPackets) / Double(summary.offeredPackets) : 0,
+            "offered_packets": summary.offeredPackets,
+            "dropped_packets": summary.droppedPackets,
+            "parity_packets_dropped": 0,
             "frames": benchmarkFrames,
             "reassembled_frames": summary.reassembled,
             "input_bytes": summary.bytes,
@@ -395,6 +424,11 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
     }
 
     private func missingIndices(parts: Int, lossRate: Double, parityCount: Int, seed: UInt32) -> [Int] {
+        // Conditional recovery workload: drop at least one data packet per frame,
+        // cap loss at the FEC capacity, and retain every parity packet. The nominal
+        // rate is a target for data loss, not an independent wire packet loss rate.
+        // Results report initial dropped packets / all offered data and parity
+        // packets. NACK retransmissions are excluded from that denominator.
         guard lossRate > 0 else { return [] }
         let desired = max(1, min(parityCount, Int((Double(parts) * lossRate).rounded())))
         let burstCount = desired >= 4 ? 2 : 1
