@@ -22,7 +22,8 @@ fails. Prerelease installations can select a version with `NANOCTL_VERSION`.
 
 Run `nanoctl url` to print the host address. Enter that HTTPS MagicDNS address
 in the native client. The host exposes an API on port 7337; it does not serve a
-browser viewer. See [setup](docs/SETUP.md) and [iPhone build instructions](apps/ios/README.md).
+browser viewer. Run `nanoctl update` to install newer verified releases. See
+[setup](docs/SETUP.md) and [iPhone build instructions](apps/ios/README.md).
 
 ## Streaming and input
 

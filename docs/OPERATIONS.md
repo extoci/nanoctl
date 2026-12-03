@@ -9,7 +9,7 @@ enrollment endpoint to operate. Each host serves its own embedded viewer over Ta
 tailscale status
 nanoctl doctor
 nanoctl url
-nanoctl paths
+nanoctl update --check
 nanoctl config
 ```
 
@@ -33,6 +33,20 @@ to the agent user, and fix HTTPS configuration; the agent falls back to HTTP mea
 - Windows: `Get-ScheduledTask -TaskName "nanoctl Agent"`;
   logs: `%LOCALAPPDATA%\nanoctl\agent.log`.
 
+Run `nanoctl update` as the same desktop user. The command resolves the latest
+release, downloads the matching release installer, and lets that installer enforce
+download checksums, atomic binary activation, service registration and startup
+rollback. Windows starts a small PowerShell updater that waits for the running
+executable to exit before replacing it; the agent restarts automatically when
+the update completes.
+Use `nanoctl update --check` to check without installing, or `nanoctl update
+--version X.Y.Z` to select a specific release. Unix startup validation verifies
+that the same service PID survives startup. Config stays in place; v2 credentials
+are removed best-effort only after success. No keyring or setup-code interaction
+is required. If the installation is too old or damaged to run `nanoctl update`,
+run the release installer again manually. Low-level signed-manifest commands
+remain available to packaging helpers but are hidden from the user-facing CLI.
+
 ## Debugging
 
 `nanoctl debug` prints a Markdown report to paste into an issue or coding agent: version,
@@ -44,14 +58,6 @@ changes its level. In the viewer, Details → Copy debug info copies the same ho
 browser codec support, the last two minutes of stats and the session event timeline; it
 downloads a file instead when the clipboard is unavailable. The host report requires control
 permission.
-
-Run the release installer again as the same desktop user. Download checksums,
-atomic binary activation, service registration and startup rollback remain enforced.
-Windows uses PID/version/token ready-file validation and a stability window; Unix
-one-command installs verify that the same service PID survives startup.
-Low-level packaging helpers retain signed-manifest stage/activate/commit/rollback.
-Config stays in place; v2 credentials are removed best-effort only after success.
-No keyring or setup-code interaction is required.
 
 ## Troubleshooting
 

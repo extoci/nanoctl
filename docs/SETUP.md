@@ -47,8 +47,8 @@ controls. See [Game controllers](../README.md#game-controllers) for DualSense se
 
 ## Configuration and access
 
-Defaults require no config file. `nanoctl paths` prints the platform config path;
-`nanoctl config` prints the effective config. Example optional configuration:
+Defaults require no config file. `nanoctl config` prints the effective redacted
+configuration. Example optional configuration:
 
 ```toml
 [tailnet]
@@ -84,6 +84,13 @@ system audio is currently unsupported. Viewers must click **Enable sound** to he
 Native HTTPS does not require `tailscale serve`. If you choose serve instead,
 explicitly opt into loopback only on a single-user host: local users can forge its
 identity header. Do not expose the listener through a public reverse proxy or Funnel.
+
+## Updating
+
+Run `nanoctl update` as the desktop user. Use `nanoctl update --check` to only
+check whether a release is available. The updater preserves configuration and
+uses the same checksum, activation, rollback, and service-health gates as the
+release installer.
 
 ## Upgrading from v2
 

@@ -169,7 +169,9 @@ describeUnix("Linux user-service packaging", () => {
 describeUnix("one-command Linux installer", () => {
   test("installs, registers the user service, and updates without changing legacy config", async () => {
     const { home, source, environment } = await fixture();
-    expect((await installUnix(environment, source)).exit).toBe(0);
+    const install = await installUnix(environment, source);
+    expect(install.exit).toBe(0);
+    expect(install.stdout).toContain("Run `nanoctl update` at any time to update.");
     const update = (await Bun.file(source).text()).replace("nanoctl 1.0.0", "nanoctl 2.0.0");
     await writeFile(source, update);
     expect((await installUnix(environment, source)).exit).toBe(0);
@@ -543,6 +545,7 @@ describe("one-command Windows installer", () => {
     expect(installer).toContain("Get-Command nanoctl -All");
     expect(installer).toContain("resolvedCommandMatchesInstall");
     expect(installer).toContain("resolvedCommandVersion");
+    expect(installer).toContain("Run ``nanoctl update`` at any time to update.");
   });
 
   test("keeps the low-level Windows installer headless too", async () => {

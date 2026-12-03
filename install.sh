@@ -299,7 +299,7 @@ fi
 rollback=0
 
 printf '\nnanoctl is installed and running.\n'
-printf 'Run this installer again at any time to update.\n'
+printf 'Run `nanoctl update` at any time to update.\n'
 case ":$PATH:" in
   *":$install_dir:"*) ;;
   *)

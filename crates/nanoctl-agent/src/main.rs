@@ -37,6 +37,7 @@ mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
+mod self_update;
 mod server;
 mod service;
 mod service_control;
@@ -84,15 +85,16 @@ use crate::config::AgentConfig;
     color = if terminal::supports_styling() { ColorChoice::Auto } else { ColorChoice::Never }
 )]
 struct Cli {
-    #[arg(long, global = true)]
+    /// Use this configuration file.
+    #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
     /// Write this marker after the service has initialized and remove it on exit.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     ready_file: Option<PathBuf>,
 
     /// Bind the readiness marker to one installer transaction.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     ready_token: Option<String>,
 
     /// Append service diagnostics to this file instead of the process console.
@@ -116,20 +118,29 @@ enum Command {
         #[arg(short, long)]
         verbose: bool,
         /// Write very large structured host+client diagnostic logs for offline performance analysis.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         dangerously_log_everything: bool,
         /// Enable the high-volume zero-stall JSONL flight recorder (or set NANOCTL_FLIGHT_RECORDER=1).
-        #[arg(long)]
+        #[arg(long, hide = true)]
         flight_recorder: bool,
         /// Maximum total flight recorder disk budget in MiB (default 1024).
-        #[arg(long, value_name = "MIB")]
+        #[arg(long, value_name = "MIB", hide = true)]
         flight_recorder_max_mb: Option<u64>,
         /// Directory for flight recorder JSONL segments.
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", hide = true)]
         flight_recorder_dir: Option<PathBuf>,
     },
     /// Stop the running agent gracefully.
     Stop,
+    /// Check for and install the latest verified nanoctl release.
+    Update {
+        /// Only report whether a release is available.
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release version instead of the latest release.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
     /// Check configuration, Tailscale, capture, and input readiness.
     Doctor {
         #[arg(long)]
@@ -137,6 +148,7 @@ enum Command {
     },
     /// Capture and encode real frames for a bounded native media acceptance run.
     #[cfg(feature = "media")]
+    #[command(hide = true)]
     MediaSmoke {
         /// Duration of the run in seconds.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -164,6 +176,7 @@ enum Command {
     /// Print the effective redacted configuration.
     Config,
     /// Print the configuration path used by this invocation.
+    #[command(hide = true)]
     Paths,
     /// Print this host's preferred tailnet viewer URL.
     Url {
@@ -174,6 +187,7 @@ enum Command {
     /// Launch the native nanoctl desktop app.
     Desktop,
     /// Verify a signed update manifest and print the artifact for this executable.
+    #[command(hide = true)]
     VerifyUpdate {
         manifest: PathBuf,
         /// Base64-encoded 32-byte Ed25519 public key.
@@ -181,6 +195,7 @@ enum Command {
         public_key: String,
     },
     /// Verify and download an update into a private staging directory.
+    #[command(hide = true)]
     StageUpdate {
         manifest: PathBuf,
         /// Base64-encoded 32-byte Ed25519 public key.
@@ -191,6 +206,7 @@ enum Command {
         json: bool,
     },
     /// Atomically activate a verified staged update (Unix; stop the service first).
+    #[command(hide = true)]
     ActivateUpdate {
         manifest: PathBuf,
         /// Base64-encoded 32-byte Ed25519 public key.
@@ -198,8 +214,10 @@ enum Command {
         public_key: String,
     },
     /// Restore the binary retained by the last update activation.
+    #[command(hide = true)]
     RollbackUpdate,
     /// Commit a healthy update and delete retained rollback binaries.
+    #[command(hide = true)]
     CommitUpdate,
 }
 
@@ -469,6 +487,9 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("nanoctl background agent is already stopped.")
             }
         },
+        Command::Update { check, version } => {
+            self_update::run_update(check, version).await?;
+        }
         Command::Doctor { json } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             let report = platform::doctor(&config).await;
@@ -713,6 +734,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn update_is_user_facing_and_internal_commands_are_hidden() {
+        use clap::CommandFactory;
+
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("update"));
+        assert!(!help.contains("ready-file"));
+        assert!(!help.contains("ready-token"));
+        for internal in [
+            "media-smoke",
+            "paths",
+            "verify-update",
+            "stage-update",
+            "activate-update",
+            "rollback-update",
+            "commit-update",
+        ] {
+            assert!(!help.contains(internal), "{internal} leaked into help");
+        }
+
+        let cli = Cli::try_parse_from(["nanoctl", "update", "--check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Update {
+                check: true,
+                version: None,
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["nanoctl", "rollback-update"]).is_ok(),
+            "hidden compatibility command must still parse"
+        );
+
+        let run_help = Cli::command()
+            .find_subcommand_mut("run")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(!run_help.contains("dangerously-log-everything"));
+        assert!(!run_help.contains("flight-recorder"));
     }
 
     #[test]

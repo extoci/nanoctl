@@ -872,7 +872,7 @@ try {
   Write-Host "Installed version: $(& $binaryPath --version)"
   Write-Host "Command path: $resolvedCommandPath"
   Write-Host "nanoctl is available in this PowerShell session and in newly opened terminals."
-  Write-Host "Run this installer again at any time to update."
+  Write-Host "Run ``nanoctl update`` at any time to update."
   Write-Host "To stop: nanoctl stop. To run from this terminal: nanoctl run. To find the link again: nanoctl url."
   Show-TailnetUrl -BinaryPath $binaryPath -ConfigPath $configPath
 }

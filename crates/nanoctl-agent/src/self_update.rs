@@ -1,0 +1,486 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+use semver::Version;
+
+pub const DEFAULT_REPOSITORY: &str = "extoci/nanoctl";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAvailability {
+    UpToDate {
+        current: String,
+        latest: String,
+    },
+    Available {
+        current: String,
+        latest: String,
+        tag: String,
+    },
+}
+
+pub fn repository_from_env() -> String {
+    std::env::var("NANOCTL_REPOSITORY")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_REPOSITORY.to_owned())
+}
+
+pub async fn check_for_update(
+    client: &reqwest::Client,
+    repository: &str,
+    current_version: &str,
+    requested_version: Option<&str>,
+) -> Result<UpdateAvailability> {
+    validate_repository(repository)?;
+    let current = Version::parse(current_version).context("current nanoctl version is invalid")?;
+    let (tag, latest) = if let Some(requested) = requested_version {
+        let selected = parse_release_tag(requested)?;
+        ensure_release_exists(client, repository, &selected.0).await?;
+        selected
+    } else {
+        fetch_latest_release(client, repository, &current).await?
+    };
+
+    if requested_version.is_none() && latest <= current {
+        return Ok(UpdateAvailability::UpToDate {
+            current: current_version.to_owned(),
+            latest: latest.to_string(),
+        });
+    }
+    Ok(UpdateAvailability::Available {
+        current: current_version.to_owned(),
+        latest: latest.to_string(),
+        tag,
+    })
+}
+
+pub async fn run_update(check_only: bool, requested_version: Option<String>) -> Result<()> {
+    let repository = repository_from_env();
+    let explicit_version = requested_version.is_some();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("cannot initialize update client")?;
+    let update = check_for_update(
+        &client,
+        &repository,
+        env!("CARGO_PKG_VERSION"),
+        requested_version.as_deref(),
+    )
+    .await?;
+
+    match update {
+        UpdateAvailability::UpToDate { current, latest } => {
+            println!("nanoctl is up to date ({current}; latest release is {latest}).");
+        }
+        UpdateAvailability::Available {
+            current,
+            latest,
+            tag,
+        } => {
+            if check_only {
+                if explicit_version {
+                    println!(
+                        "nanoctl {latest} is selected (installed {current}). Run `nanoctl update --version {latest}` to install it."
+                    );
+                } else {
+                    println!(
+                        "nanoctl {latest} is available (installed {current}). Run `nanoctl update` to install it."
+                    );
+                }
+                return Ok(());
+            }
+            install_release(&client, &repository, &tag).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) -> Result<()> {
+    println!(
+        "Installing nanoctl {} with the verified release installer...",
+        tag.trim_start_matches('v')
+    );
+    let installer = download_installer(client, repository, tag).await?;
+
+    #[cfg(windows)]
+    {
+        match spawn_windows_installer(&installer, tag, repository) {
+            Err(error) => {
+                if let Some(directory) = installer.parent() {
+                    let _ = fs::remove_dir_all(directory);
+                }
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let installer_directory = installer.parent().map(Path::to_path_buf);
+        let result = run_installer(&installer, tag, repository).await;
+        if let Some(directory) = installer_directory {
+            let _ = fs::remove_dir_all(directory);
+        }
+        result
+    }
+}
+
+async fn ensure_release_exists(
+    client: &reqwest::Client,
+    repository: &str,
+    tag: &str,
+) -> Result<()> {
+    let url = format!("https://github.com/{repository}/releases/tag/{tag}");
+    let response = client
+        .head(url)
+        .send()
+        .await
+        .with_context(|| format!("could not check whether nanoctl release {tag} exists"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        bail!("nanoctl release {tag} does not exist");
+    }
+    response
+        .error_for_status()
+        .context("GitHub rejected the nanoctl release check")?;
+    Ok(())
+}
+
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+    repository: &str,
+    current: &Version,
+) -> Result<(String, Version)> {
+    let url = format!("https://github.com/{repository}/releases.atom");
+    let bytes = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/atom+xml")
+        .send()
+        .await
+        .context("could not check for nanoctl updates")?
+        .error_for_status()
+        .context("GitHub rejected the nanoctl update check")?
+        .bytes()
+        .await
+        .context("GitHub returned an invalid release response")?;
+    let xml = String::from_utf8(bytes.to_vec()).context("release feed is not valid UTF-8")?;
+    select_latest_release(release_tags_from_atom(&xml)?, current)
+}
+
+fn release_tags_from_atom(xml: &str) -> Result<Vec<String>> {
+    let document = roxmltree::Document::parse(xml).context("release feed is not valid Atom XML")?;
+    let tags = document
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "link")
+        .filter_map(|node| node.attribute("href"))
+        .filter_map(|href| {
+            href.split_once("/releases/tag/")
+                .map(|(_, tag)| tag.split(['?', '#']).next().unwrap_or_default().to_owned())
+        })
+        .collect::<Vec<_>>();
+    if tags.is_empty() {
+        bail!("release feed has no nanoctl release tags");
+    }
+    Ok(tags)
+}
+
+fn select_latest_release(tags: Vec<String>, current: &Version) -> Result<(String, Version)> {
+    let include_prereleases = !current.pre.is_empty();
+    tags.into_iter()
+        .filter_map(|tag| parse_release_tag(&tag).ok())
+        .filter(|(_, version)| include_prereleases || version.pre.is_empty())
+        .max_by(|(_, left), (_, right)| left.cmp(right))
+        .context("GitHub has no compatible nanoctl release")
+}
+
+fn parse_release_tag(input: &str) -> Result<(String, Version)> {
+    let version_text = input
+        .trim()
+        .strip_prefix('v')
+        .unwrap_or_else(|| input.trim());
+    if version_text.contains('+') {
+        bail!("nanoctl release versions cannot contain build metadata");
+    }
+    let version = Version::parse(version_text)
+        .with_context(|| format!("release version '{input}' is not a valid semantic version"))?;
+    if version.to_string() != version_text {
+        bail!("release version '{input}' is not a canonical nanoctl semantic version");
+    }
+    Ok((format!("v{version_text}"), version))
+}
+
+fn validate_repository(repository: &str) -> Result<()> {
+    let mut parts = repository.split('/');
+    let valid = matches!(parts.next(), Some(owner) if valid_repository_part(owner))
+        && matches!(parts.next(), Some(name) if valid_repository_part(name))
+        && parts.next().is_none();
+    if !valid {
+        bail!("update repository must use the form owner/name");
+    }
+    Ok(())
+}
+
+fn valid_repository_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn validate_tag(tag: &str) -> Result<()> {
+    parse_release_tag(tag).map(|_| ())
+}
+
+async fn download_installer(
+    client: &reqwest::Client,
+    repository: &str,
+    tag: &str,
+) -> Result<PathBuf> {
+    validate_tag(tag)?;
+    let file_name = installer_file_name();
+    let url = format!("https://github.com/{repository}/releases/download/{tag}/{file_name}");
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .context("could not download the nanoctl installer")?
+        .error_for_status()
+        .context("the selected release does not include the nanoctl installer")?
+        .bytes()
+        .await
+        .context("could not read the nanoctl installer")?;
+    if bytes.len() < 64 {
+        bail!("downloaded nanoctl installer is invalid");
+    }
+
+    let directory =
+        std::env::temp_dir().join(format!("nanoctl-update-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("cannot create {}", directory.display()))?;
+    secure_directory(&directory)?;
+    let path = directory.join(file_name);
+    fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+    secure_file(&path)?;
+    Ok(path)
+}
+
+fn installer_file_name() -> &'static str {
+    if cfg!(windows) {
+        "install.ps1"
+    } else {
+        "install.sh"
+    }
+}
+
+#[cfg(unix)]
+async fn run_installer(script: &Path, tag: &str, repository: &str) -> Result<()> {
+    let mut command = installer_command(script);
+    command
+        .env("NANOCTL_VERSION", tag)
+        .env("NANOCTL_REPOSITORY", repository)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = command
+        .status()
+        .await
+        .context("could not start the nanoctl release installer")?;
+    if !status.success() {
+        bail!("nanoctl release installer failed with {status}");
+    }
+    println!("nanoctl update completed.");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn installer_command(script: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("sh");
+    command.arg(script);
+    command
+}
+
+#[cfg(windows)]
+fn windows_powershell() -> PathBuf {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if powershell.exists() {
+        powershell
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
+#[cfg(any(windows, test))]
+fn powershell_literal(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
+fn render_windows_update_wrapper(script: &Path, wrapper: &Path, parent_pid: u32) -> String {
+    let directory = script.parent().unwrap_or_else(|| Path::new(""));
+    format!(
+        r#"$exitCode = 1
+try {{
+  for ($attempt = 0; $attempt -lt 1000; $attempt++) {{
+    if (-not (Get-Process -Id {parent_pid} -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 100
+  }}
+  & {installer}
+  $exitCode = 0
+}} catch {{
+  Write-Error $_
+}} finally {{
+  Remove-Item -LiteralPath {installer} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {wrapper} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {directory} -Recurse -Force -ErrorAction SilentlyContinue
+}}
+exit $exitCode
+"#,
+        parent_pid = parent_pid,
+        installer = powershell_literal(script),
+        wrapper = powershell_literal(wrapper),
+        directory = powershell_literal(directory),
+    )
+}
+
+#[cfg(windows)]
+fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result<()> {
+    validate_tag(tag)?;
+    let directory = script
+        .parent()
+        .context("downloaded installer has no parent directory")?;
+    let wrapper = directory.join("update-nanoctl.ps1");
+    let content = render_windows_update_wrapper(script, &wrapper, std::process::id());
+    fs::write(&wrapper, content).with_context(|| format!("cannot write {}", wrapper.display()))?;
+    let child = std::process::Command::new(windows_powershell())
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&wrapper)
+        .env("NANOCTL_VERSION", tag)
+        .env("NANOCTL_REPOSITORY", repository)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("could not start the nanoctl updater")?;
+    println!(
+        "Started the nanoctl updater (pid {}). The agent will restart automatically when the update completes.",
+        child.id()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot secure {}", path.display()))
+}
+
+#[cfg(windows)]
+fn secure_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot secure {}", path.display()))
+}
+
+#[cfg(windows)]
+fn secure_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_canonical_release_versions() {
+        let (tag, version) = parse_release_tag("v3.0.0-alpha.44").unwrap();
+        assert_eq!(tag, "v3.0.0-alpha.44");
+        assert_eq!(version.to_string(), "3.0.0-alpha.44");
+        assert!(parse_release_tag("3.0.0").is_ok());
+    }
+
+    #[test]
+    fn rejects_noncanonical_or_unsafe_release_versions() {
+        for input in ["v1", "v1.02.3", "v1.2.3+build", "", "v../x"] {
+            assert!(parse_release_tag(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn validates_github_repository_names() {
+        assert!(validate_repository("extoci/nanoctl").is_ok());
+        assert!(validate_repository("owner/name-with.dots_underscores").is_ok());
+        for repository in ["nanoctl", "owner/../x", "owner/name/extra", "https://x/y"] {
+            assert!(validate_repository(repository).is_err(), "{repository}");
+        }
+    }
+
+    #[test]
+    fn prerelease_installations_track_prereleases_and_stable_releases() {
+        let releases = vec![
+            "v3.0.0-alpha.44".to_owned(),
+            "v3.0.0-alpha.43".to_owned(),
+            "v2.9.0".to_owned(),
+        ];
+        let current = Version::parse("3.0.0-alpha.43").unwrap();
+        let (_, selected) = select_latest_release(releases, &current).unwrap();
+        assert_eq!(selected.to_string(), "3.0.0-alpha.44");
+    }
+
+    #[test]
+    fn stable_installations_do_not_track_prereleases() {
+        let releases = vec!["v3.0.0-alpha.44".to_owned(), "v2.9.0".to_owned()];
+        let current = Version::parse("2.8.0").unwrap();
+        let (_, selected) = select_latest_release(releases, &current).unwrap();
+        assert_eq!(selected.to_string(), "2.9.0");
+    }
+
+    #[test]
+    fn windows_wrapper_waits_for_parent_and_cleans_temp_files() {
+        let script = Path::new("/tmp/nano'ctl-update/install.ps1");
+        let wrapper = Path::new("/tmp/nano'ctl-update/update-nanoctl.ps1");
+        let content = render_windows_update_wrapper(script, wrapper, 4242);
+        assert!(content.contains("Get-Process -Id 4242"));
+        assert!(content.contains("& '/tmp/nano''ctl-update/install.ps1'"));
+        assert!(content.contains("Remove-Item -LiteralPath '/tmp/nano''ctl-update'"));
+        assert!(content.contains("exit $exitCode"));
+    }
+
+    #[test]
+    fn parses_release_tags_from_github_atom_feed() {
+        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link type="application/atom+xml" rel="self" href="https://github.com/extoci/nanoctl/releases.atom"/>
+  <entry>
+    <link type="text/html" rel="alternate" href="https://github.com/extoci/nanoctl/releases/tag/v3.0.0-alpha.44"/>
+  </entry>
+  <entry>
+    <link type="text/html" rel="alternate" href="https://github.com/extoci/nanoctl/releases/tag/v3.0.0-alpha.43"/>
+  </entry>
+</feed>"##;
+        assert_eq!(
+            release_tags_from_atom(xml).unwrap(),
+            vec!["v3.0.0-alpha.44", "v3.0.0-alpha.43"]
+        );
+    }
+}
