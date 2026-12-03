@@ -411,7 +411,9 @@ describe("one-command Windows installer", () => {
     expect(installer).toContain("$trigger.Enabled = $SignInEnabled");
     expect(installer).toContain("$previousSignInEnabled = $false");
     expect(installer).toContain('Get-NanoctlEnvPreference -Name "NANOCTL_SERVICE"');
-    expect(installer).toContain("Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled");
+    expect(installer).toContain(
+      "Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled",
+    );
     expect(installer).toContain('"service", "onboard"');
     expect(installer).toContain("NANOCTL_AUTO_UPDATE");
     expect(installer).toContain("NANOCTL_UPDATE");
