@@ -57,8 +57,6 @@ struct OutputCallbackRecord {
     refcon: *mut c_void,
 }
 
-#[allow(clippy::duplicated_attributes)]
-#[link(name = "VideoToolbox", kind = "framework")]
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -109,6 +107,10 @@ unsafe extern "C" {
         sample_size_array: *const usize,
         sample_buffer_out: *mut CMSampleBufferRef,
     ) -> OSStatus;
+}
+
+#[link(name = "VideoToolbox", kind = "framework")]
+unsafe extern "C" {
     fn VTDecompressionSessionCreate(
         allocator: CFAllocatorRef,
         format_description: CMFormatDescriptionRef,
@@ -134,6 +136,10 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     fn VTIsHardwareDecodeSupported(codec_type: CMVideoCodecType) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 

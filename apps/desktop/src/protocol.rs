@@ -1,3 +1,6 @@
+// The serde wire schema intentionally retains fields the desktop does not render yet.
+#![allow(dead_code)]
+
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};

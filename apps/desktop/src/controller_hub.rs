@@ -1,3 +1,6 @@
+// Controller capability helpers are part of the hardware abstraction surface.
+#![allow(dead_code)]
+
 //! Background controller hub combining direct Sony HID (DualSense, DualSense Edge,
 //! DualShock 4) with `gilrs` for all other connected gamepads.
 

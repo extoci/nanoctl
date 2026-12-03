@@ -29,6 +29,7 @@ pub struct StreamStats {
     pub codec: &'static str,
 }
 
+#[allow(dead_code)]
 pub enum Event {
     Progress(&'static str),
     Host(Box<HostInfo>),

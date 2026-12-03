@@ -1,3 +1,6 @@
+// Theme keeps a complete semantic token catalog even when a token is first used only by tests.
+#![allow(dead_code)]
+
 use gpui::{Font, FontFeatures, font};
 use std::sync::Arc;
 
@@ -31,6 +34,9 @@ pub const WARNING: u32 = 0xf2b45c;
 pub const WARNING_SOFT: u32 = 0xf2b45c24;
 pub const ERROR: u32 = 0xff7069;
 pub const ERROR_SOFT: u32 = 0xff706924;
+pub const ERROR_BORDER: u32 = 0xff706966;
+pub const ERROR_HOVER: u32 = 0xff706933;
+pub const SCRIM: u32 = 0x00000099;
 pub const NEUTRAL_PILL: u32 = 0x2a3140cc;
 
 pub mod space {
@@ -58,6 +64,19 @@ pub mod type_scale {
     pub const TITLE: f32 = 15.0;
     pub const HEADING: f32 = 20.0;
     pub const DISPLAY: f32 = 28.0;
+}
+
+pub mod layout {
+    pub const SIDEBAR_WIDTH: f32 = 330.0;
+    pub const HOST_CARD_HEIGHT: f32 = 76.0;
+    pub const STREAM_TOOLBAR_TOP: f32 = 12.0;
+    pub const STREAM_MENU_TOP: f32 = 66.0;
+    pub const STREAM_MENU_WIDTH: f32 = 272.0;
+    pub const STREAM_RECONNECT_TOP: f32 = 58.0;
+    pub const HUD_EDGE: f32 = 14.0;
+    pub const TOAST_BOTTOM: f32 = 20.0;
+    pub const CONNECT_CARD_WIDTH: f32 = 380.0;
+    pub const SHEET_WIDTH: f32 = 440.0;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

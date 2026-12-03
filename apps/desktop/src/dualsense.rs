@@ -1,3 +1,6 @@
+// DualSense capability helpers are part of the hardware abstraction surface.
+#![allow(dead_code)]
+
 //! Clean-room Sony DualSense / DualSense Edge / DualShock 4 HID protocol
 //! parser and output report encoder (USB & Bluetooth).
 

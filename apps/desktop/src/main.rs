@@ -1,3 +1,8 @@
+// Wire protocol field names mirror the host JSON schema; GPUI view helpers often need
+// the window, context, and interaction state as explicit parameters.
+#![allow(non_snake_case)]
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::too_many_arguments)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
@@ -366,7 +371,7 @@ impl Render for AppView {
                     area = area.child(
                         div()
                             .absolute()
-                            .top(px(58.))
+                            .top(px(theme::layout::STREAM_RECONNECT_TOP))
                             .left(px(0.))
                             .w_full()
                             .flex()
@@ -406,7 +411,10 @@ impl Render for AppView {
                                         div().size(px(8.)).rounded_full().bg(rgb(theme::WARNING)),
                                     )
                                     .child(
-                                        div().text_xs().text_color(rgb(theme::TEXT)).child(detail),
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::TEXT))
+                                            .child(compact_status_text(&detail, 170)),
                                     )
                                     .child(
                                         div()
@@ -458,12 +466,14 @@ impl Render for AppView {
                         .justify_center()
                         .child(
                             div()
-                                .w(px(342.))
+                                .w(px((self.view_w - 32.0)
+                                    .clamp(292.0, theme::layout::CONNECT_CARD_WIDTH as f64)
+                                    as f32))
                                 .bg(rgb(theme::SURFACE_RAISED))
                                 .border_1()
                                 .border_color(rgb(theme::HAIRLINE))
-                                .rounded(px(34.))
-                                .p_5()
+                                .rounded(px(theme::radius::SHEET))
+                                .p(px(theme::space::LG))
                                 .flex()
                                 .flex_col()
                                 .gap_4()
@@ -714,7 +724,7 @@ impl Render for AppView {
             ));
             let chrome = div()
                 .absolute()
-                .top(px(12.))
+                .top(px(theme::layout::STREAM_TOOLBAR_TOP))
                 .left(px(0.))
                 .w_full()
                 .flex()
@@ -770,9 +780,9 @@ impl Render for AppView {
                 area = area.child(
                     div()
                         .absolute()
-                        .top(px(66.))
+                        .top(px(theme::layout::STREAM_MENU_TOP))
                         .right(px(14.))
-                        .w(px(272.))
+                        .w(px(theme::layout::STREAM_MENU_WIDTH))
                         .bg(rgb(theme::SURFACE_RAISED))
                         .border_1()
                         .border_color(rgb(theme::HAIRLINE_STRONG))
@@ -893,46 +903,84 @@ impl Render for AppView {
                 area = area.child(
                     div()
                         .absolute()
-                        .top(px(58.))
-                        .left(px(0.))
-                        .w_full()
-                        .h(px(190.))
+                        .size_full()
+                        .bg(rgba(theme::SCRIM))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_mouse_move(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.controls_touched = Instant::now();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                        )
                         .child(
                             div()
-                                .w(px(360.))
+                                .w(px((self.view_w - 32.0).clamp(292.0, 400.0) as f32))
                                 .bg(rgb(theme::SURFACE_RAISED))
                                 .border_1()
-                                .border_color(rgb(theme::HAIRLINE))
-                                .rounded(px(22.))
-                                .p_4()
+                                .border_color(rgb(theme::HAIRLINE_STRONG))
+                                .rounded(px(theme::radius::SHEET))
+                                .shadow_lg()
+                                .p(px(theme::space::LG))
                                 .flex()
                                 .flex_col()
-                                .gap_3()
+                                .gap(px(theme::space::MD))
                                 .child(
                                     div()
-                                        .text_lg()
+                                        .text_size(px(theme::type_scale::CAPTION))
                                         .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::ACCENT_TEXT))
+                                        .child("CLIPBOARD REQUEST"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::type_scale::TITLE))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT))
                                         .child("Share clipboard?"),
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(theme::type_scale::BODY_SMALL))
                                         .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child("This computer wants to place text on your clipboard. Nothing is shared until you choose."),
+                                        .child("The remote computer wants to place text on your clipboard. Nothing is shared until you choose."),
                                 )
                                 .child(
                                     div()
                                         .flex()
-                                        .gap_2()
-                                        .child(action_button(cx, "Allow", "allow", |this, _, cx| {
-                                            this.clipboard_decision(true, cx)
-                                        }))
+                                        .justify_end()
+                                        .gap(px(theme::space::SM))
                                         .child(action_button(cx, "Deny", "deny", |this, _, cx| {
                                             this.clipboard_decision(false, cx)
-                                        })),
+                                        }))
+                                        .child(
+                                            div()
+                                                .id("allow")
+                                                .px_4()
+                                                .py_2()
+                                                .bg(rgb(theme::ACCENT))
+                                                .rounded_full()
+                                                .hover(|d| d.bg(rgb(theme::ACCENT_HOVER)))
+                                                .cursor_pointer()
+                                                .text_size(px(theme::type_scale::BODY_SMALL))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(theme::TEXT_INVERSE))
+                                                .child("Allow")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.clipboard_decision(true, cx)
+                                                    }),
+                                                ),
+                                        ),
                                 ),
                         ),
                 )
@@ -1266,11 +1314,30 @@ fn switch_control(enabled: bool) -> impl IntoElement {
         )
 }
 
+fn compact_status_text(status: &str, max_chars: usize) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in status
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+    }
+    let compact = if parts.is_empty() {
+        status.trim().to_string()
+    } else {
+        parts.join("; ")
+    };
+    theme::truncate_middle(&compact, max_chars)
+}
+
 fn render_status_toast(status: &str) -> impl IntoElement {
     let health = status_health(status);
     div()
         .absolute()
-        .bottom(px(20.))
+        .bottom(px(theme::layout::TOAST_BOTTOM))
         .left(px(0.))
         .w_full()
         .flex()
@@ -1293,7 +1360,7 @@ fn render_status_toast(status: &str) -> impl IntoElement {
                         .truncate()
                         .text_size(px(theme::type_scale::BODY_SMALL))
                         .text_color(rgb(theme::TEXT))
-                        .child(theme::truncate_middle(status, 72)),
+                        .child(compact_status_text(status, 72)),
                 ),
         )
 }
@@ -1398,16 +1465,6 @@ fn settings_toggle_row(
         )
 }
 
-fn ctrl(t: &str, id: &str) -> impl IntoElement {
-    div()
-        .id(SharedString::from(id.to_string()))
-        .px_3()
-        .py_1()
-        .bg(rgb(theme::SURFACE_HOVER))
-        .rounded_md()
-        .cursor_pointer()
-        .child(t.to_string())
-}
 fn progress_step(label: &str, active: bool, complete: bool) -> impl IntoElement {
     let color = if complete {
         rgb(theme::SUCCESS)
@@ -1441,61 +1498,6 @@ fn progress_line(complete: bool) -> impl IntoElement {
     })
 }
 
-fn chrome_button(
-    cx: &Context<AppView>,
-    t: &str,
-    id: &str,
-    active: bool,
-    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(id.to_string()))
-        .size(px(44.))
-        .rounded_full()
-        .bg(if active {
-            rgb(theme::ACCENT)
-        } else {
-            rgb(theme::SURFACE_RAISED)
-        })
-        .border_1()
-        .border_color(if active {
-            rgb(theme::ACCENT)
-        } else {
-            rgb(theme::HAIRLINE)
-        })
-        .hover(|d| {
-            d.bg(if active {
-                rgb(theme::ACCENT_HOVER)
-            } else {
-                rgb(theme::SURFACE_HOVER)
-            })
-        })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rgb(theme::TEXT_INVERSE))
-        .text_size(px(17.))
-        .font_weight(FontWeight::BOLD)
-        .child(t.to_string())
-        .on_mouse_move(cx.listener(|this, _, _, cx| {
-            cx.stop_propagation();
-            this.controls_touched = Instant::now();
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, w, cx| {
-                cx.stop_propagation();
-                this.controls_touched = Instant::now();
-                f(this, w, cx)
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-        )
-        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-}
 fn chrome_control(
     cx: &Context<AppView>,
     label: String,
@@ -1526,7 +1528,7 @@ fn chrome_control(
         })
         .border_1()
         .border_color(if danger {
-            rgba(0xff706966)
+            rgba(theme::ERROR_BORDER)
         } else if active {
             rgb(theme::ACCENT)
         } else {
@@ -1534,7 +1536,7 @@ fn chrome_control(
         })
         .hover(|d| {
             d.bg(if danger {
-                rgba(0xff706933)
+                rgba(theme::ERROR_HOVER)
             } else if active {
                 rgb(theme::ACCENT_HOVER)
             } else {
@@ -1767,11 +1769,7 @@ impl AppView {
             .bg(rgb(theme::APP_BG))
             .text_color(rgb(theme::TEXT));
         if narrow {
-            shell = shell
-                .flex_col()
-                .overflow_y_scroll()
-                .child(sidebar)
-                .child(detail);
+            shell = shell.flex_col().child(sidebar).child(detail);
         } else {
             shell = shell.flex_row().child(sidebar).child(detail);
         }
@@ -1828,7 +1826,7 @@ impl AppView {
                     (0..3)
                         .map(|index| {
                             div()
-                                .h(px(76.))
+                                .h(px(theme::layout::HOST_CARD_HEIGHT))
                                 .px_4()
                                 .py_3()
                                 .when(index < 2, |d| {
@@ -1913,11 +1911,12 @@ impl AppView {
         if narrow {
             panel = panel
                 .w_full()
+                .max_h(px((self.view_h * 0.52) as f32))
                 .border_b_1()
                 .border_color(rgb(theme::HAIRLINE_SOFT));
         } else {
             panel = panel
-                .w(px(330.))
+                .w(px(theme::layout::SIDEBAR_WIDTH))
                 .h_full()
                 .border_r_1()
                 .border_color(rgb(theme::HAIRLINE_SOFT));
@@ -1926,7 +1925,7 @@ impl AppView {
             .child(
                 div()
                     .px_4()
-                    .pt_5()
+                    .pt(px(if narrow { 34. } else { 20. }))
                     .pb_4()
                     .flex()
                     .items_center()
@@ -2020,7 +2019,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .child(hosts_content)
-                    .when(!recent_rows.is_empty(), |d| {
+                    .when(!narrow && !recent_rows.is_empty(), |d| {
                         d.child(div().px_4().pt_2().child(section_header("Recent", None)))
                             .child(
                                 div()
@@ -2093,7 +2092,9 @@ impl AppView {
             (self.view_w - 330.0 - 72.0).clamp(420.0, 680.0)
         };
         let mut page = div().id("home-detail").flex_1().bg(rgb(theme::APP_BG));
-        if !narrow {
+        if narrow {
+            page = page.overflow_y_scroll();
+        } else {
             page = page.h_full().overflow_y_scroll();
         }
         page.child(
@@ -2331,14 +2332,14 @@ impl AppView {
     }
 
     fn render_manual_connect_sheet(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = (self.view_w - 32.0).clamp(292.0, 440.0);
+        let width = (self.view_w - 32.0).clamp(292.0, theme::layout::SHEET_WIDTH as f64);
         let can_connect = !self.address.trim().is_empty();
         div()
             .absolute()
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .bg(rgba(0x00000099))
+            .bg(rgba(theme::SCRIM))
             .flex()
             .items_center()
             .justify_center()
@@ -2544,7 +2545,7 @@ impl AppView {
             .top(px(0.))
             .left(px(0.))
             .size_full()
-            .bg(rgba(0x00000099))
+            .bg(rgba(theme::SCRIM))
             .flex()
             .items_center()
             .justify_center()
@@ -3036,12 +3037,6 @@ impl AppView {
             s.send_input(bytes)
         }
     }
-    fn controls_click(&mut self, cx: &mut Context<Self>) {
-        if self.clipboard_prompt {
-            return;
-        }
-        self.disconnect_session(cx)
-    }
     fn paste_host(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = cx.read_from_clipboard().and_then(|x| x.text()) {
             if let Some(s) = &self.session {
@@ -3339,8 +3334,8 @@ fn render_stats_hud(stats: Option<&StreamStats>, compact: bool) -> impl IntoElem
         .unwrap_or("—");
     div()
         .absolute()
-        .bottom(px(14.))
-        .left(px(14.))
+        .bottom(px(theme::layout::HUD_EDGE))
+        .left(px(theme::layout::HUD_EDGE))
         .bg(rgba(theme::HUD_BG))
         .border_1()
         .border_color(rgba(theme::GLASS_BORDER))
@@ -3564,7 +3559,7 @@ impl RemoteKeys {
             .filter_map(|(code, key)| encode_key(false, false, &code, &key))
             .collect()
     }
-
+    #[cfg(test)]
     fn clear(&mut self) {
         self.0.clear();
     }
@@ -4461,6 +4456,21 @@ mod windowing_tests {
         assert_eq!(normalize_pointer_in_rect(1280.0, 760.0, rect), (1.0, 1.0));
         // Non-finite falls back safely to center
         assert_eq!(normalize_pointer_in_rect(f64::NAN, 100.0, rect), (0.5, 0.5));
+    }
+
+    #[test]
+    fn compact_status_text_deduplicates_repeated_transport_errors() {
+        assert_eq!(
+            compact_status_text(
+                "Connection refused (os error 61); Connection refused (os error 61)",
+                96
+            ),
+            "Connection refused (os error 61)"
+        );
+        assert_eq!(
+            compact_status_text("Connecting; Network; Network", 96),
+            "Connecting; Network"
+        );
     }
 
     #[test]
