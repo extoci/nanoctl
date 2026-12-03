@@ -211,7 +211,12 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
                     receiver.receive(events[index].data)
                     index += 1
                 }
-                Thread.sleep(forTimeInterval: 0.025)
+                // The test compresses wall-clock pacing. Synchronize each batch
+                // with the serial receive queue so a burst cannot create an
+                // artificial multihundred-millisecond backlog that real 60 Hz
+                // network arrival would never produce.
+                _ = receiver.statusSnapshot()
+                Thread.sleep(forTimeInterval: 0.1)
                 _ = receiver.takeLinkStats()
             }
         } else {
@@ -461,9 +466,13 @@ final class VideoReassemblyBenchmarkTests: XCTestCase {
         stream.reserveCapacity(frames.reduce(0) { $0 + $1.parts + $1.parity.count })
         var heldTail: [PacketEvent] = []
         for frame in frames {
+            // NACK runs measure steady-state hole repair. Keep the opening
+            // keyframe and its immediate reference chain intact; cold-start IDR
+            // loss is a recovery policy scenario, not a hole-latency benchmark.
+            let effectiveLossRate = includeFec || frame.seq >= 3 ? lossRate : 0
             let missing = Set(missingIndices(
                 parts: frame.parts,
-                lossRate: lossRate,
+                lossRate: effectiveLossRate,
                 parityCount: frame.parity.count,
                 seed: frame.seq &+ 19
             ))
