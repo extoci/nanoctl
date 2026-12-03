@@ -83,6 +83,7 @@ fn put_px(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, rgb: [u8; 3]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect(buf: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, rw: i32, rh: i32, rgb: [u8; 3]) {
     let sx = x0.max(0) as usize;
     let sy = y0.max(0) as usize;
@@ -100,6 +101,7 @@ fn fill_rect(buf: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, rw: i32, rh: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_rect_border(
     buf: &mut [u8],
     w: usize,
@@ -116,6 +118,7 @@ fn draw_rect_border(
     fill_rect(buf, w, h, x0 + rw - 1, y0, 1, rh, rgb);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     buf: &mut [u8],
     w: usize,
@@ -191,8 +194,8 @@ struct TerrainTex {
 impl TerrainTex {
     fn new() -> Self {
         let mut rgb = Vec::with_capacity(256 * 256);
-        for y in 0..256 {
-            for x in 0..256 {
+        for y in 0..256i32 {
+            for x in 0..256i32 {
                 let fx = x as f32 * 0.0625;
                 let fy = y as f32 * 0.0625;
                 let n1 = value_noise(fx, fy);
@@ -200,8 +203,8 @@ impl TerrainTex {
                 let n3 = value_noise(fx * 4.0 + 31.1, fy * 4.0 + 19.9);
                 let fbm = n1 * 0.55 + n2 * 0.30 + n3 * 0.15;
                 // Cobble/road stripes + grass patches
-                let road = (x as i32 - 128).abs() < 34;
-                let lane_dash = (x as i32 - 128).abs() < 3 && ((y / 16) % 2 == 0);
+                let road = (x - 128).abs() < 34;
+                let lane_dash = (x - 128).abs() < 3 && ((y / 16) % 2 == 0);
                 let px = if lane_dash {
                     [235, 215, 110]
                 } else if road {
@@ -366,7 +369,7 @@ fn render_gaming_frame(buf: &mut [u8], w: usize, h: usize, frame: usize, tex: &T
         let py = (((fp * 41.7 + (t * 3.5 + fp).sin() * 140.0 + h as f32 * 0.45)
             .rem_euclid(h as f32)) as i32)
             .max(0);
-        let sz = 3 + (p % 4) as i32;
+        let sz = 3 + (p % 4);
         fill_rect(buf, w, h, px, py, sz, sz, [255, 235, 140]);
     }
 
@@ -510,7 +513,7 @@ impl ScrollCanvas {
         let mut line_no = 1usize;
         while (y as usize) + (line_h as usize) < total_h {
             // Alternating subtle diff/highlight bands
-            if line_no % 17 == 0 {
+            if line_no.is_multiple_of(17) {
                 fill_rect(
                     &mut rgba,
                     viewport_w,
@@ -521,7 +524,7 @@ impl ScrollCanvas {
                     line_h,
                     [28, 46, 36],
                 );
-            } else if line_no % 23 == 0 {
+            } else if line_no.is_multiple_of(23) {
                 fill_rect(
                     &mut rgba,
                     viewport_w,
@@ -665,6 +668,7 @@ fn scroll_offset_for_frame(frame: usize, scale: i32) -> usize {
     off as usize
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_scroll_frame(
     buf: &mut [u8],
     w: usize,
@@ -880,6 +884,7 @@ struct BenchResult {
     switches: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_case(
     scene: &'static str,
     res_label: &'static str,
