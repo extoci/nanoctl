@@ -1193,7 +1193,7 @@ pub fn render_dualsense_3d_image(
         mat4_rot_x(orbit_pitch + imu_pitch),
         mat4_mul(mat4_rot_y(orbit_yaw + imu_yaw), mat4_rot_z(imu_roll)),
     );
-    let cam_dist = 7.1_f32;
+    let cam_dist = 7.8_f32;
     let proj = mat4_perspective(
         38.0_f32.to_radians(),
         RENDER_W as f32 / RENDER_H as f32,
@@ -1355,9 +1355,7 @@ pub fn render_dualsense_3d_image(
         let _ = tx.send(res);
     });
     let _ = gpu.device.poll(wgpu::PollType::Wait);
-    if rx.recv().ok().and_then(|r| r.ok()).is_none() {
-        return None;
-    }
+    rx.recv().ok().and_then(|r| r.ok())?;
 
     let mapped = slice.get_mapped_range();
     let row_bytes = (RENDER_W * 4) as usize;

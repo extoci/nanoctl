@@ -22,8 +22,8 @@ impl CanvasXform {
     fn from_bounds(bounds: Bounds<Pixels>, shake: (f32, f32)) -> Self {
         let bw = f32::from(bounds.size.width).max(1.0);
         let bh = f32::from(bounds.size.height).max(1.0);
-        // Leave a small 4% breathing margin around the 1000x792 viewBox
-        let s = (bw / p::VIEWBOX_W).min(bh / p::VIEWBOX_H) * 0.94;
+        // Leave breathing room around the 1000x792 viewBox so controller edges never clip
+        let s = (bw / p::VIEWBOX_W).min(bh / p::VIEWBOX_H) * 0.88;
         let ox = f32::from(bounds.origin.x) + (bw - p::VIEWBOX_W * s) * 0.5 + shake.0 * s;
         let oy = f32::from(bounds.origin.y) + (bh - p::VIEWBOX_H * s) * 0.5 + shake.1 * s;
         Self { ox, oy, s }
@@ -200,6 +200,7 @@ fn stroke_circle(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_line(
     w: &mut Window,
     xf: &CanvasXform,

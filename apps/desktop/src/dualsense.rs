@@ -396,10 +396,10 @@ fn decode_buttons(b0: u8, b1: u8, b2: u8) -> ButtonState {
         cross: (b0 & 0x20) != 0,
         circle: (b0 & 0x40) != 0,
         triangle: (b0 & 0x80) != 0,
-        dpad_up: matches!(dpad, 0 | 1 | 7),
-        dpad_right: matches!(dpad, 1 | 2 | 3),
-        dpad_down: matches!(dpad, 3 | 4 | 5),
-        dpad_left: matches!(dpad, 5 | 6 | 7),
+        dpad_up: matches!(dpad, 0..=1 | 7),
+        dpad_right: matches!(dpad, 1..=3),
+        dpad_down: matches!(dpad, 3..=5),
+        dpad_left: matches!(dpad, 5..=7),
         l1: (b1 & 0x01) != 0,
         r1: (b1 & 0x02) != 0,
         l2: (b1 & 0x04) != 0,
@@ -1541,10 +1541,12 @@ mod tests {
         assert!(st.charging);
         assert_eq!(st.battery_percent, Some(88));
 
-        let mut out = DualSenseOutput::default();
-        out.lightbar_rgb = [0x11, 0x22, 0x33];
-        out.rumble_left = 200;
-        out.rumble_right = 90;
+        let out = DualSenseOutput {
+            lightbar_rgb: [0x11, 0x22, 0x33],
+            rumble_left: 200,
+            rumble_right: 90,
+            ..Default::default()
+        };
         let usb_out = encode_ds4_output(Transport::Usb, &out);
         assert_eq!(usb_out.len(), 32);
         assert_eq!(usb_out[0], 0x05);

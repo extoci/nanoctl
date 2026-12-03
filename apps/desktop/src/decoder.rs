@@ -57,6 +57,7 @@ struct OutputCallbackRecord {
     refcon: *mut c_void,
 }
 
+#[allow(clippy::duplicated_attributes)]
 #[link(name = "VideoToolbox", kind = "framework")]
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
@@ -541,10 +542,10 @@ pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
             au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && i + 3 < au.len() && au[i + 3] == 1;
         if three || four {
             let head = if three { 3 } else { 4 };
-            if let Some(from) = start {
-                if i > from {
-                    nals.push(&au[from..i]);
-                }
+            if let Some(from) = start
+                && i > from
+            {
+                nals.push(&au[from..i]);
             }
             start = Some(i + head);
             i += head;
@@ -552,10 +553,10 @@ pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
             i += 1
         }
     }
-    if let Some(from) = start {
-        if au.len() > from {
-            nals.push(&au[from..]);
-        }
+    if let Some(from) = start
+        && au.len() > from
+    {
+        nals.push(&au[from..]);
     }
     nals
 }
