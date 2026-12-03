@@ -3100,8 +3100,49 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
             }
         }
         let all = normalize_discovered_hosts(all);
+        let all = futures_util::future::join_all(
+            all.into_iter()
+                .map(|host| enrich_discovered_host(client.clone(), host)),
+        )
+        .await;
         let _ = tx.send(AppEvent::Hosts(all)).await;
     });
+}
+
+async fn enrich_discovered_host(
+    client: reqwest::Client,
+    mut host: DiscoveredHost,
+) -> DiscoveredHost {
+    if !host.online {
+        return host;
+    }
+    let Ok(ep) = Endpoint::parse(&host.url, true) else {
+        return host;
+    };
+    if let Some((address, port)) = host_tcp_target(&ep.base) {
+        let started = std::time::Instant::now();
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::net::TcpStream::connect((address.as_str(), port)),
+        )
+        .await
+        {
+            host.latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let info_url = format!("{}v1/info", ep.base.as_str());
+    if let Ok(response) = client.get(info_url).send().await {
+        if let Ok(info) = response.json::<HostInfo>().await {
+            host.codecs = info.capabilities.codecs;
+        }
+    }
+    host
+}
+
+fn host_tcp_target(url: &url::Url) -> Option<(String, u16)> {
+    let host = url.host_str()?.to_string();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
 }
 // Paint exactly the rectangle used to normalize remote pointer coordinates.
 const VIDEO_OBJECT_FIT: gpui::ObjectFit = gpui::ObjectFit::Fill;
@@ -4501,6 +4542,18 @@ mod windowing_tests {
         assert_eq!(
             window_title_for_session(true, None, "https://box.tailnet.ts.net/"),
             "nanoctl — box.tailnet.ts.net"
+        );
+    }
+
+    #[test]
+    fn host_tcp_target_uses_url_host_and_default_scheme_port() {
+        assert_eq!(
+            host_tcp_target(&url::Url::parse("https://studio.example.ts.net/").unwrap()),
+            Some(("studio.example.ts.net".into(), 443))
+        );
+        assert_eq!(
+            host_tcp_target(&url::Url::parse("http://127.0.0.1:7337/").unwrap()),
+            Some(("127.0.0.1".into(), 7337))
         );
     }
 
