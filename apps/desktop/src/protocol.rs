@@ -484,6 +484,10 @@ pub struct DiscoveredHost {
     pub online: bool,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    #[serde(default, rename = "latencyMs")]
+    pub latency_ms: Option<f64>,
 }
 fn yes() -> bool {
     true

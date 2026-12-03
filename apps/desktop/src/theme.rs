@@ -31,7 +31,7 @@ pub const WARNING: u32 = 0xf2b45c;
 pub const WARNING_SOFT: u32 = 0xf2b45c24;
 pub const ERROR: u32 = 0xff7069;
 pub const ERROR_SOFT: u32 = 0xff706924;
-pub const NEUTRAL_PILL: u32 = 0x2a3140;
+pub const NEUTRAL_PILL: u32 = 0x2a3140cc;
 
 pub mod space {
     pub const XXS: f32 = 2.0;
