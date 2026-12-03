@@ -139,6 +139,9 @@ static int fill_params(NanoX264 *context, x264_param_t *p) {
         p->rc.i_aq_mode = atoi(aq);
         if (colon && atof(colon + 1) > 0.0f)
             p->rc.f_aq_strength = (float)atof(colon + 1);
+    } else {
+        p->rc.i_aq_mode = X264_AQ_AUTOVARIANCE;
+        p->rc.f_aq_strength = 1.0f;
     }
     p->i_sync_lookahead = 0;
     p->rc.i_lookahead = 0;
@@ -356,7 +359,7 @@ typedef struct {
     int bitrate, buffer_kbit, crf_milli, qp_max, csp, threads, bframes, lookahead;
     int sync_lookahead, cabac, transform8x8, repeat_headers, annexb, fullrange;
     int primaries, transfer, matrix, chroma_location, keyint, rc_method;
-    int me, subme, refs, trellis;
+    int me, subme, refs, trellis, aq_mode, aq_strength_milli;
 } NanoX264Params;
 
 void nano_x264_parameters(NanoX264 *context, NanoX264Params *out) {
@@ -369,6 +372,7 @@ void nano_x264_parameters(NanoX264 *context, NanoX264Params *out) {
         p.b_annexb, p.vui.b_fullrange, p.vui.i_colorprim, p.vui.i_transfer,
         p.vui.i_colmatrix, p.vui.i_chroma_loc, p.i_keyint_max, p.rc.i_rc_method,
         p.analyse.i_me_method, p.analyse.i_subpel_refine, p.i_frame_reference,
-        p.analyse.i_trellis
+        p.analyse.i_trellis, p.rc.i_aq_mode,
+        (int)(p.rc.f_aq_strength * 1000.0f + 0.5f)
     };
 }

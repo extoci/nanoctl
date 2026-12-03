@@ -672,7 +672,13 @@ struct Parameters {
     subme: c_int,
     refs: c_int,
     trellis: c_int,
+    aq_mode: c_int,
+    aq_strength_milli: c_int,
 }
+
+#[cfg(test)]
+#[path = "x264_bench.rs"]
+mod x264_bench;
 
 #[cfg(test)]
 mod tests {
@@ -729,6 +735,45 @@ mod tests {
             );
             assert!(!encoder.encode(&image(128, 128)).unwrap().bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn auto_variance_aq_default_and_env_override_are_exposed() {
+        for (mode, aq_override) in [("default", None), ("override", Some("1:1.25"))] {
+            let mut probe = std::process::Command::new(std::env::current_exe().unwrap());
+            probe
+                .arg("media::x264_encoder::tests::aq_parameters_probe")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("NANOCTL_X264_AQ_PROBE", mode);
+            if let Some(value) = aq_override {
+                probe.env("NANOCTL_X264_AQ", value);
+            } else {
+                probe.env_remove("NANOCTL_X264_AQ");
+            }
+            let output = probe.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{mode} probe failed: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn aq_parameters_probe() {
+        let Ok(mode) = std::env::var("NANOCTL_X264_AQ_PROBE") else {
+            return;
+        };
+        let mut encoder = X264Encoder::new(4_000, 60, LatencyMode::Balanced, (128, 320)).unwrap();
+        let p = encoder.active.parameters();
+        let expected = match mode.as_str() {
+            "default" => (2, 1_000),
+            "override" => (1, 1_250),
+            _ => panic!("unknown AQ probe mode: {mode}"),
+        };
+        assert_eq!((p.aq_mode, p.aq_strength_milli), expected);
     }
 
     #[test]
