@@ -74,6 +74,23 @@ final class DCVideoReceiver {
     /// should apply the native video recovery policy.
     var onPersistentFault: () -> Void = {}
 
+    #if DEBUG
+    struct ReassemblyTiming {
+        let seq: UInt32
+        let bytes: Int
+        let parts: Int
+        let firstSeen: CFAbsoluteTime?
+        let completedAt: CFAbsoluteTime
+        let fecRecovered: Bool
+    }
+
+    /// Debug/test-only reassembly probe. Release builds have no hook or branch.
+    var reassemblyObserver: ((ReassemblyTiming) -> Void)?
+    /// Benchmarks measure packet reassembly without paying decoder setup for
+    /// synthetic payloads. Ordering and loss accounting still run unchanged.
+    var disablesDecoderForBenchmarks = false
+    #endif
+
     /// Only mutated on `queue`; read through `snapshot()` from other actors.
     private var stats = Stats()
     // Link-quality counters drained by `takeLinkStats`.
@@ -720,6 +737,12 @@ final class DCVideoReceiver {
 
     private func deliverCompleteFrame(seq: UInt32, isKey: Bool, chunk: Data, parts: Int,
                                       firstSeen: CFAbsoluteTime?, fecRecovered: Bool = false) {
+        #if DEBUG
+        reassemblyObserver?(ReassemblyTiming(
+            seq: seq, bytes: chunk.count, parts: parts, firstSeen: firstSeen,
+            completedAt: CFAbsoluteTimeGetCurrent(), fecRecovered: fecRecovered
+        ))
+        #endif
         if FlightRecorder.isEnabled {
             let reassemblyUs = firstSeen.map { Int64(max(0, (CFAbsoluteTimeGetCurrent() - $0) * 1_000_000)) } ?? 0
             FlightRecorder.shared.record(cat: "video", event: "video.reassembled", frameId: seq, fields: [
@@ -812,6 +835,9 @@ final class DCVideoReceiver {
         }
         stats.fed += 1
         lastDeliveredSeq = seq
+        #if DEBUG
+        if disablesDecoderForBenchmarks { return }
+        #endif
         guard let decoder = ensureDecoder(au) else { return }
         decoder.decode(au, isKey: isKey, seq: seq)
     }
