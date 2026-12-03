@@ -1,4 +1,6 @@
 use crate::audio::AudioPlayer;
+#[cfg(test)]
+use crate::decoder::ParameterSets;
 use crate::decoder::{Codec, Decoder, SendFrame};
 use crate::protocol::*;
 use anyhow::{Context, Result, anyhow};
@@ -1864,5 +1866,578 @@ mod tests {
         );
         // Stale after 2 seconds
         assert_eq!(tracker.current_ms(origin + Duration::from_secs(3)), None);
+    }
+
+    #[cfg(test)]
+    mod hot_path_benchmarks {
+        #![allow(dead_code)]
+
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        const UDP_VIDEO_CHUNK: usize = 1160;
+        const FRAME_COUNT: usize = 300;
+        const ONE_WAY_US: u64 = 10_000;
+        const REPAIR_TURNAROUND_US: u64 = 20_000;
+
+        struct CountingAllocator;
+
+        static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+        static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+        unsafe impl GlobalAlloc for CountingAllocator {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    ALLOC_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    ALLOC_BYTES.fetch_add(layout.size() as u64, AtomicOrdering::Relaxed);
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static BENCH_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+        #[derive(Default, Clone, Copy)]
+        struct AllocSnapshot {
+            count: u64,
+            bytes: u64,
+        }
+
+        impl AllocSnapshot {
+            fn now() -> Self {
+                Self {
+                    count: ALLOC_COUNT.load(AtomicOrdering::Relaxed),
+                    bytes: ALLOC_BYTES.load(AtomicOrdering::Relaxed),
+                }
+            }
+
+            fn delta(self, before: Self) -> Self {
+                Self {
+                    count: self.count - before.count,
+                    bytes: self.bytes - before.bytes,
+                }
+            }
+        }
+
+        struct BenchFrame {
+            seq: u32,
+            key: bool,
+            capture_us: u64,
+            packets: Vec<Vec<u8>>,
+            parity_packets: Vec<Vec<u8>>,
+            lost_initially: Vec<bool>,
+            parity_lost_initially: Vec<bool>,
+        }
+
+        #[derive(Clone)]
+        enum BenchEvent {
+            Poll,
+            Data {
+                frame: usize,
+                part: usize,
+                repair: bool,
+            },
+            Parity {
+                frame: usize,
+                part: usize,
+            },
+        }
+
+        #[derive(Default)]
+        struct BenchMetrics {
+            latencies_ms: Vec<f64>,
+            receive_cpu_ns: Vec<u64>,
+            receive_allocs: Vec<u64>,
+            receive_alloc_bytes: Vec<u64>,
+            completed: usize,
+            fec_recovered: usize,
+            repair_requests: usize,
+            keyframe_requests: usize,
+        }
+
+        fn percentile(sorted: &mut [f64], q: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            sorted.sort_by(f64::total_cmp);
+            let index = ((sorted.len() - 1) as f64 * q).round() as usize;
+            sorted[index]
+        }
+
+        fn stats(values: &[f64]) -> serde_json::Value {
+            let mut sorted = values.to_vec();
+            let mean = if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<f64>() / values.len() as f64
+            };
+            serde_json::json!({
+                "mean": mean,
+                "p50": percentile(&mut sorted, 0.50),
+                "p95": percentile(&mut sorted, 0.95),
+                "p99": percentile(&mut sorted, 0.99),
+            })
+        }
+
+        fn rng_next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *state >> 32
+        }
+
+        fn frame_size(profile: &str, frame: usize) -> usize {
+            let key = frame % 120 == 0;
+            match (profile, key) {
+                ("1080p60", true) => 92_000 + (frame * 7_919) % 22_000,
+                ("1080p60", false) => 23_000 + (frame * 7_919) % 11_000,
+                ("4k60", true) => 235_000 + (frame * 7_919) % 55_000,
+                ("4k60", false) => 57_000 + (frame * 7_919) % 25_000,
+                _ => unreachable!(),
+            }
+        }
+
+        fn gf256_multiply_table() -> &'static [u8; 256 * 256] {
+            static TABLE: std::sync::OnceLock<Box<[u8; 256 * 256]>> = std::sync::OnceLock::new();
+            TABLE.get_or_init(|| {
+                let mut exp = [0u8; 512];
+                let mut log = [0u8; 256];
+                let mut x = 1u16;
+                for i in 0..255 {
+                    exp[i] = x as u8;
+                    exp[i + 255] = x as u8;
+                    log[x as usize] = i as u8;
+                    x <<= 1;
+                    if x & 0x100 != 0 {
+                        x ^= 0x11d;
+                    }
+                }
+                let mut table = Box::new([0u8; 256 * 256]);
+                for a in 1..256 {
+                    for b in 1..256 {
+                        table[(a << 8) | b] = exp[log[a] as usize + log[b] as usize];
+                    }
+                }
+                table
+            })
+        }
+
+        fn gf256_mul(a: u8, b: u8) -> u8 {
+            gf256_multiply_table()[(usize::from(a) << 8) | usize::from(b)]
+        }
+
+        fn gf256_inv(a: u8) -> u8 {
+            let mut result = 1u8;
+            for _ in 0..254 {
+                result = gf256_mul(result, a);
+            }
+            result
+        }
+
+        fn cauchy_coef(parity_idx: usize, data_idx: usize, parity_count: usize) -> u8 {
+            gf256_inv((parity_idx as u8) ^ ((parity_count + data_idx) as u8))
+        }
+
+        fn encode_parity(chunks: &[Vec<u8>], parity_count: usize) -> Vec<Vec<u8>> {
+            let max_len = chunks.iter().map(Vec::len).max().unwrap_or(0);
+            (0..parity_count)
+                .map(|parity_idx| {
+                    let mut shard = vec![0u8; 2 + max_len];
+                    for (data_idx, chunk) in chunks.iter().enumerate() {
+                        let coef = cauchy_coef(parity_idx, data_idx, parity_count);
+                        let len = chunk.len() as u16;
+                        shard[0] ^= gf256_mul(coef, len.to_le_bytes()[0]);
+                        shard[1] ^= gf256_mul(coef, len.to_le_bytes()[1]);
+                        for (out, &byte) in shard[2..2 + chunk.len()].iter_mut().zip(chunk) {
+                            *out ^= gf256_mul(coef, byte);
+                        }
+                    }
+                    shard
+                })
+                .collect()
+        }
+
+        fn video_fragment_packet(
+            seq: u32,
+            key: bool,
+            part: u16,
+            parts: u16,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::with_capacity(9 + payload.len());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push((if key { 1 } else { 0 }) | 2);
+            out.extend_from_slice(&part.to_le_bytes());
+            out.extend_from_slice(&parts.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn fec_packet(
+            seq: u32,
+            key: bool,
+            part: u16,
+            parts: u16,
+            parity_count: u8,
+            shard: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::with_capacity(10 + shard.len());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push(0x10 | u8::from(key));
+            out.extend_from_slice(&part.to_le_bytes());
+            out.extend_from_slice(&parts.to_le_bytes());
+            out.push(parity_count);
+            out.extend_from_slice(shard);
+            out
+        }
+
+        fn loss_marks(count: usize, loss_rate: f64, seed: u64) -> Vec<bool> {
+            let mut out = vec![false; count];
+            let mut rng = seed;
+            let mut burst_left = 0usize;
+            for slot in &mut out {
+                if burst_left > 0 {
+                    *slot = true;
+                    burst_left -= 1;
+                    continue;
+                }
+                // Burst starts at half the target rate and average length two,
+                // producing clustered loss at approximately the requested rate.
+                if (rng_next(&mut rng) % 1_000_000) as f64 / 1_000_000.0 < loss_rate / 2.0 {
+                    *slot = true;
+                    burst_left = 1 + (rng_next(&mut rng) % 2) as usize;
+                }
+            }
+            out
+        }
+
+        fn parity_count_for(parts: usize, key: bool, loss_rate: f64) -> usize {
+            if parts < 2 || parts > 239 {
+                return 0;
+            }
+            if key {
+                return (parts * 15).div_ceil(100).clamp(2, 16);
+            }
+            let percent = (loss_rate * 250.0).ceil().clamp(10.0, 25.0) as usize;
+            (parts * percent).div_ceil(100).clamp(1, 12)
+        }
+
+        fn build_scenario(profile: &str, loss_rate: f64) -> Vec<BenchFrame> {
+            let bitrate = if profile == "1080p60" {
+                15_000_000.0
+            } else {
+                35_000_000.0
+            };
+            let wire_rate = bitrate * 1.5;
+            let mut frames = Vec::with_capacity(FRAME_COUNT);
+            for index in 0..FRAME_COUNT {
+                let key = index % 120 == 0;
+                let size = frame_size(profile, index);
+                let mut rng = (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                let payload: Vec<u8> = (0..size)
+                    .map(|i| {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        ((rng >> 32) as u8) ^ (i as u8)
+                    })
+                    .collect();
+                let chunks: Vec<&[u8]> = payload.chunks(UDP_VIDEO_CHUNK).collect();
+                let chunk_vecs: Vec<Vec<u8>> = chunks.iter().map(|chunk| chunk.to_vec()).collect();
+                let seq = index as u32 + 1;
+                let parts = chunk_vecs.len();
+                let packets = chunk_vecs
+                    .iter()
+                    .enumerate()
+                    .map(|(part, chunk)| {
+                        video_fragment_packet(seq, key, part as u16, parts as u16, chunk)
+                    })
+                    .collect::<Vec<_>>();
+                let parity_count = parity_count_for(parts, key, loss_rate);
+                let parity_shards = encode_parity(&chunk_vecs, parity_count);
+                let parity_packets = parity_shards
+                    .iter()
+                    .enumerate()
+                    .map(|(part, shard)| {
+                        fec_packet(
+                            seq,
+                            key,
+                            part as u16,
+                            parts as u16,
+                            parity_count as u8,
+                            shard,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let shard_count = packets.len() + parity_packets.len();
+                let losses = loss_marks(shard_count, loss_rate, 42 + index as u64);
+                let lost_initially = losses[..packets.len()].to_vec();
+                let parity_lost_initially = losses[packets.len()..].to_vec();
+                let capture_us = (index as u64 * 1_000_000) / 60;
+                let _serialization_us = (size as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                frames.push(BenchFrame {
+                    seq,
+                    key,
+                    capture_us,
+                    packets,
+                    parity_packets,
+                    lost_initially,
+                    parity_lost_initially,
+                });
+            }
+            frames
+        }
+
+        fn run_reassembly_scenario(profile: &str, loss_rate: f64) -> serde_json::Value {
+            let frames = build_scenario(profile, loss_rate);
+            let bitrate = if profile == "1080p60" {
+                15_000_000.0
+            } else {
+                35_000_000.0
+            };
+            let wire_rate = bitrate * 1.5;
+            let mut events: BTreeMap<(u64, u32), BenchEvent> = BTreeMap::new();
+            let mut event_id = 0u32;
+            let mut jitter_rng = 12345u64;
+            for (index, frame) in frames.iter().enumerate() {
+                let mut offset = 0u64;
+                for (part, packet) in frame.packets.iter().enumerate() {
+                    if !frame.lost_initially[part] {
+                        let jitter = (rng_next(&mut jitter_rng) % 2_000) as u64;
+                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
+                        events.insert(
+                            (at, event_id),
+                            BenchEvent::Data {
+                                frame: index,
+                                part,
+                                repair: false,
+                            },
+                        );
+                        event_id += 1;
+                    }
+                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                }
+                for (part, packet) in frame.parity_packets.iter().enumerate() {
+                    if !frame.parity_lost_initially[part] {
+                        let jitter = (rng_next(&mut jitter_rng) % 2_000) as u64;
+                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
+                        events.insert((at, event_id), BenchEvent::Parity { frame: index, part });
+                        event_id += 1;
+                    }
+                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                }
+            }
+            let end_us = frames.last().map_or(0, |frame| frame.capture_us) + 2_000_000;
+            for at in (0..end_us).step_by(5_000) {
+                events.insert((at, event_id), BenchEvent::Poll);
+                event_id += 1;
+            }
+
+            let base = Instant::now();
+            let mut rx = VideoReassembler::new(true);
+            let mut metrics = BenchMetrics::default();
+            let mut completed_at: Vec<Option<u64>> = vec![None; frames.len()];
+            let mut repair_rng = 77u64;
+            while let Some(((at, _), event)) = events.pop_first() {
+                let now = base + Duration::from_micros(at);
+                let actions = match event {
+                    BenchEvent::Poll => {
+                        let started = Instant::now();
+                        let before = AllocSnapshot::now();
+                        let actions = rx.poll(now);
+                        metrics
+                            .receive_cpu_ns
+                            .push(started.elapsed().as_nanos() as u64);
+                        let delta = AllocSnapshot::now().delta(before);
+                        metrics.receive_allocs.push(delta.count);
+                        metrics.receive_alloc_bytes.push(delta.bytes);
+                        actions
+                    }
+                    BenchEvent::Data {
+                        frame,
+                        part,
+                        repair,
+                    } => {
+                        if repair
+                            && (rng_next(&mut repair_rng) % 1_000_000) as f64 / 1_000_000.0
+                                < loss_rate
+                        {
+                            continue;
+                        }
+                        let packet = &frames[frame].packets[part];
+                        let started = Instant::now();
+                        let before = AllocSnapshot::now();
+                        let actions = rx.receive(packet, now);
+                        metrics
+                            .receive_cpu_ns
+                            .push(started.elapsed().as_nanos() as u64);
+                        let delta = AllocSnapshot::now().delta(before);
+                        metrics.receive_allocs.push(delta.count);
+                        metrics.receive_alloc_bytes.push(delta.bytes);
+                        actions
+                    }
+                    BenchEvent::Parity { .. } => {
+                        // Baseline desktop builds do not negotiate or consume VideoFec.
+                        // The event remains in the model because its serialization time
+                        // affects packet arrival order and bandwidth use.
+                        Vec::new()
+                    }
+                };
+                for action in actions {
+                    match action {
+                        VideoAction::Decode { seq, .. } => {
+                            let index = (seq - 1) as usize;
+                            if index < frames.len() && completed_at[index].is_none() {
+                                completed_at[index] = Some(at);
+                                metrics.completed += 1;
+                            }
+                        }
+                        VideoAction::RequestKeyframe => metrics.keyframe_requests += 1,
+                        VideoAction::RequestRepair { seq, missing_parts } => {
+                            metrics.repair_requests += 1;
+                            let index = (seq - 1) as usize;
+                            if index >= frames.len() {
+                                continue;
+                            }
+                            let parts: Vec<usize> = if missing_parts.is_empty() {
+                                (0..frames[index].packets.len()).collect()
+                            } else {
+                                missing_parts
+                                    .iter()
+                                    .map(|part| usize::from(*part))
+                                    .collect()
+                            };
+                            for part in parts {
+                                if part < frames[index].packets.len() {
+                                    events.insert(
+                                        (at + REPAIR_TURNAROUND_US, event_id),
+                                        BenchEvent::Data {
+                                            frame: index,
+                                            part,
+                                            repair: true,
+                                        },
+                                    );
+                                    event_id += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            metrics.latencies_ms = frames
+                .iter()
+                .zip(&completed_at)
+                .filter_map(|(frame, complete)| {
+                    complete.map(|done| (done - frame.capture_us) as f64 / 1000.0)
+                })
+                .collect();
+            let alloc_frames = metrics.completed.max(1) as f64;
+            let total_allocs: u64 = metrics.receive_allocs.iter().sum();
+            let total_alloc_bytes: u64 = metrics.receive_alloc_bytes.iter().sum();
+            let total_cpu_ns: u64 = metrics.receive_cpu_ns.iter().sum();
+            let cpu_ms: Vec<f64> = metrics
+                .receive_cpu_ns
+                .iter()
+                .map(|v| *v as f64 / 1e6)
+                .collect();
+            serde_json::json!({
+                "profile": profile,
+                "loss_rate": loss_rate,
+                "frames": FRAME_COUNT,
+                "completed_frames": metrics.completed,
+                "completion_percent": metrics.completed as f64 * 100.0 / FRAME_COUNT as f64,
+                "latency_ms": stats(&metrics.latencies_ms),
+                "receive_cpu_ms_per_call": stats(&cpu_ms),
+                "receive_cpu_ms_total": total_cpu_ns as f64 / 1e6,
+                "allocations_per_completed_frame": total_allocs as f64 / alloc_frames,
+                "allocated_bytes_per_completed_frame": total_alloc_bytes as f64 / alloc_frames,
+                "repair_requests": metrics.repair_requests,
+                "keyframe_requests": metrics.keyframe_requests,
+            })
+        }
+
+        fn annexb_test_frame(size: usize, seed: usize) -> Vec<u8> {
+            let slices = 4;
+            let mut out = Vec::with_capacity(size + slices * 8);
+            let payload_len = size / slices;
+            for slice in 0..slices {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.push(if slice == 0 { 5 } else { 1 });
+                for i in 1..payload_len {
+                    out.push((i.wrapping_mul(37) ^ seed.wrapping_mul(113) ^ slice) as u8);
+                }
+            }
+            out
+        }
+
+        fn run_conversion_benchmark(profile: &str) -> serde_json::Value {
+            let sizes = [
+                frame_size(profile, 1),
+                frame_size(profile, 2),
+                frame_size(profile, 3),
+            ];
+            let frames: Vec<Vec<u8>> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| annexb_test_frame(*size, i + 1))
+                .collect();
+            let mut scratch = Vec::new();
+            let mut parameters = ParameterSets::default();
+            // Warm the reusable output allocation outside the measured region.
+            for frame in &frames {
+                crate::decoder::avcc_into(frame, Codec::H264, &mut parameters, &mut scratch);
+            }
+            let mut cpu_ns = Vec::new();
+            let mut alloc_counts = Vec::new();
+            let mut alloc_bytes = Vec::new();
+            for iteration in 0..FRAME_COUNT {
+                let frame = &frames[iteration % frames.len()];
+                let before = AllocSnapshot::now();
+                let started = Instant::now();
+                crate::decoder::avcc_into(frame, Codec::H264, &mut parameters, &mut scratch);
+                cpu_ns.push(started.elapsed().as_nanos() as u64);
+                let delta = AllocSnapshot::now().delta(before);
+                alloc_counts.push(delta.count);
+                alloc_bytes.push(delta.bytes);
+            }
+            let cpu_ms: Vec<f64> = cpu_ns.iter().map(|v| *v as f64 / 1e6).collect();
+            serde_json::json!({
+                "profile": profile,
+                "conversion_cpu_ms_per_frame": stats(&cpu_ms),
+                "allocations_per_frame": alloc_counts.iter().sum::<u64>() as f64 / FRAME_COUNT as f64,
+                "allocated_bytes_per_frame": alloc_bytes.iter().sum::<u64>() as f64 / FRAME_COUNT as f64,
+            })
+        }
+
+        #[test]
+        #[ignore = "opt-in benchmark: cargo test hot_path_benchmark -- --ignored --nocapture --test-threads=1"]
+        fn hot_path_benchmark_suite() {
+            let mut scenarios = Vec::new();
+            for profile in ["1080p60", "4k60"] {
+                for loss in [0.02, 0.05, 0.08] {
+                    scenarios.push(run_reassembly_scenario(profile, loss));
+                }
+                scenarios.push(run_conversion_benchmark(profile));
+            }
+            let json = serde_json::json!({
+                "benchmark": "desktop-video-hot-path",
+                "model": "high-motion bursty keyframes and deltas, 20ms repair turnaround, 10ms one-way, <=2ms jitter",
+                "scenarios": scenarios,
+            });
+            let text = serde_json::to_string_pretty(&json).unwrap();
+            println!("{text}");
+            std::fs::create_dir_all("target").unwrap();
+            std::fs::write(
+                "target/desktop-video-hot-path-benchmark.json",
+                format!("{text}\n"),
+            )
+            .unwrap();
+        }
     }
 }

@@ -223,7 +223,7 @@ extern "C" fn decoded(
 /// across access units so partial parameter updates never clobber existing sets and
 /// identical parameter sets on periodic keyframes do not trigger decoder recreation.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-struct ParameterSets {
+pub(crate) struct ParameterSets {
     vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
@@ -577,7 +577,12 @@ fn is_parameter_nal(codec: Codec, first: u8) -> bool {
 /// Converts an Annex-B access unit into length-prefixed AVCC/HVCC bytes in `out`
 /// (reusing its allocation) and updates `parameters`. Returns `true` if any active
 /// parameter set changed.
-fn avcc_into(au: &[u8], codec: Codec, parameters: &mut ParameterSets, out: &mut Vec<u8>) -> bool {
+pub(crate) fn avcc_into(
+    au: &[u8],
+    codec: Codec,
+    parameters: &mut ParameterSets,
+    out: &mut Vec<u8>,
+) -> bool {
     out.clear();
     let nals = annexb_nals(au);
     if nals.is_empty() {
