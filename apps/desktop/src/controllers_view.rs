@@ -95,6 +95,8 @@ pub struct ControllersUi {
     pub preview_rainbow: bool,
     pub preview_pulse_until: Option<Instant>,
     pub preview_trigger_until: Option<Instant>,
+    pub preview_rumble_restore: Option<(u8, u8)>,
+    pub preview_trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
     pub preview_colorway_idx: usize,
     pub trigger_target: TriggerTarget,
     pub active_tab: InspectorTab,
@@ -128,6 +130,8 @@ impl Default for ControllersUi {
             preview_rainbow: false,
             preview_pulse_until: None,
             preview_trigger_until: None,
+            preview_rumble_restore: None,
+            preview_trigger_restore: None,
             preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
             active_tab: InspectorTab::Overview,
@@ -164,6 +168,8 @@ impl ControllersUi {
         self.preview = false;
         self.preview_pulse_until = None;
         self.preview_trigger_until = None;
+        self.preview_rumble_restore = None;
+        self.preview_trigger_restore = None;
         self.dragging_3d = false;
         self.last_drag_pos = None;
         self.prev_3d_frame = None;
@@ -173,6 +179,8 @@ impl ControllersUi {
     pub fn stop_actuators(&mut self) {
         self.preview_pulse_until = None;
         self.preview_trigger_until = None;
+        self.preview_rumble_restore = None;
+        self.preview_trigger_restore = None;
         self.preview_output.rumble_left = 0;
         self.preview_output.rumble_right = 0;
         self.preview_output.left_trigger = TriggerEffect::Off;
@@ -188,13 +196,18 @@ impl ControllersUi {
         let now = Instant::now();
         if self.preview_pulse_until.is_some_and(|until| now >= until) {
             self.preview_pulse_until = None;
-            self.preview_output.rumble_left = 0;
-            self.preview_output.rumble_right = 0;
+            let (left, right) = self.preview_rumble_restore.take().unwrap_or((0, 0));
+            self.preview_output.rumble_left = left;
+            self.preview_output.rumble_right = right;
         }
         if self.preview_trigger_until.is_some_and(|until| now >= until) {
             self.preview_trigger_until = None;
-            self.preview_output.left_trigger = TriggerEffect::Off;
-            self.preview_output.right_trigger = TriggerEffect::Off;
+            let (left, right) = self
+                .preview_trigger_restore
+                .take()
+                .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
+            self.preview_output.left_trigger = left;
+            self.preview_output.right_trigger = right;
         }
     }
 
@@ -287,6 +300,8 @@ impl ControllersUi {
         if id.starts_with("preview:") {
             self.preview_pulse_until = None;
             self.preview_trigger_until = None;
+            self.preview_rumble_restore = None;
+            self.preview_trigger_restore = None;
             self.preview_output = output;
             return;
         }
@@ -300,6 +315,10 @@ impl ControllersUi {
 
     pub fn pulse_rumble(&mut self, id: &str, left: u8, right: u8, duration_ms: u64) {
         if id.starts_with("preview:") {
+            self.preview_rumble_restore.get_or_insert((
+                self.preview_output.rumble_left,
+                self.preview_output.rumble_right,
+            ));
             self.preview_output.rumble_left = left;
             self.preview_output.rumble_right = right;
             self.preview_pulse_until = Some(Instant::now() + Duration::from_millis(duration_ms));
@@ -327,6 +346,10 @@ impl ControllersUi {
             TriggerTarget::Right => (TriggerEffect::Off, effect),
         };
         if id.starts_with("preview:") {
+            self.preview_trigger_restore.get_or_insert((
+                self.preview_output.left_trigger,
+                self.preview_output.right_trigger,
+            ));
             self.preview_output.left_trigger = left;
             self.preview_output.right_trigger = right;
             self.preview_trigger_until = Some(Instant::now() + Duration::from_millis(duration_ms));
@@ -359,6 +382,8 @@ impl ControllersUi {
         if id.starts_with("preview:") {
             self.preview_pulse_until = None;
             self.preview_trigger_until = None;
+            self.preview_rumble_restore = None;
+            self.preview_trigger_restore = None;
             self.preview_output = DualSenseOutput::default();
             self.preview_rainbow = false;
             return;
@@ -1463,7 +1488,7 @@ fn render_inspector(
         InspectorTab::Overview => {
             render_overview_tab(ctrl, deadzone_percent, left_center, right_center)
         }
-        InspectorTab::Triggers => render_triggers_tab(cx, ctrl, target),
+        InspectorTab::Triggers => render_triggers_tab(cx, ctrl, target, compact),
         InspectorTab::Lightbar => render_lightbar_tab(cx, ctrl),
         InspectorTab::Calibration => render_calibration_tab(
             cx,
@@ -1835,6 +1860,7 @@ fn render_triggers_tab(
     cx: &Context<AppView>,
     ctrl: &ControllerState,
     target: TriggerTarget,
+    compact: bool,
 ) -> gpui::Div {
     let hid = ctrl.has_hid_output;
     let is_ds = ctrl.has_adaptive_triggers;
@@ -1954,8 +1980,8 @@ fn render_triggers_tab(
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .when(!compact, |d| d.items_center().justify_between())
+                        .when(compact, |d| d.flex_col().items_start())
                         .gap_2()
                         .child(section_header(
                             "Adaptive triggers",
@@ -3387,6 +3413,44 @@ mod tests {
         let stick_changed = visual_fingerprint(&c, -0.2, 0.3, false);
         assert_ne!(stick_changed, visual_fingerprint(&c, -0.1, 0.3, false));
         assert_eq!(stick_changed, visual_fingerprint(&c, -0.2, 0.3, false));
+    }
+
+    #[test]
+    fn preview_pulses_restore_prior_actuator_state() {
+        let mut ui = ControllersUi::default();
+        let held_left = TriggerEffect::Feedback {
+            position: 0,
+            strength: 8,
+        };
+        let held_right = TriggerEffect::Weapon {
+            start: 2,
+            end: 6,
+            strength: 7,
+        };
+        ui.preview_output.left_trigger = held_left;
+        ui.preview_output.right_trigger = held_right;
+        ui.preview_output.rumble_left = 33;
+        ui.preview_output.rumble_right = 44;
+
+        ui.pulse_triggers("preview:test", TriggerTarget::Left, 1);
+        assert!(matches!(
+            ui.preview_output.left_trigger,
+            TriggerEffect::Vibration { .. }
+        ));
+        assert_eq!(ui.preview_output.right_trigger, TriggerEffect::Off);
+        std::thread::sleep(Duration::from_millis(4));
+        ui.expire_preview_effects();
+        assert_eq!(ui.preview_output.left_trigger, held_left);
+        assert_eq!(ui.preview_output.right_trigger, held_right);
+
+        ui.pulse_rumble("preview:test", 220, 110, 1);
+        ui.pulse_rumble("preview:test", 255, 255, 1);
+        assert_eq!(ui.preview_output.rumble_left, 255);
+        assert_eq!(ui.preview_output.rumble_right, 255);
+        std::thread::sleep(Duration::from_millis(4));
+        ui.expire_preview_effects();
+        assert_eq!(ui.preview_output.rumble_left, 33);
+        assert_eq!(ui.preview_output.rumble_right, 44);
     }
 
     #[test]
