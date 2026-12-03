@@ -13,7 +13,11 @@ use tokio::sync::watch;
 
 #[cfg(feature = "udp")]
 use crate::codec::VideoCodec;
-use crate::gamepad_wire::{FeedbackMessage, encode_feedback, transient_feedback_lane};
+#[cfg(any(feature = "media", test))]
+use crate::gamepad_wire::encode_feedback;
+use crate::gamepad_wire::{
+    FeedbackMessage, GAMEPAD_FEEDBACK_MAX_PAYLOAD, encode_feedback_into, transient_feedback_lane,
+};
 
 /// Wire protocol version encoded in the top 2 bits of byte 0.
 pub const UDP_PROTO_VERSION: u8 = 1;
@@ -281,6 +285,26 @@ fn encode_audio_pooled_packet<'a>(
     bytes.extend_from_slice(&timestamp.to_le_bytes());
     bytes.extend_from_slice(opus);
     packet
+}
+
+fn encode_feedback_pooled_packet<'a>(
+    pool: &'a Mutex<Vec<Vec<u8>>>,
+    token: u64,
+    sequence: u32,
+    feedback: &FeedbackMessage,
+) -> Result<PooledUdpPacket<'a>, &'static str> {
+    let mut packet = checkout_pooled_packet(pool);
+    let bytes = packet.bytes.as_mut().unwrap();
+    begin_packet(
+        PacketKind::GamepadFeedback,
+        0,
+        token,
+        UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + 4 + GAMEPAD_FEEDBACK_MAX_PAYLOAD,
+        bytes,
+    );
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    encode_feedback_into(feedback, bytes)?;
+    Ok(packet)
 }
 
 impl Drop for PooledUdpPacket<'_> {
@@ -867,19 +891,19 @@ impl VideoFecAccumulator {
     ) -> Option<VideoFecParityBatch> {
         let parts_usize = usize::from(parts);
         let part_usize = usize::from(part);
-        if parity_count == 0
-            || !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts_usize)
+        if !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts_usize)
             || part_usize >= parts_usize
             || chunk.len() > UDP_VIDEO_CHUNK
         {
             return None;
         }
-        if self.parts != parts_usize
-            || self.seq != seq
-            || self.parity_count != parity_count
-            || self.parity_storage.len() != VIDEO_FEC_PACKET_STRIDE * parity_count
-        {
+        // Link feedback can change the policy between fragments. Keep this
+        // frame's coefficients and contributions until the next sequence.
+        if self.parts != parts_usize || self.seq != seq {
             self.begin_frame(seq, is_keyframe, parts_usize, parity_count);
+        }
+        if self.parity_count == 0 {
+            return None;
         }
         let word = part_usize / 64;
         let bit = 1_u64 << (part_usize % 64);
@@ -1214,18 +1238,14 @@ impl UdpVideoSink {
                     .lock()
                     .unwrap()
                     .parity_count(usize::from(parts), frag_key, now);
-            let parity_packets = if parity_count > 0 {
-                self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
-                    seq,
-                    frag_key,
-                    part,
-                    parts,
-                    chunk,
-                    parity_count,
-                )
-            } else {
-                None
-            };
+            let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
+                seq,
+                frag_key,
+                part,
+                parts,
+                chunk,
+                parity_count,
+            );
             if let Some(batch) = parity_packets {
                 let mut send_result = Ok(());
                 for payload in batch.iter() {
@@ -1405,25 +1425,14 @@ impl UdpVideoSink {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
-        let encoded_feedback = encode_feedback(feedback).map_err(std::io::Error::other)?;
         let sequence = {
             let mut sequences = self.gamepad_feedback_sequences.lock().unwrap();
             sequences[lane] = sequences[lane].wrapping_add(1);
             sequences[lane]
         };
-        let mut datagram = checkout_pooled_packet(&self.packet_pool);
-        {
-            let bytes = datagram.bytes.as_mut().unwrap();
-            begin_packet(
-                PacketKind::GamepadFeedback,
-                0,
-                self.token,
-                UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN + encoded_feedback.len(),
-                bytes,
-            );
-            bytes.extend_from_slice(&sequence.to_le_bytes());
-            bytes.extend_from_slice(&encoded_feedback);
-        }
+        let datagram =
+            encode_feedback_pooled_packet(&self.packet_pool, self.token, sequence, feedback)
+                .map_err(std::io::Error::other)?;
         if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
@@ -3217,6 +3226,72 @@ mod tests {
         )
         .expect("GF(2^8) Cauchy RS should recover any 4 dropped shards");
         assert_eq!(recovered, chunks);
+    }
+
+    #[test]
+    fn video_fec_keeps_initial_parity_count_when_feedback_changes_mid_frame() {
+        let chunks: Vec<Vec<u8>> = (0..60_usize)
+            .map(|part| {
+                let len = if part == 59 { 317 } else { UDP_VIDEO_CHUNK };
+                (0..len).map(|i| (part * 37 + i * 13) as u8).collect()
+            })
+            .collect();
+        let mut acc = VideoFecAccumulator::default();
+        for updated_count in [9, 0] {
+            let mut parity = None;
+            for (part, chunk) in chunks.iter().enumerate() {
+                let count = if part <= 29 { 6 } else { updated_count };
+                let batch = acc.push_and_maybe_encode(42, false, part as u16, 60, chunk, count);
+                if part < 59 {
+                    assert!(batch.is_none());
+                } else {
+                    parity = batch;
+                }
+            }
+            let parity = parity.expect("feedback changes must not discard earlier fragments");
+            assert_eq!(parity.len(), 6);
+            let expected = encode_test_parity(42, false, &chunks, 6);
+            assert!(parity.iter().eq(expected.iter().map(Vec::as_slice)));
+            let dropped = [0, 7, 28, 29, 30, 59];
+            let received_data: Vec<_> = chunks
+                .iter()
+                .enumerate()
+                .map(|(part, chunk)| (!dropped.contains(&part)).then(|| chunk.clone()))
+                .collect();
+            let received_parity: Vec<_> = parity
+                .iter()
+                .enumerate()
+                .map(|(part, packet)| (part, packet[VIDEO_FEC_HEADER_LEN..].to_vec()))
+                .collect();
+            assert_eq!(
+                fec_recover_chunks(60, 6, &received_data, &received_parity).unwrap(),
+                chunks
+            );
+            acc.recycle_parity_storage(parity.into_storage());
+
+            // The next sequence adopts the updated policy, including disabling FEC.
+            let mut next = None;
+            for (part, chunk) in chunks.iter().enumerate() {
+                next = acc.push_and_maybe_encode(43, false, part as u16, 60, chunk, updated_count);
+            }
+            assert_eq!(
+                next.as_ref().map_or(0, VideoFecParityBatch::len),
+                updated_count
+            );
+        }
+        // Enabling FEC mid-frame also waits until the next sequence.
+        for (part, chunk) in chunks.iter().enumerate() {
+            let count = if part <= 29 { 0 } else { 9 };
+            assert!(
+                acc.push_and_maybe_encode(44, false, part as u16, 60, chunk, count)
+                    .is_none()
+            );
+        }
+        let mut next = None;
+        for (part, chunk) in chunks.iter().enumerate() {
+            next = acc.push_and_maybe_encode(45, false, part as u16, 60, chunk, 9);
+        }
+        assert_eq!(next.unwrap().len(), 9);
     }
 
     fn encode_test_parity(
