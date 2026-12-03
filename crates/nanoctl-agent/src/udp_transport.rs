@@ -216,14 +216,6 @@ pub fn decode_packet(bytes: &[u8]) -> Option<(PacketHeader, &[u8])> {
     ))
 }
 
-pub fn encode_audio_payload(seq: u32, timestamp: u32, opus: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + opus.len());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&timestamp.to_le_bytes());
-    out.extend_from_slice(opus);
-    out
-}
-
 fn begin_packet(kind: PacketKind, flags: u8, token: u64, payload_len: usize, out: &mut Vec<u8>) {
     out.clear();
     out.reserve(UDP_HEADER_LEN + payload_len);
@@ -378,6 +370,7 @@ impl RepairBatch {
         self.entries.clear();
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -570,13 +563,6 @@ impl VideoRepairCache {
     fn release_chunk(&mut self, chunk: RepairChunk) {
         let slab = &mut self.slabs[usize::from(chunk.slab)];
         slab.live_bytes = slab.live_bytes.saturating_sub(chunk.len as usize);
-    }
-
-    fn slab_bytes(&self, chunk: RepairChunk) -> &[u8] {
-        let slab = &self.slabs[usize::from(chunk.slab)];
-        let offset = chunk.offset as usize;
-        let len = chunk.len as usize;
-        &slab.storage[offset..offset + len]
     }
 
     fn recycle_frame(&mut self, mut frame: RepairFrame) {
@@ -968,6 +954,7 @@ impl VideoFecParityBatch {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.count
     }
