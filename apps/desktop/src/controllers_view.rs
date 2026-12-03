@@ -2,8 +2,8 @@
 
 use crate::AppView;
 use crate::controller_hub::{
-    ControllerCommand, ControllerHub, ControllerKind, ControllerState, preview_dualsense_state,
-    preview_dualshock4_state,
+    ControllerCommand, ControllerHub, ControllerKind, ControllerState, OutputPulses,
+    preview_dualsense_state, preview_dualshock4_state,
 };
 use crate::dualsense::{
     DS4_PREVIEW_COLORWAYS, DualSenseOutput, LightbarBrightness, MuteLedMode, PREVIEW_COLORWAYS,
@@ -93,10 +93,7 @@ pub struct ControllersUi {
     pub preview_started: Instant,
     pub preview_output: DualSenseOutput,
     pub preview_rainbow: bool,
-    pub preview_pulse_until: Option<Instant>,
-    pub preview_trigger_until: Option<Instant>,
-    pub preview_rumble_restore: Option<(u8, u8)>,
-    pub preview_trigger_restore: Option<(TriggerEffect, TriggerEffect)>,
+    pub preview_pulses: OutputPulses,
     pub preview_colorway_idx: usize,
     pub trigger_target: TriggerTarget,
     pub active_tab: InspectorTab,
@@ -128,10 +125,7 @@ impl Default for ControllersUi {
             preview_started: Instant::now(),
             preview_output: DualSenseOutput::default(),
             preview_rainbow: false,
-            preview_pulse_until: None,
-            preview_trigger_until: None,
-            preview_rumble_restore: None,
-            preview_trigger_restore: None,
+            preview_pulses: OutputPulses::default(),
             preview_colorway_idx: 0,
             trigger_target: TriggerTarget::Both,
             active_tab: InspectorTab::Overview,
@@ -161,26 +155,26 @@ impl ControllersUi {
         self.preview_started = Instant::now();
     }
 
-    pub fn close(&mut self) {
+    pub fn close(&mut self, cx: &mut gpui::App, window: Option<&mut Window>) {
+        self.shutdown();
+        if let Some(frame) = self.prev_3d_frame.take() {
+            cx.drop_image(frame, window);
+        }
+        self.frame_3d_key = None;
+    }
+
+    pub fn shutdown(&mut self) {
         if let Some(mut hub) = self.hub.take() {
             hub.shutdown();
         }
         self.preview = false;
-        self.preview_pulse_until = None;
-        self.preview_trigger_until = None;
-        self.preview_rumble_restore = None;
-        self.preview_trigger_restore = None;
+        self.preview_pulses = OutputPulses::default();
         self.dragging_3d = false;
         self.last_drag_pos = None;
-        self.prev_3d_frame = None;
-        self.frame_3d_key = None;
     }
 
     pub fn stop_actuators(&mut self) {
-        self.preview_pulse_until = None;
-        self.preview_trigger_until = None;
-        self.preview_rumble_restore = None;
-        self.preview_trigger_restore = None;
+        self.preview_pulses = OutputPulses::default();
         self.preview_output.rumble_left = 0;
         self.preview_output.rumble_right = 0;
         self.preview_output.left_trigger = TriggerEffect::Off;
@@ -193,22 +187,8 @@ impl ControllersUi {
     }
 
     fn expire_preview_effects(&mut self) {
-        let now = Instant::now();
-        if self.preview_pulse_until.is_some_and(|until| now >= until) {
-            self.preview_pulse_until = None;
-            let (left, right) = self.preview_rumble_restore.take().unwrap_or((0, 0));
-            self.preview_output.rumble_left = left;
-            self.preview_output.rumble_right = right;
-        }
-        if self.preview_trigger_until.is_some_and(|until| now >= until) {
-            self.preview_trigger_until = None;
-            let (left, right) = self
-                .preview_trigger_restore
-                .take()
-                .unwrap_or((TriggerEffect::Off, TriggerEffect::Off));
-            self.preview_output.left_trigger = left;
-            self.preview_output.right_trigger = right;
-        }
+        self.preview_pulses
+            .expire(&mut self.preview_output, Instant::now());
     }
 
     pub fn active_controller(&mut self) -> (Vec<ControllerState>, Option<ControllerState>) {
@@ -298,11 +278,8 @@ impl ControllersUi {
 
     pub fn apply_output(&mut self, id: &str, output: DualSenseOutput) {
         if id.starts_with("preview:") {
-            self.preview_pulse_until = None;
-            self.preview_trigger_until = None;
-            self.preview_rumble_restore = None;
-            self.preview_trigger_restore = None;
-            self.preview_output = output;
+            self.preview_pulses
+                .set_output(&mut self.preview_output, output);
             return;
         }
         if let Some(hub) = &self.hub {
@@ -315,13 +292,12 @@ impl ControllersUi {
 
     pub fn pulse_rumble(&mut self, id: &str, left: u8, right: u8, duration_ms: u64) {
         if id.starts_with("preview:") {
-            self.preview_rumble_restore.get_or_insert((
-                self.preview_output.rumble_left,
-                self.preview_output.rumble_right,
-            ));
-            self.preview_output.rumble_left = left;
-            self.preview_output.rumble_right = right;
-            self.preview_pulse_until = Some(Instant::now() + Duration::from_millis(duration_ms));
+            self.preview_pulses.pulse_rumble(
+                &mut self.preview_output,
+                left,
+                right,
+                Instant::now() + Duration::from_millis(duration_ms.max(50)),
+            );
             return;
         }
         if let Some(hub) = &self.hub {
@@ -346,13 +322,12 @@ impl ControllersUi {
             TriggerTarget::Right => (TriggerEffect::Off, effect),
         };
         if id.starts_with("preview:") {
-            self.preview_trigger_restore.get_or_insert((
-                self.preview_output.left_trigger,
-                self.preview_output.right_trigger,
-            ));
-            self.preview_output.left_trigger = left;
-            self.preview_output.right_trigger = right;
-            self.preview_trigger_until = Some(Instant::now() + Duration::from_millis(duration_ms));
+            self.preview_pulses.pulse_triggers(
+                &mut self.preview_output,
+                left,
+                right,
+                Instant::now() + Duration::from_millis(duration_ms.max(50)),
+            );
             return;
         }
         if let Some(hub) = &self.hub {
@@ -380,10 +355,7 @@ impl ControllersUi {
 
     pub fn reset_outputs(&mut self, id: &str) {
         if id.starts_with("preview:") {
-            self.preview_pulse_until = None;
-            self.preview_trigger_until = None;
-            self.preview_rumble_restore = None;
-            self.preview_trigger_restore = None;
+            self.preview_pulses = OutputPulses::default();
             self.preview_output = DualSenseOutput::default();
             self.preview_rainbow = false;
             return;
@@ -461,6 +433,8 @@ fn calibrated_stick(raw: [f32; 2], center: [f32; 2], deadzone_percent: u8) -> [f
 
 fn transformed_controller(ctrl: &ControllerState, ui: &ControllersUi) -> ControllerState {
     let mut out = ctrl.clone();
+    out.left_stick = calibrated_stick(ctrl.left_stick, ui.left_center, ui.deadzone_percent);
+    out.right_stick = calibrated_stick(ctrl.right_stick, ui.right_center, ui.deadzone_percent);
     if ui.swap_sticks {
         std::mem::swap(&mut out.left_stick, &mut out.right_stick);
     }
@@ -468,8 +442,6 @@ fn transformed_controller(ctrl: &ControllerState, ui: &ControllersUi) -> Control
         out.left_stick[1] = -out.left_stick[1];
         out.right_stick[1] = -out.right_stick[1];
     }
-    out.left_stick = calibrated_stick(out.left_stick, ui.left_center, ui.deadzone_percent);
-    out.right_stick = calibrated_stick(out.right_stick, ui.right_center, ui.deadzone_percent);
     out
 }
 
@@ -565,8 +537,10 @@ fn render_cached_3d(
     phase_secs: f32,
 ) -> Option<Arc<RenderImage>> {
     let key = visual_fingerprint(ctrl, ui.orbit_yaw, ui.orbit_pitch, ui.use_imu);
-    let rumble_active = ctrl.output.rumble_left > 0 || ctrl.output.rumble_right > 0;
-    if !rumble_active
+    let animated = ctrl.output.rumble_left > 0
+        || ctrl.output.rumble_right > 0
+        || ctrl.output.mute_led == MuteLedMode::Pulse;
+    if !animated
         && ui.frame_3d_key == Some(key)
         && let Some(frame) = &ui.prev_3d_frame
     {
@@ -732,9 +706,9 @@ pub fn render_controllers_view(
                 .child(if compact { "‹" } else { "‹ Back" })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.show_controllers = false;
-                        this.controllers.close();
+                        this.controllers.close(cx, Some(window));
                         this.editing = true;
                         cx.notify();
                     }),
@@ -3266,6 +3240,25 @@ mod tests {
     }
 
     #[test]
+    fn neutral_calibration_precedes_stick_swap_and_inversion() {
+        let mut c = sample_controller("hid:test");
+        c.left_stick = [0.0, 0.1];
+        c.right_stick = [-0.05, -0.2];
+        for swap_sticks in [false, true] {
+            let ui = ControllersUi {
+                invert_stick_y: true,
+                swap_sticks,
+                left_center: c.left_stick,
+                right_center: c.right_stick,
+                ..Default::default()
+            };
+            let mapped = transformed_controller(&c, &ui);
+            assert_eq!(mapped.left_stick, [0.0, 0.0]);
+            assert_eq!(mapped.right_stick, [0.0, 0.0]);
+        }
+    }
+
+    #[test]
     fn format_controller_meta_includes_transport_battery_and_poll_hz() {
         let mut c = sample_controller("hid:test");
         c.transport = Some(Transport::Usb);
@@ -3438,8 +3431,10 @@ mod tests {
             TriggerEffect::Vibration { .. }
         ));
         assert_eq!(ui.preview_output.right_trigger, TriggerEffect::Off);
-        std::thread::sleep(Duration::from_millis(4));
-        ui.expire_preview_effects();
+        ui.preview_pulses.expire(
+            &mut ui.preview_output,
+            Instant::now() + Duration::from_secs(1),
+        );
         assert_eq!(ui.preview_output.left_trigger, held_left);
         assert_eq!(ui.preview_output.right_trigger, held_right);
 
@@ -3447,8 +3442,10 @@ mod tests {
         ui.pulse_rumble("preview:test", 255, 255, 1);
         assert_eq!(ui.preview_output.rumble_left, 255);
         assert_eq!(ui.preview_output.rumble_right, 255);
-        std::thread::sleep(Duration::from_millis(4));
-        ui.expire_preview_effects();
+        ui.preview_pulses.expire(
+            &mut ui.preview_output,
+            Instant::now() + Duration::from_secs(1),
+        );
         assert_eq!(ui.preview_output.rumble_left, 33);
         assert_eq!(ui.preview_output.rumble_right, 44);
     }

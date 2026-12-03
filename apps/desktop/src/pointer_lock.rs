@@ -97,6 +97,7 @@ impl DeltaAccumulator {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub fn split_i16_deltas(mut dx: i32, mut dy: i32) -> Vec<(i16, i16)> {
     let mut out = Vec::new();
     while dx != 0 || dy != 0 {

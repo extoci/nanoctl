@@ -25,6 +25,7 @@ pub const TEXT_TERTIARY: u32 = 0x858fa0;
 pub const TEXT_INVERSE: u32 = 0xffffff;
 pub const ACCENT: u32 = 0x2a68d8;
 pub const ACCENT_HOVER: u32 = 0x2f6fdd;
+#[expect(dead_code, reason = "Keep the full interaction color scale.")]
 pub const ACCENT_PRESSED: u32 = 0x245fc8;
 pub const ACCENT_TEXT: u32 = 0x8fb5ff;
 pub const ACCENT_SOFT: u32 = 0x2a68d826;
@@ -40,17 +41,24 @@ pub const SCRIM: u32 = 0x00000099;
 pub const NEUTRAL_PILL: u32 = 0x2a3140cc;
 
 pub mod space {
+    #[expect(dead_code, reason = "Keep the full spacing scale.")]
     pub const XXS: f32 = 2.0;
+    #[expect(dead_code, reason = "Keep the full spacing scale.")]
     pub const XS: f32 = 4.0;
     pub const SM: f32 = 8.0;
     pub const MD: f32 = 12.0;
+    #[expect(dead_code, reason = "Keep the full spacing scale.")]
     pub const LG: f32 = 16.0;
+    #[expect(dead_code, reason = "Keep the full spacing scale.")]
     pub const XL: f32 = 24.0;
+    #[expect(dead_code, reason = "Keep the full spacing scale.")]
     pub const XXL: f32 = 32.0;
 }
 
 pub mod radius {
+    #[expect(dead_code, reason = "Keep the full corner radius scale.")]
     pub const SM: f32 = 8.0;
+    #[expect(dead_code, reason = "Keep the full corner radius scale.")]
     pub const MD: f32 = 12.0;
     pub const LG: f32 = 16.0;
     pub const XL: f32 = 22.0;
@@ -111,10 +119,12 @@ pub fn tabular_font() -> Font {
     numeric
 }
 
+#[cfg(test)]
 fn channel(value: u32, shift: u32) -> f64 {
     f64::from(((value >> shift) & 0xff) as u8) / 255.0
 }
 
+#[cfg(test)]
 fn linear_channel(value: f64) -> f64 {
     if value <= 0.04045 {
         value / 12.92
@@ -123,6 +133,7 @@ fn linear_channel(value: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
 pub fn relative_luminance(hex: u32) -> f64 {
     let r = linear_channel(channel(hex, 16));
     let g = linear_channel(channel(hex, 8));
@@ -130,6 +141,7 @@ pub fn relative_luminance(hex: u32) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+#[cfg(test)]
 pub fn contrast_ratio(foreground: u32, background: u32) -> f64 {
     let a = relative_luminance(foreground);
     let b = relative_luminance(background);
@@ -137,6 +149,7 @@ pub fn contrast_ratio(foreground: u32, background: u32) -> f64 {
     (light + 0.05) / (dark + 0.05)
 }
 
+#[cfg(test)]
 pub fn composite_hex(foreground_rgba: u32, background_rgb: u32) -> u32 {
     let alpha = channel(foreground_rgba, 0);
     let blend = |shift| {

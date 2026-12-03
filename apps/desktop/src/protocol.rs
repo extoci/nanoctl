@@ -60,29 +60,11 @@ impl Endpoint {
     pub fn key(&self) -> String {
         self.base.as_str().trim_end_matches('/').to_string()
     }
-    pub fn is_loopback(&self) -> bool {
-        let host = self.base.host_str().unwrap_or_default().to_lowercase();
-        host == "localhost" || host == "::1" || host.starts_with("127.")
-    }
-    pub fn uses_tailnet_media_path(&self) -> bool {
-        let Some(host) = self.base.host_str().map(str::to_lowercase) else {
-            return false;
-        };
-        if self.is_loopback() {
-            return false;
-        }
-        if host.ends_with(".ts.net") || host.starts_with("fd7a:115c:a1e0:") {
-            return true;
-        }
-        let octets: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
-        if octets.len() == 4 {
-            return octets[0] == 100 && (64..=127).contains(&octets[1]);
-        }
-        !(host.contains(':') || host.ends_with(".local") || host.ends_with(".lan"))
-    }
 }
 
+// These DTOs retain the server's camelCase names and fields not yet shown in the UI.
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
 pub struct DisplayInfo {
     pub id: String,
     pub name: String,
@@ -94,6 +76,7 @@ pub struct DisplayInfo {
     pub primary: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
 pub struct AudioOutput {
     pub id: String,
     pub name: String,
@@ -101,6 +84,7 @@ pub struct AudioOutput {
     pub isDefault: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize, Default)]
+#[allow(dead_code, non_snake_case)]
 pub struct Capabilities {
     pub protocolVersion: u8,
     #[serde(default)]
@@ -123,10 +107,12 @@ pub struct Capabilities {
     pub displays: Vec<DisplayInfo>,
 }
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
 pub struct ViewerInfo {
     pub mayControl: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
 pub struct HostInfo {
     pub hostName: String,
     #[serde(default)]
@@ -142,9 +128,6 @@ pub struct HostInfo {
     pub capabilities: Capabilities,
 }
 impl HostInfo {
-    pub fn can_control(&self) -> bool {
-        self.remoteInput && self.viewer.mayControl
-    }
     pub fn display_list(&self) -> &[DisplayInfo] {
         self.displays
             .as_deref()
@@ -160,6 +143,7 @@ impl HostInfo {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
+#[allow(dead_code, non_snake_case)]
 pub enum ServerMessage {
     #[serde(rename = "hello")]
     Hello { sessionId: String, host: HostInfo },
@@ -227,7 +211,6 @@ pub fn encode_end_json() -> String {
 
 pub const UDP_PROTO_VERSION: u8 = 1;
 pub const UDP_HEADER_LEN: usize = 10;
-pub const UDP_VIDEO_CHUNK: usize = 1160;
 pub const UDP_REPAIR_MAX_PARTS: usize = 256;
 
 #[repr(u8)]
@@ -468,14 +451,9 @@ impl UdpGamepadFeedbackSequenceValidator {
         sequence != last && sequence.wrapping_sub(last) < 0x8000_0000
     }
 }
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 #[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
 pub struct DiscoveredHost {
     #[serde(default)]
     pub hostName: String,
@@ -580,15 +558,6 @@ pub fn encode_key(down: bool, repeat: bool, code: &str, key: &str) -> Option<Vec
     ];
     out.extend_from_slice(code);
     out.extend_from_slice(key);
-    Some(out)
-}
-pub fn encode_text(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if bytes.len() > u16::MAX as usize {
-        return None;
-    }
-    let mut out = vec![6, (bytes.len() & 255) as u8, (bytes.len() >> 8) as u8];
-    out.extend_from_slice(bytes);
     Some(out)
 }
 pub fn encode_release() -> Vec<u8> {
