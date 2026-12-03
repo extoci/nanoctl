@@ -60,7 +60,7 @@ use gpui::{
     WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
 use protocol::*;
-use session::{AppEvent, Event, SessionHandle};
+use session::{AppEvent, Event, SessionHandle, StreamStats};
 use std::{sync::OnceLock, time::Instant};
 fn rt() -> &'static tokio::runtime::Runtime {
     static R: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -81,7 +81,7 @@ struct AppView {
     #[cfg(target_os = "macos")]
     frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
     status: String,
-    stats: String,
+    stats: Option<StreamStats>,
     connecting: bool,
     reconnect: ReconnectState,
     controls: bool,
@@ -165,7 +165,7 @@ impl Render for AppView {
                         self.frame = Some(_f.0);
                     }
                 }
-                Event::Stats(s) => self.stats = s,
+                Event::Stats(s) => self.stats = Some(s),
                 Event::Log(s) | Event::Error(s) => {
                     self.status = s;
                     push_log(&mut self.logs, self.status.clone());
@@ -275,6 +275,8 @@ impl Render for AppView {
                 .relative()
                 .bg(rgb(theme::STREAM_BG))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
+                    this.controls = true;
+                    this.controls_touched = Instant::now();
                     this.pointer(f32::from(e.position.x), f32::from(e.position.y))
                 }))
                 // Locked clicks belong to the host, even over local HUD buttons.
@@ -364,14 +366,14 @@ impl Render for AppView {
                     area = area.child(
                         div()
                             .absolute()
-                            .top(px(14.))
+                            .top(px(58.))
                             .left(px(0.))
                             .w_full()
                             .flex()
                             .justify_center()
                             .child(
                                 div()
-                                    .bg(rgba(theme::OVERLAY))
+                                    .bg(rgba(theme::OVERLAY_STRONG))
                                     .border_1()
                                     .border_color(rgb(theme::HAIRLINE_STRONG))
                                     .rounded_full()
@@ -509,13 +511,214 @@ impl Render for AppView {
                         ),
                 )
             }
-            let mut chrome = div()
-                .absolute()
-                .top(px(14.))
-                .right(px(14.))
+            let output_label = self
+                .audio_outputs
+                .get(self.audio_output_index)
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| "System output".into());
+            let display_label = self
+                .host
+                .as_ref()
+                .and_then(|h| h.display_list().get(self.display_index))
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "Automatic".into());
+            let preset_label = match self.preset {
+                0 => "Performance",
+                1 => "Balanced",
+                _ => "Quality",
+            };
+            let host_label = self
+                .host
+                .as_ref()
+                .map(|h| h.hostName.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| endpoint_label(&self.address));
+            let compact_chrome = self.view_w < 760.0;
+            let mut controls_bar = div()
+                .bg(rgba(theme::OVERLAY))
+                .border_1()
+                .border_color(rgba(theme::GLASS_BORDER))
+                .rounded_full()
+                .px_1()
+                .py_1()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
+                .shadow_lg();
+            if show_controls {
+                if !compact_chrome {
+                    controls_bar = controls_bar
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .pl_2()
+                                .pr_1()
+                                .child(status_dot(if self.reconnect.reconnecting {
+                                    theme::WARNING
+                                } else {
+                                    theme::SUCCESS
+                                }))
+                                .child(
+                                    div()
+                                        .max_w(px(130.))
+                                        .truncate()
+                                        .text_size(px(theme::type_scale::CAPTION))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(host_label),
+                                ),
+                        )
+                        .child(chrome_separator());
+                }
+                controls_bar = controls_bar
+                    .child(chrome_control(
+                        cx,
+                        "⌖".into(),
+                        "mouse-mode",
+                        32.,
+                        self.pointer_lock.is_active(),
+                        false,
+                        |this, _, cx| {
+                            let next = !this.pointer_lock.is_active();
+                            this.set_relative_mouse(next, cx);
+                        },
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        "♪".into(),
+                        "sound",
+                        32.,
+                        self.audio_enabled,
+                        false,
+                        |this, _, cx| this.toggle_audio(cx),
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        if compact_chrome {
+                            "out".into()
+                        } else {
+                            theme::truncate_middle(&output_label, 15)
+                        },
+                        "audio-output",
+                        if compact_chrome { 38. } else { 104. },
+                        false,
+                        false,
+                        |this, _, cx| this.next_audio_output(cx),
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        if compact_chrome {
+                            "dsp".into()
+                        } else {
+                            theme::truncate_middle(&display_label, 13)
+                        },
+                        "display",
+                        if compact_chrome { 38. } else { 92. },
+                        false,
+                        false,
+                        |this, _, cx| this.next_display(cx),
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        if compact_chrome {
+                            "qlt".into()
+                        } else {
+                            preset_label.into()
+                        },
+                        "stream-preset",
+                        if compact_chrome { 38. } else { 82. },
+                        false,
+                        false,
+                        |this, _, cx| this.next_preset(cx),
+                    ))
+                    .child(chrome_separator())
+                    .child(chrome_control(
+                        cx,
+                        "⧉".into(),
+                        "paste",
+                        32.,
+                        false,
+                        false,
+                        |this, _, cx| this.paste_host(cx),
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        "≡".into(),
+                        "toggle-stats",
+                        40.,
+                        self.store.show_stats,
+                        false,
+                        |this, _, cx| {
+                            this.store.show_stats = !this.store.show_stats;
+                            this.store.save();
+                            cx.notify()
+                        },
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        "…".into(),
+                        "more",
+                        32.,
+                        self.more_open,
+                        false,
+                        |this, _, cx| {
+                            if !this.more_open {
+                                this.release_remote_inputs();
+                            }
+                            this.more_open = !this.more_open;
+                            cx.notify()
+                        },
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        "⛶".into(),
+                        "fullscreen",
+                        32.,
+                        false,
+                        false,
+                        |_, w, cx| {
+                            w.toggle_fullscreen();
+                            cx.notify()
+                        },
+                    ))
+                    .child(chrome_control(
+                        cx,
+                        "×".into(),
+                        "disconnect",
+                        32.,
+                        false,
+                        true,
+                        |this, _, cx| this.disconnect_session(cx),
+                    ));
+            }
+            controls_bar = controls_bar.child(chrome_control(
+                cx,
+                if show_controls { "⌃" } else { "⌄" }.into(),
+                "toggle-controls",
+                30.,
+                false,
+                false,
+                |this, _, cx| {
+                    if !this.controls {
+                        this.release_remote_inputs();
+                    }
+                    this.controls = !this.controls;
+                    this.controls_touched = Instant::now();
+                    if !this.controls {
+                        this.more_open = false;
+                    }
+                    cx.notify()
+                },
+            ));
+            let chrome = div()
+                .absolute()
+                .top(px(12.))
+                .left(px(0.))
+                .w_full()
+                .flex()
+                .justify_center()
                 .on_mouse_move(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.controls_touched = Instant::now();
@@ -544,66 +747,8 @@ impl Render for AppView {
                     MouseButton::Middle,
                     cx.listener(|_, _, _, cx| cx.stop_propagation()),
                 )
-                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-            if show_controls {
-                chrome = chrome
-                    .child(chrome_button(
-                        cx,
-                        "⌖",
-                        "mouse-mode",
-                        self.pointer_lock.is_active(),
-                        |this, _, cx| {
-                            let next = !this.pointer_lock.is_active();
-                            this.set_relative_mouse(next, cx);
-                        },
-                    ))
-                    .child(chrome_button(
-                        cx,
-                        "♪",
-                        "sound",
-                        self.audio_enabled,
-                        |this, _, cx| this.toggle_audio(cx),
-                    ))
-                    .child(chrome_button(cx, "⧉", "paste", false, |this, _, cx| {
-                        this.paste_host(cx)
-                    }))
-                    .child(chrome_button(cx, "▣", "display", false, |this, _, cx| {
-                        this.next_display(cx)
-                    }))
-                    .child(chrome_button(cx, "≡", "stream", false, |this, _, cx| {
-                        this.next_preset(cx)
-                    }))
-                    .child(chrome_button(
-                        cx,
-                        "…",
-                        "more",
-                        self.more_open,
-                        |this, _, cx| {
-                            if !this.more_open {
-                                this.release_remote_inputs();
-                            }
-                            this.more_open = !this.more_open;
-                            cx.notify()
-                        },
-                    ));
-            }
-            chrome = chrome.child(chrome_button(
-                cx,
-                if show_controls { "×" } else { "⌄" },
-                "toggle-controls",
-                false,
-                |this, _, cx| {
-                    if !this.controls {
-                        this.release_remote_inputs();
-                    }
-                    this.controls = !this.controls;
-                    this.controls_touched = Instant::now();
-                    if !this.controls {
-                        this.more_open = false;
-                    }
-                    cx.notify()
-                },
-            ));
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(controls_bar);
             area = area.child(chrome);
             if self.more_open && show_controls {
                 let output_label = self
@@ -792,31 +937,8 @@ impl Render for AppView {
                         ),
                 )
             }
-            if self.store.show_stats {
-                let hud = format_stats_hud(
-                    &self.stats,
-                    &self.status,
-                    self.frame_w,
-                    self.frame_h,
-                    window.scale_factor(),
-                );
-                if !hud.is_empty() {
-                    area = area.child(
-                        div()
-                            .absolute()
-                            .bottom(px(14.))
-                            .left(px(14.))
-                            .bg(rgba(theme::HUD_BG))
-                            .border_1()
-                            .border_color(rgba(theme::GLASS_BORDER))
-                            .rounded(px(12.))
-                            .px_3()
-                            .py_1()
-                            .text_xs()
-                            .text_color(rgb(theme::TEXT))
-                            .child(hud),
-                    );
-                }
+            if self.store.show_stats && has_frame {
+                area = area.child(render_stats_hud(self.stats.as_ref(), self.view_w < 700.0));
             }
             root.child(area)
         } else if self.show_controllers {
@@ -1374,6 +1496,83 @@ fn chrome_button(
         )
         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
 }
+fn chrome_control(
+    cx: &Context<AppView>,
+    label: String,
+    id: &str,
+    width: f32,
+    active: bool,
+    danger: bool,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
+) -> impl IntoElement {
+    let foreground = if danger {
+        theme::ERROR
+    } else if active {
+        theme::TEXT_INVERSE
+    } else {
+        theme::TEXT
+    };
+    div()
+        .id(SharedString::from(id.to_string()))
+        .h(px(32.))
+        .w(px(width))
+        .rounded_full()
+        .bg(if danger {
+            rgba(theme::ERROR_SOFT)
+        } else if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgba(theme::NEUTRAL_PILL)
+        })
+        .border_1()
+        .border_color(if danger {
+            rgba(0xff706966)
+        } else if active {
+            rgb(theme::ACCENT)
+        } else {
+            rgba(theme::GLASS_BORDER)
+        })
+        .hover(|d| {
+            d.bg(if danger {
+                rgba(0xff706933)
+            } else if active {
+                rgb(theme::ACCENT_HOVER)
+            } else {
+                rgb(theme::SURFACE_HOVER)
+            })
+        })
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_2()
+        .text_color(rgb(foreground))
+        .text_size(px(if width > 38. { 11. } else { 13. }))
+        .font_weight(FontWeight::BOLD)
+        .child(label)
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.controls_touched = Instant::now();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.controls_touched = Instant::now();
+                f(this, w, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
+fn chrome_separator() -> impl IntoElement {
+    div().w(px(1.)).h(px(18.)).bg(rgba(theme::GLASS_BORDER))
+}
+
 fn menu_label(t: &str) -> impl IntoElement {
     div()
         .px_3()
@@ -2668,7 +2867,7 @@ impl AppView {
         }
         self.frame_w = 0.0;
         self.frame_h = 0.0;
-        self.stats.clear();
+        self.stats = None;
         self.connecting = false;
         self.reconnect = ReconnectState::default();
         self.more_open = false;
@@ -3034,36 +3233,135 @@ fn normalize_pointer_in_rect(x: f64, y: f64, rect: VideoRect) -> (f64, f64) {
     )
 }
 
-fn format_stats_hud(
-    stats: &str,
-    status: &str,
-    frame_w: f64,
-    frame_h: f64,
-    scale_factor: f32,
-) -> String {
-    let mut parts = Vec::new();
-    if frame_w.is_finite() && frame_h.is_finite() && frame_w > 0.0 && frame_h > 0.0 {
-        let res = format!("{}×{}", frame_w.round() as u32, frame_h.round() as u32);
-        if scale_factor.is_finite() && scale_factor > 1.01 {
-            let rounded = (scale_factor * 10.0).round() / 10.0;
-            if (rounded - rounded.round()).abs() < 0.05 {
-                parts.push(format!("{res} @{}x", rounded.round() as u32));
-            } else {
-                parts.push(format!("{res} @{rounded:.1}x"));
-            }
-        } else {
-            parts.push(res);
-        }
+fn fps_health(fps: usize) -> theme::Health {
+    if fps >= 50 {
+        theme::Health::Good
+    } else if fps >= 25 {
+        theme::Health::Warning
+    } else {
+        theme::Health::Error
     }
-    let stats = stats.trim();
-    if !stats.is_empty() {
-        parts.push(stats.to_string());
+}
+
+fn packet_loss_health(percent: f64) -> theme::Health {
+    if !percent.is_finite() || percent < 0.0 {
+        return theme::Health::Neutral;
     }
-    let status = status.trim();
-    if !status.is_empty() && (stats.is_empty() || !status.eq_ignore_ascii_case("connected")) {
-        parts.push(status.to_string());
+    if percent < 0.5 {
+        theme::Health::Good
+    } else if percent < 2.0 {
+        theme::Health::Warning
+    } else {
+        theme::Health::Error
     }
-    parts.join(" · ")
+}
+
+fn format_bitrate_kbps(kbps: u32) -> String {
+    if kbps >= 1000 {
+        format!("{:.1} Mb/s", kbps as f64 / 1000.0)
+    } else {
+        format!("{kbps} kb/s")
+    }
+}
+
+fn format_packet_loss(percent: f64) -> String {
+    if !percent.is_finite() || percent < 0.0 {
+        "—".into()
+    } else if percent < 0.05 {
+        "0%".into()
+    } else if percent < 10.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+fn stats_hud_metric(
+    label: &'static str,
+    value: String,
+    color: u32,
+    width: f32,
+) -> impl IntoElement {
+    div()
+        .w(px(width))
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .child(
+            div()
+                .text_size(px(8.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::TEXT_TERTIARY))
+                .child(label),
+        )
+        .child(
+            div()
+                .font(theme::tabular_font())
+                .text_size(px(theme::type_scale::BODY_SMALL))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(color))
+                .child(value),
+        )
+}
+
+fn render_stats_hud(stats: Option<&StreamStats>, compact: bool) -> impl IntoElement {
+    let neutral = theme::TEXT_SECONDARY;
+    let fps = stats
+        .map(|s| s.fps.to_string())
+        .unwrap_or_else(|| "—".into());
+    let fps_color = stats
+        .map(|s| theme::health_color(fps_health(s.fps)))
+        .unwrap_or(neutral);
+    let bitrate = stats
+        .map(|s| format_bitrate_kbps(s.bitrate_kbps))
+        .unwrap_or_else(|| "—".into());
+    let rtt = stats
+        .and_then(|s| s.rtt_ms)
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "—".into());
+    let rtt_color = stats
+        .and_then(|s| s.rtt_ms)
+        .map(|ms| theme::health_color(theme::latency_health(ms as f64)))
+        .unwrap_or(neutral);
+    let loss = stats
+        .map(|s| format_packet_loss(s.packet_loss_percent))
+        .unwrap_or_else(|| "—".into());
+    let loss_color = stats
+        .map(|s| theme::health_color(packet_loss_health(s.packet_loss_percent)))
+        .unwrap_or(neutral);
+    let codec = stats
+        .map(|s| match s.codec {
+            "av1" => "AV1",
+            "hevc" => "HEVC",
+            "h264" => "H.264",
+            other => other,
+        })
+        .unwrap_or("—");
+    div()
+        .absolute()
+        .bottom(px(14.))
+        .left(px(14.))
+        .bg(rgba(theme::HUD_BG))
+        .border_1()
+        .border_color(rgba(theme::GLASS_BORDER))
+        .rounded(px(theme::radius::LG))
+        .px(px(theme::space::MD))
+        .py(px(theme::space::SM))
+        .flex()
+        .items_end()
+        .gap(px(theme::space::MD))
+        .child(stats_hud_metric("FPS", fps, fps_color, 34.))
+        .child(stats_hud_metric(
+            "BITRATE",
+            bitrate,
+            neutral,
+            if compact { 58. } else { 68. },
+        ))
+        .child(stats_hud_metric("RTT", rtt, rtt_color, 46.))
+        .when(!compact, |d| {
+            d.child(stats_hud_metric("CODEC", codec.into(), neutral, 46.))
+        })
+        .child(stats_hud_metric("LOSS", loss, loss_color, 38.))
 }
 
 fn window_title_for_session(connected: bool, host_name: Option<&str>, address: &str) -> String {
@@ -3147,7 +3445,7 @@ fn main() {
                         #[cfg(target_os = "macos")]
                         frame: None,
                         status: String::new(),
-                        stats: String::new(),
+                        stats: None,
                         connecting: false,
                         reconnect: ReconnectState::default(),
                         controls: false,
@@ -3990,7 +4288,7 @@ mod windowing_tests {
                 reconnecting: false,
             },
             Event::Progress("Media"),
-            Event::Stats("Old session stats".into()),
+            Event::Stats(test_stream_stats()),
             Event::ClipboardText("Old clipboard".into()),
         ] {
             assert!(!state.observe(1, &event));
@@ -4016,6 +4314,16 @@ mod windowing_tests {
             os: None,
             codecs: vec![],
             latency_ms: None,
+        }
+    }
+
+    fn test_stream_stats() -> StreamStats {
+        StreamStats {
+            fps: 60,
+            bitrate_kbps: 12_400,
+            rtt_ms: Some(14),
+            packet_loss_percent: 0.2,
+            codec: "hevc",
         }
     }
 
@@ -4046,7 +4354,7 @@ mod windowing_tests {
             host,
             Event::Progress("Media"),
             Event::InputReady,
-            Event::Stats("0 fps".into()),
+            Event::Stats(test_stream_stats()),
             Event::Error("Waiting for video".into()),
         ] {
             state.observe(1, &event);
@@ -4156,19 +4464,18 @@ mod windowing_tests {
     }
 
     #[test]
-    fn format_stats_hud_shows_resolution_scale_and_non_redundant_status() {
-        assert_eq!(
-            format_stats_hud("60 fps · 14 ms", "Connected", 1920.0, 1080.0, 2.0),
-            "1920×1080 @2x · 60 fps · 14 ms"
-        );
-        assert_eq!(
-            format_stats_hud("60 fps", "Reconnecting: ICE", 2560.0, 1440.0, 1.5),
-            "2560×1440 @1.5x · 60 fps · Reconnecting: ICE"
-        );
-        assert_eq!(
-            format_stats_hud("", "Connecting", 0.0, 0.0, 1.0),
-            "Connecting"
-        );
+    fn stream_stats_formatting_is_stable_and_health_thresholded() {
+        assert_eq!(format_bitrate_kbps(850), "850 kb/s");
+        assert_eq!(format_bitrate_kbps(12_400), "12.4 Mb/s");
+        assert_eq!(format_packet_loss(0.0), "0%");
+        assert_eq!(format_packet_loss(0.74), "0.7%");
+        assert_eq!(format_packet_loss(12.4), "12%");
+        assert_eq!(fps_health(60), theme::Health::Good);
+        assert_eq!(fps_health(30), theme::Health::Warning);
+        assert_eq!(fps_health(12), theme::Health::Error);
+        assert_eq!(packet_loss_health(0.2), theme::Health::Good);
+        assert_eq!(packet_loss_health(1.0), theme::Health::Warning);
+        assert_eq!(packet_loss_health(3.0), theme::Health::Error);
     }
 
     #[test]

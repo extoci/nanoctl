@@ -20,7 +20,15 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamStats {
+    pub fps: usize,
+    pub bitrate_kbps: u32,
+    pub rtt_ms: Option<u64>,
+    pub packet_loss_percent: f64,
+    pub codec: &'static str,
+}
+
 pub enum Event {
     Progress(&'static str),
     Host(Box<HostInfo>),
@@ -28,7 +36,7 @@ pub enum Event {
         generation: u64,
         frame: SendFrame,
     },
-    Stats(String),
+    Stats(StreamStats),
     Log(String),
     Error(String),
     Closed {
@@ -661,6 +669,7 @@ async fn connect_once(
     let mut last_received = Instant::now();
     let mut last_fed = 0usize;
     let mut last_stats = Instant::now();
+    let mut udp_bytes_since_stats = 0u64;
 
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
@@ -678,6 +687,7 @@ async fn connect_once(
                     Ok(n) => n,
                     Err(e) => break Err(e.into()),
                 };
+                udp_bytes_since_stats = udp_bytes_since_stats.saturating_add(len as u64);
                 let now = Instant::now();
                 let Some((header, payload)) = decode_udp_packet(&recv_buf[..len]) else {
                     continue;
@@ -840,16 +850,24 @@ async fn connect_once(
 
                 let elapsed = last_stats.elapsed().as_secs_f64().max(0.001);
                 let fps = ((video.fed - last_fed) as f64 / elapsed).round() as usize;
-                let rtt_suffix = rtt
-                    .current_ms(now)
-                    .map(|ms| format!("  {ms} ms"))
-                    .unwrap_or_default();
                 let decoded_frames = decoder_output.lock().unwrap().frames;
+                let _ = decoded_frames;
+                let total_link_packets = received.saturating_add(lost);
+                let packet_loss_percent = if total_link_packets == 0 {
+                    0.0
+                } else {
+                    lost as f64 * 100.0 / total_link_packets as f64
+                };
+                let bitrate_kbps = ((udp_bytes_since_stats as f64 * 8.0) / elapsed / 1000.0).round() as u32;
+                udp_bytes_since_stats = 0;
                 let _ = events
-                    .send(Event::Stats(format!(
-                        "{fps} fps  {} fed  {} decoded  {} dropped  {} gaps  {} kf{rtt_suffix}",
-                        video.fed, decoded_frames, decoder.dropped, video.gaps, video.kf_requests
-                    )))
+                    .send(Event::Stats(StreamStats {
+                        fps,
+                        bitrate_kbps,
+                        rtt_ms: rtt.current_ms(now),
+                        packet_loss_percent,
+                        codec: codec_id(codec),
+                    }))
                     .await;
                 last_fed = video.fed;
                 last_stats = now;
