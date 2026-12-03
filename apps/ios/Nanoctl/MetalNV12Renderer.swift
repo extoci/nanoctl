@@ -242,7 +242,11 @@ final class MetalNV12Renderer {
         passDescriptor.colorAttachments[0].loadAction = .clear
         passDescriptor.colorAttachments[0].storeAction = .store
         passDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else { return false }
+        let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor)
+        // The encoder retains its attachments. Release the reusable descriptor's
+        // reference so an idle renderer does not retain the last output texture.
+        passDescriptor.colorAttachments[0].texture = nil
+        guard let encoder else { return false }
         encoder.setRenderPipelineState(pipeline)
 
         var vertexUniforms = VideoVertexUniforms(
