@@ -91,6 +91,16 @@ fn gaming_4k60_frames(count: usize) -> Vec<BenchFrame> {
         .collect()
 }
 
+fn sized_corpus(key: bool, count: usize, min_size: usize, max_size: usize) -> Vec<BenchFrame> {
+    let span = max_size - min_size + 1;
+    (0..count)
+        .map(|index| {
+            let size = min_size + (index.wrapping_mul(48_271).wrapping_add(17)) % span;
+            make_frame(10_000 + index as u32 + u32::from(key) * 20_000, key, size)
+        })
+        .collect()
+}
+
 fn packetize_and_fec(
     frame: &BenchFrame,
     parity_count: usize,
@@ -110,23 +120,17 @@ fn packetize_and_fec(
         {
             black_box(seq);
             black_box(key);
-            parity_packets = acc.push_and_maybe_encode(
-                seq,
-                key,
-                part,
-                parts,
-                bytes_slice_owner(message, chunk),
-                parity_count,
-            );
+            parity_packets = acc.push_and_maybe_encode(seq, key, part, parts, chunk, parity_count);
         }
     }
-    if let Some(packets) = parity_packets {
-        for payload in packets.iter() {
+    if let Some(batch) = parity_packets {
+        for payload in batch.iter() {
             let datagram =
                 encode_pooled_packet(packet_pool, PacketKind::VideoFec, flags, token, payload);
             wire_bytes += datagram.len();
             black_box(&datagram);
         }
+        acc.recycle_parity_storage(batch.into_storage());
     }
     wire_bytes
 }
@@ -189,8 +193,9 @@ struct FinishedDistribution {
 
 fn measure_packetize(
     label: &str,
-    frames: &[BenchFrame],
     delta_loss_bps: u16,
+    key_size: (usize, usize),
+    delta_size: (usize, usize),
 ) -> (FinishedDistribution, FinishedDistribution) {
     let mut policy = VideoFecPolicy::default();
     let now = Instant::now();
@@ -201,15 +206,22 @@ fn measure_packetize(
     }
     let mut acc = VideoFecAccumulator::default();
     let packet_pool = Mutex::new(Vec::new());
+    let keyframes = sized_corpus(true, 96, key_size.0, key_size.1);
+    let deltaframes = sized_corpus(false, 240, delta_size.0, delta_size.1);
     // Warm up the GF tables and steady-state capacities outside the measured region.
-    for frame in frames.iter().take(8) {
+    for frame in keyframes
+        .iter()
+        .max_by_key(|frame| frame.messages.len())
+        .into_iter()
+        .chain(deltaframes.iter().max_by_key(|frame| frame.messages.len()))
+    {
         let parity = policy.parity_count(frame.messages.len(), frame.key, now);
         black_box(packetize_and_fec(frame, parity, &mut acc, &packet_pool));
     }
 
     let mut keys = Distribution::default();
     let mut deltas = Distribution::default();
-    for frame in frames {
+    for frame in keyframes.iter().chain(deltaframes.iter()) {
         let parity = policy.parity_count(frame.messages.len(), frame.key, now);
         let (before_events, _) = allocation_snapshot();
         let started = Instant::now();
@@ -253,6 +265,13 @@ fn measure_packetize(
 fn measure_repair_cache(label: &str, frames: &[BenchFrame]) {
     let mut cache = VideoRepairCache::default();
     let now = Instant::now();
+    // Prime the bounded ring and spare-frame pool; measurements represent
+    // sustained traffic rather than one-time cold-cache growth.
+    for frame in frames {
+        for message in &frame.messages {
+            cache.remember(message, now);
+        }
+    }
     let mut remember = Distribution::default();
     for frame in frames {
         let (before_events, _) = allocation_snapshot();
@@ -269,6 +288,8 @@ fn measure_repair_cache(label: &str, frames: &[BenchFrame]) {
         );
     }
     let remember = remember.finish();
+    let warm_seq = frames.len() as u32 - 1;
+    black_box(cache.requested(&warm_seq.to_le_bytes(), now, now));
     let mut lookup_times = Vec::new();
     let mut lookup_allocs = Vec::new();
     for (index, frame) in frames.iter().enumerate().step_by(7) {
@@ -356,8 +377,7 @@ fn measure_lossy_side_traffic() {
         let started = Instant::now();
         // Worst-case interactive second: one 20 ms Opus packet and roughly two
         // input updates per 60 fps frame share the same UDP socket.
-        let audio_payload = encode_audio_payload(seq, seq * 960, &[0xaa; 240]);
-        let audio = encode_pooled_packet(&packet_pool, PacketKind::Audio, 0, token, &audio_payload);
+        let audio = encode_audio_pooled_packet(&packet_pool, token, seq, seq * 960, &[0xaa; 240]);
         black_box(&audio);
         for input_seq in 0..2_u32 {
             let input = encode_pooled_packet(
@@ -384,10 +404,25 @@ fn measure_lossy_side_traffic() {
 fn benchmark_udp_transport_hot_paths_realistic_workloads() {
     let frames_1080 = gaming_1080p60_frames(180);
     let frames_4k = gaming_4k60_frames(180);
-    measure_packetize("1080p60-15Mbps-clean", &frames_1080, 0);
-    measure_packetize("4k60-35Mbps-clean", &frames_4k, 0);
-    measure_packetize("1080p60-loss2-active-fec", &frames_1080, 200);
-    measure_packetize("1080p60-loss8-active-fec", &frames_1080, 800);
+    measure_packetize(
+        "1080p60-15Mbps-clean",
+        0,
+        (120_000, 250_000),
+        (20_000, 40_000),
+    );
+    measure_packetize("4k60-35Mbps-clean", 0, (400_000, 600_000), (45_000, 85_000));
+    measure_packetize(
+        "1080p60-loss2-active-fec",
+        200,
+        (120_000, 250_000),
+        (20_000, 40_000),
+    );
+    measure_packetize(
+        "1080p60-loss8-active-fec",
+        800,
+        (120_000, 250_000),
+        (20_000, 40_000),
+    );
     measure_repair_cache("1080p60-loss8", &frames_1080);
     measure_repair_cache("4k60-loss8", &frames_4k);
     measure_pacer("1080p60-15Mbps", &frames_1080, 15_000);

@@ -174,7 +174,7 @@ impl Simulation {
                     frame.key,
                     part as u16,
                     parts as u16,
-                    Bytes::copy_from_slice(chunk),
+                    chunk,
                     parity_count,
                 ) {
                     frame.parity = parity.iter().map(<[u8]>::to_vec).collect();
