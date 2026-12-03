@@ -406,6 +406,19 @@ describe("one-command Windows installer", () => {
     expect(installer).not.toContain('New-ScheduledTaskAction -Execute $binaryPath -Argument "run"');
   });
 
+  test("defaults fresh sign-in startup off while preserving existing service preferences", async () => {
+    const installer = await Bun.file(join(repository, "install.ps1")).text();
+    expect(installer).toContain("$trigger.Enabled = $SignInEnabled");
+    expect(installer).toContain("$previousSignInEnabled = $false");
+    expect(installer).toContain('Get-NanoctlEnvPreference -Name "NANOCTL_SERVICE"');
+    expect(installer).toContain("Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled");
+    expect(installer).toContain('"service", "onboard"');
+    expect(installer).toContain("NANOCTL_AUTO_UPDATE");
+    expect(installer).toContain("NANOCTL_UPDATE");
+    expect(installer).toContain("nanoctl service on/off");
+    expect(installer).not.toContain("Read-Host");
+  });
+
   test("owns the hidden agent with a kill-on-close job from process creation", async () => {
     const runner = await Bun.file(join(repository, "packaging/windows/run-agent.ps1")).text();
     const installer = await Bun.file(join(repository, "install.ps1")).text();

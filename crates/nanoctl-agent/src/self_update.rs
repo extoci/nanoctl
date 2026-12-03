@@ -57,6 +57,70 @@ pub async fn check_for_update(
     })
 }
 
+pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let repository = repository_from_env();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("cannot initialize update client")?;
+    let update = check_for_update(&client, &repository, env!("CARGO_PKG_VERSION"), None).await?;
+    let UpdateAvailability::Available { latest, tag, .. } = update else {
+        tracing::info!("nanoctl background auto-update found no newer release");
+        return Ok(());
+    };
+
+    #[cfg(windows)]
+    {
+        let marker = background_update_marker_path();
+        if fs::read_to_string(&marker)
+            .ok()
+            .is_some_and(|attempted| attempted.trim() == tag)
+        {
+            tracing::warn!(%tag, "Skipping repeated nanoctl background auto-update attempt; use `nanoctl update` to retry it manually");
+            return Ok(());
+        }
+        let installer = download_installer(&client, &repository, &tag).await?;
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        fs::write(&marker, format!("{tag}\n"))
+            .with_context(|| format!("cannot write {}", marker.display()))?;
+        tracing::info!(%latest, %tag, "Starting nanoctl background auto-update");
+        let result = spawn_windows_background_installer(&installer, &tag, &repository, log_file);
+        if result.is_err()
+            && let Some(directory) = installer.parent()
+        {
+            let _ = fs::remove_dir_all(directory);
+        }
+        result
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = latest;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn nanoctl_install_root() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("nanoctl")
+}
+
+#[cfg(windows)]
+fn background_update_marker_path() -> PathBuf {
+    nanoctl_install_root().join("background-update-attempt")
+}
+
 pub async fn run_update(check_only: bool, requested_version: Option<String>) -> Result<()> {
     let repository = repository_from_env();
     let explicit_version = requested_version.is_some();
@@ -286,6 +350,7 @@ async fn run_installer(script: &Path, tag: &str, repository: &str) -> Result<()>
     command
         .env("NANOCTL_VERSION", tag)
         .env("NANOCTL_REPOSITORY", repository)
+        .env("NANOCTL_UPDATE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -308,7 +373,7 @@ fn installer_command(script: &Path) -> tokio::process::Command {
 }
 
 #[cfg(windows)]
-fn windows_powershell() -> PathBuf {
+pub(crate) fn windows_powershell() -> PathBuf {
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -321,8 +386,13 @@ fn windows_powershell() -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
+fn powershell_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+#[cfg(any(windows, test))]
 fn powershell_literal(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
+    powershell_string_literal(&path.display().to_string())
 }
 
 #[cfg(any(windows, test))]
@@ -371,6 +441,7 @@ fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result
         .arg(&wrapper)
         .env("NANOCTL_VERSION", tag)
         .env("NANOCTL_REPOSITORY", repository)
+        .env("NANOCTL_UPDATE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -380,6 +451,123 @@ fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result
         "Started the nanoctl updater (pid {}). The agent will restart automatically when the update completes.",
         child.id()
     );
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn render_windows_background_update_wrapper(
+    script: &Path,
+    wrapper: &Path,
+    log_file: &Path,
+    task_name: &str,
+    tag: &str,
+    repository: &str,
+) -> String {
+    let directory = script.parent().unwrap_or_else(|| Path::new(""));
+    format!(
+        r#"$exitCode = 1
+$env:NANOCTL_VERSION = {tag}
+$env:NANOCTL_REPOSITORY = {repository}
+$env:NANOCTL_UPDATE = '1'
+try {{
+  & {installer} *>&1 | Out-File -FilePath {log_file} -Append -Encoding utf8
+  $exitCode = 0
+}} catch {{
+  $_ | Out-File -FilePath {log_file} -Append -Encoding utf8
+}} finally {{
+  Unregister-ScheduledTask -TaskName {task_name} -Confirm:$false -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {installer} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {wrapper} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {directory} -Recurse -Force -ErrorAction SilentlyContinue
+}}
+exit $exitCode
+"#,
+        installer = powershell_literal(script),
+        wrapper = powershell_literal(wrapper),
+        directory = powershell_literal(directory),
+        log_file = powershell_literal(log_file),
+        task_name = powershell_string_literal(task_name),
+        tag = powershell_string_literal(tag),
+        repository = powershell_string_literal(repository),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn render_windows_background_update_registration(
+    wrapper: &Path,
+    powershell: &Path,
+    task_name: &str,
+) -> String {
+    let action_arguments = format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        wrapper.display()
+    );
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute {powershell} -Argument {action_arguments}
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName {task_name} -Action $action -Principal $principal -Settings $settings -Description 'nanoctl verified background updater.' | Out-Null
+Start-ScheduledTask -TaskName {task_name} -ErrorAction Stop
+"#,
+        powershell = powershell_literal(powershell),
+        action_arguments = powershell_string_literal(&action_arguments),
+        task_name = powershell_string_literal(task_name),
+    )
+}
+
+#[cfg(windows)]
+fn spawn_windows_background_installer(
+    script: &Path,
+    tag: &str,
+    repository: &str,
+    log_file: Option<PathBuf>,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    validate_tag(tag)?;
+    let directory = script
+        .parent()
+        .context("downloaded installer has no parent directory")?;
+    let wrapper = directory.join("update-nanoctl-background.ps1");
+    let log_file = log_file.unwrap_or_else(|| nanoctl_install_root().join("agent.log"));
+    let task_name = format!("nanoctl Update {}", uuid::Uuid::new_v4().simple());
+    let content = render_windows_background_update_wrapper(
+        script, &wrapper, &log_file, &task_name, tag, repository,
+    );
+    fs::write(&wrapper, content).with_context(|| format!("cannot write {}", wrapper.display()))?;
+
+    let powershell = windows_powershell();
+    let registration =
+        render_windows_background_update_registration(&wrapper, &powershell, &task_name);
+    let output = std::process::Command::new(&powershell)
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-Command")
+        .arg(registration)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("could not register the nanoctl background updater")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        bail!("could not start the nanoctl background updater task: {detail}");
+    }
+    tracing::info!(task = %task_name, "Started nanoctl background updater");
     Ok(())
 }
 

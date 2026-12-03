@@ -267,14 +267,30 @@ function New-HeadlessTaskAction {
   New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $installRoot
 }
 
+function Get-NanoctlEnvPreference {
+  param([Parameter(Mandatory = $true)][string]$Name)
+  $item = Get-Item -Path "Env:$Name" -ErrorAction SilentlyContinue
+  $value = if ($item) { [string]$item.Value } else { "" }
+  if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+  switch -Regex ($value.Trim().ToLowerInvariant()) {
+    '^(1|true|yes|y|on)$' { return $true }
+    '^(0|false|no|n|off)$' { return $false }
+    default { throw "$Name must be on or off." }
+  }
+}
+
 function Register-AgentTask {
-  param([Parameter(Mandatory = $true)][string]$ConfigPath)
+  param(
+    [Parameter(Mandatory = $true)][string]$ConfigPath,
+    [Parameter(Mandatory = $true)][bool]$SignInEnabled
+  )
 
   if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
   }
   $action = New-HeadlessTaskAction -ConfigPath $ConfigPath
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+  $trigger.Enabled = $SignInEnabled
   $principal = New-ScheduledTaskPrincipal `
     -UserId $currentUser `
     -LogonType Interactive `
@@ -574,12 +590,18 @@ function Invoke-ElevatedInstaller {
   $scriptUri = "$baseUrl/install.ps1"
   $escapedRepository = $Repository.Replace("'", "''")
   $escapedVersion = $resolvedVersion.Replace("'", "''")
+  $escapedServicePreference = ([string]$env:NANOCTL_SERVICE).Replace("'", "''")
+  $escapedAutoUpdatePreference = ([string]$env:NANOCTL_AUTO_UPDATE).Replace("'", "''")
+  $escapedUpdateMode = ([string]$env:NANOCTL_UPDATE).Replace("'", "''")
   $escapedScriptUri = $scriptUri.Replace("'", "''")
   $elevatedCommand = @"
 `$ErrorActionPreference = 'Stop'
 `$env:NANOCTL_REPOSITORY = '$escapedRepository'
 `$env:NANOCTL_VERSION = '$escapedVersion'
 `$env:NANOCTL_ELEVATION_ATTEMPTED = '1'
+`$env:NANOCTL_SERVICE = '$escapedServicePreference'
+`$env:NANOCTL_AUTO_UPDATE = '$escapedAutoUpdatePreference'
+`$env:NANOCTL_UPDATE = '$escapedUpdateMode'
 Invoke-Expression (Invoke-RestMethod -UseBasicParsing -Uri '$escapedScriptUri')
 "@
   $encodedCommand = [Convert]::ToBase64String(
@@ -756,9 +778,13 @@ try {
   Remove-Item -LiteralPath $probeLogPath -Force -ErrorAction SilentlyContinue
 
   $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  $previousSignInEnabled = $false
   if ($existingTask) {
     Assert-ExistingTaskOwner -Task $existingTask
     Export-ScheduledTask -TaskName $taskName | Set-Content -LiteralPath $legacyTaskXmlPath -Encoding UTF8
+    foreach ($trigger in @($existingTask.Triggers)) {
+      if ($trigger.Enabled) { $previousSignInEnabled = $true }
+    }
   }
   $legacyConfigPath = if ($existingTask) { Get-TaskConfigPath -Task $existingTask } else { $null }
   $legacyBinaryPath = if ($existingTask) { Get-TaskBinaryPath -Task $existingTask } else { $null }
@@ -805,7 +831,15 @@ try {
   Assert-ConfigOwner -Path $configPath
   Ensure-ConfigUserAccess -Path $configPath
 
-  Register-AgentTask -ConfigPath $configPath
+  $servicePreference = Get-NanoctlEnvPreference -Name "NANOCTL_SERVICE"
+  $signInEnabled = if ($null -ne $servicePreference) {
+    [bool]$servicePreference
+  } elseif ($existingTask) {
+    $previousSignInEnabled
+  } else {
+    $false
+  }
+  Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled
   Wait-AgentTask `
     -ReadyPath $readyPath `
     -BinaryPath $binaryPath `
@@ -814,6 +848,13 @@ try {
   & $binaryPath --config $configPath config | Out-Null
   if ($LASTEXITCODE -ne 0) {
     throw "nanoctl installed but failed its health check. See $logPath for service diagnostics."
+  }
+
+  $onboardArguments = @("--config", $configPath, "service", "onboard")
+  if (-not $existingTask) { $onboardArguments += "--fresh-install" }
+  & $binaryPath @onboardArguments
+  if ($LASTEXITCODE -ne 0) {
+    throw "nanoctl installed, but the service startup preference could not be applied."
   }
 
   try {
@@ -873,7 +914,8 @@ try {
   Write-Host "Command path: $resolvedCommandPath"
   Write-Host "nanoctl is available in this PowerShell session and in newly opened terminals."
   Write-Host "Run ``nanoctl update`` at any time to update."
-  Write-Host "To stop: nanoctl stop. To run from this terminal: nanoctl run. To find the link again: nanoctl url."
+  Write-Host "Manage the background service: nanoctl service on/off. For status: nanoctl service."
+  Write-Host "To run from this terminal: nanoctl run. To find the link again: nanoctl url."
   Show-TailnetUrl -BinaryPath $binaryPath -ConfigPath $configPath
 }
 catch {

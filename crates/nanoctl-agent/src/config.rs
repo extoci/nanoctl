@@ -11,6 +11,7 @@ pub struct AgentConfig {
     pub tailnet: TailnetConfig,
     pub quality: QualityConfig,
     pub features: FeatureConfig,
+    pub service: ServiceConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -44,6 +45,13 @@ pub struct FeatureConfig {
     pub system_audio: bool,
     pub clipboard: bool,
     pub remote_input: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServiceConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -135,6 +143,7 @@ impl AgentConfig {
         drop_control_plane_defaults(&mut raw);
         let mut known = Self::default();
         known.tailnet.tailscale_cli = Some(PathBuf::new());
+        known.service.auto_update = Some(false);
         warn_unknown(&raw, &toml::Value::try_from(known)?, "");
         let config: Self = raw.try_into().context("configuration is invalid")?;
         config.validate()?;

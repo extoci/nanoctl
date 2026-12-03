@@ -7,8 +7,9 @@ pub async fn run(
     control: ServiceControl,
     ready_file: Option<PathBuf>,
     ready_token: Option<String>,
+    log_file: Option<PathBuf>,
 ) -> Result<()> {
-    run_until(config, ready_file, ready_token, async {
+    run_until(config, ready_file, ready_token, log_file, async {
         tokio::select! {
             result = tokio::signal::ctrl_c() => result.context("cannot listen for Ctrl+C").map(|()| "Ctrl+C"),
             result = wait_for_stop_request(&control) => result,
@@ -26,7 +27,7 @@ pub(crate) async fn wait_for_stop_request(control: &ServiceControl) -> Result<&'
 pub(crate) async fn run_worker(config: AgentConfig) -> Result<()> {
     let mut interrupt = tokio::signal::windows::ctrl_c().context("cannot listen for Ctrl+C")?;
     let parent = crate::supervisor::parent_shutdown()?;
-    run_until(config, None, None, async {
+    run_until(config, None, None, None, async {
         tokio::select! {
             _ = interrupt.recv() => Ok("Ctrl+C"),
             result = parent => result.context("supervisor shutdown pipe stopped").map(|()| "supervisor"),
@@ -39,11 +40,15 @@ async fn run_until(
     config: AgentConfig,
     ready_file: Option<PathBuf>,
     ready_token: Option<String>,
+    log_file: Option<PathBuf>,
     shutdown_requested: impl Future<Output = Result<&'static str>>,
 ) -> Result<()> {
     let state =
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    if ready_file.is_some() && config.service.auto_update == Some(true) {
+        spawn_background_update(log_file, shutdown.subscribe());
+    }
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
     let _ready = ready_file
         .map(|path| ReadyFile::create(path, ready_token.as_deref()))
@@ -58,6 +63,23 @@ async fn run_until(
     result?;
     server_result??;
     Ok(())
+}
+
+fn spawn_background_update(
+    log_file: Option<PathBuf>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+            }
+        }
+        if let Err(error) = crate::self_update::run_background_update(log_file).await {
+            tracing::error!(target: "nanoctl::status", %error, "nanoctl background auto-update failed");
+        }
+    });
 }
 
 struct ReadyFile {
