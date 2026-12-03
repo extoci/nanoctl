@@ -7,23 +7,33 @@
 //! encoder workers run on different threads.
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Foundation::{HANDLE, RECT};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
+    IDXGIResource,
 };
 use windows::core::Interface;
 
 const MAX_GPU_FRAME_TEXTURES: usize = 4;
 
+static NEXT_VP_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub type CachedInputView = Mutex<Option<(usize, u64, ID3D11VideoProcessorInputView)>>;
+pub type CachedOutputView = Mutex<Option<(usize, u64, ID3D11VideoProcessorOutputView)>>;
+
 struct CachedVideoProcessor {
+    generation: u64,
     input_width: u32,
     input_height: u32,
     output_width: u32,
@@ -42,6 +52,36 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
+    fn from_device_and_context(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+    ) -> Result<Arc<Self>> {
+        unsafe {
+            let multithread = context
+                .cast::<ID3D11Multithread>()
+                .context("D3D11 immediate context has no multithread protection")?;
+            // This call returns the previous setting, not a success flag.
+            let _ = multithread.SetMultithreadProtected(true);
+            if !multithread.GetMultithreadProtected().as_bool() {
+                bail!("D3D11 immediate context multithread protection is disabled");
+            }
+            let video_device = device
+                .cast::<ID3D11VideoDevice>()
+                .context("D3D11 device does not expose video processing")?;
+            let video_context = context
+                .cast::<ID3D11VideoContext>()
+                .context("D3D11 context does not expose video processing")?;
+            Ok(Arc::new(Self {
+                device,
+                context,
+                video_device,
+                video_context,
+                context_lock: Mutex::new(()),
+                video_processor: Mutex::new(None),
+            }))
+        }
+    }
+
     pub fn create() -> Result<Arc<Self>> {
         unsafe {
             for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
@@ -59,36 +99,52 @@ impl GpuDevice {
                     Some(&mut context),
                 ) && let (Some(device), Some(context)) = (device, context)
                 {
-                    let multithread = context
-                        .cast::<ID3D11Multithread>()
-                        .context("D3D11 immediate context has no multithread protection")?;
-                    // This call returns the previous setting, not a success flag.
-                    let _ = multithread.SetMultithreadProtected(true);
-                    if !multithread.GetMultithreadProtected().as_bool() {
-                        bail!("D3D11 immediate context multithread protection is disabled");
-                    }
-                    let video_device = device
-                        .cast::<ID3D11VideoDevice>()
-                        .context("D3D11 device does not expose video processing")?;
-                    let video_context = context
-                        .cast::<ID3D11VideoContext>()
-                        .context("D3D11 context does not expose video processing")?;
-                    return Ok(Arc::new(Self {
-                        device,
-                        context,
-                        video_device,
-                        video_context,
-                        context_lock: Mutex::new(()),
-                        video_processor: Mutex::new(None),
-                    }));
+                    return Self::from_device_and_context(device, context);
                 }
             }
         }
         bail!("D3D11CreateDevice failed for hardware and WARP drivers")
     }
 
+    /// Creates an independent D3D11 device on the same DXGI adapter so the
+    /// hardware MFT and VideoProcessorBlt never contend with Desktop Duplication's
+    /// `AcquireNextFrame` lock on the capture device.
+    pub fn create_on_same_adapter(&self) -> Result<Arc<Self>> {
+        unsafe {
+            let dxgi_device: IDXGIDevice = self
+                .device
+                .cast()
+                .context("D3D11 capture device does not expose IDXGIDevice")?;
+            let adapter = dxgi_device
+                .GetAdapter()
+                .context("cannot query DXGI adapter for capture device")?;
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("cannot create encoder D3D11 device on capture adapter")?;
+            let (Some(device), Some(context)) = (device, context) else {
+                bail!("encoder D3D11CreateDevice returned no device");
+            };
+            Self::from_device_and_context(device, context)
+        }
+    }
+
     pub fn device(&self) -> &ID3D11Device {
         &self.device
+    }
+
+    fn device_id(&self) -> usize {
+        self.device.as_raw() as usize
     }
 
     pub fn check_health(&self) -> Result<()> {
@@ -136,6 +192,58 @@ impl GpuDevice {
         texture.context("D3D11 texture creation returned no texture")
     }
 
+    fn create_shared_texture(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        bind_flags: u32,
+    ) -> Result<(ID3D11Texture2D, Option<usize>)> {
+        let shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut texture = None;
+        if unsafe {
+            self.device
+                .CreateTexture2D(&shared_desc, None, Some(&mut texture))
+        }
+        .is_ok()
+            && let Some(texture) = texture
+        {
+            let handle = texture
+                .cast::<IDXGIResource>()
+                .ok()
+                .and_then(|res| unsafe { res.GetSharedHandle().ok() })
+                .filter(|handle| !handle.is_invalid())
+                .map(|handle| handle.0 as usize);
+            return Ok((texture, handle));
+        }
+        let texture = self.create_texture(width, height, format, bind_flags)?;
+        Ok((texture, None))
+    }
+
+    fn open_shared_texture(&self, handle: usize) -> Result<ID3D11Texture2D> {
+        let mut texture: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.device
+                .OpenSharedResource(HANDLE(handle as *mut _), &mut texture)
+                .context("cannot open shared capture texture on encoder D3D11 device")?;
+        }
+        texture.context("OpenSharedResource returned no texture")
+    }
+
     pub fn copy_texture(&self, destination: &ID3D11Texture2D, source: &ID3D11Texture2D) {
         let _guard = self.lock_context();
         unsafe {
@@ -150,7 +258,7 @@ impl GpuDevice {
         input_height: u32,
         output_width: u32,
         output_height: u32,
-    ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+    ) -> Result<(u64, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
         let mut cache = self
             .video_processor
             .lock()
@@ -161,7 +269,11 @@ impl GpuDevice {
             && cached.output_width == output_width
             && cached.output_height == output_height
         {
-            return Ok((cached.enumerator.clone(), cached.processor.clone()));
+            return Ok((
+                cached.generation,
+                cached.enumerator.clone(),
+                cached.processor.clone(),
+            ));
         }
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -204,7 +316,53 @@ impl GpuDevice {
                 .CreateVideoProcessor(&enumerator, 0)
                 .context("cannot create a D3D11 video processor")?
         };
+        let input_rect = RECT {
+            left: 0,
+            top: 0,
+            right: input_width as i32,
+            bottom: input_height as i32,
+        };
+        let output_rect = RECT {
+            left: 0,
+            top: 0,
+            right: output_width as i32,
+            bottom: output_height as i32,
+        };
+        // Bitfield layout documented by D3D11_VIDEO_PROCESSOR_COLOR_SPACE:
+        // bit 2 clear = BT.601, bits 4..5 = nominal range (1 limited, 2 full).
+        let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
+        {
+            let _guard = self.lock_context();
+            unsafe {
+                self.video_context
+                    .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(&processor, &output_color);
+                self.video_context.VideoProcessorSetStreamSourceRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&input_rect),
+                );
+                self.video_context.VideoProcessorSetStreamDestRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&output_rect),
+                );
+                self.video_context.VideoProcessorSetOutputTargetRect(
+                    &processor,
+                    true,
+                    Some(&output_rect),
+                );
+            }
+        }
+        let generation = NEXT_VP_GENERATION.fetch_add(1, Ordering::Relaxed);
         *cache = Some(CachedVideoProcessor {
+            generation,
             input_width,
             input_height,
             output_width,
@@ -212,12 +370,147 @@ impl GpuDevice {
             enumerator: enumerator.clone(),
             processor: processor.clone(),
         });
-        Ok((enumerator, processor))
+        Ok((generation, enumerator, processor))
+    }
+
+    fn create_input_view(
+        &self,
+        input: &ID3D11Texture2D,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+    ) -> Result<ID3D11VideoProcessorInputView> {
+        let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut input_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(
+                input,
+                enumerator,
+                &input_view_desc,
+                Some(&mut input_view),
+            )?;
+        }
+        input_view.context("D3D11 input view creation returned no view")
+    }
+
+    fn create_output_view(
+        &self,
+        output: &ID3D11Texture2D,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut output_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorOutputView(
+                output,
+                enumerator,
+                &output_view_desc,
+                Some(&mut output_view),
+            )?;
+        }
+        output_view.context("D3D11 output view creation returned no view")
+    }
+
+    fn blt_with_views(
+        &self,
+        processor: &ID3D11VideoProcessor,
+        input_view: ID3D11VideoProcessorInputView,
+        output_view: &ID3D11VideoProcessorOutputView,
+    ) -> Result<()> {
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            OutputIndex: 0,
+            InputFrameOrField: 0,
+            PastFrames: 0,
+            FutureFrames: 0,
+            ppPastSurfaces: std::ptr::null_mut(),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
+            ppFutureSurfaces: std::ptr::null_mut(),
+            ppPastSurfacesRight: std::ptr::null_mut(),
+            pInputSurfaceRight: ManuallyDrop::new(None),
+            ppFutureSurfacesRight: std::ptr::null_mut(),
+        };
+        let _guard = self.lock_context();
+        unsafe {
+            let result = self.video_context.VideoProcessorBlt(
+                processor,
+                output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
+            result.context("D3D11 BGRA to NV12 conversion failed")?;
+            // Flush queued video-processor work so an asynchronous hardware MFT
+            // reading this NV12 surface sees the converted frame immediately.
+            self.context.Flush();
+        }
+        Ok(())
+    }
+
+    /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
+    /// reusing cached video-processor input and output views keyed by device and
+    /// processor generation.
+    pub fn convert_bgra_to_nv12_cached(
+        &self,
+        input: &ID3D11Texture2D,
+        (input_width, input_height): (u32, u32),
+        input_view_cache: &CachedInputView,
+        output: &ID3D11Texture2D,
+        (output_width, output_height): (u32, u32),
+        output_view_cache: &CachedOutputView,
+    ) -> Result<()> {
+        let (generation, enumerator, processor) =
+            self.video_processor_for(input_width, input_height, output_width, output_height)?;
+        let device_id = self.device_id();
+        let input_view = {
+            let mut slot = input_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_dev, cached_gen, view)) = slot.as_ref()
+                && *cached_dev == device_id
+                && *cached_gen == generation
+            {
+                view.clone()
+            } else {
+                let view = self.create_input_view(input, &enumerator)?;
+                *slot = Some((device_id, generation, view.clone()));
+                view
+            }
+        };
+        let output_view = {
+            let mut slot = output_view_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_dev, cached_gen, view)) = slot.as_ref()
+                && *cached_dev == device_id
+                && *cached_gen == generation
+            {
+                view.clone()
+            } else {
+                let view = self.create_output_view(output, &enumerator)?;
+                *slot = Some((device_id, generation, view.clone()));
+                view
+            }
+        };
+        self.blt_with_views(&processor, input_view, &output_view)
     }
 
     /// Converts a full-range BGRA texture to limited-range BT.601 NV12 on the GPU,
     /// matching the software fallback conversion in `nv12.rs`. Scaling is performed
     /// when the output dimensions differ from the input dimensions.
+    #[cfg(test)]
     pub fn convert_bgra_to_nv12(
         &self,
         input: &ID3D11Texture2D,
@@ -235,116 +528,15 @@ impl GpuDevice {
         if output_desc.Format != DXGI_FORMAT_NV12 {
             bail!("GPU output texture is not NV12");
         }
-        let (enumerator, processor) = self.video_processor_for(
+        let (_, enumerator, processor) = self.video_processor_for(
             input_desc.Width,
             input_desc.Height,
             output_desc.Width,
             output_desc.Height,
         )?;
-        let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-        let mut input_view = None;
-        unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                input,
-                &enumerator,
-                &input_view_desc,
-                Some(&mut input_view),
-            )?;
-        }
-        let input_view = input_view.context("D3D11 input view creation returned no view")?;
-        let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut output_view = None;
-        unsafe {
-            self.video_device.CreateVideoProcessorOutputView(
-                output,
-                &enumerator,
-                &output_view_desc,
-                Some(&mut output_view),
-            )?;
-        }
-        let output_view = output_view.context("D3D11 output view creation returned no view")?;
-
-        let input_rect = RECT {
-            left: 0,
-            top: 0,
-            right: input_desc.Width as i32,
-            bottom: input_desc.Height as i32,
-        };
-        let output_rect = RECT {
-            left: 0,
-            top: 0,
-            right: output_desc.Width as i32,
-            bottom: output_desc.Height as i32,
-        };
-        // Bitfield layout documented by D3D11_VIDEO_PROCESSOR_COLOR_SPACE:
-        // bit 2 clear = BT.601, bits 4..5 = nominal range (1 limited, 2 full).
-        let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
-        let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
-        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: true.into(),
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: std::ptr::null_mut(),
-            pInputSurface: ManuallyDrop::new(Some(input_view)),
-            ppFutureSurfaces: std::ptr::null_mut(),
-            ppPastSurfacesRight: std::ptr::null_mut(),
-            pInputSurfaceRight: ManuallyDrop::new(None),
-            ppFutureSurfacesRight: std::ptr::null_mut(),
-        };
-        let _guard = self.lock_context();
-        unsafe {
-            self.video_context
-                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            self.video_context
-                .VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
-            self.video_context
-                .VideoProcessorSetOutputColorSpace(&processor, &output_color);
-            self.video_context.VideoProcessorSetStreamSourceRect(
-                &processor,
-                0,
-                true,
-                Some(&input_rect),
-            );
-            self.video_context.VideoProcessorSetStreamDestRect(
-                &processor,
-                0,
-                true,
-                Some(&output_rect),
-            );
-            self.video_context.VideoProcessorSetOutputTargetRect(
-                &processor,
-                true,
-                Some(&output_rect),
-            );
-            let result = self.video_context.VideoProcessorBlt(
-                &processor,
-                &output_view,
-                0,
-                std::slice::from_ref(&stream),
-            );
-            let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
-            result.context("D3D11 BGRA to NV12 conversion failed")?;
-            // Flush queued video-processor work so an asynchronous hardware MFT
-            // reading this NV12 surface sees the converted frame immediately.
-            self.context.Flush();
-        }
-        Ok(())
+        let input_view = self.create_input_view(input, &enumerator)?;
+        let output_view = self.create_output_view(output, &enumerator)?;
+        self.blt_with_views(&processor, input_view, &output_view)
     }
 
     /// Reads a BGRA or NV12 texture into tightly packed CPU memory. This is the
@@ -440,23 +632,30 @@ pub fn texture_is_unshared(texture: &ID3D11Texture2D) -> bool {
 }
 
 pub struct GpuTexture {
-    device: Arc<GpuDevice>,
+    // Drop views and cross-device handles before the owning capture texture and device.
+    input_view: CachedInputView,
+    opened_on_encoder: Mutex<Option<(usize, ID3D11Texture2D)>>,
+    shared_handle: Option<usize>,
     texture: ID3D11Texture2D,
+    device: Arc<GpuDevice>,
     width: u32,
     height: u32,
 }
 
 impl GpuTexture {
     pub fn new(device: Arc<GpuDevice>, width: u32, height: u32) -> Result<Arc<Self>> {
-        let texture = device.create_texture(
+        let (texture, shared_handle) = device.create_shared_texture(
             width,
             height,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D11_BIND_RENDER_TARGET.0 as u32,
         )?;
         Ok(Arc::new(Self {
-            device,
+            input_view: Mutex::new(None),
+            opened_on_encoder: Mutex::new(None),
+            shared_handle,
             texture,
+            device,
             width,
             height,
         }))
@@ -472,6 +671,52 @@ impl GpuTexture {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    pub fn is_shareable(&self) -> bool {
+        self.shared_handle.is_some()
+    }
+
+    fn texture_for_device(&self, target: &GpuDevice) -> Result<ID3D11Texture2D> {
+        if target.device_id() == self.device.device_id() {
+            return Ok(self.texture.clone());
+        }
+        let handle = self
+            .shared_handle
+            .context("capture texture does not expose a DXGI shared handle")?;
+        let target_id = target.device_id();
+        let mut cache = self
+            .opened_on_encoder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_id, texture)) = cache.as_ref()
+            && *cached_id == target_id
+        {
+            return Ok(texture.clone());
+        }
+        let opened = target.open_shared_texture(handle)?;
+        *cache = Some((target_id, opened.clone()));
+        Ok(opened)
+    }
+
+    /// Converts this capture texture to NV12 on `target` (either the capture device
+    /// or an isolated same-adapter encoder device), reusing cached video-processor views.
+    pub fn convert_to_nv12_on(
+        &self,
+        target: &GpuDevice,
+        output: &ID3D11Texture2D,
+        output_dims: (u32, u32),
+        output_view_cache: &CachedOutputView,
+    ) -> Result<()> {
+        let input = self.texture_for_device(target)?;
+        target.convert_bgra_to_nv12_cached(
+            &input,
+            (self.width, self.height),
+            &self.input_view,
+            output,
+            output_dims,
+            output_view_cache,
+        )
     }
 }
 
@@ -545,6 +790,98 @@ mod tests {
         }
         device.convert_bgra_to_nv12(&input, &output).unwrap();
         let gpu_nv12 = device.read_texture(&output).unwrap();
+        let mut cpu_nv12 = Vec::new();
+        crate::nv12::pixels_to_nv12(
+            &bgra,
+            width,
+            height,
+            crate::pixel_format::PixelFormat::Bgra,
+            &mut cpu_nv12,
+        )
+        .unwrap();
+        assert_eq!(gpu_nv12.len(), cpu_nv12.len());
+        for (index, (gpu, cpu)) in gpu_nv12.iter().zip(cpu_nv12.iter()).enumerate() {
+            assert!(
+                gpu.abs_diff(*cpu) <= 3,
+                "byte {index}: gpu {gpu} != cpu {cpu}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_cross_device_shared_cached_conversion_matches_cpu_nv12() {
+        let Ok(capture_device) = GpuDevice::create() else {
+            return;
+        };
+        let Ok(encode_device) = capture_device.create_on_same_adapter() else {
+            return;
+        };
+        let width = 64_u32;
+        let height = 32_u32;
+        let capture_tex = GpuTexture::new(capture_device.clone(), width, height).unwrap();
+        let output = match encode_device.create_texture(
+            width,
+            height,
+            DXGI_FORMAT_NV12,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        ) {
+            Ok(texture) => texture,
+            Err(_) => return,
+        };
+        let output_view = Mutex::new(None);
+        let bgra = vec![[48_u8, 112, 176, 255]; (width * height) as usize]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let upload_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut upload = None;
+        unsafe {
+            capture_device
+                .device()
+                .CreateTexture2D(&upload_desc, None, Some(&mut upload))
+                .unwrap();
+        }
+        let upload = upload.unwrap();
+        {
+            let _guard = capture_device.lock_context();
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                capture_device
+                    .context
+                    .Map(&upload, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                    .unwrap();
+                for row in 0..height as usize {
+                    let dst = (mapped.pData as *mut u8).add(row * mapped.RowPitch as usize);
+                    let src = &bgra[row * width as usize * 4..(row + 1) * width as usize * 4];
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+                }
+                capture_device.context.Unmap(&upload, 0);
+            }
+        }
+        capture_device.copy_texture(capture_tex.texture(), &upload);
+
+        // Run twice so both cache-miss and cache-hit view paths are exercised.
+        for _ in 0..2 {
+            capture_tex
+                .convert_to_nv12_on(&encode_device, &output, (width, height), &output_view)
+                .unwrap();
+        }
+        assert!(texture_is_unshared(&output));
+        let gpu_nv12 = encode_device.read_texture(&output).unwrap();
         let mut cpu_nv12 = Vec::new();
         crate::nv12::pixels_to_nv12(
             &bgra,
