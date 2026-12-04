@@ -2938,6 +2938,13 @@ mod tests {
         #[derive(Clone)]
         enum BenchEvent {
             Poll,
+            SendFrame {
+                frame: usize,
+            },
+            SendRepair {
+                frame: usize,
+                part: usize,
+            },
             Data {
                 frame: usize,
                 part: usize,
@@ -3129,12 +3136,6 @@ mod tests {
         }
 
         fn build_scenario(profile: &str, loss_rate: f64) -> Vec<BenchFrame> {
-            let bitrate = if profile == "1080p60" {
-                15_000_000.0
-            } else {
-                35_000_000.0
-            };
-            let wire_rate = bitrate * 1.5;
             let mut frames = Vec::with_capacity(FRAME_COUNT);
             for index in 0..FRAME_COUNT {
                 let key = index % 120 == 0;
@@ -3178,7 +3179,6 @@ mod tests {
                 let lost_initially = losses[..packets.len()].to_vec();
                 let parity_lost_initially = losses[packets.len()..].to_vec();
                 let capture_us = (index as u64 * 1_000_000) / 60;
-                let _serialization_us = (size as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
                 frames.push(BenchFrame {
                     seq,
                     key,
@@ -3190,6 +3190,38 @@ mod tests {
                 });
             }
             frames
+        }
+
+        fn serialize_packet(
+            link_busy_until_us: &mut u64,
+            ready_us: u64,
+            packet_len: usize,
+            wire_rate: f64,
+        ) -> u64 {
+            let duration_us = (packet_len as f64 * 8.0 / wire_rate * 1_000_000.0).ceil() as u64;
+            *link_busy_until_us = (*link_busy_until_us).max(ready_us) + duration_us;
+            *link_busy_until_us
+        }
+
+        #[test]
+        fn shared_link_serializes_overlapping_frames_and_repairs() {
+            let mut link_busy_until_us = 0;
+            let wire_rate = 8_000_000.0;
+            // A frame's data and parity still occupy the link when the next
+            // frame and then a repair become ready to send.
+            let data = serialize_packet(&mut link_busy_until_us, 0, 1000, wire_rate);
+            let parity = serialize_packet(&mut link_busy_until_us, 0, 1000, wire_rate);
+            let next_frame = serialize_packet(&mut link_busy_until_us, 500, 1000, wire_rate);
+            let repair = serialize_packet(&mut link_busy_until_us, 700, 1000, wire_rate);
+            let next_repair = serialize_packet(&mut link_busy_until_us, 700, 1000, wire_rate);
+            assert_eq!(
+                [data, parity, next_frame, repair, next_repair],
+                [1000, 2000, 3000, 4000, 5000]
+            );
+            assert_eq!(
+                serialize_packet(&mut link_busy_until_us, 10_000, 1000, wire_rate),
+                11_000
+            );
         }
 
         fn run_reassembly_scenario(profile: &str, loss_rate: f64) -> serde_json::Value {
@@ -3204,32 +3236,11 @@ mod tests {
             let mut event_id = 0u32;
             let mut jitter_rng = 12345u64;
             for (index, frame) in frames.iter().enumerate() {
-                let mut offset = 0u64;
-                for (part, packet) in frame.packets.iter().enumerate() {
-                    if !frame.lost_initially[part] {
-                        let jitter = rng_next(&mut jitter_rng) % 2_000;
-                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
-                        events.insert(
-                            (at, event_id),
-                            BenchEvent::Data {
-                                frame: index,
-                                part,
-                                repair: false,
-                            },
-                        );
-                        event_id += 1;
-                    }
-                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
-                }
-                for (part, packet) in frame.parity_packets.iter().enumerate() {
-                    if !frame.parity_lost_initially[part] {
-                        let jitter = rng_next(&mut jitter_rng) % 2_000;
-                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
-                        events.insert((at, event_id), BenchEvent::Parity { frame: index, part });
-                        event_id += 1;
-                    }
-                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
-                }
+                events.insert(
+                    (frame.capture_us, event_id),
+                    BenchEvent::SendFrame { frame: index },
+                );
+                event_id += 1;
             }
             let end_us = frames.last().map_or(0, |frame| frame.capture_us) + 2_000_000;
             for at in (0..end_us).step_by(5_000) {
@@ -3243,9 +3254,69 @@ mod tests {
             let mut metrics = BenchMetrics::default();
             let mut completed_at: Vec<Option<u64>> = vec![None; frames.len()];
             let mut repair_rng = 77u64;
+            let mut link_busy_until_us = 0u64;
             while let Some(((at, _), event)) = events.pop_first() {
                 let now = base + Duration::from_micros(at);
                 let actions = match event {
+                    BenchEvent::SendFrame { frame: index } => {
+                        let frame = &frames[index];
+                        for (part, packet) in frame.packets.iter().enumerate() {
+                            let sent_at = serialize_packet(
+                                &mut link_busy_until_us,
+                                at,
+                                packet.len(),
+                                wire_rate,
+                            );
+                            if !frame.lost_initially[part] {
+                                let jitter = rng_next(&mut jitter_rng) % 2_000;
+                                events.insert(
+                                    (sent_at + ONE_WAY_US + jitter, event_id),
+                                    BenchEvent::Data {
+                                        frame: index,
+                                        part,
+                                        repair: false,
+                                    },
+                                );
+                                event_id += 1;
+                            }
+                        }
+                        for (part, packet) in frame.parity_packets.iter().enumerate() {
+                            let sent_at = serialize_packet(
+                                &mut link_busy_until_us,
+                                at,
+                                packet.len(),
+                                wire_rate,
+                            );
+                            if !frame.parity_lost_initially[part] {
+                                let jitter = rng_next(&mut jitter_rng) % 2_000;
+                                events.insert(
+                                    (sent_at + ONE_WAY_US + jitter, event_id),
+                                    BenchEvent::Parity { frame: index, part },
+                                );
+                                event_id += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    BenchEvent::SendRepair { frame, part } => {
+                        let sent_at = serialize_packet(
+                            &mut link_busy_until_us,
+                            at,
+                            frames[frame].packets[part].len(),
+                            wire_rate,
+                        );
+                        let jitter = rng_next(&mut jitter_rng) % 2_000;
+                        events.insert(
+                            (sent_at + ONE_WAY_US + jitter, event_id),
+                            BenchEvent::Data {
+                                frame,
+                                part,
+                                repair: true,
+                            },
+                        );
+                        event_id += 1;
+                        continue;
+                    }
                     BenchEvent::Poll => {
                         let started = Instant::now();
                         let before = AllocSnapshot::now();
@@ -3328,12 +3399,10 @@ mod tests {
                             for part in parts {
                                 if part < frames[index].packets.len() {
                                     events.insert(
-                                        (at + REPAIR_TURNAROUND_US, event_id),
-                                        BenchEvent::Data {
-                                            frame: index,
-                                            part,
-                                            repair: true,
-                                        },
+                                        // The request reaches the sender before
+                                        // the response traverses the shared link.
+                                        (at + REPAIR_TURNAROUND_US - ONE_WAY_US, event_id),
+                                        BenchEvent::SendRepair { frame: index, part },
                                     );
                                     event_id += 1;
                                 }

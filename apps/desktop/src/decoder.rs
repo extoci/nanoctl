@@ -21,7 +21,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -87,11 +87,69 @@ struct CompressedBlockPool {
     state: Mutex<CompressedBlockPoolState>,
 }
 
+struct CompressedBlockSource {
+    pool: Arc<CompressedBlockPool>,
+    callback_ref_pending: AtomicBool,
+}
+
+impl CompressedBlockSource {
+    /// Safety: `raw` must be the exact raw pointer produced by `Arc::into_raw`
+    /// for this `CompressedBlockSource` (preserving `Arc` header provenance),
+    /// and must remain valid for the duration of this call.
+    unsafe fn take_callback_reference(raw: *const Self) -> Option<Arc<Self>> {
+        if unsafe { (*raw).callback_ref_pending.swap(false, Ordering::AcqRel) } {
+            // The creation guard keeps this source alive if FreeBlock runs before
+            // CMBlockBufferCreateWithMemoryBlock returns an error.
+            Some(unsafe { Arc::from_raw(raw) })
+        } else {
+            None
+        }
+    }
+}
+
+struct CompressedBlockSourceGuard {
+    _source: Arc<CompressedBlockSource>,
+    raw_callback_ref: *const CompressedBlockSource,
+    transferred: bool,
+}
+
+impl CompressedBlockSourceGuard {
+    fn new(pool: Arc<CompressedBlockPool>) -> Self {
+        let source = Arc::new(CompressedBlockSource {
+            pool,
+            callback_ref_pending: AtomicBool::new(true),
+        });
+        let raw_callback_ref = Arc::into_raw(source.clone());
+        Self {
+            _source: source,
+            raw_callback_ref,
+            transferred: false,
+        }
+    }
+
+    fn refcon(&self) -> *mut c_void {
+        self.raw_callback_ref as *mut c_void
+    }
+
+    fn transfer_to_block(mut self) {
+        self.transferred = true;
+    }
+}
+
+impl Drop for CompressedBlockSourceGuard {
+    fn drop(&mut self) {
+        if !self.transferred {
+            drop(unsafe { CompressedBlockSource::take_callback_reference(self.raw_callback_ref) });
+        }
+    }
+}
+
 extern "C" fn allocate_compressed_block(refcon: *mut c_void, size: usize) -> *mut c_void {
     if refcon.is_null() || size == 0 {
         return ptr::null_mut();
     }
-    let pool = unsafe { &*(refcon as *const CompressedBlockPool) };
+    let source = unsafe { &*(refcon as *const CompressedBlockSource) };
+    let pool = &source.pool;
     let mut state = match pool.state.lock() {
         Ok(state) => state,
         Err(poisoned) => poisoned.into_inner(),
@@ -119,27 +177,35 @@ extern "C" fn allocate_compressed_block(refcon: *mut c_void, size: usize) -> *mu
 }
 
 extern "C" fn free_compressed_block(refcon: *mut c_void, doomed: *mut c_void, _size: usize) {
-    if refcon.is_null() || doomed.is_null() {
+    if refcon.is_null() {
         return;
     }
-    let pool = unsafe { Arc::from_raw(refcon as *const CompressedBlockPool) };
-    let mut state = match pool.state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
-        let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
-        const MAX_CACHED_BLOCKS: usize = 12;
-        const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_CACHED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-        if capacity <= MAX_CACHED_BLOCK_BYTES
-            && state.available.len() < MAX_CACHED_BLOCKS
-            && state.available_bytes + capacity <= MAX_CACHED_TOTAL_BYTES
-        {
-            state.available_bytes += capacity;
-            state.available.push(block);
+    let raw = refcon as *const CompressedBlockSource;
+    if doomed.is_null() {
+        drop(unsafe { CompressedBlockSource::take_callback_reference(raw) });
+        return;
+    }
+    {
+        let pool = unsafe { &(*raw).pool };
+        let mut state = match pool.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
+            let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
+            const MAX_CACHED_BLOCKS: usize = 12;
+            const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+            const MAX_CACHED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+            if capacity <= MAX_CACHED_BLOCK_BYTES
+                && state.available.len() < MAX_CACHED_BLOCKS
+                && state.available_bytes + capacity <= MAX_CACHED_TOTAL_BYTES
+            {
+                state.available_bytes += capacity;
+                state.available.push(block);
+            }
         }
     }
+    drop(unsafe { CompressedBlockSource::take_callback_reference(raw) });
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -490,12 +556,12 @@ impl Decoder {
         }
         #[cfg(test)]
         let block_started = Instant::now();
-        let pool_refcon = Arc::into_raw(self.block_pool.clone()) as *mut c_void;
+        let block_source_guard = CompressedBlockSourceGuard::new(self.block_pool.clone());
         let block_source = CMBlockBufferCustomBlockSource {
             version: 0,
             allocate_block: Some(allocate_compressed_block),
             free_block: Some(free_compressed_block),
-            refcon: pool_refcon,
+            refcon: block_source_guard.refcon(),
         };
         let mut block: CMBlockBufferRef = ptr::null_mut();
         let status = unsafe {
@@ -512,11 +578,9 @@ impl Decoder {
             )
         };
         if status != 0 || block.is_null() {
-            // CoreMedia does not specify whether a partially-created block consumed
-            // the custom source. Leak the one Arc reference on this rare failure
-            // rather than risk a use-after-free in the block free callback.
             bail!("CMBlockBuffer creation failed ({status})")
         }
+        block_source_guard.transfer_to_block();
         #[cfg(test)]
         {
             self.last_decode_stage_ns[1] = block_started.elapsed().as_nanos() as u64;
@@ -847,13 +911,17 @@ mod tests {
     #[test]
     fn compressed_block_pool_reuses_memory_and_balances_refcounts() {
         let pool = Arc::new(CompressedBlockPool::default());
-        let pool_ref = Arc::into_raw(pool.clone()) as *mut c_void;
+        let source = CompressedBlockSourceGuard::new(pool.clone());
+        let pool_ref = source.refcon();
+        source.transfer_to_block();
         let first = allocate_compressed_block(pool_ref, 1024);
         assert!(!first.is_null());
         unsafe { first.cast::<u8>().write_bytes(0x5a, 1024) };
         free_compressed_block(pool_ref, first, 1024);
 
-        let pool_ref = Arc::into_raw(pool.clone()) as *mut c_void;
+        let source = CompressedBlockSourceGuard::new(pool.clone());
+        let pool_ref = source.refcon();
+        source.transfer_to_block();
         let second = allocate_compressed_block(pool_ref, 512);
         assert_eq!(first, second);
         free_compressed_block(pool_ref, second, 512);
@@ -862,6 +930,41 @@ mod tests {
         assert!(state.in_use.is_empty());
         drop(state);
         assert_eq!(Arc::strong_count(&pool), 1);
+    }
+
+    #[test]
+    fn compressed_block_source_releases_pool_on_callback() {
+        let pool = Arc::new(CompressedBlockPool::default());
+        let weak = Arc::downgrade(&pool);
+        let source = CompressedBlockSourceGuard::new(pool.clone());
+        let refcon = source.refcon();
+        let block = allocate_compressed_block(refcon, 1024);
+        assert!(!block.is_null());
+        source.transfer_to_block();
+        drop(pool);
+        assert!(weak.upgrade().is_some());
+        free_compressed_block(refcon, block, 1024);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn compressed_block_source_releases_pool_on_creation_failure() {
+        for callback_called in [false, true] {
+            let pool = Arc::new(CompressedBlockPool::default());
+            let weak = Arc::downgrade(&pool);
+            let source = CompressedBlockSourceGuard::new(pool.clone());
+            if callback_called {
+                let refcon = source.refcon();
+                let block = allocate_compressed_block(refcon, 1024);
+                assert!(!block.is_null());
+                free_compressed_block(refcon, block, 1024);
+            }
+            // An error return drops the guard, whether FreeBlock ran or not.
+            drop(source);
+            assert_eq!(Arc::strong_count(&pool), 1);
+            drop(pool);
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]
