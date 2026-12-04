@@ -3654,6 +3654,7 @@ dependencies = [
  "hidapi",
  "image",
  "libc",
+ "memchr",
  "objc2",
  "objc2-app-kit",
  "opus",

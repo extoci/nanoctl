@@ -1,10 +1,13 @@
 use crate::audio::AudioPlayer;
+#[cfg(all(test, target_os = "macos"))]
+use crate::decoder::ParameterSets;
 use crate::decoder::{Codec, Decoder, SendFrame};
 use crate::protocol::*;
 use anyhow::{Context, Result, anyhow};
 use async_channel::{Receiver, Sender};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use smallvec::SmallVec;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -515,7 +518,7 @@ async fn connect_once(
     let socket = Arc::new(bind_udp_for_target(target).await?);
 
     // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
-    let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, 0, token, &[]);
+    let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, UDP_CAP_VIDEO_FEC, token, &[]);
     let handshake_start = Instant::now();
     let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
     let mut recv_buf = vec![0u8; 65_536];
@@ -719,6 +722,12 @@ async fn connect_once(
                             apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
                         }
                     }
+                    UdpPacketKind::VideoFec => {
+                        let actions = video.receive_fec(payload, now);
+                        for action in actions {
+                            apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+                        }
+                    }
                     UdpPacketKind::Audio => {
                         if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
                             if let Some(player) = &mut audio_player {
@@ -888,7 +897,9 @@ async fn apply_video_action(
 ) {
     match action {
         VideoAction::Decode { seq, au, key } => {
-            if decoder.decode(&au, key, seq).is_err() {
+            let failed = decoder.decode(&au, key, seq).is_err();
+            video.recycle_decoded_frame(au);
+            if failed {
                 for follow_up in video.on_decoder_fault(Instant::now()) {
                     if let VideoAction::RequestKeyframe = follow_up {
                         let pkt = encode_udp_packet(UdpPacketKind::KeyframeReq, 0, token, &[]);
@@ -909,20 +920,312 @@ async fn apply_video_action(
     }
 }
 
+const VIDEO_FEC_FLAG: u8 = 0x10;
+const VIDEO_FEC_HEADER_LEN: usize = 10;
+const VIDEO_FEC_MAX_DATA_SHARDS: usize = 239;
+const VIDEO_FEC_MAX_PARITY_SHARDS: usize = 16;
+const VIDEO_FRAGMENT_STRIDE: usize = 1160;
+const VIDEO_FEC_MAX_SHARD_LEN: usize = 2 + VIDEO_FRAGMENT_STRIDE;
+const VIDEO_MAX_TRACKED_PARTS: usize = 1024;
+const VIDEO_PART_BITMAP_WORDS: usize = VIDEO_MAX_TRACKED_PARTS / 64;
+
+struct Gf256Tables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+fn gf256_tables() -> &'static Gf256Tables {
+    static TABLES: std::sync::OnceLock<Gf256Tables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x = 1u16;
+        for i in 0..255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if x & 0x100 != 0 {
+                x ^= 0x11d;
+            }
+        }
+        exp[510] = exp[0];
+        exp[511] = exp[1];
+        Gf256Tables { exp, log }
+    })
+}
+
+#[inline]
+fn gf256_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let tables = gf256_tables();
+    tables.exp[usize::from(tables.log[usize::from(a)]) + usize::from(tables.log[usize::from(b)])]
+}
+
+#[inline]
+fn gf256_inv(a: u8) -> u8 {
+    debug_assert_ne!(a, 0);
+    let tables = gf256_tables();
+    tables.exp[255 - usize::from(tables.log[usize::from(a)])]
+}
+
+#[inline]
+fn cauchy_coef(parity_idx: usize, data_idx: usize, parity_count: usize) -> u8 {
+    gf256_inv((parity_idx as u8) ^ ((parity_count + data_idx) as u8))
+}
+
+struct Gf256NibbleTables {
+    lo: [u8; 16],
+    hi: [u8; 16],
+}
+
+impl Gf256NibbleTables {
+    #[inline]
+    fn new(coef: u8) -> Self {
+        let mut lo = [0u8; 16];
+        let mut hi = [0u8; 16];
+        for i in 0..16u8 {
+            lo[usize::from(i)] = gf256_mul(coef, i);
+            hi[usize::from(i)] = gf256_mul(coef, i << 4);
+        }
+        Self { lo, hi }
+    }
+}
+
+#[inline]
+fn gf256_xor_mul_scalar(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d ^= tables.lo[usize::from(s & 0x0f)] ^ tables.hi[usize::from(s >> 4)];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_xor_mul_ssse3(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let len = src.len().min(dst.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm_set1_epi8(0x0f);
+        let lo = _mm_loadu_si128(tables.lo.as_ptr().cast());
+        let hi = _mm_loadu_si128(tables.hi.as_ptr().cast());
+        while offset + 16 <= len {
+            let input = _mm_loadu_si128(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm_and_si128(input, low_mask);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(input, 4), low_mask);
+            let product = _mm_xor_si128(_mm_shuffle_epi8(lo, lo_idx), _mm_shuffle_epi8(hi, hi_idx));
+            let current = _mm_loadu_si128(dst.as_ptr().add(offset).cast());
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(offset).cast(),
+                _mm_xor_si128(current, product),
+            );
+            offset += 16;
+        }
+    }
+    gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn gf256_xor_mul_neon(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let len = src.len().min(dst.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = vdupq_n_u8(0x0f);
+        let lo = vld1q_u8(tables.lo.as_ptr());
+        let hi = vld1q_u8(tables.hi.as_ptr());
+        while offset + 16 <= len {
+            let input = vld1q_u8(src.as_ptr().add(offset));
+            let lo_idx = vandq_u8(input, low_mask);
+            let hi_idx = vshrq_n_u8::<4>(input);
+            let product = veorq_u8(vqtbl1q_u8(lo, lo_idx), vqtbl1q_u8(hi, hi_idx));
+            let current = vld1q_u8(dst.as_ptr().add(offset));
+            vst1q_u8(dst.as_mut_ptr().add(offset), veorq_u8(current, product));
+            offset += 16;
+        }
+    }
+    gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
+}
+
+#[inline]
+fn gf256_xor_mul(dst: &mut [u8], src: &[u8], coef: u8) {
+    debug_assert_eq!(dst.len(), src.len());
+    if coef == 1 {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d ^= *s;
+        }
+        return;
+    }
+    let tables = Gf256NibbleTables::new(coef);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            unsafe { gf256_xor_mul_ssse3(dst, src, &tables) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { gf256_xor_mul_neon(dst, src, &tables) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    gf256_xor_mul_scalar(dst, src, &tables);
+}
+
+fn xor_mul_in_place(bytes: &mut [u8], coef: u8) {
+    if coef == 1 {
+        return;
+    }
+    let tables = Gf256NibbleTables::new(coef);
+    for byte in bytes {
+        *byte = tables.lo[usize::from(*byte & 0x0f)] ^ tables.hi[usize::from(*byte >> 4)];
+    }
+}
+
+pub type VideoActions = SmallVec<[VideoAction; 2]>;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum VideoAction {
-    Decode { seq: u32, au: Vec<u8>, key: bool },
+    Decode {
+        seq: u32,
+        au: Vec<u8>,
+        key: bool,
+    },
     RequestKeyframe,
-    RequestRepair { seq: u32, missing_parts: Vec<u16> },
+    RequestRepair {
+        seq: u32,
+        missing_parts: SmallVec<[u16; 16]>,
+    },
+}
+
+#[derive(Default)]
+struct FecWorkspace {
+    matrix: Vec<u8>,
+    rhs: Vec<u8>,
+    missing: Vec<usize>,
+    parity_rows: Vec<(usize, usize, usize)>,
 }
 
 struct FragmentedFrame {
     key: bool,
     parts: u16,
-    got: Vec<Option<Vec<u8>>>,
+    storage: Vec<u8>,
+    part_lengths: [u16; VIDEO_MAX_TRACKED_PARTS],
+    received_parts: [u64; VIDEO_PART_BITMAP_WORDS],
     count: u16,
     first_seen: Instant,
     last_seen: Instant,
+    highest_part: u16,
+    hole_exposed_at: Option<Instant>,
+    fec_parity_count: u8,
+    fec_lengths: [u16; VIDEO_FEC_MAX_PARITY_SHARDS],
+    fec_received: u16,
+    fec_storage: Vec<u8>,
+}
+
+impl FragmentedFrame {
+    fn empty() -> Self {
+        Self {
+            key: false,
+            parts: 0,
+            storage: Vec::new(),
+            part_lengths: [0; VIDEO_MAX_TRACKED_PARTS],
+            received_parts: [0; VIDEO_PART_BITMAP_WORDS],
+            count: 0,
+            first_seen: Instant::now(),
+            last_seen: Instant::now(),
+            highest_part: 0,
+            hole_exposed_at: None,
+            fec_parity_count: 0,
+            fec_lengths: [0; VIDEO_FEC_MAX_PARITY_SHARDS],
+            fec_received: 0,
+            fec_storage: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, key: bool, parts: u16, now: Instant, storage: Vec<u8>) {
+        self.key = key;
+        self.parts = parts;
+        self.storage = storage;
+        self.storage
+            .resize(usize::from(parts) * VIDEO_FRAGMENT_STRIDE, 0);
+        self.part_lengths[..usize::from(parts)].fill(0);
+        self.received_parts.fill(0);
+        self.count = 0;
+        self.first_seen = now;
+        self.last_seen = now;
+        self.highest_part = 0;
+        self.hole_exposed_at = None;
+        self.fec_parity_count = 0;
+        self.fec_lengths.fill(0);
+        self.fec_received = 0;
+    }
+
+    fn has_part(&self, part: usize) -> bool {
+        self.received_parts[part / 64] & (1u64 << (part % 64)) != 0
+    }
+
+    fn write_data(&mut self, part: usize, payload: &[u8]) -> bool {
+        if part >= usize::from(self.parts)
+            || payload.len() > VIDEO_FRAGMENT_STRIDE
+            || self.has_part(part)
+        {
+            return false;
+        }
+        let start = part * VIDEO_FRAGMENT_STRIDE;
+        self.storage[start..start + payload.len()].copy_from_slice(payload);
+        self.part_lengths[part] = payload.len() as u16;
+        self.received_parts[part / 64] |= 1u64 << (part % 64);
+        self.count += 1;
+        self.highest_part = self.highest_part.max(part as u16);
+        true
+    }
+
+    fn write_fec(&mut self, parity_idx: usize, parity_count: usize, shard: &[u8]) -> bool {
+        if parity_idx >= parity_count
+            || parity_count > VIDEO_FEC_MAX_PARITY_SHARDS
+            || shard.len() > VIDEO_FEC_MAX_SHARD_LEN
+        {
+            return false;
+        }
+        let stride = VIDEO_FEC_MAX_SHARD_LEN;
+        let required = parity_count * stride;
+        if self.fec_storage.len() < required {
+            self.fec_storage.resize(required, 0);
+        }
+        if self.fec_lengths[parity_idx] == 0 {
+            let start = parity_idx * stride;
+            self.fec_storage[start..start + shard.len()].copy_from_slice(shard);
+            self.fec_lengths[parity_idx] = shard.len() as u16;
+            self.fec_received += 1;
+        }
+        self.fec_parity_count = parity_count as u8;
+        true
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let parts = usize::from(self.parts);
+        let mut write = 0usize;
+        for part in 0..parts {
+            let len = usize::from(self.part_lengths[part]);
+            let start = part * VIDEO_FRAGMENT_STRIDE;
+            if start != write {
+                self.storage.copy_within(start..start + len, write);
+            }
+            write += len;
+        }
+        self.storage.truncate(write);
+        std::mem::take(&mut self.storage)
+    }
 }
 
 struct ReorderedFrame {
@@ -940,7 +1243,11 @@ struct RepairRequestState {
 pub struct VideoReassembler {
     repair_enabled: bool,
     rtt_ms: Option<f64>,
-    fragments: HashMap<u32, FragmentedFrame>,
+    fragments: HashMap<u32, Box<FragmentedFrame>>,
+    #[allow(clippy::vec_box)]
+    spare_fragment_frames: Vec<Box<FragmentedFrame>>,
+    frame_buffers: Vec<Vec<u8>>,
+    fec_workspace: FecWorkspace,
     reordered: HashMap<u32, ReorderedFrame>,
     repair_requests: HashMap<u32, RepairRequestState>,
     repair_gap: Option<(u32, Instant)>,
@@ -951,7 +1258,9 @@ pub struct VideoReassembler {
     loss_scan_seq: Option<u32>,
     keyframe_seqs_in_flight: HashSet<u32>,
     keyframe_in_flight_at: Option<Instant>,
+    peer_sends_fec: bool,
     expected: Option<u32>,
+    last_delivered_seq: Option<u32>,
     newest: Option<u32>,
     waiting_key: bool,
     last_kf: Option<Instant>,
@@ -976,6 +1285,9 @@ impl VideoReassembler {
             repair_enabled,
             rtt_ms: None,
             fragments: HashMap::new(),
+            spare_fragment_frames: Vec::new(),
+            frame_buffers: Vec::new(),
+            fec_workspace: FecWorkspace::default(),
             reordered: HashMap::new(),
             repair_requests: HashMap::new(),
             repair_gap: None,
@@ -986,7 +1298,9 @@ impl VideoReassembler {
             loss_scan_seq: None,
             keyframe_seqs_in_flight: HashSet::new(),
             keyframe_in_flight_at: None,
+            peer_sends_fec: false,
             expected: None,
+            last_delivered_seq: None,
             newest: None,
             waiting_key: true,
             last_kf: None,
@@ -1029,8 +1343,8 @@ impl VideoReassembler {
         1u32 << attempts.saturating_sub(1).min(2)
     }
 
-    pub fn begin(&mut self, now: Instant) -> Vec<VideoAction> {
-        let mut actions = Vec::new();
+    pub fn begin(&mut self, now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
         self.request_keyframe_throttled(now, false, &mut actions);
         actions
     }
@@ -1053,21 +1367,99 @@ impl VideoReassembler {
         out
     }
 
-    pub fn on_decoder_fault(&mut self, now: Instant) -> Vec<VideoAction> {
-        let mut actions = Vec::new();
+    fn checkout_frame_buffer(&mut self, required: usize) -> Vec<u8> {
+        let mut buffer = self.frame_buffers.pop().unwrap_or_default();
+        if buffer.capacity() < required {
+            buffer.reserve(required - buffer.len());
+        }
+        buffer
+    }
+
+    fn recycle_frame_buffer(&mut self, buffer: Vec<u8>) {
+        if buffer.capacity() > 0
+            && buffer.capacity() <= 2 * 1024 * 1024
+            && self.frame_buffers.len() < 12
+        {
+            self.frame_buffers.push(buffer);
+        }
+    }
+
+    pub(crate) fn recycle_decoded_frame(&mut self, buffer: Vec<u8>) {
+        self.recycle_frame_buffer(buffer);
+    }
+
+    fn checkout_fragment(
+        &mut self,
+        key: bool,
+        parts: u16,
+        now: Instant,
+    ) -> Option<Box<FragmentedFrame>> {
+        if usize::from(parts) > VIDEO_MAX_TRACKED_PARTS {
+            return None;
+        }
+        let storage = self.checkout_frame_buffer(usize::from(parts) * VIDEO_FRAGMENT_STRIDE);
+        let mut entry = self
+            .spare_fragment_frames
+            .pop()
+            .unwrap_or_else(|| Box::new(FragmentedFrame::empty()));
+        entry.reset(key, parts, now, storage);
+        Some(entry)
+    }
+
+    fn recycle_fragment_entry(&mut self, mut entry: Box<FragmentedFrame>) {
+        let storage = std::mem::take(&mut entry.storage);
+        self.recycle_frame_buffer(storage);
+        if self.spare_fragment_frames.len() < 8 {
+            self.spare_fragment_frames.push(entry);
+        }
+    }
+
+    fn clear_fragmented_frames(&mut self) {
+        let entries: Vec<_> = self.fragments.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            self.recycle_fragment_entry(entry);
+        }
+    }
+
+    fn recycle_reordered(&mut self, entry: ReorderedFrame) {
+        self.recycle_frame_buffer(entry.au);
+    }
+
+    fn clear_reordered_frames(&mut self) {
+        let entries: Vec<_> = self.reordered.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            self.recycle_reordered(entry);
+        }
+    }
+
+    pub fn on_decoder_fault(&mut self, now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
         self.waiting_key = true;
-        self.reordered.clear();
+        self.clear_reordered_frames();
         self.request_keyframe_throttled(now, false, &mut actions);
         actions
     }
 
-    pub fn poll(&mut self, now: Instant) -> Vec<VideoAction> {
-        let mut actions = Vec::new();
+    pub fn poll(&mut self, now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
         self.expire_reorder_state(now, &mut actions);
         if self.waiting_key {
             self.request_keyframe_throttled(now, true, &mut actions);
         }
         actions
+    }
+
+    /// Older in-flight keyframes may initialize playback before the first
+    /// delivery or after a gap, but a delayed keyframe must never move playback
+    /// backward across an already presented frame.
+    fn can_accept_older_key(&self, seq: u32) -> bool {
+        if !self.waiting_key {
+            return false;
+        }
+        let Some(last_delivered) = self.last_delivered_seq else {
+            return true;
+        };
+        seq_distance(seq, last_delivered) > 0
     }
 
     fn is_keyframe_in_flight(&self, now: Instant) -> bool {
@@ -1081,7 +1473,7 @@ impl VideoReassembler {
         &mut self,
         now: Instant,
         respect_in_flight: bool,
-        actions: &mut Vec<VideoAction>,
+        actions: &mut VideoActions,
     ) {
         if respect_in_flight && self.is_keyframe_in_flight(now) {
             return;
@@ -1136,10 +1528,10 @@ impl VideoReassembler {
         }
     }
 
-    fn note_reference_chain_loss(&mut self, now: Instant, actions: &mut Vec<VideoAction>) {
+    fn note_reference_chain_loss(&mut self, now: Instant, actions: &mut VideoActions) {
         self.waiting_key = true;
         self.gaps += 1;
-        self.reordered.clear();
+        self.clear_reordered_frames();
         self.request_keyframe_throttled(now, false, actions);
     }
 
@@ -1187,28 +1579,38 @@ impl VideoReassembler {
         );
     }
 
-    fn request_missing_parts(&mut self, now: Instant, actions: &mut Vec<VideoAction>) {
+    fn request_missing_parts(&mut self, now: Instant, actions: &mut VideoActions) {
         if !self.repair_enabled {
             return;
         }
         self.refresh_repair_state(now);
-        let mut to_request: Vec<(u32, Vec<u16>)> = Vec::new();
+        let mut to_request: Vec<(u32, SmallVec<[u16; 16]>)> = Vec::new();
         for (&seq, entry) in &self.fragments {
             if let Some(expected) = self.expected {
                 if seq_distance(seq, expected) < 0 && !(entry.key && self.waiting_key) {
                     continue;
                 }
             }
-            let deadline = self.repair_deadline(seq, entry.last_seen + Self::REPAIR_INITIAL_DELAY);
-            if now < deadline {
+            let tail_due =
+                now >= self.repair_deadline(seq, entry.last_seen + Self::REPAIR_INITIAL_DELAY);
+            let hole_due = entry.hole_exposed_at.is_some_and(|hole| {
+                now >= self.repair_deadline(seq, hole + Self::REPAIR_INITIAL_DELAY)
+            });
+            if !tail_due && !hole_due {
                 continue;
             }
-            let missing: Vec<u16> = entry
-                .got
-                .iter()
-                .enumerate()
-                .filter_map(|(i, slot)| slot.is_none().then_some(i as u16))
+            // When an interior hole triggers while the tail is still arriving,
+            // NACK only holes below the highest observed fragment. Once the
+            // tail itself is due, include every missing fragment.
+            let limit = if tail_due {
+                usize::from(entry.parts)
+            } else {
+                usize::from(entry.highest_part).min(usize::from(entry.parts))
+            };
+            let missing: SmallVec<[u16; 16]> = (0..limit)
+                .filter(|part| !entry.has_part(*part))
                 .take(UDP_REPAIR_MAX_PARTS)
+                .map(|part| part as u16)
                 .collect();
             if !missing.is_empty() {
                 to_request.push((seq, missing));
@@ -1227,7 +1629,7 @@ impl VideoReassembler {
                     self.record_repair(expected, now);
                     actions.push(VideoAction::RequestRepair {
                         seq: expected,
-                        missing_parts: Vec::new(),
+                        missing_parts: SmallVec::new(),
                     });
                 }
             }
@@ -1239,7 +1641,7 @@ impl VideoReassembler {
         }
     }
 
-    fn expire_reorder_state(&mut self, now: Instant, actions: &mut Vec<VideoAction>) {
+    fn expire_reorder_state(&mut self, now: Instant, actions: &mut VideoActions) {
         self.request_missing_parts(now, actions);
         let mut expired = false;
         let expected = self.expected;
@@ -1273,13 +1675,17 @@ impl VideoReassembler {
             }
         }
         for (seq, is_key) in drop_stale {
-            self.fragments.remove(&seq);
+            if let Some(entry) = self.fragments.remove(&seq) {
+                self.recycle_fragment_entry(entry);
+            }
             if is_key {
                 self.keyframe_seqs_in_flight.remove(&seq);
             }
         }
         for (seq, is_key) in drop_expired {
-            self.fragments.remove(&seq);
+            if let Some(entry) = self.fragments.remove(&seq) {
+                self.recycle_fragment_entry(entry);
+            }
             if is_key {
                 self.keyframe_seqs_in_flight.remove(&seq);
             }
@@ -1307,10 +1713,14 @@ impl VideoReassembler {
             }
         }
         for seq in drop_reordered_stale {
-            self.reordered.remove(&seq);
+            if let Some(entry) = self.reordered.remove(&seq) {
+                self.recycle_reordered(entry);
+            }
         }
         for seq in drop_reordered_expired {
-            self.reordered.remove(&seq);
+            if let Some(entry) = self.reordered.remove(&seq) {
+                self.recycle_reordered(entry);
+            }
             self.count_missing_video_frames(seq);
             expired = true;
         }
@@ -1325,11 +1735,12 @@ impl VideoReassembler {
         au: Vec<u8>,
         key: bool,
         now: Instant,
-        actions: &mut Vec<VideoAction>,
+        actions: &mut VideoActions,
     ) {
         self.expected = Some(seq.wrapping_add(1));
         if self.waiting_key {
             if !key {
+                self.recycle_frame_buffer(au);
                 self.request_keyframe_throttled(now, true, actions);
                 return;
             }
@@ -1337,11 +1748,221 @@ impl VideoReassembler {
             self.last_kf = None;
         }
         self.fed += 1;
+        self.last_delivered_seq = Some(seq);
         actions.push(VideoAction::Decode { seq, au, key });
     }
 
-    pub fn receive(&mut self, bytes: &[u8], now: Instant) -> Vec<VideoAction> {
-        let mut actions = Vec::new();
+    pub fn receive_fec(&mut self, bytes: &[u8], now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
+        // [seq u32][flags 0x10|key][parity_idx u16][parts u16][parity_count u8][shard]
+        if bytes.len() <= VIDEO_FEC_HEADER_LEN
+            || bytes.len() - VIDEO_FEC_HEADER_LEN > VIDEO_FEC_MAX_SHARD_LEN
+        {
+            return actions;
+        }
+        let seq = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let flags = bytes[4];
+        if flags & VIDEO_FEC_FLAG == 0 {
+            return actions;
+        }
+        let key = flags & 1 != 0;
+        let parity_idx = usize::from(u16::from_le_bytes(bytes[5..7].try_into().unwrap()));
+        let parts = usize::from(u16::from_le_bytes(bytes[7..9].try_into().unwrap()));
+        let parity_count = usize::from(bytes[9]);
+        if !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts)
+            || parity_count == 0
+            || parity_count > VIDEO_FEC_MAX_PARITY_SHARDS
+            || parts + parity_count > 255
+            || parity_idx >= parity_count
+        {
+            return actions;
+        }
+
+        self.peer_sends_fec = true;
+        if self
+            .newest
+            .is_none_or(|newest| seq_distance(seq, newest) > 0)
+        {
+            self.newest = Some(seq);
+        }
+        self.expire_reorder_state(now, &mut actions);
+        if self.completed_sequences.contains(&seq) {
+            let allow_retry = self.repair_enabled
+                && self.expected.is_some_and(|exp| seq_distance(seq, exp) >= 0)
+                && !self.reordered.contains_key(&seq);
+            if !allow_retry {
+                return actions;
+            }
+        }
+        if !(key && self.can_accept_older_key(seq))
+            && self
+                .expected
+                .is_some_and(|expected| seq_distance(seq, expected) < 0)
+        {
+            self.late += 1;
+            return actions;
+        }
+        if self.waiting_key && !key {
+            self.request_keyframe_throttled(now, true, &mut actions);
+        }
+
+        if !self.fragments.contains_key(&seq) {
+            let Some(entry) = self.checkout_fragment(key, parts as u16, now) else {
+                return actions;
+            };
+            self.fragments.insert(seq, entry);
+        }
+        let entry = self.fragments.get_mut(&seq).unwrap();
+        if entry.parts as usize != parts
+            || entry.key != key
+            || (entry.fec_parity_count != 0 && entry.fec_parity_count as usize != parity_count)
+        {
+            return actions;
+        }
+        entry.last_seen = now;
+        if !entry.write_fec(parity_idx, parity_count, &bytes[VIDEO_FEC_HEADER_LEN..]) {
+            return actions;
+        }
+        update_hole_exposure(entry, now, self.peer_sends_fec);
+        if !try_fec_recover_entry(entry, &mut self.fec_workspace) {
+            if self.fragments.len() > 32 {
+                self.clear_fragmented_frames();
+                if !self.waiting_key {
+                    self.note_reference_chain_loss(now, &mut actions);
+                }
+            }
+            return actions;
+        }
+        let Some(mut entry) = self.fragments.remove(&seq) else {
+            return actions;
+        };
+        self.repair_requests.remove(&seq);
+        let joined = entry.finish();
+        self.recycle_fragment_entry(entry);
+        self.accept_complete_frame(seq, joined, key, now, &mut actions);
+        actions
+    }
+
+    fn accept_complete_frame(
+        &mut self,
+        seq: u32,
+        au: Vec<u8>,
+        key: bool,
+        now: Instant,
+        actions: &mut VideoActions,
+    ) {
+        if key {
+            self.keyframe_seqs_in_flight.remove(&seq);
+            self.keyframe_in_flight_at = Some(now);
+        }
+
+        if self.expected.is_none() {
+            self.expected = Some(seq);
+        }
+        let mut expected = self.expected.unwrap_or(seq);
+        let mut diff = seq_distance(seq, expected);
+        if diff < 0 && key && self.can_accept_older_key(seq) {
+            expected = seq;
+            self.expected = Some(seq);
+            diff = 0;
+        }
+        if diff >= 0 && self.completed_sequences.insert(seq) {
+            if !self.missing_sequences.contains(&seq) {
+                self.received += 1;
+            }
+            self.completed_order.push_back(seq);
+            if self.completed_order.len() > 256 {
+                if let Some(old) = self.completed_order.pop_front() {
+                    self.completed_sequences.remove(&old);
+                }
+            }
+        }
+        if diff < 0 {
+            self.late += 1;
+            self.recycle_frame_buffer(au);
+            return;
+        }
+        if key {
+            self.count_missing_video_frames(seq);
+            let partial_window = self.partial_window();
+            let waiting_key = self.waiting_key;
+            let older_partials: Vec<(u32, bool, Duration)> = self
+                .fragments
+                .iter()
+                .filter(|(buffered, _)| seq_distance(**buffered, seq) < 0)
+                .map(|(&buffered, entry)| {
+                    (
+                        buffered,
+                        entry.key,
+                        now.saturating_duration_since(entry.first_seen),
+                    )
+                })
+                .collect();
+            for (buffered, is_key_entry, age) in older_partials {
+                if waiting_key
+                    && !is_key_entry
+                    && (age >= Self::PRUNED_PARTIAL_LOSS_AGE
+                        || seq_distance(seq, buffered) > partial_window)
+                {
+                    self.count_missing_video_frame(buffered);
+                }
+                if let Some(entry) = self.fragments.remove(&buffered) {
+                    self.recycle_fragment_entry(entry);
+                }
+                if is_key_entry {
+                    self.keyframe_seqs_in_flight.remove(&buffered);
+                }
+            }
+        }
+
+        let mut deliver_now = diff == 0 && (key || !self.waiting_key);
+        if diff > 0 && key {
+            deliver_now = true;
+            let superseded: Vec<u32> = self
+                .reordered
+                .keys()
+                .filter(|buffered| seq_distance(**buffered, seq) < 0)
+                .copied()
+                .collect();
+            for buffered in superseded {
+                if let Some(entry) = self.reordered.remove(&buffered) {
+                    self.recycle_reordered(entry);
+                }
+            }
+        } else if diff > 0 || (self.waiting_key && !key) {
+            self.reordered.insert(
+                seq,
+                ReorderedFrame {
+                    au,
+                    key,
+                    first_seen: now,
+                },
+            );
+            if self.reordered.len() > self.window() && !self.waiting_key {
+                if let Some(newest) = self.newest {
+                    self.count_missing_video_frames(newest);
+                }
+                self.note_reference_chain_loss(now, actions);
+            }
+            return;
+        }
+        let _ = expected;
+        if deliver_now {
+            self.deliver(seq, au, key, now, actions);
+        }
+        while !self.waiting_key {
+            let Some(exp) = self.expected else {
+                break;
+            };
+            let Some(entry) = self.reordered.remove(&exp) else {
+                break;
+            };
+            self.deliver(exp, entry.au, entry.key, now, actions);
+        }
+    }
+
+    pub fn receive(&mut self, bytes: &[u8], now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
         if bytes.len() < 5 {
             return actions;
         }
@@ -1411,7 +2032,7 @@ impl VideoReassembler {
             }
         }
 
-        if !(key && self.waiting_key)
+        if !(key && self.can_accept_older_key(seq))
             && self
                 .expected
                 .is_some_and(|expected| seq_distance(seq, expected) < 0)
@@ -1427,143 +2048,267 @@ impl VideoReassembler {
             self.request_keyframe_throttled(now, true, &mut actions);
         }
 
-        let mut au = bytes[offset..].to_vec();
+        let mut au;
         if fragmented {
-            let entry = self
-                .fragments
-                .entry(seq)
-                .or_insert_with(|| FragmentedFrame {
-                    key,
-                    parts,
-                    got: vec![None; parts as usize],
-                    count: 0,
-                    first_seen: now,
-                    last_seen: now,
-                });
-            if entry.parts != parts || entry.key != key || usize::from(part) >= entry.got.len() {
+            if parts == 1 || usize::from(parts) > VIDEO_MAX_TRACKED_PARTS {
+                return actions;
+            }
+            let payload = &bytes[offset..];
+            if payload.len() > VIDEO_FRAGMENT_STRIDE {
+                return actions;
+            }
+            if !self.fragments.contains_key(&seq) {
+                let Some(entry) = self.checkout_fragment(key, parts, now) else {
+                    return actions;
+                };
+                self.fragments.insert(seq, entry);
+            }
+            let entry = self.fragments.get_mut(&seq).unwrap();
+            if entry.parts != parts || entry.key != key {
                 return actions;
             }
             entry.last_seen = now;
-            if entry.got[usize::from(part)].is_none() {
-                entry.got[usize::from(part)] = Some(au);
-                entry.count += 1;
-            }
-            if entry.count < entry.parts {
+            entry.write_data(usize::from(part), payload);
+            update_hole_exposure(entry, now, self.peer_sends_fec);
+            if entry.count < entry.parts && !try_fec_recover_entry(entry, &mut self.fec_workspace) {
                 if self.fragments.len() > 32 {
-                    self.fragments.clear();
+                    self.clear_fragmented_frames();
                     if !self.waiting_key {
                         self.note_reference_chain_loss(now, &mut actions);
                     }
                 }
                 return actions;
             }
-            let Some(entry) = self.fragments.remove(&seq) else {
+            if entry.count < entry.parts {
+                return actions;
+            }
+            let Some(mut entry) = self.fragments.remove(&seq) else {
                 return actions;
             };
-            let total: usize = entry.got.iter().flatten().map(Vec::len).sum();
-            au = Vec::with_capacity(total);
-            for piece in entry.got.into_iter().flatten() {
-                au.extend_from_slice(&piece);
-            }
+            self.repair_requests.remove(&seq);
+            au = entry.finish();
+            self.recycle_fragment_entry(entry);
+        } else {
+            au = self.checkout_frame_buffer(bytes.len() - offset);
+            au.clear();
+            au.extend_from_slice(&bytes[offset..]);
         }
 
-        if key {
-            self.keyframe_seqs_in_flight.remove(&seq);
-            self.keyframe_in_flight_at = Some(now);
-        }
-
-        if self.expected.is_none() {
-            self.expected = Some(seq);
-        }
-        let mut expected = self.expected.unwrap_or(seq);
-        let mut diff = seq_distance(seq, expected);
-        if diff < 0 && key && self.waiting_key {
-            expected = seq;
-            self.expected = Some(seq);
-            diff = 0;
-        }
-        if diff >= 0 && self.completed_sequences.insert(seq) {
-            if !self.missing_sequences.contains(&seq) {
-                self.received += 1;
-            }
-            self.completed_order.push_back(seq);
-            if self.completed_order.len() > 256 {
-                if let Some(old) = self.completed_order.pop_front() {
-                    self.completed_sequences.remove(&old);
-                }
-            }
-        }
-        if diff < 0 {
-            self.late += 1;
-            return actions;
-        }
-        if key {
-            self.count_missing_video_frames(seq);
-            let partial_window = self.partial_window();
-            let waiting_key = self.waiting_key;
-            let older_partials: Vec<(u32, bool, Duration)> = self
-                .fragments
-                .iter()
-                .filter(|(buffered, _)| seq_distance(**buffered, seq) < 0)
-                .map(|(&buffered, entry)| {
-                    (
-                        buffered,
-                        entry.key,
-                        now.saturating_duration_since(entry.first_seen),
-                    )
-                })
-                .collect();
-            for (buffered, is_key_entry, age) in older_partials {
-                if waiting_key
-                    && !is_key_entry
-                    && (age >= Self::PRUNED_PARTIAL_LOSS_AGE
-                        || seq_distance(seq, buffered) > partial_window)
-                {
-                    self.count_missing_video_frame(buffered);
-                }
-                self.fragments.remove(&buffered);
-                if is_key_entry {
-                    self.keyframe_seqs_in_flight.remove(&buffered);
-                }
-            }
-        }
-
-        let mut deliver_now = diff == 0 && (key || !self.waiting_key);
-        if diff > 0 && key {
-            deliver_now = true;
-            self.reordered
-                .retain(|buffered, _| seq_distance(*buffered, seq) >= 0);
-        } else if diff > 0 || (self.waiting_key && !key) {
-            self.reordered.insert(
-                seq,
-                ReorderedFrame {
-                    au: au.clone(),
-                    key,
-                    first_seen: now,
-                },
-            );
-            if self.reordered.len() > self.window() && !self.waiting_key {
-                if let Some(newest) = self.newest {
-                    self.count_missing_video_frames(newest);
-                }
-                self.note_reference_chain_loss(now, &mut actions);
-            }
-        }
-        let _ = expected;
-        if deliver_now {
-            self.deliver(seq, au, key, now, &mut actions);
-        }
-        while !self.waiting_key {
-            let Some(exp) = self.expected else {
-                break;
-            };
-            let Some(entry) = self.reordered.remove(&exp) else {
-                break;
-            };
-            self.deliver(exp, entry.au, entry.key, now, &mut actions);
-        }
+        self.accept_complete_frame(seq, au, key, now, &mut actions);
         actions
     }
+}
+
+fn update_hole_exposure(entry: &mut FragmentedFrame, now: Instant, peer_sends_fec: bool) {
+    let highest = usize::from(entry.highest_part);
+    if entry.count == 0 || highest < 3 {
+        entry.hole_exposed_at = None;
+        return;
+    }
+    // `highest_part` is a received fragment, so the inclusive span below it
+    // minus the unique received count is exactly the number of interior holes.
+    let interior_missing = highest + 1 - usize::from(entry.count);
+    if interior_missing == 0 {
+        entry.hole_exposed_at = None;
+        return;
+    }
+    if entry.fec_parity_count == 0 && !(entry.key && peer_sends_fec) {
+        if entry.hole_exposed_at.is_none() {
+            entry.hole_exposed_at = Some(now);
+        }
+        return;
+    }
+    let fec_allowance = usize::from(entry.fec_parity_count).max(if entry.key { 3 } else { 0 });
+    if interior_missing > fec_allowance {
+        if entry.hole_exposed_at.is_none() {
+            entry.hole_exposed_at = Some(now);
+        }
+    } else {
+        entry.hole_exposed_at = None;
+    }
+}
+
+fn xor_mul_flat_row(
+    rows: &mut [u8],
+    target_row: usize,
+    source_row: usize,
+    stride: usize,
+    coef: u8,
+) {
+    if target_row == source_row {
+        return;
+    }
+    let source_start = source_row * stride;
+    let target_start = target_row * stride;
+    if target_row < source_row {
+        let (target_half, source_half) = rows.split_at_mut(source_start);
+        gf256_xor_mul(
+            &mut target_half[target_start..target_start + stride],
+            &source_half[..stride],
+            coef,
+        );
+    } else {
+        let (source_half, target_half) = rows.split_at_mut(target_start);
+        gf256_xor_mul(
+            &mut target_half[..stride],
+            &source_half[source_start..source_start + stride],
+            coef,
+        );
+    }
+}
+
+fn try_fec_recover_entry(entry: &mut FragmentedFrame, workspace: &mut FecWorkspace) -> bool {
+    let parts = usize::from(entry.parts);
+    let missing_count = parts - usize::from(entry.count);
+    if missing_count == 0 {
+        return true;
+    }
+    if entry.fec_parity_count == 0 || usize::from(entry.fec_received) < missing_count {
+        return false;
+    }
+    let parity_count = usize::from(entry.fec_parity_count);
+    workspace.missing.clear();
+    workspace
+        .missing
+        .extend((0..parts).filter(|part| !entry.has_part(*part)));
+    let recovery_count = workspace.missing.len();
+    if recovery_count > VIDEO_FEC_MAX_PARITY_SHARDS {
+        return false;
+    }
+    workspace.parity_rows.clear();
+    for index in 0..parity_count {
+        let len = usize::from(entry.fec_lengths[index]);
+        if len != 0 {
+            workspace
+                .parity_rows
+                .push((index, index * VIDEO_FEC_MAX_SHARD_LEN, len));
+            if workspace.parity_rows.len() == recovery_count {
+                break;
+            }
+        }
+    }
+    if workspace.parity_rows.len() < recovery_count {
+        return false;
+    }
+    let shard_len = workspace.parity_rows[0].2;
+    if !(2..=VIDEO_FEC_MAX_SHARD_LEN).contains(&shard_len) {
+        return false;
+    }
+    if workspace
+        .parity_rows
+        .iter()
+        .any(|(_, _, len)| *len != shard_len)
+    {
+        return false;
+    }
+    for part in 0..parts {
+        if entry.has_part(part) && 2 + usize::from(entry.part_lengths[part]) > shard_len {
+            return false;
+        }
+    }
+
+    workspace.matrix.clear();
+    workspace.matrix.resize(recovery_count * recovery_count, 0);
+    workspace.rhs.clear();
+    workspace.rhs.resize(recovery_count * shard_len, 0);
+
+    for row in 0..recovery_count {
+        let (parity_idx, parity_start, parity_len) = workspace.parity_rows[row];
+        {
+            let row_bytes = &mut workspace.rhs[row * shard_len..(row + 1) * shard_len];
+            row_bytes.copy_from_slice(&entry.fec_storage[parity_start..parity_start + parity_len]);
+        }
+        for data_idx in 0..parts {
+            if !entry.has_part(data_idx) {
+                continue;
+            }
+            let len = usize::from(entry.part_lengths[data_idx]);
+            let coef = cauchy_coef(parity_idx, data_idx, parity_count);
+            let len_bytes = (len as u16).to_le_bytes();
+            let start = data_idx * VIDEO_FRAGMENT_STRIDE;
+            let chunk = &entry.storage[start..start + len];
+            let row_bytes = &mut workspace.rhs[row * shard_len..(row + 1) * shard_len];
+            row_bytes[0] ^= gf256_mul(coef, len_bytes[0]);
+            row_bytes[1] ^= gf256_mul(coef, len_bytes[1]);
+            gf256_xor_mul(&mut row_bytes[2..2 + len], chunk, coef);
+        }
+        for (column, missing_idx) in workspace.missing.iter().enumerate() {
+            workspace.matrix[row * recovery_count + column] =
+                cauchy_coef(parity_idx, *missing_idx, parity_count);
+        }
+    }
+
+    for column in 0..recovery_count {
+        let mut pivot_row = None;
+        for row in column..recovery_count {
+            if workspace.matrix[row * recovery_count + column] != 0 {
+                pivot_row = Some(row);
+                break;
+            }
+        }
+        let Some(pivot_row) = pivot_row else {
+            return false;
+        };
+        if pivot_row != column {
+            for index in 0..recovery_count {
+                workspace.matrix.swap(
+                    pivot_row * recovery_count + index,
+                    column * recovery_count + index,
+                );
+            }
+            for index in 0..shard_len {
+                workspace
+                    .rhs
+                    .swap(pivot_row * shard_len + index, column * shard_len + index);
+            }
+        }
+        let inverse_pivot = gf256_inv(workspace.matrix[column * recovery_count + column]);
+        if inverse_pivot != 1 {
+            for index in column..recovery_count {
+                let offset = column * recovery_count + index;
+                workspace.matrix[offset] = gf256_mul(workspace.matrix[offset], inverse_pivot);
+            }
+            xor_mul_in_place(
+                &mut workspace.rhs[column * shard_len..(column + 1) * shard_len],
+                inverse_pivot,
+            );
+        }
+        for row in 0..recovery_count {
+            if row == column {
+                continue;
+            }
+            let factor = workspace.matrix[row * recovery_count + column];
+            if factor == 0 {
+                continue;
+            }
+            for index in column..recovery_count {
+                let source = workspace.matrix[column * recovery_count + index];
+                let target = row * recovery_count + index;
+                workspace.matrix[target] ^= gf256_mul(factor, source);
+            }
+            xor_mul_flat_row(&mut workspace.rhs, row, column, shard_len, factor);
+        }
+    }
+
+    for row in 0..recovery_count {
+        let base = row * shard_len;
+        let len = usize::from(u16::from_le_bytes([
+            workspace.rhs[base],
+            workspace.rhs[base + 1],
+        ]));
+        if len > VIDEO_FRAGMENT_STRIDE || 2 + len > shard_len {
+            return false;
+        }
+    }
+    for (row, missing_idx) in workspace.missing.iter().enumerate() {
+        let base = row * shard_len;
+        let len = usize::from(u16::from_le_bytes([
+            workspace.rhs[base],
+            workspace.rhs[base + 1],
+        ]));
+        entry.write_data(*missing_idx, &workspace.rhs[base + 2..base + 2 + len]);
+    }
+    entry.count == entry.parts
 }
 
 fn seq_distance(newer: u32, older: u32) -> i32 {
@@ -1703,6 +2448,16 @@ mod tests {
         out
     }
 
+    fn video_actions<const N: usize>(items: [VideoAction; N]) -> VideoActions {
+        items.into_iter().collect()
+    }
+
+    fn decode_actions(seq: u32, au: Vec<u8>, key: bool) -> VideoActions {
+        let mut actions = VideoActions::new();
+        actions.push(VideoAction::Decode { seq, au, key });
+        actions
+    }
+
     fn video_heartbeat(next_seq: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(5);
         out.extend_from_slice(&next_seq.to_le_bytes());
@@ -1732,7 +2487,7 @@ mod tests {
         let actions = rx.poll(t0 + Duration::from_millis(10));
         assert!(actions.contains(&VideoAction::RequestRepair {
             seq: 1,
-            missing_parts: vec![1],
+            missing_parts: vec![1].into(),
         }));
 
         // Retransmitted part 1 arrives -> complete keyframe delivered
@@ -1740,14 +2495,7 @@ mod tests {
             &video_fragment(1, true, 1, 3, b"BBB"),
             t0 + Duration::from_millis(25),
         );
-        assert_eq!(
-            delivered,
-            vec![VideoAction::Decode {
-                seq: 1,
-                au: b"AAABBBCCC".to_vec(),
-                key: true,
-            }]
-        );
+        assert_eq!(delivered, decode_actions(1, b"AAABBBCCC".to_vec(), true));
     }
 
     #[test]
@@ -1772,10 +2520,10 @@ mod tests {
         let req1 = rx.poll(t0 + Duration::from_millis(12));
         assert_eq!(
             req1,
-            vec![VideoAction::RequestRepair {
+            video_actions([VideoAction::RequestRepair {
                 seq: 11,
-                missing_parts: vec![],
-            }]
+                missing_parts: SmallVec::new(),
+            }])
         );
 
         // RTT = 50 ms -> retry interval = 70 ms; must not retry at +50 ms
@@ -1785,10 +2533,10 @@ mod tests {
         let req2 = rx.poll(t0 + Duration::from_millis(85));
         assert_eq!(
             req2,
-            vec![VideoAction::RequestRepair {
+            video_actions([VideoAction::RequestRepair {
                 seq: 11,
-                missing_parts: vec![],
-            }]
+                missing_parts: SmallVec::new(),
+            }])
         );
 
         // Missing seq 11 arrives -> both 11 and buffered 12 decode in order
@@ -1798,7 +2546,7 @@ mod tests {
         );
         assert_eq!(
             recovered,
-            vec![
+            video_actions([
                 VideoAction::Decode {
                     seq: 11,
                     au: b"D11".to_vec(),
@@ -1809,7 +2557,7 @@ mod tests {
                     au: b"D12".to_vec(),
                     key: false,
                 },
-            ]
+            ])
         );
         let (received, lost) = rx.take_link_stats();
         assert_eq!((received, lost), (3, 0));
@@ -1823,7 +2571,7 @@ mod tests {
         assert_eq!(rx.receive(&video_packet(1, true, b"K1"), t0).len(), 1);
         // Heartbeat with watermark 3 exposes missing seq 2
         let actions = rx.receive(&video_heartbeat(3), t0 + Duration::from_millis(50));
-        assert_eq!(actions, vec![VideoAction::RequestKeyframe]);
+        assert_eq!(actions, video_actions([VideoAction::RequestKeyframe]));
         assert_eq!(rx.gaps, 1);
 
         // Newer keyframe seq 5 jumps ahead and resumes decoding
@@ -1831,17 +2579,153 @@ mod tests {
             &video_packet(5, true, b"K5"),
             t0 + Duration::from_millis(100),
         );
-        assert_eq!(
-            resumed,
-            vec![VideoAction::Decode {
-                seq: 5,
-                au: b"K5".to_vec(),
-                key: true,
-            }]
-        );
+        assert_eq!(resumed, decode_actions(5, b"K5".to_vec(), true));
         let (received, lost) = rx.take_link_stats();
         assert_eq!(received, 2);
         assert!(lost >= 1);
+    }
+
+    fn fec_shard_packet(
+        seq: u32,
+        key: bool,
+        parity_idx: u16,
+        parts: u16,
+        parity_count: u8,
+        shard: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VIDEO_FEC_HEADER_LEN + shard.len());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.push(VIDEO_FEC_FLAG | u8::from(key));
+        out.extend_from_slice(&parity_idx.to_le_bytes());
+        out.extend_from_slice(&parts.to_le_bytes());
+        out.push(parity_count);
+        out.extend_from_slice(shard);
+        out
+    }
+
+    fn encode_test_parity(chunks: &[Vec<u8>], parity_count: usize) -> Vec<Vec<u8>> {
+        let max_len = chunks.iter().map(Vec::len).max().unwrap_or(0);
+        (0..parity_count)
+            .map(|parity_idx| {
+                let mut shard = vec![0u8; 2 + max_len];
+                for (data_idx, chunk) in chunks.iter().enumerate() {
+                    let coef = cauchy_coef(parity_idx, data_idx, parity_count);
+                    let len = (chunk.len() as u16).to_le_bytes();
+                    shard[0] ^= gf256_mul(coef, len[0]);
+                    shard[1] ^= gf256_mul(coef, len[1]);
+                    gf256_xor_mul(&mut shard[2..2 + chunk.len()], chunk, coef);
+                }
+                shard
+            })
+            .collect()
+    }
+
+    #[test]
+    fn video_fec_recovers_multi_packet_losses_with_variable_tail_bit_for_bit() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let parts = 24usize;
+        let parity_count = 4usize;
+        let chunks: Vec<Vec<u8>> = (0..parts)
+            .map(|part| {
+                let len = if part == parts - 1 { 317 } else { 1160 };
+                (0..len)
+                    .map(|i| ((part * 37 + i * 13) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let parity = encode_test_parity(&chunks, parity_count);
+        let dropped = [0usize, 7, 15, 23];
+        for (part, chunk) in chunks.iter().enumerate() {
+            if dropped.contains(&part) {
+                continue;
+            }
+            let actions = rx.receive(
+                &video_fragment(42, true, part as u16, parts as u16, chunk),
+                t0 + Duration::from_millis(part as u64),
+            );
+            assert!(
+                actions
+                    .iter()
+                    .all(|action| !matches!(action, VideoAction::Decode { .. }))
+            );
+        }
+        let mut recovered = VideoActions::new();
+        for (parity_idx, shard) in parity.iter().enumerate() {
+            let actions = rx.receive_fec(
+                &fec_shard_packet(
+                    42,
+                    true,
+                    parity_idx as u16,
+                    parts as u16,
+                    parity_count as u8,
+                    shard,
+                ),
+                t0 + Duration::from_millis(30 + parity_idx as u64),
+            );
+            recovered.extend(actions);
+        }
+        let expected = chunks.concat();
+        assert_eq!(recovered, decode_actions(42, expected, true));
+    }
+
+    #[test]
+    fn video_fec_matches_agent_ios_wire_golden_vectors_bit_for_bit() {
+        fn hex_bytes(bytes: &str) -> Vec<u8> {
+            (0..bytes.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&bytes[index..index + 2], 16).unwrap())
+                .collect()
+        }
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let seq = 0x1234_5678;
+        let chunks = [
+            (0_u8..16).collect::<Vec<u8>>(),
+            (0_u8..16).map(|i| 255 - i).collect::<Vec<u8>>(),
+            vec![0xaa, 0x55, 0x00, 0xff, 0x42],
+        ];
+        assert!(
+            rx.receive(&video_fragment(seq, true, 0, 3, &chunks[0]), t0,)
+                .is_empty()
+        );
+        let golden = [
+            hex_bytes("78563412110000030002b500f17da12d3eda542ea2d8562c572da3d9"),
+            hex_bytes("78563412110100030002f200d39a054ce57ef08a067cf288f389077d"),
+        ];
+        let mut recovered = VideoActions::new();
+        for (index, packet) in golden.iter().enumerate() {
+            recovered.extend(rx.receive_fec(packet, t0 + Duration::from_millis(index as u64 + 1)));
+        }
+        assert_eq!(
+            recovered,
+            decode_actions(seq, chunks.concat(), true),
+            "desktop recovery must match the shared agent/iOS wire vectors"
+        );
+    }
+
+    #[test]
+    fn delayed_older_keyframes_never_move_playback_backward() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        assert_eq!(rx.receive(&video_packet(10, true, b"K10"), t0).len(), 1);
+        let _ = rx.on_decoder_fault(t0 + Duration::from_millis(10));
+
+        let stale = rx.receive(
+            &video_packet(8, true, b"K8-stale"),
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            stale
+                .iter()
+                .all(|action| !matches!(action, VideoAction::Decode { .. }))
+        );
+
+        let newer = rx.receive(
+            &video_packet(11, true, b"K11"),
+            t0 + Duration::from_millis(30),
+        );
+        assert_eq!(newer, decode_actions(11, b"K11".to_vec(), true));
     }
 
     #[test]
@@ -1864,5 +2748,893 @@ mod tests {
         );
         // Stale after 2 seconds
         assert_eq!(tracker.current_ms(origin + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn sequence_wraparound_preserves_forward_order_and_rejects_stale_frames() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let key = rx.receive(&video_packet(u32::MAX, true, b"Kmax"), t0);
+        assert_eq!(key, decode_actions(u32::MAX, b"Kmax".to_vec(), true));
+        let wrapped = rx.receive(
+            &video_packet(0, false, b"D0"),
+            t0 + Duration::from_millis(16),
+        );
+        assert_eq!(wrapped, decode_actions(0, b"D0".to_vec(), false));
+        let stale = rx.receive(
+            &video_packet(u32::MAX - 1, true, b"Kstale"),
+            t0 + Duration::from_millis(32),
+        );
+        assert!(
+            stale
+                .iter()
+                .all(|action| !matches!(action, VideoAction::Decode { .. }))
+        );
+    }
+
+    #[test]
+    fn video_fec_handles_interleaved_parity_and_insufficient_shards_without_corruption() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let parts = 12usize;
+        let parity_count = 3usize;
+        let chunks: Vec<Vec<u8>> = (0..parts)
+            .map(|part| {
+                let len = match part {
+                    3 => 91,
+                    11 => 517,
+                    _ => 1160,
+                };
+                (0..len)
+                    .map(|i| ((part * 53 + i * 7) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let parity = encode_test_parity(&chunks, parity_count);
+        let dropped = [3usize, 5, 11];
+
+        // First parity arriving before all data creates a partial entry but cannot yet recover.
+        assert!(
+            rx.receive_fec(
+                &fec_shard_packet(77, true, 2, parts as u16, parity_count as u8, &parity[2]),
+                t0,
+            )
+            .is_empty()
+        );
+        for (part, chunk) in chunks.iter().enumerate() {
+            if dropped.contains(&part) {
+                continue;
+            }
+            assert!(
+                rx.receive(
+                    &video_fragment(77, true, part as u16, parts as u16, chunk),
+                    t0 + Duration::from_micros(part as u64 * 100),
+                )
+                .iter()
+                .all(|action| !matches!(action, VideoAction::Decode { .. }))
+            );
+        }
+        // One additional shard is insufficient for three missing data shards.
+        assert!(
+            rx.receive_fec(
+                &fec_shard_packet(77, true, 0, parts as u16, parity_count as u8, &parity[0]),
+                t0 + Duration::from_millis(2),
+            )
+            .is_empty()
+        );
+        let recovered = rx.receive_fec(
+            &fec_shard_packet(77, true, 1, parts as u16, parity_count as u8, &parity[1]),
+            t0 + Duration::from_millis(3),
+        );
+        assert_eq!(recovered, decode_actions(77, chunks.concat(), true));
+    }
+
+    #[test]
+    fn sustained_35mbps_fragmented_4k_stream_completes_every_frame() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        let full = [0x5au8; VIDEO_FRAGMENT_STRIDE];
+        let mut decoded = 0usize;
+        for frame in 0..300u32 {
+            let key = frame.is_multiple_of(120);
+            let size: usize = if key { 235_000 } else { 57_000 };
+            let parts = size.div_ceil(VIDEO_FRAGMENT_STRIDE);
+            let seq = frame + 1;
+            for part in 0..parts {
+                let len = if part == parts - 1 {
+                    size - part * VIDEO_FRAGMENT_STRIDE
+                } else {
+                    VIDEO_FRAGMENT_STRIDE
+                };
+                let actions = rx.receive(
+                    &video_fragment(seq, key, part as u16, parts as u16, &full[..len]),
+                    t0 + Duration::from_micros(u64::from(frame) * 16_666 + part as u64 * 180),
+                );
+                decoded += actions
+                    .iter()
+                    .filter(|action| matches!(action, VideoAction::Decode { seq: got, .. } if *got == seq))
+                    .count();
+                for action in actions {
+                    if let VideoAction::Decode { au, .. } = action {
+                        rx.recycle_decoded_frame(au);
+                    }
+                }
+            }
+        }
+        assert_eq!(decoded, 300);
+        assert_eq!(rx.gaps, 0);
+    }
+
+    #[cfg(test)]
+    mod hot_path_benchmarks {
+        #![allow(dead_code)]
+
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        const UDP_VIDEO_CHUNK: usize = 1160;
+        const FRAME_COUNT: usize = 300;
+        const WARMUP_FRAMES: usize = 30;
+        const ONE_WAY_US: u64 = 10_000;
+        const REPAIR_TURNAROUND_US: u64 = 20_000;
+
+        struct CountingAllocator;
+
+        static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+        static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+        unsafe impl GlobalAlloc for CountingAllocator {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = unsafe { System.alloc(layout) };
+                if !ptr.is_null() {
+                    ALLOC_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+                    ALLOC_BYTES.fetch_add(layout.size() as u64, AtomicOrdering::Relaxed);
+                }
+                ptr
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static BENCH_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+        #[derive(Default, Clone, Copy)]
+        struct AllocSnapshot {
+            count: u64,
+            bytes: u64,
+        }
+
+        impl AllocSnapshot {
+            fn now() -> Self {
+                Self {
+                    count: ALLOC_COUNT.load(AtomicOrdering::Relaxed),
+                    bytes: ALLOC_BYTES.load(AtomicOrdering::Relaxed),
+                }
+            }
+
+            fn delta(self, before: Self) -> Self {
+                Self {
+                    count: self.count - before.count,
+                    bytes: self.bytes - before.bytes,
+                }
+            }
+        }
+
+        struct BenchFrame {
+            seq: u32,
+            key: bool,
+            capture_us: u64,
+            packets: Vec<Vec<u8>>,
+            parity_packets: Vec<Vec<u8>>,
+            lost_initially: Vec<bool>,
+            parity_lost_initially: Vec<bool>,
+        }
+
+        #[derive(Clone)]
+        enum BenchEvent {
+            Poll,
+            Data {
+                frame: usize,
+                part: usize,
+                repair: bool,
+            },
+            Parity {
+                frame: usize,
+                part: usize,
+            },
+        }
+
+        #[derive(Default)]
+        struct BenchMetrics {
+            latencies_ms: Vec<f64>,
+            receive_cpu_ns: Vec<u64>,
+            receive_allocs: Vec<u64>,
+            receive_alloc_bytes: Vec<u64>,
+            completed: usize,
+            fec_recovered: usize,
+            repair_requests: usize,
+            keyframe_requests: usize,
+        }
+
+        fn percentile(sorted: &mut [f64], q: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            sorted.sort_by(f64::total_cmp);
+            let index = ((sorted.len() - 1) as f64 * q).round() as usize;
+            sorted[index]
+        }
+
+        fn stats(values: &[f64]) -> serde_json::Value {
+            let mut sorted = values.to_vec();
+            let mean = if values.is_empty() {
+                0.0
+            } else {
+                values.iter().sum::<f64>() / values.len() as f64
+            };
+            serde_json::json!({
+                "mean": mean,
+                "p50": percentile(&mut sorted, 0.50),
+                "p95": percentile(&mut sorted, 0.95),
+                "p99": percentile(&mut sorted, 0.99),
+            })
+        }
+
+        fn rng_next(state: &mut u64) -> u64 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *state >> 32
+        }
+
+        fn frame_size(profile: &str, frame: usize) -> usize {
+            let key = frame.is_multiple_of(120);
+            match (profile, key) {
+                ("1080p60", true) => 92_000 + (frame * 7_919) % 22_000,
+                ("1080p60", false) => 23_000 + (frame * 7_919) % 11_000,
+                ("4k60", true) => 235_000 + (frame * 7_919) % 55_000,
+                ("4k60", false) => 57_000 + (frame * 7_919) % 25_000,
+                _ => unreachable!(),
+            }
+        }
+
+        fn gf256_multiply_table() -> &'static [u8; 256 * 256] {
+            static TABLE: std::sync::OnceLock<Box<[u8; 256 * 256]>> = std::sync::OnceLock::new();
+            TABLE.get_or_init(|| {
+                let mut exp = [0u8; 512];
+                let mut log = [0u8; 256];
+                let mut x = 1u16;
+                for i in 0..255 {
+                    exp[i] = x as u8;
+                    exp[i + 255] = x as u8;
+                    log[x as usize] = i as u8;
+                    x <<= 1;
+                    if x & 0x100 != 0 {
+                        x ^= 0x11d;
+                    }
+                }
+                let mut table = Box::new([0u8; 256 * 256]);
+                for a in 1..256 {
+                    for b in 1..256 {
+                        table[(a << 8) | b] = exp[log[a] as usize + log[b] as usize];
+                    }
+                }
+                table
+            })
+        }
+
+        fn gf256_mul(a: u8, b: u8) -> u8 {
+            gf256_multiply_table()[(usize::from(a) << 8) | usize::from(b)]
+        }
+
+        fn gf256_inv(a: u8) -> u8 {
+            let mut result = 1u8;
+            for _ in 0..254 {
+                result = gf256_mul(result, a);
+            }
+            result
+        }
+
+        fn cauchy_coef(parity_idx: usize, data_idx: usize, parity_count: usize) -> u8 {
+            gf256_inv((parity_idx as u8) ^ ((parity_count + data_idx) as u8))
+        }
+
+        fn encode_parity(chunks: &[Vec<u8>], parity_count: usize) -> Vec<Vec<u8>> {
+            let max_len = chunks.iter().map(Vec::len).max().unwrap_or(0);
+            (0..parity_count)
+                .map(|parity_idx| {
+                    let mut shard = vec![0u8; 2 + max_len];
+                    for (data_idx, chunk) in chunks.iter().enumerate() {
+                        let coef = cauchy_coef(parity_idx, data_idx, parity_count);
+                        let len = chunk.len() as u16;
+                        shard[0] ^= gf256_mul(coef, len.to_le_bytes()[0]);
+                        shard[1] ^= gf256_mul(coef, len.to_le_bytes()[1]);
+                        for (out, &byte) in shard[2..2 + chunk.len()].iter_mut().zip(chunk) {
+                            *out ^= gf256_mul(coef, byte);
+                        }
+                    }
+                    shard
+                })
+                .collect()
+        }
+
+        fn video_fragment_packet(
+            seq: u32,
+            key: bool,
+            part: u16,
+            parts: u16,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::with_capacity(9 + payload.len());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push((if key { 1 } else { 0 }) | 2);
+            out.extend_from_slice(&part.to_le_bytes());
+            out.extend_from_slice(&parts.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn fec_packet(
+            seq: u32,
+            key: bool,
+            part: u16,
+            parts: u16,
+            parity_count: u8,
+            shard: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::with_capacity(10 + shard.len());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push(0x10 | u8::from(key));
+            out.extend_from_slice(&part.to_le_bytes());
+            out.extend_from_slice(&parts.to_le_bytes());
+            out.push(parity_count);
+            out.extend_from_slice(shard);
+            out
+        }
+
+        fn loss_marks(count: usize, loss_rate: f64, seed: u64) -> Vec<bool> {
+            let mut out = vec![false; count];
+            let mut rng = seed;
+            let mut burst_left = 0usize;
+            for slot in &mut out {
+                if burst_left > 0 {
+                    *slot = true;
+                    burst_left -= 1;
+                    continue;
+                }
+                // Burst starts at half the target rate and average length two,
+                // producing clustered loss at approximately the requested rate.
+                if (rng_next(&mut rng) % 1_000_000) as f64 / 1_000_000.0 < loss_rate / 2.0 {
+                    *slot = true;
+                    burst_left = 1 + (rng_next(&mut rng) % 2) as usize;
+                }
+            }
+            out
+        }
+
+        fn parity_count_for(parts: usize, key: bool, loss_rate: f64) -> usize {
+            if !(2..=239).contains(&parts) {
+                return 0;
+            }
+            if key {
+                return (parts * 15).div_ceil(100).clamp(2, 16);
+            }
+            let percent = (loss_rate * 250.0).ceil().clamp(10.0, 25.0) as usize;
+            (parts * percent).div_ceil(100).clamp(1, 12)
+        }
+
+        fn build_scenario(profile: &str, loss_rate: f64) -> Vec<BenchFrame> {
+            let bitrate = if profile == "1080p60" {
+                15_000_000.0
+            } else {
+                35_000_000.0
+            };
+            let wire_rate = bitrate * 1.5;
+            let mut frames = Vec::with_capacity(FRAME_COUNT);
+            for index in 0..FRAME_COUNT {
+                let key = index % 120 == 0;
+                let size = frame_size(profile, index);
+                let mut rng = (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                let payload: Vec<u8> = (0..size)
+                    .map(|i| {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        ((rng >> 32) as u8) ^ (i as u8)
+                    })
+                    .collect();
+                let chunks: Vec<&[u8]> = payload.chunks(UDP_VIDEO_CHUNK).collect();
+                let chunk_vecs: Vec<Vec<u8>> = chunks.iter().map(|chunk| chunk.to_vec()).collect();
+                let seq = index as u32 + 1;
+                let parts = chunk_vecs.len();
+                let packets = chunk_vecs
+                    .iter()
+                    .enumerate()
+                    .map(|(part, chunk)| {
+                        video_fragment_packet(seq, key, part as u16, parts as u16, chunk)
+                    })
+                    .collect::<Vec<_>>();
+                let parity_count = parity_count_for(parts, key, loss_rate);
+                let parity_shards = encode_parity(&chunk_vecs, parity_count);
+                let parity_packets = parity_shards
+                    .iter()
+                    .enumerate()
+                    .map(|(part, shard)| {
+                        fec_packet(
+                            seq,
+                            key,
+                            part as u16,
+                            parts as u16,
+                            parity_count as u8,
+                            shard,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let shard_count = packets.len() + parity_packets.len();
+                let losses = loss_marks(shard_count, loss_rate, 42 + index as u64);
+                let lost_initially = losses[..packets.len()].to_vec();
+                let parity_lost_initially = losses[packets.len()..].to_vec();
+                let capture_us = (index as u64 * 1_000_000) / 60;
+                let _serialization_us = (size as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                frames.push(BenchFrame {
+                    seq,
+                    key,
+                    capture_us,
+                    packets,
+                    parity_packets,
+                    lost_initially,
+                    parity_lost_initially,
+                });
+            }
+            frames
+        }
+
+        fn run_reassembly_scenario(profile: &str, loss_rate: f64) -> serde_json::Value {
+            let frames = build_scenario(profile, loss_rate);
+            let bitrate = if profile == "1080p60" {
+                15_000_000.0
+            } else {
+                35_000_000.0
+            };
+            let wire_rate = bitrate * 1.5;
+            let mut events: BTreeMap<(u64, u32), BenchEvent> = BTreeMap::new();
+            let mut event_id = 0u32;
+            let mut jitter_rng = 12345u64;
+            for (index, frame) in frames.iter().enumerate() {
+                let mut offset = 0u64;
+                for (part, packet) in frame.packets.iter().enumerate() {
+                    if !frame.lost_initially[part] {
+                        let jitter = rng_next(&mut jitter_rng) % 2_000;
+                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
+                        events.insert(
+                            (at, event_id),
+                            BenchEvent::Data {
+                                frame: index,
+                                part,
+                                repair: false,
+                            },
+                        );
+                        event_id += 1;
+                    }
+                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                }
+                for (part, packet) in frame.parity_packets.iter().enumerate() {
+                    if !frame.parity_lost_initially[part] {
+                        let jitter = rng_next(&mut jitter_rng) % 2_000;
+                        let at = frame.capture_us + ONE_WAY_US + offset + jitter;
+                        events.insert((at, event_id), BenchEvent::Parity { frame: index, part });
+                        event_id += 1;
+                    }
+                    offset += (packet.len() as f64 * 8.0 / wire_rate * 1_000_000.0) as u64;
+                }
+            }
+            let end_us = frames.last().map_or(0, |frame| frame.capture_us) + 2_000_000;
+            for at in (0..end_us).step_by(5_000) {
+                events.insert((at, event_id), BenchEvent::Poll);
+                event_id += 1;
+            }
+
+            let base = Instant::now();
+            let mut rx = VideoReassembler::new(true);
+            let measure_after_us = frames[WARMUP_FRAMES].capture_us;
+            let mut metrics = BenchMetrics::default();
+            let mut completed_at: Vec<Option<u64>> = vec![None; frames.len()];
+            let mut repair_rng = 77u64;
+            while let Some(((at, _), event)) = events.pop_first() {
+                let now = base + Duration::from_micros(at);
+                let actions = match event {
+                    BenchEvent::Poll => {
+                        let started = Instant::now();
+                        let before = AllocSnapshot::now();
+                        let actions = rx.poll(now);
+                        let elapsed = started.elapsed().as_nanos() as u64;
+                        let delta = AllocSnapshot::now().delta(before);
+                        if at >= measure_after_us {
+                            metrics.receive_cpu_ns.push(elapsed);
+                            metrics.receive_allocs.push(delta.count);
+                            metrics.receive_alloc_bytes.push(delta.bytes);
+                        }
+                        actions
+                    }
+                    BenchEvent::Data {
+                        frame,
+                        part,
+                        repair,
+                    } => {
+                        if repair
+                            && (rng_next(&mut repair_rng) % 1_000_000) as f64 / 1_000_000.0
+                                < loss_rate
+                        {
+                            continue;
+                        }
+                        let packet = &frames[frame].packets[part];
+                        let started = Instant::now();
+                        let before = AllocSnapshot::now();
+                        let actions = rx.receive(packet, now);
+                        let elapsed = started.elapsed().as_nanos() as u64;
+                        let delta = AllocSnapshot::now().delta(before);
+                        if at >= measure_after_us {
+                            metrics.receive_cpu_ns.push(elapsed);
+                            metrics.receive_allocs.push(delta.count);
+                            metrics.receive_alloc_bytes.push(delta.bytes);
+                        }
+                        actions
+                    }
+                    BenchEvent::Parity { frame, part } => {
+                        let packet = &frames[frame].parity_packets[part];
+                        let started = Instant::now();
+                        let before = AllocSnapshot::now();
+                        let actions = rx.receive_fec(packet, now);
+                        let elapsed = started.elapsed().as_nanos() as u64;
+                        let delta = AllocSnapshot::now().delta(before);
+                        if at >= measure_after_us {
+                            metrics.receive_cpu_ns.push(elapsed);
+                            metrics.receive_allocs.push(delta.count);
+                            metrics.receive_alloc_bytes.push(delta.bytes);
+                        }
+                        actions
+                    }
+                };
+                for action in actions {
+                    match action {
+                        VideoAction::Decode { seq, au, .. } => {
+                            let index = (seq - 1) as usize;
+                            if index < frames.len() && completed_at[index].is_none() {
+                                completed_at[index] = Some(at);
+                                if index >= WARMUP_FRAMES {
+                                    metrics.completed += 1;
+                                }
+                            }
+                            rx.recycle_decoded_frame(au);
+                        }
+                        VideoAction::RequestKeyframe => metrics.keyframe_requests += 1,
+                        VideoAction::RequestRepair { seq, missing_parts } => {
+                            metrics.repair_requests += 1;
+                            let index = (seq - 1) as usize;
+                            if index >= frames.len() {
+                                continue;
+                            }
+                            let parts: Vec<usize> = if missing_parts.is_empty() {
+                                (0..frames[index].packets.len()).collect()
+                            } else {
+                                missing_parts
+                                    .iter()
+                                    .map(|part| usize::from(*part))
+                                    .collect()
+                            };
+                            for part in parts {
+                                if part < frames[index].packets.len() {
+                                    events.insert(
+                                        (at + REPAIR_TURNAROUND_US, event_id),
+                                        BenchEvent::Data {
+                                            frame: index,
+                                            part,
+                                            repair: true,
+                                        },
+                                    );
+                                    event_id += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            metrics.latencies_ms = frames
+                .iter()
+                .enumerate()
+                .zip(&completed_at)
+                .filter_map(|((index, frame), complete)| {
+                    (index >= WARMUP_FRAMES)
+                        .then_some(*complete)
+                        .flatten()
+                        .map(|done| (done - frame.capture_us) as f64 / 1000.0)
+                })
+                .collect();
+            let completed_payload_bytes: usize = frames
+                .iter()
+                .enumerate()
+                .zip(&completed_at)
+                .filter(|((index, _), complete)| *index >= WARMUP_FRAMES && complete.is_some())
+                .map(|((_, frame), _)| {
+                    frame
+                        .packets
+                        .iter()
+                        .map(|packet| packet.len().saturating_sub(9))
+                        .sum::<usize>()
+                })
+                .sum();
+            let measured_duration_s = (FRAME_COUNT - WARMUP_FRAMES) as f64 / 60.0;
+            let alloc_frames = metrics.completed.max(1) as f64;
+            let total_allocs: u64 = metrics.receive_allocs.iter().sum();
+            let total_alloc_bytes: u64 = metrics.receive_alloc_bytes.iter().sum();
+            let total_cpu_ns: u64 = metrics.receive_cpu_ns.iter().sum();
+            let cpu_ms: Vec<f64> = metrics
+                .receive_cpu_ns
+                .iter()
+                .map(|v| *v as f64 / 1e6)
+                .collect();
+            serde_json::json!({
+                "profile": profile,
+                "loss_rate": loss_rate,
+                "frames": FRAME_COUNT,
+                "measured_frames": FRAME_COUNT - WARMUP_FRAMES,
+                "completed_frames": metrics.completed,
+                "completion_percent": metrics.completed as f64 * 100.0 / (FRAME_COUNT - WARMUP_FRAMES) as f64,
+                "media_goodput_mbps": completed_payload_bytes as f64 * 8.0 / measured_duration_s / 1e6,
+                "offered_video_bitrate_mbps": bitrate / 1e6,
+                "latency_ms": stats(&metrics.latencies_ms),
+                "receive_cpu_ms_per_call": stats(&cpu_ms),
+                "receive_cpu_ms_total": total_cpu_ns as f64 / 1e6,
+                "allocations_per_completed_frame": total_allocs as f64 / alloc_frames,
+                "allocated_bytes_per_completed_frame": total_alloc_bytes as f64 / alloc_frames,
+                "repair_requests": metrics.repair_requests,
+                "keyframe_requests": metrics.keyframe_requests,
+            })
+        }
+
+        fn annexb_test_frame(size: usize, seed: usize) -> Vec<u8> {
+            let slices = 4;
+            let mut out = Vec::with_capacity(size + slices * 8);
+            let payload_len = size / slices;
+            for slice in 0..slices {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.push(if slice == 0 { 5 } else { 1 });
+                for i in 1..payload_len {
+                    let mut byte = (i.wrapping_mul(37) ^ seed.wrapping_mul(113) ^ slice) as u8;
+                    let len = out.len();
+                    if byte == 1 && len >= 2 && out[len - 1] == 0 && out[len - 2] == 0 {
+                        // Compressed H.264 uses emulation prevention exactly so
+                        // payload bytes do not accidentally form a start code.
+                        byte = 3;
+                    }
+                    out.push(byte);
+                }
+            }
+            out
+        }
+
+        #[cfg(target_os = "macos")]
+        fn run_conversion_benchmark(profile: &str) -> serde_json::Value {
+            let sizes = [
+                frame_size(profile, 1),
+                frame_size(profile, 2),
+                frame_size(profile, 3),
+            ];
+            let frames: Vec<Vec<u8>> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| annexb_test_frame(*size, i + 1))
+                .collect();
+            let mut scratch = Vec::new();
+            let mut parameters = ParameterSets::default();
+            // Warm the reusable output allocation outside the measured region.
+            for frame in &frames {
+                crate::decoder::avcc_into(frame, Codec::H264, &mut parameters, &mut scratch);
+            }
+            let mut cpu_ns = Vec::new();
+            let mut alloc_counts = Vec::new();
+            let mut alloc_bytes = Vec::new();
+            for iteration in 0..FRAME_COUNT {
+                let frame = &frames[iteration % frames.len()];
+                let before = AllocSnapshot::now();
+                let started = Instant::now();
+                crate::decoder::avcc_into(frame, Codec::H264, &mut parameters, &mut scratch);
+                cpu_ns.push(started.elapsed().as_nanos() as u64);
+                let delta = AllocSnapshot::now().delta(before);
+                alloc_counts.push(delta.count);
+                alloc_bytes.push(delta.bytes);
+            }
+            let cpu_ms: Vec<f64> = cpu_ns.iter().map(|v| *v as f64 / 1e6).collect();
+            serde_json::json!({
+                "profile": profile,
+                "conversion_cpu_ms_per_frame": stats(&cpu_ms),
+                "allocations_per_frame": alloc_counts.iter().sum::<u64>() as f64 / FRAME_COUNT as f64,
+                "allocated_bytes_per_frame": alloc_bytes.iter().sum::<u64>() as f64 / FRAME_COUNT as f64,
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        fn ffmpeg_h264_access_units(profile: &str) -> Option<Vec<Vec<u8>>> {
+            let (size, bitrate) = if profile == "1080p60" {
+                ("1920x1080", "15M")
+            } else {
+                ("3840x2160", "35M")
+            };
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size={size}:rate=60"),
+                    "-frames:v",
+                    "72",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-tune",
+                    "zerolatency",
+                    "-x264-params",
+                    "keyint=120:min-keyint=120:aud=1:scenecut=0",
+                    "-b:v",
+                    bitrate,
+                    "-maxrate",
+                    bitrate,
+                    "-bufsize",
+                    "8M",
+                    "-f",
+                    "h264",
+                    "-",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() || output.stdout.is_empty() {
+                return None;
+            }
+            let mut units = Vec::new();
+            let mut current = Vec::new();
+            for nal in crate::decoder::annexb_nals(&output.stdout) {
+                let nal_type = nal.first().map(|first| first & 0x1f).unwrap_or(0);
+                if nal_type == 9 {
+                    if !current.is_empty() {
+                        units.push(std::mem::take(&mut current));
+                    }
+                    continue;
+                }
+                current.extend_from_slice(&[0, 0, 1]);
+                current.extend_from_slice(nal);
+            }
+            if !current.is_empty() {
+                units.push(current);
+            }
+            (units.len() >= 30).then_some(units)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn h264_unit_is_key(au: &[u8]) -> bool {
+            crate::decoder::annexb_nals(au)
+                .iter()
+                .any(|nal| nal.first().is_some_and(|first| first & 0x1f == 5))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn run_decode_benchmark(profile: &str) -> serde_json::Value {
+            let Some(frames) = ffmpeg_h264_access_units(profile) else {
+                return serde_json::json!({
+                    "profile": profile,
+                    "decode_benchmark": "skipped",
+                    "reason": "ffmpeg/libx264 H.264 fixture generation failed",
+                });
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut decoder = Decoder::new(Codec::H264, sender);
+            let mut latency_ms = Vec::new();
+            let mut submit_cpu_ms = Vec::new();
+            let mut alloc_counts = Vec::new();
+            let mut alloc_bytes = Vec::new();
+            let mut stage_ns = [
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+            ];
+            let warmup = 3usize;
+            for (index, au) in frames.iter().enumerate() {
+                let key = h264_unit_is_key(au);
+                let before = AllocSnapshot::now();
+                let started = Instant::now();
+                if let Err(error) = decoder.decode(au, key, index as u32 + 1) {
+                    return serde_json::json!({
+                        "profile": profile,
+                        "decode_benchmark": "failed",
+                        "error": format!("decode submit failed: {error:#}"),
+                    });
+                }
+                let stages = decoder.last_decode_stage_ns;
+                let submit_ns = started.elapsed().as_nanos() as u64;
+                let outcome = receiver.recv_timeout(Duration::from_millis(250));
+                let latency = started.elapsed().as_nanos() as u64;
+                let delta = AllocSnapshot::now().delta(before);
+                match outcome {
+                    Ok(Ok(_frame)) => {}
+                    Ok(Err(error)) => {
+                        return serde_json::json!({
+                            "profile": profile,
+                            "decode_benchmark": "failed",
+                            "error": format!("decoder callback failed: {error}"),
+                        });
+                    }
+                    Err(error) => {
+                        return serde_json::json!({
+                            "profile": profile,
+                            "decode_benchmark": "failed",
+                            "error": format!("decoder callback timeout: {error}"),
+                        });
+                    }
+                }
+                if index >= warmup {
+                    latency_ms.push(latency as f64 / 1e6);
+                    submit_cpu_ms.push(submit_ns as f64 / 1e6);
+                    alloc_counts.push(delta.count);
+                    alloc_bytes.push(delta.bytes);
+                    for (stage, value) in stage_ns.iter_mut().zip(stages) {
+                        stage.push(value);
+                    }
+                }
+            }
+            let measured = latency_ms.len().max(1) as f64;
+            serde_json::json!({
+                "profile": profile,
+                "decode_benchmark": "videotoolbox-real-h264-testsrc2",
+                "frames": frames.len(),
+                "measured_frames": latency_ms.len(),
+                "decode_plus_handoff_latency_ms": stats(&latency_ms),
+                "submit_cpu_ms_per_frame": stats(&submit_cpu_ms),
+                "submit_stage_ms": {
+                    "annexb_scan": stats(&stage_ns[0].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "block_create": stats(&stage_ns[1].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "avcc_copy": stats(&stage_ns[2].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "sample_create": stats(&stage_ns[3].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "videotoolbox_submit": stats(&stage_ns[4].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                },
+                "rust_allocations_per_frame": alloc_counts.iter().sum::<u64>() as f64 / measured,
+                "rust_allocated_bytes_per_frame": alloc_bytes.iter().sum::<u64>() as f64 / measured,
+            })
+        }
+
+        #[test]
+        #[ignore = "opt-in benchmark: cargo test hot_path_benchmark -- --ignored --nocapture --test-threads=1"]
+        fn hot_path_benchmark_suite() {
+            let mut scenarios = Vec::new();
+            for profile in ["1080p60", "4k60"] {
+                for loss in [0.0, 0.02, 0.05, 0.08] {
+                    scenarios.push(run_reassembly_scenario(profile, loss));
+                }
+                #[cfg(target_os = "macos")]
+                scenarios.push(run_conversion_benchmark(profile));
+                #[cfg(target_os = "macos")]
+                scenarios.push(run_decode_benchmark(profile));
+            }
+            let json = serde_json::json!({
+                "benchmark": "desktop-video-hot-path",
+                "model": "high-motion bursty keyframes and deltas, 20ms repair turnaround, 10ms one-way, <=2ms jitter",
+                "scenarios": scenarios,
+            });
+            let text = serde_json::to_string_pretty(&json).unwrap();
+            println!("{text}");
+            std::fs::create_dir_all("target").unwrap();
+            std::fs::write(
+                "target/desktop-video-hot-path-benchmark.json",
+                format!("{text}\n"),
+            )
+            .unwrap();
+        }
     }
 }

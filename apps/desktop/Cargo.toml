@@ -35,6 +35,7 @@ gilrs = "0.11"
 hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }
 image = { version = "0.25", default-features = false }
 smallvec = "1"
+memchr = "2"
 wgpu = "25"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
