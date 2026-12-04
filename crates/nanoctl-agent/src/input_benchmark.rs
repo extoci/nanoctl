@@ -331,6 +331,8 @@ async fn run_scenario(
     // click events must not queue behind a 120 Hz aim stream.
     let motion_client = client.clone();
     let motion_stop = stop.clone();
+    let motion_pause = Arc::new(AtomicBool::new(false));
+    let motion_paused = motion_pause.clone();
     let token = session_token(&session);
     let motion = tokio::spawn(async move {
         let mut index = 0_u32;
@@ -338,10 +340,12 @@ async fn run_scenario(
             let phase = f64::from(index) * 0.06;
             let x = 0.5 + 0.22 * phase.cos();
             let y = 0.5 + 0.22 * phase.sin();
-            let payload = encode_absolute_move(x, y);
-            let packet = encode_packet(PacketKind::Input, 0, token, &payload);
-            let _ = motion_client.send_to(&packet, host).await;
-            index = index.wrapping_add(1);
+            if !motion_paused.load(AtomicOrdering::Acquire) {
+                let payload = encode_absolute_move(x, y);
+                let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+                let _ = motion_client.send_to(&packet, host).await;
+                index = index.wrapping_add(1);
+            }
             tokio::time::sleep(Duration::from_micros(8_333)).await;
         }
     });
@@ -350,7 +354,15 @@ async fn run_scenario(
     for _ in 0..8 {
         let _ = measure_click(&session).await;
     }
+    // Individual absolute-motion probes would be overwritten by the continuous
+    // aim stream by design (that lane intentionally keeps only the newest
+    // position). Pause the stream briefly so pointer probes measure transport
+    // and injection latency rather than coalescing drops; keys and clicks below
+    // still run against the active 120 Hz stream.
+    motion_pause.store(true, AtomicOrdering::Release);
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let pointer = measure_pointer_udp(&client, host, token, 96).await;
+    motion_pause.store(false, AtomicOrdering::Release);
     let keys = [
         (VK_W, "KeyW", "w"),
         (VK_A, "KeyA", "a"),
