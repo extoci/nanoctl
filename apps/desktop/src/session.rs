@@ -254,6 +254,10 @@ fn requested_codecs(host_codecs: &[String], preference: Option<&str>) -> Vec<&'s
         if fallback == primary {
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if fallback == Codec::Av1 && !fallback.hardware() {
+            continue;
+        }
         let fallback_id = codec_id(fallback);
         if host_codecs
             .iter()

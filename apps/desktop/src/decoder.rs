@@ -525,8 +525,8 @@ fn append_av1_leb128(mut value: usize, out: &mut Vec<u8>) {
     }
 }
 
-fn av1_obus(data: &[u8]) -> Vec<Av1Obu> {
-    let mut result = Vec::new();
+fn av1_obus(data: &[u8]) -> SmallVec<[Av1Obu; 16]> {
+    let mut result = SmallVec::new();
     let mut offset = 0usize;
     while offset < data.len() {
         let start = offset;
