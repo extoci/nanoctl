@@ -3617,7 +3617,9 @@ mod tests {
                 for loss in [0.0, 0.02, 0.05, 0.08] {
                     scenarios.push(run_reassembly_scenario(profile, loss));
                 }
+                #[cfg(target_os = "macos")]
                 scenarios.push(run_conversion_benchmark(profile));
+                #[cfg(target_os = "macos")]
                 scenarios.push(run_decode_benchmark(profile));
             }
             let json = serde_json::json!({
