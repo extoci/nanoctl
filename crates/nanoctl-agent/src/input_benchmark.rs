@@ -141,19 +141,68 @@ fn expected_pointer(x: f64, y: f64) -> Point {
     }
 }
 
-async fn wait_since(
-    started: Instant,
-    timeout: Duration,
-    mut ready: impl FnMut() -> bool,
-) -> Option<Duration> {
-    loop {
-        if ready() {
-            return Some(started.elapsed());
+#[derive(Clone, Copy)]
+enum Probe {
+    Cursor(Point),
+    Key { vk: i32, down: bool },
+}
+
+impl Probe {
+    fn ready(self) -> bool {
+        match self {
+            Self::Cursor(target) => {
+                let point = cursor_pos();
+                (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
+            }
+            Self::Key { vk, down } => key_down(vk) == down,
         }
-        if started.elapsed() >= timeout {
-            return None;
-        }
-        tokio::task::yield_now().await;
+    }
+}
+
+/// OS-state observer isolated from the Tokio runtime being measured. Without
+/// this thread the benchmark would mostly measure observer-task scheduling
+/// whenever synthetic video traffic keeps runtime workers busy.
+struct InputObserver {
+    probes: std::sync::mpsc::Sender<(
+        Probe,
+        Instant,
+        Duration,
+        tokio::sync::oneshot::Sender<Option<Duration>>,
+    )>,
+}
+
+impl InputObserver {
+    fn start() -> Self {
+        let (probes, receiver) = std::sync::mpsc::channel::<(
+            Probe,
+            Instant,
+            Duration,
+            tokio::sync::oneshot::Sender<Option<Duration>>,
+        )>();
+        std::thread::Builder::new()
+            .name("nanoctl-input-bench-observer".into())
+            .spawn(move || {
+                while let Ok((probe, started, timeout, response)) = receiver.recv() {
+                    let result = loop {
+                        if probe.ready() {
+                            break Some(started.elapsed());
+                        }
+                        if started.elapsed() >= timeout {
+                            break None;
+                        }
+                        std::thread::yield_now();
+                    };
+                    let _ = response.send(result);
+                }
+            })
+            .unwrap();
+        Self { probes }
+    }
+
+    async fn measure(&self, probe: Probe, started: Instant, timeout: Duration) -> Option<Duration> {
+        let (response, result) = tokio::sync::oneshot::channel();
+        self.probes.send((probe, started, timeout, response)).ok()?;
+        result.await.ok().flatten()
     }
 }
 
@@ -230,6 +279,7 @@ fn spawn_udp_drain(
 }
 
 async fn measure_pointer_udp(
+    observer: &InputObserver,
     client: &tokio::net::UdpSocket,
     host: SocketAddr,
     token: u64,
@@ -244,11 +294,9 @@ async fn measure_pointer_udp(
         let packet = encode_packet(PacketKind::Input, 0, token, &payload);
         let started = Instant::now();
         client.send_to(&packet, host).await.unwrap();
-        if let Some(latency) = wait_since(started, Duration::from_millis(100), || {
-            let point = cursor_pos();
-            (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
-        })
-        .await
+        if let Some(latency) = observer
+            .measure(Probe::Cursor(target), started, Duration::from_millis(100))
+            .await
         {
             latencies.push(latency);
         }
@@ -257,6 +305,7 @@ async fn measure_pointer_udp(
 }
 
 async fn measure_key(
+    observer: &InputObserver,
     session: &UdpHostSession,
     code: &str,
     key: &str,
@@ -265,29 +314,58 @@ async fn measure_key(
     let down = encode_key_ex(code, key, true);
     let started = Instant::now();
     session.handle_reliable_control(&down).await;
-    let down_latency = wait_since(started, Duration::from_millis(100), || key_down(vk)).await?;
+    let down_latency = observer
+        .measure(
+            Probe::Key { vk, down: true },
+            started,
+            Duration::from_millis(100),
+        )
+        .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
     let up = encode_key_ex(code, key, false);
     let started = Instant::now();
     session.handle_reliable_control(&up).await;
-    let up_latency = wait_since(started, Duration::from_millis(100), || !key_down(vk)).await?;
+    let up_latency = observer
+        .measure(
+            Probe::Key { vk, down: false },
+            started,
+            Duration::from_millis(100),
+        )
+        .await?;
     Some((down_latency, up_latency))
 }
 
-async fn measure_click(session: &UdpHostSession) -> Option<(Duration, Duration)> {
+async fn measure_click(
+    observer: &InputObserver,
+    session: &UdpHostSession,
+) -> Option<(Duration, Duration)> {
     let down = encode_mouse_button(true, 0.5, 0.5);
     let started = Instant::now();
     session.handle_reliable_control(&down).await;
-    let down_latency =
-        wait_since(started, Duration::from_millis(100), || key_down(VK_LBUTTON)).await?;
+    let down_latency = observer
+        .measure(
+            Probe::Key {
+                vk: VK_LBUTTON,
+                down: true,
+            },
+            started,
+            Duration::from_millis(100),
+        )
+        .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
     let up = encode_mouse_button(false, 0.5, 0.5);
     let started = Instant::now();
     session.handle_reliable_control(&up).await;
-    let up_latency = wait_since(started, Duration::from_millis(100), || {
-        !key_down(VK_LBUTTON)
-    })
-    .await?;
+    let up_latency = observer
+        .measure(
+            Probe::Key {
+                vk: VK_LBUTTON,
+                down: false,
+            },
+            started,
+            Duration::from_millis(100),
+        )
+        .await?;
     Some((down_latency, up_latency))
 }
 
@@ -350,9 +428,10 @@ async fn run_scenario(
         }
     });
 
+    let observer = InputObserver::start();
     // Warm up workers and the input controller before measuring.
     for _ in 0..8 {
-        let _ = measure_click(&session).await;
+        let _ = measure_click(&observer, &session).await;
     }
     // Individual absolute-motion probes would be overwritten by the continuous
     // aim stream by design (that lane intentionally keeps only the newest
@@ -361,7 +440,7 @@ async fn run_scenario(
     // still run against the active 120 Hz stream.
     motion_pause.store(true, AtomicOrdering::Release);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let pointer = measure_pointer_udp(&client, host, token, 96).await;
+    let pointer = measure_pointer_udp(&observer, &client, host, token, 96).await;
     motion_pause.store(false, AtomicOrdering::Release);
     let keys = [
         (VK_W, "KeyW", "w"),
@@ -373,7 +452,7 @@ async fn run_scenario(
     let mut key_ups = Vec::new();
     for index in 0..48 {
         let (vk, code, key) = keys[index % keys.len()];
-        if let Some((down, up)) = measure_key(&session, code, key, vk).await {
+        if let Some((down, up)) = measure_key(&observer, &session, code, key, vk).await {
             key_downs.push(down);
             key_ups.push(up);
         }
@@ -381,7 +460,7 @@ async fn run_scenario(
     let mut mouse_downs = Vec::new();
     let mut mouse_ups = Vec::new();
     for _ in 0..32 {
-        if let Some((down, up)) = measure_click(&session).await {
+        if let Some((down, up)) = measure_click(&observer, &session).await {
             mouse_downs.push(down);
             mouse_ups.push(up);
         }
