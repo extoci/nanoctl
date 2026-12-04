@@ -34,18 +34,24 @@ use std::{
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const DISPLAY_LOOKUP_ATTEMPTS: usize = 2;
 const DISPLAY_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(50);
-const CAPTURE_QUEUE_DEPTH: isize = 2;
+// Keep the production depth until a live SCStream on a physical display validates
+// a smaller pool with all retained frames and VideoToolbox references.
+const CAPTURE_QUEUE_DEPTH: isize = 8;
 
 fn capture_queue_depth() -> isize {
     #[cfg(test)]
     if let Some(depth) = std::env::var("NANOCTL_MACOS_CAPTURE_QUEUE_DEPTH")
         .ok()
-        .and_then(|value| value.parse::<isize>().ok())
-        .filter(|depth| (1..=16).contains(depth))
+        .and_then(|value| parse_capture_queue_depth(&value))
     {
         return depth;
     }
     CAPTURE_QUEUE_DEPTH
+}
+
+#[cfg(test)]
+fn parse_capture_queue_depth(value: &str) -> Option<isize> {
+    value.parse().ok().filter(|depth| (3..=8).contains(depth))
 }
 
 struct ScreenOutputState {
@@ -559,6 +565,31 @@ mod tests {
     use super::CGRect;
 
     #[test]
+    fn capture_queue_depth_accepts_only_documented_range() {
+        for depth in 3..=8 {
+            assert_eq!(
+                super::parse_capture_queue_depth(&depth.to_string()),
+                Some(depth)
+            );
+        }
+        for value in [
+            "-1",
+            "0",
+            "1",
+            "2",
+            "9",
+            "16",
+            "",
+            "invalid",
+            "3.5",
+            "99999999999999999999",
+        ] {
+            assert_eq!(super::parse_capture_queue_depth(value), None, "{value}");
+        }
+        assert_eq!(super::CAPTURE_QUEUE_DEPTH, 8);
+    }
+
+    #[test]
     fn failed_resize_retries_without_changing_applied_dimensions() {
         let mut dimensions = super::OutputDimensions {
             applied: (1920, 1080),
@@ -655,35 +686,35 @@ mod tests {
     }
 
     #[derive(serde::Serialize)]
-    struct BenchCaseReport {
+    struct InjectedEncodeCaseReport {
         scene: String,
         width: u32,
         height: u32,
         fps: u16,
-        capture_queue_depth: usize,
+        callback_queue_capacity: usize,
         produced_frames: usize,
         encoded_frames: usize,
         unique_frames_encoded: usize,
         dropped_frames: usize,
-        capture_dropped_frames: usize,
+        callback_queue_dropped_frames: usize,
         latest_slot_dropped_frames: usize,
         stale_encoded_frames: usize,
         empty_encoded_frames: usize,
-        capture_to_encode_p50_ms: f64,
-        capture_to_encode_p95_ms: f64,
-        capture_to_encode_p99_ms: f64,
+        callback_to_bitstream_p50_ms: f64,
+        callback_to_bitstream_p95_ms: f64,
+        callback_to_bitstream_p99_ms: f64,
         encode_p50_ms: f64,
         encode_p95_ms: f64,
         encode_p99_ms: f64,
         queue_p50_ms: f64,
         queue_p95_ms: f64,
         queue_p99_ms: f64,
-        capture_callback_queue_p50_ms: f64,
-        capture_callback_queue_p95_ms: f64,
-        capture_callback_queue_p99_ms: f64,
-        capture_callback_process_p50_ms: f64,
-        capture_callback_process_p95_ms: f64,
-        capture_callback_process_p99_ms: f64,
+        callback_queue_p50_ms: f64,
+        callback_queue_p95_ms: f64,
+        callback_queue_p99_ms: f64,
+        callback_process_p50_ms: f64,
+        callback_process_p95_ms: f64,
+        callback_process_p99_ms: f64,
         elapsed_ms: f64,
         bitrate_kbps: f64,
         encoded_bytes: u64,
@@ -694,17 +725,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "capture-to-bitstream benchmark: cargo test --release --features media macos_capture::tests::benchmark_capture_to_bitstream -- --ignored --nocapture --test-threads=1"]
-    fn benchmark_capture_to_bitstream() {
-        let directory = std::env::var_os("NANOCTL_MACOS_BENCH_DIR")
+    #[ignore = "injected encode-path benchmark: cargo test --release --features media macos_capture::tests::benchmark_injected_encode_path -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_injected_encode_path() {
+        // This injects independent IOSurfaces through a Rust callback queue. It
+        // measures the encode path, not SCStream pool capacity or starvation.
+        let directory_override = std::env::var_os("NANOCTL_MACOS_BENCH_DIR");
+        let temporary_directory = directory_override
+            .is_none()
+            .then(|| tempfile::tempdir().unwrap());
+        let directory = directory_override
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(
-                    std::env::var_os("CARGO_TARGET_TMPDIR")
-                        .unwrap_or_else(|| std::ffi::OsString::from("/tmp")),
-                )
-                .join("macos-pipeline-bench")
-            });
+            .unwrap_or_else(|| temporary_directory.as_ref().unwrap().path().to_path_buf());
         std::fs::create_dir_all(&directory).unwrap();
         let frame_count = std::env::var("NANOCTL_MACOS_BENCH_FRAMES")
             .ok()
@@ -722,7 +753,7 @@ mod tests {
                         continue;
                     }
                     let frames = frame_count.unwrap_or(usize::from(fps) * 2);
-                    reports.push(run_capture_to_bitstream_case(
+                    reports.push(run_injected_encode_case(
                         &directory,
                         scene,
                         width,
@@ -735,11 +766,11 @@ mod tests {
             }
         }
         let json = serde_json::to_string_pretty(&reports).unwrap();
-        std::fs::write(directory.join("capture-to-bitstream.json"), &json).unwrap();
+        std::fs::write(directory.join("injected-encode-path.json"), &json).unwrap();
         println!("{json}");
     }
 
-    fn run_capture_to_bitstream_case(
+    fn run_injected_encode_case(
         directory: &std::path::Path,
         scene: BenchScene,
         width: u32,
@@ -747,13 +778,13 @@ mod tests {
         fps: u16,
         bitrate_kbps: u32,
         frame_count: usize,
-    ) -> BenchCaseReport {
+    ) -> InjectedEncodeCaseReport {
         use std::io::Write;
         use std::sync::atomic::AtomicBool;
 
         const POOL_FRAMES: usize = 60;
         let label = format!("{}-{}x{}-{}", scene.name(), width, height, fps);
-        eprintln!("building {label} NV12 frame pool");
+        eprintln!("building {label} injected encode-path NV12 frame pool");
         let (natives, references) = build_nv12_frame_pool(scene, width, height, POOL_FRAMES);
         let source_indices = natives
             .iter()
@@ -776,17 +807,17 @@ mod tests {
             true,
         )
         .unwrap();
-        struct BenchEmission {
+        struct InjectedFrame {
             native: super::super::NativeVideoFrame,
             emit_gen: u64,
             produced_at: std::time::Instant,
         }
 
-        let capture_queue_depth = super::capture_queue_depth().max(1) as usize;
-        let (capture_tx, capture_rx) = std::sync::mpsc::sync_channel(capture_queue_depth);
+        let callback_queue_capacity = super::capture_queue_depth() as usize;
+        let (injected_tx, injected_rx) = std::sync::mpsc::sync_channel(callback_queue_capacity);
         let (callback_tx, callback_rx) = std::sync::mpsc::channel();
-        let capture_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let producer_dropped = capture_dropped.clone();
+        let callback_queue_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let producer_dropped = callback_queue_dropped.clone();
         let producer_natives = natives.clone();
         let producer = std::thread::spawn(move || {
             let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
@@ -797,12 +828,12 @@ mod tests {
                 if now < due {
                     std::thread::sleep(due - now);
                 }
-                let emission = BenchEmission {
+                let emission = InjectedFrame {
                     native: producer_natives[index % producer_natives.len()].clone(),
                     emit_gen: index as u64 + 1,
                     produced_at: std::time::Instant::now(),
                 };
-                match capture_tx.try_send(emission) {
+                match injected_tx.try_send(emission) {
                     Ok(()) => {}
                     Err(std::sync::mpsc::TrySendError::Full(_)) => {
                         producer_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -811,11 +842,11 @@ mod tests {
                 }
             }
         });
-        let capture_done = std::sync::Arc::new(AtomicBool::new(false));
-        let callback_done = capture_done.clone();
+        let injection_done = std::sync::Arc::new(AtomicBool::new(false));
+        let callback_done = injection_done.clone();
         let callback_latest = latest.clone();
         let callback = std::thread::spawn(move || {
-            while let Ok(emission) = capture_rx.recv() {
+            while let Ok(emission) = injected_rx.recv() {
                 let callback_started = std::time::Instant::now();
                 let queue_delay = callback_started.saturating_duration_since(emission.produced_at);
                 callback_latest.replace_impl_at(
@@ -844,14 +875,15 @@ mod tests {
         let stream_path = directory.join(format!("{label}.h264"));
         let reference_path = directory.join(format!("{label}-reference.nv12"));
         let mut stream = std::fs::File::create(&stream_path).unwrap();
-        let mut reference = std::fs::File::create(&reference_path).unwrap();
         let stopped = AtomicBool::new(false);
         let mut pacer = crate::adaptive::DamagePacer::new(fps);
         let mut pending: Option<std::sync::Arc<super::super::CapturedFrame>> = None;
+        let mut last_encoded: Option<std::sync::Arc<super::super::CapturedFrame>> = None;
         let mut capture_to_encode = Vec::new();
         let mut encode = Vec::new();
         let mut queue = Vec::new();
         let mut encoded_indices = Vec::new();
+        let mut reference_pool_indices: Vec<usize> = Vec::with_capacity(frame_count);
         let mut stale_encoded = 0_usize;
         let mut empty_encoded = 0_usize;
         let mut encoded_bytes = 0_u64;
@@ -867,16 +899,18 @@ mod tests {
             let fresh = latest.take_until_stopped(wait, &stopped).unwrap();
             let mut changed = false;
             if let Some(frame) = fresh {
+                changed = last_encoded
+                    .as_ref()
+                    .is_none_or(|previous| frame.differs_from(previous));
                 pending = Some(frame);
-                changed = true;
             }
-            if capture_done.load(std::sync::atomic::Ordering::Acquire) {
-                let last_encoded = encoded_indices.last().copied();
-                let pending_encoded = pending.as_ref().and_then(|frame| {
-                    let index = frame.emit_gen as usize - 1;
-                    (Some(index) == last_encoded).then_some(index)
+            if injection_done.load(std::sync::atomic::Ordering::Acquire) {
+                let pending_encoded = pending.as_ref().is_some_and(|frame| {
+                    last_encoded
+                        .as_ref()
+                        .is_some_and(|previous| std::sync::Arc::ptr_eq(frame, previous))
                 });
-                if pending.is_none() || pending_encoded.is_some() {
+                if pending.is_none() || pending_encoded {
                     break;
                 }
             }
@@ -902,10 +936,12 @@ mod tests {
                 empty_encoded += 1;
             } else {
                 stream.write_all(&encoded.bytes).unwrap();
-                reference.write_all(&references[pool_index]).unwrap();
+                reference_pool_indices.push(pool_index);
                 encoded_bytes += encoded.bytes.len() as u64;
             }
-            if capture_done.load(std::sync::atomic::Ordering::Acquire)
+            // Match production retention while the next frame is captured and encoded.
+            last_encoded = Some(captured.clone());
+            if injection_done.load(std::sync::atomic::Ordering::Acquire)
                 && encoded_indices.last().copied() == Some(logical_index)
                 && pending
                     .as_ref()
@@ -919,6 +955,8 @@ mod tests {
         }
         producer.join().unwrap();
         callback.join().unwrap();
+        let elapsed_seconds = started.elapsed().as_secs_f64();
+        let elapsed_ms = elapsed_seconds * 1e3;
         let callback_metrics = callback_rx.try_iter().collect::<Vec<_>>();
         let mut callback_queue = callback_metrics
             .iter()
@@ -931,6 +969,12 @@ mod tests {
         callback_queue.sort_by(f64::total_cmp);
         callback_process.sort_by(f64::total_cmp);
         stream.flush().unwrap();
+        // Write raw references after timing ends so disk I/O cannot delay frame takes.
+        let mut reference =
+            std::io::BufWriter::new(std::fs::File::create(&reference_path).unwrap());
+        for pool_index in reference_pool_indices {
+            reference.write_all(&references[pool_index]).unwrap();
+        }
         reference.flush().unwrap();
 
         capture_to_encode.sort_by(f64::total_cmp);
@@ -943,42 +987,42 @@ mod tests {
             .len();
         let encoded_frames = encoded_indices.len();
         let dropped_frames = frame_count.saturating_sub(unique);
-        let capture_dropped_frames = capture_dropped.load(std::sync::atomic::Ordering::Relaxed);
-        let latest_slot_dropped_frames = dropped_frames.saturating_sub(capture_dropped_frames);
+        let callback_queue_dropped_frames =
+            callback_queue_dropped.load(std::sync::atomic::Ordering::Relaxed);
+        let latest_slot_dropped_frames =
+            dropped_frames.saturating_sub(callback_queue_dropped_frames);
         stale_encoded += encoded_frames.saturating_sub(unique);
-        let elapsed_seconds = started.elapsed().as_secs_f64();
-        let elapsed_ms = elapsed_seconds * 1e3;
         let (psnr_average_db, psnr_min_db) =
             measure_psnr(&reference_path, &stream_path, width, height);
-        BenchCaseReport {
+        InjectedEncodeCaseReport {
             scene: scene.name().into(),
             width,
             height,
             fps,
-            capture_queue_depth,
+            callback_queue_capacity,
             produced_frames: frame_count,
             encoded_frames,
             unique_frames_encoded: unique,
             dropped_frames,
-            capture_dropped_frames,
+            callback_queue_dropped_frames,
             latest_slot_dropped_frames,
             stale_encoded_frames: stale_encoded,
             empty_encoded_frames: empty_encoded,
-            capture_to_encode_p50_ms: percentile(&capture_to_encode, 0.50),
-            capture_to_encode_p95_ms: percentile(&capture_to_encode, 0.95),
-            capture_to_encode_p99_ms: percentile(&capture_to_encode, 0.99),
+            callback_to_bitstream_p50_ms: percentile(&capture_to_encode, 0.50),
+            callback_to_bitstream_p95_ms: percentile(&capture_to_encode, 0.95),
+            callback_to_bitstream_p99_ms: percentile(&capture_to_encode, 0.99),
             encode_p50_ms: percentile(&encode, 0.50),
             encode_p95_ms: percentile(&encode, 0.95),
             encode_p99_ms: percentile(&encode, 0.99),
             queue_p50_ms: percentile(&queue, 0.50),
             queue_p95_ms: percentile(&queue, 0.95),
             queue_p99_ms: percentile(&queue, 0.99),
-            capture_callback_queue_p50_ms: percentile_or_zero(&callback_queue, 0.50),
-            capture_callback_queue_p95_ms: percentile_or_zero(&callback_queue, 0.95),
-            capture_callback_queue_p99_ms: percentile_or_zero(&callback_queue, 0.99),
-            capture_callback_process_p50_ms: percentile_or_zero(&callback_process, 0.50),
-            capture_callback_process_p95_ms: percentile_or_zero(&callback_process, 0.95),
-            capture_callback_process_p99_ms: percentile_or_zero(&callback_process, 0.99),
+            callback_queue_p50_ms: percentile_or_zero(&callback_queue, 0.50),
+            callback_queue_p95_ms: percentile_or_zero(&callback_queue, 0.95),
+            callback_queue_p99_ms: percentile_or_zero(&callback_queue, 0.99),
+            callback_process_p50_ms: percentile_or_zero(&callback_process, 0.50),
+            callback_process_p95_ms: percentile_or_zero(&callback_process, 0.95),
+            callback_process_p99_ms: percentile_or_zero(&callback_process, 0.99),
             elapsed_ms,
             bitrate_kbps: encoded_bytes as f64 * 8.0 / elapsed_seconds / 1_000.0,
             encoded_bytes,
