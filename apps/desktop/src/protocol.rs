@@ -212,6 +212,7 @@ pub fn encode_end_json() -> String {
 pub const UDP_PROTO_VERSION: u8 = 1;
 pub const UDP_HEADER_LEN: usize = 10;
 pub const UDP_REPAIR_MAX_PARTS: usize = 256;
+pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +223,7 @@ pub enum UdpPacketKind {
     Pong = 0x04,
     Video = 0x10,
     Audio = 0x11,
+    VideoFec = 0x12,
     Input = 0x20,
     KeyframeReq = 0x21,
     LinkStats = 0x22,
@@ -239,6 +241,7 @@ impl UdpPacketKind {
             0x04 => Some(Self::Pong),
             0x10 => Some(Self::Video),
             0x11 => Some(Self::Audio),
+            0x12 => Some(Self::VideoFec),
             0x20 => Some(Self::Input),
             0x21 => Some(Self::KeyframeReq),
             0x22 => Some(Self::LinkStats),
@@ -732,6 +735,7 @@ mod tests {
             UdpPacketKind::Pong,
             UdpPacketKind::Video,
             UdpPacketKind::Audio,
+            UdpPacketKind::VideoFec,
             UdpPacketKind::Input,
             UdpPacketKind::KeyframeReq,
             UdpPacketKind::LinkStats,
