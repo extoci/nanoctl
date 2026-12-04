@@ -431,17 +431,6 @@ impl VtSession {
             unsafe { ffi::kVTCompressionPropertyKey_AllowFrameReordering },
             false,
         )?;
-        // Frame reordering is already disabled; keeping the encoder's output
-        // delay at zero prevents a rate-control lookahead buffer from adding
-        // capture-to-bitstream latency. Older encoder plug-ins can reject this
-        // newer property, so retain realtime encoding without it there.
-        if let Err(err) = self.set_number(
-            unsafe { ffi::kVTCompressionPropertyKey_MaxFrameDelayCount },
-            0.0,
-        ) {
-            tracing::debug!(%err, "VideoToolbox did not accept MaxFrameDelayCount=0");
-        }
-
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
             rate_control_bitrate(codec, bitrate_kbps) * 1_000.0,
@@ -1286,11 +1275,6 @@ mod tests {
                 }),
                 Some(60.0)
             );
-            if let Some(max_frame_delay) = copied_f64_property(session, unsafe {
-                ffi::kVTCompressionPropertyKey_MaxFrameDelayCount
-            }) {
-                assert_eq!(max_frame_delay, 0.0);
-            }
             let pixels = vec![0x7f_u8; 64 * 64 * 4];
             let image = crate::media::RgbaFrame::from_raw(64, 64, &pixels).unwrap();
             let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
