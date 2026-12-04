@@ -1,14 +1,35 @@
 use bytes::Bytes;
 use std::sync::Arc;
 #[cfg(feature = "media")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
 
+#[derive(Default)]
+struct ReliableOrdering {
+    admitted: AtomicU64,
+    completed: AtomicU64,
+}
+
+#[derive(Clone)]
+struct ReliableInputSender {
+    sender: tokio::sync::mpsc::Sender<Bytes>,
+    ordering: Arc<ReliableOrdering>,
+}
+
+impl ReliableInputSender {
+    fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
+        Self {
+            sender,
+            ordering: Arc::new(ReliableOrdering::default()),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum InputSender {
-    Reliable(tokio::sync::mpsc::Sender<Bytes>),
+    Reliable(ReliableInputSender),
     Motion(Box<MotionSenders>),
 }
 
@@ -266,8 +287,18 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
     }
     let (accepted, lane, queue_depth, coalesced) = match sender {
         InputSender::Reliable(sender) => {
-            let depth = RELIABLE_CONTROL_QUEUE_CAPACITY.saturating_sub(sender.capacity()) as u32;
-            (sender.send(bytes).await.is_ok(), "reliable", depth, false)
+            let depth =
+                RELIABLE_CONTROL_QUEUE_CAPACITY.saturating_sub(sender.sender.capacity()) as u32;
+            // Count admission before publishing the message. If the worker
+            // finishes it before this producer is rescheduled, the counters
+            // can never momentarily look idle while work is still in flight.
+            sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
+            (
+                sender.sender.send(bytes).await.is_ok(),
+                "reliable",
+                depth,
+                false,
+            )
         }
         InputSender::Motion(slots) => {
             if let Some(index) = extended_gamepad_lane_index(&bytes) {
@@ -325,6 +356,8 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
 pub(crate) struct SessionInput {
     reliable: InputSender,
     motion: InputSender,
+    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    revoked: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "media")]
@@ -337,7 +370,11 @@ impl SessionInput {
         revoked: Arc<AtomicBool>,
     ) -> Self {
         let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let reliable = ReliableInputSender::new(reliable);
+        let reliable_ordering = reliable.ordering.clone();
         let (motion, motion_receiver) = motion_channel();
+        let worker_input = input.clone();
+        let worker_revoked = revoked.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("nanoctl-input".into())
             .spawn(move || {
@@ -356,21 +393,23 @@ impl SessionInput {
                 runtime.block_on(async move {
                     let reliable_worker = spawn_input_worker(
                         InputReceiver::Reliable(receiver),
-                        input.clone(),
+                        worker_input.clone(),
                         crate::input::InputLane::Reliable,
                         Some(display),
                         Some(feedback),
                         shutdown.clone(),
-                        revoked.clone(),
+                        worker_revoked.clone(),
+                        Some(reliable_ordering),
                     );
                     let motion_worker = spawn_input_worker(
                         InputReceiver::Motion(Box::new(motion_receiver)),
-                        input,
+                        worker_input,
                         crate::input::InputLane::PointerMotion,
                         None,
                         None,
                         shutdown,
-                        revoked,
+                        worker_revoked,
+                        None,
                     );
                     let _ = tokio::join!(reliable_worker, motion_worker);
                 });
@@ -381,7 +420,56 @@ impl SessionInput {
         Self {
             reliable: InputSender::Reliable(reliable),
             motion: InputSender::Motion(Box::new(motion)),
+            input,
+            revoked,
         }
+    }
+
+    /// Dispatch a key event in the already-awake network task when the reliable
+    /// lane is provably idle. Keys do not depend on display geometry. The
+    /// admission/completion counters include messages the worker has popped but
+    /// not finished, so a successful direct dispatch cannot overtake reliable
+    /// input that is still queued or executing.
+    pub(crate) fn try_fast_reliable_key(&self, bytes: &[u8]) -> bool {
+        if !matches!(bytes.first().copied(), Some(5 | 13)) {
+            return false;
+        }
+        let InputSender::Reliable(reliable) = &self.reliable else {
+            return false;
+        };
+        if reliable.sender.is_closed()
+            || reliable.ordering.admitted.load(Ordering::Acquire)
+                != reliable.ordering.completed.load(Ordering::Acquire)
+            || self.revoked.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Ok(mut input) = self.input.try_lock() else {
+            return false;
+        };
+        if self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        if crate::flight_recorder::enabled() {
+            let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: "reliable",
+                kind,
+                opcode,
+                byte_len: bytes.len() as u32,
+                queue_depth: 0,
+                coalesced: false,
+                dropped: false,
+                redacted,
+            });
+        }
+        if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
+            tracing::warn!(error = %error, "control message rejected");
+            if error.downcast_ref::<enigo::InputError>().is_some() {
+                tracing::warn!("host OS blocked remote input");
+            }
+        }
+        true
     }
 
     pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
@@ -460,6 +548,7 @@ fn spawn_input_worker(
     >,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     input_revoked: Arc<AtomicBool>,
+    reliable_ordering: Option<Arc<ReliableOrdering>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -529,6 +618,9 @@ fn spawn_input_worker(
                         input_revoked.clone(),
                     )
                     .await;
+                    if let Some(ordering) = &reliable_ordering {
+                        ordering.completed.fetch_add(1, Ordering::AcqRel);
+                    }
                     match result {
                         Ok(Ok(Some(display_id))) => {
                             if let Some(selection) = &display_selection {
@@ -575,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn bounds_control_queue_memory_and_work() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let sender = InputSender::Reliable(sender);
+        let sender = InputSender::Reliable(ReliableInputSender::new(sender));
         assert_eq!(
             admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES])).await,
             InputAdmission::Accepted
@@ -606,7 +698,7 @@ mod tests {
     #[tokio::test]
     async fn reliable_key_and_text_bursts_arrive_in_order_without_pacing() {
         let (sender, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
-        let sender = InputSender::Reliable(sender);
+        let sender = InputSender::Reliable(ReliableInputSender::new(sender));
         let mut receiver = InputReceiver::Reliable(receiver);
         let events: Vec<_> = (0..3000).map(|index| {
             let event = match index % 3 {

@@ -2289,6 +2289,9 @@ impl UdpControls {
             }
         }
         if let Some(input) = &self.input {
+            if reliable && input.try_fast_reliable_key(bytes) {
+                return;
+            }
             input.send(Bytes::copy_from_slice(bytes), reliable).await;
         } else if reliable && bytes.first() == Some(&10) {
             // Display selection also belongs to view-only sessions.
