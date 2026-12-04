@@ -50,6 +50,7 @@ mod pointer_lock;
 mod protocol;
 mod session;
 mod theme;
+mod updater;
 #[cfg(target_os = "macos")]
 use gpui::surface;
 use gpui::{
@@ -113,6 +114,9 @@ struct AppView {
     controllers: controllers_view::ControllersUi,
     manual_connect_open: bool,
     hosts_loading: bool,
+    updates: updater::UpdateSnapshot,
+    update_events: async_channel::Receiver<updater::UpdateSnapshot>,
+    update_commands: async_channel::Sender<updater::UpdateCommand>,
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -121,6 +125,9 @@ impl Render for AppView {
         self.view_w = f32::from(vp.width) as f64;
         self.view_h = f32::from(vp.height) as f64;
         self.scale_factor = f64::from(window.scale_factor()).max(1.0);
+        while let Ok(snapshot) = self.update_events.try_recv() {
+            self.updates = snapshot;
+        }
         let active = window.is_window_active();
         if active && self.session.is_some() && self.pointer_lock.is_active() {
             self.flush_relative_mouse();
@@ -1358,6 +1365,335 @@ fn render_status_toast(status: &str) -> impl IntoElement {
         )
 }
 
+fn open_external_url(cx: &mut Context<AppView>, url: &str) {
+    use std::borrow::BorrowMut;
+    let app: &mut App = cx.borrow_mut();
+    app.open_url(url);
+}
+
+fn spinner_frame_at(milliseconds: u64) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[(milliseconds / 90) as usize % FRAMES.len()]
+}
+
+fn spinner_frame() -> &'static str {
+    let milliseconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    spinner_frame_at(milliseconds)
+}
+
+fn update_action_button(
+    cx: &Context<AppView>,
+    label: &str,
+    id: &str,
+    primary: bool,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .h(px(30.))
+        .px_3()
+        .rounded_full()
+        .bg(if primary {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::SURFACE_RAISED)
+        })
+        .border_1()
+        .border_color(if primary {
+            rgb(theme::ACCENT)
+        } else {
+            rgb(theme::HAIRLINE)
+        })
+        .hover(|d| {
+            d.bg(if primary {
+                rgb(theme::ACCENT_HOVER)
+            } else {
+                rgb(theme::SURFACE_HOVER)
+            })
+        })
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::type_scale::CAPTION))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(if primary {
+            theme::TEXT_INVERSE
+        } else {
+            theme::TEXT
+        }))
+        .child(label.to_string())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                f(this, window, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
+fn update_text_button(
+    cx: &Context<AppView>,
+    label: &str,
+    id: &str,
+    f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .h(px(30.))
+        .px_2()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::type_scale::CAPTION))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme::TEXT_SECONDARY))
+        .child(label.to_string())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                f(this, window, cx)
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+}
+
+fn update_settings_description(snapshot: &updater::UpdateSnapshot) -> String {
+    let mut parts = vec![format!("Version {}", snapshot.current_version)];
+    if snapshot.checking {
+        parts.push("checking GitHub for the latest release".to_string());
+        return parts.join(" • ");
+    }
+    if let Some(update) = &snapshot.update {
+        let mut state = format!("nanoctl {} is available", update.version);
+        if snapshot.update_is_skipped() {
+            state.push_str(" (skipped)");
+        } else if snapshot.dismissed_version.as_deref() == Some(update.version.as_str()) {
+            let dismissed_at = snapshot.dismissed_at_unix.unwrap_or(0);
+            if updater::unix_now().saturating_sub(dismissed_at)
+                < updater::DISMISSAL_SUPPRESSION.as_secs()
+            {
+                state.push_str(" (hidden)");
+            }
+        }
+        parts.push(state);
+    } else if snapshot.latest_version.is_some() {
+        parts.push("up to date".to_string());
+    } else {
+        parts.push("no update check has completed yet".to_string());
+    }
+    if let Some(error) = &snapshot.error {
+        parts.push(error.clone());
+    }
+    parts.push(format!(
+        "last checked {}",
+        updater::format_last_checked(snapshot.last_checked_unix, updater::unix_now())
+    ));
+    parts.join(" • ")
+}
+
+fn settings_update_row(
+    cx: &Context<AppView>,
+    snapshot: &updater::UpdateSnapshot,
+) -> impl IntoElement {
+    let update = snapshot.update.clone();
+    let checking = snapshot.checking;
+    div()
+        .min_h(px(76.))
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(rgb(theme::HAIRLINE_SOFT))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::type_scale::BODY))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT))
+                                .child("Check for Updates"),
+                        )
+                        .when(checking, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(theme::type_scale::BODY_SMALL))
+                                    .text_color(rgb(theme::ACCENT_TEXT))
+                                    .child(spinner_frame()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::type_scale::BODY_SMALL))
+                        .line_height(px(16.))
+                        .text_color(rgb(if snapshot.error.is_some() {
+                            theme::WARNING
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }))
+                        .line_clamp(2)
+                        .child(update_settings_description(snapshot)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .when_some(update, |d, update| {
+                    let url = update.asset.url.clone();
+                    d.child(update_action_button(
+                        cx,
+                        "Download",
+                        "settings-update-download",
+                        true,
+                        move |_, _, cx| open_external_url(cx, &url),
+                    ))
+                })
+                .child(update_action_button(
+                    cx,
+                    if checking { "Checking" } else { "Check Now" },
+                    "settings-check-updates",
+                    false,
+                    |this, _, cx| this.request_update_check(cx),
+                )),
+        )
+}
+
+fn render_update_banner(cx: &Context<AppView>, update: updater::UpdateInfo) -> impl IntoElement {
+    let version = update.version.clone();
+    let download_url = update.asset.url.clone();
+    let release_url = update.release_url.clone();
+    let skip_version = update.version.clone();
+    let size = update
+        .asset
+        .size
+        .map(|size| format!(" • {}", updater::format_bytes(size)))
+        .unwrap_or_default();
+    div()
+        .rounded(px(theme::radius::XL))
+        .border_1()
+        .border_color(rgb(theme::ACCENT))
+        .bg(rgb(theme::SURFACE_RAISED))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(theme::SUCCESS)))
+                        .child(
+                            div()
+                                .text_size(px(theme::type_scale::BODY_SMALL))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT))
+                                .child("Update available"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("dismiss-update")
+                        .size(px(24.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(theme::TEXT_TERTIARY))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.send_update_command(
+                                    updater::UpdateCommand::DismissVersion(version.clone()),
+                                    cx,
+                                );
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme::type_scale::CAPTION))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(format!("nanoctl {}{}", update.version, size)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .child(update_action_button(
+                    cx,
+                    "Download Update",
+                    "banner-download-update",
+                    true,
+                    move |_, _, cx| open_external_url(cx, &download_url),
+                ))
+                .child(update_text_button(
+                    cx,
+                    "Release Notes",
+                    "banner-release-notes",
+                    move |_, _, cx| open_external_url(cx, &release_url),
+                ))
+                .child(update_text_button(
+                    cx,
+                    "Skip",
+                    "banner-skip-version",
+                    move |this, _, cx| {
+                        this.send_update_command(
+                            updater::UpdateCommand::SkipVersion(skip_version.clone()),
+                            cx,
+                        );
+                    },
+                )),
+        )
+}
+
 fn settings_action_row(
     cx: &Context<AppView>,
     title: &str,
@@ -1750,6 +2086,25 @@ fn action_button(
         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
 }
 impl AppView {
+    fn send_update_command(
+        &mut self,
+        command: updater::UpdateCommand,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sent = self.update_commands.try_send(command).is_ok();
+        cx.notify();
+        sent
+    }
+
+    fn request_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.updates.checking {
+            return;
+        }
+        if self.send_update_command(updater::UpdateCommand::CheckNow, cx) {
+            self.updates.checking = true;
+        }
+    }
+
     fn render_home(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.view_w < 760.0;
         let sidebar = self.render_sidebar(cx, narrow).into_element();
@@ -1806,6 +2161,11 @@ impl AppView {
             .enumerate()
             .map(|(index, recent)| recent_row(cx, recent, index, recent_count).into_element())
             .collect::<Vec<_>>();
+        let update_banner = self
+            .updates
+            .visible_update_at(updater::unix_now())
+            .cloned()
+            .map(|update| render_update_banner(cx, update).into_element());
 
         let hosts_content = if self.hosts_loading {
             div()
@@ -2036,6 +2396,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when_some(update_banner, |d, banner| d.child(banner))
                     .child(
                         div()
                             .text_size(px(theme::type_scale::CAPTION))
@@ -2225,6 +2586,7 @@ impl AppView {
                                         .border_color(rgb(theme::HAIRLINE))
                                         .bg(rgb(theme::SURFACE))
                                         .overflow_hidden()
+                                        .child(settings_update_row(cx, &self.updates))
                                         .child(settings_toggle_row(
                                             cx,
                                             "Stream statistics",
@@ -3458,6 +3820,11 @@ fn main() {
                 },
                 |window, cx| {
                     let (tx, rx) = async_channel::unbounded();
+                    let (update_commands, update_command_rx) =
+                        async_channel::unbounded::<updater::UpdateCommand>();
+                    let (update_snapshots, update_snapshot_rx) =
+                        async_channel::unbounded::<updater::UpdateSnapshot>();
+                    rt().spawn(updater::run(update_command_rx, update_snapshots));
                     let recents = store.recents.clone();
                     discover_hosts(recents, tx.clone());
                     let view = cx.new(|cx| AppView {
@@ -3516,6 +3883,9 @@ fn main() {
                         controllers: controllers_view::ControllersUi::default(),
                         manual_connect_open: false,
                         hosts_loading: true,
+                        updates: updater::UpdateSnapshot::initial(),
+                        update_events: update_snapshot_rx,
+                        update_commands,
                     });
                     view.update(cx, |_, cx| {
                         cx.on_release(|this: &mut AppView, cx| {
