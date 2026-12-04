@@ -378,6 +378,60 @@ impl SessionInput {
 }
 
 #[cfg(feature = "media")]
+fn is_low_latency_input(bytes: &[u8]) -> bool {
+    // Input wire v3 pointer/key packets are a few SendInput calls at most.
+    // Text and gamepad updates can do unbounded or driver-dependent work, so
+    // those keep using the blocking pool.
+    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
+}
+
+#[cfg(feature = "media")]
+fn dispatch_locked(
+    input: &mut crate::input::InputController,
+    bytes: &[u8],
+    lane: crate::input::InputLane,
+) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    crate::media::trace::input(1, bytes);
+    let result = input.dispatch(bytes, lane);
+    #[cfg(target_os = "linux")]
+    crate::media::trace::input(2, bytes);
+    result
+}
+
+#[cfg(feature = "media")]
+async fn dispatch_control(
+    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    bytes: Bytes,
+    lane: crate::input::InputLane,
+    input_revoked: Arc<AtomicBool>,
+) -> Result<anyhow::Result<Option<String>>, tokio::task::JoinError> {
+    // SendInput is a short nonblocking user32 call on Windows. Keeping these
+    // latency-critical packets on the input task avoids a runtime handoff and
+    // a blocking-pool scheduling delay for every mouse move, click, and key.
+    // If the controller is contended, fall back to the old blocking dispatch
+    // rather than risking input reordering or blocking a runtime worker.
+    if is_low_latency_input(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        return Ok(dispatch_locked(&mut input, &bytes, lane));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut input = input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        dispatch_locked(&mut input, &bytes, lane)
+    })
+    .await
+}
+
+#[cfg(feature = "media")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_input_worker(
     mut receiver: InputReceiver,
@@ -451,22 +505,12 @@ fn spawn_input_worker(
                     if *shutdown.borrow() {
                         break;
                     }
-                    let input = input.clone();
-                    let input_revoked = input_revoked.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let mut input = input
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
-                        if input_revoked.load(Ordering::Acquire) {
-                            return Ok(None);
-                        }
-                        #[cfg(target_os = "linux")]
-                        crate::media::trace::input(1, &bytes);
-                        let result = input.dispatch(&bytes, lane);
-                        #[cfg(target_os = "linux")]
-                        crate::media::trace::input(2, &bytes);
-                        result
-                    })
+                    let result = dispatch_control(
+                        input.clone(),
+                        bytes,
+                        lane,
+                        input_revoked.clone(),
+                    )
                     .await;
                     match result {
                         Ok(Ok(Some(display_id))) => {
