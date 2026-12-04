@@ -137,7 +137,7 @@ mod windows {
         let yu = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
         vec![
             3,
-            if down { 0 } else { 0x80 } | u8::from(at_current) * 0x40,
+            if down { 0 } else { 0x80 } | (u8::from(at_current) * 0x40),
             xu as u8,
             (xu >> 8) as u8,
             yu as u8,
