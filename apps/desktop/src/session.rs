@@ -3844,6 +3844,7 @@ mod tests {
             })
         }
 
+        #[cfg(target_os = "macos")]
         #[test]
         #[ignore = "opt-in benchmark: cargo test av1_decode_benchmark -- --ignored --nocapture --test-threads=1"]
         fn av1_decode_benchmark() {
