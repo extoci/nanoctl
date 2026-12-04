@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
 
+#[cfg(feature = "media")]
 #[derive(Default)]
 struct ReliableOrdering {
     admitted: AtomicU64,
@@ -15,6 +16,7 @@ struct ReliableOrdering {
 #[derive(Clone)]
 struct ReliableInputSender {
     sender: tokio::sync::mpsc::Sender<Bytes>,
+    #[cfg(feature = "media")]
     ordering: Arc<ReliableOrdering>,
 }
 
@@ -22,6 +24,7 @@ impl ReliableInputSender {
     fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
         Self {
             sender,
+            #[cfg(feature = "media")]
             ordering: Arc::new(ReliableOrdering::default()),
         }
     }
@@ -292,7 +295,10 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
             // Count admission before publishing the message. If the worker
             // finishes it before this producer is rescheduled, the counters
             // can never momentarily look idle while work is still in flight.
-            sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
+            #[cfg(feature = "media")]
+            {
+                sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
+            }
             (
                 sender.sender.send(bytes).await.is_ok(),
                 "reliable",
@@ -447,7 +453,13 @@ impl SessionInput {
         let Ok(mut input) = self.input.try_lock() else {
             return false;
         };
-        if self.revoked.load(Ordering::Acquire) {
+        // Re-check while holding the input lock. Admission increments before
+        // queueing, so any reliable message that arrived before this dispatch
+        // won the lock is visible here and must keep worker ordering.
+        if reliable.ordering.admitted.load(Ordering::Acquire)
+            != reliable.ordering.completed.load(Ordering::Acquire)
+            || self.revoked.load(Ordering::Acquire)
+        {
             return false;
         }
         if crate::flight_recorder::enabled() {
