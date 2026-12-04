@@ -172,7 +172,7 @@ fn make_video_fragment(seq: u32, key: bool, part: u16, parts: u16, payload: usiz
 }
 
 fn gaming_frame(seq: u32) -> (bool, Vec<Bytes>, usize) {
-    let key = seq % 120 == 0;
+    let key = seq.is_multiple_of(120);
     let payload = if key {
         120_000 + (seq as usize * 13_007) % 130_000
     } else {
