@@ -734,8 +734,8 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn capture() -> Result<(crate::macos_audio::AudioCapture, PcmReceiver)> {
-    crate::macos_audio::capture()
+async fn capture() -> Result<(crate::macos_audio::AudioCapture, PcmReceiver)> {
+    crate::macos_audio::capture().await
 }
 
 struct AudioClock {
@@ -887,8 +887,15 @@ pub async fn run_udp(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = output;
+    #[cfg(target_os = "macos")]
+    let captured = tokio::select! {
+        _ = shutdown.changed() => return,
+        result = capture() => result,
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let captured = capture();
     #[cfg(not(target_os = "windows"))]
-    match capture() {
+    match captured {
         Ok((_capture, pcm)) => {
             tokio::select! {
                 _ = shutdown.changed() => {},
@@ -1184,10 +1191,40 @@ mod tests {
         assert_eq!(receiver.blocking_recv(), None);
     }
 
+    #[test]
+    fn pcm_to_opus_framing_preserves_complete_frames() {
+        check_pcm_to_opus_framing(|_, _, _, _| {});
+    }
+
     /// Conversion plus framing plus real Opus encode on loud, wideband,
     /// game-like stereo noise in 10 ms capture callbacks.
     #[test]
+    #[ignore = "benchmark"]
     fn benchmark_pcm_to_opus_framing_latency_and_throughput() {
+        check_pcm_to_opus_framing(|planar, elapsed, opus_frames, payload_bytes| {
+            let audio_duration = Duration::from_millis((opus_frames * 20) as u64);
+            let per_opus_frame = elapsed / opus_frames as u32;
+            let realtime = audio_duration.as_secs_f64() / elapsed.as_secs_f64();
+            eprintln!(
+                "[bench] {} PCM->Opus: {opus_frames} frames in {:.2?}; \
+                 avg {:.2?}/20ms frame, {realtime:.1}x realtime, payload {:.1} kbps",
+                if planar { "planar" } else { "interleaved" },
+                elapsed,
+                per_opus_frame,
+                payload_bytes as f64 * 8.0 / audio_duration.as_secs_f64() / 1000.0,
+            );
+            assert!(
+                per_opus_frame < Duration::from_millis(10),
+                "PCM-to-Opus pipeline is too slow: {per_opus_frame:.2?}/frame"
+            );
+            assert!(
+                realtime > 2.0,
+                "PCM-to-Opus pipeline is only {realtime:.1}x realtime"
+            );
+        });
+    }
+
+    fn check_pcm_to_opus_framing(measure: impl Fn(bool, Duration, usize, usize)) {
         const CALLBACKS: usize = 500; // five seconds of audio in 10 ms callbacks
         const CALLBACK_FRAMES: usize = 480;
 
@@ -1238,27 +1275,10 @@ mod tests {
                 }
             }
 
-            let elapsed = started.elapsed();
-            let audio_duration = Duration::from_millis((CALLBACKS * 10) as u64);
-            let per_opus_frame = elapsed / opus_frames as u32;
-            let realtime = audio_duration.as_secs_f64() / elapsed.as_secs_f64();
-            eprintln!(
-                "[bench] {} PCM->Opus: {opus_frames} frames in {:.2?}; \
-                 avg {:.2?}/20ms frame, {realtime:.1}x realtime, payload {:.1} kbps",
-                if planar { "planar" } else { "interleaved" },
-                elapsed,
-                per_opus_frame,
-                payload_bytes as f64 * 8.0 / audio_duration.as_secs_f64() / 1000.0,
-            );
             assert_eq!(opus_frames, CALLBACKS / 2);
-            assert!(
-                per_opus_frame < Duration::from_millis(10),
-                "PCM-to-Opus pipeline is too slow: {per_opus_frame:.2?}/frame"
-            );
-            assert!(
-                realtime > 2.0,
-                "PCM-to-Opus pipeline is only {realtime:.1}x realtime"
-            );
+            assert!(framer.pending.is_empty());
+            assert!(payload_bytes > 0);
+            measure(planar, started.elapsed(), opus_frames, payload_bytes);
         }
     }
 

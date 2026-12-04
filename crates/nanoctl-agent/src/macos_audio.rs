@@ -17,7 +17,7 @@ use objc2_core_audio_types::{
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
-    CMAudioFormatDescriptionGetStreamBasicDescription, CMBlockBuffer, CMSampleBuffer,
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMBlockBuffer, CMSampleBuffer, CMTime,
     kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
@@ -25,6 +25,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
 };
+use tokio::sync::oneshot;
 
 use crate::audio::{FloatPcmFramer, PCM_QUEUE_CAPACITY, PcmReceiver, PcmSender, pcm_channel};
 
@@ -265,22 +266,56 @@ unsafe fn append_sample_buffer(
     }
 }
 
+/// Dropping the sender requests shutdown without waiting for ScreenCaptureKit.
+/// The owner thread also cleans up if startup is cancelled before it completes.
 pub(crate) struct AudioCapture {
+    _shutdown: oneshot::Sender<()>,
+}
+
+impl AudioCapture {
+    async fn start_with<T: 'static>(
+        start: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        let (shutdown, stopped) = oneshot::channel();
+        let capture = Self {
+            _shutdown: shutdown,
+        };
+        let (ready, started) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("audio-screencapturekit".into())
+            .spawn(move || match start() {
+                Ok(stream) => {
+                    if ready.send(Ok(())).is_ok() {
+                        let _ = stopped.blocking_recv();
+                    }
+                    // The stream never crosses threads, including on startup failure
+                    // or cancellation. Its destructor may wait for Apple's callback.
+                    drop(stream);
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            })
+            .context("spawning ScreenCaptureKit audio owner")?;
+        started
+            .await
+            .context("ScreenCaptureKit audio owner stopped during startup")??;
+        Ok(capture)
+    }
+}
+
+struct StreamCapture {
     stream: Retained<SCStream>,
     _output: Retained<AudioOutput>,
     _queue: DispatchRetained<DispatchQueue>,
 }
-
-// SAFETY: AudioCapture has exclusive ownership of the stream. ScreenCaptureKit
-// start/stop control calls may be made away from the creation thread, and the
-// output object is only accessed through its serial callback queue.
-unsafe impl Send for AudioCapture {}
 
 fn stream_configuration() -> Retained<SCStreamConfiguration> {
     unsafe {
         let config = SCStreamConfiguration::new();
         config.setWidth(64);
         config.setHeight(64);
+        config.setMinimumFrameInterval(CMTime::new(1, 1));
         config.setShowsCursor(false);
         config.setCapturesAudio(true);
         config.setExcludesCurrentProcessAudio(true);
@@ -290,7 +325,7 @@ fn stream_configuration() -> Retained<SCStreamConfiguration> {
     }
 }
 
-impl AudioCapture {
+impl StreamCapture {
     fn start(sender: PcmSender) -> Result<Self> {
         ensure!(
             supported(),
@@ -319,13 +354,15 @@ impl AudioCapture {
                     &config,
                     Some(ProtocolObject::from_ref(&*output)),
                 );
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        ProtocolObject::from_ref(&*output),
-                        SCStreamOutputType::Audio,
-                        Some(&queue),
-                    )
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+                for kind in [SCStreamOutputType::Audio, SCStreamOutputType::Screen] {
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(
+                            ProtocolObject::from_ref(&*output),
+                            kind,
+                            Some(&queue),
+                        )
+                        .map_err(|err| anyhow::anyhow!("{err}"))?;
+                }
                 Self {
                     stream,
                     _output: output,
@@ -341,7 +378,7 @@ impl AudioCapture {
     }
 }
 
-impl Drop for AudioCapture {
+impl Drop for StreamCapture {
     fn drop(&mut self) {
         autoreleasepool(|_| {
             if let Err(error) = completion(|done| unsafe {
@@ -353,9 +390,10 @@ impl Drop for AudioCapture {
     }
 }
 
-pub(crate) fn capture() -> Result<(AudioCapture, PcmReceiver)> {
+pub(crate) async fn capture() -> Result<(AudioCapture, PcmReceiver)> {
     let (sender, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
-    AudioCapture::start(sender).map(|capture| (capture, receiver))
+    let capture = AudioCapture::start_with(move || StreamCapture::start(sender)).await?;
+    Ok((capture, receiver))
 }
 
 pub(crate) fn supported() -> bool {
@@ -426,6 +464,74 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 mod tests {
     use super::*;
 
+    // A non-Send stand-in for SCStream whose destructor waits for an explicit
+    // release. Channel ordering checks the lifecycle without speed thresholds.
+    struct ThreadBoundCapture {
+        _not_send: std::rc::Rc<()>,
+        owner: std::thread::ThreadId,
+        stopping: Option<oneshot::Sender<std::thread::ThreadId>>,
+        finish_stop: mpsc::Receiver<()>,
+        stopped: Option<oneshot::Sender<()>>,
+    }
+
+    impl Drop for ThreadBoundCapture {
+        fn drop(&mut self) {
+            let thread = std::thread::current().id();
+            assert_eq!(thread, self.owner);
+            let _ = self.stopping.take().unwrap().send(thread);
+            self.finish_stop.recv().unwrap();
+            let _ = self.stopped.take().unwrap().send(());
+        }
+    }
+
+    async fn check_capture_lifecycle(cancel_startup: bool) {
+        let runtime_thread = std::thread::current().id();
+        let (starting, started) = oneshot::channel();
+        let (finish_start, start_allowed) = mpsc::channel();
+        let (stopping, stop_started) = oneshot::channel();
+        let (finish_stop, stop_allowed) = mpsc::channel();
+        let (stopped, stop_finished) = oneshot::channel();
+        let startup = tokio::spawn(AudioCapture::start_with(move || {
+            let owner = std::thread::current().id();
+            let _ = starting.send(owner);
+            start_allowed.recv()?;
+            Ok(ThreadBoundCapture {
+                _not_send: std::rc::Rc::new(()),
+                owner,
+                stopping: Some(stopping),
+                finish_stop: stop_allowed,
+                stopped: Some(stopped),
+            })
+        }));
+
+        // The current-thread runtime must remain free while startup waits.
+        let owner = started.await.unwrap();
+        assert_ne!(owner, runtime_thread);
+        if cancel_startup {
+            startup.abort();
+            assert!(matches!(startup.await, Err(error) if error.is_cancelled()));
+            finish_start.send(()).unwrap();
+        } else {
+            finish_start.send(()).unwrap();
+            let capture = startup.await.unwrap().unwrap();
+            drop(capture);
+        }
+        // Drop must return before teardown can finish on the owner thread.
+        assert_eq!(stop_started.await.unwrap(), owner);
+        finish_stop.send(()).unwrap();
+        stop_finished.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_startup_and_shutdown_do_not_block_the_runtime() {
+        check_capture_lifecycle(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_startup_tears_down_on_the_owner_thread() {
+        check_capture_lifecycle(true).await;
+    }
+
     #[test]
     fn stream_configuration_requests_exact_opus_input_format() {
         if !supported() {
@@ -433,6 +539,9 @@ mod tests {
         }
         let config = stream_configuration();
         unsafe {
+            assert_eq!(config.minimumFrameInterval(), CMTime::new(1, 1));
+            assert_eq!(config.width(), 64);
+            assert_eq!(config.height(), 64);
             assert!(config.capturesAudio());
             assert!(config.excludesCurrentProcessAudio());
             assert_eq!(config.sampleRate(), 48_000);
@@ -440,10 +549,10 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "requires Screen Recording permission and system audio output"]
-    fn manual_screen_capture_audio_delivers_exact_opus_frames() {
-        let (capture, receiver) = capture().expect("start ScreenCaptureKit audio");
+    async fn manual_screen_capture_audio_delivers_exact_opus_frames() {
+        let (capture, receiver) = capture().await.expect("start ScreenCaptureKit audio");
         let (done, frames) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut captured = Vec::new();
