@@ -19,6 +19,7 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSValue,
+    ns_string,
 };
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent,
@@ -33,7 +34,25 @@ use std::{
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const DISPLAY_LOOKUP_ATTEMPTS: usize = 2;
 const DISPLAY_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(50);
+// Keep the production depth until a live SCStream on a physical display validates
+// a smaller pool with all retained frames and VideoToolbox references.
 const CAPTURE_QUEUE_DEPTH: isize = 8;
+
+fn capture_queue_depth() -> isize {
+    #[cfg(test)]
+    if let Some(depth) = std::env::var("NANOCTL_MACOS_CAPTURE_QUEUE_DEPTH")
+        .ok()
+        .and_then(|value| parse_capture_queue_depth(&value))
+    {
+        return depth;
+    }
+    CAPTURE_QUEUE_DEPTH
+}
+
+#[cfg(test)]
+fn parse_capture_queue_depth(value: &str) -> Option<isize> {
+    value.parse().ok().filter(|depth| (3..=8).contains(depth))
+}
 
 struct ScreenOutputState {
     latest: Weak<LatestFrame>,
@@ -109,27 +128,29 @@ fn frame_attachments(
     }
 }
 
-fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+fn frame_status(attachments: &NSDictionary<NSString, AnyObject>) -> Option<SCFrameStatus> {
     // SAFETY: this is a process-lifetime framework constant.
-    let status = frame_attachments(sample)?.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
+    let status = attachments.objectForKey(unsafe { SCStreamFrameInfoStatus })?;
     let status = status.downcast::<NSNumber>().ok()?;
     Some(SCFrameStatus(status.integerValue()))
 }
 
-fn number_rect_component(dictionary: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<f64> {
-    let key = NSString::from_str(key);
+fn number_rect_component(
+    dictionary: &NSDictionary<NSString, AnyObject>,
+    key: &'static NSString,
+) -> Option<f64> {
     dictionary
-        .objectForKey(&key)?
+        .objectForKey(key)?
         .downcast::<NSNumber>()
         .ok()
         .map(|number| number.as_f64())
 }
 
 fn rect_from_dictionary(dictionary: &NSDictionary<NSString, AnyObject>) -> Option<CGRect> {
-    let x = number_rect_component(dictionary, "X")?;
-    let y = number_rect_component(dictionary, "Y")?;
-    let width = number_rect_component(dictionary, "Width")?;
-    let height = number_rect_component(dictionary, "Height")?;
+    let x = number_rect_component(dictionary, ns_string!("X"))?;
+    let y = number_rect_component(dictionary, ns_string!("Y"))?;
+    let width = number_rect_component(dictionary, ns_string!("Width"))?;
+    let height = number_rect_component(dictionary, ns_string!("Height"))?;
     Some(CGRect::new(
         objc2_core_foundation::CGPoint::new(x, y),
         objc2_core_foundation::CGSize::new(width, height),
@@ -162,9 +183,13 @@ fn clip_dirty_rect(rect: CGRect, width: u32, height: u32) -> Option<DirtyRect> {
     })
 }
 
-fn dirty_rects(sample: &CMSampleBuffer, width: u32, height: u32) -> Option<Vec<DirtyRect>> {
+fn dirty_rects(
+    attachments: &NSDictionary<NSString, AnyObject>,
+    width: u32,
+    height: u32,
+) -> Option<Vec<DirtyRect>> {
     // SAFETY: this is a process-lifetime framework constant.
-    let object = frame_attachments(sample)?.objectForKey(unsafe { SCStreamFrameInfoDirtyRects })?;
+    let object = attachments.objectForKey(unsafe { SCStreamFrameInfoDirtyRects })?;
     let values = object.downcast::<NSArray<AnyObject>>().ok()?;
     let mut rects = Vec::with_capacity(values.count());
     for index in 0..values.count() {
@@ -203,8 +228,9 @@ fn native_frame(
     NativeVideoFrame,
     Option<Vec<DirtyRect>>,
 )> {
+    let attachments = frame_attachments(sample)?;
     if !matches!(
-        frame_status(sample)?,
+        frame_status(&attachments)?,
         SCFrameStatus::Complete | SCFrameStatus::Started
     ) {
         return None;
@@ -214,7 +240,7 @@ fn native_frame(
     let pixels = unsafe { CMSampleBuffer::image_buffer(sample)? };
     let native = NativeVideoFrame::new(pixels)?;
     let (width, height) = native.dimensions();
-    let dirty = dirty_rects(sample, width, height).unwrap_or_else(|| {
+    let dirty = dirty_rects(&attachments, width, height).unwrap_or_else(|| {
         vec![DirtyRect {
             left: 0,
             top: 0,
@@ -287,7 +313,7 @@ fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfigurati
         // Deliver at the display's refresh rate (ProMotion and high-refresh external
         // displays); the encode pacer applies quality.max_fps.
         config.setMinimumFrameInterval(CMTime::new(1, 240));
-        config.setQueueDepth(CAPTURE_QUEUE_DEPTH);
+        config.setQueueDepth(capture_queue_depth());
         config.setShowsCursor(true);
         config.setShowMouseClicks(true);
         config
@@ -539,6 +565,31 @@ mod tests {
     use super::CGRect;
 
     #[test]
+    fn capture_queue_depth_accepts_only_documented_range() {
+        for depth in 3..=8 {
+            assert_eq!(
+                super::parse_capture_queue_depth(&depth.to_string()),
+                Some(depth)
+            );
+        }
+        for value in [
+            "-1",
+            "0",
+            "1",
+            "2",
+            "9",
+            "16",
+            "",
+            "invalid",
+            "3.5",
+            "99999999999999999999",
+        ] {
+            assert_eq!(super::parse_capture_queue_depth(value), None, "{value}");
+        }
+        assert_eq!(super::CAPTURE_QUEUE_DEPTH, 8);
+    }
+
+    #[test]
     fn failed_resize_retries_without_changing_applied_dimensions() {
         let mut dimensions = super::OutputDimensions {
             applied: (1920, 1080),
@@ -617,5 +668,667 @@ mod tests {
         .unwrap_err();
         assert_eq!(attempts, 2);
         assert!(err.to_string().contains("miss #2"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum BenchScene {
+        Scroll,
+        Gaming,
+    }
+
+    impl BenchScene {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Scroll => "scrolling-text",
+                Self::Gaming => "gaming-motion",
+            }
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    struct InjectedEncodeCaseReport {
+        scene: String,
+        width: u32,
+        height: u32,
+        fps: u16,
+        callback_queue_capacity: usize,
+        produced_frames: usize,
+        encoded_frames: usize,
+        unique_frames_encoded: usize,
+        dropped_frames: usize,
+        callback_queue_dropped_frames: usize,
+        latest_slot_dropped_frames: usize,
+        stale_encoded_frames: usize,
+        empty_encoded_frames: usize,
+        callback_to_bitstream_p50_ms: f64,
+        callback_to_bitstream_p95_ms: f64,
+        callback_to_bitstream_p99_ms: f64,
+        encode_p50_ms: f64,
+        encode_p95_ms: f64,
+        encode_p99_ms: f64,
+        queue_p50_ms: f64,
+        queue_p95_ms: f64,
+        queue_p99_ms: f64,
+        callback_queue_p50_ms: f64,
+        callback_queue_p95_ms: f64,
+        callback_queue_p99_ms: f64,
+        callback_process_p50_ms: f64,
+        callback_process_p95_ms: f64,
+        callback_process_p99_ms: f64,
+        elapsed_ms: f64,
+        bitrate_kbps: f64,
+        encoded_bytes: u64,
+        psnr_average_db: Option<f64>,
+        psnr_min_db: Option<f64>,
+        stream_file: String,
+        reference_file: String,
+    }
+
+    #[test]
+    #[ignore = "injected encode-path benchmark: cargo test --release --features media macos_capture::tests::benchmark_injected_encode_path -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_injected_encode_path() {
+        // This injects independent IOSurfaces through a Rust callback queue. It
+        // measures the encode path, not SCStream pool capacity or starvation.
+        let directory_override = std::env::var_os("NANOCTL_MACOS_BENCH_DIR");
+        let temporary_directory = directory_override
+            .is_none()
+            .then(|| tempfile::tempdir().unwrap());
+        let directory = directory_override
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| temporary_directory.as_ref().unwrap().path().to_path_buf());
+        std::fs::create_dir_all(&directory).unwrap();
+        let frame_count = std::env::var("NANOCTL_MACOS_BENCH_FRAMES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        let filter = std::env::var("NANOCTL_MACOS_BENCH_FILTER").ok();
+        let mut reports = Vec::new();
+        for (width, height, bitrate_kbps) in [(1_920, 1_080, 30_000), (2_560, 1_440, 45_000)] {
+            for fps in [60_u16, 120] {
+                for scene in [BenchScene::Scroll, BenchScene::Gaming] {
+                    let label = format!("{}-{}x{}-{}", scene.name(), width, height, fps);
+                    if filter
+                        .as_deref()
+                        .is_some_and(|filter| !label.contains(filter))
+                    {
+                        continue;
+                    }
+                    let frames = frame_count.unwrap_or(usize::from(fps) * 2);
+                    reports.push(run_injected_encode_case(
+                        &directory,
+                        scene,
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps,
+                        frames,
+                    ));
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&reports).unwrap();
+        std::fs::write(directory.join("injected-encode-path.json"), &json).unwrap();
+        println!("{json}");
+    }
+
+    fn run_injected_encode_case(
+        directory: &std::path::Path,
+        scene: BenchScene,
+        width: u32,
+        height: u32,
+        fps: u16,
+        bitrate_kbps: u32,
+        frame_count: usize,
+    ) -> InjectedEncodeCaseReport {
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+
+        const POOL_FRAMES: usize = 60;
+        let label = format!("{}-{}x{}-{}", scene.name(), width, height, fps);
+        eprintln!("building {label} injected encode-path NV12 frame pool");
+        let (natives, references) = build_nv12_frame_pool(scene, width, height, POOL_FRAMES);
+        let source_indices = natives
+            .iter()
+            .enumerate()
+            .map(|(index, native)| (native.vt_pixel_buffer() as usize, index))
+            .collect::<std::collections::HashMap<_, _>>();
+        let latest = std::sync::Arc::new(super::super::LatestFrame::default());
+        let mut encoder = super::super::CaptureEncoder::from_injected(
+            width,
+            height,
+            latest.clone(),
+            bitrate_kbps,
+            fps,
+            width,
+            height,
+            crate::config::LatencyMode::Responsiveness,
+            crate::config::EncoderPreference::Hardware,
+            crate::codec::VideoCodec::H264,
+            true,
+            true,
+        )
+        .unwrap();
+        struct InjectedFrame {
+            native: super::super::NativeVideoFrame,
+            emit_gen: u64,
+            produced_at: std::time::Instant,
+        }
+
+        let callback_queue_capacity = super::capture_queue_depth() as usize;
+        let (injected_tx, injected_rx) = std::sync::mpsc::sync_channel(callback_queue_capacity);
+        let (callback_tx, callback_rx) = std::sync::mpsc::channel();
+        let callback_queue_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let producer_dropped = callback_queue_dropped.clone();
+        let producer_natives = natives.clone();
+        let producer = std::thread::spawn(move || {
+            let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(fps));
+            let started = std::time::Instant::now();
+            for index in 0..frame_count {
+                let due = started + interval.mul_f64(index as f64);
+                let now = std::time::Instant::now();
+                if now < due {
+                    std::thread::sleep(due - now);
+                }
+                let emission = InjectedFrame {
+                    native: producer_natives[index % producer_natives.len()].clone(),
+                    emit_gen: index as u64 + 1,
+                    produced_at: std::time::Instant::now(),
+                };
+                match injected_tx.try_send(emission) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        producer_dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        });
+        let injection_done = std::sync::Arc::new(AtomicBool::new(false));
+        let callback_done = injection_done.clone();
+        let callback_latest = latest.clone();
+        let callback = std::thread::spawn(move || {
+            while let Ok(emission) = injected_rx.recv() {
+                let callback_started = std::time::Instant::now();
+                let queue_delay = callback_started.saturating_duration_since(emission.produced_at);
+                callback_latest.replace_impl_at(
+                    super::super::Frame::new(width, height, Vec::new()),
+                    super::super::PixelFormat::Bgra,
+                    Some(true),
+                    emission.emit_gen,
+                    Some(vec![super::super::DirtyRect {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    }]),
+                    Some(emission.native),
+                    Some((width, height)),
+                    callback_started,
+                );
+                let _ = callback_tx.send((
+                    queue_delay.as_micros() as f64 / 1_000.0,
+                    callback_started.elapsed().as_micros() as f64 / 1_000.0,
+                ));
+            }
+            callback_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let stream_path = directory.join(format!("{label}.h264"));
+        let reference_path = directory.join(format!("{label}-reference.nv12"));
+        let mut stream = std::fs::File::create(&stream_path).unwrap();
+        let stopped = AtomicBool::new(false);
+        let mut pacer = crate::adaptive::DamagePacer::new(fps);
+        let mut pending: Option<std::sync::Arc<super::super::CapturedFrame>> = None;
+        let mut last_encoded: Option<std::sync::Arc<super::super::CapturedFrame>> = None;
+        let mut capture_to_encode = Vec::new();
+        let mut encode = Vec::new();
+        let mut queue = Vec::new();
+        let mut encoded_indices = Vec::new();
+        let mut reference_pool_indices: Vec<usize> = Vec::with_capacity(frame_count);
+        let mut stale_encoded = 0_usize;
+        let mut empty_encoded = 0_usize;
+        let mut encoded_bytes = 0_u64;
+        let started = std::time::Instant::now();
+        loop {
+            let now = std::time::Instant::now();
+            let wait = if pending.is_some() {
+                pacer.next_deadline(now, fps).saturating_duration_since(now)
+            } else {
+                std::time::Duration::from_millis(50)
+            }
+            .min(std::time::Duration::from_millis(16));
+            let fresh = latest.take_until_stopped(wait, &stopped).unwrap();
+            let mut changed = false;
+            if let Some(frame) = fresh {
+                changed = last_encoded
+                    .as_ref()
+                    .is_none_or(|previous| frame.differs_from(previous));
+                pending = Some(frame);
+            }
+            if injection_done.load(std::sync::atomic::Ordering::Acquire) {
+                let pending_encoded = pending.as_ref().is_some_and(|frame| {
+                    last_encoded
+                        .as_ref()
+                        .is_some_and(|previous| std::sync::Arc::ptr_eq(frame, previous))
+                });
+                if pending.is_none() || pending_encoded {
+                    break;
+                }
+            }
+            let Some(captured) = pending.clone() else {
+                continue;
+            };
+            if crate::adaptive::PaceAction::Skip
+                == pacer.on_frame(std::time::Instant::now(), changed, false)
+            {
+                continue;
+            }
+            let native = captured.native.as_ref().expect("benchmark native frame");
+            let pool_index = source_indices[&(native.vt_pixel_buffer() as usize)];
+            let logical_index = captured.emit_gen as usize - 1;
+            let (encoded, timing) = encoder
+                .encode_captured_frame(&captured, width, height)
+                .unwrap();
+            capture_to_encode.push(timing.capture_to_encode.as_micros() as f64 / 1_000.0);
+            encode.push(timing.encode.as_micros() as f64 / 1_000.0);
+            queue.push(timing.queue.as_micros() as f64 / 1_000.0);
+            encoded_indices.push(logical_index);
+            if encoded.bytes.is_empty() {
+                empty_encoded += 1;
+            } else {
+                stream.write_all(&encoded.bytes).unwrap();
+                reference_pool_indices.push(pool_index);
+                encoded_bytes += encoded.bytes.len() as u64;
+            }
+            // Match production retention while the next frame is captured and encoded.
+            last_encoded = Some(captured.clone());
+            if injection_done.load(std::sync::atomic::Ordering::Acquire)
+                && encoded_indices.last().copied() == Some(logical_index)
+                && pending
+                    .as_ref()
+                    .is_some_and(|frame| frame.emit_gen as usize - 1 == logical_index)
+            {
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                panic!("{label} benchmark consumer did not drain");
+            }
+        }
+        producer.join().unwrap();
+        callback.join().unwrap();
+        let elapsed_seconds = started.elapsed().as_secs_f64();
+        let elapsed_ms = elapsed_seconds * 1e3;
+        let callback_metrics = callback_rx.try_iter().collect::<Vec<_>>();
+        let mut callback_queue = callback_metrics
+            .iter()
+            .map(|(queue, _)| *queue)
+            .collect::<Vec<_>>();
+        let mut callback_process = callback_metrics
+            .iter()
+            .map(|(_, process)| *process)
+            .collect::<Vec<_>>();
+        callback_queue.sort_by(f64::total_cmp);
+        callback_process.sort_by(f64::total_cmp);
+        stream.flush().unwrap();
+        // Write raw references after timing ends so disk I/O cannot delay frame takes.
+        let mut reference =
+            std::io::BufWriter::new(std::fs::File::create(&reference_path).unwrap());
+        for pool_index in reference_pool_indices {
+            reference.write_all(&references[pool_index]).unwrap();
+        }
+        reference.flush().unwrap();
+
+        capture_to_encode.sort_by(f64::total_cmp);
+        encode.sort_by(f64::total_cmp);
+        queue.sort_by(f64::total_cmp);
+        let unique = encoded_indices
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let encoded_frames = encoded_indices.len();
+        let dropped_frames = frame_count.saturating_sub(unique);
+        let callback_queue_dropped_frames =
+            callback_queue_dropped.load(std::sync::atomic::Ordering::Relaxed);
+        let latest_slot_dropped_frames =
+            dropped_frames.saturating_sub(callback_queue_dropped_frames);
+        stale_encoded += encoded_frames.saturating_sub(unique);
+        let (psnr_average_db, psnr_min_db) =
+            measure_psnr(&reference_path, &stream_path, width, height);
+        InjectedEncodeCaseReport {
+            scene: scene.name().into(),
+            width,
+            height,
+            fps,
+            callback_queue_capacity,
+            produced_frames: frame_count,
+            encoded_frames,
+            unique_frames_encoded: unique,
+            dropped_frames,
+            callback_queue_dropped_frames,
+            latest_slot_dropped_frames,
+            stale_encoded_frames: stale_encoded,
+            empty_encoded_frames: empty_encoded,
+            callback_to_bitstream_p50_ms: percentile(&capture_to_encode, 0.50),
+            callback_to_bitstream_p95_ms: percentile(&capture_to_encode, 0.95),
+            callback_to_bitstream_p99_ms: percentile(&capture_to_encode, 0.99),
+            encode_p50_ms: percentile(&encode, 0.50),
+            encode_p95_ms: percentile(&encode, 0.95),
+            encode_p99_ms: percentile(&encode, 0.99),
+            queue_p50_ms: percentile(&queue, 0.50),
+            queue_p95_ms: percentile(&queue, 0.95),
+            queue_p99_ms: percentile(&queue, 0.99),
+            callback_queue_p50_ms: percentile_or_zero(&callback_queue, 0.50),
+            callback_queue_p95_ms: percentile_or_zero(&callback_queue, 0.95),
+            callback_queue_p99_ms: percentile_or_zero(&callback_queue, 0.99),
+            callback_process_p50_ms: percentile_or_zero(&callback_process, 0.50),
+            callback_process_p95_ms: percentile_or_zero(&callback_process, 0.95),
+            callback_process_p99_ms: percentile_or_zero(&callback_process, 0.99),
+            elapsed_ms,
+            bitrate_kbps: encoded_bytes as f64 * 8.0 / elapsed_seconds / 1_000.0,
+            encoded_bytes,
+            psnr_average_db,
+            psnr_min_db,
+            stream_file: stream_path.file_name().unwrap().to_string_lossy().into(),
+            reference_file: reference_path.file_name().unwrap().to_string_lossy().into(),
+        }
+    }
+
+    fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+        sorted[((sorted.len() as f64 * fraction).ceil() as usize).saturating_sub(1)]
+    }
+
+    fn percentile_or_zero(sorted: &[f64], fraction: f64) -> f64 {
+        if sorted.is_empty() {
+            0.0
+        } else {
+            percentile(sorted, fraction)
+        }
+    }
+
+    fn measure_psnr(
+        reference: &std::path::Path,
+        stream: &std::path::Path,
+        width: u32,
+        height: u32,
+    ) -> (Option<f64>, Option<f64>) {
+        let size = format!("{width}x{height}");
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-s",
+                &size,
+                "-i",
+            ])
+            .arg(reference)
+            .args(["-i"])
+            .arg(stream)
+            .args(["-lavfi", "psnr", "-f", "null", "-"])
+            .output();
+        let Ok(output) = output else {
+            return (None, None);
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut average = None;
+        let mut minimum = None;
+        for token in stderr.split_whitespace() {
+            if let Some(value) = token.strip_prefix("average:") {
+                average = value.parse::<f64>().ok().or(average);
+            }
+            if let Some(value) = token.strip_prefix("min:") {
+                minimum = value.parse::<f64>().ok().or(minimum);
+            }
+        }
+        if average.is_none() {
+            eprintln!("ffmpeg PSNR failed or produced no summary: {stderr}");
+        }
+        (average, minimum)
+    }
+
+    fn build_nv12_frame_pool(
+        scene: BenchScene,
+        width: u32,
+        height: u32,
+        frames: usize,
+    ) -> (Vec<super::super::NativeVideoFrame>, Vec<Vec<u8>>) {
+        let mut natives = Vec::with_capacity(frames);
+        let mut references = Vec::with_capacity(frames);
+        for index in 0..frames {
+            let bgra = synthetic_bgra_frame(scene, width, height, index, frames);
+            let mut nv12 = yuv::YuvBiPlanarImageMut::<u8>::alloc(
+                width,
+                height,
+                yuv::YuvChromaSubsampling::Yuv420,
+            );
+            yuv::bgra_to_yuv_nv12(
+                &mut nv12,
+                &bgra,
+                width * 4,
+                yuv::YuvRange::Limited,
+                yuv::YuvStandardMatrix::Bt709,
+                yuv::YuvConversionMode::Balanced,
+            )
+            .unwrap();
+            let mut packed = Vec::with_capacity(width as usize * height as usize * 3 / 2);
+            packed.extend_from_slice(nv12.y_plane.borrow());
+            packed.extend_from_slice(nv12.uv_plane.borrow());
+            let surface = create_nv12_surface(width as usize, height as usize);
+            fill_nv12_surface(&surface, width as usize, height as usize, &packed);
+            natives.push(native_from_nv12_surface(&surface));
+            references.push(packed);
+        }
+        (natives, references)
+    }
+
+    fn synthetic_bgra_frame(
+        scene: BenchScene,
+        width: u32,
+        height: u32,
+        index: usize,
+        cycle: usize,
+    ) -> Vec<u8> {
+        let width = width as usize;
+        let height = height as usize;
+        let mut pixels = vec![0_u8; width * height * 4];
+        let scroll_period = 216_usize;
+        let scroll = match scene {
+            BenchScene::Scroll => index * scroll_period / cycle,
+            BenchScene::Gaming => 0,
+        };
+        let phase = index as f64 / cycle as f64 * std::f64::consts::TAU;
+        let camera_x = (phase.cos() * 0.5 + 0.5) * 640.0;
+        let camera_y = (phase.sin() * 0.5 + 0.5) * 360.0;
+        for y in 0..height {
+            let source_y = y + scroll;
+            for x in 0..width {
+                let offset = (y * width + x) * 4;
+                let (mut blue, mut green, mut red) = if matches!(scene, BenchScene::Scroll) {
+                    let periodic_y = source_y % scroll_period;
+                    let text_cell = ((x / 9) + (periodic_y / 12) * 173) % 37;
+                    let text_row = periodic_y % 12;
+                    let text_col = x % 9;
+                    let glyph_on = text_row > 1
+                        && text_row < 10
+                        && text_col > 0
+                        && text_col < 7
+                        && (((text_cell as u32)
+                            .wrapping_mul(1103515245)
+                            .wrapping_add((text_row * 31 + text_col * 17) as u32))
+                            & 7)
+                            < 3;
+                    let editor_panel = x > width / 12 && x < width * 11 / 12 && y > height / 14;
+                    let line_shade = if (periodic_y / 18).is_multiple_of(2) {
+                        222
+                    } else {
+                        207
+                    };
+                    let mut b = if editor_panel { line_shade } else { 174 };
+                    let mut g = if editor_panel { line_shade } else { 178 };
+                    let mut r = if editor_panel { line_shade } else { 184 };
+                    if glyph_on && editor_panel {
+                        let syntax = text_cell % 5;
+                        b = [38, 160, 72, 210, 44][syntax];
+                        g = [42, 92, 172, 112, 164][syntax];
+                        r = [46, 48, 220, 70, 190][syntax];
+                    }
+                    if x >= width * 11 / 12 + 8 && x < width * 11 / 12 + 16 {
+                        b = 116;
+                        g = 118;
+                        r = 122;
+                    }
+                    if x < 18 && editor_panel {
+                        b = 148;
+                        g = 150;
+                        r = 154;
+                    }
+                    (b, g, r)
+                } else {
+                    let world_x = x as f64 + camera_x;
+                    let world_y = y as f64 + camera_y;
+                    let nx = world_x as u32;
+                    let ny = world_y as u32;
+                    let hash = nx
+                        .wrapping_mul(1664525)
+                        .wrapping_add(ny.wrapping_mul(1013904223))
+                        .rotate_left(ny & 7);
+                    let terrain = ((nx / 128).wrapping_add(ny / 96) & 1) as u8 * 72;
+                    let detail = ((hash >> 20) as u8) / 4;
+                    let mut b = 42 + detail / 3 + terrain / 4;
+                    let mut g = 74 + detail / 2 + terrain / 3;
+                    let mut r = 32 + detail / 4 + terrain / 5;
+                    if ((nx / 32) ^ (ny / 32)) & 1 == 0 {
+                        b = b.saturating_add(18);
+                        g = g.saturating_add(14);
+                        r = r.saturating_add(8);
+                    }
+                    let player_x = width as f64 * (0.5 + 0.32 * phase.sin());
+                    let player_y = height as f64 * (0.5 + 0.24 * phase.cos());
+                    let dx = x as f64 - player_x;
+                    let dy = y as f64 - player_y;
+                    if dx.abs() < width as f64 / 12.0 && dy.abs() < height as f64 / 9.0 {
+                        let edge =
+                            dx.abs() > width as f64 / 14.0 || dy.abs() > height as f64 / 10.0;
+                        b = if edge { 250 } else { 190 };
+                        g = if edge { 210 } else { 70 + ((x + y) % 90) as u8 };
+                        r = if edge { 80 } else { 28 };
+                    }
+                    if y < height / 14 {
+                        b = 30;
+                        g = 32;
+                        r = 36;
+                        if x > width / 24 && x < width / 3 {
+                            let pulse = ((index * 17 + x) % 97) as u8;
+                            b = 150 + pulse / 4;
+                            g = 60;
+                            r = 42;
+                        }
+                    }
+                    (b, g, r)
+                };
+                if matches!(scene, BenchScene::Scroll) {
+                    let cursor_x = width / 4 + ((index * 13) % (width / 2));
+                    let cursor_y = height / 5 + ((index * 7) % (height / 2));
+                    if x == cursor_x && (cursor_y..cursor_y + 14).contains(&y) {
+                        blue = 30;
+                        green = 30;
+                        red = 30;
+                    }
+                }
+                pixels[offset] = blue;
+                pixels[offset + 1] = green;
+                pixels[offset + 2] = red;
+                pixels[offset + 3] = 255;
+            }
+        }
+        pixels
+    }
+
+    fn create_nv12_surface(width: usize, height: usize) -> apple_cf::iosurface::IOSurface {
+        use apple_cf::iosurface::PlaneProperties;
+        let row_bytes = (width + 15) & !15;
+        let y_size = row_bytes * height;
+        let uv_size = row_bytes * height.div_ceil(2);
+        let planes = [
+            PlaneProperties {
+                width,
+                height,
+                bytes_per_row: row_bytes,
+                bytes_per_element: 1,
+                offset: 0,
+                size: y_size,
+            },
+            PlaneProperties {
+                width: width / 2,
+                height: height.div_ceil(2),
+                bytes_per_row: row_bytes,
+                bytes_per_element: 2,
+                offset: y_size,
+                size: uv_size,
+            },
+        ];
+        apple_cf::iosurface::IOSurface::create_with_properties(
+            width,
+            height,
+            u32::from_be_bytes(*b"420v"),
+            1,
+            row_bytes,
+            y_size + uv_size,
+            Some(&planes),
+        )
+        .expect("cannot allocate NV12 IOSurface")
+    }
+
+    fn fill_nv12_surface(
+        surface: &apple_cf::iosurface::IOSurface,
+        width: usize,
+        height: usize,
+        data: &[u8],
+    ) {
+        let y_size = width * height;
+        let uv_size = width * height.div_ceil(2);
+        assert_eq!(data.len(), y_size + uv_size);
+        let mut guard = surface.lock_read_write().unwrap();
+        for (plane, plane_height, source) in [
+            (0, height, &data[..y_size]),
+            (1, height.div_ceil(2), &data[y_size..]),
+        ] {
+            let destination = guard.base_address_of_plane_mut(plane).unwrap();
+            let destination_stride = surface.bytes_per_row_of_plane(plane);
+            for row in 0..plane_height {
+                let source = &source[row * width..(row + 1) * width];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.as_ptr(),
+                        destination.add(row * destination_stride),
+                        width,
+                    );
+                }
+            }
+        }
+    }
+
+    fn native_from_nv12_surface(
+        surface: &apple_cf::iosurface::IOSurface,
+    ) -> super::super::NativeVideoFrame {
+        let mut pixel_buffer: videotoolbox::ffi::CVPixelBufferRef = std::ptr::null_mut();
+        let status = unsafe {
+            videotoolbox::ffi::CVPixelBufferCreateWithIOSurface(
+                videotoolbox::ffi::kCFAllocatorDefault,
+                surface.as_ptr().cast::<std::ffi::c_void>(),
+                std::ptr::null(),
+                &mut pixel_buffer,
+            )
+        };
+        assert_eq!(status, 0, "cannot wrap NV12 IOSurface");
+        let pixels = unsafe {
+            objc2_core_foundation::CFRetained::from_raw(
+                std::ptr::NonNull::new(pixel_buffer.cast::<objc2_core_video::CVPixelBuffer>())
+                    .unwrap(),
+            )
+        };
+        super::super::NativeVideoFrame::new(pixels).expect("NV12 IOSurface pixel buffer")
     }
 }

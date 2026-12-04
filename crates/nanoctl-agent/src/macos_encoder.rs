@@ -79,17 +79,22 @@ impl KeyframeRecovery {
         if encoded.data.is_empty() {
             return Ok(Vec::new());
         }
-        let keyframe = access_unit_has_irap(codec, &encoded.data, encoded.nal_length_size);
-        let parameter_refs = if keyframe {
-            encoded
-                .parameter_sets
-                .iter()
-                .map(Vec::as_slice)
-                .collect::<Vec<_>>()
+        let keyframe = encoded.keyframe;
+        let nal_length_size = encoded.nal_length_size;
+        let bytes = if !keyframe && nal_length_size == 4 {
+            avcc4_to_annex_b_in_place(encoded.data)?
         } else {
-            Vec::new()
+            let parameter_refs = if keyframe {
+                encoded
+                    .parameter_sets
+                    .iter()
+                    .map(Vec::as_slice)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            avcc_to_annex_b(&encoded.data, nal_length_size, &parameter_refs)?
         };
-        let bytes = avcc_to_annex_b(&encoded.data, encoded.nal_length_size, &parameter_refs)?;
         if keyframe {
             crate::codec::validate_initial_access_unit(codec, &bytes)?;
             self.pending = false;
@@ -331,6 +336,7 @@ struct VtEncoded {
     data: Vec<u8>,
     parameter_sets: Vec<Vec<u8>>,
     nal_length_size: usize,
+    keyframe: bool,
 }
 
 struct EncoderState {
@@ -425,7 +431,6 @@ impl VtSession {
             unsafe { ffi::kVTCompressionPropertyKey_AllowFrameReordering },
             false,
         )?;
-
         self.set_number(
             unsafe { ffi::kVTCompressionPropertyKey_AverageBitRate },
             rate_control_bitrate(codec, bitrate_kbps) * 1_000.0,
@@ -788,6 +793,7 @@ unsafe extern "C" fn encode_callback(
                 data: Vec::new(),
                 parameter_sets: Vec::new(),
                 nal_length_size: 4,
+                keyframe: false,
             })
         } else {
             copy_encoded_sample(sample_buffer, state_clone.codec)
@@ -833,18 +839,25 @@ fn copy_encoded_sample(
     if description.is_null() {
         return Err("VideoToolbox sample has no format description".into());
     }
-    let (parameter_sets, nal_length_size) = parameter_sets(description.cast_mut().cast(), codec)?;
+    let (_, nal_length_size) = parameter_set_info(description.cast_mut().cast(), codec)?;
+    let keyframe = access_unit_has_irap(codec, &data, nal_length_size);
+    let parameter_sets = if keyframe {
+        parameter_sets(description.cast_mut().cast(), codec)?.0
+    } else {
+        Vec::new()
+    };
     Ok(VtEncoded {
         data,
         parameter_sets,
         nal_length_size,
+        keyframe,
     })
 }
 
-fn parameter_sets(
+fn parameter_set_info(
     description: *mut c_void,
     codec: VideoCodec,
-) -> Result<(Vec<Vec<u8>>, usize), String> {
+) -> Result<(usize, usize), String> {
     let parameter_set_at_index = match codec {
         VideoCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         VideoCodec::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
@@ -873,6 +886,19 @@ fn parameter_sets(
     if count == 0 || count > 16 {
         return Err("VideoToolbox returned an invalid parameter-set count".into());
     }
+    Ok((count, nal_length_size as usize))
+}
+
+fn parameter_sets(
+    description: *mut c_void,
+    codec: VideoCodec,
+) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let parameter_set_at_index = match codec {
+        VideoCodec::H264 => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        VideoCodec::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+        VideoCodec::Av1 => unreachable!(),
+    };
+    let (count, nal_length_size) = parameter_set_info(description, codec)?;
     let mut parameter_sets = Vec::with_capacity(count);
     for index in 0..count {
         let mut pointer = ptr::null();
@@ -896,7 +922,34 @@ fn parameter_sets(
         // SAFETY: pointer/size were validated and the format description is alive here.
         parameter_sets.push(unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec());
     }
-    Ok((parameter_sets, nal_length_size as usize))
+    Ok((parameter_sets, nal_length_size))
+}
+
+fn avcc4_to_annex_b_in_place(mut access_unit: Vec<u8>) -> Result<Vec<u8>> {
+    if access_unit.is_empty() {
+        bail!("AVCC access unit is empty");
+    }
+    let mut offset = 0_usize;
+    while offset < access_unit.len() {
+        let length_end = offset.checked_add(4).context("AVCC offset overflow")?;
+        let encoded_length = access_unit
+            .get(offset..length_end)
+            .context("AVCC access unit ends inside a NAL length field")?
+            .iter()
+            .fold(0_usize, |value, byte| (value << 8) | usize::from(*byte));
+        if encoded_length == 0 {
+            bail!("AVCC access unit contains an empty NAL unit");
+        }
+        access_unit[offset..length_end].copy_from_slice(&[0, 0, 0, 1]);
+        let nal_end = length_end
+            .checked_add(encoded_length)
+            .context("AVCC NAL length overflow")?;
+        if nal_end > access_unit.len() {
+            bail!("AVCC NAL length exceeds the access unit");
+        }
+        offset = nal_end;
+    }
+    Ok(access_unit)
 }
 
 fn access_unit_has_irap(codec: VideoCodec, access_unit: &[u8], nal_length_size: usize) -> bool {
@@ -1127,6 +1180,34 @@ mod tests {
         }
     }
 
+    fn copied_f64_property(session: &VtSession, key: ffi::CFStringRef) -> Option<f64> {
+        let mut value: ffi::CFTypeRef = ptr::null();
+        // SAFETY: the session and key are valid, and value receives an owned CFTypeRef.
+        let status = unsafe {
+            ffi::VTSessionCopyProperty(
+                session.session,
+                key,
+                ffi::kCFAllocatorDefault,
+                ptr::from_mut(&mut value).cast(),
+            )
+        };
+        if status != 0 || value.is_null() {
+            return None;
+        }
+        let mut number = 0_f64;
+        // SAFETY: value is a CFNumber returned by VTSessionCopyProperty and number is writable.
+        let valid = unsafe {
+            ffi::CFNumberGetValue(
+                value.cast(),
+                ffi::kCFNumberFloat64Type,
+                ptr::from_mut(&mut number).cast(),
+            )
+        };
+        // SAFETY: VTSessionCopyProperty returned this owned object.
+        unsafe { ffi::CFRelease(value) };
+        valid.then_some(number)
+    }
+
     #[test]
     fn hardware_encoder_accepts_srgb_colorimetry_and_encodes_keyframe() {
         for codec in [VideoCodec::H264, VideoCodec::Hevc] {
@@ -1187,6 +1268,13 @@ mod tests {
                     cf_string_description(ptr::from_ref(expected).cast())
                 );
             }
+            let session = encoder.session.as_ref().unwrap();
+            assert_eq!(
+                copied_f64_property(session, unsafe {
+                    ffi::kVTCompressionPropertyKey_ExpectedFrameRate
+                }),
+                Some(60.0)
+            );
             let pixels = vec![0x7f_u8; 64 * 64 * 4];
             let image = crate::media::RgbaFrame::from_raw(64, 64, &pixels).unwrap();
             let encoded = encoder.encode_format(&image, PixelFormat::Bgra).unwrap();
@@ -1196,13 +1284,14 @@ mod tests {
         }
     }
 
-    fn encoded_nals(nals: &[&[u8]], parameter_sets: &[&[u8]]) -> VtEncoded {
+    fn encoded_nals(codec: VideoCodec, nals: &[&[u8]], parameter_sets: &[&[u8]]) -> VtEncoded {
         let mut data = Vec::new();
         for nal in nals {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
         }
         VtEncoded {
+            keyframe: access_unit_has_irap(codec, &data, 4),
             data,
             parameter_sets: parameter_sets.iter().map(|set| set.to_vec()).collect(),
             nal_length_size: 4,
@@ -1225,17 +1314,23 @@ mod tests {
             recovery.request();
             assert!(
                 recovery
-                    .output(codec, encoded_nals(&[], &[]))
+                    .output(codec, encoded_nals(codec, &[], &[]))
                     .unwrap()
                     .is_empty()
             );
             assert!(recovery.pending, "a dropped frame consumed the request");
-            recovery.output(codec, encoded_nals(&[delta], &[])).unwrap();
+            recovery
+                .output(codec, encoded_nals(codec, &[delta], &[]))
+                .unwrap();
             assert!(recovery.pending, "a delta frame consumed the request");
             assert!(!recovery.needs_restart());
 
             // An IRAP without its required parameter sets cannot fulfill recovery.
-            assert!(recovery.output(codec, encoded_nals(&[irap], &[])).is_err());
+            assert!(
+                recovery
+                    .output(codec, encoded_nals(codec, &[irap], &[]))
+                    .is_err()
+            );
             assert!(recovery.pending);
             assert!(recovery.needs_restart());
             recovery.session_restarted();
@@ -1243,7 +1338,7 @@ mod tests {
             assert!(!recovery.needs_restart());
 
             let bytes = recovery
-                .output(codec, encoded_nals(&[irap], &parameters))
+                .output(codec, encoded_nals(codec, &[irap], &parameters))
                 .unwrap();
             crate::codec::validate_initial_access_unit(codec, &bytes).unwrap();
             assert!(!recovery.pending);
@@ -1257,11 +1352,19 @@ mod tests {
         for attempt in 1..=MAX_KEYFRAME_MISSES {
             recovery.request();
             recovery
-                .output(VideoCodec::Hevc, encoded_nals(&[], &[]))
+                .output(VideoCodec::Hevc, encoded_nals(VideoCodec::Hevc, &[], &[]))
                 .unwrap();
             assert!(recovery.pending);
             assert_eq!(recovery.needs_restart(), attempt == MAX_KEYFRAME_MISSES);
         }
+    }
+
+    #[test]
+    fn avcc4_annex_b_conversion_rewrites_length_prefixes_in_place() {
+        let input = vec![0, 0, 0, 2, 0x41, 0xaa, 0, 0, 0, 1, 0x42];
+        let output = avcc4_to_annex_b_in_place(input).unwrap();
+        assert_eq!(output, vec![0, 0, 0, 1, 0x41, 0xaa, 0, 0, 0, 1, 0x42]);
+        assert!(avcc4_to_annex_b_in_place(vec![0, 0, 0, 2, 0x41]).is_err());
     }
 
     #[test]
