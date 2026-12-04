@@ -22,7 +22,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -416,6 +416,23 @@ struct CallbackState {
     sender: mpsc::Sender<Result<SendFrame, String>>,
     generation: AtomicU64,
     output_order: Mutex<OutputOrder>,
+    pending_fault: AtomicBool,
+    faulted_generation: AtomicU64,
+    fault_status: AtomicI32,
+}
+
+impl CallbackState {
+    // Called with output_order held, so a fault and successful output cannot race.
+    fn accepts_generation(&self, generation: u64) -> bool {
+        generation == (self.generation.load(Ordering::Acquire) & 0xffff_ffff)
+            && generation != self.faulted_generation.load(Ordering::Acquire)
+    }
+
+    fn record_fault(&self, generation: u64, status: OSStatus) {
+        self.fault_status.store(status, Ordering::Relaxed);
+        self.faulted_generation.store(generation, Ordering::Release);
+        self.pending_fault.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -455,11 +472,16 @@ extern "C" fn decoded(
     let packed_source = source as u64;
     let generation = packed_source >> 32;
     let seq = packed_source as u32;
-    // Ignore stale callbacks from an invalidated or superseded session generation.
-    if generation != (state.generation.load(Ordering::Acquire) & 0xffff_ffff) {
+    let mut output_order = match state.output_order.lock() {
+        Ok(order) => order,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    // Ignore stale output and all output after the first fault in this generation.
+    if !state.accepts_generation(generation) {
         return;
     }
     if status != 0 {
+        state.record_fault(generation, status);
         let _ = state
             .sender
             .send(Err(format!("VideoToolbox decode failed ({status})")));
@@ -468,10 +490,6 @@ extern "C" fn decoded(
     if image.is_null() {
         return;
     }
-    let mut output_order = match state.output_order.lock() {
-        Ok(order) => order,
-        Err(poisoned) => poisoned.into_inner(),
-    };
     if !output_order.accept(generation, seq) {
         return;
     }
@@ -489,23 +507,15 @@ struct Av1Obu {
     obu_type: u8,
     range: std::ops::Range<usize>,
     payload: std::ops::Range<usize>,
-    has_size: bool,
 }
 
 fn av1_leb128(data: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut value = 0usize;
-    let mut shift = 0usize;
-    let mut index = start;
-    while index < data.len() {
-        let byte = data[index];
-        value |= usize::from(byte & 0x7f) << shift;
-        index += 1;
+    let mut value = 0u64;
+    for index in 0..8 {
+        let byte = *data.get(start.checked_add(index)?)?;
+        value |= u64::from(byte & 0x7f) << (index * 7);
         if byte & 0x80 == 0 {
-            return Some((value, index - start));
-        }
-        shift += 7;
-        if shift >= 32 {
-            return None;
+            return (value <= u64::from(u32::MAX)).then_some((value as usize, index + 1));
         }
     }
     None
@@ -563,7 +573,6 @@ fn av1_obus(data: &[u8]) -> SmallVec<[Av1Obu; 16]> {
             obu_type,
             range: start..end,
             payload: offset..end,
-            has_size,
         });
         offset = end;
     }
@@ -600,8 +609,6 @@ struct Av1SequenceInfo {
     subsampling_x: usize,
     subsampling_y: usize,
     chroma_sample_position: usize,
-    initial_presentation_delay_present: usize,
-    initial_presentation_delay: usize,
     width: usize,
     height: usize,
     bitdepth: usize,
@@ -623,8 +630,6 @@ impl Default for Av1SequenceInfo {
             subsampling_x: 1,
             subsampling_y: 1,
             chroma_sample_position: 0,
-            initial_presentation_delay_present: 0,
-            initial_presentation_delay: 0,
             width: 0,
             height: 0,
             bitdepth: 8,
@@ -695,7 +700,7 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<Av1SequenceInfo> {
     let _ = bits.bit(); // still_picture
     let reduced_still_picture = bits.bit() == 1;
     let mut decoder_model_info_present = false;
-    let mut initial_delay_by_operating_point = Vec::new();
+    let mut buffer_delay_length = 0;
     if reduced_still_picture {
         info.level = bits.bits(5);
     } else {
@@ -707,13 +712,13 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<Av1SequenceInfo> {
             }
             decoder_model_info_present = bits.bit() == 1;
             if decoder_model_info_present {
-                let _ = bits.bits(5);
+                buffer_delay_length = bits.bits(5) + 1;
                 let _ = bits.bits(32);
                 let _ = bits.bits(5);
                 let _ = bits.bits(5);
             }
         }
-        info.initial_presentation_delay_present = bits.bit();
+        let initial_display_delay_present = bits.bit() == 1;
         let operating_points = bits.bits(5) + 1;
         for index in 0..operating_points {
             let _ = bits.bits(12);
@@ -727,22 +732,14 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<Av1SequenceInfo> {
                 info.tier = tier;
             }
             if decoder_model_info_present && bits.bit() == 1 {
-                // nanoctl's encoders do not use the decoder model. Refuse to
-                // guess its variable-length operating parameters.
-                return None;
+                let _ = bits.bits(buffer_delay_length); // decoder_buffer_delay
+                let _ = bits.bits(buffer_delay_length); // encoder_buffer_delay
+                let _ = bits.bit(); // low_delay_mode_flag
             }
-            if info.initial_presentation_delay_present == 1 {
-                if bits.bit() == 1 {
-                    initial_delay_by_operating_point.push(bits.bits(4));
-                } else {
-                    initial_delay_by_operating_point.push(0);
-                }
+            if initial_display_delay_present && bits.bit() == 1 {
+                let _ = bits.bits(4); // initial_display_delay_minus_1
             }
         }
-        info.initial_presentation_delay = initial_delay_by_operating_point
-            .first()
-            .copied()
-            .unwrap_or(0);
     }
     let width_bits = bits.bits(4) + 1;
     let height_bits = bits.bits(4) + 1;
@@ -853,14 +850,13 @@ fn av1_configuration_from_obus(
         .find(|obu| obu.obu_type == AV1_OBU_SEQUENCE_HEADER)?;
     let payload = temporal_unit.get(sequence.payload.clone())?;
     let info = parse_av1_sequence_header(payload)?;
-    let config_obu = if sequence.has_size {
-        temporal_unit.get(sequence.range.clone())?.to_vec()
-    } else {
-        let mut rebuilt = vec![0x0a];
-        append_av1_leb128(payload.len(), &mut rebuilt);
-        rebuilt.extend_from_slice(payload);
-        rebuilt
-    };
+    // Normalize the OBU framing too. Size-field padding is not a sequence change.
+    let mut config_obu = vec![temporal_unit[sequence.range.start] | 0x02];
+    if temporal_unit[sequence.range.start] & 0x04 != 0 {
+        config_obu.push(temporal_unit[sequence.range.start + 1]);
+    }
+    append_av1_leb128(payload.len(), &mut config_obu);
+    config_obu.extend_from_slice(payload);
     let mut record = vec![0x81];
     record.push(((info.profile & 7) << 5) as u8 | (info.level & 0x1f) as u8);
     let flags = ((info.tier & 1) << 7)
@@ -871,14 +867,9 @@ fn av1_configuration_from_obus(
         | ((info.subsampling_y & 1) << 2)
         | (info.chroma_sample_position & 3);
     record.push(flags as u8);
-    record.push(
-        (((info.initial_presentation_delay_present & 1) << 4)
-            | if info.initial_presentation_delay_present == 1 {
-                info.initial_presentation_delay & 0x0f
-            } else {
-                0
-            }) as u8,
-    );
+    // AV1 ISOBMFF 2.3.4 uses sample presentation delay, not sequence display delay.
+    // We do not calculate sample-level delay, so all four bits and the flag are zero.
+    record.push(0);
     record.extend_from_slice(&config_obu);
     Some((info, record, config_obu))
 }
@@ -1021,7 +1012,6 @@ pub(crate) struct ParameterSets {
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     av1_sequence_header: Option<Vec<u8>>,
-    av1_sequence_info: Option<Av1SequenceInfo>,
 }
 
 impl ParameterSets {
@@ -1050,12 +1040,11 @@ impl ParameterSets {
         true
     }
 
-    fn update_av1(&mut self, sequence_header: &[u8], info: &Av1SequenceInfo) -> bool {
-        if self.av1_sequence_info.as_ref() == Some(info) {
+    fn update_av1(&mut self, sequence_header: &[u8]) -> bool {
+        if self.av1_sequence_header.as_deref() == Some(sequence_header) {
             return false;
         }
         self.av1_sequence_header = Some(sequence_header.to_vec());
-        self.av1_sequence_info = Some(info.clone());
         true
     }
 
@@ -1086,6 +1075,20 @@ impl ParameterSets {
     }
 }
 
+fn decoder_specification(codec: Codec) -> CFDictionary<CFString, CFType> {
+    let mut pairs = vec![(
+        CFString::new("EnableHardwareAcceleratedVideoDecoder"),
+        CFBoolean::true_value().as_CFType(),
+    )];
+    if codec == Codec::Av1 {
+        pairs.push((
+            CFString::new("RequireHardwareAcceleratedVideoDecoder"),
+            CFBoolean::true_value().as_CFType(),
+        ));
+    }
+    CFDictionary::from_CFType_pairs(&pairs)
+}
+
 pub struct Decoder {
     codec: Codec,
     session: VTDecompressionSessionRef,
@@ -1108,6 +1111,9 @@ impl Decoder {
             sender,
             generation: AtomicU64::new(1),
             output_order: Mutex::new(OutputOrder::default()),
+            pending_fault: AtomicBool::new(false),
+            faulted_generation: AtomicU64::new(u64::MAX),
+            fault_status: AtomicI32::new(0),
         });
         let refcon = &*state as *const CallbackState as *mut c_void;
         Self {
@@ -1129,7 +1135,30 @@ impl Decoder {
         }
     }
 
+    /// Consume callback faults on the owning thread, including when input stops.
+    pub fn poll_error(&mut self) -> Result<()> {
+        let status = {
+            let _order = self
+                .state
+                .output_order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.state.pending_fault.swap(false, Ordering::AcqRel)
+                || self.state.faulted_generation.load(Ordering::Acquire)
+                    != (self.state.generation.load(Ordering::Acquire) & 0xffff_ffff)
+            {
+                return Ok(());
+            }
+            self.state.fault_status.load(Ordering::Relaxed)
+        };
+        // Never invalidate or wait for VideoToolbox from inside decoded().
+        self.invalidate();
+        self.awaiting_keyframe = true;
+        bail!("VideoToolbox decode failed ({status})")
+    }
+
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
+        self.poll_error()?;
         #[cfg(test)]
         let decode_started = Instant::now();
         let scan = if self.codec == Codec::Av1 {
@@ -1290,6 +1319,7 @@ impl Decoder {
             self.awaiting_keyframe = true;
             bail!("VideoToolbox rejected a frame ({status})")
         }
+        self.poll_error()?;
         if key {
             self.awaiting_keyframe = false;
         }
@@ -1372,10 +1402,7 @@ impl Decoder {
         }
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
         let record = &*self.callback_record as *const OutputCallbackRecord;
-        let decoder_spec = CFDictionary::from_CFType_pairs(&[(
-            CFString::new("EnableHardwareAcceleratedVideoDecoder"),
-            CFBoolean::true_value().as_CFType(),
-        )]);
+        let decoder_spec = decoder_specification(self.codec);
         // Request IOSurface + Metal-compatible full-range NV12 buffers for zero-copy GPUI paint.
         let empty_iosurface_props: CFDictionary<CFString, CFType> =
             CFDictionary::from_CFType_pairs(&[]);
@@ -1426,7 +1453,14 @@ impl Decoder {
     }
 
     fn invalidate(&mut self) {
-        self.state.generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let _order = self
+                .state
+                .output_order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.state.generation.fetch_add(1, Ordering::AcqRel);
+        }
         if !self.session.is_null() {
             unsafe {
                 let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
@@ -1522,8 +1556,8 @@ fn scan_av1(au: &[u8], parameters: &mut ParameterSets) -> AvccScan {
         changed: false,
         ranges: SmallVec::new(),
     };
-    if let Some((info, _, sequence_header)) = av1_configuration_from_obus(au, &obus) {
-        scan.changed |= parameters.update_av1(&sequence_header, &info);
+    if let Some((_, _, sequence_header)) = av1_configuration_from_obus(au, &obus) {
+        scan.changed |= parameters.update_av1(&sequence_header);
     }
     let complete = !au.is_empty() && obus.last().is_some_and(|obu| obu.range.end == au.len());
     let has_frame = obus
@@ -1628,6 +1662,29 @@ mod tests {
     }
 
     #[test]
+    fn av1_leb128_accepts_padding_through_eight_bytes_and_rejects_overflow() {
+        for length in 6..=8 {
+            let mut padded = vec![0x80; length];
+            padded[0] = 0x8b;
+            padded[length - 1] = 0;
+            assert_eq!(av1_leb128(&padded, 0), Some((11, length)));
+            let mut unit = vec![0x0a];
+            unit.extend_from_slice(&padded);
+            unit.extend_from_slice(&AV1_SEQUENCE_PAYLOAD);
+            assert_eq!(av1_obus(&unit)[0].payload.len(), 11);
+            unit.pop();
+            assert!(av1_obus(&unit).is_empty());
+        }
+        assert_eq!(
+            av1_leb128(&[0xff, 0xff, 0xff, 0xff, 0x0f], 0),
+            Some((u32::MAX as usize, 5))
+        );
+        assert_eq!(av1_leb128(&[0x80; 8], 0), None);
+        assert_eq!(av1_leb128(&[0x80, 0x80, 0x80, 0x80, 0x10], 0), None);
+        assert_eq!(av1_leb128(&[0xff; 9], 0), None);
+    }
+
+    #[test]
     fn av1_obu_parser_reads_low_overhead_units_and_stops_on_truncation() {
         let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
         let obus = av1_obus(&unit);
@@ -1636,7 +1693,6 @@ mod tests {
         assert_eq!(obus[0].range, 0..2);
         assert_eq!(obus[1].obu_type, 1);
         assert_eq!(obus[1].payload, 4..15);
-        assert!(obus[1].has_size);
         assert_eq!(obus[2].obu_type, 6);
         assert_eq!(obus[2].payload, 17..19);
 
@@ -1672,10 +1728,8 @@ mod tests {
         assert_eq!(info.bitdepth, 8);
         assert_eq!(info.subsampling_x, 1);
         assert_eq!(info.subsampling_y, 1);
-        assert_eq!(info.initial_presentation_delay_present, 1);
-        assert_eq!(info.initial_presentation_delay, 5);
         assert_eq!(&sequence_header[..2], &[0x0a, 0x0b]);
-        assert_eq!(&record[..4], &[0x81, 0x00, 0x0c, 0x15]);
+        assert_eq!(&record[..4], &[0x81, 0x00, 0x0c, 0x00]);
         assert_eq!(&record[4..6], &[0x0a, 0x0b]);
         assert_eq!(&record[6..], &AV1_SEQUENCE_PAYLOAD);
 
@@ -1698,17 +1752,210 @@ mod tests {
         let repeat = scan_av1(&unit, &mut parameters);
         assert!(!repeat.changed);
 
-        // Low trailing RBSP bits are not sequence semantics. A byte-level encoder
-        // variation that parses to the same sequence header still must not rebuild.
-        let mut padding_variant = unit.clone();
-        padding_variant[14] ^= 1;
-        assert!(!scan_av1(&padding_variant, &mut parameters).changed);
+        // A coding-tool change has the same dimensions, color and av1C fields.
+        for (byte, mask) in [(7, 0x20), (10, 0x10)] {
+            let mut payload = AV1_SEQUENCE_PAYLOAD;
+            payload[byte] ^= mask; // use_128x128_superblock / film_grain_params_present
+            let variant = av1_test_temporal_unit(payload);
+            let (info, _, header) = av1_configuration(&variant).unwrap();
+            assert_eq!(info, av1_configuration(&unit).unwrap().0);
+            assert!(scan_av1(&variant, &mut parameters).changed);
+            assert_eq!(
+                parameters.av1_sequence_header.as_deref(),
+                Some(header.as_slice())
+            );
+            assert!(!scan_av1(&variant, &mut parameters).changed);
+            assert!(scan_av1(&unit, &mut parameters).changed);
+        }
 
         let resized = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD_320X180);
         let resized_scan = scan_av1(&resized, &mut parameters);
         assert!(resized_scan.changed);
         let (resized_info, _, _) = av1_configuration(&resized).unwrap();
         assert_eq!((resized_info.width, resized_info.height), (320, 180));
+    }
+
+    #[test]
+    fn av1_decoder_model_operating_parameters_preserve_following_fields() {
+        let original: String = AV1_SEQUENCE_PAYLOAD
+            .iter()
+            .map(|b| format!("{b:08b}"))
+            .collect();
+        let expected = parse_av1_sequence_header(&AV1_SEQUENCE_PAYLOAD).unwrap();
+        for delay_length in [1, 6, 32] {
+            for operating_model_present in [false, true] {
+                let mut encoded = original[..5].to_string();
+                encoded.push('1'); // timing_info_present_flag
+                encoded.push_str(&format!("{:032b}{:032b}01", 1, 60));
+                encoded.push_str(&format!(
+                    "{:05b}{:032b}{:05b}{:05b}",
+                    delay_length - 1,
+                    1,
+                    0,
+                    0
+                ));
+                encoded.push_str(&original[6..29]);
+                encoded.push(if operating_model_present { '1' } else { '0' });
+                if operating_model_present {
+                    encoded.push_str(&"1".repeat(delay_length)); // decoder_buffer_delay
+                    encoded.push_str(&"0".repeat(delay_length)); // encoder_buffer_delay
+                    encoded.push('1'); // low_delay_mode_flag
+                }
+                encoded.push_str(&original[29..]);
+                while !encoded.len().is_multiple_of(8) {
+                    encoded.push('0');
+                }
+                let payload: Vec<u8> = encoded
+                    .as_bytes()
+                    .chunks(8)
+                    .map(|chunk| {
+                        chunk
+                            .iter()
+                            .fold(0, |value, bit| (value << 1) | (bit - b'0'))
+                    })
+                    .collect();
+                assert_eq!(parse_av1_sequence_header(&payload), Some(expected.clone()));
+                let mut unit = vec![0x0a];
+                append_av1_leb128(payload.len(), &mut unit);
+                unit.extend_from_slice(&payload);
+                assert_eq!(av1_configuration(&unit).unwrap().1[3], 0);
+                assert!(parse_av1_sequence_header(&payload[..payload.len() - 3]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn av1_sequence_framing_is_normalized_before_change_detection() {
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let mut parameters = ParameterSets::default();
+        assert!(scan_av1(&unit, &mut parameters).changed);
+        let cached = parameters.av1_sequence_header.clone();
+        let mut padded = vec![0x0a, 0x8b, 0x80, 0x80, 0x80, 0x80, 0];
+        padded.extend_from_slice(&AV1_SEQUENCE_PAYLOAD);
+        assert!(!scan_av1(&padded, &mut parameters).changed);
+        assert_eq!(parameters.av1_sequence_header, cached);
+    }
+
+    #[test]
+    fn av1_coding_tool_change_invalidates_decoder_and_requires_keyframe() {
+        let (sender, _) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, sender);
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        scan_av1(&unit, &mut decoder.parameters);
+        decoder.awaiting_keyframe = false;
+        let generation = decoder.state.generation.load(Ordering::Acquire);
+        let mut payload = AV1_SEQUENCE_PAYLOAD;
+        payload[7] ^= 0x20;
+        assert!(
+            decoder
+                .decode(&av1_test_temporal_unit(payload), false, 1)
+                .is_err()
+        );
+        assert!(decoder.awaiting_keyframe);
+        assert!(decoder.state.generation.load(Ordering::Acquire) > generation);
+        assert_eq!(
+            decoder.parameters.av1_sequence_header.as_deref().unwrap()[2..],
+            payload
+        );
+    }
+
+    fn callback_fault(decoder: &Decoder, generation: u64, status: OSStatus) {
+        decoded(
+            (&*decoder.state as *const CallbackState).cast_mut().cast(),
+            ((generation << 32) | 1) as *mut c_void,
+            status,
+            0,
+            ptr::null_mut(),
+            CMTime::default(),
+            CMTime::default(),
+        );
+    }
+
+    fn callback_frame(decoder: &Decoder, generation: u64, seq: u32, pixel: &CVPixelBuffer) {
+        decoded(
+            (&*decoder.state as *const CallbackState).cast_mut().cast(),
+            ((generation << 32) | u64::from(seq)) as *mut c_void,
+            0,
+            0,
+            pixel.as_concrete_TypeRef(),
+            CMTime::default(),
+            CMTime::default(),
+        );
+    }
+
+    #[test]
+    fn callback_fault_suppresses_generation_until_owner_consumes_it() {
+        let (sender, receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, sender);
+        decoder.awaiting_keyframe = false;
+        let generation = decoder.state.generation.load(Ordering::Acquire);
+        callback_fault(&decoder, generation, -12909);
+        assert!(receiver.recv().unwrap().err().unwrap().contains("-12909"));
+        assert!(!decoder.state.accepts_generation(generation));
+        callback_fault(&decoder, generation, -1);
+        let pixel = CVPixelBuffer::new(
+            core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
+            2,
+            2,
+            None,
+        )
+        .unwrap();
+        callback_frame(&decoder, generation, 2, &pixel);
+        assert!(receiver.try_recv().is_err());
+        // Callback never invalidates the session or changes recovery state.
+        assert_eq!(decoder.state.generation.load(Ordering::Acquire), generation);
+        assert!(!decoder.awaiting_keyframe);
+        let error = decoder.poll_error().unwrap_err();
+        assert!(error.to_string().contains("-12909"));
+        assert!(decoder.awaiting_keyframe);
+        assert!(decoder.session.is_null());
+        assert!(decoder.format.is_null());
+        assert!(decoder.state.accepts_generation(generation + 1));
+        assert!(!decoder.state.accepts_generation(generation));
+        assert!(decoder.poll_error().is_ok());
+        callback_fault(&decoder, generation, -12909);
+        callback_frame(&decoder, generation, 3, &pixel);
+        assert!(receiver.try_recv().is_err());
+        assert!(decoder.poll_error().is_ok());
+        callback_frame(&decoder, generation + 1, 1, &pixel);
+        assert!(receiver.recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn submission_consumes_pending_callback_fault_before_processing_input() {
+        let (sender, _) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Hevc, sender);
+        callback_fault(&decoder, 1, -12911);
+        let error = decoder.decode(&[], false, 2).unwrap_err();
+        assert!(error.to_string().contains("-12911"));
+        assert!(decoder.awaiting_keyframe);
+        assert_eq!(decoder.state.generation.load(Ordering::Acquire), 2);
+        assert!(!decoder.state.pending_fault.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stale_pending_callback_fault_cannot_invalidate_replacement_session() {
+        let (sender, _) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, sender);
+        callback_fault(&decoder, 1, -12909);
+        decoder.invalidate();
+        decoder.awaiting_keyframe = false;
+        assert!(decoder.poll_error().is_ok());
+        assert_eq!(decoder.state.generation.load(Ordering::Acquire), 2);
+        assert!(!decoder.awaiting_keyframe);
+    }
+
+    #[test]
+    fn av1_sessions_require_hardware_while_other_codecs_can_use_software() {
+        let key = CFString::new("RequireHardwareAcceleratedVideoDecoder");
+        let av1 = decoder_specification(Codec::Av1);
+        assert_eq!(
+            *av1.find(&key).unwrap(),
+            CFBoolean::true_value().as_CFType()
+        );
+        for codec in [Codec::Hevc, Codec::H264] {
+            assert!(decoder_specification(codec).find(&key).is_none());
+        }
     }
 
     #[test]

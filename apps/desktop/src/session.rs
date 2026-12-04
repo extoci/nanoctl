@@ -150,6 +150,8 @@ async fn connect_loop(
     commands: Receiver<Command>,
     wants: Arc<AtomicBool>,
 ) {
+    // Owned by this session, so reconnects retain failures and switching hosts resets them.
+    let mut failed_codecs = FailedCodecs::default();
     let mut attempt = 0u32;
     let mut generation = 0u64;
     while wants.load(Ordering::SeqCst) {
@@ -163,6 +165,7 @@ async fn connect_loop(
                 &settings,
                 &commands,
                 &mut gamepad_task,
+                &mut failed_codecs,
                 generation,
             );
             tokio::pin!(connection);
@@ -195,7 +198,8 @@ async fn connect_loop(
                     break;
                 }
                 let text = format!("{e:#}");
-                let fatal = text.contains("replaced")
+                let fatal = text.contains("No supported video codecs remain")
+                    || text.contains("replaced")
                     || text.contains("Another viewer")
                     || text.contains("Authentication")
                     || !wants.load(Ordering::SeqCst);
@@ -244,26 +248,56 @@ fn codec_from_str(name: &str) -> Option<Codec> {
     }
 }
 
-fn requested_codecs(host_codecs: &[String], preference: Option<&str>) -> Vec<&'static str> {
-    let primary = Codec::negotiate(host_codecs, preference);
-    let mut out = vec![codec_id(primary)];
-    let mut fallback_order = vec![Codec::Hevc, Codec::H264];
-    #[cfg(target_os = "macos")]
-    fallback_order.insert(0, Codec::Av1);
-    for fallback in fallback_order {
-        if fallback == primary {
-            continue;
+#[derive(Default)]
+struct FailedCodecs {
+    codecs: Vec<Codec>,
+}
+
+impl FailedCodecs {
+    fn record(&mut self, codec: Codec) {
+        if !self.codecs.contains(&codec) {
+            self.codecs.push(codec);
         }
-        #[cfg(target_os = "macos")]
-        if fallback == Codec::Av1 && !fallback.hardware() {
-            continue;
-        }
-        let fallback_id = codec_id(fallback);
-        if host_codecs
+    }
+
+    fn available(&self, host_codecs: &[String]) -> Vec<String> {
+        host_codecs
             .iter()
-            .any(|c| c.eq_ignore_ascii_case(fallback_id))
+            .filter(|name| codec_from_str(name).is_some_and(|codec| !self.codecs.contains(&codec)))
+            .cloned()
+            .collect()
+    }
+}
+
+fn requested_codecs(
+    host_codecs: &[String],
+    preference: Option<&str>,
+    failed: &FailedCodecs,
+) -> Vec<&'static str> {
+    let available = failed.available(host_codecs);
+    #[cfg(target_os = "macos")]
+    let available: Vec<String> = available
+        .into_iter()
+        .filter(|name| !name.eq_ignore_ascii_case("av1") || Codec::Av1.hardware())
+        .collect();
+    let primary = Codec::negotiate(&available, preference);
+    requested_codec_order(&available, primary)
+}
+
+fn requested_codec_order(available: &[String], primary: Codec) -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    let fallback_order = [Codec::Av1, Codec::Hevc, Codec::H264];
+    #[cfg(not(target_os = "macos"))]
+    let fallback_order = [Codec::Hevc, Codec::H264];
+    let mut out = Vec::new();
+    for codec in std::iter::once(primary).chain(fallback_order) {
+        let id = codec_id(codec);
+        if !out.contains(&id)
+            && available
+                .iter()
+                .any(|name| codec_from_str(name) == Some(codec))
         {
-            out.push(fallback_id);
+            out.push(id);
         }
     }
     out
@@ -280,6 +314,7 @@ struct DecoderOutput {
     last_frame: Option<Instant>,
     frames: usize,
     fault: bool,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -318,6 +353,24 @@ impl VideoRecovery {
         self.fault |= std::mem::take(&mut output.fault);
     }
 
+    fn reconnect_error(
+        &self,
+        codec: Codec,
+        failed: &mut FailedCodecs,
+        last_error: Option<&str>,
+    ) -> anyhow::Error {
+        if self.fault {
+            failed.record(codec);
+            anyhow!(
+                "{} decoder recovery failed: {}",
+                codec_id(codec),
+                last_error.unwrap_or("No decoded output after recovery")
+            )
+        } else {
+            anyhow!("Video recovery timed out")
+        }
+    }
+
     fn poll(&mut self, now: Instant) -> RecoveryAction {
         let silent = now.saturating_duration_since(self.last_frame);
         if silent >= Duration::from_secs(8) {
@@ -335,6 +388,19 @@ impl VideoRecovery {
         }
         RecoveryAction::Continue
     }
+}
+
+fn record_decoder_fault(
+    output: &std::sync::Mutex<DecoderOutput>,
+    events: &SessionEvents,
+    error: String,
+) {
+    let mut output = output.lock().unwrap();
+    output.fault = true;
+    if output.last_error.as_ref() != Some(&error) {
+        let _ = events.try_send(Event::Log(error.clone()));
+    }
+    output.last_error = Some(error);
 }
 
 // Abort on cancellation as well as normal teardown. Dropping a Tokio handle
@@ -431,6 +497,7 @@ async fn connect_once(
     settings: &HostSettings,
     commands: &Receiver<Command>,
     gamepad_task: &mut SessionTask,
+    failed_codecs: &mut FailedCodecs,
     generation: u64,
 ) -> Result<String> {
     let _ = events.send(Event::Progress("Signaling")).await;
@@ -470,7 +537,14 @@ async fn connect_once(
         return Err(anyhow!("This host does not support direct UDP transport"));
     }
 
-    let codecs = requested_codecs(&host.capabilities.codecs, settings.codec.as_deref());
+    let codecs = requested_codecs(
+        &host.capabilities.codecs,
+        settings.codec.as_deref(),
+        failed_codecs,
+    );
+    if codecs.is_empty() {
+        return Err(anyhow!("No supported video codecs remain"));
+    }
     let start_msg = encode_udp_start_json(&codecs, host.audio_available());
     write
         .lock()
@@ -589,7 +663,8 @@ async fn connect_once(
     let _ = events.send(Event::InputReady).await;
 
     let codec = codec_from_str(&ready_codec)
-        .unwrap_or_else(|| Codec::negotiate(&host.capabilities.codecs, settings.codec.as_deref()));
+        .filter(|codec| codecs.contains(&codec_id(*codec)))
+        .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     let mut decoder = Decoder::new(codec, frame_tx);
     let decoder_output = Arc::new(std::sync::Mutex::new(DecoderOutput::default()));
@@ -603,6 +678,7 @@ async fn connect_once(
                     state.last_frame = Some(Instant::now());
                     state.frames += 1;
                     state.fault = false;
+                    state.last_error = None;
                     drop(state);
                     let _ = ev.try_send(Event::Frame {
                         generation,
@@ -610,8 +686,7 @@ async fn connect_once(
                     });
                 }
                 Err(e) => {
-                    output.lock().unwrap().fault = true;
-                    let _ = ev.try_send(Event::Log(e));
+                    record_decoder_fault(&output, &ev, e);
                 }
             }
         }
@@ -693,7 +768,16 @@ async fn connect_once(
 
     // Request an initial keyframe immediately after handshake.
     for action in video.begin(Instant::now()) {
-        apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+        apply_video_action(
+            action,
+            &mut decoder,
+            &socket,
+            token,
+            &mut video,
+            &decoder_output,
+            events,
+        )
+        .await;
     }
 
     let result: Result<String> = loop {
@@ -733,13 +817,13 @@ async fn connect_once(
                     UdpPacketKind::Video => {
                         let actions = video.receive(payload, now);
                         for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                         }
                     }
                     UdpPacketKind::VideoFec => {
                         let actions = video.receive_fec(payload, now);
                         for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                         }
                     }
                     UdpPacketKind::Audio => {
@@ -840,16 +924,23 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
+                #[cfg(target_os = "macos")]
+                if let Err(error) = decoder.poll_error() {
+                    record_decoder_fault(&decoder_output, events, format!("{error:#}"));
+                }
                 let last_frame = recovery.last_frame;
                 recovery.observe(&mut decoder_output.lock().unwrap());
                 if recovery.last_frame > last_frame {
                     video.recovery_requests = 0;
                 }
                 match recovery.poll(now) {
-                    RecoveryAction::Reconnect => break Err(anyhow!("Video recovery timed out")),
+                    RecoveryAction::Reconnect => {
+                        let output = decoder_output.lock().unwrap();
+                        break Err(recovery.reconnect_error(codec, failed_codecs, output.last_error.as_deref()));
+                    }
                     RecoveryAction::Keyframe => {
                         for action in video.on_decoder_fault(now) {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                         }
                     }
                     RecoveryAction::Continue => {}
@@ -859,7 +950,7 @@ async fn connect_once(
                 }
                 let actions = video.poll(now);
                 for action in actions {
-                    apply_video_action(action, &mut decoder, &socket, token, &mut video).await;
+                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                 }
             }
             _ = stats_tick.tick() => {
@@ -908,12 +999,15 @@ async fn apply_video_action(
     socket: &UdpSocket,
     token: u64,
     video: &mut VideoReassembler,
+    output: &std::sync::Mutex<DecoderOutput>,
+    events: &SessionEvents,
 ) {
     match action {
         VideoAction::Decode { seq, au, key } => {
-            let failed = decoder.decode(&au, key, seq).is_err();
+            let result = decoder.decode(&au, key, seq);
             video.recycle_decoded_frame(au);
-            if failed {
+            if let Err(error) = result {
+                record_decoder_fault(output, events, format!("{error:#}"));
                 for follow_up in video.on_decoder_fault(Instant::now()) {
                     if let VideoAction::RequestKeyframe = follow_up {
                         let pkt = encode_udp_packet(UdpPacketKind::KeyframeReq, 0, token, &[]);
@@ -2334,6 +2428,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_codecs_survive_reconnects_and_cannot_be_requested_again() {
+        let host = vec!["HEVC".into(), "h264".into()];
+        let mut failed = FailedCodecs::default();
+        assert_eq!(requested_codecs(&host, Some("hevc"), &failed)[0], "hevc");
+        failed.record(Codec::Hevc);
+        failed.record(Codec::Hevc);
+        assert_eq!(failed.codecs.len(), 1);
+        for _ in 0..3 {
+            assert_eq!(requested_codecs(&host, Some("hevc"), &failed), ["h264"]);
+        }
+        failed.record(Codec::H264);
+        assert!(requested_codecs(&host, None, &failed).is_empty());
+        // A new connect_loop gets its own state for the next host or fresh session.
+        assert_eq!(
+            requested_codecs(&host, Some("hevc"), &FailedCodecs::default())[0],
+            "hevc"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_codec_progression_is_av1_then_hevc_then_h264() {
+        let host = vec!["AV1".into(), "HEVC".into(), "h264".into()];
+        let mut failed = FailedCodecs::default();
+        assert_eq!(
+            requested_codec_order(&failed.available(&host), Codec::Av1),
+            ["av1", "hevc", "h264"]
+        );
+        let t0 = Instant::now();
+        let mut recovery = VideoRecovery::new(t0);
+        recovery.observe(&mut DecoderOutput {
+            fault: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_secs(8)),
+            RecoveryAction::Reconnect
+        );
+        assert!(
+            recovery
+                .reconnect_error(Codec::Av1, &mut failed, Some("AV1 hardware fault"))
+                .to_string()
+                .contains("AV1 hardware fault")
+        );
+        assert_eq!(
+            requested_codec_order(&failed.available(&host), Codec::Av1),
+            ["hevc", "h264"]
+        );
+        assert_eq!(
+            requested_codecs(&host, Some("hevc"), &failed),
+            ["hevc", "h264"]
+        );
+        recovery.reconnect_error(Codec::Hevc, &mut failed, Some("HEVC hardware fault"));
+        assert_eq!(requested_codecs(&host, Some("av1"), &failed), ["h264"]);
+        let fresh = FailedCodecs::default();
+        assert_eq!(
+            requested_codec_order(&fresh.available(&host), Codec::Av1)[0],
+            "av1"
+        );
+    }
+
+    #[test]
+    fn media_silence_and_successful_recovery_do_not_exclude_a_codec() {
+        let t0 = Instant::now();
+        let mut recovery = VideoRecovery::new(t0);
+        let mut failed = FailedCodecs::default();
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_secs(8)),
+            RecoveryAction::Reconnect
+        );
+        recovery.reconnect_error(Codec::Hevc, &mut failed, None);
+        assert!(failed.codecs.is_empty());
+        recovery.observe(&mut DecoderOutput {
+            fault: true,
+            ..Default::default()
+        });
+        recovery.observe(&mut DecoderOutput {
+            last_frame: Some(t0 + Duration::from_secs(9)),
+            ..Default::default()
+        });
+        assert!(!recovery.fault);
+        recovery.reconnect_error(Codec::Hevc, &mut failed, None);
+        assert!(failed.codecs.is_empty());
+    }
+
+    #[test]
+    fn submission_fault_keeps_error_and_uses_bounded_recovery_deadline() {
+        let t0 = Instant::now();
+        let mut recovery = VideoRecovery::new(t0);
+        let output = std::sync::Mutex::new(DecoderOutput::default());
+        let (sender, receiver) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender,
+        };
+        let message = "VideoToolbox rejected a frame (-12909)";
+        for second in 0..8 {
+            record_decoder_fault(&output, &events, message.into());
+            recovery.observe(&mut output.lock().unwrap());
+            assert_ne!(
+                recovery.poll(t0 + Duration::from_secs(second)),
+                RecoveryAction::Reconnect
+            );
+        }
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_secs(8)),
+            RecoveryAction::Reconnect
+        );
+        assert!(recovery.fault);
+        assert_eq!(output.lock().unwrap().last_error.as_deref(), Some(message));
+        assert!(
+            matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn pointer_motion_uses_udp_but_button_transitions_use_reliable_control() {
         assert!(is_udp_input_kind(encode_pointer_move(0.5, 0.5)[0]));
         for down in [true, false] {
@@ -3607,11 +3818,66 @@ mod tests {
         }
 
         #[cfg(target_os = "macos")]
-        fn ffmpeg_av1_temporal_units(profile: &str) -> Option<Vec<Vec<u8>>> {
-            let (size, bitrate) = if profile == "1080p60" {
-                ("1920x1080", "15M")
+        fn av1_scrolling_workload(width: usize, height: usize) -> String {
+            // Two dense editor panes scroll beneath fixed app chrome. Text edges,
+            // line numbers, code blocks and colored previews stress screen-content
+            // prediction at full resolution, with a full viewport of motion per second.
+            let scale = height / 1080;
+            let font = 16 * scale;
+            let line = 24 * scale;
+            let page_height = height * 4;
+            let mut filters = vec![format!(
+                "color=c=0x171b25:size={width}x{page_height}:rate=60"
+            )];
+            let code = [
+                "pub async fn receive_video_frame(socket, decoder) {",
+                "    let packet = socket.receive().await?;",
+                "    let frame = video.assemble(packet.sequence(), packet.data());",
+                "    if frame.is_keyframe() { decoder.reset_references(); }",
+                "    decoder.submit(frame.data(), frame.sequence())?;",
+                "    renderer.present(decoder.next_frame().await?);",
+                "    stats.record_latency(frame.timestamp().elapsed());",
+                "}",
+            ];
+            for row in 0..page_height / line {
+                for pane in 0..2 {
+                    let x = pane * (width / 2) + 32 * scale;
+                    let y = row * line;
+                    let color = ["0xc1cad9", "0x7db6ee", "0x9bd5a5", "0xe9b881"][row % 4];
+                    filters.push(format!(
+                        "drawtext=font=Menlo:fontsize={font}:fontcolor={color}:x={x}:y={y}:text='{:04}  {}'",
+                        row + 1, code[(row + pane * 3) % code.len()]
+                    ));
+                }
+                if row % 12 == 0 {
+                    filters.push(format!(
+                        "drawbox=x={}:y={}:w={}:h={}:color=0x315e80:t=fill",
+                        width - 260 * scale,
+                        row * line,
+                        200 * scale,
+                        16 * scale
+                    ));
+                }
+            }
+            filters.push(format!(
+                "crop={width}:{height}:0:'mod(n*{}, {})'",
+                18 * scale,
+                page_height - height
+            ));
+            filters.push(format!(
+                "drawbox=x=0:y=0:w=iw:h={}:color=0x293345:t=fill",
+                48 * scale
+            ));
+            filters.push(format!("drawtext=font=Menlo:fontsize={font}:fontcolor=white:x=32:y={}:text='nanoctl     session.rs                          decoder.rs'", 16 * scale));
+            filters.join(",")
+        }
+
+        #[cfg(target_os = "macos")]
+        fn ffmpeg_av1_temporal_units(profile: &str) -> Result<Vec<Vec<u8>>> {
+            let (width, height, bitrate) = if profile == "1080p60" {
+                (1920, 1080, "15M")
             } else {
-                ("3840x2160", "35M")
+                (3840, 2160, "35M")
             };
             let output = std::process::Command::new("ffmpeg")
                 .args([
@@ -3621,15 +3887,21 @@ mod tests {
                     "-f",
                     "lavfi",
                     "-i",
-                    &format!("testsrc2=size={size}:rate=60"),
+                    &av1_scrolling_workload(width, height),
                     "-frames:v",
                     "72",
+                    "-pix_fmt",
+                    "yuv420p",
                     "-c:v",
                     "libsvtav1",
                     "-preset",
                     "8",
                     "-g",
                     "120",
+                    // SVT low-delay prediction disables reordered B frames and
+                    // lookahead, matching the host's no-reordering streaming mode.
+                    "-svtav1-params",
+                    "pred-struct=1:lookahead=0:enable-tf=0:rc=2",
                     "-b:v",
                     bitrate,
                     "-bsf:v",
@@ -3639,33 +3911,68 @@ mod tests {
                     "-",
                 ])
                 .output()
-                .ok()?;
-            if !output.status.success() || output.stdout.is_empty() {
-                return None;
+                .context("Could not run ffmpeg for the AV1 scrolling fixture")?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "AV1 fixture encoding failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
             }
             let units: Vec<Vec<u8>> = crate::decoder::av1_temporal_units(&output.stdout)
                 .into_iter()
                 .map(|unit| unit.to_vec())
                 .collect();
-            (units.len() >= 30).then_some(units)
+            if units.len() != 72 {
+                return Err(anyhow!(
+                    "AV1 fixture contains {} frames, expected 72",
+                    units.len()
+                ));
+            }
+            Ok(units)
         }
 
         #[cfg(target_os = "macos")]
-        fn run_av1_decode_benchmark(profile: &str) -> serde_json::Value {
-            if !Codec::Av1.hardware() {
-                return serde_json::json!({
+        enum Av1Benchmark {
+            Completed(serde_json::Value),
+            SkippedUnsupported,
+        }
+
+        #[cfg(target_os = "macos")]
+        fn av1_benchmark_report(
+            profile: &str,
+            outcome: Result<Av1Benchmark>,
+        ) -> Result<serde_json::Value> {
+            Ok(match outcome? {
+                Av1Benchmark::Completed(report) => report,
+                Av1Benchmark::SkippedUnsupported => serde_json::json!({
                     "profile": profile,
                     "decode_benchmark": "skipped",
                     "reason": "VideoToolbox AV1 hardware decode unavailable",
-                });
+                }),
+            })
+        }
+
+        #[cfg(target_os = "macos")]
+        fn benchmark_callback<T>(
+            outcome: std::result::Result<
+                std::result::Result<T, String>,
+                std::sync::mpsc::RecvTimeoutError,
+            >,
+            index: usize,
+        ) -> Result<T> {
+            outcome
+                .with_context(|| {
+                    format!("AV1 decoder callback timeout or disconnect on frame {index}")
+                })?
+                .map_err(|error| anyhow!("AV1 decoder callback failed on frame {index}: {error}"))
+        }
+
+        #[cfg(target_os = "macos")]
+        fn run_av1_decode_benchmark(profile: &str) -> Result<Av1Benchmark> {
+            if !Codec::Av1.hardware() {
+                return Ok(Av1Benchmark::SkippedUnsupported);
             }
-            let Some(frames) = ffmpeg_av1_temporal_units(profile) else {
-                return serde_json::json!({
-                    "profile": profile,
-                    "decode_benchmark": "skipped",
-                    "reason": "ffmpeg/libsvtav1 AV1 fixture generation failed",
-                });
-            };
+            let frames = ffmpeg_av1_temporal_units(profile)?;
             let (sender, receiver) = std::sync::mpsc::channel();
             let mut decoder = Decoder::new(Codec::Av1, sender);
             let mut latency_ms = Vec::new();
@@ -3685,42 +3992,21 @@ mod tests {
                 let key = index == 0;
                 let before = AllocSnapshot::now();
                 let started = Instant::now();
-                if let Err(error) = decoder.decode(au, key, index as u32 + 1) {
-                    return serde_json::json!({
-                        "profile": profile,
-                        "decode_benchmark": "failed",
-                        "error": format!("AV1 decode submit failed on frame {index}: {error:#}"),
-                    });
-                }
+                decoder
+                    .decode(au, key, index as u32 + 1)
+                    .with_context(|| format!("AV1 decode submit failed on frame {index}"))?;
                 let stages = decoder.last_decode_stage_ns;
                 let submit_ns = started.elapsed().as_nanos() as u64;
                 let outcome = receiver.recv_timeout(Duration::from_millis(250));
                 let latency = started.elapsed().as_nanos() as u64;
                 let delta = AllocSnapshot::now().delta(before);
-                match outcome {
-                    Ok(Ok(frame)) => {
-                        if output_format.is_none() {
-                            output_format = Some((
-                                frame.0.get_width(),
-                                frame.0.get_height(),
-                                frame.0.get_pixel_format(),
-                            ));
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        return serde_json::json!({
-                            "profile": profile,
-                            "decode_benchmark": "failed",
-                            "error": format!("AV1 decoder callback failed on frame {index}: {error}"),
-                        });
-                    }
-                    Err(error) => {
-                        return serde_json::json!({
-                            "profile": profile,
-                            "decode_benchmark": "failed",
-                            "error": format!("AV1 decoder callback timeout on frame {index}: {error}"),
-                        });
-                    }
+                let frame = benchmark_callback(outcome, index)?;
+                if output_format.is_none() {
+                    output_format = Some((
+                        frame.0.get_width(),
+                        frame.0.get_height(),
+                        frame.0.get_pixel_format(),
+                    ));
                 }
                 if index >= warmup {
                     latency_ms.push(latency as f64 / 1e6);
@@ -3733,9 +4019,9 @@ mod tests {
                 }
             }
             let measured = latency_ms.len().max(1) as f64;
-            serde_json::json!({
+            Ok(Av1Benchmark::Completed(serde_json::json!({
                 "profile": profile,
-                "decode_benchmark": "videotoolbox-real-av1-testsrc2-low-overhead-obu",
+                "decode_benchmark": "videotoolbox-av1-scrolling-editor-low-delay",
                 "frames": frames.len(),
                 "measured_frames": latency_ms.len(),
                 "output": output_format.map(|(width, height, pixel_format)| serde_json::json!({
@@ -3755,7 +4041,7 @@ mod tests {
                 },
                 "rust_allocations_per_frame": alloc_counts.iter().sum::<u64>() as f64 / measured,
                 "rust_allocated_bytes_per_frame": alloc_bytes.iter().sum::<u64>() as f64 / measured,
-            })
+            })))
         }
 
         #[cfg(target_os = "macos")]
@@ -3844,16 +4130,96 @@ mod tests {
             })
         }
 
+        #[cfg(target_os = "macos")]
+        #[test]
+        #[ignore = "requires ffmpeg with drawtext; run alongside the AV1 decode benchmark"]
+        fn av1_scrolling_fixture_moves_both_panes_and_keeps_toolbar_fixed() {
+            for (width, height) in [(1920, 1080), (3840, 2160)] {
+                let output = std::process::Command::new("ffmpeg")
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &av1_scrolling_workload(width, height),
+                        "-frames:v",
+                        "2",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-f",
+                        "rawvideo",
+                        "-",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let frame_bytes = width * height * 3;
+                assert_eq!(output.stdout.len(), frame_bytes * 2);
+                let (first, second) = output.stdout.split_at(frame_bytes);
+                let toolbar_bytes = width * (48 * height / 1080) * 3;
+                assert_eq!(&first[..toolbar_bytes], &second[..toolbar_bytes]);
+                let mut changed = [0usize; 2];
+                for (index, (a, b)) in first
+                    .chunks_exact(3)
+                    .zip(second.chunks_exact(3))
+                    .enumerate()
+                {
+                    if a != b {
+                        changed[(index % width) / (width / 2)] += 1;
+                    }
+                }
+                for count in changed {
+                    assert!(
+                        count > width * height / 40,
+                        "too little scrolling motion: {count}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn av1_benchmark_propagates_submission_callback_and_timeout_errors() {
+            use std::sync::mpsc::RecvTimeoutError;
+            for error in [
+                anyhow!("VideoToolbox rejected a frame (-12909)"),
+                benchmark_callback::<()>(Ok(Err("callback fault -12911".into())), 4).unwrap_err(),
+                benchmark_callback::<()>(Err(RecvTimeoutError::Timeout), 5).unwrap_err(),
+                benchmark_callback::<()>(Err(RecvTimeoutError::Disconnected), 6).unwrap_err(),
+            ] {
+                assert!(av1_benchmark_report("1080p60", Err(error)).is_err());
+            }
+            let skipped =
+                av1_benchmark_report("1080p60", Ok(Av1Benchmark::SkippedUnsupported)).unwrap();
+            assert_eq!(skipped["decode_benchmark"], "skipped");
+            let report = serde_json::json!({"frames": 72});
+            assert_eq!(
+                av1_benchmark_report("1080p60", Ok(Av1Benchmark::Completed(report.clone())))
+                    .unwrap(),
+                report
+            );
+            assert_eq!(benchmark_callback(Ok(Ok(42)), 0).unwrap(), 42);
+        }
+
+        #[cfg(target_os = "macos")]
         #[test]
         #[ignore = "opt-in benchmark: cargo test av1_decode_benchmark -- --ignored --nocapture --test-threads=1"]
         fn av1_decode_benchmark() {
             let scenarios: Vec<serde_json::Value> = ["1080p60", "4k60"]
                 .into_iter()
-                .map(run_av1_decode_benchmark)
+                .map(|profile| {
+                    av1_benchmark_report(profile, run_av1_decode_benchmark(profile)).unwrap()
+                })
                 .collect();
             let text = serde_json::to_string_pretty(&serde_json::json!({
                 "benchmark": "desktop-av1-decode",
-                "model": "SVT-AV1 high-motion testsrc2 temporal units in low-overhead OBU framing",
+                "model": "SVT-AV1 low-delay 60 Hz fullscreen scrolling editor with fixed chrome and two dense text panes",
                 "scenarios": scenarios,
             }))
             .unwrap();
@@ -3879,7 +4245,9 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 scenarios.push(run_decode_benchmark(profile));
                 #[cfg(target_os = "macos")]
-                scenarios.push(run_av1_decode_benchmark(profile));
+                scenarios.push(
+                    av1_benchmark_report(profile, run_av1_decode_benchmark(profile)).unwrap(),
+                );
             }
             let json = serde_json::json!({
                 "benchmark": "desktop-video-hot-path",
