@@ -1024,7 +1024,7 @@ impl LatestFrame {
         #[cfg(target_os = "windows")] gpu: Option<GpuFrameRef>,
     ) -> bool {
         // Producers are serialized, but the consumer-facing slot is only held
-        // long enough to read or replace one Arc. Dirty-rect compaction and the
+        // while reading or publishing frame references. Dirty-rect compaction and the
         // CapturedFrame allocation happen outside that critical section so a
         // 60-120fps encoder thread is never queued behind capture-side damage
         // bookkeeping.
@@ -1066,7 +1066,12 @@ impl LatestFrame {
         };
         #[cfg(test)]
         let lock_started = Instant::now();
-        *slot = Some(captured.clone());
+        // Match take's lock order: slot, then last. Publish the cached frame before
+        // releasing slot so a fresh take cannot be followed by an older repeat.
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(captured.clone());
+        }
+        *slot = Some(captured);
         #[cfg(test)]
         {
             let elapsed = lock_started.elapsed().as_nanos() as u64;
@@ -1076,9 +1081,6 @@ impl LatestFrame {
             self.replace_lock_samples.fetch_add(1, Ordering::Relaxed);
         }
         drop(slot);
-        if let Ok(mut last) = self.last.lock() {
-            *last = Some(captured);
-        }
         self.stats.frames_captured.fetch_add(1, Ordering::Relaxed);
         self.ready.notify_one();
         true
@@ -7311,6 +7313,7 @@ mod tests {
                     },
                     psnr: None,
                     resizer: super::resize::RgbaResizer::default(),
+                    constant_mb_scratch: Vec::new(),
                     gpu_recovery: Default::default(),
                 };
                 encoder
@@ -7474,6 +7477,7 @@ mod tests {
             },
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
 
