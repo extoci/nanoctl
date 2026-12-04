@@ -445,7 +445,12 @@ mod audio_tests {
         assert!(super::audio_outputs(false).is_none());
         #[cfg(not(all(feature = "media", target_os = "windows")))]
         assert!(!super::system_audio_available(false));
-        #[cfg(any(not(feature = "media"), target_os = "macos"))]
+        #[cfg(not(feature = "media"))]
         assert!(!super::system_audio_available(true));
+        #[cfg(all(feature = "media", target_os = "macos"))]
+        assert_eq!(
+            super::system_audio_available(true),
+            crate::audio::available()
+        );
     }
 }

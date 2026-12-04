@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -8,14 +10,115 @@ use tokio::sync::{mpsc, watch};
 
 const SAMPLES: usize = 960 * 2;
 
-// At 20 ms per frame, these bounded handoffs can hold at most 80 ms of
-// queued audio: two unencoded PCM frames plus two encoded packets. That
-// total excludes work in progress (a frame actively being encoded or sent).
-// The second encoded slot lets the UDP sender lag the encoder through normal
-// scheduling jitter without dropping real-time audio.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-const PCM_QUEUE_CAPACITY: usize = 2;
-const ENCODED_QUEUE_CAPACITY: usize = 2;
+// Keep only one 20 ms frame waiting at each handoff. Consumers normally wait
+// for producers, so these slots exist to absorb scheduling jitter; when the
+// pipeline cannot keep up, stale PCM is discarded instead of accumulating.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+pub(crate) const PCM_QUEUE_CAPACITY: usize = 1;
+const ENCODED_QUEUE_CAPACITY: usize = 1;
+
+#[derive(Debug)]
+struct PcmQueueInner {
+    frames: Mutex<VecDeque<Vec<i16>>>,
+    frame_ready: Condvar,
+    capacity: usize,
+    open: AtomicBool,
+    receiver_open: AtomicBool,
+}
+
+impl PcmQueueInner {
+    fn lock_frames(&self) -> MutexGuard<'_, VecDeque<Vec<i16>>> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Bounded synchronous PCM handoff used on realtime capture callbacks. When
+/// the encoder falls behind, the oldest complete frame is discarded so recovery
+/// resumes with fresh audio instead of draining a stale backlog.
+#[derive(Debug)]
+pub(crate) struct PcmSender {
+    inner: Arc<PcmQueueInner>,
+}
+
+impl PcmSender {
+    pub(crate) fn send_drop_oldest(&self, frame: Vec<i16>) -> bool {
+        if self.is_closed() || !self.inner.open.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut frames = self.inner.lock_frames();
+            if frames.len() == self.inner.capacity {
+                frames.pop_front();
+            }
+            frames.push_back(frame);
+        }
+        self.inner.frame_ready.notify_one();
+        true
+    }
+
+    pub(crate) fn close(&self) {
+        self.inner.open.store(false, Ordering::Release);
+        // Pair with the receiver's mutex-protected open check so its wait cannot
+        // miss this notification.
+        drop(self.inner.lock_frames());
+        self.inner.frame_ready.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        !self.inner.receiver_open.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PcmSender {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub(crate) struct PcmReceiver {
+    inner: Arc<PcmQueueInner>,
+}
+
+impl PcmReceiver {
+    pub(crate) fn blocking_recv(&self) -> Option<Vec<i16>> {
+        let mut frames = self.inner.lock_frames();
+        loop {
+            if let Some(frame) = frames.pop_front() {
+                return Some(frame);
+            }
+            if !self.inner.open.load(Ordering::Acquire) {
+                return None;
+            }
+            frames = self
+                .inner
+                .frame_ready
+                .wait(frames)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for PcmReceiver {
+    fn drop(&mut self) {
+        self.inner.receiver_open.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn pcm_channel(capacity: usize) -> (PcmSender, PcmReceiver) {
+    let inner = Arc::new(PcmQueueInner {
+        frames: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+        frame_ready: Condvar::new(),
+        capacity: capacity.max(1),
+        open: AtomicBool::new(true),
+        receiver_open: AtomicBool::new(true),
+    });
+    (
+        PcmSender {
+            inner: Arc::clone(&inner),
+        },
+        PcmReceiver { inner },
+    )
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn available() -> bool {
@@ -35,7 +138,7 @@ pub fn available() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        false
+        crate::macos_audio::supported()
     }
 }
 
@@ -189,6 +292,68 @@ impl PcmFramer {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct FloatPcmFramer {
+    pending: Vec<i16>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Default for FloatPcmFramer {
+    fn default() -> Self {
+        Self {
+            pending: Vec::with_capacity(SAMPLES * 2),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FloatPcmFramer {
+    #[inline]
+    fn float_to_i16(sample: f32) -> i16 {
+        if sample.is_nan() {
+            return 0;
+        }
+        (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+    }
+
+    pub(crate) fn push_interleaved(&mut self, samples: &[f32], channels: usize) -> Vec<Vec<i16>> {
+        if channels == 0 {
+            return Vec::new();
+        }
+        self.pending.reserve(samples.len() / channels * 2);
+        for input in samples.chunks_exact(channels) {
+            let left = input[0];
+            let right = if channels == 1 { left } else { input[1] };
+            self.pending.push(Self::float_to_i16(left));
+            self.pending.push(Self::float_to_i16(right));
+        }
+        self.take_frames()
+    }
+
+    pub(crate) fn push_planar(&mut self, planes: &[&[f32]]) -> Vec<Vec<i16>> {
+        let Some(&left) = planes.first() else {
+            return Vec::new();
+        };
+        let right = planes.get(1).copied().unwrap_or(left);
+        let frames = left.len().min(right.len());
+        self.pending.reserve(frames * 2);
+        for index in 0..frames {
+            self.pending.push(Self::float_to_i16(left[index]));
+            self.pending.push(Self::float_to_i16(right[index]));
+        }
+        self.take_frames()
+    }
+
+    fn take_frames(&mut self) -> Vec<Vec<i16>> {
+        let count = self.pending.len() / SAMPLES;
+        let mut frames = Vec::with_capacity(count);
+        for _ in 0..count {
+            frames.push(self.pending.drain(..SAMPLES).collect());
+        }
+        frames
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn capture_command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("parec");
@@ -218,7 +383,7 @@ impl Drop for Capture {
 }
 
 #[cfg(target_os = "linux")]
-fn capture() -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
+fn capture() -> Result<(Capture, PcmReceiver)> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     let mut child = capture_command()
@@ -229,7 +394,7 @@ fn capture() -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
         .spawn()
         .context("starting parec")?;
     let mut stdout = child.stdout.take().context("parec stdout")?;
-    let (sender, receiver) = mpsc::channel(PCM_QUEUE_CAPACITY);
+    let (sender, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
     let reader = tokio::spawn(async move {
         let mut bytes = [0; SAMPLES * 2];
         let mut framer = PcmFramer::default();
@@ -241,7 +406,7 @@ fn capture() -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
                 if sender.is_closed() {
                     return;
                 }
-                let _ = sender.try_send(frame);
+                let _ = sender.send_drop_oldest(frame);
             }
         }
     });
@@ -268,7 +433,7 @@ enum WindowsCommand {
     Probe(std::sync::mpsc::SyncSender<Vec<AudioOutput>>),
     Start {
         output: u64,
-        pcm: mpsc::Sender<Vec<i16>>,
+        pcm: PcmSender,
         failed: tokio::sync::oneshot::Sender<()>,
         ready: std::sync::mpsc::SyncSender<std::result::Result<u64, String>>,
     },
@@ -404,9 +569,9 @@ impl WindowsOutputs {
 }
 
 #[cfg(target_os = "windows")]
-fn capture(output: &str) -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
+fn capture(output: &str) -> Result<(Capture, PcmReceiver)> {
     let worker = windows_worker().context("cannot initialize audio worker")?;
-    let (pcm, receiver) = mpsc::channel(PCM_QUEUE_CAPACITY);
+    let (pcm, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     let (failed, failure) = tokio::sync::oneshot::channel();
     worker.commands.send(WindowsCommand::Start {
@@ -429,7 +594,7 @@ fn capture(output: &str) -> Result<(Capture, mpsc::Receiver<Vec<i16>>)> {
 #[cfg(target_os = "windows")]
 fn windows_capture(
     device: &cpal::Device,
-    sender: mpsc::Sender<Vec<i16>>,
+    sender: PcmSender,
     failed: tokio::sync::oneshot::Sender<()>,
 ) -> Result<cpal::Stream> {
     use cpal::traits::{DeviceTrait, StreamTrait};
@@ -520,7 +685,7 @@ fn take_pcm_frame(accumulator: &mut Vec<i16>) -> Option<Vec<i16>> {
 fn windows_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    sender: mpsc::Sender<Vec<i16>>,
+    sender: PcmSender,
     failed: tokio::sync::oneshot::Sender<()>,
 ) -> Result<cpal::Stream>
 where
@@ -547,7 +712,7 @@ where
                 let right: f32 = input[1.min(channels - 1)].to_sample();
                 resampler.push_stereo([left, right], &mut frame);
                 while let Some(ready) = take_pcm_frame(&mut frame) {
-                    let _ = sender.try_send(ready);
+                    let _ = sender.send_drop_oldest(ready);
                 }
             }
         },
@@ -569,8 +734,8 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn capture() -> Result<((), mpsc::Receiver<Vec<i16>>)> {
-    anyhow::bail!("system audio is unsupported on macOS")
+fn capture() -> Result<(crate::macos_audio::AudioCapture, PcmReceiver)> {
+    crate::macos_audio::capture()
 }
 
 struct AudioClock {
@@ -594,7 +759,7 @@ struct EncodedAudio {
 }
 
 fn encode_audio(
-    mut pcm: mpsc::Receiver<Vec<i16>>,
+    pcm: PcmReceiver,
     enabled: watch::Receiver<bool>,
     video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
     clock: Arc<AudioClock>,
@@ -771,7 +936,7 @@ pub async fn run_udp(
 
 async fn stream_udp(
     sink: &crate::udp_transport::UdpVideoSink,
-    pcm: mpsc::Receiver<Vec<i16>>,
+    pcm: PcmReceiver,
     enabled: watch::Receiver<bool>,
     video_network: watch::Receiver<Option<crate::adaptive::VideoNetworkSample>>,
     clock: Arc<AudioClock>,
@@ -805,7 +970,7 @@ mod tests {
         let (_, network) = watch::channel(None);
         let mut previous = None;
         for _ in 0..2 {
-            let (capture, pcm) = mpsc::channel(2);
+            let (capture, pcm) = pcm_channel(2);
             let mut packets =
                 encode_audio(pcm, enabled.clone(), network.clone(), clock.clone()).unwrap();
             // A real stereo PCM frame, with distinct left/right signals.
@@ -816,7 +981,7 @@ mod tests {
                     [left, right]
                 })
                 .collect();
-            capture.send(samples).await.unwrap();
+            assert!(capture.send_drop_oldest(samples));
             drop(capture);
             let packet = packets.recv().await.unwrap();
             assert!(packet.data.len() > 2);
@@ -857,12 +1022,12 @@ mod tests {
         let clock = Arc::new(AudioClock::default());
         let (_, enabled) = watch::channel(true);
         let (_, network) = watch::channel(None);
-        let (capture, pcm) = mpsc::channel(PCM_QUEUE_CAPACITY);
+        let (capture, pcm) = pcm_channel(PCM_QUEUE_CAPACITY);
         let mut packets = encode_audio(pcm, enabled, network, clock).unwrap();
 
         let mut sequences = Vec::new();
         for frame in 0..SILENCE_FRAMES {
-            capture.send(silence.clone()).await.unwrap();
+            assert!(capture.send_drop_oldest(silence.clone()));
             let packet = packets.recv().await.unwrap();
             let len = packet.data.len();
             assert!(
@@ -940,6 +1105,161 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert_eq!(frames.concat(), samples[..SAMPLES * 3]);
         assert_eq!(framer.bytes.len(), 10);
+    }
+
+    #[test]
+    fn float_pcm_interleaved_conversion_preserves_stereo_order_across_capture_chunks() {
+        let capture_chunks = [1_usize, 479, 1024, 373, 1000];
+        let stereo_frames = 960 * 3 + 100;
+        let mut input = Vec::with_capacity(stereo_frames * 2);
+        for index in 0..stereo_frames {
+            let left = ((index % 317) as f32 / 317.0) * 1.6 - 0.8;
+            let right = ((index % 211) as f32 / 211.0) * -1.2 + 0.6;
+            input.extend([left, right]);
+        }
+
+        let mut framer = FloatPcmFramer::default();
+        let mut frames = Vec::new();
+        let mut offset_frames = 0;
+        for chunk_frames in capture_chunks.into_iter().cycle() {
+            if offset_frames == stereo_frames {
+                break;
+            }
+            let end_frames = (offset_frames + chunk_frames).min(stereo_frames);
+            frames.extend(framer.push_interleaved(&input[offset_frames * 2..end_frames * 2], 2));
+            offset_frames = end_frames;
+        }
+
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|frame| frame.len() == SAMPLES));
+        let expected: Vec<i16> = input[..SAMPLES * 3]
+            .iter()
+            .map(|sample| FloatPcmFramer::float_to_i16(*sample))
+            .collect();
+        assert_eq!(frames.concat(), expected);
+        assert_eq!(framer.pending.len(), 200);
+    }
+
+    #[test]
+    fn float_pcm_planar_conversion_interleaves_distinct_channels() {
+        let left: Vec<f32> = (0..960).map(|index| index as f32 / 959.0 - 0.5).collect();
+        let right: Vec<f32> = (0..960).map(|index| 0.5 - index as f32 / 959.0).collect();
+        let mut framer = FloatPcmFramer::default();
+        assert!(
+            framer
+                .push_planar(&[&left[..317], &right[..317]])
+                .is_empty()
+        );
+        let frames = framer.push_planar(&[&left[317..], &right[317..]]);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.len(), SAMPLES);
+        for index in [0, 316, 317, 959] {
+            assert_eq!(frame[index * 2], FloatPcmFramer::float_to_i16(left[index]));
+            assert_eq!(
+                frame[index * 2 + 1],
+                FloatPcmFramer::float_to_i16(right[index])
+            );
+        }
+    }
+
+    #[test]
+    fn float_pcm_clips_and_sanitizes_non_finite_samples() {
+        assert_eq!(FloatPcmFramer::float_to_i16(f32::NAN), 0);
+        assert_eq!(FloatPcmFramer::float_to_i16(2.0), i16::MAX);
+        assert_eq!(FloatPcmFramer::float_to_i16(-2.0), -i16::MAX);
+        assert_eq!(FloatPcmFramer::float_to_i16(f32::INFINITY), i16::MAX);
+        assert_eq!(FloatPcmFramer::float_to_i16(f32::NEG_INFINITY), -i16::MAX);
+    }
+
+    #[test]
+    fn pcm_channel_backpressure_drops_oldest_and_closes_cleanly() {
+        let (sender, receiver) = pcm_channel(2);
+        assert!(sender.send_drop_oldest(vec![1]));
+        assert!(sender.send_drop_oldest(vec![2]));
+        assert!(sender.send_drop_oldest(vec![3]));
+        assert_eq!(receiver.blocking_recv(), Some(vec![2]));
+        assert_eq!(receiver.blocking_recv(), Some(vec![3]));
+        sender.close();
+        assert_eq!(receiver.blocking_recv(), None);
+    }
+
+    /// Conversion plus framing plus real Opus encode on loud, wideband,
+    /// game-like stereo noise in 10 ms capture callbacks.
+    #[test]
+    fn benchmark_pcm_to_opus_framing_latency_and_throughput() {
+        const CALLBACKS: usize = 500; // five seconds of audio in 10 ms callbacks
+        const CALLBACK_FRAMES: usize = 480;
+
+        // Generate the loud, wideband game-like source outside the timed region:
+        // the benchmark measures capture-buffer conversion, Opus framing and encoding,
+        // not synthesis of the test signal.
+        let mut state = 1_u32;
+        let mut interleaved_chunks = Vec::with_capacity(CALLBACKS);
+        let mut planar_chunks = Vec::with_capacity(CALLBACKS);
+        for callback in 0..CALLBACKS {
+            let mut interleaved = Vec::with_capacity(CALLBACK_FRAMES * 2);
+            let mut left = Vec::with_capacity(CALLBACK_FRAMES);
+            let mut right = Vec::with_capacity(CALLBACK_FRAMES);
+            for index in 0..CALLBACK_FRAMES {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((state >> 16) as i16) as f32 / i16::MAX as f32 * 0.35;
+                let t = (callback * CALLBACK_FRAMES + index) as f32 / 48_000.0;
+                let tone = (t * 220.0 * std::f32::consts::TAU).sin() * 0.35
+                    + (t * 1_700.0 * std::f32::consts::TAU).sin() * 0.2;
+                let l = (noise + tone).clamp(-1.0, 1.0);
+                let r = (noise * 0.8 + tone * 0.9).clamp(-1.0, 1.0);
+                interleaved.extend([l, r]);
+                left.push(l);
+                right.push(r);
+            }
+            interleaved_chunks.push(interleaved);
+            planar_chunks.push((left, right));
+        }
+
+        for planar in [false, true] {
+            let mut framer = FloatPcmFramer::default();
+            let mut encoder = encoder().unwrap();
+            let mut encoded = [0_u8; 4000];
+            let mut opus_frames = 0_usize;
+            let mut payload_bytes = 0_usize;
+            let started = Instant::now();
+
+            for index in 0..CALLBACKS {
+                let frames = if planar {
+                    let (left, right) = &planar_chunks[index];
+                    framer.push_planar(&[left.as_slice(), right.as_slice()])
+                } else {
+                    framer.push_interleaved(&interleaved_chunks[index], 2)
+                };
+                for frame in frames {
+                    payload_bytes += encoder.encode(&frame, &mut encoded).unwrap();
+                    opus_frames += 1;
+                }
+            }
+
+            let elapsed = started.elapsed();
+            let audio_duration = Duration::from_millis((CALLBACKS * 10) as u64);
+            let per_opus_frame = elapsed / opus_frames as u32;
+            let realtime = audio_duration.as_secs_f64() / elapsed.as_secs_f64();
+            eprintln!(
+                "[bench] {} PCM->Opus: {opus_frames} frames in {:.2?}; \
+                 avg {:.2?}/20ms frame, {realtime:.1}x realtime, payload {:.1} kbps",
+                if planar { "planar" } else { "interleaved" },
+                elapsed,
+                per_opus_frame,
+                payload_bytes as f64 * 8.0 / audio_duration.as_secs_f64() / 1000.0,
+            );
+            assert_eq!(opus_frames, CALLBACKS / 2);
+            assert!(
+                per_opus_frame < Duration::from_millis(10),
+                "PCM-to-Opus pipeline is too slow: {per_opus_frame:.2?}/frame"
+            );
+            assert!(
+                realtime > 2.0,
+                "PCM-to-Opus pipeline is only {realtime:.1}x realtime"
+            );
+        }
     }
 
     #[test]
@@ -1038,21 +1358,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires PulseAudio and a tone playing on the default sink"]
     async fn manual_pulse_opus() {
         assert!(available());
-        let (capture, mut pcm) = capture().unwrap();
+        let (capture, pcm) = capture().unwrap();
         let pid = capture.child.id().unwrap();
         let mut encoder = encoder().unwrap();
         let mut output = [0; 4000];
         let mut frames = 0;
         let mut energy = 0_u64;
         while frames < 50 {
-            let frame = tokio::time::timeout(Duration::from_secs(5), pcm.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let frame = pcm.blocking_recv().unwrap();
             energy += frame
                 .iter()
                 .map(|sample| i64::from(*sample).pow(2) as u64)
