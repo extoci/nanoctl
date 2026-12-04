@@ -821,6 +821,7 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>) {
 struct LatestFrame {
     slot: Mutex<Option<Arc<CapturedFrame>>>,
     last: Mutex<Option<Arc<CapturedFrame>>>,
+    replace_gate: Mutex<()>,
     ready: Condvar,
     stopped: AtomicBool,
     finished: AtomicBool,
@@ -834,6 +835,12 @@ struct LatestFrame {
     /// the emit generation they last carried. The capture thread reuses them
     /// so per-frame `Frame` emission does not clone the full frame.
     recycled: RecycledFrames,
+    #[cfg(test)]
+    replace_lock_ns: AtomicU64,
+    #[cfg(test)]
+    replace_lock_max_ns: AtomicU64,
+    #[cfg(test)]
+    replace_lock_samples: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -913,7 +920,7 @@ impl LatestFrame {
 
     /// Drains the recycled pixel-buffer stash — (emit generation, buffer)
     /// pairs released by fully-dropped `CapturedFrame`s.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     fn take_recycled(&self) -> Vec<(u64, Vec<u8>)> {
         self.recycled
             .lock()
@@ -1016,17 +1023,26 @@ impl LatestFrame {
         captured_at: Instant,
         #[cfg(target_os = "windows")] gpu: Option<GpuFrameRef>,
     ) -> bool {
-        let Ok(mut slot) = self.slot.lock() else {
+        // Producers are serialized, but the consumer-facing slot is only held
+        // long enough to read or replace one Arc. Dirty-rect compaction and the
+        // CapturedFrame allocation happen outside that critical section so a
+        // 60-120fps encoder thread is never queued behind capture-side damage
+        // bookkeeping.
+        let Ok(_replace_guard) = self.replace_gate.lock() else {
             return false;
+        };
+        let previous_dirty = match self.slot.lock() {
+            Ok(slot) => slot.as_ref().and_then(|previous| {
+                (previous.frame.width == frame.width && previous.frame.height == frame.height)
+                    .then(|| previous.dirty_rects.clone())
+                    .flatten()
+            }),
+            Err(_) => return false,
         };
         let dirty_rects = dirty_rects.map(|mut rects| {
             // Frames dropped while the encoder was busy still contributed pixels
             // to this full-frame emission, so their damage must stay in the hint.
-            if let Some(previous) = slot.as_ref().and_then(|previous| {
-                (previous.frame.width == frame.width && previous.frame.height == frame.height)
-                    .then(|| previous.dirty_rects.clone())
-                    .flatten()
-            }) {
+            if let Some(previous) = previous_dirty {
                 rects.extend(previous.iter().copied());
             }
             compact_dirty_rects(&mut rects);
@@ -1045,10 +1061,24 @@ impl LatestFrame {
             gpu,
             recycle: (emit_gen > 0).then(|| self.recycled.clone()),
         });
-        if let Ok(mut last) = self.last.lock() {
-            *last = Some(captured.clone());
+        let Ok(mut slot) = self.slot.lock() else {
+            return false;
+        };
+        #[cfg(test)]
+        let lock_started = Instant::now();
+        *slot = Some(captured.clone());
+        #[cfg(test)]
+        {
+            let elapsed = lock_started.elapsed().as_nanos() as u64;
+            self.replace_lock_ns.fetch_add(elapsed, Ordering::Relaxed);
+            self.replace_lock_max_ns
+                .fetch_max(elapsed, Ordering::Relaxed);
+            self.replace_lock_samples.fetch_add(1, Ordering::Relaxed);
         }
-        *slot = Some(captured);
+        drop(slot);
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(captured);
+        }
         self.stats.frames_captured.fetch_add(1, Ordering::Relaxed);
         self.ready.notify_one();
         true
@@ -1135,6 +1165,7 @@ pub struct CaptureEncoder {
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
+    constant_mb_scratch: Vec<u8>,
     #[cfg(target_os = "windows")]
     gpu_recovery: crate::windows_encode_state::DeviceRecovery<
         windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -1889,7 +1920,11 @@ impl I420Frame {
         if dirty * 10 >= constant_mb.len() * 3 {
             return self.read_pixels(pixels_in, format);
         }
-        let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+        // Sparse desktop damage usually forms one scrolling band or a few
+        // vertical runs. Keep those on the stack; highly fragmented damage is
+        // cheaper as one full-frame conversion than dozens of strided uploads.
+        let mut rects = [(0_usize, 0_usize, 0_usize, 0_usize); 32];
+        let mut rect_count = 0_usize;
         for mb_y in 0..mb_height {
             let mut x = 0;
             while x < mb_width {
@@ -1901,17 +1936,21 @@ impl I420Frame {
                 while x < mb_width && constant_mb[mb_y * mb_width + x] == 0 {
                     x += 1;
                 }
-                if let Some(rect) = rects
+                if let Some(rect) = rects[..rect_count]
                     .iter_mut()
                     .find(|rect| rect.0 == start && rect.1 == x && rect.3 == mb_y)
                 {
                     rect.3 = mb_y + 1;
                 } else {
-                    rects.push((start, x, mb_y, mb_y + 1));
+                    if rect_count == rects.len() {
+                        return self.read_pixels(pixels_in, format);
+                    }
+                    rects[rect_count] = (start, x, mb_y, mb_y + 1);
+                    rect_count += 1;
                 }
             }
         }
-        for (x0, x1, y0, y1) in rects {
+        for (x0, x1, y0, y1) in rects[..rect_count].iter().copied() {
             self.read_pixels_rect(
                 pixels_in,
                 format,
@@ -2114,6 +2153,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         })
@@ -2156,6 +2196,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         })
@@ -2564,27 +2605,27 @@ impl CaptureEncoder {
             .fetch_add(1, Ordering::Relaxed);
         let color_before = self.encoder.color_convert_ns();
         let capture_was_scaled = captured.content_dimensions() != (source_width, source_height);
-        let constant_mb = (target_width == source_width && target_height == source_height)
-            .then(|| {
-                constant_mb_map(
-                    // Keep sparse CPU uploads in one coordinate space. Capture-side
-                    // scaling uses a conservative full upload instead.
-                    if capture_was_scaled {
-                        None
-                    } else {
-                        dirty_rects
-                    },
-                    source_width,
-                    source_height,
-                    target_width,
-                    target_height,
-                )
-            })
-            .flatten();
+        let use_constant_mb = target_width == source_width
+            && target_height == source_height
+            && constant_mb_map_into(
+                &mut self.constant_mb_scratch,
+                // Keep sparse CPU uploads in one coordinate space. Capture-side
+                // scaling uses a conservative full upload instead.
+                if capture_was_scaled {
+                    None
+                } else {
+                    dirty_rects
+                },
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+            );
+        let constant_mb = use_constant_mb.then_some(self.constant_mb_scratch.as_slice());
         let encoded = self.encoder.encode_format_with_constant_mb_inner(
             &image,
             *format,
-            constant_mb.as_deref(),
+            constant_mb,
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
         )?;
@@ -5474,20 +5515,27 @@ fn spawn_video_inner(
 /// source margin covers scaler/chroma phase bleed; overlap outside a reported
 /// dirty region stays marked constant. 1 means provably constant, 0 means
 /// x264 must run normal analysis.
-fn constant_mb_map(
+fn constant_mb_map_into(
+    scratch: &mut Vec<u8>,
     dirty_rects: Option<&[DirtyRect]>,
     source_width: u32,
     source_height: u32,
     target_width: u32,
     target_height: u32,
-) -> Option<Vec<u8>> {
-    let dirty_rects = dirty_rects?;
+) -> bool {
+    let Some(dirty_rects) = dirty_rects else {
+        scratch.clear();
+        return false;
+    };
     if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
-        return None;
+        scratch.clear();
+        return false;
     }
     let mb_width = target_width.div_ceil(16);
     let mb_height = target_height.div_ceil(16);
-    let mut map = vec![1_u8; (mb_width * mb_height) as usize];
+    scratch.clear();
+    scratch.resize((mb_width * mb_height) as usize, 1_u8);
+    let map = scratch.as_mut_slice();
     for rect in dirty_rects {
         let left = rect.left.saturating_sub(4).min(source_width) as u64;
         let right = (rect.right as u64 + 4).min(u64::from(source_width));
@@ -5515,7 +5563,27 @@ fn constant_mb_map(
             }
         }
     }
-    Some(map)
+    true
+}
+
+#[cfg(test)]
+fn constant_mb_map(
+    dirty_rects: Option<&[DirtyRect]>,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Option<Vec<u8>> {
+    let mut map = Vec::new();
+    constant_mb_map_into(
+        &mut map,
+        dirty_rects,
+        source_width,
+        source_height,
+        target_width,
+        target_height,
+    )
+    .then_some(map)
 }
 
 fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
@@ -6229,6 +6297,301 @@ mod tests {
         );
     }
 
+    fn percentile_sorted(samples: &[u64], percentile: f64) -> f64 {
+        super::percentile_milliseconds(samples, percentile)
+    }
+
+    fn sort_timing_samples(samples: &mut [u64]) -> (f64, f64, f64) {
+        samples.sort_unstable();
+        (
+            percentile_sorted(samples, 0.50),
+            percentile_sorted(samples, 0.95),
+            percentile_sorted(samples, 0.99),
+        )
+    }
+
+    fn gaming_benchmark_pixel(x: usize, y: usize, _width: usize, height: usize) -> [u8; 4] {
+        // Textured terrain, sky gradients, HUD chrome, particles, and high-frequency
+        // detail. The xor/noise terms keep the scene closer to gameplay than a flat
+        // test pattern while remaining deterministic across platforms.
+        let horizon = height * 3 / 5;
+        let noise = (x as u32)
+            .wrapping_mul(747_796_405)
+            .wrapping_add((y as u32).wrapping_mul(2_891_235_339))
+            .rotate_left(13);
+        if y < 16 || y + 24 >= height {
+            let bezel = if (x / 12).is_multiple_of(2) { 18 } else { 28 };
+            return [bezel, bezel + 2, bezel + 5, 255];
+        }
+        if y < horizon {
+            let gradient = (y * 90 / horizon.max(1)) as u8;
+            let cloud = ((x / 37 + y / 19) % 23) as u8;
+            return [
+                28 + gradient / 3 + noise as u8 % 5,
+                62 + gradient / 2 + cloud / 3,
+                112 + gradient + cloud,
+                255,
+            ];
+        }
+        let block_x = x / 32;
+        let block_y = (y - horizon) / 32;
+        let ore = (block_x.wrapping_mul(17) ^ block_y.wrapping_mul(31) ^ noise as usize)
+            .is_multiple_of(29);
+        let edge = x % 32 < 2 || (y - horizon) % 32 < 2;
+        if ore {
+            [184, 116 + (noise as u8 % 48), 32, 255]
+        } else if edge {
+            [31, 38 + (noise as u8 % 11), 25, 255]
+        } else {
+            [
+                48 + (noise as u8 % 38),
+                72 + ((noise >> 8) as u8 % 44),
+                39 + ((noise >> 16) as u8 % 29),
+                255,
+            ]
+        }
+    }
+
+    fn gaming_benchmark_scene(width: usize, height: usize) -> Vec<u8> {
+        let mut input = vec![0; width * height * 4];
+        for (y, row) in input.chunks_exact_mut(width * 4).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&gaming_benchmark_pixel(x, y, width, height));
+            }
+        }
+        input
+    }
+
+    fn pan_gaming_benchmark_scene(input: &mut [u8], width: usize, height: usize, frame: usize) {
+        const PAN: usize = 4;
+        for (y, row) in input.chunks_exact_mut(width * 4).enumerate() {
+            row.copy_within(PAN * 4.., 0);
+            for x in width - PAN..width {
+                let world_x = x + frame * PAN;
+                let offset = x * 4;
+                row[offset..offset + 4]
+                    .copy_from_slice(&gaming_benchmark_pixel(world_x, y, width, height));
+            }
+        }
+        // Moving tracers and a small animated reticle add localized sub-pixel-like
+        // detail on top of the full-camera pan.
+        let tracer_y = height / 3 + (frame * 7) % (height / 4).max(1);
+        for x in (frame * 19) % width..((frame * 19) % width + 96).min(width) {
+            for y in tracer_y..(tracer_y + 3).min(height) {
+                let offset = (y * width + x) * 4;
+                input[offset..offset + 4].copy_from_slice(&[245, 180 + (x % 45) as u8, 42, 255]);
+            }
+        }
+        let center_x = width as isize / 2 + (frame % 9) as isize - 4;
+        let center_y = height as isize / 2 + (frame % 7) as isize - 3;
+        for dy in -8isize..=8 {
+            for dx in -8isize..=8 {
+                if dx.abs().max(dy.abs()) != 8 {
+                    continue;
+                }
+                let x = center_x + dx;
+                let y = center_y + dy;
+                if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
+                    let offset = (y as usize * width + x as usize) * 4;
+                    input[offset..offset + 4].copy_from_slice(&[240, 245, 255, 255]);
+                }
+            }
+        }
+    }
+
+    fn benchmark_captured_frame(
+        width: usize,
+        height: usize,
+        raw: Vec<u8>,
+        dirty: super::DirtyRect,
+    ) -> super::CapturedFrame {
+        super::CapturedFrame {
+            frame: Frame::new(width as u32, height as u32, raw),
+            native: None,
+            content_dimensions: None,
+            format: PixelFormat::Bgra,
+            captured_at: Instant::now(),
+            backend_changed: Some(true),
+            emit_gen: 0,
+            dirty_rects: Some(std::sync::Arc::new(vec![dirty])),
+            #[cfg(target_os = "windows")]
+            gpu: None,
+            recycle: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_capture_encode_hot_path -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_capture_encode_hot_path() {
+        for (label, width, height, bitrate) in [
+            ("1080p60", 1_920_usize, 1_080_usize, 12_000),
+            ("1440p60", 2_560_usize, 1_440_usize, 20_000),
+        ] {
+            for workload in ["gaming-pan", "fast-scroll"] {
+                let latest = std::sync::Arc::new(super::LatestFrame::default());
+                let mut encoder = super::CaptureEncoder::from_injected(
+                    width as u32,
+                    height as u32,
+                    latest,
+                    bitrate,
+                    60,
+                    width as u32,
+                    height as u32,
+                    LatencyMode::Responsiveness,
+                    EncoderPreference::Software,
+                    VideoCodec::H264,
+                    false,
+                    false,
+                )
+                .unwrap();
+                let full_damage = super::DirtyRect {
+                    left: 0,
+                    top: 0,
+                    right: width as u32,
+                    bottom: height as u32,
+                };
+                let raw = if workload == "gaming-pan" {
+                    gaming_benchmark_scene(width, height)
+                } else {
+                    i420_benchmark_scene(width, height)
+                };
+                let mut captured = benchmark_captured_frame(width, height, raw, full_damage);
+                const WARMUP: usize = 8;
+                const FRAMES: usize = 60;
+                let mut capture_to_encode = Vec::with_capacity(FRAMES);
+                let mut encode = Vec::with_capacity(FRAMES);
+                let mut queue = Vec::with_capacity(FRAMES);
+                let mut output_bytes = 0usize;
+                let mut allocation_before = (0, 0);
+                for frame in 0..WARMUP + FRAMES {
+                    if workload == "gaming-pan" {
+                        pan_gaming_benchmark_scene(
+                            &mut captured.frame.raw,
+                            width,
+                            height,
+                            frame + 1,
+                        );
+                    } else {
+                        scroll_i420_benchmark_scene(
+                            &mut captured.frame.raw,
+                            width,
+                            height,
+                            0,
+                            5 * (frame + 1),
+                        );
+                    }
+                    captured.captured_at = Instant::now();
+                    if frame == WARMUP {
+                        allocation_before = crate::test_alloc::allocation_snapshot();
+                    }
+                    let (encoded, timing) = encoder
+                        .encode_captured_frame(&captured, width as u32, height as u32)
+                        .unwrap();
+                    output_bytes += encoded.bytes.len();
+                    std::hint::black_box(encoded.bytes.as_ptr());
+                    if frame >= WARMUP {
+                        capture_to_encode.push(timing.capture_to_encode.as_micros() as u64);
+                        encode.push(timing.encode.as_micros() as u64);
+                        queue.push(timing.queue.as_micros() as u64);
+                    }
+                }
+                let (after_events, after_bytes) = crate::test_alloc::allocation_snapshot();
+                let allocations = after_events - allocation_before.0;
+                let allocated_bytes = after_bytes - allocation_before.1;
+                let (c2e50, c2e95, c2e99) = sort_timing_samples(&mut capture_to_encode);
+                let (e50, e95, e99) = sort_timing_samples(&mut encode);
+                let (q50, q95, q99) = sort_timing_samples(&mut queue);
+                println!(
+                    "{label} {workload} capture->encode P50={c2e50:.3}ms P95={c2e95:.3}ms P99={c2e99:.3}ms | encode P50={e50:.3} P95={e95:.3} P99={e99:.3}ms | queue P50={q50:.3} P95={q95:.3} P99={q99:.3}ms | allocations={:.2}/frame ({:.1}KiB/frame) | output={output_bytes}B",
+                    allocations as f64 / FRAMES as f64,
+                    allocated_bytes as f64 / FRAMES as f64 / 1024.0,
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_latest_frame_locks -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_latest_frame_locks() {
+        for (label, width, height) in [
+            ("1080p", 1_920_usize, 1_080_usize),
+            ("1440p", 2_560_usize, 1_440_usize),
+        ] {
+            const FRAMES: u64 = 180;
+            let latest = std::sync::Arc::new(super::LatestFrame::default());
+            let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let consumer_latest = latest.clone();
+            let consumer_stopped = stopped.clone();
+            let consumer = std::thread::spawn(move || {
+                while !consumer_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    drop(
+                        consumer_latest
+                            .take_until_stopped(Duration::from_millis(20), &consumer_stopped),
+                    );
+                }
+            });
+            let producer_latest = latest.clone();
+            let producer = std::thread::spawn(move || {
+                let mut wall = Vec::with_capacity(FRAMES as usize);
+                for frame in 0..FRAMES {
+                    let mut recycled = producer_latest.take_recycled();
+                    let mut raw = recycled
+                        .pop()
+                        .map(|(_, raw)| raw)
+                        .unwrap_or_else(|| vec![0; width * height * 4]);
+                    // Cheap deterministic whole-frame movement; enough to keep the
+                    // emission realistic without making scene generation the measured operation.
+                    for y in (0..height).step_by(7) {
+                        for x in (0..width).step_by(11) {
+                            let offset = (y * width + x) * 4;
+                            raw[offset] = raw[offset].wrapping_add(3);
+                            raw[offset + 1] = raw[offset + 1].wrapping_add(5);
+                            raw[offset + 2] = raw[offset + 2].wrapping_add(7);
+                        }
+                    }
+                    let dirty = vec![super::DirtyRect {
+                        left: 0,
+                        top: 0,
+                        right: width as u32,
+                        bottom: height as u32,
+                    }];
+                    let started = Instant::now();
+                    assert!(producer_latest.replace_hint(
+                        Frame::new(width as u32, height as u32, raw),
+                        PixelFormat::Bgra,
+                        Some(true),
+                        frame + 1,
+                        Some(dirty),
+                    ));
+                    wall.push(started.elapsed().as_micros() as u64);
+                }
+                wall
+            });
+            let mut wall = producer.join().unwrap();
+            stopped.store(true, std::sync::atomic::Ordering::Release);
+            consumer.join().unwrap();
+            wall.sort_unstable();
+            let samples = latest
+                .replace_lock_samples
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let total_ns = latest
+                .replace_lock_ns
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let max_ns = latest
+                .replace_lock_max_ns
+                .load(std::sync::atomic::Ordering::Relaxed);
+            println!(
+                "{label} LatestFrame contended replace wall P50={:.3}ms P95={:.3}ms P99={:.3}ms | critical-section mean={:.3}ms max={:.3}ms across {} samples",
+                percentile_sorted(&wall, 0.50),
+                percentile_sorted(&wall, 0.95),
+                percentile_sorted(&wall, 0.99),
+                total_ns as f64 / samples.max(1) as f64 / 1_000_000.0,
+                max_ns as f64 / 1_000_000.0,
+                samples,
+            );
+        }
+    }
+
     #[test]
     #[ignore = "isolated 720p conversion timing; run release, single test thread"]
     fn benchmark_rgba_conversion_720p() {
@@ -6383,6 +6746,7 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         };
@@ -6414,6 +6778,7 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         };

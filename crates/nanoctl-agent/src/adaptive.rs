@@ -611,7 +611,21 @@ impl RateController {
                     {
                         2.0_f64
                     } else {
-                        Self::probe_gain(delay.rtt)
+                        let gain = Self::probe_gain(delay.rtt);
+                        // Loss reports arrive once per second even on 40-70ms
+                        // cellular links. Once the measured queue is actually
+                        // near baseline, use a floor matched to that cadence.
+                        // Lower RTTs already probe faster; higher RTTs make the
+                        // feedback too stale for an aggressive step, and any
+                        // remaining excess keeps the draining queue protected.
+                        if delay.rtt.is_some_and(|rtt| {
+                            (Duration::from_millis(40)..Duration::from_millis(70)).contains(&rtt)
+                        }) && delay.excess < Duration::from_millis(20)
+                        {
+                            gain.max(1.1)
+                        } else {
+                            gain
+                        }
                     };
                     self.rate *= gain.powf(probe_elapsed.min(2.0));
                 } else if sample.at.duration_since(last) >= Duration::from_secs(3) {
@@ -2086,11 +2100,15 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum LinkScenario {
         WifiContention,
         CellularContention,
         SustainedDrop,
+        CleanGigabitLan,
+        WifiTransientLoss,
+        CellularFluctuating,
+        Bufferbloat,
     }
 
     impl LinkScenario {
@@ -2111,15 +2129,66 @@ mod tests {
                     }
                 }
                 Self::SustainedDrop if ms >= 12_000 => 10_000.0,
+                Self::CleanGigabitLan => 1_000_000.0,
+                Self::WifiTransientLoss => 30_000.0,
+                Self::CellularFluctuating => {
+                    if ms < 10_000 {
+                        4_000.0
+                    } else if ms < 20_000 {
+                        18_000.0
+                    } else if ms < 30_000 {
+                        6_000.0
+                    } else {
+                        25_000.0
+                    }
+                }
+                Self::Bufferbloat => 2_000.0,
                 _ => 40_000.0,
             }
         }
 
         fn base_rtt_ms(self) -> u64 {
             match self {
-                Self::CellularContention => 60,
+                Self::CleanGigabitLan => 1,
+                Self::CellularContention | Self::CellularFluctuating => 60,
+                Self::Bufferbloat => 80,
                 _ => 25,
             }
+        }
+
+        fn ceiling_kbps(self) -> u32 {
+            match self {
+                Self::CleanGigabitLan => 50_000,
+                Self::WifiTransientLoss | Self::CellularFluctuating => 30_000,
+                Self::Bufferbloat => 8_000,
+                _ => 20_000,
+            }
+        }
+
+        fn initial_rate_kbps(self) -> Option<u32> {
+            match self {
+                Self::CleanGigabitLan => None,
+                Self::WifiTransientLoss => Some(24_000),
+                Self::CellularFluctuating => Some(4_000),
+                Self::Bufferbloat => Some(2_000),
+                _ => Some(20_000),
+            }
+        }
+
+        fn initial_queue_kbits(self) -> f64 {
+            match self {
+                // A one-second standing cross-traffic queue on the 2Mbps link.
+                Self::Bufferbloat => 2_000.0,
+                _ => 0.0,
+            }
+        }
+
+        fn forced_frame_loss(self, ms: u64, frame: u64) -> bool {
+            // Exactly every twentieth frame for two seconds: a deterministic
+            // 5% Wi-Fi burst, not loss inferred from queue overflow.
+            self == Self::WifiTransientLoss
+                && (12_000..14_000).contains(&ms)
+                && frame.is_multiple_of(20)
         }
     }
 
@@ -2147,6 +2216,7 @@ mod tests {
         min_fps: u16,
         queue_p95_ms: f64,
         total_lost: u64,
+        timeline: Vec<(u64, u32, u16, f64)>,
     }
 
     #[test]
@@ -2174,6 +2244,7 @@ mod tests {
             min_fps,
             queue_p95_ms,
             total_lost,
+            timeline: _,
         } in results
         {
             assert!(total_lost > 0, "scenario must exercise tail drop");
@@ -2181,6 +2252,7 @@ mod tests {
                 LinkScenario::WifiContention => 8_000.0,
                 LinkScenario::CellularContention => 9_200.0,
                 LinkScenario::SustainedDrop => 10_000.0,
+                _ => unreachable!("legacy benchmark only runs legacy scenarios"),
             };
             assert!(
                 f64::from(trough) >= event_capacity / 3.0,
@@ -2215,6 +2287,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn benchmark_closed_loop_required_network_scenarios() {
+        for scenario in [
+            LinkScenario::CleanGigabitLan,
+            LinkScenario::WifiTransientLoss,
+            LinkScenario::CellularFluctuating,
+            LinkScenario::Bufferbloat,
+        ] {
+            let metrics = closed_loop_video(scenario, Workload::Gaming);
+            let steady = metrics
+                .timeline
+                .iter()
+                .filter(|(ms, _, _, _)| *ms >= 50_000)
+                .map(|(_, bitrate, _, _)| *bitrate)
+                .collect::<Vec<_>>();
+            let every5s = metrics
+                .timeline
+                .iter()
+                .filter(|(ms, _, _, _)| ms % 5_000 == 0)
+                .map(|(ms, bitrate, fps, queue)| {
+                    format!("{ms}ms={bitrate}kbps/{fps}fps/q{queue:.0}ms")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "{scenario:?}: trough={} at30s={} steady={}..{} recovered_at={:?} min_fps={} queue_p95={:.1}ms peak_rtt={}ms lost={} | {every5s}",
+                metrics.trough,
+                metrics.recovered,
+                steady.iter().min().copied().unwrap_or(0),
+                steady.iter().max().copied().unwrap_or(0),
+                metrics.recovery_ms,
+                metrics.min_fps,
+                metrics.queue_p95_ms,
+                match scenario {
+                    LinkScenario::CleanGigabitLan => 1,
+                    LinkScenario::WifiTransientLoss => 25,
+                    LinkScenario::CellularFluctuating => 60,
+                    LinkScenario::Bufferbloat => 80,
+                    _ => 0,
+                } + 340,
+                metrics.total_lost,
+            );
+            match scenario {
+                LinkScenario::CleanGigabitLan => {
+                    assert_eq!(metrics.min_fps, 60);
+                    assert!(
+                        metrics.recovery_ms.is_some_and(|ms| ms <= 15_000),
+                        "clean gigabit ramp: {:?}",
+                        metrics.recovery_ms
+                    );
+                }
+                LinkScenario::WifiTransientLoss => {
+                    assert!(
+                        metrics.trough >= 10_000,
+                        "5% burst caused excessive cut: {}",
+                        metrics.trough
+                    );
+                    assert!(
+                        metrics.recovery_ms.is_some_and(|ms| ms <= 30_000),
+                        "Wi-Fi recovery too slow: {:?}",
+                        metrics.recovery_ms
+                    );
+                }
+                LinkScenario::CellularFluctuating => {
+                    assert_eq!(metrics.min_fps, 60);
+                    assert!(
+                        metrics
+                            .timeline
+                            .iter()
+                            .any(|(ms, bitrate, _, _)| *ms >= 40_000 && *bitrate >= 18_000),
+                        "did not exploit final 25Mbps stage"
+                    );
+                }
+                LinkScenario::Bufferbloat => {
+                    let final_queue = metrics
+                        .timeline
+                        .iter()
+                        .rev()
+                        .find(|(ms, _, _, _)| *ms >= 50_000)
+                        .map(|(_, _, _, queue)| *queue)
+                        .unwrap_or(f64::INFINITY);
+                    assert!(
+                        final_queue < 150.0,
+                        "standing queue remains: {final_queue}ms"
+                    );
+                    assert!(metrics.min_fps >= 30, "fps collapsed: {}", metrics.min_fps);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     fn closed_loop_video(scenario: LinkScenario, workload: Workload) -> LinkMetrics {
         // 1ms FIFO service, a fixed 400KB tail-drop buffer, and 60fps video
         // bursts packetized at 1200 bytes. Model the UDP pacer's 1.5x target
@@ -2228,14 +2392,23 @@ mod tests {
         // propagation; reports then cross the reverse path. The controller
         // sees no instantaneous queue/capacity data, only delayed feedback.
         let start = Instant::now();
-        let mut controller = RateController::new(20_000, 60);
-        controller.rate = 20_000.0;
+        let ceiling = scenario.ceiling_kbps();
+        let mut controller = RateController::new(ceiling, 60);
+        if let Some(rate) = scenario.initial_rate_kbps() {
+            controller.rate = f64::from(rate.min(ceiling));
+        }
         controller.reported = controller.decision();
         let mut applied = controller.decision();
         let mut sender = VecDeque::<QueuedBurst>::new();
         let mut tokens = 38.4_f64;
         let mut queue = VecDeque::<QueuedBurst>::new();
-        let mut queue_kbits = 0.0_f64;
+        let mut queue_kbits = scenario.initial_queue_kbits();
+        if queue_kbits > 0.0 {
+            queue.push_back(QueuedBurst {
+                kbits: queue_kbits,
+                outcome: QueueOutcome::Data,
+            });
+        }
         let mut frames = VecDeque::new();
         let mut pongs = VecDeque::new();
         let mut reports = VecDeque::new();
@@ -2247,12 +2420,13 @@ mod tests {
         let mut sent_kbits = 0.0;
         let mut send_window = VecDeque::new();
         let mut latest_rtt = None;
-        let mut trough = 20_000;
+        let mut trough = ceiling;
         let mut recovered = 0;
         let mut recovery_ms = None;
         let mut min_fps = 60;
         let mut steady_rates = Vec::new();
         let mut steady_queues = Vec::new();
+        let mut timeline = Vec::new();
         let mut peak_rtt_ms = 0;
         let base_rtt = scenario.base_rtt_ms();
         for ms in 0..60_000 {
@@ -2264,7 +2438,9 @@ mod tests {
                 next_frame_ms += 1_000.0 / f64::from(applied.fps);
                 sender.push_back(QueuedBurst {
                     kbits,
-                    outcome: QueueOutcome::Frame { lost: false },
+                    outcome: QueueOutcome::Frame {
+                        lost: scenario.forced_frame_loss(ms, frame_index),
+                    },
                 });
             }
             let pacing_kbits_per_ms = f64::from(applied.bitrate_kbps) * 1.5 / 1_000.0;
@@ -2369,7 +2545,7 @@ mod tests {
                 trough = trough.min(applied.bitrate_kbps);
                 min_fps = min_fps.min(applied.fps);
             }
-            if ms >= 14_000 && applied.bitrate_kbps == 20_000 {
+            if ms >= 14_000 && applied.bitrate_kbps == ceiling {
                 recovery_ms.get_or_insert(ms);
             }
             if ms == 29_999 {
@@ -2380,6 +2556,14 @@ mod tests {
                 if ms % 100 == 0 {
                     steady_rates.push(applied.bitrate_kbps);
                 }
+            }
+            if ms % 100 == 0 {
+                timeline.push((
+                    ms,
+                    applied.bitrate_kbps,
+                    applied.fps,
+                    queue_kbits / scenario.capacity_kbps(ms) * 1_000.0,
+                ));
             }
         }
         let low = *steady_rates.iter().min().unwrap();
@@ -2410,6 +2594,7 @@ mod tests {
             min_fps,
             queue_p95_ms,
             total_lost,
+            timeline,
         }
     }
 }

@@ -2,41 +2,8 @@
 //! paths. These run as tests so CI exercises them, but meaningful numbers come
 //! from `cargo test --release ... -- --nocapture --test-threads=1`.
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use crate::test_alloc::{allocation_snapshot, thread_allocation_snapshot};
 use std::hint::black_box;
-
-static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
-static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    static THREAD_ALLOC_EVENTS: Cell<u64> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = THREAD_ALLOC_EVENTS.try_with(|events| events.set(events.get() + 1));
-        ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-fn allocation_snapshot() -> (u64, u64) {
-    (
-        ALLOC_EVENTS.load(Ordering::Relaxed),
-        ALLOC_BYTES.load(Ordering::Relaxed),
-    )
-}
 
 #[test]
 fn gamepad_feedback_encoding_has_no_steady_state_allocations() {
@@ -65,7 +32,7 @@ fn gamepad_feedback_encoding_has_no_steady_state_allocations() {
             let expected = encode_feedback(&feedback).unwrap();
             // Prime the packet buffer and pool capacity before measuring.
             drop(encode_feedback_pooled_packet(&pool, session_id, 0, &feedback).unwrap());
-            let before = THREAD_ALLOC_EVENTS.with(Cell::get);
+            let before = thread_allocation_snapshot();
             for seq in 1..=512_u32 {
                 let packet =
                     encode_feedback_pooled_packet(&pool, session_id, seq, &feedback).unwrap();
@@ -75,7 +42,7 @@ fn gamepad_feedback_encoding_has_no_steady_state_allocations() {
                 assert_eq!(&payload[..4], seq.to_le_bytes());
                 assert_eq!(&payload[4..], expected);
             }
-            let allocations = THREAD_ALLOC_EVENTS.with(Cell::get) - before;
+            let allocations = thread_allocation_snapshot() - before;
             assert_eq!(
                 allocations, 0,
                 "feedback encoding must reuse the packet buffer"
