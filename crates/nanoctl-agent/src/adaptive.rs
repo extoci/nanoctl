@@ -2215,6 +2215,7 @@ mod tests {
         recovery_ms: Option<u64>,
         min_fps: u16,
         queue_p95_ms: f64,
+        peak_rtt_ms: u64,
         total_lost: u64,
         timeline: Vec<(u64, u32, u16, f64)>,
     }
@@ -2243,6 +2244,7 @@ mod tests {
             recovery_ms,
             min_fps,
             queue_p95_ms,
+            peak_rtt_ms: _,
             total_lost,
             timeline: _,
         } in results
@@ -2320,13 +2322,7 @@ mod tests {
                 metrics.recovery_ms,
                 metrics.min_fps,
                 metrics.queue_p95_ms,
-                match scenario {
-                    LinkScenario::CleanGigabitLan => 1,
-                    LinkScenario::WifiTransientLoss => 25,
-                    LinkScenario::CellularFluctuating => 60,
-                    LinkScenario::Bufferbloat => 80,
-                    _ => 0,
-                } + 340,
+                metrics.peak_rtt_ms,
                 metrics.total_lost,
             );
             match scenario {
@@ -2361,16 +2357,22 @@ mod tests {
                     );
                 }
                 LinkScenario::Bufferbloat => {
-                    let final_queue = metrics
-                        .timeline
-                        .iter()
-                        .rev()
-                        .find(|(ms, _, _, _)| *ms >= 50_000)
-                        .map(|(_, _, _, queue)| *queue)
-                        .unwrap_or(f64::INFINITY);
                     assert!(
-                        final_queue < 150.0,
-                        "standing queue remains: {final_queue}ms"
+                        metrics.queue_p95_ms < 150.0,
+                        "standing queue remains: {}ms",
+                        metrics.queue_p95_ms
+                    );
+                    assert!(
+                        metrics.low >= 1_000 && metrics.high <= 2_500,
+                        "sustained bottleneck: {}..{}",
+                        metrics.low,
+                        metrics.high
+                    );
+                    assert!(
+                        metrics.mean_high / metrics.mean_low <= 1.35,
+                        "large 5s mean oscillation: {}..{}",
+                        metrics.mean_low,
+                        metrics.mean_high
                     );
                     assert!(metrics.min_fps >= 30, "fps collapsed: {}", metrics.min_fps);
                 }
@@ -2593,6 +2595,7 @@ mod tests {
             recovery_ms,
             min_fps,
             queue_p95_ms,
+            peak_rtt_ms,
             total_lost,
             timeline,
         }
