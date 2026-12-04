@@ -1,0 +1,455 @@
+//! Windows loopback input-latency benchmark using realistic gaming-shaped input
+//! and video traffic. This is intentionally an ignored test: it moves the real
+//! cursor and injects real keys/buttons on the host running it.
+//!
+//! Run with:
+//! `cargo test --release --features media input_benchmark -- --ignored --nocapture --test-threads=1`
+
+use super::*;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+const VK_LBUTTON: i32 = 0x01;
+const VK_W: i32 = 0x57;
+const VK_A: i32 = 0x41;
+const VK_S: i32 = 0x53;
+const VK_D: i32 = 0x44;
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Summary {
+    count: usize,
+    mean_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+}
+
+impl Summary {
+    fn from_durations(samples: Vec<Duration>) -> Self {
+        let mut samples_ms: Vec<f64> = samples
+            .iter()
+            .map(|sample| sample.as_secs_f64() * 1_000.0)
+            .collect();
+        samples_ms.sort_by(f64::total_cmp);
+        let pick = |p: f64| {
+            if samples_ms.is_empty() {
+                0.0
+            } else {
+                samples_ms[((samples_ms.len() - 1) as f64 * p).ceil() as usize]
+            }
+        };
+        let mean_ms = if samples_ms.is_empty() {
+            0.0
+        } else {
+            samples_ms.iter().sum::<f64>() / samples_ms.len() as f64
+        };
+        Self {
+            count: samples_ms.len(),
+            mean_ms,
+            p50_ms: pick(0.50),
+            p95_ms: pick(0.95),
+            p99_ms: pick(0.99),
+            max_ms: samples_ms.last().copied().unwrap_or(0.0),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ScenarioReport {
+    pointer_udp_ms: Vec<f64>,
+    key_down_host_queue_ms: Vec<f64>,
+    key_up_host_queue_ms: Vec<f64>,
+    mouse_down_host_queue_ms: Vec<f64>,
+    mouse_up_host_queue_ms: Vec<f64>,
+}
+
+#[derive(Serialize)]
+struct BenchmarkReport {
+    schema_version: u32,
+    workload: &'static str,
+    video: &'static str,
+    summaries: std::collections::BTreeMap<String, Summary>,
+    scenarios: std::collections::BTreeMap<String, ScenarioReport>,
+}
+
+fn encode_absolute_move(x: f64, y: f64) -> Vec<u8> {
+    let x = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let y = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    vec![1, x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8]
+}
+
+fn encode_key_ex(code: &str, key: &str, down: bool) -> Vec<u8> {
+    let code = code.as_bytes();
+    let key = key.as_bytes();
+    assert!(code.len() <= 255 && key.len() <= 255);
+    let mut out = vec![13, u8::from(!down), code.len() as u8, key.len() as u8];
+    out.extend_from_slice(code);
+    out.extend_from_slice(key);
+    out
+}
+
+fn encode_mouse_button(down: bool, x: f64, y: f64) -> Vec<u8> {
+    let xu = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let yu = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    vec![
+        3,
+        if down { 0 } else { 0x80 },
+        xu as u8,
+        (xu >> 8) as u8,
+        yu as u8,
+        (yu >> 8) as u8,
+    ]
+}
+
+fn cursor_pos() -> Point {
+    let mut point = Point::default();
+    unsafe { GetCursorPos(&mut point) };
+    point
+}
+
+fn key_down(vk: i32) -> bool {
+    (unsafe { GetAsyncKeyState(vk) } & -32768) != 0
+}
+
+fn primary_size() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+fn expected_pointer(x: f64, y: f64) -> Point {
+    let (width, height) = primary_size();
+    Point {
+        x: (x * f64::from(width - 1)).round() as i32,
+        y: (y * f64::from(height - 1)).round() as i32,
+    }
+}
+
+async fn wait_since(
+    started: Instant,
+    timeout: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> Option<Duration> {
+    loop {
+        if ready() {
+            return Some(started.elapsed());
+        }
+        if started.elapsed() >= timeout {
+            return None;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn make_video_fragment(seq: u32, key: bool, part: u16, parts: u16, payload: usize) -> Bytes {
+    let mut message = Vec::with_capacity(payload + 9);
+    message.extend_from_slice(&seq.to_le_bytes());
+    message.push(2 | u8::from(key));
+    message.extend_from_slice(&part.to_le_bytes());
+    message.extend_from_slice(&parts.to_le_bytes());
+    for index in 0..payload {
+        message.push(
+            (index.wrapping_mul(31) ^ usize::from(part).wrapping_mul(17) ^ seq as usize) as u8,
+        );
+    }
+    Bytes::from(message)
+}
+
+fn gaming_frame(seq: u32) -> (bool, Vec<Bytes>, usize) {
+    let key = seq % 120 == 0;
+    let payload = if key {
+        120_000 + (seq as usize * 13_007) % 130_000
+    } else {
+        20_000 + (seq as usize * 7_919) % 20_000
+    };
+    let parts = payload.div_ceil(UDP_VIDEO_CHUNK) as u16;
+    let mut remaining = payload;
+    let mut messages = Vec::with_capacity(usize::from(parts));
+    for part in 0..parts {
+        let chunk = remaining.min(UDP_VIDEO_CHUNK);
+        remaining -= chunk;
+        messages.push(make_video_fragment(seq, key, part, parts, chunk));
+    }
+    (key, messages, payload)
+}
+
+fn spawn_gaming_video_load(
+    sink: Arc<UdpVideoSink>,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut seq = 0_u32;
+        while !stop.load(AtomicOrdering::Acquire) {
+            let frame_started = Instant::now();
+            let (key, messages, payload) = gaming_frame(seq);
+            seq = seq.wrapping_add(1);
+            sink.start_video_frame(payload, 25_000, key);
+            for message in &messages {
+                if sink.send_video(message, key).await.is_err() {
+                    return;
+                }
+            }
+            sink.finish_video_frame();
+            // The pacer already smooths datagrams to a realistic bitrate; this
+            // cap preserves the 60 fps frame cadence of a game instead of
+            // collapsing all frames into one continuous burst.
+            let frame_interval = Duration::from_micros(16_666);
+            if frame_started.elapsed() < frame_interval {
+                tokio::time::sleep(frame_interval - frame_started.elapsed()).await;
+            }
+        }
+    })
+}
+
+fn spawn_udp_drain(
+    client: Arc<tokio::net::UdpSocket>,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0_u8; 2048];
+        while !stop.load(AtomicOrdering::Acquire) {
+            let _ = client.recv_from(&mut buf).await;
+        }
+    })
+}
+
+async fn measure_pointer_udp(
+    client: &tokio::net::UdpSocket,
+    host: SocketAddr,
+    token: u64,
+    samples: usize,
+) -> Vec<Duration> {
+    let positions = [(0.22, 0.28), (0.78, 0.72), (0.76, 0.25), (0.24, 0.75)];
+    let mut latencies = Vec::new();
+    for index in 0..samples {
+        let (x, y) = positions[index % positions.len()];
+        let target = expected_pointer(x, y);
+        let payload = encode_absolute_move(x, y);
+        let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+        let started = Instant::now();
+        client.send_to(&packet, host).await.unwrap();
+        if let Some(latency) = wait_since(started, Duration::from_millis(100), || {
+            let point = cursor_pos();
+            (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
+        })
+        .await
+        {
+            latencies.push(latency);
+        }
+    }
+    latencies
+}
+
+async fn measure_key(
+    session: &UdpHostSession,
+    code: &str,
+    key: &str,
+    vk: i32,
+) -> Option<(Duration, Duration)> {
+    let down = encode_key_ex(code, key, true);
+    let started = Instant::now();
+    session.handle_reliable_control(&down).await;
+    let down_latency = wait_since(started, Duration::from_millis(100), || key_down(vk)).await?;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let up = encode_key_ex(code, key, false);
+    let started = Instant::now();
+    session.handle_reliable_control(&up).await;
+    let up_latency = wait_since(started, Duration::from_millis(100), || !key_down(vk)).await?;
+    Some((down_latency, up_latency))
+}
+
+async fn measure_click(session: &UdpHostSession) -> Option<(Duration, Duration)> {
+    let down = encode_mouse_button(true, 0.5, 0.5);
+    let started = Instant::now();
+    session.handle_reliable_control(&down).await;
+    let down_latency =
+        wait_since(started, Duration::from_millis(100), || key_down(VK_LBUTTON)).await?;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let up = encode_mouse_button(false, 0.5, 0.5);
+    let started = Instant::now();
+    session.handle_reliable_control(&up).await;
+    let up_latency = wait_since(started, Duration::from_millis(100), || {
+        !key_down(VK_LBUTTON)
+    })
+    .await?;
+    Some((down_latency, up_latency))
+}
+
+async fn run_scenario(
+    label: &str,
+    video_load: bool,
+    scenarios: &mut std::collections::BTreeMap<String, ScenarioReport>,
+) {
+    let session = UdpHostSession::start(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        &["h264".into()],
+        false,
+        true,
+        false,
+        None,
+        tokio::sync::mpsc::channel(8).0,
+    )
+    .await
+    .unwrap();
+    let client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+    client
+        .send_to(
+            &encode_packet(PacketKind::Hello, 0, session_token(&session), &[]),
+            host,
+        )
+        .await
+        .unwrap();
+    let mut buf = [0_u8; 256];
+    tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+        .await
+        .expect("hello ack")
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let drain = spawn_udp_drain(client.clone(), stop.clone());
+    let video =
+        video_load.then(|| spawn_gaming_video_load(session.test_sink.clone(), stop.clone()));
+
+    // Background mouse motion is part of the gaming workload: discrete WASD and
+    // click events must not queue behind a 120 Hz aim stream.
+    let motion_client = client.clone();
+    let motion_stop = stop.clone();
+    let token = session_token(&session);
+    let motion = tokio::spawn(async move {
+        let mut index = 0_u32;
+        while !motion_stop.load(AtomicOrdering::Acquire) {
+            let phase = f64::from(index) * 0.06;
+            let x = 0.5 + 0.22 * phase.cos();
+            let y = 0.5 + 0.22 * phase.sin();
+            let payload = encode_absolute_move(x, y);
+            let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+            let _ = motion_client.send_to(&packet, host).await;
+            index = index.wrapping_add(1);
+            tokio::time::sleep(Duration::from_micros(8_333)).await;
+        }
+    });
+
+    // Warm up workers and the input controller before measuring.
+    for _ in 0..8 {
+        let _ = measure_click(&session).await;
+    }
+    let pointer = measure_pointer_udp(&client, host, token, 96).await;
+    let keys = [
+        (VK_W, "KeyW", "w"),
+        (VK_A, "KeyA", "a"),
+        (VK_S, "KeyS", "s"),
+        (VK_D, "KeyD", "d"),
+    ];
+    let mut key_downs = Vec::new();
+    let mut key_ups = Vec::new();
+    for index in 0..48 {
+        let (vk, code, key) = keys[index % keys.len()];
+        if let Some((down, up)) = measure_key(&session, code, key, vk).await {
+            key_downs.push(down);
+            key_ups.push(up);
+        }
+    }
+    let mut mouse_downs = Vec::new();
+    let mut mouse_ups = Vec::new();
+    for _ in 0..32 {
+        if let Some((down, up)) = measure_click(&session).await {
+            mouse_downs.push(down);
+            mouse_ups.push(up);
+        }
+    }
+
+    stop.store(true, AtomicOrdering::Release);
+    motion.abort();
+    drain.abort();
+    if let Some(video) = video {
+        video.abort();
+    }
+    session.close().await;
+
+    scenarios.insert(
+        label.to_owned(),
+        ScenarioReport {
+            pointer_udp_ms: pointer.iter().map(|d| d.as_secs_f64() * 1_000.0).collect(),
+            key_down_host_queue_ms: key_downs
+                .iter()
+                .map(|d| d.as_secs_f64() * 1_000.0)
+                .collect(),
+            key_up_host_queue_ms: key_ups.iter().map(|d| d.as_secs_f64() * 1_000.0).collect(),
+            mouse_down_host_queue_ms: mouse_downs
+                .iter()
+                .map(|d| d.as_secs_f64() * 1_000.0)
+                .collect(),
+            mouse_up_host_queue_ms: mouse_ups
+                .iter()
+                .map(|d| d.as_secs_f64() * 1_000.0)
+                .collect(),
+        },
+    );
+}
+
+fn session_token(session: &UdpHostSession) -> u64 {
+    u64::from_str_radix(&session.token_hex(), 16).unwrap()
+}
+
+fn summary_vec(samples: &[f64]) -> Summary {
+    Summary::from_durations(
+        samples
+            .iter()
+            .map(|ms| Duration::from_secs_f64(ms / 1_000.0))
+            .collect(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark moves the real cursor and injects real input"]
+async fn windows_gaming_input_latency_benchmark() {
+    let mut scenarios = std::collections::BTreeMap::new();
+    run_scenario("idle", false, &mut scenarios).await;
+    run_scenario(
+        "gaming_video_1080p60_25mbps_motion120hz",
+        true,
+        &mut scenarios,
+    )
+    .await;
+    let mut summaries = std::collections::BTreeMap::new();
+    for (scenario, report) in &scenarios {
+        for (name, samples) in [
+            ("pointer_udp", &report.pointer_udp_ms),
+            ("key_down_host_queue", &report.key_down_host_queue_ms),
+            ("key_up_host_queue", &report.key_up_host_queue_ms),
+            ("mouse_down_host_queue", &report.mouse_down_host_queue_ms),
+            ("mouse_up_host_queue", &report.mouse_up_host_queue_ms),
+        ] {
+            summaries.insert(format!("{scenario}.{name}"), summary_vec(samples));
+        }
+    }
+    let report = BenchmarkReport {
+        schema_version: 1,
+        workload: "WASD taps, left clicks, absolute mouse motion; continuous 120 Hz circular aim",
+        video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
+        summaries,
+        scenarios,
+    };
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    println!("input-latency-benchmark {json}");
+    if let Some(path) = std::env::var_os("NANOCTL_INPUT_BENCH_OUT") {
+        std::fs::write(&path, &json).unwrap();
+    }
+}
