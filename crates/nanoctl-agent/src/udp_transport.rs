@@ -1732,15 +1732,13 @@ impl UdpHostSession {
         let revoked = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "media")]
         let input_queue = input.as_ref().map(|input| {
-            let (queue, workers) = crate::session_input::SessionInput::start(
+            crate::session_input::SessionInput::start(
                 input.clone(),
                 display_selection.clone(),
                 display_selection_feedback.subscribe(),
                 shutdown_rx.clone(),
                 revoked.clone(),
-            );
-            tasks.extend(workers);
-            queue
+            )
         });
         #[cfg(feature = "media")]
         let clipboard = allow_clipboard.then(crate::clipboard::backend).flatten();
