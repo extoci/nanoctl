@@ -12,10 +12,15 @@ use core_video::pixel_buffer::{
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
+use smallvec::SmallVec;
+#[cfg(test)]
+use std::time::Instant;
 use std::{
+    collections::HashMap,
     ffi::c_void,
     ptr,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -26,6 +31,8 @@ type CFAllocatorRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFTypeRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFMutableDictionaryRef = *mut c_void;
 type CMFormatDescriptionRef = *mut c_void;
 type CMBlockBufferRef = *mut c_void;
 type CMSampleBufferRef = *mut c_void;
@@ -55,6 +62,72 @@ type DecodeCallback =
 struct OutputCallbackRecord {
     callback: Option<DecodeCallback>,
     refcon: *mut c_void,
+}
+
+type AllocateBlockCallback = extern "C" fn(*mut c_void, usize) -> *mut c_void;
+type FreeBlockCallback = extern "C" fn(*mut c_void, *mut c_void, usize);
+
+#[repr(C, packed(4))]
+struct CMBlockBufferCustomBlockSource {
+    version: u32,
+    allocate_block: Option<AllocateBlockCallback>,
+    free_block: Option<FreeBlockCallback>,
+    refcon: *mut c_void,
+}
+
+#[derive(Default)]
+struct CompressedBlockPoolState {
+    available: Vec<Vec<u8>>,
+    in_use: HashMap<usize, usize>,
+}
+
+#[derive(Default)]
+struct CompressedBlockPool {
+    state: Mutex<CompressedBlockPoolState>,
+}
+
+extern "C" fn allocate_compressed_block(refcon: *mut c_void, size: usize) -> *mut c_void {
+    if refcon.is_null() || size == 0 {
+        return ptr::null_mut();
+    }
+    let pool = unsafe { &*(refcon as *const CompressedBlockPool) };
+    let mut state = match pool.state.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let reuse = state
+        .available
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block.capacity() >= size)
+        .min_by_key(|(_, block)| block.capacity() - size)
+        .map(|(index, _)| index);
+    let mut block = reuse.map_or_else(
+        || Vec::with_capacity(size),
+        |index| state.available.swap_remove(index),
+    );
+    let capacity = block.capacity();
+    let ptr = block.as_mut_ptr();
+    std::mem::forget(block);
+    state.in_use.insert(ptr as usize, capacity);
+    ptr.cast()
+}
+
+extern "C" fn free_compressed_block(refcon: *mut c_void, doomed: *mut c_void, _size: usize) {
+    if refcon.is_null() || doomed.is_null() {
+        return;
+    }
+    let pool = unsafe { Arc::from_raw(refcon as *const CompressedBlockPool) };
+    let mut state = match pool.state.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
+        let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
+        if capacity <= 2 * 1024 * 1024 && state.available.len() < 12 {
+            state.available.push(block);
+        }
+    }
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -87,12 +160,18 @@ unsafe extern "C" {
         flags: u32,
         block_buffer_out: *mut CMBlockBufferRef,
     ) -> OSStatus;
-    fn CMBlockBufferReplaceDataBytes(
-        source_bytes: *const c_void,
+    fn CMBlockBufferGetDataPointer(
         destination_buffer: CMBlockBufferRef,
         offset_into_destination: usize,
-        data_length: usize,
+        length_at_offset_out: *mut usize,
+        total_length_out: *mut usize,
+        data_pointer_out: *mut *mut u8,
     ) -> OSStatus;
+    fn CMSampleBufferGetSampleAttachmentsArray(
+        sample_buffer: CMSampleBufferRef,
+        create_if_necessary: u8,
+    ) -> CFArrayRef;
+    static kCMSampleAttachmentKey_DisplayImmediately: CFStringRef;
     fn CMSampleBufferCreate(
         allocator: CFAllocatorRef,
         data_buffer: CMBlockBufferRef,
@@ -141,6 +220,9 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFArrayGetCount(array: CFArrayRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
+    fn CFDictionarySetValue(dict: CFMutableDictionaryRef, key: CFTypeRef, value: CFTypeRef);
 }
 
 const H264: u32 = u32::from_be_bytes(*b"avc1");
@@ -185,6 +267,29 @@ unsafe impl Send for SendFrame {}
 struct CallbackState {
     sender: mpsc::Sender<Result<SendFrame, String>>,
     generation: AtomicU64,
+    output_order: Mutex<OutputOrder>,
+}
+
+#[derive(Default)]
+struct OutputOrder {
+    generation: u64,
+    last_seq: Option<u32>,
+}
+
+impl OutputOrder {
+    fn accept(&mut self, generation: u64, seq: u32) -> bool {
+        if self.generation != generation {
+            self.generation = generation;
+            self.last_seq = None;
+        }
+        if let Some(last) = self.last_seq
+            && seq.wrapping_sub(last) as i32 <= 0
+        {
+            return false;
+        }
+        self.last_seq = Some(seq);
+        true
+    }
 }
 extern "C" fn decoded(
     refcon: *mut c_void,
@@ -199,8 +304,11 @@ extern "C" fn decoded(
         return;
     }
     let state = unsafe { &*(refcon as *const CallbackState) };
+    let packed_source = source as u64;
+    let generation = packed_source >> 32;
+    let seq = packed_source as u32;
     // Ignore stale callbacks from an invalidated or superseded session generation.
-    if (source as u64) != state.generation.load(Ordering::Acquire) {
+    if generation != (state.generation.load(Ordering::Acquire) & 0xffff_ffff) {
         return;
     }
     if status != 0 {
@@ -210,6 +318,13 @@ extern "C" fn decoded(
         return;
     }
     if image.is_null() {
+        return;
+    }
+    let mut output_order = match state.output_order.lock() {
+        Ok(order) => order,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !output_order.accept(generation, seq) {
         return;
     }
     unsafe {
@@ -285,11 +400,13 @@ pub struct Decoder {
     format: CMFormatDescriptionRef,
     parameters: ParameterSets,
     awaiting_keyframe: bool,
-    avcc_scratch: Vec<u8>,
+    block_pool: Arc<CompressedBlockPool>,
     state: Box<CallbackState>,
     callback_record: Box<OutputCallbackRecord>,
     pub decoded: usize,
     pub dropped: usize,
+    #[cfg(test)]
+    pub(crate) last_decode_stage_ns: [u64; 5],
 }
 unsafe impl Send for Decoder {}
 
@@ -298,6 +415,7 @@ impl Decoder {
         let state = Box::new(CallbackState {
             sender,
             generation: AtomicU64::new(1),
+            output_order: Mutex::new(OutputOrder::default()),
         });
         let refcon = &*state as *const CallbackState as *mut c_void;
         Self {
@@ -306,7 +424,7 @@ impl Decoder {
             format: ptr::null_mut(),
             parameters: ParameterSets::default(),
             awaiting_keyframe: true,
-            avcc_scratch: Vec::with_capacity(64 * 1024),
+            block_pool: Arc::new(CompressedBlockPool::default()),
             state,
             callback_record: Box::new(OutputCallbackRecord {
                 callback: Some(decoded),
@@ -314,19 +432,29 @@ impl Decoder {
             }),
             decoded: 0,
             dropped: 0,
+            #[cfg(test)]
+            last_decode_stage_ns: [0; 5],
         }
     }
 
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
-        let params_changed =
-            avcc_into(au, self.codec, &mut self.parameters, &mut self.avcc_scratch);
+        #[cfg(test)]
+        let decode_started = Instant::now();
+        let scan = scan_avcc(au, self.codec, &mut self.parameters);
+        #[cfg(test)]
+        {
+            self.last_decode_stage_ns = [0; 5];
+            self.last_decode_stage_ns[0] = decode_started.elapsed().as_nanos() as u64;
+        }
+        let avcc_len = scan.len;
+        let params_changed = scan.changed;
         if params_changed {
             // Parameter sets changed (e.g. resolution or display switch): rebuild session cleanly
             // and require a keyframe before submitting inter-predicted frames.
             self.invalidate();
             self.awaiting_keyframe = true;
         }
-        if self.avcc_scratch.is_empty() {
+        if avcc_len == 0 {
             self.dropped += 1;
             bail!("empty or unsupported compressed frame")
         }
@@ -348,7 +476,15 @@ impl Decoder {
             self.dropped += 1;
             return Ok(());
         }
-        let avcc_len = self.avcc_scratch.len();
+        #[cfg(test)]
+        let block_started = Instant::now();
+        let pool_refcon = Arc::into_raw(self.block_pool.clone()) as *mut c_void;
+        let block_source = CMBlockBufferCustomBlockSource {
+            version: 0,
+            allocate_block: Some(allocate_compressed_block),
+            free_block: Some(free_compressed_block),
+            refcon: pool_refcon,
+        };
         let mut block: CMBlockBufferRef = ptr::null_mut();
         let status = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
@@ -356,23 +492,35 @@ impl Decoder {
                 ptr::null_mut(),
                 avcc_len,
                 ptr::null(),
-                ptr::null(),
+                (&block_source as *const CMBlockBufferCustomBlockSource).cast(),
                 0,
                 avcc_len,
-                0,
+                1,
                 &mut block,
             )
         };
         if status != 0 || block.is_null() {
+            // CoreMedia does not specify whether a partially-created block consumed
+            // the custom source. Leak the one Arc reference on this rare failure
+            // rather than risk a use-after-free in the block free callback.
             bail!("CMBlockBuffer creation failed ({status})")
         }
-        let status = unsafe {
-            CMBlockBufferReplaceDataBytes(self.avcc_scratch.as_ptr().cast(), block, 0, avcc_len)
-        };
-        if status != 0 {
+        #[cfg(test)]
+        {
+            self.last_decode_stage_ns[1] = block_started.elapsed().as_nanos() as u64;
+        }
+        #[cfg(test)]
+        let copy_started = Instant::now();
+        if let Err(status) = copy_avcc_to_block(au, self.codec, &scan, block) {
             unsafe { CFRelease(block.cast()) };
             bail!("CMBlockBuffer copy failed ({status})")
         }
+        #[cfg(test)]
+        {
+            self.last_decode_stage_ns[2] = copy_started.elapsed().as_nanos() as u64;
+        }
+        #[cfg(test)]
+        let sample_started = Instant::now();
         let timing = CMSampleTimingInfo {
             duration: CMTime::default(),
             presentation_time_stamp: CMTime {
@@ -404,18 +552,40 @@ impl Decoder {
         if status != 0 || sample.is_null() {
             bail!("CMSampleBuffer creation failed ({status})")
         }
-        let generation = self.state.generation.load(Ordering::Acquire) as *mut c_void;
+        unsafe {
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, 1);
+            if !attachments.is_null() && CFArrayGetCount(attachments) > 0 {
+                let attachment = CFArrayGetValueAtIndex(attachments, 0).cast_mut();
+                CFDictionarySetValue(
+                    attachment,
+                    kCMSampleAttachmentKey_DisplayImmediately.cast(),
+                    CFBoolean::true_value().as_concrete_TypeRef().cast(),
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_decode_stage_ns[3] = sample_started.elapsed().as_nanos() as u64;
+        }
+        #[cfg(test)]
+        let submit_started = Instant::now();
+        let generation = self.state.generation.load(Ordering::Acquire) & 0xffff_ffff;
+        let source = ((generation << 32) | u64::from(seq)) as *mut c_void;
         let mut info = 0;
         let status = unsafe {
             VTDecompressionSessionDecodeFrame(
                 self.session,
                 sample,
                 VT_DECODE_FLAGS_REALTIME_ASYNC,
-                generation,
+                source,
                 &mut info,
             )
         };
         unsafe { CFRelease(sample.cast()) };
+        #[cfg(test)]
+        {
+            self.last_decode_stage_ns[4] = submit_started.elapsed().as_nanos() as u64;
+        }
         if status != 0 {
             self.invalidate();
             self.awaiting_keyframe = true;
@@ -538,32 +708,38 @@ impl Drop for Decoder {
     }
 }
 
-pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let mut i = 0;
-    let mut start = None;
-    while i + 3 < au.len() {
-        let three = au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1;
-        let four =
-            au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && i + 3 < au.len() && au[i + 3] == 1;
-        if three || four {
-            let head = if three { 3 } else { 4 };
-            if let Some(from) = start
-                && i > from
-            {
-                nals.push(&au[from..i]);
-            }
-            start = Some(i + head);
-            i += head;
+fn for_each_annexb_nal<'a>(au: &'a [u8], mut visit: impl FnMut(&'a [u8])) {
+    let finder = memchr::memmem::Finder::new(&[0, 0, 1]);
+    let mut search_from = 0usize;
+    let mut nal_from = None;
+    while let Some(relative) = finder.find(&au[search_from..]) {
+        let pattern = search_from + relative;
+        // A 4-byte start code is the same 00 00 01 suffix preceded by zero_byte.
+        // Exclude that zero_byte from the preceding NAL, matching Annex-B parsing.
+        let start = if pattern > 0 && au[pattern - 1] == 0 {
+            pattern - 1
         } else {
-            i += 1
+            pattern
+        };
+        if let Some(from) = nal_from
+            && start > from
+        {
+            visit(&au[from..start]);
         }
+        nal_from = Some(pattern + 3);
+        search_from = pattern + 3;
     }
-    if let Some(from) = start
+    if let Some(from) = nal_from
         && au.len() > from
     {
-        nals.push(&au[from..]);
+        visit(&au[from..]);
     }
+}
+
+#[cfg(test)]
+pub fn annexb_nals(au: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    for_each_annexb_nal(au, |nal| nals.push(nal));
     nals
 }
 
@@ -574,9 +750,68 @@ fn is_parameter_nal(codec: Codec, first: u8) -> bool {
     }
 }
 
+struct AvccScan {
+    len: usize,
+    changed: bool,
+    ranges: SmallVec<[(usize, usize); 16]>,
+}
+
+fn scan_avcc(au: &[u8], codec: Codec, parameters: &mut ParameterSets) -> AvccScan {
+    let mut scan = AvccScan {
+        len: 0,
+        changed: false,
+        ranges: SmallVec::new(),
+    };
+    for_each_annexb_nal(au, |nal| {
+        let Some(&first) = nal.first() else { return };
+        if is_parameter_nal(codec, first) {
+            scan.changed |= parameters.update(codec, nal);
+        } else {
+            scan.len += 4 + nal.len();
+            scan.ranges
+                .push((nal.as_ptr() as usize - au.as_ptr() as usize, nal.len()));
+        }
+    });
+    scan
+}
+
+fn copy_avcc_to_block(
+    au: &[u8],
+    codec: Codec,
+    scan: &AvccScan,
+    block: CMBlockBufferRef,
+) -> Result<(), OSStatus> {
+    let mut destination = ptr::null_mut();
+    let status = unsafe {
+        CMBlockBufferGetDataPointer(block, 0, ptr::null_mut(), ptr::null_mut(), &mut destination)
+    };
+    if status != 0 || destination.is_null() {
+        return Err(status);
+    }
+    let mut offset = 0usize;
+    for &(start, len) in &scan.ranges {
+        let nal = &au[start..start + len];
+        let Some(&first) = nal.first() else { continue };
+        if is_parameter_nal(codec, first) {
+            continue;
+        }
+        let prefix = (len as u32).to_be_bytes();
+        unsafe {
+            ptr::copy_nonoverlapping(prefix.as_ptr(), destination.add(offset), prefix.len());
+        }
+        offset += prefix.len();
+        unsafe {
+            ptr::copy_nonoverlapping(nal.as_ptr(), destination.add(offset), len);
+        }
+        offset += len;
+    }
+    if offset == scan.len { Ok(()) } else { Err(-1) }
+}
+
 /// Converts an Annex-B access unit into length-prefixed AVCC/HVCC bytes in `out`
 /// (reusing its allocation) and updates `parameters`. Returns `true` if any active
 /// parameter set changed.
+#[cfg(test)]
 pub(crate) fn avcc_into(
     au: &[u8],
     codec: Codec,
@@ -584,21 +819,13 @@ pub(crate) fn avcc_into(
     out: &mut Vec<u8>,
 ) -> bool {
     out.clear();
-    let nals = annexb_nals(au);
-    if nals.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    for nal in nals {
-        let Some(&first) = nal.first() else { continue };
-        if is_parameter_nal(codec, first) {
-            changed |= parameters.update(codec, nal);
-            continue;
-        }
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+    let scan = scan_avcc(au, codec, parameters);
+    for &(start, len) in &scan.ranges {
+        let nal = &au[start..start + len];
+        out.extend_from_slice(&(len as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
-    changed
+    scan.changed
 }
 
 #[cfg(test)]
@@ -606,15 +833,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compressed_block_pool_reuses_memory_and_balances_refcounts() {
+        let pool = Arc::new(CompressedBlockPool::default());
+        let pool_ref = Arc::into_raw(pool.clone()) as *mut c_void;
+        let first = allocate_compressed_block(pool_ref, 1024);
+        assert!(!first.is_null());
+        unsafe { first.cast::<u8>().write_bytes(0x5a, 1024) };
+        free_compressed_block(pool_ref, first, 1024);
+
+        let pool_ref = Arc::into_raw(pool.clone()) as *mut c_void;
+        let second = allocate_compressed_block(pool_ref, 512);
+        assert_eq!(first, second);
+        free_compressed_block(pool_ref, second, 512);
+        let state = pool.state.lock().unwrap();
+        assert_eq!(state.available.len(), 1);
+        assert!(state.in_use.is_empty());
+        drop(state);
+        assert_eq!(Arc::strong_count(&pool), 1);
+    }
+
+    #[test]
+    fn annexb_scanner_matches_naive_parser_on_edge_cases() {
+        fn naive(au: &[u8]) -> Vec<(usize, usize)> {
+            let mut nals = Vec::new();
+            let mut i = 0;
+            let mut start = None;
+            while i + 3 < au.len() {
+                let three = au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1;
+                let four = au[i] == 0
+                    && au[i + 1] == 0
+                    && au[i + 2] == 0
+                    && i + 3 < au.len()
+                    && au[i + 3] == 1;
+                if three || four {
+                    let head = if three { 3 } else { 4 };
+                    if let Some(from) = start
+                        && i > from
+                    {
+                        nals.push((from, i - from));
+                    }
+                    start = Some(i + head);
+                    i += head;
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(from) = start
+                && au.len() > from
+            {
+                nals.push((from, au.len() - from));
+            }
+            nals
+        }
+        fn fast(au: &[u8]) -> Vec<(usize, usize)> {
+            let base = au.as_ptr() as usize;
+            let mut out = Vec::new();
+            for_each_annexb_nal(au, |nal| {
+                out.push((nal.as_ptr() as usize - base, nal.len()));
+            });
+            out
+        }
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![0, 0, 1],
+            vec![0, 0, 0, 1, 7, 1],
+            vec![0, 0, 1, 7, 1, 0, 0, 0, 1, 8, 2],
+            vec![9, 0, 0, 1, 7, 0, 0, 1, 8, 0, 0, 0, 1, 5],
+            vec![0, 0, 0, 0, 1, 7, 1],
+            vec![0, 0, 1, 7, 0, 0, 2, 3, 0, 0, 1, 5],
+        ];
+        for case in cases {
+            assert_eq!(fast(&case), naive(&case), "case {case:x?}");
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for len in 0..80usize {
+            let mut case = Vec::new();
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                case.push((state >> 61) as u8);
+            }
+            assert_eq!(fast(&case), naive(&case), "random len {len} case {case:x?}");
+        }
+    }
+
+    #[test]
+    fn output_order_is_monotonic_per_generation_and_across_wraparound() {
+        let mut order = OutputOrder::default();
+        assert!(order.accept(7, u32::MAX - 1));
+        assert!(order.accept(7, u32::MAX));
+        assert!(!order.accept(7, u32::MAX - 1));
+        assert!(order.accept(7, 0));
+        assert!(!order.accept(7, u32::MAX));
+        assert!(order.accept(8, 10));
+        assert!(!order.accept(8, 9));
+        assert!(order.accept(8, 11));
+    }
+
+    #[test]
     fn parameter_only_update_invalidates_before_identical_idr() {
         let (sender, _receiver) = mpsc::channel();
         let mut decoder = Decoder::new(Codec::H264, sender);
         let initial = [0, 0, 1, 7, 1, 0, 0, 1, 8, 9];
+        let mut scratch = Vec::new();
         avcc_into(
             &initial,
             decoder.codec,
             &mut decoder.parameters,
-            &mut decoder.avcc_scratch,
+            &mut scratch,
         );
         decoder.awaiting_keyframe = false;
         let generation = decoder.state.generation.load(Ordering::Acquire);
@@ -632,9 +960,9 @@ mod tests {
             &idr,
             decoder.codec,
             &mut decoder.parameters,
-            &mut decoder.avcc_scratch,
+            &mut scratch,
         ));
-        assert!(!decoder.avcc_scratch.is_empty());
+        assert!(!scratch.is_empty());
         assert!(decoder.session.is_null());
         assert!(decoder.format.is_null());
         assert!(decoder.awaiting_keyframe);
@@ -645,11 +973,12 @@ mod tests {
         let (sender, _receiver) = mpsc::channel();
         let mut decoder = Decoder::new(Codec::H264, sender);
         let initial = [0, 0, 1, 7, 1, 0, 0, 1, 8, 9];
+        let mut scratch = Vec::new();
         avcc_into(
             &initial,
             decoder.codec,
             &mut decoder.parameters,
-            &mut decoder.avcc_scratch,
+            &mut scratch,
         );
         decoder.awaiting_keyframe = false;
         let generation = decoder.state.generation.load(Ordering::Acquire);
