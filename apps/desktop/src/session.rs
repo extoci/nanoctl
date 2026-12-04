@@ -225,10 +225,16 @@ fn codec_id(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "h264",
         Codec::Hevc => "hevc",
+        #[cfg(target_os = "macos")]
+        Codec::Av1 => "av1",
     }
 }
 
 fn codec_from_str(name: &str) -> Option<Codec> {
+    #[cfg(target_os = "macos")]
+    if name.eq_ignore_ascii_case("av1") {
+        return Some(Codec::Av1);
+    }
     if name.eq_ignore_ascii_case("hevc") || name.eq_ignore_ascii_case("h265") {
         Some(Codec::Hevc)
     } else if name.eq_ignore_ascii_case("h264") {
@@ -241,16 +247,20 @@ fn codec_from_str(name: &str) -> Option<Codec> {
 fn requested_codecs(host_codecs: &[String], preference: Option<&str>) -> Vec<&'static str> {
     let primary = Codec::negotiate(host_codecs, preference);
     let mut out = vec![codec_id(primary)];
-    let secondary = match primary {
-        Codec::Hevc => Codec::H264,
-        Codec::H264 => Codec::Hevc,
-    };
-    let secondary_id = codec_id(secondary);
-    if host_codecs
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(secondary_id))
-    {
-        out.push(secondary_id);
+    let mut fallback_order = vec![Codec::Hevc, Codec::H264];
+    #[cfg(target_os = "macos")]
+    fallback_order.insert(0, Codec::Av1);
+    for fallback in fallback_order {
+        if fallback == primary {
+            continue;
+        }
+        let fallback_id = codec_id(fallback);
+        if host_codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(fallback_id))
+        {
+            out.push(fallback_id);
+        }
     }
     out
 }
@@ -3593,6 +3603,158 @@ mod tests {
         }
 
         #[cfg(target_os = "macos")]
+        fn ffmpeg_av1_temporal_units(profile: &str) -> Option<Vec<Vec<u8>>> {
+            let (size, bitrate) = if profile == "1080p60" {
+                ("1920x1080", "15M")
+            } else {
+                ("3840x2160", "35M")
+            };
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc2=size={size}:rate=60"),
+                    "-frames:v",
+                    "72",
+                    "-c:v",
+                    "libsvtav1",
+                    "-preset",
+                    "8",
+                    "-g",
+                    "120",
+                    "-b:v",
+                    bitrate,
+                    "-bsf:v",
+                    "av1_metadata=td=insert",
+                    "-f",
+                    "obu",
+                    "-",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() || output.stdout.is_empty() {
+                return None;
+            }
+            let units: Vec<Vec<u8>> = crate::decoder::av1_temporal_units(&output.stdout)
+                .into_iter()
+                .map(|unit| unit.to_vec())
+                .collect();
+            (units.len() >= 30).then_some(units)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn run_av1_decode_benchmark(profile: &str) -> serde_json::Value {
+            if !Codec::Av1.hardware() {
+                return serde_json::json!({
+                    "profile": profile,
+                    "decode_benchmark": "skipped",
+                    "reason": "VideoToolbox AV1 hardware decode unavailable",
+                });
+            }
+            let Some(frames) = ffmpeg_av1_temporal_units(profile) else {
+                return serde_json::json!({
+                    "profile": profile,
+                    "decode_benchmark": "skipped",
+                    "reason": "ffmpeg/libsvtav1 AV1 fixture generation failed",
+                });
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut decoder = Decoder::new(Codec::Av1, sender);
+            let mut latency_ms = Vec::new();
+            let mut submit_cpu_ms = Vec::new();
+            let mut alloc_counts = Vec::new();
+            let mut alloc_bytes = Vec::new();
+            let mut output_format = None;
+            let mut stage_ns = [
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+                Vec::<u64>::new(),
+            ];
+            let warmup = 3usize;
+            for (index, au) in frames.iter().enumerate() {
+                let key = index == 0;
+                let before = AllocSnapshot::now();
+                let started = Instant::now();
+                if let Err(error) = decoder.decode(au, key, index as u32 + 1) {
+                    return serde_json::json!({
+                        "profile": profile,
+                        "decode_benchmark": "failed",
+                        "error": format!("AV1 decode submit failed on frame {index}: {error:#}"),
+                    });
+                }
+                let stages = decoder.last_decode_stage_ns;
+                let submit_ns = started.elapsed().as_nanos() as u64;
+                let outcome = receiver.recv_timeout(Duration::from_millis(250));
+                let latency = started.elapsed().as_nanos() as u64;
+                let delta = AllocSnapshot::now().delta(before);
+                match outcome {
+                    Ok(Ok(frame)) => {
+                        if output_format.is_none() {
+                            output_format = Some((
+                                frame.0.get_width(),
+                                frame.0.get_height(),
+                                frame.0.get_pixel_format(),
+                            ));
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        return serde_json::json!({
+                            "profile": profile,
+                            "decode_benchmark": "failed",
+                            "error": format!("AV1 decoder callback failed on frame {index}: {error}"),
+                        });
+                    }
+                    Err(error) => {
+                        return serde_json::json!({
+                            "profile": profile,
+                            "decode_benchmark": "failed",
+                            "error": format!("AV1 decoder callback timeout on frame {index}: {error}"),
+                        });
+                    }
+                }
+                if index >= warmup {
+                    latency_ms.push(latency as f64 / 1e6);
+                    submit_cpu_ms.push(submit_ns as f64 / 1e6);
+                    alloc_counts.push(delta.count);
+                    alloc_bytes.push(delta.bytes);
+                    for (stage, value) in stage_ns.iter_mut().zip(stages) {
+                        stage.push(value);
+                    }
+                }
+            }
+            let measured = latency_ms.len().max(1) as f64;
+            serde_json::json!({
+                "profile": profile,
+                "decode_benchmark": "videotoolbox-real-av1-testsrc2-low-overhead-obu",
+                "frames": frames.len(),
+                "measured_frames": latency_ms.len(),
+                "output": output_format.map(|(width, height, pixel_format)| serde_json::json!({
+                    "width": width,
+                    "height": height,
+                    "pixel_format_fourcc": String::from_utf8_lossy(&pixel_format.to_be_bytes()).to_string(),
+                    "pixel_format": pixel_format,
+                })),
+                "decode_plus_handoff_latency_ms": stats(&latency_ms),
+                "submit_cpu_ms_per_frame": stats(&submit_cpu_ms),
+                "submit_stage_ms": {
+                    "obu_scan": stats(&stage_ns[0].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "block_create": stats(&stage_ns[1].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "temporal_unit_copy": stats(&stage_ns[2].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "sample_create": stats(&stage_ns[3].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                    "videotoolbox_submit": stats(&stage_ns[4].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>()),
+                },
+                "rust_allocations_per_frame": alloc_counts.iter().sum::<u64>() as f64 / measured,
+                "rust_allocated_bytes_per_frame": alloc_bytes.iter().sum::<u64>() as f64 / measured,
+            })
+        }
+
+        #[cfg(target_os = "macos")]
         fn run_decode_benchmark(profile: &str) -> serde_json::Value {
             let Some(frames) = ffmpeg_h264_access_units(profile) else {
                 return serde_json::json!({
@@ -3679,6 +3841,28 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "opt-in benchmark: cargo test av1_decode_benchmark -- --ignored --nocapture --test-threads=1"]
+        fn av1_decode_benchmark() {
+            let scenarios: Vec<serde_json::Value> = ["1080p60", "4k60"]
+                .into_iter()
+                .map(run_av1_decode_benchmark)
+                .collect();
+            let text = serde_json::to_string_pretty(&serde_json::json!({
+                "benchmark": "desktop-av1-decode",
+                "model": "SVT-AV1 high-motion testsrc2 temporal units in low-overhead OBU framing",
+                "scenarios": scenarios,
+            }))
+            .unwrap();
+            println!("{text}");
+            std::fs::create_dir_all("target").unwrap();
+            std::fs::write(
+                "target/desktop-av1-decode-benchmark.json",
+                format!("{text}\n"),
+            )
+            .unwrap();
+        }
+
+        #[test]
         #[ignore = "opt-in benchmark: cargo test hot_path_benchmark -- --ignored --nocapture --test-threads=1"]
         fn hot_path_benchmark_suite() {
             let mut scenarios = Vec::new();
@@ -3690,6 +3874,8 @@ mod tests {
                 scenarios.push(run_conversion_benchmark(profile));
                 #[cfg(target_os = "macos")]
                 scenarios.push(run_decode_benchmark(profile));
+                #[cfg(target_os = "macos")]
+                scenarios.push(run_av1_decode_benchmark(profile));
             }
             let json = serde_json::json!({
                 "benchmark": "desktop-video-hot-path",
