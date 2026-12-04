@@ -78,6 +78,7 @@ struct CMBlockBufferCustomBlockSource {
 #[derive(Default)]
 struct CompressedBlockPoolState {
     available: Vec<Vec<u8>>,
+    available_bytes: usize,
     in_use: HashMap<usize, usize>,
 }
 
@@ -104,7 +105,11 @@ extern "C" fn allocate_compressed_block(refcon: *mut c_void, size: usize) -> *mu
         .map(|(index, _)| index);
     let mut block = reuse.map_or_else(
         || Vec::with_capacity(size),
-        |index| state.available.swap_remove(index),
+        |index| {
+            let block = state.available.swap_remove(index);
+            state.available_bytes -= block.capacity();
+            block
+        },
     );
     let capacity = block.capacity();
     let ptr = block.as_mut_ptr();
@@ -124,7 +129,14 @@ extern "C" fn free_compressed_block(refcon: *mut c_void, doomed: *mut c_void, _s
     };
     if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
         let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
-        if capacity <= 2 * 1024 * 1024 && state.available.len() < 12 {
+        const MAX_CACHED_BLOCKS: usize = 12;
+        const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_CACHED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        if capacity <= MAX_CACHED_BLOCK_BYTES
+            && state.available.len() < MAX_CACHED_BLOCKS
+            && state.available_bytes + capacity <= MAX_CACHED_TOTAL_BYTES
+        {
+            state.available_bytes += capacity;
             state.available.push(block);
         }
     }

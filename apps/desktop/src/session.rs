@@ -2680,7 +2680,7 @@ mod tests {
         let t0 = Instant::now();
         let mut rx = VideoReassembler::new(true);
         let seq = 0x1234_5678;
-        let chunks = vec![
+        let chunks = [
             (0_u8..16).collect::<Vec<u8>>(),
             (0_u8..16).map(|i| 255 - i).collect::<Vec<u8>>(),
             vec![0xaa, 0x55, 0x00, 0xff, 0x42],
@@ -3353,6 +3353,20 @@ mod tests {
                         .map(|done| (done - frame.capture_us) as f64 / 1000.0)
                 })
                 .collect();
+            let completed_payload_bytes: usize = frames
+                .iter()
+                .enumerate()
+                .zip(&completed_at)
+                .filter(|((index, _), complete)| *index >= WARMUP_FRAMES && complete.is_some())
+                .map(|((_, frame), _)| {
+                    frame
+                        .packets
+                        .iter()
+                        .map(|packet| packet.len().saturating_sub(9))
+                        .sum::<usize>()
+                })
+                .sum();
+            let measured_duration_s = (FRAME_COUNT - WARMUP_FRAMES) as f64 / 60.0;
             let alloc_frames = metrics.completed.max(1) as f64;
             let total_allocs: u64 = metrics.receive_allocs.iter().sum();
             let total_alloc_bytes: u64 = metrics.receive_alloc_bytes.iter().sum();
@@ -3369,6 +3383,8 @@ mod tests {
                 "measured_frames": FRAME_COUNT - WARMUP_FRAMES,
                 "completed_frames": metrics.completed,
                 "completion_percent": metrics.completed as f64 * 100.0 / (FRAME_COUNT - WARMUP_FRAMES) as f64,
+                "media_goodput_mbps": completed_payload_bytes as f64 * 8.0 / measured_duration_s / 1e6,
+                "offered_video_bitrate_mbps": bitrate / 1e6,
                 "latency_ms": stats(&metrics.latencies_ms),
                 "receive_cpu_ms_per_call": stats(&cpu_ms),
                 "receive_cpu_ms_total": total_cpu_ns as f64 / 1e6,
