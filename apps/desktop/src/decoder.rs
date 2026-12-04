@@ -3,6 +3,7 @@ use anyhow::{Result, bail};
 use core_foundation::{
     base::{CFType, TCFType},
     boolean::CFBoolean,
+    data::CFData,
     dictionary::CFDictionary,
     number::CFNumber,
     string::CFString,
@@ -227,6 +228,19 @@ unsafe extern "C" {
         extensions: CFDictionaryRef,
         format_description_out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreate(
+        allocator: CFAllocatorRef,
+        codec_type: CMVideoCodecType,
+        width: i32,
+        height: i32,
+        extensions: CFDictionaryRef,
+        format_description_out: *mut CMFormatDescriptionRef,
+    ) -> OSStatus;
+    static kCMFormatDescriptionExtension_BitsPerComponent: CFStringRef;
+    static kCMFormatDescriptionExtension_Depth: CFStringRef;
+    static kCMFormatDescriptionExtension_FormatName: CFStringRef;
+    static kCMFormatDescriptionExtension_FullRangeVideo: CFStringRef;
+    static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
     fn CMBlockBufferCreateWithMemoryBlock(
         allocator: CFAllocatorRef,
         memory_block: *mut c_void,
@@ -293,6 +307,35 @@ unsafe extern "C" {
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     fn VTIsHardwareDecodeSupported(codec_type: CMVideoCodecType) -> bool;
+    fn VTRegisterSupplementalVideoDecoderIfAvailable(codec_type: CMVideoCodecType);
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    static kCVImageBufferFieldCountKey: CFStringRef;
+    static kCVImageBufferChromaLocationTopFieldKey: CFStringRef;
+    static kCVImageBufferChromaLocationBottomFieldKey: CFStringRef;
+    static kCVImageBufferChromaLocation_Left: CFStringRef;
+    static kCVImageBufferChromaLocation_TopLeft: CFStringRef;
+    static kCVImageBufferColorPrimariesKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferColorPrimaries_EBU_3213: CFStringRef;
+    static kCVImageBufferColorPrimaries_SMPTE_C: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
+    static kCVImageBufferColorPrimaries_DCI_P3: CFStringRef;
+    static kCVImageBufferColorPrimaries_P3_D65: CFStringRef;
+    static kCVImageBufferTransferFunctionKey: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_Linear: CFStringRef;
+    static kCVImageBufferTransferFunction_sRGB: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_2020: CFStringRef;
+    static kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_2100_HLG: CFStringRef;
+    static kCVImageBufferYCbCrMatrixKey: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_SMPTE_240M_1995: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -305,27 +348,53 @@ unsafe extern "C" {
 
 const H264: u32 = u32::from_be_bytes(*b"avc1");
 const HEVC: u32 = u32::from_be_bytes(*b"hvc1");
+const AV1: u32 = u32::from_be_bytes(*b"av01");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 impl Codec {
     pub fn negotiate(host: &[String], preference: Option<&str>) -> Self {
+        Self::negotiate_with_hardware(host, preference, Self::hardware)
+    }
+
+    fn negotiate_with_hardware(
+        host: &[String],
+        preference: Option<&str>,
+        hardware: impl Fn(Self) -> bool,
+    ) -> Self {
         let has = |name| host.iter().any(|c| c.eq_ignore_ascii_case(name));
-        match preference {
-            Some("h264") if has("h264") => Self::H264,
-            Some("hevc") if has("hevc") => Self::Hevc,
-            _ if has("hevc") && Self::hardware(Self::Hevc) => Self::Hevc,
-            _ => Self::H264,
+        let wants = |name: &str| preference.is_some_and(|p| p.eq_ignore_ascii_case(name));
+        if wants("h264") && has("h264") {
+            return Self::H264;
+        }
+        if wants("hevc") && has("hevc") {
+            return Self::Hevc;
+        }
+        if wants("av1") && has("av1") && hardware(Self::Av1) {
+            return Self::Av1;
+        }
+        if has("av1") && hardware(Self::Av1) {
+            Self::Av1
+        } else if has("hevc") && hardware(Self::Hevc) {
+            Self::Hevc
+        } else {
+            Self::H264
         }
     }
+
     pub fn hardware(self) -> bool {
+        if self == Self::Av1 {
+            unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(AV1) };
+        }
         unsafe {
             VTIsHardwareDecodeSupported(match self {
                 Self::H264 => H264,
                 Self::Hevc => HEVC,
+                Self::Av1 => AV1,
             })
         }
     }
@@ -334,6 +403,7 @@ impl Codec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::Av1 => "av1",
         }
     }
 }
@@ -412,6 +482,536 @@ extern "C" fn decoded(
     }
 }
 
+const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Av1Obu {
+    obu_type: u8,
+    range: std::ops::Range<usize>,
+    payload: std::ops::Range<usize>,
+    has_size: bool,
+}
+
+fn av1_leb128(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    let mut shift = 0usize;
+    let mut index = start;
+    while index < data.len() {
+        let byte = data[index];
+        value |= usize::from(byte & 0x7f) << shift;
+        index += 1;
+        if byte & 0x80 == 0 {
+            return Some((value, index - start));
+        }
+        shift += 7;
+        if shift >= 32 {
+            return None;
+        }
+    }
+    None
+}
+
+fn append_av1_leb128(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            return;
+        }
+    }
+}
+
+fn av1_obus(data: &[u8]) -> SmallVec<[Av1Obu; 16]> {
+    let mut result = SmallVec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let start = offset;
+        let header = data[offset];
+        if header & 0x80 != 0 {
+            return result;
+        }
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = header & 0x04 != 0;
+        let has_size = header & 0x02 != 0;
+        offset += 1;
+        if has_extension {
+            if offset >= data.len() {
+                return result;
+            }
+            offset += 1;
+        }
+        let size = if has_size {
+            let Some((size, length)) = av1_leb128(data, offset) else {
+                return result;
+            };
+            offset += length;
+            size
+        } else {
+            data.len() - offset
+        };
+        let Some(end) = offset.checked_add(size) else {
+            return result;
+        };
+        if end > data.len() {
+            return result;
+        }
+        result.push(Av1Obu {
+            obu_type,
+            range: start..end,
+            payload: offset..end,
+            has_size,
+        });
+        offset = end;
+    }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn av1_temporal_units(stream: &[u8]) -> Vec<&[u8]> {
+    let obus = av1_obus(stream);
+    let mut units = Vec::new();
+    let mut unit_start = 0usize;
+    for obu in &obus {
+        if obu.obu_type == 2 && obu.range.start > unit_start {
+            units.push(&stream[unit_start..obu.range.start]);
+            unit_start = obu.range.start;
+        }
+    }
+    if let Some(last_end) = obus.last().map(|obu| obu.range.end)
+        && unit_start < last_end
+    {
+        units.push(&stream[unit_start..last_end]);
+    }
+    units
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Av1SequenceInfo {
+    profile: usize,
+    level: usize,
+    tier: usize,
+    high_bitdepth: usize,
+    twelve_bit: usize,
+    monochrome: usize,
+    subsampling_x: usize,
+    subsampling_y: usize,
+    chroma_sample_position: usize,
+    initial_presentation_delay_present: usize,
+    initial_presentation_delay: usize,
+    width: usize,
+    height: usize,
+    bitdepth: usize,
+    color_primaries: usize,
+    transfer_characteristics: usize,
+    matrix_coefficients: usize,
+    color_range: usize,
+}
+
+impl Default for Av1SequenceInfo {
+    fn default() -> Self {
+        Self {
+            profile: 0,
+            level: 0,
+            tier: 0,
+            high_bitdepth: 0,
+            twelve_bit: 0,
+            monochrome: 0,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            chroma_sample_position: 0,
+            initial_presentation_delay_present: 0,
+            initial_presentation_delay: 0,
+            width: 0,
+            height: 0,
+            bitdepth: 8,
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            color_range: 0,
+        }
+    }
+}
+
+struct Av1Bits<'a> {
+    data: &'a [u8],
+    offset: usize,
+    overflowed: bool,
+}
+
+impl<'a> Av1Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            offset: 0,
+            overflowed: false,
+        }
+    }
+
+    fn bit(&mut self) -> usize {
+        if self.offset / 8 >= self.data.len() {
+            self.overflowed = true;
+            return 0;
+        }
+        let value = usize::from((self.data[self.offset / 8] >> (7 - self.offset % 8)) & 1);
+        self.offset += 1;
+        value
+    }
+
+    fn bits(&mut self, count: usize) -> usize {
+        let mut value = 0usize;
+        for _ in 0..count {
+            value = (value << 1) | self.bit();
+        }
+        value
+    }
+
+    fn uvlc(&mut self) -> usize {
+        let mut zeros = 0usize;
+        while zeros < 32 && self.bit() == 0 {
+            zeros += 1;
+        }
+        if zeros >= 32 {
+            self.overflowed = true;
+            return 0;
+        }
+        let mut suffix = 0usize;
+        for _ in 0..zeros {
+            suffix = (suffix << 1) | self.bit();
+        }
+        (1usize << zeros) - 1 + suffix
+    }
+}
+
+fn parse_av1_sequence_header(payload: &[u8]) -> Option<Av1SequenceInfo> {
+    let mut bits = Av1Bits::new(payload);
+    let mut info = Av1SequenceInfo {
+        profile: bits.bits(3),
+        ..Default::default()
+    };
+    let _ = bits.bit(); // still_picture
+    let reduced_still_picture = bits.bit() == 1;
+    let mut decoder_model_info_present = false;
+    let mut initial_delay_by_operating_point = Vec::new();
+    if reduced_still_picture {
+        info.level = bits.bits(5);
+    } else {
+        if bits.bit() == 1 {
+            let _ = bits.bits(32);
+            let _ = bits.bits(32);
+            if bits.bit() == 1 {
+                let _ = bits.uvlc();
+            }
+            decoder_model_info_present = bits.bit() == 1;
+            if decoder_model_info_present {
+                let _ = bits.bits(5);
+                let _ = bits.bits(32);
+                let _ = bits.bits(5);
+                let _ = bits.bits(5);
+            }
+        }
+        info.initial_presentation_delay_present = bits.bit();
+        let operating_points = bits.bits(5) + 1;
+        for index in 0..operating_points {
+            let _ = bits.bits(12);
+            let level = bits.bits(5);
+            let mut tier = 0;
+            if level > 7 {
+                tier = bits.bit();
+            }
+            if index == 0 {
+                info.level = level;
+                info.tier = tier;
+            }
+            if decoder_model_info_present && bits.bit() == 1 {
+                // nanoctl's encoders do not use the decoder model. Refuse to
+                // guess its variable-length operating parameters.
+                return None;
+            }
+            if info.initial_presentation_delay_present == 1 {
+                if bits.bit() == 1 {
+                    initial_delay_by_operating_point.push(bits.bits(4));
+                } else {
+                    initial_delay_by_operating_point.push(0);
+                }
+            }
+        }
+        info.initial_presentation_delay = initial_delay_by_operating_point
+            .first()
+            .copied()
+            .unwrap_or(0);
+    }
+    let width_bits = bits.bits(4) + 1;
+    let height_bits = bits.bits(4) + 1;
+    info.width = bits.bits(width_bits) + 1;
+    info.height = bits.bits(height_bits) + 1;
+    if info.width == 0 || info.height == 0 {
+        return None;
+    }
+
+    if !reduced_still_picture && bits.bit() == 1 {
+        let _ = bits.bits(4);
+        let _ = bits.bits(3);
+    }
+    let _ = bits.bit(); // use_128x128_superblock
+    let _ = bits.bit(); // enable_filter_intra
+    let _ = bits.bit(); // enable_intra_edge_filter
+    if !reduced_still_picture {
+        let _ = bits.bit(); // enable_interintra_compound
+        let _ = bits.bit(); // enable_masked_compound
+        let _ = bits.bit(); // enable_warped_motion
+        let _ = bits.bit(); // enable_dual_filter
+        let order_hint = bits.bit();
+        if order_hint == 1 {
+            let _ = bits.bit(); // enable_jnt_comp
+            let _ = bits.bit(); // enable_ref_frame_mvs
+        }
+        let choose_screen_content = bits.bit();
+        let screen_content_tools = if choose_screen_content == 1 {
+            2
+        } else {
+            bits.bit()
+        };
+        if screen_content_tools > 0 && bits.bit() == 0 {
+            let _ = bits.bit();
+        }
+        if order_hint == 1 {
+            let _ = bits.bits(3);
+        }
+    }
+    let _ = bits.bit(); // enable_superres
+    let _ = bits.bit(); // enable_cdef
+    let _ = bits.bit(); // enable_restoration
+
+    info.high_bitdepth = bits.bit();
+    if info.profile == 2 && info.high_bitdepth == 1 {
+        info.twelve_bit = bits.bit();
+        info.bitdepth = if info.twelve_bit == 1 { 12 } else { 10 };
+    } else {
+        info.bitdepth = if info.high_bitdepth == 1 { 10 } else { 8 };
+    }
+    if info.profile != 1 {
+        info.monochrome = bits.bit();
+    }
+    let color_description_present = bits.bit();
+    if color_description_present == 1 {
+        info.color_primaries = bits.bits(8);
+        info.transfer_characteristics = bits.bits(8);
+        info.matrix_coefficients = bits.bits(8);
+    }
+    if info.monochrome == 1 {
+        info.color_range = bits.bit();
+    } else if info.color_primaries == 1
+        && info.transfer_characteristics == 13
+        && info.matrix_coefficients == 0
+    {
+        // AV1 §5.5.2: sRGB identity implies full range without reading color_range.
+        info.color_range = 1;
+        info.subsampling_x = 0;
+        info.subsampling_y = 0;
+    } else {
+        info.color_range = bits.bit();
+        if info.profile == 0 {
+            info.subsampling_x = 1;
+            info.subsampling_y = 1;
+        } else if info.profile == 1 {
+            info.subsampling_x = 0;
+            info.subsampling_y = 0;
+        } else if info.bitdepth == 12 {
+            info.subsampling_x = bits.bit();
+            info.subsampling_y = if info.subsampling_x == 1 {
+                bits.bit()
+            } else {
+                0
+            };
+        } else {
+            info.subsampling_x = 1;
+            info.subsampling_y = 0;
+        }
+        if info.subsampling_x == 1 && info.subsampling_y == 1 {
+            info.chroma_sample_position = bits.bits(2);
+        }
+    }
+    if info.monochrome == 0 {
+        let _ = bits.bit(); // separate_uv_delta_q
+    }
+    let _ = bits.bit(); // film_grain_params_present
+    (!bits.overflowed).then_some(info)
+}
+
+/// Builds the normalized sequence-header OBU and AV1CodecConfigurationRecord
+/// (`av1C`) VideoToolbox expects inside the format description extensions.
+fn av1_configuration_from_obus(
+    temporal_unit: &[u8],
+    obus: &[Av1Obu],
+) -> Option<(Av1SequenceInfo, Vec<u8>, Vec<u8>)> {
+    let sequence = obus
+        .iter()
+        .find(|obu| obu.obu_type == AV1_OBU_SEQUENCE_HEADER)?;
+    let payload = temporal_unit.get(sequence.payload.clone())?;
+    let info = parse_av1_sequence_header(payload)?;
+    let config_obu = if sequence.has_size {
+        temporal_unit.get(sequence.range.clone())?.to_vec()
+    } else {
+        let mut rebuilt = vec![0x0a];
+        append_av1_leb128(payload.len(), &mut rebuilt);
+        rebuilt.extend_from_slice(payload);
+        rebuilt
+    };
+    let mut record = vec![0x81];
+    record.push(((info.profile & 7) << 5) as u8 | (info.level & 0x1f) as u8);
+    let flags = ((info.tier & 1) << 7)
+        | ((info.high_bitdepth & 1) << 6)
+        | ((info.twelve_bit & 1) << 5)
+        | ((info.monochrome & 1) << 4)
+        | ((info.subsampling_x & 1) << 3)
+        | ((info.subsampling_y & 1) << 2)
+        | (info.chroma_sample_position & 3);
+    record.push(flags as u8);
+    record.push(
+        (((info.initial_presentation_delay_present & 1) << 4)
+            | if info.initial_presentation_delay_present == 1 {
+                info.initial_presentation_delay & 0x0f
+            } else {
+                0
+            }) as u8,
+    );
+    record.extend_from_slice(&config_obu);
+    Some((info, record, config_obu))
+}
+
+fn av1_configuration(temporal_unit: &[u8]) -> Option<(Av1SequenceInfo, Vec<u8>, Vec<u8>)> {
+    let obus = av1_obus(temporal_unit);
+    av1_configuration_from_obus(temporal_unit, &obus)
+}
+
+unsafe fn cf_string_constant(raw: CFStringRef) -> CFString {
+    unsafe { CFString::wrap_under_get_rule(raw.cast()) }
+}
+
+fn av1_color_primaries(value: usize) -> Option<CFString> {
+    unsafe {
+        match value {
+            1 => Some(cf_string_constant(kCVImageBufferColorPrimaries_ITU_R_709_2)),
+            5 => Some(cf_string_constant(kCVImageBufferColorPrimaries_EBU_3213)),
+            6 => Some(cf_string_constant(kCVImageBufferColorPrimaries_SMPTE_C)),
+            9 => Some(cf_string_constant(kCVImageBufferColorPrimaries_ITU_R_2020)),
+            11 => Some(cf_string_constant(kCVImageBufferColorPrimaries_DCI_P3)),
+            12 => Some(cf_string_constant(kCVImageBufferColorPrimaries_P3_D65)),
+            _ => None,
+        }
+    }
+}
+
+fn av1_transfer_function(value: usize) -> Option<CFString> {
+    unsafe {
+        match value {
+            1 | 6 => Some(cf_string_constant(
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+            )),
+            8 => Some(cf_string_constant(kCVImageBufferTransferFunction_Linear)),
+            13 => Some(cf_string_constant(kCVImageBufferTransferFunction_sRGB)),
+            14 | 15 => Some(cf_string_constant(
+                kCVImageBufferTransferFunction_ITU_R_2020,
+            )),
+            16 => Some(cf_string_constant(
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+            )),
+            18 => Some(cf_string_constant(
+                kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn av1_ycbcr_matrix(value: usize) -> Option<CFString> {
+    unsafe {
+        match value {
+            1 => Some(cf_string_constant(kCVImageBufferYCbCrMatrix_ITU_R_709_2)),
+            5 | 6 => Some(cf_string_constant(kCVImageBufferYCbCrMatrix_ITU_R_601_4)),
+            7 => Some(cf_string_constant(
+                kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
+            )),
+            9 | 10 => Some(cf_string_constant(kCVImageBufferYCbCrMatrix_ITU_R_2020)),
+            _ => None,
+        }
+    }
+}
+
+fn av1_format_extensions(info: &Av1SequenceInfo, record: &[u8]) -> CFDictionary<CFString, CFType> {
+    let av1c = CFData::from_buffer(record);
+    let sample_description_extension_atoms =
+        CFDictionary::from_CFType_pairs(&[(CFString::new("av1C"), av1c.as_CFType())]);
+    let chroma_location = unsafe {
+        if info.chroma_sample_position == 2 {
+            cf_string_constant(kCVImageBufferChromaLocation_TopLeft)
+        } else {
+            cf_string_constant(kCVImageBufferChromaLocation_Left)
+        }
+    };
+    let mut pairs: Vec<(CFString, CFType)> = unsafe {
+        vec![
+            (
+                cf_string_constant(kCMFormatDescriptionExtension_BitsPerComponent),
+                CFNumber::from(info.bitdepth as i32).as_CFType(),
+            ),
+            (
+                cf_string_constant(kCVImageBufferFieldCountKey),
+                CFNumber::from(1).as_CFType(),
+            ),
+            (
+                cf_string_constant(kCVImageBufferChromaLocationBottomFieldKey),
+                chroma_location.as_CFType(),
+            ),
+            (
+                cf_string_constant(kCVImageBufferChromaLocationTopFieldKey),
+                chroma_location.as_CFType(),
+            ),
+            (
+                cf_string_constant(kCMFormatDescriptionExtension_Depth),
+                CFNumber::from((info.bitdepth * 3) as i32).as_CFType(),
+            ),
+            (
+                cf_string_constant(kCMFormatDescriptionExtension_FormatName),
+                CFString::new("av01").as_CFType(),
+            ),
+            (
+                cf_string_constant(kCMFormatDescriptionExtension_FullRangeVideo),
+                CFBoolean::from(info.color_range == 1).as_CFType(),
+            ),
+            (
+                cf_string_constant(kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms),
+                sample_description_extension_atoms.as_CFType(),
+            ),
+        ]
+    };
+    unsafe {
+        if let Some(primaries) = av1_color_primaries(info.color_primaries) {
+            pairs.push((
+                cf_string_constant(kCVImageBufferColorPrimariesKey),
+                primaries.as_CFType(),
+            ));
+        }
+        if let Some(transfer) = av1_transfer_function(info.transfer_characteristics) {
+            pairs.push((
+                cf_string_constant(kCVImageBufferTransferFunctionKey),
+                transfer.as_CFType(),
+            ));
+        }
+        if let Some(matrix) = av1_ycbcr_matrix(info.matrix_coefficients) {
+            pairs.push((
+                cf_string_constant(kCVImageBufferYCbCrMatrixKey),
+                matrix.as_CFType(),
+            ));
+        }
+    }
+    CFDictionary::from_CFType_pairs(&pairs)
+}
+
 /// Tracks the active codec parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for HEVC)
 /// across access units so partial parameter updates never clobber existing sets and
 /// identical parameter sets on periodic keyframes do not trigger decoder recreation.
@@ -420,6 +1020,8 @@ pub(crate) struct ParameterSets {
     vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
+    av1_sequence_header: Option<Vec<u8>>,
+    av1_sequence_info: Option<Av1SequenceInfo>,
 }
 
 impl ParameterSets {
@@ -439,6 +1041,7 @@ impl ParameterSets {
                 34 => &mut self.pps,
                 _ => return false,
             },
+            Codec::Av1 => return false,
         };
         if slot.as_deref() == Some(nal) {
             return false;
@@ -447,10 +1050,20 @@ impl ParameterSets {
         true
     }
 
+    fn update_av1(&mut self, sequence_header: &[u8], info: &Av1SequenceInfo) -> bool {
+        if self.av1_sequence_info.as_ref() == Some(info) {
+            return false;
+        }
+        self.av1_sequence_header = Some(sequence_header.to_vec());
+        self.av1_sequence_info = Some(info.clone());
+        true
+    }
+
     fn is_complete(&self, codec: Codec) -> bool {
         match codec {
             Codec::H264 => self.sps.is_some() && self.pps.is_some(),
             Codec::Hevc => self.vps.is_some() && self.sps.is_some() && self.pps.is_some(),
+            Codec::Av1 => self.av1_sequence_header.is_some(),
         }
     }
 
@@ -468,6 +1081,7 @@ impl ParameterSets {
             .into_iter()
             .flatten()
             .collect(),
+            Codec::Av1 => self.av1_sequence_header.as_deref().into_iter().collect(),
         }
     }
 }
@@ -518,7 +1132,11 @@ impl Decoder {
     pub fn decode(&mut self, au: &[u8], key: bool, seq: u32) -> Result<()> {
         #[cfg(test)]
         let decode_started = Instant::now();
-        let scan = scan_avcc(au, self.codec, &mut self.parameters);
+        let scan = if self.codec == Codec::Av1 {
+            scan_av1(au, &mut self.parameters)
+        } else {
+            scan_avcc(au, self.codec, &mut self.parameters)
+        };
         #[cfg(test)]
         {
             self.last_decode_stage_ns = [0; 5];
@@ -587,7 +1205,12 @@ impl Decoder {
         }
         #[cfg(test)]
         let copy_started = Instant::now();
-        if let Err(status) = copy_avcc_to_block(au, self.codec, &scan, block) {
+        let copy_result = if self.codec == Codec::Av1 {
+            copy_av1_to_block(au, &scan, block)
+        } else {
+            copy_avcc_to_block(au, self.codec, &scan, block)
+        };
+        if let Err(status) = copy_result {
             unsafe { CFRelease(block.cast()) };
             bail!("CMBlockBuffer copy failed ({status})")
         }
@@ -678,34 +1301,74 @@ impl Decoder {
         if !self.parameters.is_complete(self.codec) {
             return Ok(false);
         }
-        let ordered = self.parameters.ordered_slices(self.codec);
-        let mut ptrs: Vec<*const u8> = ordered.iter().map(|x| x.as_ptr()).collect();
-        let mut sizes: Vec<usize> = ordered.iter().map(|x| x.len()).collect();
+        let format = if self.codec == Codec::Av1 {
+            self.create_av1_format_description()?
+        } else {
+            let ordered = self.parameters.ordered_slices(self.codec);
+            let mut ptrs: Vec<*const u8> = ordered.iter().map(|x| x.as_ptr()).collect();
+            let mut sizes: Vec<usize> = ordered.iter().map(|x| x.len()).collect();
+            let mut format: CMFormatDescriptionRef = ptr::null_mut();
+            let status = unsafe {
+                if self.codec == Codec::H264 {
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        ptr::null(),
+                        ordered.len(),
+                        ptrs.as_mut_ptr(),
+                        sizes.as_mut_ptr(),
+                        4,
+                        &mut format,
+                    )
+                } else {
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        ptr::null(),
+                        ordered.len(),
+                        ptrs.as_mut_ptr(),
+                        sizes.as_mut_ptr(),
+                        4,
+                        ptr::null(),
+                        &mut format,
+                    )
+                }
+            };
+            if status != 0 || format.is_null() {
+                bail!("format description creation failed ({status})")
+            }
+            format
+        };
+        self.create_vt_session(format)
+    }
+
+    fn create_av1_format_description(&mut self) -> Result<CMFormatDescriptionRef> {
+        let Some(sequence_header) = self.parameters.av1_sequence_header.as_deref() else {
+            bail!("AV1 sequence header is missing")
+        };
+        let Some((info, record, _)) = av1_configuration(sequence_header) else {
+            bail!("AV1 sequence header could not be parsed")
+        };
+        if info.width > i32::MAX as usize || info.height > i32::MAX as usize {
+            bail!("AV1 dimensions exceed CMVideoFormatDescription range")
+        }
+        let extensions = av1_format_extensions(&info, &record);
         let mut format: CMFormatDescriptionRef = ptr::null_mut();
         let status = unsafe {
-            if self.codec == Codec::H264 {
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    ptr::null(),
-                    ordered.len(),
-                    ptrs.as_mut_ptr(),
-                    sizes.as_mut_ptr(),
-                    4,
-                    &mut format,
-                )
-            } else {
-                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    ptr::null(),
-                    ordered.len(),
-                    ptrs.as_mut_ptr(),
-                    sizes.as_mut_ptr(),
-                    4,
-                    ptr::null(),
-                    &mut format,
-                )
-            }
+            CMVideoFormatDescriptionCreate(
+                ptr::null(),
+                AV1,
+                info.width as i32,
+                info.height as i32,
+                extensions.as_concrete_TypeRef().cast(),
+                &mut format,
+            )
         };
         if status != 0 || format.is_null() {
-            bail!("format description creation failed ({status})")
+            bail!("AV1 format description creation failed ({status})")
+        }
+        Ok(format)
+    }
+
+    fn create_vt_session(&mut self, format: CMFormatDescriptionRef) -> Result<bool> {
+        if self.codec == Codec::Av1 {
+            unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(AV1) };
         }
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
         let record = &*self.callback_record as *const OutputCallbackRecord;
@@ -823,6 +1486,7 @@ fn is_parameter_nal(codec: Codec, first: u8) -> bool {
     match codec {
         Codec::H264 => matches!(first & 0x1f, 7 | 8),
         Codec::Hevc => matches!((first >> 1) & 0x3f, 32..=34),
+        Codec::Av1 => false,
     }
 }
 
@@ -849,6 +1513,43 @@ fn scan_avcc(au: &[u8], codec: Codec, parameters: &mut ParameterSets) -> AvccSca
         }
     });
     scan
+}
+
+fn scan_av1(au: &[u8], parameters: &mut ParameterSets) -> AvccScan {
+    let obus = av1_obus(au);
+    let mut scan = AvccScan {
+        len: 0,
+        changed: false,
+        ranges: SmallVec::new(),
+    };
+    if let Some((info, _, sequence_header)) = av1_configuration_from_obus(au, &obus) {
+        scan.changed |= parameters.update_av1(&sequence_header, &info);
+    }
+    let complete = !au.is_empty() && obus.last().is_some_and(|obu| obu.range.end == au.len());
+    let has_frame = obus
+        .iter()
+        .any(|obu| matches!(obu.obu_type, 3 | 4 | 6 | 7 | 8));
+    if complete && has_frame {
+        scan.len = au.len();
+    }
+    scan
+}
+
+fn copy_av1_to_block(au: &[u8], scan: &AvccScan, block: CMBlockBufferRef) -> Result<(), OSStatus> {
+    if scan.len != au.len() {
+        return Err(-2);
+    }
+    let mut destination = ptr::null_mut();
+    let status = unsafe {
+        CMBlockBufferGetDataPointer(block, 0, ptr::null_mut(), ptr::null_mut(), &mut destination)
+    };
+    if status != 0 || destination.is_null() {
+        return Err(status);
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(au.as_ptr(), destination, au.len());
+    }
+    Ok(())
 }
 
 fn copy_avcc_to_block(
@@ -907,6 +1608,159 @@ pub(crate) fn avcc_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AV1_SEQUENCE_PAYLOAD: [u8; 11] = [
+        0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+    ];
+    const AV1_SEQUENCE_PAYLOAD_320X180: [u8; 11] = [
+        0x02, 0x00, 0x00, 0x05, 0x61, 0xe7, 0xf6, 0x63, 0x57, 0xcc, 0x02,
+    ];
+
+    fn av1_test_temporal_unit(payload: [u8; 11]) -> Vec<u8> {
+        let mut unit = vec![0x12, 0x00, 0x0a, 0x0b];
+        unit.extend_from_slice(&payload);
+        unit.extend_from_slice(&[0x32, 0x02, 0x10, 0x00]);
+        unit
+    }
+
+    fn codec_names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn av1_obu_parser_reads_low_overhead_units_and_stops_on_truncation() {
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let obus = av1_obus(&unit);
+        assert_eq!(obus.len(), 3);
+        assert_eq!(obus[0].obu_type, 2);
+        assert_eq!(obus[0].range, 0..2);
+        assert_eq!(obus[1].obu_type, 1);
+        assert_eq!(obus[1].payload, 4..15);
+        assert!(obus[1].has_size);
+        assert_eq!(obus[2].obu_type, 6);
+        assert_eq!(obus[2].payload, 17..19);
+
+        let truncated = &unit[..unit.len() - 1];
+        assert_eq!(av1_obus(truncated).len(), 2);
+        assert!(av1_obus(&[0x8a, 0x00]).is_empty());
+    }
+
+    #[test]
+    fn av1_temporal_unit_splitter_preserves_low_overhead_frame_boundaries() {
+        let first = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let second = vec![0x12, 0x00, 0x32, 0x02, 0x30, 0x00];
+        let mut stream = first.clone();
+        stream.extend_from_slice(&second);
+        let units = av1_temporal_units(&stream);
+        assert_eq!(units, vec![&first[..], &second[..]]);
+
+        let mut truncated = stream.clone();
+        truncated.push(0x32);
+        assert_eq!(
+            av1_temporal_units(&truncated),
+            vec![&first[..], &second[..]]
+        );
+    }
+
+    #[test]
+    fn av1_sequence_header_parsing_and_av1c_generation_match_bitstream_fields() {
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let (info, record, sequence_header) = av1_configuration(&unit).unwrap();
+        assert_eq!(info.profile, 0);
+        assert_eq!(info.width, 160);
+        assert_eq!(info.height, 120);
+        assert_eq!(info.bitdepth, 8);
+        assert_eq!(info.subsampling_x, 1);
+        assert_eq!(info.subsampling_y, 1);
+        assert_eq!(info.initial_presentation_delay_present, 1);
+        assert_eq!(info.initial_presentation_delay, 5);
+        assert_eq!(&sequence_header[..2], &[0x0a, 0x0b]);
+        assert_eq!(&record[..4], &[0x81, 0x00, 0x0c, 0x15]);
+        assert_eq!(&record[4..6], &[0x0a, 0x0b]);
+        assert_eq!(&record[6..], &AV1_SEQUENCE_PAYLOAD);
+
+        let mut without_size = vec![0x08];
+        without_size.extend_from_slice(&AV1_SEQUENCE_PAYLOAD);
+        let (_, normalized_record, normalized_sequence) = av1_configuration(&without_size).unwrap();
+        assert_eq!(normalized_sequence, sequence_header);
+        assert_eq!(normalized_record, record);
+    }
+
+    #[test]
+    fn av1_sequence_repeats_do_not_mark_decoder_for_rebuild_but_semantic_changes_do() {
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let mut parameters = ParameterSets::default();
+        let first = scan_av1(&unit, &mut parameters);
+        assert!(first.changed);
+        assert_eq!(first.len, unit.len());
+        assert!(parameters.is_complete(Codec::Av1));
+
+        let repeat = scan_av1(&unit, &mut parameters);
+        assert!(!repeat.changed);
+
+        // Low trailing RBSP bits are not sequence semantics. A byte-level encoder
+        // variation that parses to the same sequence header still must not rebuild.
+        let mut padding_variant = unit.clone();
+        padding_variant[14] ^= 1;
+        assert!(!scan_av1(&padding_variant, &mut parameters).changed);
+
+        let resized = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD_320X180);
+        let resized_scan = scan_av1(&resized, &mut parameters);
+        assert!(resized_scan.changed);
+        let (resized_info, _, _) = av1_configuration(&resized).unwrap();
+        assert_eq!((resized_info.width, resized_info.height), (320, 180));
+    }
+
+    #[test]
+    fn av1_format_description_is_accepted_by_coremedia() {
+        let unit = av1_test_temporal_unit(AV1_SEQUENCE_PAYLOAD);
+        let mut parameters = ParameterSets::default();
+        assert!(scan_av1(&unit, &mut parameters).changed);
+        let (sender, _receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, sender);
+        decoder.parameters = parameters;
+        let format = decoder.create_av1_format_description().unwrap();
+        assert!(!format.is_null());
+        unsafe { CFRelease(format.cast()) };
+    }
+
+    #[test]
+    fn codec_negotiation_prefers_hardware_av1_then_hevc_then_h264() {
+        let all = codec_names(&["h264", "hevc", "av1"]);
+        let hardware_all = |codec| matches!(codec, Codec::Hevc | Codec::Av1);
+        assert_eq!(
+            Codec::negotiate_with_hardware(&all, None, hardware_all),
+            Codec::Av1
+        );
+        assert_eq!(
+            Codec::negotiate_with_hardware(&all, Some("av1"), hardware_all),
+            Codec::Av1
+        );
+        assert_eq!(
+            Codec::negotiate_with_hardware(&all, Some("h264"), hardware_all),
+            Codec::H264
+        );
+
+        let no_av1_hardware = |codec| codec == Codec::Hevc;
+        assert_eq!(
+            Codec::negotiate_with_hardware(&all, None, no_av1_hardware),
+            Codec::Hevc
+        );
+        assert_eq!(
+            Codec::negotiate_with_hardware(&all, Some("av1"), no_av1_hardware),
+            Codec::Hevc
+        );
+
+        let h264_only = codec_names(&["h264", "av1"]);
+        assert_eq!(
+            Codec::negotiate_with_hardware(&h264_only, None, no_av1_hardware),
+            Codec::H264
+        );
+        assert_eq!(
+            Codec::negotiate_with_hardware(&codec_names(&["AV1", "HEVC"]), None, hardware_all),
+            Codec::Av1
+        );
+    }
 
     #[test]
     fn compressed_block_pool_reuses_memory_and_balances_refcounts() {
