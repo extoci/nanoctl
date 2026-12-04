@@ -335,36 +335,53 @@ impl SessionInput {
         feedback: tokio::sync::watch::Receiver<Option<crate::server::DisplaySelectionResult>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
         revoked: Arc<AtomicBool>,
-    ) -> (Self, Vec<tokio::task::JoinHandle<()>>) {
+    ) -> Self {
         let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
         let (motion, motion_receiver) = motion_channel();
-        let tasks = vec![
-            spawn_input_worker(
-                InputReceiver::Reliable(receiver),
-                input.clone(),
-                crate::input::InputLane::Reliable,
-                Some(display),
-                Some(feedback),
-                shutdown.clone(),
-                revoked.clone(),
-            ),
-            spawn_input_worker(
-                InputReceiver::Motion(Box::new(motion_receiver)),
-                input,
-                crate::input::InputLane::PointerMotion,
-                None,
-                None,
-                shutdown,
-                revoked,
-            ),
-        ];
-        (
-            Self {
-                reliable: InputSender::Reliable(reliable),
-                motion: InputSender::Motion(Box::new(motion)),
-            },
-            tasks,
-        )
+        if let Err(error) = std::thread::Builder::new()
+            .name("nanoctl-input".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("nanoctl-input-worker")
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot initialize input runtime");
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    let reliable_worker = spawn_input_worker(
+                        InputReceiver::Reliable(receiver),
+                        input.clone(),
+                        crate::input::InputLane::Reliable,
+                        Some(display),
+                        Some(feedback),
+                        shutdown.clone(),
+                        revoked.clone(),
+                    );
+                    let motion_worker = spawn_input_worker(
+                        InputReceiver::Motion(Box::new(motion_receiver)),
+                        input,
+                        crate::input::InputLane::PointerMotion,
+                        None,
+                        None,
+                        shutdown,
+                        revoked,
+                    );
+                    let _ = tokio::join!(reliable_worker, motion_worker);
+                });
+            })
+        {
+            tracing::warn!(%error, "cannot start input runtime thread");
+        }
+        Self {
+            reliable: InputSender::Reliable(reliable),
+            motion: InputSender::Motion(Box::new(motion)),
+        }
     }
 
     pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
