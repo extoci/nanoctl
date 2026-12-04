@@ -93,11 +93,14 @@ struct CompressedBlockSource {
 }
 
 impl CompressedBlockSource {
-    fn take_callback_reference(&self) -> Option<Arc<Self>> {
-        if self.callback_ref_pending.swap(false, Ordering::AcqRel) {
+    /// Safety: `raw` must be the exact raw pointer produced by `Arc::into_raw`
+    /// for this `CompressedBlockSource` (preserving `Arc` header provenance),
+    /// and must remain valid for the duration of this call.
+    unsafe fn take_callback_reference(raw: *const Self) -> Option<Arc<Self>> {
+        if unsafe { (*raw).callback_ref_pending.swap(false, Ordering::AcqRel) } {
             // The creation guard keeps this source alive if FreeBlock runs before
             // CMBlockBufferCreateWithMemoryBlock returns an error.
-            Some(unsafe { Arc::from_raw(self as *const Self) })
+            Some(unsafe { Arc::from_raw(raw) })
         } else {
             None
         }
@@ -105,7 +108,8 @@ impl CompressedBlockSource {
 }
 
 struct CompressedBlockSourceGuard {
-    source: Arc<CompressedBlockSource>,
+    _source: Arc<CompressedBlockSource>,
+    raw_callback_ref: *const CompressedBlockSource,
     transferred: bool,
 }
 
@@ -115,15 +119,16 @@ impl CompressedBlockSourceGuard {
             pool,
             callback_ref_pending: AtomicBool::new(true),
         });
-        let _ = Arc::into_raw(source.clone());
+        let raw_callback_ref = Arc::into_raw(source.clone());
         Self {
-            source,
+            _source: source,
+            raw_callback_ref,
             transferred: false,
         }
     }
 
     fn refcon(&self) -> *mut c_void {
-        Arc::as_ptr(&self.source) as *mut c_void
+        self.raw_callback_ref as *mut c_void
     }
 
     fn transfer_to_block(mut self) {
@@ -134,7 +139,7 @@ impl CompressedBlockSourceGuard {
 impl Drop for CompressedBlockSourceGuard {
     fn drop(&mut self) {
         if !self.transferred {
-            drop(self.source.take_callback_reference());
+            drop(unsafe { CompressedBlockSource::take_callback_reference(self.raw_callback_ref) });
         }
     }
 }
@@ -175,31 +180,32 @@ extern "C" fn free_compressed_block(refcon: *mut c_void, doomed: *mut c_void, _s
     if refcon.is_null() {
         return;
     }
-    let source = unsafe { &*(refcon as *const CompressedBlockSource) };
+    let raw = refcon as *const CompressedBlockSource;
     if doomed.is_null() {
-        drop(source.take_callback_reference());
+        drop(unsafe { CompressedBlockSource::take_callback_reference(raw) });
         return;
     }
-    let pool = &source.pool;
-    let mut state = match pool.state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
-        let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
-        const MAX_CACHED_BLOCKS: usize = 12;
-        const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_CACHED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-        if capacity <= MAX_CACHED_BLOCK_BYTES
-            && state.available.len() < MAX_CACHED_BLOCKS
-            && state.available_bytes + capacity <= MAX_CACHED_TOTAL_BYTES
-        {
-            state.available_bytes += capacity;
-            state.available.push(block);
+    {
+        let pool = unsafe { &(*raw).pool };
+        let mut state = match pool.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(capacity) = state.in_use.remove(&(doomed as usize)) {
+            let block = unsafe { Vec::from_raw_parts(doomed.cast::<u8>(), 0, capacity) };
+            const MAX_CACHED_BLOCKS: usize = 12;
+            const MAX_CACHED_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+            const MAX_CACHED_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+            if capacity <= MAX_CACHED_BLOCK_BYTES
+                && state.available.len() < MAX_CACHED_BLOCKS
+                && state.available_bytes + capacity <= MAX_CACHED_TOTAL_BYTES
+            {
+                state.available_bytes += capacity;
+                state.available.push(block);
+            }
         }
     }
-    drop(state);
-    drop(source.take_callback_reference());
+    drop(unsafe { CompressedBlockSource::take_callback_reference(raw) });
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
