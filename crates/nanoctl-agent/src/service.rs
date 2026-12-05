@@ -50,6 +50,16 @@ async fn run_until(
         spawn_background_update(log_file, shutdown.subscribe());
     }
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
+    #[cfg(feature = "media")]
+    {
+        let encoder = config.quality.encoder;
+        tokio::task::spawn_blocking(move || {
+            crate::media::ensure_codecs_probed(encoder);
+            if let Err(error) = crate::media::cached_encoder_probe(encoder) {
+                tracing::debug!(%error, "startup H.264 encoder probe unavailable");
+            }
+        });
+    }
     let _ready = ready_file
         .map(|path| ReadyFile::create(path, ready_token.as_deref()))
         .transpose()?;
