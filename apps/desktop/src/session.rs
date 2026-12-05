@@ -723,65 +723,81 @@ async fn connect_once(
             let mut last_snapshot: Option<Vec<u8>> = None;
             let mut last_full_sent = Instant::now() - Duration::from_secs(3);
             let mut last_heartbeat = Instant::now() - Duration::from_secs(1);
-            let mut repeat_sparse = false;
+            let mut repeat_sparse: Option<Instant> = None;
+            let input_events = gamepads.input_events();
             let mut tick = tokio::time::interval(Duration::from_millis(16));
             loop {
                 tokio::select! {
                     _ = stop_gp.changed() => break,
-                    Ok(feedback) = feedback_rx.recv() => gamepads.feedback(feedback),
-                    _ = tick.tick() => {
-                        let now = Instant::now();
-                        let next_seq = sequence.wrapping_add(1);
-                        if let Some(report) = gamepads.full_snapshot(next_seq) {
-                            let changed = last_snapshot
-                                .as_ref()
-                                .is_none_or(|prev| prev[2..] != report[2..]);
-                            let full_due = now.duration_since(last_full_sent) >= Duration::from_secs(2);
-                            if changed || full_due || repeat_sparse {
-                                sequence = next_seq;
-                                let sparse = crate::gamepad::sparse_snapshot_for_update(
-                                    last_snapshot.as_deref(), &report, full_due,
-                                );
-                                last_snapshot = Some(report.clone());
-                                last_heartbeat = now;
-                                if let Some(sparse) = sparse {
-                                    let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
-                                    if socket_gp.send(&pkt).await.is_ok() {
-                                        // One exact repeat on the next tick anchors final button/axis
-                                        // state against ordinary UDP loss without reintroducing TCP
-                                        // head-of-line latency for steady-state gamepad reports.
-                                        repeat_sparse = changed;
-                                    } else {
-                                        let message = encode_websocket_control(report.clone(), binary_ws_input_gp);
-                                        if write_gp.lock().await.send(message).await.is_err() {
-                                            break;
-                                        }
-                                        last_full_sent = now;
-                                        repeat_sparse = false;
-                                    }
+                    Ok(feedback) = feedback_rx.recv() => {
+                        gamepads.feedback(feedback);
+                        continue;
+                    }
+                    _ = tick.tick() => {}
+                    Ok(()) = input_events.recv() => {}
+                    _ = tokio::time::sleep_until(
+                        repeat_sparse.unwrap_or_else(Instant::now).into()
+                    ), if repeat_sparse.is_some() => {}
+                }
+                {
+                    let now = Instant::now();
+                    let next_seq = sequence.wrapping_add(1);
+                    if let Some(report) = gamepads.full_snapshot(next_seq) {
+                        let changed = last_snapshot
+                            .as_ref()
+                            .is_none_or(|prev| prev[2..] != report[2..]);
+                        let full_due = now.duration_since(last_full_sent) >= Duration::from_secs(2);
+                        let repeat_due = repeat_sparse.is_some_and(|deadline| now >= deadline);
+                        if changed || full_due || repeat_due {
+                            sequence = next_seq;
+                            let sparse = crate::gamepad::sparse_snapshot_for_update(
+                                last_snapshot.as_deref(),
+                                &report,
+                                full_due,
+                            );
+                            last_snapshot = Some(report.clone());
+                            last_heartbeat = now;
+                            if let Some(sparse) = sparse {
+                                let pkt =
+                                    encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
+                                if socket_gp.send(&pkt).await.is_ok() {
+                                    // Repeat changed state after 16 ms. Input notifications must not
+                                    // consume the repeat early or reset its deadline.
+                                    repeat_sparse =
+                                        changed.then_some(now + Duration::from_millis(16));
                                 } else {
-                                    let message = encode_websocket_control(report, binary_ws_input_gp);
+                                    let message = encode_websocket_control(
+                                        report.clone(),
+                                        binary_ws_input_gp,
+                                    );
                                     if write_gp.lock().await.send(message).await.is_err() {
                                         break;
                                     }
                                     last_full_sent = now;
-                                    repeat_sparse = false;
+                                    repeat_sparse = None;
                                 }
-                            } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
-                                last_heartbeat = now;
-                                let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &[11]);
-                                let _ = socket_gp.send(&pkt).await;
+                            } else {
+                                let message = encode_websocket_control(report, binary_ws_input_gp);
+                                if write_gp.lock().await.send(message).await.is_err() {
+                                    break;
+                                }
+                                last_full_sent = now;
+                                repeat_sparse = None;
                             }
-                        } else if last_snapshot.is_some() {
-                            sequence = next_seq;
-                            last_snapshot = None;
-                            last_full_sent = now;
-                            repeat_sparse = false;
-                            let detach = [2u8, sequence, 0];
-                            let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
-                            if write_gp.lock().await.send(message).await.is_err() {
-                                break;
-                            }
+                        } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
+                            last_heartbeat = now;
+                            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &[11]);
+                            let _ = socket_gp.send(&pkt).await;
+                        }
+                    } else if last_snapshot.is_some() {
+                        sequence = next_seq;
+                        last_snapshot = None;
+                        last_full_sent = now;
+                        repeat_sparse = None;
+                        let detach = [2u8, sequence, 0];
+                        let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
+                        if write_gp.lock().await.send(message).await.is_err() {
+                            break;
                         }
                     }
                 }
