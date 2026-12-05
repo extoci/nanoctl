@@ -114,9 +114,16 @@ impl DeltaAccumulator {
     }
 
     #[cfg(any(target_os = "windows", test))]
-    pub(crate) fn wait_and_drain(&self, timeout: std::time::Duration) -> (i32, i32) {
+    pub(crate) fn wait_and_drain(
+        &self,
+        timeout: std::time::Duration,
+        stopped: impl Fn() -> bool,
+    ) -> (i32, i32) {
         let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if stopped() {
+                return (0, 0);
+            }
             let out = self.take(&mut delta);
             if out != (0, 0) {
                 return out;
@@ -130,6 +137,14 @@ impl DeltaAccumulator {
                 return self.take(&mut delta);
             }
         }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn wake_waiter(&self) {
+        // Pair notification with the predicate check so shutdown cannot be
+        // missed between checking the stop flag and entering the condvar wait.
+        let _delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.notify_one();
     }
 }
 
@@ -481,7 +496,10 @@ mod tests {
             producer.add(7.0, -5.0);
         });
         let started = std::time::Instant::now();
-        assert_eq!(deltas.wait_and_drain(std::time::Duration::from_secs(2)), (7, -5));
+        assert_eq!(
+            deltas.wait_and_drain(std::time::Duration::from_secs(2), || false),
+            (7, -5)
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_millis(500),
             "input wait did not wake promptly: {:?}",
