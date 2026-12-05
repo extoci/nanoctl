@@ -319,14 +319,13 @@ impl RateController {
                 rate_scale = self.rate_scale,
                 "video local backpressure ignored while sender is below target"
             );
-            crate::diagnostics::event(
-                "host.video.localBackpressureSuppressed",
+            crate::diagnostics::event_lazy("host.video.localBackpressureSuppressed", || {
                 serde_json::json!({
                     "targetKbps": self.reported.bitrate_kbps,
                     "sendKbps": self.send_kbps,
                     "rateScale": self.rate_scale,
-                }),
-            );
+                })
+            });
             return None;
         }
         if self
@@ -357,8 +356,7 @@ impl RateController {
             send_kbps = self.send_kbps,
             "video rate decision"
         );
-        crate::diagnostics::event(
-            "host.video.rateDecision",
+        crate::diagnostics::event_lazy("host.video.rateDecision", || {
             serde_json::json!({
                 "reason": "local-backpressure",
                 "previousKbps": previous_rate,
@@ -368,8 +366,8 @@ impl RateController {
                 "sendKbps": self.send_kbps,
                 "ceilingKbps": self.ceiling,
                 "rateScale": self.rate_scale,
-            }),
-        );
+            })
+        });
         if changed {
             self.reported = decision;
             Some(decision)
@@ -711,8 +709,7 @@ impl RateController {
                 send_kbps = self.send_kbps,
                 "video rate decision"
             );
-            crate::diagnostics::event(
-                "host.video.rateDecision",
+            crate::diagnostics::event_lazy("host.video.rateDecision", || {
                 serde_json::json!({
                     "reason": reason,
                     "previousKbps": previous_rate,
@@ -732,8 +729,8 @@ impl RateController {
                     "rateScale": self.rate_scale,
                     "appLimited": self.app_limited,
                     "lossEvidence": sample.loss_evidence,
-                }),
-            );
+                })
+            });
         }
         if changed {
             self.reported = decision;
