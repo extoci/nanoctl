@@ -3787,21 +3787,27 @@ pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'s
 
 type EncoderProbe = (&'static str, &'static str);
 
+#[derive(Default)]
+struct EncoderProbeEntries {
+    generation: u64,
+    probes: HashMap<EncoderPreference, EncoderProbe>,
+}
+
 struct EncoderProbeCache {
-    probes: Mutex<HashMap<EncoderPreference, EncoderProbe>>,
+    entries: Mutex<EncoderProbeEntries>,
     probe_lock: Mutex<()>,
 }
 
 impl EncoderProbeCache {
     fn new() -> Self {
         Self {
-            probes: Mutex::new(HashMap::new()),
+            entries: Mutex::new(EncoderProbeEntries::default()),
             probe_lock: Mutex::new(()),
         }
     }
 
-    fn probes(&self) -> MutexGuard<'_, HashMap<EncoderPreference, EncoderProbe>> {
-        self.probes.lock().unwrap_or_else(PoisonError::into_inner)
+    fn entries(&self) -> MutexGuard<'_, EncoderProbeEntries> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn probe(
@@ -3809,23 +3815,36 @@ impl EncoderProbeCache {
         preference: EncoderPreference,
         probe: impl FnOnce() -> Result<EncoderProbe>,
     ) -> Result<EncoderProbe> {
-        if let Some(probed) = self.probes().get(&preference).copied() {
+        if let Some(probed) = self.entries().probes.get(&preference).copied() {
             return Ok(probed);
         }
         let _probe_guard = self
             .probe_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(probed) = self.probes().get(&preference).copied() {
-            return Ok(probed);
-        }
+        let generation = {
+            let entries = self.entries();
+            if let Some(probed) = entries.probes.get(&preference).copied() {
+                return Ok(probed);
+            }
+            entries.generation
+        };
         let probed = probe()?;
-        self.probes().insert(preference, probed);
+        let mut entries = self.entries();
+        // Native activation failures invalidate this cache too. A successful
+        // software fallback after such a failure is returned to this caller,
+        // but the next request must retry hardware. Never lock probe_lock in
+        // invalidate: native probing calls it while this probe is in flight.
+        if entries.generation == generation {
+            entries.probes.insert(preference, probed);
+        }
         Ok(probed)
     }
 
     fn invalidate(&self) {
-        self.probes().clear();
+        let mut entries = self.entries();
+        entries.generation = entries.generation.wrapping_add(1);
+        entries.probes.clear();
     }
 }
 
@@ -3838,8 +3857,8 @@ fn encoder_probe_cache() -> &'static EncoderProbeCache {
 /// Successful H.264 backend validation reused across connection setup. Failures are
 /// deliberately not cached: a driver or device may recover, and the next capability
 /// request validates it again. `invalidate_encoder_probe_cache` drops successes when
-/// any hardware backend open fails, so stale hardware validation cannot survive an
-/// encoder/device change that the platform reports at encode time.
+/// any hardware backend open fails. In-flight probes from the old generation cannot
+/// refill the cache, including successful software fallback after hardware failure.
 pub fn cached_encoder_probe(preference: EncoderPreference) -> Result<EncoderProbe> {
     encoder_probe_cache().probe(preference, || probe_encoder(preference))
 }
@@ -5726,6 +5745,102 @@ mod tests {
             ("hardware-test", "test backend")
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn encoder_probe_cache_invalidation_during_probe_rejects_stale_fill() {
+        use std::sync::{Arc, Barrier};
+        let cache = Arc::new(EncoderProbeCache::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = {
+            let (cache, entered, release) = (cache.clone(), entered.clone(), release.clone());
+            std::thread::spawn(move || {
+                cache
+                    .probe(EncoderPreference::Auto, || {
+                        entered.wait();
+                        release.wait();
+                        Ok(("old-device", "old device"))
+                    })
+                    .unwrap()
+            })
+        };
+        entered.wait();
+        cache.invalidate();
+        release.wait();
+        assert_eq!(worker.join().unwrap().0, "old-device");
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || Ok(("new-device", "new device")))
+                .unwrap()
+                .0,
+            "new-device"
+        );
+    }
+
+    #[test]
+    fn encoder_probe_cache_retries_hardware_after_degraded_auto_success() {
+        let cache = EncoderProbeCache::new();
+        let degraded = cache
+            .probe(EncoderPreference::Auto, || {
+                // Same callback as a native hardware-open failure during probing.
+                // It must neither deadlock nor cache the eventual software success.
+                cache.invalidate();
+                Ok(("software-openh264", "OpenH264"))
+            })
+            .unwrap();
+        assert_eq!(degraded.0, "software-openh264");
+        assert!(cache.entries().probes.is_empty());
+        let recovered = cache
+            .probe(EncoderPreference::Auto, || Ok(("hardware", "recovered")))
+            .unwrap();
+        assert_eq!(recovered.0, "hardware");
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || panic!(
+                    "clean success must be cached"
+                ))
+                .unwrap(),
+            recovered
+        );
+        // An explicit software selection is clean and remains cacheable.
+        cache
+            .probe(EncoderPreference::Software, || {
+                Ok(("software-openh264", "OpenH264"))
+            })
+            .unwrap();
+        cache
+            .probe(EncoderPreference::Software, || {
+                panic!("software success must be cached")
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn encoder_probe_cache_serializes_concurrent_misses() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let cache = Arc::new(EncoderProbeCache::new());
+        let start = Arc::new(Barrier::new(8));
+        let calls = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (cache, start, calls) = (cache.clone(), start.clone(), calls.clone());
+                scope.spawn(move || {
+                    start.wait();
+                    cache
+                        .probe(EncoderPreference::Auto, || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(("hardware", "test backend"))
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
