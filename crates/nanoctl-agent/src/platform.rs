@@ -71,28 +71,39 @@ pub fn capabilities(
     system_audio_enabled: bool,
     encoder_preference: EncoderPreference,
 ) -> Capabilities {
-    let displays = display_capabilities();
-    let input = input_available();
-    let encoder_backends = {
-        #[cfg(feature = "media")]
-        {
-            match crate::media::cached_encoder_probe(encoder_preference) {
-                Ok((id, _))
-                    if id != "software-openh264"
-                        && matches!(encoder_preference, EncoderPreference::Auto) =>
-                {
-                    vec![id, "software-openh264"]
+    let (displays, input, encoder_backends) = std::thread::scope(|scope| {
+        let host_hardware = scope.spawn(|| (display_capabilities(), input_available()));
+        let encoder_backends = scope.spawn(|| {
+            #[cfg(feature = "media")]
+            {
+                match crate::media::cached_encoder_probe(encoder_preference) {
+                    Ok((id, _))
+                        if id != "software-openh264"
+                            && matches!(encoder_preference, EncoderPreference::Auto) =>
+                    {
+                        vec![id, "software-openh264"]
+                    }
+                    Ok((id, _)) => vec![id],
+                    Err(_) => Vec::new(),
                 }
-                Ok((id, _)) => vec![id],
-                Err(_) => Vec::new(),
             }
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            let _ = encoder_preference;
-            Vec::new()
-        }
-    };
+            #[cfg(not(feature = "media"))]
+            {
+                let _ = encoder_preference;
+                Vec::new()
+            }
+        });
+        let (displays, input) = host_hardware
+            .join()
+            .expect("host capability probe panicked");
+        (
+            displays,
+            input,
+            encoder_backends
+                .join()
+                .expect("encoder capability probe panicked"),
+        )
+    });
     let encoder_ready = !encoder_backends.is_empty();
     let readiness = if !cfg!(feature = "media") {
         "encoder-unavailable"
