@@ -552,7 +552,10 @@ impl SessionInput {
         // Re-check while holding the input lock. Admission increments before
         // queueing, so any reliable message that arrived before this dispatch
         // won the lock is visible here and must keep worker ordering.
-        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+        if !reliable.is_idle()
+            || self.revoked.load(Ordering::Acquire)
+            || !input.can_dispatch_inline(bytes)
+        {
             #[cfg(test)]
             FAST_KEY_STATS[3].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -632,12 +635,17 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && (critical[1] & 0x03) <= 2
 }
 
-#[cfg(feature = "media")]
-fn is_low_latency_input(bytes: &[u8]) -> bool {
+#[cfg(any(feature = "media", test))]
+pub(crate) fn is_low_latency_input(bytes: &[u8]) -> bool {
     // Input wire v3 pointer/key packets are a few SendInput calls at most.
     // Text and gamepad updates can do unbounded or driver-dependent work, so
     // those keep using the blocking pool.
-    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14 | 20))
+    if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
+        // Sequenced text can inject an unbounded string; keep it on the
+        // blocking input pool while bounded keys/clicks stay low-latency.
+        return matches!(bytes.get(5).copied(), Some(3 | 5 | 7 | 13));
+    }
+    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
 }
 
 #[cfg(feature = "media")]
@@ -668,6 +676,7 @@ async fn dispatch_control(
     // rather than risking input reordering or blocking a runtime worker.
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
+        && input.can_dispatch_inline(&bytes)
     {
         if input_revoked.load(Ordering::Acquire) {
             return Ok(Ok(None));
@@ -829,6 +838,29 @@ mod tests {
         ] {
             assert!(!is_fast_reliable_input(packet), "packet {packet:x?}");
         }
+    }
+
+    #[test]
+    fn sequenced_text_stays_off_low_latency_lane() {
+        assert!(is_low_latency_input(&[
+            BINARY_SEQUENCED_INPUT,
+            0,
+            0,
+            0,
+            0,
+            5,
+            0
+        ]));
+        assert!(!is_low_latency_input(&[
+            BINARY_SEQUENCED_INPUT,
+            0,
+            0,
+            0,
+            0,
+            6,
+            0,
+            0
+        ]));
     }
 
     #[tokio::test]

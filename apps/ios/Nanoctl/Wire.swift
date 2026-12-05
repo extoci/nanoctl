@@ -156,6 +156,7 @@ struct HostInfo: Decodable {
         let binaryWebSocketInput: Bool?
         let sequencedInput: Bool?
         let sequencedInputRecovery: Bool?
+        let sequencedTextInput: Bool?
         let gamepadExtended: Bool?
     }
 
@@ -198,9 +199,18 @@ struct ServerMessage: Decodable {
 enum SequencedInputWire {
     static let kind: UInt8 = 20
     static let recoveryKind: UInt8 = 21
+    static let maxSequencedTextBytes = 128
 
-    static func isCritical(_ payload: Data) -> Bool {
+    static func isCritical(_ payload: Data, allowText: Bool = false) -> Bool {
         guard let inner = payload.first else { return false }
+        if inner == 6 {
+            guard allowText else { return false }
+            // Chat/IME text is latency-critical, but large strings do not
+            // belong in duplicated UDP datagrams or ahead of bounded keys.
+            guard payload.count >= 3 else { return false }
+            let length = Int(payload[1]) | (Int(payload[2]) << 8)
+            return length <= maxSequencedTextBytes && payload.count == length + 3
+        }
         return inner == 3 || inner == 5 || inner == 7 || inner == 13
     }
 
