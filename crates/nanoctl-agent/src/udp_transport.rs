@@ -1736,6 +1736,7 @@ impl UdpHostSession {
         let video_stream = Arc::new(VideoStream {
             udp_sink: udp_sink.clone(),
             needs_keyframe: AtomicBool::new(true),
+            roam_keyframe_requests: AtomicU64::new(0),
         });
         #[cfg(feature = "media")]
         let input = if allow_remote_input {
@@ -1972,6 +1973,9 @@ impl UdpHostSession {
                         #[cfg(feature = "media")]
                         {
                             video_stream.needs_keyframe.store(true, Ordering::Release);
+                            video_stream
+                                .roam_keyframe_requests
+                                .fetch_add(1, Ordering::AcqRel);
                             keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                         }
                         tracing::info!("UDP peer roamed; requesting immediate keyframe");
@@ -3138,6 +3142,14 @@ mod tests {
         );
         assert_eq!(session.roam_count(), 0);
         #[cfg(feature = "media")]
+        assert_eq!(
+            session
+                .video_stream()
+                .roam_keyframe_requests
+                .load(Ordering::Acquire),
+            0
+        );
+        #[cfg(feature = "media")]
         let kf_before_roam = *kf_rx.borrow_and_update();
 
         // Intruder with wrong token must not hijack peer_addr or increment roam_count.
@@ -3164,6 +3176,14 @@ mod tests {
         );
         assert!(roam_started.elapsed() < Duration::from_millis(200));
         assert_eq!(session.roam_count(), 1);
+        #[cfg(feature = "media")]
+        assert_eq!(
+            session
+                .video_stream()
+                .roam_keyframe_requests
+                .load(Ordering::Acquire),
+            1
+        );
         #[cfg(feature = "media")]
         assert!(
             *kf_rx.borrow_and_update() > kf_before_roam,
@@ -3684,6 +3704,9 @@ pub(crate) enum ConnectionState {
 pub(crate) struct VideoStream {
     pub udp_sink: Arc<UdpVideoSink>,
     pub needs_keyframe: AtomicBool,
+    /// Authenticated endpoint roams require one decoder-recovery IDR even if
+    /// ordinary keyframe requests are still inside their congestion cooldown.
+    pub roam_keyframe_requests: AtomicU64,
 }
 
 #[cfg(test)]
