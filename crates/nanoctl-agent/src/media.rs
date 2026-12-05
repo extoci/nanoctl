@@ -2891,6 +2891,22 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn production_selected(
+        bitrate_kbps: u32,
+        max_fps: u16,
+        latency_mode: LatencyMode,
+        dimensions: (u32, u32),
+    ) -> Result<Self> {
+        Self::new(
+            EncoderPreference::Auto,
+            bitrate_kbps,
+            max_fps,
+            latency_mode,
+            dimensions,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn software_selected(
         force_openh264: bool,
         bitrate_kbps: u32,
@@ -3164,7 +3180,7 @@ impl EncoderBackend {
             .map_or_else(|| self.software_backend().0, |hardware| hardware.name)
     }
 
-    fn id(&self) -> &'static str {
+    pub(crate) fn id(&self) -> &'static str {
         self.selected_hardware()
             .map_or_else(|| self.software_backend().1, |hardware| hardware.id)
     }
