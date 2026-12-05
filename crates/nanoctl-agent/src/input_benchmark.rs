@@ -1713,6 +1713,24 @@ mod windows {
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert(
+                "clicks".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
+            );
+        }
+        let gamepad_start = gamepad_reports
+            .as_ref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let sends_start = gamepad_sends.snapshot();
+        let phase_started = Instant::now();
         let mut wheels = Measurements::default();
         for index in 0..32 {
             wheels.record(Some(
@@ -1722,7 +1740,7 @@ mod windows {
 
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
-                "clicks".into(),
+                "wheels".into(),
                 workload::Phase::measured(
                     sends_start,
                     gamepad_sends.snapshot(),
