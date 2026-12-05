@@ -51,6 +51,10 @@ impl UdpPacer {
     // and 1.2s keyframe assembly windows, including on older viewers.
     const DELTA_PACING_BUDGET: Duration = Duration::from_millis(100);
     const KEYFRAME_PACING_BUDGET: Duration = Duration::from_millis(600);
+    // One bounded startup burst: the network is necessarily idle before the first
+    // decodable frame, so smoothing that small IDR at the conservative startup rate
+    // only delays playback. Larger keyframes still use normal pacing past this cap.
+    const INITIAL_KEYFRAME_BURST_BYTES: usize = 24 * 1024;
 
     fn new(now: Instant) -> Self {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
@@ -75,6 +79,13 @@ impl UdpPacer {
         // that frame over its budget when the ordinary rate would take longer.
         self.frame_floor = wire_bytes as f64 / budget.as_secs_f64();
         self.tokens = self.tokens.min(self.burst());
+    }
+
+    fn start_initial_keyframe_frame(&mut self, wire_bytes: usize, target_kbps: u32, now: Instant) {
+        self.start_frame(wire_bytes, target_kbps, true, now);
+        self.tokens = self
+            .tokens
+            .max(wire_bytes.min(Self::INITIAL_KEYFRAME_BURST_BYTES) as f64);
     }
 
     fn finish_frame(&mut self, now: Instant) {
@@ -138,7 +149,10 @@ impl UdpPacer {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.rate()).min(self.burst());
+        let refilled = (self.tokens + elapsed * self.rate()).min(self.burst());
+        // Never confiscate an explicit over-cap startup credit while its frame is
+        // draining; finish_frame restores the ordinary burst ceiling afterward.
+        self.tokens = self.tokens.max(refilled);
         self.last_refill = now;
     }
 
@@ -1102,6 +1116,7 @@ pub struct UdpVideoSink {
     token: u64,
     connected: AtomicBool,
     peer_caps: AtomicU8,
+    initial_keyframe_burst_pending: AtomicBool,
     pacing: Mutex<UdpPacer>,
     repair: Mutex<VideoRepairCache>,
     repair_bytes: AtomicU64,
@@ -1124,6 +1139,7 @@ impl UdpVideoSink {
             token,
             connected: AtomicBool::new(false),
             peer_caps: AtomicU8::new(0),
+            initial_keyframe_burst_pending: AtomicBool::new(true),
             pacing: Mutex::new(UdpPacer::new(Instant::now())),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
@@ -1172,8 +1188,17 @@ impl UdpVideoSink {
     }
 
     pub(crate) fn start_video_frame(&self, bytes: usize, target_kbps: u32, keyframe: bool) {
+        let initial_keyframe = keyframe
+            && self.is_connected()
+            && self
+                .initial_keyframe_burst_pending
+                .swap(false, Ordering::AcqRel);
         let mut pacing = self.pacing.lock().unwrap();
-        pacing.start_frame(bytes, target_kbps, keyframe, Instant::now());
+        if initial_keyframe {
+            pacing.start_initial_keyframe_frame(bytes, target_kbps, Instant::now());
+        } else {
+            pacing.start_frame(bytes, target_kbps, keyframe, Instant::now());
+        }
     }
 
     pub(crate) fn finish_video_frame(&self) {
@@ -2815,6 +2840,50 @@ mod tests {
         assert_eq!(rtt.loss_evidence, 0);
 
         session.close().await;
+    }
+
+    #[test]
+    fn initial_keyframe_burst_is_bounded_and_one_shot() {
+        let start = Instant::now();
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let mut pacer = UdpPacer::new(start);
+        let initial_parts = 10;
+        pacer.start_initial_keyframe_frame(initial_parts * datagram, 250, start);
+        for _ in 0..initial_parts {
+            assert!(pacer.delay_for(datagram, start).is_zero());
+        }
+        pacer.finish_frame(start);
+
+        let restart = start + Duration::from_secs(1);
+        pacer.start_frame(initial_parts * datagram, 250, true, restart);
+        let mut ordinary_immediate = 0;
+        for _ in 0..initial_parts {
+            if !pacer.delay_for(datagram, restart).is_zero() {
+                break;
+            }
+            ordinary_immediate += 1;
+        }
+        assert!(
+            ordinary_immediate <= 4,
+            "later keyframes keep the ordinary four-packet burst, got {ordinary_immediate}"
+        );
+
+        let mut bounded = UdpPacer::new(start);
+        let parts = 40;
+        bounded.start_initial_keyframe_frame(parts * datagram, 250, start);
+        let mut initial_immediate = 0;
+        for _ in 0..parts {
+            if !bounded.delay_for(datagram, start).is_zero() {
+                break;
+            }
+            initial_immediate += 1;
+        }
+        assert_eq!(
+            initial_immediate,
+            UdpPacer::INITIAL_KEYFRAME_BURST_BYTES / datagram,
+            "only the bounded startup credit drains immediately"
+        );
+        assert!(initial_immediate < parts);
     }
 
     #[test]
