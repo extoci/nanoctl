@@ -156,6 +156,37 @@ struct MotionReceivers {
     wheel: tokio::sync::mpsc::Receiver<Bytes>,
     gamepad: tokio::sync::mpsc::Receiver<Bytes>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
+    next_lane: usize,
+}
+
+const MOTION_LANE_COUNT: usize = 19;
+
+impl MotionReceivers {
+    fn take_ready_report(&mut self) -> Option<Bytes> {
+        // Start after the last served lane. Even continuously ready pointer
+        // and wheel producers cannot postpone a queued gamepad release.
+        for offset in 0..MOTION_LANE_COUNT {
+            let lane = (self.next_lane + offset) % MOTION_LANE_COUNT;
+            let report = match lane {
+                0 => self.wheel.try_recv().ok(),
+                1 => self.pointer.take_step(),
+                2 => self.gamepad.try_recv().ok(),
+                index => {
+                    let receiver = &mut self.extended_gamepads[index - 3];
+                    if receiver.has_changed().unwrap_or(false) {
+                        receiver.borrow_and_update().clone()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if report.is_some() {
+                self.next_lane = (lane + 1) % MOTION_LANE_COUNT;
+                return report;
+            }
+        }
+        None
+    }
 }
 
 fn extended_lane(slot: usize, sublane: usize) -> usize {
@@ -184,6 +215,7 @@ fn motion_channel() -> (MotionSenders, MotionReceivers) {
             extended_gamepads: extended_receivers
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
+            next_lane: 0,
         },
     )
 }
@@ -227,6 +259,9 @@ impl InputReceiver {
         match self {
             Self::Reliable(receiver) => receiver.recv().await,
             Self::Motion(slots) => loop {
+                if let Some(report) = slots.take_ready_report() {
+                    return Some(report);
+                }
                 enum Lane {
                     Pointer,
                     Wheel(Bytes),
@@ -274,13 +309,22 @@ impl InputReceiver {
                     changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
                 }?;
                 match lane {
-                    Lane::Wheel(report) | Lane::Gamepad(report) => return Some(report),
+                    Lane::Wheel(report) => {
+                        slots.next_lane = 1;
+                        return Some(report);
+                    }
+                    Lane::Gamepad(report) => {
+                        slots.next_lane = 3;
+                        return Some(report);
+                    }
                     Lane::Pointer => {
                         if let Some(bytes) = slots.pointer.take_step() {
+                            slots.next_lane = 2;
                             return Some(bytes);
                         }
                     }
                     Lane::Extended(index) => {
+                        slots.next_lane = (index + 4) % MOTION_LANE_COUNT;
                         return slots.extended_gamepads[index].borrow_and_update().clone();
                     }
                 }
@@ -791,6 +835,51 @@ fn spawn_input_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn continuous_pointer_and_wheel_cannot_starve_gamepad_release() {
+        for feed_wheel in [false, true] {
+            let (slots, receiver) = motion_channel();
+            let mut receiver = InputReceiver::Motion(Box::new(receiver));
+            // A sparse report with zero buttons releases the previously held pad.
+            let release = Bytes::from_static(&[12, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            slots.gamepad.send(release.clone()).await.unwrap();
+            let extended = Bytes::from_static(&[17, 3, 1]);
+            slots.extended_gamepads[15]
+                .send(Some(extended.clone()))
+                .unwrap();
+            let mut release_delivered = false;
+            let mut extended_delivered = false;
+            // Refill both high-rate producers before each dispatch, including all
+            // coalesced extended lanes. No scheduler timing is needed to reproduce
+            // the old biased-select starvation.
+            for _ in 0..19 {
+                slots.pointer.push_relative(1, 0);
+                if feed_wheel {
+                    slots
+                        .wheel
+                        .try_send(Bytes::from_static(&[4, 0, 0, 0, 0, 0]))
+                        .unwrap();
+                }
+                for index in 0..15 {
+                    slots.extended_gamepads[index]
+                        .send(Some(Bytes::from_static(&[16, 0, 0])))
+                        .unwrap();
+                }
+                let report = receiver.recv().await.unwrap();
+                release_delivered |= report == release;
+                extended_delivered |= report == extended;
+            }
+            assert!(
+                release_delivered,
+                "continuous motion starved the gamepad release"
+            );
+            assert!(
+                extended_delivered,
+                "continuous motion starved the last extended lane"
+            );
+        }
+    }
 
     #[test]
     fn fast_reliable_input_includes_only_self_contained_pointer_lock_clicks() {
