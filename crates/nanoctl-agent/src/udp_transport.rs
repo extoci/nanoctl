@@ -2581,6 +2581,8 @@ mod tests {
         // during the idle gap between frames.
         now += Duration::from_millis(16);
         pacer.note_link_stats(60, 0, 10, now);
+        // Proof changes the ceiling. Credit still comes from normal refill.
+        now += Duration::from_millis(16);
         for frame in 0..10 {
             let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
             assert!(
