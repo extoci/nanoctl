@@ -26,7 +26,7 @@ import tempfile
 import re
 from pathlib import Path
 
-SCENARIO = "gaming_video_1080p60_25mbps_motion120hz"
+SCENARIO = "gaming_video_1080p60_25mbps_motion120hz_wheel30hz"
 METRICS = [
     "mouse_down_host_queue_ms",
     "mouse_up_host_queue_ms",
@@ -178,7 +178,8 @@ def coverage(data):
         counts = {key: summary[key] for key in ("attempted", "succeeded", "timed_out")}
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError(f"invalid probe counts: {metric}")
-        if counts["attempted"] <= 0 or counts["succeeded"] != len(metrics[metric]) or counts["attempted"] != counts["succeeded"] + counts["timed_out"]:
+        expected_samples = counts["attempted"] if metric == "wheel_host_queue_ms" else counts["succeeded"]
+        if counts["attempted"] <= 0 or expected_samples != len(metrics[metric]) or counts["attempted"] != counts["succeeded"] + counts["timed_out"]:
             raise ValueError(f"inconsistent probe counts: {metric}")
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 for value in metrics[metric]):
             raise ValueError(f"invalid latency: {metric}")
