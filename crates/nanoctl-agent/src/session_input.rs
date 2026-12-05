@@ -1,14 +1,47 @@
 use bytes::Bytes;
 use std::sync::Arc;
 #[cfg(feature = "media")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(feature = "media", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
 
+#[cfg(any(feature = "media", test))]
+#[derive(Default)]
+struct ReliableOrdering {
+    admitted: AtomicU64,
+    completed: AtomicU64,
+}
+
+#[derive(Clone)]
+struct ReliableInputSender {
+    sender: tokio::sync::mpsc::Sender<Bytes>,
+    #[cfg(any(feature = "media", test))]
+    ordering: Arc<ReliableOrdering>,
+}
+
+impl ReliableInputSender {
+    fn new(sender: tokio::sync::mpsc::Sender<Bytes>) -> Self {
+        Self {
+            sender,
+            #[cfg(any(feature = "media", test))]
+            ordering: Arc::new(ReliableOrdering::default()),
+        }
+    }
+
+    #[cfg(any(feature = "media", test))]
+    fn is_idle(&self) -> bool {
+        !self.sender.is_closed()
+            && self.ordering.admitted.load(Ordering::Acquire)
+                == self.ordering.completed.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 enum InputSender {
-    Reliable(tokio::sync::mpsc::Sender<Bytes>),
+    Reliable(ReliableInputSender),
     Motion(Box<MotionSenders>),
 }
 
@@ -266,8 +299,21 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
     }
     let (accepted, lane, queue_depth, coalesced) = match sender {
         InputSender::Reliable(sender) => {
-            let depth = RELIABLE_CONTROL_QUEUE_CAPACITY.saturating_sub(sender.capacity()) as u32;
-            (sender.send(bytes).await.is_ok(), "reliable", depth, false)
+            let depth =
+                RELIABLE_CONTROL_QUEUE_CAPACITY.saturating_sub(sender.sender.capacity()) as u32;
+            // A cancelled capacity wait must not leave an admission behind.
+            // Publish synchronously after counting, so the fast path also sees
+            // messages that the worker has received but not yet completed.
+            let accepted = match sender.sender.reserve().await {
+                Ok(permit) => {
+                    #[cfg(any(feature = "media", test))]
+                    sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
+                    permit.send(bytes);
+                    true
+                }
+                Err(_) => false,
+            };
+            (accepted, "reliable", depth, false)
         }
         InputSender::Motion(slots) => {
             if let Some(index) = extended_gamepad_lane_index(&bytes) {
@@ -319,12 +365,82 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
         InputAdmission::Closed
     }
 }
+/// Keep the queue receivers on the caller until the dedicated runtime starts.
+/// A failed thread spawn drops its closure, so moving receivers directly into
+/// that closure would leave no workers available for the fallback.
+#[cfg(feature = "media")]
+fn start_input_workers(
+    workers: impl FnOnce() -> Vec<tokio::task::JoinHandle<()>> + Send + 'static,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    start_input_workers_with(
+        workers,
+        |thread| {
+            std::thread::Builder::new()
+                .name("nanoctl-input".into())
+                .spawn(thread)
+        },
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("nanoctl-input-worker")
+                .enable_all()
+                .build()
+        },
+    )
+}
+
+#[cfg(any(feature = "media", test))]
+fn start_input_workers_with(
+    workers: impl FnOnce() -> Vec<tokio::task::JoinHandle<()>> + Send + 'static,
+    spawn_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    build_runtime: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let workers = Arc::new(std::sync::Mutex::new(Some(workers)));
+    let thread_workers = workers.clone();
+    let (ready, startup) = std::sync::mpsc::sync_channel(1);
+    let thread = spawn_thread(Box::new(move || {
+        let runtime = match build_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            let workers = thread_workers.lock().unwrap().take().unwrap()();
+            let _ = ready.send(Ok(()));
+            for worker in workers {
+                let _ = worker.await;
+            }
+        });
+    }));
+    let error = match thread {
+        Ok(thread) => match startup.recv() {
+            Ok(Ok(())) => return Vec::new(),
+            result => {
+                let _ = thread.join();
+                match result {
+                    Ok(Err(error)) => error,
+                    Err(error) => std::io::Error::other(error),
+                    Ok(Ok(())) => unreachable!(),
+                }
+            }
+        },
+        Err(error) => error,
+    };
+    tracing::warn!(%error, "cannot start dedicated input runtime; using session runtime");
+    let workers = workers.lock().unwrap().take().unwrap();
+    workers()
+}
+
 /// Input queues and OS workers for native UDP sessions.
 #[cfg(feature = "media")]
 #[derive(Clone)]
 pub(crate) struct SessionInput {
     reliable: InputSender,
     motion: InputSender,
+    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    revoked: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "media")]
@@ -337,34 +453,90 @@ impl SessionInput {
         revoked: Arc<AtomicBool>,
     ) -> (Self, Vec<tokio::task::JoinHandle<()>>) {
         let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let reliable = ReliableInputSender::new(reliable);
+        let reliable_ordering = reliable.ordering.clone();
         let (motion, motion_receiver) = motion_channel();
-        let tasks = vec![
-            spawn_input_worker(
-                InputReceiver::Reliable(receiver),
-                input.clone(),
-                crate::input::InputLane::Reliable,
-                Some(display),
-                Some(feedback),
-                shutdown.clone(),
-                revoked.clone(),
-            ),
-            spawn_input_worker(
-                InputReceiver::Motion(Box::new(motion_receiver)),
-                input,
-                crate::input::InputLane::PointerMotion,
-                None,
-                None,
-                shutdown,
-                revoked,
-            ),
-        ];
+        let worker_input = input.clone();
+        let worker_revoked = revoked.clone();
+        let tasks = start_input_workers(move || {
+            vec![
+                spawn_input_worker(
+                    InputReceiver::Reliable(receiver),
+                    worker_input.clone(),
+                    crate::input::InputLane::Reliable,
+                    Some(display),
+                    Some(feedback),
+                    shutdown.clone(),
+                    worker_revoked.clone(),
+                    Some(reliable_ordering),
+                ),
+                spawn_input_worker(
+                    InputReceiver::Motion(Box::new(motion_receiver)),
+                    worker_input,
+                    crate::input::InputLane::PointerMotion,
+                    None,
+                    None,
+                    shutdown,
+                    worker_revoked,
+                    None,
+                ),
+            ]
+        });
         (
             Self {
                 reliable: InputSender::Reliable(reliable),
                 motion: InputSender::Motion(Box::new(motion)),
+                input,
+                revoked,
             },
             tasks,
         )
+    }
+
+    /// Dispatch a key event in the already-awake network task when the reliable
+    /// lane is provably idle. Keys do not depend on display geometry. The
+    /// admission/completion counters include messages the worker has popped but
+    /// not finished, so a successful direct dispatch cannot overtake reliable
+    /// input that is still queued or executing.
+    pub(crate) fn try_fast_reliable_key(&self, bytes: &[u8]) -> bool {
+        if !matches!(bytes.first().copied(), Some(5 | 13)) {
+            return false;
+        }
+        let InputSender::Reliable(reliable) = &self.reliable else {
+            return false;
+        };
+        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut input) = self.input.try_lock() else {
+            return false;
+        };
+        // Re-check while holding the input lock. Admission increments before
+        // queueing, so any reliable message that arrived before this dispatch
+        // won the lock is visible here and must keep worker ordering.
+        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        if crate::flight_recorder::enabled() {
+            let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: "reliable",
+                kind,
+                opcode,
+                byte_len: bytes.len() as u32,
+                queue_depth: 0,
+                coalesced: false,
+                dropped: false,
+                redacted,
+            });
+        }
+        if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
+            tracing::warn!(error = %error, "control message rejected");
+            if error.downcast_ref::<enigo::InputError>().is_some() {
+                tracing::warn!("host OS blocked remote input");
+            }
+        }
+        true
     }
 
     pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
@@ -375,6 +547,60 @@ impl SessionInput {
         };
         let _ = admit_input_message(sender, bytes).await;
     }
+}
+
+#[cfg(feature = "media")]
+fn is_low_latency_input(bytes: &[u8]) -> bool {
+    // Input wire v3 pointer/key packets are a few SendInput calls at most.
+    // Text and gamepad updates can do unbounded or driver-dependent work, so
+    // those keep using the blocking pool.
+    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
+}
+
+#[cfg(feature = "media")]
+fn dispatch_locked(
+    input: &mut crate::input::InputController,
+    bytes: &[u8],
+    lane: crate::input::InputLane,
+) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    crate::media::trace::input(1, bytes);
+    let result = input.dispatch(bytes, lane);
+    #[cfg(target_os = "linux")]
+    crate::media::trace::input(2, bytes);
+    result
+}
+
+#[cfg(feature = "media")]
+async fn dispatch_control(
+    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    bytes: Bytes,
+    lane: crate::input::InputLane,
+    input_revoked: Arc<AtomicBool>,
+) -> Result<anyhow::Result<Option<String>>, tokio::task::JoinError> {
+    // SendInput is a short nonblocking user32 call on Windows. Keeping these
+    // latency-critical packets on the input task avoids a runtime handoff and
+    // a blocking-pool scheduling delay for every mouse move, click, and key.
+    // If the controller is contended, fall back to the old blocking dispatch
+    // rather than risking input reordering or blocking a runtime worker.
+    if is_low_latency_input(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        return Ok(dispatch_locked(&mut input, &bytes, lane));
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut input = input
+            .lock()
+            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        dispatch_locked(&mut input, &bytes, lane)
+    })
+    .await
 }
 
 #[cfg(feature = "media")]
@@ -389,6 +615,7 @@ fn spawn_input_worker(
     >,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     input_revoked: Arc<AtomicBool>,
+    reliable_ordering: Option<Arc<ReliableOrdering>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -451,23 +678,16 @@ fn spawn_input_worker(
                     if *shutdown.borrow() {
                         break;
                     }
-                    let input = input.clone();
-                    let input_revoked = input_revoked.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        let mut input = input
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("input controller lock poisoned"))?;
-                        if input_revoked.load(Ordering::Acquire) {
-                            return Ok(None);
-                        }
-                        #[cfg(target_os = "linux")]
-                        crate::media::trace::input(1, &bytes);
-                        let result = input.dispatch(&bytes, lane);
-                        #[cfg(target_os = "linux")]
-                        crate::media::trace::input(2, &bytes);
-                        result
-                    })
+                    let result = dispatch_control(
+                        input.clone(),
+                        bytes,
+                        lane,
+                        input_revoked.clone(),
+                    )
                     .await;
+                    if let Some(ordering) = &reliable_ordering {
+                        ordering.completed.fetch_add(1, Ordering::AcqRel);
+                    }
                     match result {
                         Ok(Ok(Some(display_id))) => {
                             if let Some(selection) = &display_selection {
@@ -501,6 +721,172 @@ fn spawn_input_worker(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancelling_backpressured_reliable_admission_preserves_fast_path() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let reliable = ReliableInputSender::new(sender);
+        let sender = InputSender::Reliable(reliable.clone());
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from_static(&[5, 1])).await,
+            InputAdmission::Accepted
+        );
+        {
+            let pending = admit_input_message(&sender, Bytes::from_static(&[5, 0]));
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("full queue admitted {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            // Drop the polled future while it is waiting for capacity.
+        }
+        assert_eq!(receiver.recv().await.unwrap().as_ref(), &[5, 1]);
+        reliable.ordering.completed.fetch_add(1, Ordering::AcqRel);
+        assert!(receiver.try_recv().is_err());
+        assert!(reliable.is_idle());
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from_static(&[5, 0])).await,
+            InputAdmission::Accepted
+        );
+        assert_eq!(receiver.recv().await.unwrap().as_ref(), &[5, 0]);
+        reliable.ordering.completed.fetch_add(1, Ordering::AcqRel);
+        assert!(reliable.is_idle());
+        drop(receiver);
+        assert_eq!(
+            admit_input_message(&sender, Bytes::from_static(&[5, 1])).await,
+            InputAdmission::Closed
+        );
+        assert_eq!(reliable.ordering.admitted.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn reliable_fast_path_waits_for_queued_and_executing_input() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let reliable = ReliableInputSender::new(sender);
+        let sender = InputSender::Reliable(reliable.clone());
+        assert!(reliable.is_idle());
+        for packet in [&[5, 1][..], &[5, 0][..]] {
+            assert_eq!(
+                admit_input_message(&sender, Bytes::copy_from_slice(packet)).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert!(!reliable.is_idle());
+        for packet in [&[5, 1][..], &[5, 0][..]] {
+            assert_eq!(receiver.recv().await.unwrap().as_ref(), packet);
+            // Receiving the last queued packet does not complete its dispatch.
+            assert!(!reliable.is_idle());
+            reliable.ordering.completed.fetch_add(1, Ordering::AcqRel);
+        }
+        assert!(reliable.is_idle());
+        drop(receiver);
+        assert!(!reliable.is_idle());
+    }
+
+    async fn assert_fallback_delivers_both_lanes(
+        spawn_thread: impl FnOnce(
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+        build_runtime: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime> + Send + 'static,
+    ) {
+        let (reliable, receiver) = tokio::sync::mpsc::channel(2);
+        let reliable = InputSender::Reliable(ReliableInputSender::new(reliable));
+        let (motion, motion_receiver) = motion_channel();
+        let motion = InputSender::Motion(Box::new(motion));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+        let tasks = start_input_workers_with(
+            move || {
+                [
+                    InputReceiver::Reliable(receiver),
+                    InputReceiver::Motion(Box::new(motion_receiver)),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(lane, mut receiver)| {
+                    let delivered = delivered.clone();
+                    let mut shutdown = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = shutdown.changed() => break,
+                                bytes = receiver.recv() => {
+                                    let Some(bytes) = bytes else { break; };
+                                    delivered.send((lane, bytes)).unwrap();
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect()
+            },
+            spawn_thread,
+            build_runtime,
+        );
+        // Fallback handles belong to the session, just like its other tasks.
+        assert_eq!(tasks.len(), 2);
+        for (sender, packet) in [
+            (&reliable, Bytes::from_static(&[5, 1])),
+            (&reliable, Bytes::from_static(&[5, 0])),
+            (&motion, Bytes::from_static(&[14, 10, 0, 20, 0])),
+        ] {
+            assert_eq!(
+                admit_input_message(sender, packet).await,
+                InputAdmission::Accepted
+            );
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut keys = Vec::new();
+            let mut motions = Vec::new();
+            for _ in 0..3 {
+                let (lane, bytes) = deliveries.recv().await.unwrap();
+                if lane == 0 {
+                    keys.push(bytes);
+                } else {
+                    motions.push(bytes);
+                }
+            }
+            assert_eq!(
+                keys,
+                [Bytes::from_static(&[5, 1]), Bytes::from_static(&[5, 0])]
+            );
+            assert_eq!(motions, [Bytes::from_static(&[14, 10, 0, 20, 0])]);
+            shutdown.send(true).unwrap();
+            for task in tasks {
+                task.await.unwrap();
+            }
+            assert!(deliveries.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+        let InputSender::Reliable(reliable) = reliable else {
+            unreachable!()
+        };
+        assert!(reliable.sender.is_closed());
+        let InputSender::Motion(motion) = motion else {
+            unreachable!()
+        };
+        assert!(motion.gamepad.is_closed());
+    }
+
+    #[tokio::test]
+    async fn thread_start_failure_falls_back_without_losing_input() {
+        assert_fallback_delivers_both_lanes(
+            |_| Err(std::io::Error::other("thread spawn failed")),
+            || panic!("runtime builder called after failed thread spawn"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn runtime_start_failure_falls_back_without_losing_input() {
+        assert_fallback_delivers_both_lanes(
+            |thread| std::thread::Builder::new().spawn(thread),
+            || Err(std::io::Error::other("runtime startup failed")),
+        )
+        .await;
+    }
+
     #[test]
     fn parses_audio_enabled_control() {
         assert_eq!(parse_audio_enabled(&[9, 0]), Some(false));
@@ -514,7 +900,7 @@ mod tests {
     #[tokio::test]
     async fn bounds_control_queue_memory_and_work() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let sender = InputSender::Reliable(sender);
+        let sender = InputSender::Reliable(ReliableInputSender::new(sender));
         assert_eq!(
             admit_input_message(&sender, Bytes::from(vec![0; MAX_CONTROL_MESSAGE_BYTES])).await,
             InputAdmission::Accepted
@@ -545,7 +931,7 @@ mod tests {
     #[tokio::test]
     async fn reliable_key_and_text_bursts_arrive_in_order_without_pacing() {
         let (sender, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
-        let sender = InputSender::Reliable(sender);
+        let sender = InputSender::Reliable(ReliableInputSender::new(sender));
         let mut receiver = InputReceiver::Reliable(receiver);
         let events: Vec<_> = (0..3000).map(|index| {
             let event = match index % 3 {
