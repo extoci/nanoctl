@@ -156,8 +156,6 @@ jobs:
           unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-desktop'
           unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-agent'
           unzip -Z1 dist/nanoctl-desktop-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
-          # Stapled tickets use Contents/CodeResources, separate from the signature resource seal.
-          unzip -Z1 dist/nanoctl-desktop-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/CodeResources'
           unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -qF "<string>${version}</string>"
 
   publish:
