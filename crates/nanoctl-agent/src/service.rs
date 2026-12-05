@@ -49,13 +49,6 @@ async fn run_until(
     if ready_file.is_some() && config.service.auto_update == Some(true) {
         spawn_background_update(log_file, shutdown.subscribe());
     }
-    #[cfg(feature = "media")]
-    {
-        let encoder = config.quality.encoder;
-        tokio::spawn(async move {
-            crate::media::ensure_codecs_probed_async(encoder).await;
-        });
-    }
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
     #[cfg(feature = "media")]
     {

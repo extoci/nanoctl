@@ -3785,7 +3785,16 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
         .context("H.264 encoder is unavailable")
 }
 
+// Some drivers allow only one hardware encoder session. The cache's single-flight
+// lock covers H.264 misses only, so advanced probes need this shared native lock.
+// Declare the guard before each encoder so native drop runs before unlocking.
+fn encoder_probe_guard() -> MutexGuard<'static, ()> {
+    static PROBE: Mutex<()> = Mutex::new(());
+    PROBE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
+    let _probe = encoder_probe_guard();
     let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
     Ok((encoder.id(), encoder.name()))
 }
@@ -3927,6 +3936,7 @@ pub fn ensure_codecs_probed(preference: EncoderPreference) {
 /// Opens a short-lived native encoder for each advanced codec and records which ones this
 /// host can produce. H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
+    let _probe = encoder_probe_guard();
     let mut codecs = Vec::new();
     if std::env::var_os("NANOCTL_TEST_AV1_IVF").is_some() {
         codecs.push(VideoCodec::Av1);
@@ -5889,6 +5899,70 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn encoder_probe_cache_invalidation_during_native_drop_releases_waiters() {
+        use std::sync::{Arc, mpsc};
+
+        struct NativeSession<'a> {
+            owner: std::thread::ThreadId,
+            cache: &'a EncoderProbeCache,
+            dropping: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for NativeSession<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, std::thread::current().id());
+                // Native failure callbacks must be able to invalidate while the
+                // cache miss and native probe locks are both held.
+                self.cache.invalidate();
+                self.dropping.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let (dropping_tx, dropping_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_cache = cache.clone();
+        let worker = std::thread::spawn(move || {
+            worker_cache.probe(EncoderPreference::Auto, || {
+                let _probe = super::encoder_probe_guard();
+                let _session = NativeSession {
+                    owner: std::thread::current().id(),
+                    cache: &worker_cache,
+                    dropping: dropping_tx,
+                    release: release_rx,
+                };
+                Ok(("software-openh264", "OpenH264"))
+            })
+        });
+        dropping_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let _probe = super::encoder_probe_guard();
+            acquired_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || {
+                    let _probe = super::encoder_probe_guard();
+                    Ok(("hardware", "recovered"))
+                })
+                .unwrap()
+                .0,
+            "hardware"
+        );
     }
 
     #[test]
