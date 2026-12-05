@@ -294,6 +294,53 @@ fn requested_codecs(
     requested_codec_order(&available, primary)
 }
 
+fn local_codec_names() -> Vec<String> {
+    let mut codecs = Vec::new();
+    #[cfg(target_os = "macos")]
+    if Codec::Av1.hardware() {
+        codecs.push("av1".to_owned());
+    }
+    codecs.push("hevc".to_owned());
+    codecs.push("h264".to_owned());
+    codecs
+}
+
+fn offered_codecs(preference: Option<&str>, failed: &FailedCodecs) -> Vec<&'static str> {
+    requested_codecs(&local_codec_names(), preference, failed)
+}
+
+struct ConnectTrace {
+    enabled: bool,
+    session_id: u64,
+    started: Instant,
+}
+
+impl ConnectTrace {
+    fn new(session_id: u64) -> Self {
+        Self {
+            enabled: std::env::var("NANOCTL_CONNECT_TRACE")
+                .ok()
+                .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes")),
+            session_id,
+            started: Instant::now(),
+        }
+    }
+
+    fn mark(&self, stage: &'static str) {
+        if self.enabled {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "type": "connect-stage",
+                    "sessionId": self.session_id,
+                    "stage": stage,
+                    "elapsedMs": self.started.elapsed().as_secs_f64() * 1000.0,
+                })
+            );
+        }
+    }
+}
+
 fn requested_codec_order(available: &[String], primary: Codec) -> Vec<&'static str> {
     #[cfg(target_os = "macos")]
     let fallback_order = [Codec::Av1, Codec::Hevc, Codec::H264];
@@ -510,7 +557,13 @@ async fn connect_once(
     failed_codecs: &mut FailedCodecs,
     generation: u64,
 ) -> Result<String> {
+    let trace = Arc::new(ConnectTrace::new(events.session_id));
+    trace.mark("connect_start");
     let _ = events.send(Event::Progress("Signaling")).await;
+    let offered = offered_codecs(settings.codec.as_deref(), failed_codecs);
+    if offered.is_empty() {
+        return Err(anyhow!("No supported video codecs remain"));
+    }
     let mut request = endpoint
         .socket
         .as_str()
@@ -526,8 +579,21 @@ async fn connect_once(
     let (ws, _) = tokio_tungstenite::connect_async(request)
         .await
         .context("Could not reach the host")?;
+    trace.mark("websocket_connected");
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
+
+    // Pipeline codec negotiation with the hello round trip. The host always
+    // intersects this ordered local decode list with its own encode capability
+    // set, so waiting for hello first can add a full signaling RTT whenever hello is delayed by host capability work.
+    let start_msg = encode_udp_start_json(&offered, true);
+    write
+        .lock()
+        .await
+        .send(Message::Text(start_msg.into()))
+        .await
+        .context("Failed to start UDP session")?;
+    trace.mark("udp_start_sent");
 
     let hello = match read.next().await {
         Some(Ok(Message::Text(t))) => t.to_string(),
@@ -535,6 +601,7 @@ async fn connect_once(
         Some(Err(e)) => return Err(e.into()),
         None => return Err(anyhow!("Host closed before signaling started")),
     };
+    trace.mark("hello_received");
     let hello: ServerMessage = serde_json::from_str(&hello).context("Invalid host hello")?;
     let ServerMessage::Hello { sessionId: _, host } = hello else {
         return Err(anyhow!("Host did not start the session"));
@@ -548,6 +615,9 @@ async fn connect_once(
     }
     let binary_ws_input = host.capabilities.binaryWebSocketInput;
 
+    // Retain the host intersection as a validation gate. The already-pipelined
+    // offer is intentionally broader: the host is the authority on its encode
+    // capabilities and ignores codecs it cannot produce.
     let codecs = requested_codecs(
         &host.capabilities.codecs,
         settings.codec.as_deref(),
@@ -556,13 +626,6 @@ async fn connect_once(
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    let start_msg = encode_udp_start_json(&codecs, host.audio_available());
-    write
-        .lock()
-        .await
-        .send(Message::Text(start_msg.into()))
-        .await
-        .context("Failed to start UDP session")?;
 
     let _ = events.send(Event::Progress("Networking")).await;
     let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = loop {
@@ -609,12 +672,14 @@ async fn connect_once(
         }
     };
 
+    trace.mark("udp_ready_received");
     let token = parse_udp_token(&token_hex)?;
     let ip: IpAddr = address
         .parse()
         .with_context(|| format!("Invalid UDP address {address:?}"))?;
     let target = SocketAddr::new(ip, port);
     let socket = Arc::new(bind_udp_for_target(target).await?);
+    trace.mark("udp_socket_ready");
 
     // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
     let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, UDP_CAP_VIDEO_FEC, token, &[]);
@@ -670,17 +735,21 @@ async fn connect_once(
         }
     }
 
+    trace.mark("udp_hello_ack");
     let _ = events.send(Event::Progress("Media")).await;
     let _ = events.send(Event::InputReady).await;
+    trace.mark("input_ready");
 
     let codec = codec_from_str(&ready_codec)
         .filter(|codec| codecs.contains(&codec_id(*codec)))
         .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     let mut decoder = Decoder::new(codec, frame_tx);
+    trace.mark("decoder_created");
     let decoder_output = Arc::new(std::sync::Mutex::new(DecoderOutput::default()));
     let output = decoder_output.clone();
     let ev = events.clone();
+    let frame_trace = trace.clone();
     std::thread::spawn(move || {
         while let Ok(x) = frame_rx.recv() {
             match x {
@@ -688,6 +757,9 @@ async fn connect_once(
                     let mut state = output.lock().unwrap();
                     state.last_frame = Some(Instant::now());
                     state.frames += 1;
+                    if state.frames == 1 {
+                        frame_trace.mark("first_frame_decoded");
+                    }
                     state.fault = false;
                     state.last_error = None;
                     drop(state);
@@ -2438,6 +2510,348 @@ fn seq_distance(newer: u32, older: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_host_hello(codecs: &[&str]) -> String {
+        serde_json::json!({
+            "type": "hello",
+            "sessionId": "test-session",
+            "host": {
+                "hostName": "test-host",
+                "platform": "macos",
+                "version": "test",
+                "displays": [],
+                "remoteInput": true,
+                "udpTransport": true,
+                "viewer": { "mayControl": true },
+                "capabilities": {
+                    "protocolVersion": 2,
+                    "codecs": codecs,
+                    "displays": [],
+                    "systemAudio": false,
+                    "binaryWebSocketInput": true
+                }
+            }
+        })
+        .to_string()
+    }
+
+    async fn answer_udp_hello(
+        socket: UdpSocket,
+        token: u64,
+        mut stop: watch::Receiver<bool>,
+        input_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    ) {
+        let mut buf = [0_u8; 1024];
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                received = socket.recv_from(&mut buf) => {
+                    let Ok((len, peer)) = received else { break };
+                    if let Some((header, _)) = decode_udp_packet(&buf[..len])
+                        && header.token == token
+                    {
+                        if header.kind == UdpPacketKind::Hello {
+                            let ack = encode_udp_packet(
+                                UdpPacketKind::HelloAck,
+                                header.flags & UDP_CAP_VIDEO_FEC,
+                                token,
+                                &[],
+                            );
+                            let _ = socket.send_to(&ack, peer).await;
+                        }
+                        if header.kind == UdpPacketKind::Input {
+                            let _ = input_tx.send(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_start_is_pipelined_before_hello_and_disconnect_cancels_cleanly() {
+        const TOKEN: u64 = 0x0102_0304_0506_0708;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let (udp_stop, udp_stop_rx) = watch::channel(false);
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let udp_task = tokio::spawn(answer_udp_hello(udp, TOKEN, udp_stop_rx, input_tx));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(1), ws.next())
+                .await
+                .expect("pipelined udp-start before hello")
+                .expect("websocket stream ended")
+                .expect("websocket read failed");
+            let Message::Text(first_text) = first else {
+                panic!("first client message was not text");
+            };
+            first_tx
+                .send(serde_json::from_str::<serde_json::Value>(&first_text).unwrap())
+                .map_err(|_| ())
+                .unwrap();
+            ws.send(Message::Text(test_host_hello(&["h264"]).into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "udp-ready",
+                    "address": "127.0.0.1",
+                    "port": udp_port,
+                    "token": format!("{TOKEN:016x}"),
+                    "codec": "h264",
+                    "audio": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(message) = ws.next().await {
+                if matches!(message, Ok(Message::Close(_))) {
+                    break;
+                }
+            }
+        });
+
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 77,
+            sender: event_tx,
+        };
+        let (command_tx, command_rx) = async_channel::bounded(8);
+        let input_command_tx = command_tx.clone();
+        let input_ready_listener = tokio::spawn(async move {
+            while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+                if matches!(event, Event::InputReady) {
+                    let _ = input_command_tx.send(Command::Input(vec![1, 0])).await;
+                    break;
+                }
+            }
+        });
+        let input_seen = Arc::new(AtomicBool::new(false));
+        let disconnect_command_tx = command_tx.clone();
+        let input_seen_observer = input_seen.clone();
+        let input_observer = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_secs(1), input_rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                input_seen_observer.store(true, Ordering::Release);
+                let _ = disconnect_command_tx.send(Command::Disconnect).await;
+            }
+        });
+        let mut gamepad_task = SessionTask(None);
+        let mut failed = FailedCodecs::default();
+        failed.record(Codec::Hevc);
+        let settings = HostSettings {
+            codec: Some("h264".into()),
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_once(
+                &endpoint,
+                &events,
+                &settings,
+                &command_rx,
+                &mut gamepad_task,
+                &mut failed,
+                1,
+            ),
+        )
+        .await
+        .expect("connect_once should finish after disconnect")
+        .unwrap();
+        assert_eq!(result, "Disconnected");
+        assert!(
+            input_seen.load(Ordering::Acquire),
+            "input must reach the UDP endpoint after InputReady"
+        );
+        input_observer.abort();
+
+        let first = first_rx.await.unwrap();
+        assert_eq!(first["type"], "udp-start");
+        assert_eq!(first["audio"], true);
+        assert_eq!(first["codecs"][0], "h264");
+        assert!(
+            !first["codecs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|codec| codec == "hevc"),
+            "a decoder fault from the previous attempt must stay out of the pipelined offer"
+        );
+        input_ready_listener.abort();
+        let _ = udp_stop.send(true);
+        tokio::time::timeout(Duration::from_secs(1), udp_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server should observe the client close")
+            .unwrap();
+    }
+
+    async fn delayed_socket_copy(
+        mut read: tokio::io::ReadHalf<tokio::net::TcpStream>,
+        mut write: tokio::io::WriteHalf<tokio::net::TcpStream>,
+        delay: Duration,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0_u8; 16 * 1024];
+        while let Ok(len) = read.read(&mut buf).await {
+            if len == 0 {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            if write.write_all(&buf[..len]).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn signaling_benchmark_server(listener: tokio::net::TcpListener) {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                // Real hosts compute capabilities before hello. Pipelining lets
+                // udp-start cross the network during that server-side work.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if ws
+                    .send(Message::Text(test_host_hello(&["h264"]).into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Some(Ok(message)) = ws.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    if serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .is_some_and(|value| value["type"] == "udp-start")
+                    {
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "type": "udp-ready",
+                                    "address": "127.0.0.1",
+                                    "port": 1,
+                                    "token": "0000000000000001",
+                                    "codec": "h264",
+                                    "audio": false
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+            });
+        }
+    }
+
+    async fn measure_signaling(url: &str, pipelined: bool) -> Duration {
+        let started = Instant::now();
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (write, mut read) = ws.split();
+        let write = Arc::new(Mutex::new(write));
+        let start = Message::Text(encode_udp_start_json(&["h264"], false).into());
+        if pipelined {
+            write.lock().await.send(start.clone()).await.unwrap();
+        }
+        let hello = tokio::time::timeout(Duration::from_secs(2), read.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(hello.into_text().unwrap().contains("\"type\":\"hello\""));
+        if !pipelined {
+            write.lock().await.send(start).await.unwrap();
+        }
+        let ready = tokio::time::timeout(Duration::from_secs(2), read.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            ready
+                .into_text()
+                .unwrap()
+                .contains("\"type\":\"udp-ready\"")
+        );
+        started.elapsed()
+    }
+
+    fn percentile(sorted: &[u128], percentile: f64) -> u128 {
+        sorted[((sorted.len() - 1) as f64 * percentile).round() as usize]
+    }
+
+    #[tokio::test]
+    #[ignore = "manual controlled-latency benchmark"]
+    async fn benchmark_pipelined_signaling_round_trips() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let server = tokio::spawn(signaling_benchmark_server(upstream));
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        const ONE_WAY_DELAY: Duration = Duration::from_millis(25);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((client, _)) = proxy.accept().await {
+                let Ok(server) = tokio::net::TcpStream::connect(upstream_addr).await else {
+                    continue;
+                };
+                let (client_read, client_write) = tokio::io::split(client);
+                let (server_read, server_write) = tokio::io::split(server);
+                tokio::spawn(delayed_socket_copy(
+                    client_read,
+                    server_write,
+                    ONE_WAY_DELAY,
+                ));
+                tokio::spawn(delayed_socket_copy(
+                    server_read,
+                    client_write,
+                    ONE_WAY_DELAY,
+                ));
+            }
+        });
+        let url = format!("ws://{proxy_addr}/v1/connect");
+        for pipelined in [false, true] {
+            let mut samples = Vec::new();
+            for _ in 0..30 {
+                samples.push(measure_signaling(&url, pipelined).await.as_micros());
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "type": "signaling-benchmark",
+                    "pipelined": pipelined,
+                    "oneWayDelayMs": ONE_WAY_DELAY.as_millis(),
+                    "hostSetupDelayMs": 20,
+                    "iterations": samples.len(),
+                    "p50Ms": percentile(&samples, 0.50) as f64 / 1000.0,
+                    "p95Ms": percentile(&samples, 0.95) as f64 / 1000.0,
+                    "p99Ms": percentile(&samples, 0.99) as f64 / 1000.0,
+                })
+            );
+        }
+        server.abort();
+        proxy_task.abort();
+    }
 
     #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
