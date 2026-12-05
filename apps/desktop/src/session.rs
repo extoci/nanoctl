@@ -967,7 +967,12 @@ async fn connect_once(
                                 let message = encode_websocket_control(payload, binary_ws_input);
                                 let _ = write.lock().await.send(message).await;
                                 if let Some(pkt) = udp_copy {
+                                    // Send a second copy immediately. It costs only a tiny
+                                    // low-rate input datagram, while the host deduplicates it
+                                    // and the pair sharply reduces the chance that an input
+                                    // must wait for reliable retransmission.
                                     let _ = socket.send(&pkt).await;
+                                    let _ = socket.try_send(&pkt);
                                 }
                             }
                         }
