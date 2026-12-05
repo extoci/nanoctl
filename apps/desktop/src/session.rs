@@ -704,6 +704,7 @@ async fn connect_once(
         return Err(anyhow!("This host does not support direct UDP transport"));
     }
     let binary_ws_input = host.capabilities.binaryWebSocketInput;
+    let sequenced_input = host.capabilities.sequencedInput.unwrap_or(false);
 
     // Retain the host intersection as a validation gate. The already-pipelined
     // offer is intentionally broader: the host is the authority on its encode
@@ -976,6 +977,7 @@ async fn connect_once(
     let mut last_stats = Instant::now();
     let mut udp_bytes_since_stats = 0u64;
 
+    let mut critical_input_sequence = 0u32;
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1100,8 +1102,30 @@ async fn connect_once(
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
                             } else {
-                                let message = encode_websocket_control(b, binary_ws_input);
+                                let (payload, udp_copy) = if sequenced_input && matches!(kind, 3 | 5 | 7 | 13) {
+                                    let mut sequenced = Vec::with_capacity(b.len() + 5);
+                                    sequenced.push(20);
+                                    sequenced.extend_from_slice(&critical_input_sequence.to_le_bytes());
+                                    sequenced.extend_from_slice(&b);
+                                    critical_input_sequence = critical_input_sequence.wrapping_add(1);
+                                    let pkt = encode_udp_packet(
+                                        UdpPacketKind::Input,
+                                        0,
+                                        token,
+                                        &sequenced,
+                                    );
+                                    (sequenced, Some(pkt))
+                                } else {
+                                    (b, None)
+                                };
+                                // The ordered WebSocket copy stays primary so the
+                                // lossless path is unchanged. UDP is a speculative
+                                // copy that wins when reliable transport is delayed.
+                                let message = encode_websocket_control(payload, binary_ws_input);
                                 let _ = write.lock().await.send(message).await;
+                                if let Some(pkt) = udp_copy {
+                                    let _ = socket.send(&pkt).await;
+                                }
                             }
                         }
                     }

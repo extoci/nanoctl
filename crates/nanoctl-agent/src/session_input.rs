@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(any(feature = "media", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) const BINARY_SEQUENCED_INPUT: u8 = 20;
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
 
@@ -455,6 +456,7 @@ pub(crate) struct SessionInput {
     reliable: InputSender,
     motion: InputSender,
     input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    sequenced_next: Arc<std::sync::atomic::AtomicU32>,
     revoked: Arc<AtomicBool>,
 }
 
@@ -471,6 +473,10 @@ impl SessionInput {
         let reliable = ReliableInputSender::new(reliable);
         let reliable_ordering = reliable.ordering.clone();
         let (motion, motion_receiver) = motion_channel();
+        let sequenced_next = input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sequenced_next_shared();
         let worker_input = input.clone();
         let worker_revoked = revoked.clone();
         let tasks = start_input_workers(move || {
@@ -502,17 +508,26 @@ impl SessionInput {
                 reliable: InputSender::Reliable(reliable),
                 motion: InputSender::Motion(Box::new(motion)),
                 input,
+                sequenced_next,
                 revoked,
             },
             tasks,
         )
     }
 
-    /// Dispatch a key event in the already-awake network task when the reliable
-    /// lane is provably idle. Keys do not depend on display geometry. The
-    /// admission/completion counters include messages the worker has popped but
-    /// not finished, so a successful direct dispatch cannot overtake reliable
-    /// input that is still queued or executing.
+    pub(crate) fn is_duplicate_sequenced_input(&self, bytes: &[u8]) -> bool {
+        if bytes.len() < 6 || bytes[0] != BINARY_SEQUENCED_INPUT {
+            return false;
+        }
+        let sequence = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        sequence < self.sequenced_next.load(Ordering::Acquire)
+    }
+
+    /// Dispatch self-contained critical input in the already-awake network task
+    /// when the reliable lane is provably idle. These events do not depend on
+    /// display geometry. The admission/completion counters include messages
+    /// the worker has popped but not finished, so a successful direct dispatch
+    /// cannot overtake reliable input that is still queued or executing.
     pub(crate) fn try_fast_reliable_input(&self, bytes: &[u8]) -> bool {
         if !is_fast_reliable_input(bytes) {
             return false;
@@ -594,17 +609,25 @@ impl SessionInput {
 
 #[cfg(any(feature = "media", test))]
 fn is_fast_reliable_input(bytes: &[u8]) -> bool {
-    if matches!(bytes.first().copied(), Some(5 | 13)) {
+    let critical = if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
+        if bytes.len() < 6 || bytes[5] == BINARY_SEQUENCED_INPUT {
+            return false;
+        }
+        &bytes[5..]
+    } else {
+        bytes
+    };
+    if matches!(critical.first().copied(), Some(5 | 13)) {
         return true;
     }
     // Pointer-lock game clicks carry no coordinates and only mutate button
     // state, so they can use the same ordered fast path as keys. These flag
     // checks mirror parse_binary_control's validation for input wire kind 3.
-    bytes.len() == 6
-        && bytes[0] == 3
-        && bytes[1] & 0x40 != 0
-        && bytes[1] & 0x3c == 0
-        && (bytes[1] & 0x03) <= 2
+    critical.len() == 6
+        && critical[0] == 3
+        && critical[1] & 0x40 != 0
+        && critical[1] & 0x3c == 0
+        && (critical[1] & 0x03) <= 2
 }
 
 #[cfg(feature = "media")]
@@ -612,7 +635,7 @@ fn is_low_latency_input(bytes: &[u8]) -> bool {
     // Input wire v3 pointer/key packets are a few SendInput calls at most.
     // Text and gamepad updates can do unbounded or driver-dependent work, so
     // those keep using the blocking pool.
-    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
+    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14 | 20))
 }
 
 #[cfg(feature = "media")]

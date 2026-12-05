@@ -2174,7 +2174,13 @@ impl UdpHostSession {
                         }
                         PacketKind::Input => {
                             #[cfg(feature = "media")]
-                            controls.handle(payload, false).await;
+                            controls
+                                .handle(
+                                    payload,
+                                    payload.first().copied()
+                                        == Some(crate::session_input::BINARY_SEQUENCED_INPUT),
+                                )
+                                .await;
                         }
                         _ => {}
                     }
@@ -2406,6 +2412,9 @@ impl UdpControls {
             }
         }
         if let Some(input) = &self.input {
+            if input.is_duplicate_sequenced_input(bytes) {
+                return;
+            }
             if reliable && input.try_fast_reliable_input(bytes) {
                 return;
             }

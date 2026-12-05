@@ -126,6 +126,8 @@ export type DeviceCapabilities = {
   readonly binaryInput?: boolean;
   /** Raw input wire messages on the reliable WebSocket control lane. */
   readonly binaryWebSocketInput?: boolean;
+  /** Sequenced critical input can use speculative UDP copies with reliable recovery. */
+  readonly sequencedInput?: boolean;
   readonly gamepad?: boolean;
   readonly gamepadExtended?: boolean;
   readonly ready?: boolean;
