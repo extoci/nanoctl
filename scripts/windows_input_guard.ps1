@@ -69,22 +69,30 @@ try {
     elseif (Test-Path -LiteralPath $config.cancelPath) { $exitCode = 124 }
     else { $exitCode = $child.ExitCode }
 } finally {
-    if ($child -and -not $child.HasExited) {
-        $killer = Start-Process -FilePath taskkill.exe -ArgumentList @('/pid', $child.Id, '/t', '/f') -PassThru -NoNewWindow
-        if (-not $killer.WaitForExit(5000)) { $killer.Kill(); throw 'Process tree cleanup timed out.' }
-        if ($killer.ExitCode -ne 0 -and -not $child.HasExited) { throw 'Cannot stop the input process tree.' }
-        if (-not $child.WaitForExit(5000)) { throw 'Input process survived cleanup.' }
-    }
-    if ($captured) {
-        # Never release unrelated keys. The controlled keys were all up at acquisition.
-        foreach ($key in @(0x57, 0x41, 0x53, 0x44)) {
-            [BenchmarkInputState]::keybd_event($key, 0, 2, [UIntPtr]::Zero)
+    try {
+        if ($child -and -not $child.HasExited) {
+            $killer = Start-Process -FilePath taskkill.exe -ArgumentList @('/pid', $child.Id, '/t', '/f') -PassThru -NoNewWindow
+            if (-not $killer.WaitForExit(5000)) { $killer.Kill(); throw 'Process tree cleanup timed out.' }
+            if ($killer.ExitCode -ne 0 -and -not $child.HasExited) { throw 'Cannot stop the input process tree.' }
+            if (-not $child.WaitForExit(5000)) { throw 'Input process survived cleanup.' }
         }
-        [BenchmarkInputState]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-        if (-not [BenchmarkInputState]::ClipCursor([ref]$clip)) { throw 'Cannot restore cursor clip.' }
-        if (-not [BenchmarkInputState]::SetCursorPos($point.X, $point.Y)) { throw 'Cannot restore cursor position.' }
+    } finally {
+        try {
+
+            if ($captured) {
+                # Never release unrelated keys. The controlled keys were all up at acquisition.
+                foreach ($key in @(0x57, 0x41, 0x53, 0x44)) {
+                    [BenchmarkInputState]::keybd_event($key, 0, 2, [UIntPtr]::Zero)
+                }
+                [BenchmarkInputState]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+                $clipRestored = [BenchmarkInputState]::ClipCursor([ref]$clip)
+                $cursorRestored = [BenchmarkInputState]::SetCursorPos($point.X, $point.Y)
+                if (-not $clipRestored -or -not $cursorRestored) { throw 'Cannot restore cursor state.' }
+            }
+        } finally {
+            if ($locked) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
     }
-    if ($locked) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
 }
 exit $exitCode

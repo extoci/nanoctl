@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { environmentHtml, importInputReport } from "./cli";
+import { environmentHtml, importInputReport, inputBenchmarkRan } from "./cli";
 import type { RunEvidence } from "./schema";
 import { parseDesktopVideoReport } from "./rust";
 import { megabitsPerSecond } from "./synthetic";
@@ -78,4 +78,14 @@ test("desktop fixture labels name testsrc2 and simulated recovery stays simulati
   expect(stages[0]!.measurementBoundary).not.toContain("scrolling-editor");
   expect(stages[1]!.evidenceClass).toBe("simulated-component");
   expect(stages[1]!.drops).toBe(1);
+});
+
+test("libtest must run the intended test once, including nocapture report output", () => {
+  expect(inputBenchmarkRan("test result: ok. 0 passed;")).toBe(false);
+  expect(inputBenchmarkRan("test other_test ... ok\ntest result: ok. 1 passed;")).toBe(false);
+  expect(
+    inputBenchmarkRan(
+      "test input::windows_gaming_input_latency_benchmark ... input-latency-benchmark {}\nok\ntest result: ok. 1 passed;",
+    ),
+  ).toBe(true);
 });

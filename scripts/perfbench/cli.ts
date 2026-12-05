@@ -225,6 +225,13 @@ export function importInputReport(report: {
   return stages;
 }
 
+export function inputBenchmarkRan(output: string): boolean {
+  return (
+    /test [^\r\n]*windows_gaming_input_latency_benchmark \.\.\./.test(output) &&
+    /test result: ok\. 1 passed;/.test(output)
+  );
+}
+
 async function runWindowsInputSuite(options: {
   worktree: string;
   timeoutMs: number;
@@ -303,10 +310,7 @@ async function runWindowsInputSuite(options: {
     };
   }
   try {
-    if (
-      !/test .*windows_gaming_input_latency_benchmark \.\.\. ok/.test(rawOutput) ||
-      !/test result: ok\. 1 passed;/.test(rawOutput)
-    )
+    if (!inputBenchmarkRan(rawOutput))
       throw new Error("intended input test did not run exactly once");
     const report = JSON.parse(await readFile(outputPath, "utf8")) as {
       scenarios?: Record<string, Record<string, unknown>>;
