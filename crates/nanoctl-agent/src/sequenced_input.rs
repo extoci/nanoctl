@@ -15,6 +15,30 @@ pub(crate) struct SequencedInputState {
 }
 
 impl SequencedInputState {
+    /// Check every event that dispatch would release while holding the same
+    /// controller lock. A bounded key can also release buffered text.
+    pub(crate) fn ready_batch_all(
+        &self,
+        sequence: u32,
+        payload: &[u8],
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        if sequence != self.next {
+            return true;
+        }
+        if !predicate(payload) {
+            return false;
+        }
+        let mut next = sequence.wrapping_add(1);
+        while let Some(payload) = self.pending.get(&next) {
+            if !predicate(payload) {
+                return false;
+            }
+            next = next.wrapping_add(1);
+        }
+        true
+    }
+
     /// Returns `true` when `sequence` is the exact next expected event so the
     /// caller can dispatch `payload` directly without cloning it onto the heap.
     /// Out-of-order future events are buffered in `pending`; duplicates are ignored.
@@ -97,5 +121,39 @@ mod tests {
         assert_eq!(applied, [vec![7], vec![5, 4, 7]]);
         apply(&mut state, 4, &[5, 5, 7], &mut applied);
         assert_eq!(applied.last(), Some(&vec![5, 5, 7]));
+    }
+
+    #[test]
+    fn gap_filling_key_with_buffered_text_requires_worker_for_entire_ready_batch() {
+        let mut state = SequencedInputState::default();
+        let text = [6, 2, 0, b'h', b'i'];
+        let key = [5, 4, 3];
+        let bounded = |payload: &[u8]| matches!(payload.first(), Some(3 | 5 | 7 | 13));
+        assert!(state.admit(1, &text).is_none());
+        assert!(state.admit(2, &key).is_none());
+        assert!(!state.ready_batch_all(0, &key, bounded));
+        // Planning must leave the entire batch for the ordered worker.
+        assert_eq!(state.next, 0);
+        assert_eq!(state.pending.len(), 2);
+        let mut applied = Vec::new();
+        apply(&mut state, 0, &key, &mut applied);
+        assert_eq!(applied, [key.to_vec(), text.to_vec(), key.to_vec()]);
+        assert_eq!(state.next_shared.load(Ordering::Acquire), 3);
+        assert!(state.pending.is_empty());
+        assert!(state.ready_batch_all(3, &key, bounded));
+    }
+
+    #[test]
+    fn bounded_batch_stays_inline_and_text_beyond_a_hole_does_not_block_it() {
+        let mut state = SequencedInputState::default();
+        let key = [5, 4, 3];
+        let bounded = |payload: &[u8]| matches!(payload.first(), Some(3 | 5 | 7 | 13));
+        state.admit(1, &key);
+        state.admit(3, &[6, 0, 0]);
+        assert!(state.ready_batch_all(0, &key, bounded));
+        let mut applied = Vec::new();
+        apply(&mut state, 0, &key, &mut applied);
+        assert_eq!(applied, [key.to_vec(), key.to_vec()]);
+        assert!(!state.ready_batch_all(2, &key, bounded));
     }
 }

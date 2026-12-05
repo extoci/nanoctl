@@ -700,7 +700,10 @@ impl SessionInput {
         // Re-check while holding the input lock. Admission increments before
         // queueing, so any reliable message that arrived before this dispatch
         // won the lock is visible here and must keep worker ordering.
-        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+        if !reliable.is_idle()
+            || self.revoked.load(Ordering::Acquire)
+            || !input.can_dispatch_inline(bytes)
+        {
             #[cfg(test)]
             FAST_KEY_STATS[3].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -894,8 +897,8 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && (critical[1] & 0x03) <= 2
 }
 
-#[cfg(feature = "media")]
-fn is_low_latency_input(bytes: &[u8]) -> bool {
+#[cfg(any(feature = "media", test))]
+pub(crate) fn is_low_latency_input(bytes: &[u8]) -> bool {
     // Input wire v3 pointer/key packets are a few SendInput calls at most.
     // Text and gamepad updates can do unbounded or driver-dependent work, so
     // those keep using the blocking pool.
@@ -996,6 +999,7 @@ async fn dispatch_control(
     }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
+        && input.can_dispatch_inline(&bytes)
     {
         if input_revoked.load(Ordering::Acquire) {
             return Ok(Ok(None));
@@ -1496,7 +1500,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "media")]
     #[test]
     fn sequenced_text_stays_off_low_latency_lane() {
         assert!(is_low_latency_input(&[
