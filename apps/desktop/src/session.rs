@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
+    net::{TcpStream, UdpSocket},
     sync::{Mutex, watch},
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -506,6 +506,22 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     Ok(socket)
 }
 
+const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn connect_signaling_websocket<R: IntoClientRequest + Unpin>(
+    request: R,
+    timeout_duration: Duration,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>> {
+    // Bound the combined TCP/TLS/WebSocket setup attempt. Normal links complete in a
+    // few round trips, while an unroutable address otherwise waits for the kernel TCP
+    // timeout (75 seconds on macOS) before the reconnect logic can react.
+    let connect = tokio_tungstenite::connect_async_with_config(request, None, true);
+    let result = tokio::time::timeout(timeout_duration, connect).await;
+    let result = result.map_err(|_| anyhow!("Timed out connecting to the host"))?;
+    let (ws, _) = result.context("Could not reach the host")?;
+    Ok(ws)
+}
+
 async fn connect_once(
     endpoint: &Endpoint,
     events: &SessionEvents,
@@ -528,9 +544,7 @@ async fn connect_once(
             .parse()
             .context("Invalid WebSocket origin")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true)
-        .await
-        .context("Could not reach the host")?;
+    let ws = connect_signaling_websocket(request, SIGNALING_CONNECT_TIMEOUT).await?;
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
 
@@ -2491,6 +2505,23 @@ fn seq_distance(newer: u32, older: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signaling_connect_timeout_cancels_a_hung_websocket_upgrade() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = format!("ws://127.0.0.1:{port}/v1/connect")
+            .into_client_request()
+            .unwrap();
+        let started = Instant::now();
+        let error = connect_signaling_websocket(request, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Timed out connecting to the host"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 
     #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
