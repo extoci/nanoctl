@@ -62,10 +62,59 @@ use gpui::{
 use protocol::*;
 use session::{AppEvent, Event, SessionHandle, StreamStats};
 use std::{sync::OnceLock, time::Instant};
+#[cfg(target_os = "windows")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 fn rt() -> &'static tokio::runtime::Runtime {
     static R: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     R.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
+
+#[cfg(target_os = "windows")]
+struct RelativeMouseRelay {
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "windows")]
+impl RelativeMouseRelay {
+    fn start(
+        deltas: Arc<pointer_lock::DeltaAccumulator>,
+        session: SessionHandle,
+    ) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        std::thread::Builder::new()
+            .name("nanoctl-relative-input".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    let (dx, dy) = deltas.wait_and_drain(std::time::Duration::from_millis(50));
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    for (dx, dy) in pointer_lock::split_i16_deltas(dx, dy) {
+                        if worker_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(bytes) = encode_pointer_relative(dx, dy) {
+                            session.send_input(bytes);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { stop })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RelativeMouseRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 struct AppView {
     store: DesktopStore,
     address: String,
@@ -104,6 +153,8 @@ struct AppView {
     keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
     pointer_lock: pointer_lock::PointerLock,
+    #[cfg(target_os = "windows")]
+    relative_mouse_relay: Option<RelativeMouseRelay>,
     _activation_subscription: Subscription,
     last_input: Instant,
     controls_touched: Instant,
@@ -2787,12 +2838,24 @@ impl AppView {
             self.controls = false;
             self.pointer_lock.lock();
             if self.pointer_lock.is_active() {
+                #[cfg(target_os = "windows")]
+                {
+                    self.relative_mouse_relay = self
+                        .pointer_lock
+                        .shared_deltas()
+                        .zip(self.session.clone())
+                        .and_then(|(deltas, session)| RelativeMouseRelay::start(deltas, session));
+                }
                 self.status = "Game mouse (Ctrl+Alt+Shift+G to unlock)".into();
             }
         }
         cx.notify();
     }
     fn unlock_pointer_lock(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.relative_mouse_relay = None;
+        }
         if self.pointer_lock.is_active() {
             self.pointer_lock.unlock();
             if self.session.is_some() {
@@ -2803,6 +2866,12 @@ impl AppView {
     fn flush_relative_mouse(&mut self) {
         if !self.pointer_lock.is_active() {
             return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.relative_mouse_relay.is_some() {
+                return;
+            }
         }
         let deltas = self.pointer_lock.drain_deltas();
         if deltas.is_empty() {
@@ -3388,6 +3457,8 @@ fn main() {
                         keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
                         pointer_lock: pointer_lock::PointerLock::new(),
+                        #[cfg(target_os = "windows")]
+                        relative_mouse_relay: None,
                         _activation_subscription: cx.observe_window_activation(
                             window,
                             |this: &mut AppView, window, cx| {
@@ -4512,5 +4583,48 @@ mod home_ui_tests {
         assert_eq!(status_health("Reconnecting: ICE"), theme::Health::Warning);
         assert_eq!(status_health("Authentication failed"), theme::Health::Error);
         assert_eq!(status_health("Preparing"), theme::Health::Neutral);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod relative_mouse_relay_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "timing benchmark; run explicitly with --ignored"]
+    fn relative_mouse_relay_forwarding_benchmark() {
+        let deltas = Arc::new(pointer_lock::DeltaAccumulator::default());
+        let (commands, receiver) = async_channel::bounded(1024);
+        let session = SessionHandle {
+            session_id: 1,
+            commands,
+            wants: Arc::new(AtomicBool::new(true)),
+        };
+        let relay = RelativeMouseRelay::start(deltas.clone(), session).unwrap();
+        let mut latencies = Vec::new();
+        for index in 0..40 {
+            let started = Instant::now();
+            deltas.add(18.0, -12.0);
+            let command = receiver.recv_blocking().unwrap();
+            let elapsed = started.elapsed();
+            match command {
+                session::Command::Input(bytes) => assert_eq!(bytes.first(), Some(&14)),
+                _ => panic!("relative relay emitted a non-input command"),
+            }
+            if index >= 4 {
+                latencies.push(elapsed.as_secs_f64() * 1_000.0);
+            }
+        }
+        drop(relay);
+        latencies.sort_by(f64::total_cmp);
+        let percentile = |p| latencies[((latencies.len() - 1) as f64 * p) as usize];
+        println!(
+            "relative relay command latency ms: mean={:.3} p50={:.3} p95={:.3} max={:.3} samples={}",
+            latencies.iter().sum::<f64>() / latencies.len() as f64,
+            percentile(0.50),
+            percentile(0.95),
+            latencies[latencies.len() - 1],
+            latencies.len()
+        );
     }
 }

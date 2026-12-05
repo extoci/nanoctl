@@ -55,6 +55,11 @@ impl PointerLock {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn shared_deltas(&self) -> Option<std::sync::Arc<DeltaAccumulator>> {
+        self.capture.as_ref().map(|capture| capture.shared_deltas())
+    }
+
     pub fn drain_deltas(&mut self) -> Vec<(i16, i16)> {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(capture) = &self.capture {
@@ -73,27 +78,58 @@ impl Drop for PointerLock {
 
 // Keep both axes in one critical section so event dispatch and frame polling
 // cannot consume half an event each. Preserve subpixel motion between polls.
+// The condvar lets a dedicated input relay wake on the first raw event instead
+// of waiting for the next animation frame.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 #[derive(Default)]
-struct DeltaAccumulator(std::sync::Mutex<(f64, f64)>);
+pub(crate) struct DeltaAccumulator {
+    delta: std::sync::Mutex<(f64, f64)>,
+    wake: std::sync::Condvar,
+}
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl DeltaAccumulator {
-    fn add(&self, dx: f64, dy: f64) {
+    pub(crate) fn add(&self, dx: f64, dy: f64) {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        let mut delta = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        delta.0 += dx;
-        delta.1 += dy;
+        {
+            let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+            delta.0 += dx;
+            delta.1 += dy;
+        }
+        self.wake.notify_one();
     }
 
-    fn drain(&self) -> (i32, i32) {
-        let mut delta = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    fn take(&self, delta: &mut (f64, f64)) -> (i32, i32) {
         let out = (delta.0 as i32, delta.1 as i32);
         delta.0 -= f64::from(out.0);
         delta.1 -= f64::from(out.1);
         out
+    }
+
+    fn drain(&self) -> (i32, i32) {
+        let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        self.take(&mut delta)
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn wait_and_drain(&self, timeout: std::time::Duration) -> (i32, i32) {
+        let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let out = self.take(&mut delta);
+            if out != (0, 0) {
+                return out;
+            }
+            let (guard, elapsed) = self
+                .wake
+                .wait_timeout(delta, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            delta = guard;
+            if elapsed.timed_out() {
+                return self.take(&mut delta);
+            }
+        }
     }
 }
 
@@ -192,7 +228,7 @@ mod macos {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::DeltaAccumulator;
-    use std::{marker::PhantomData, mem::size_of, ptr, rc::Rc};
+    use std::{marker::PhantomData, mem::size_of, ptr, rc::Rc, sync::Arc};
     use windows_sys::{
         Win32::{
             Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -222,8 +258,9 @@ mod windows {
     pub struct Capture {
         hwnd: HWND,
         instance: HINSTANCE,
-        // Box keeps the callback address stable when Capture moves.
-        deltas: Box<DeltaAccumulator>,
+        // Arc keeps the callback address stable when Capture moves and lets an
+        // input relay wait for the same accumulator off the UI thread.
+        deltas: Arc<DeltaAccumulator>,
         registered: bool,
         confined: bool,
         hide_calls: u32,
@@ -272,7 +309,7 @@ mod windows {
                 let mut capture = Self {
                     hwnd: ptr::null_mut(),
                     instance,
-                    deltas: Box::default(),
+                    deltas: Arc::default(),
                     registered: false,
                     confined: false,
                     hide_calls: 0,
@@ -323,6 +360,10 @@ mod windows {
         pub fn drain(&self) -> (i32, i32) {
             self.deltas.drain()
         }
+
+        pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
+            self.deltas.clone()
+        }
     }
 
     impl Drop for Capture {
@@ -359,8 +400,9 @@ mod windows {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // The window and the Box are created, dispatched and destroyed on one UI
-        // thread. Never unwind from this callback into Win32.
+        // The window is created, dispatched and destroyed on one UI thread. The
+        // accumulator itself is thread-safe and may also be drained by the input relay.
+        // Never unwind from this callback into Win32.
         unsafe {
             match message {
                 WM_NCCREATE => {
@@ -428,6 +470,23 @@ mod tests {
         deltas.add(-3.0, 6.0);
         assert_eq!(deltas.drain(), (-3, 6));
         assert_eq!(deltas.drain(), (0, 0));
+    }
+
+    #[test]
+    fn raw_delta_wait_wakes_on_input_instead_of_polling() {
+        let deltas = std::sync::Arc::new(DeltaAccumulator::default());
+        let producer = deltas.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            producer.add(7.0, -5.0);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(deltas.wait_and_drain(std::time::Duration::from_secs(2)), (7, -5));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "input wait did not wake promptly: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
