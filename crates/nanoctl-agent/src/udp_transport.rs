@@ -1234,6 +1234,7 @@ impl UdpVideoSink {
 
     /// First encoded video frame reached the send path: capture and encoder
     /// startup are complete, so other capture subsystems may start now.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn video_started(&self) -> watch::Receiver<bool> {
         self.video_started.subscribe()
     }
