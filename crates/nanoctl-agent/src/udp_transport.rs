@@ -24,6 +24,11 @@ pub const UDP_PROTO_VERSION: u8 = 1;
 /// Client capability flag in `Hello.flags` (and echoed in `HelloAck.flags`):
 /// receiver understands `PacketKind::VideoFec` GF(2^8) Reed-Solomon parity shards.
 pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
+/// Client capability flag in `Hello.flags` (and echoed in `HelloAck.flags`):
+/// the host startup pipeline guarantees a connected keyframe, so the viewer
+/// does not need to send the compatibility startup keyframe request.
+pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
+const UDP_CAP_SUPPORTED: u8 = UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME;
 /// Fixed header size: `[u8 version_and_kind][u8 flags][u64 session_token LE]`.
 pub const UDP_HEADER_LEN: usize = 10;
 /// Maximum video chunk payload inside a UDP `Video` packet so the complete
@@ -1979,7 +1984,7 @@ impl UdpHostSession {
 
                     match hdr.kind {
                         PacketKind::Hello => {
-                            let negotiated_caps = hdr.flags & UDP_CAP_VIDEO_FEC;
+                            let negotiated_caps = hdr.flags & UDP_CAP_SUPPORTED;
                             udp_sink.set_peer_caps(negotiated_caps);
                             let ack =
                                 encode_packet(PacketKind::HelloAck, negotiated_caps, token, &[]);
@@ -1989,8 +1994,14 @@ impl UdpHostSession {
                                 #[cfg(feature = "media")]
                                 {
                                     connection_state.send_replace(ConnectionState::Connected);
-                                    video_stream.needs_keyframe.store(true, Ordering::Release);
-                                    keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                    if hdr.flags & UDP_CAP_CONNECTED_KEYFRAME == 0 {
+                                        // Legacy viewers expect an explicit connect IDR. Viewers
+                                        // offering the capability know the startup pipeline already
+                                        // either sends its initial IDR after connect or recovers one
+                                        // when that IDR was dropped while disconnected.
+                                        video_stream.needs_keyframe.store(true, Ordering::Release);
+                                        keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                    }
                                 }
                                 tracing::info!("UDP transport connected");
                             }
@@ -3090,6 +3101,86 @@ mod tests {
             assert_eq!(
                 &body[UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN..],
                 encode_feedback(message).unwrap().as_slice()
+            );
+        }
+    }
+
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn udp_hello_ack_echoes_connected_keyframe_capability_only_when_offered() {
+        for (offered, expected) in [
+            (0, 0),
+            (
+                UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
+                UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
+            ),
+        ] {
+            let session = UdpHostSession::start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &["h264".into()],
+                false,
+                false,
+                false,
+                None,
+                tokio::sync::mpsc::channel(8).0,
+            )
+            .await
+            .unwrap();
+            let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+            let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client
+                .send_to(
+                    &encode_packet(PacketKind::Hello, offered | 0x80, token, &[]),
+                    host,
+                )
+                .await
+                .unwrap();
+            let mut buf = [0_u8; 64];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .expect("hello ack")
+                .unwrap();
+            let (header, _) = decode_packet(&buf[..n]).unwrap();
+            assert_eq!(header.kind, PacketKind::HelloAck);
+            assert_eq!(header.flags, expected);
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn initial_hello_legacy_keyframe_depends_on_connected_keyframe_capability() {
+        for (offered, expect_request) in [(0, true), (UDP_CAP_CONNECTED_KEYFRAME, false)] {
+            let session = UdpHostSession::start(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &["h264".into()],
+                false,
+                false,
+                false,
+                None,
+                tokio::sync::mpsc::channel(8).0,
+            )
+            .await
+            .unwrap();
+            let mut requests = session.keyframe_requests();
+            let initial = *requests.borrow_and_update();
+            let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+            let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client
+                .send_to(&encode_packet(PacketKind::Hello, offered, token, &[]), host)
+                .await
+                .unwrap();
+            let mut buf = [0_u8; 64];
+            let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .expect("hello ack")
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                *requests.borrow_and_update() > initial,
+                expect_request,
+                "offered={offered}"
             );
         }
     }
