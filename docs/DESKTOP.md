@@ -8,7 +8,7 @@ This document is the implementation plan and capability checklist for the GPUI d
 - `crates/nanoctl-agent`: remains the independent CLI/agent. It gains only a `nanoctl desktop` launcher subcommand; CLI-only builds do not depend on GPUI.
 - `packaging/macos`: builds a launchable `Nanoctl.app` bundle containing the desktop executable and the agent binary used when no independent CLI installation exists.
 - Signaling uses `wss:/v1/connect` (`hello` → `udp-start` → `udp-ready`, plus `udp-control`, `clipboard`, `audio-outputs`, and `udp-feedback`). Media and high-frequency input run over direct UDP using the 10-byte session-token framing (`Hello`/`HelloAck`, `Ping`/`Pong`, `Video`, `Audio`, `Input`, `KeyframeReq`, `LinkStats`, `GamepadFeedback`, `VideoRepair`, and `RttReport`). H.264/HEVC access units decode through real-time IOSurface-backed VideoToolbox sessions; decoded `CVPixelBuffer`s are painted through GPUI's native surface path.
-- Input uses binary wire v3: lossy pointer, wheel, and gamepad heartbeats over UDP `Input`; discrete controls, keyboard, and full gamepad snapshots over WebSocket `udp-control`. Sequenced gamepad rumble arrives over UDP `GamepadFeedback` (with WebSocket `udp-feedback` fallback). No global hooks are used.
+- Input uses binary wire v3: lossy pointer, wheel, and gamepad heartbeats over UDP `Input`; discrete controls and keyboard use sequenced UDP copies plus ordered WebSocket `udp-control` recovery when negotiated (otherwise WebSocket only); full gamepad snapshots use WebSocket `udp-control`. Sequenced gamepad rumble arrives over UDP `GamepadFeedback` (with WebSocket `udp-feedback` fallback). No global hooks are used.
 
 ## Implementation stages
 
