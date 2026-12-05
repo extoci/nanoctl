@@ -1237,6 +1237,10 @@ mod windows {
         std::thread::Builder::new()
             .name("nanoctl-input-bench-encoder".into())
             .spawn(move || {
+                // Production encode workers use MMCSS; the synthetic load must
+                // compete at the same priority instead of measuring an
+                // artificially weak encoder thread.
+                let _mmcss = crate::media::register_mmcss();
                 const WIDTH: u32 = 1920;
                 const HEIGHT: u32 = 1080;
                 let width = WIDTH as usize;
