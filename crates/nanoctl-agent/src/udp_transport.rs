@@ -1125,6 +1125,7 @@ pub struct UdpVideoSink {
     fec_bytes: AtomicU64,
     packet_pool: Mutex<Vec<Vec<u8>>>,
     gamepad_feedback_sequences: Mutex<[u32; UDP_GAMEPAD_FEEDBACK_LANES]>,
+    video_started: watch::Sender<bool>,
 }
 
 impl UdpVideoSink {
@@ -1148,7 +1149,14 @@ impl UdpVideoSink {
             fec_bytes: AtomicU64::new(0),
             packet_pool: Mutex::new(Vec::new()),
             gamepad_feedback_sequences: Mutex::new([0; UDP_GAMEPAD_FEEDBACK_LANES]),
+            video_started: watch::channel(false).0,
         }
+    }
+
+    /// First encoded video frame reached the send path: capture and encoder
+    /// startup are complete, so other capture subsystems may start now.
+    pub fn video_started(&self) -> watch::Receiver<bool> {
+        self.video_started.subscribe()
     }
 
     pub fn set_peer_caps(&self, caps: u8) {
@@ -1229,6 +1237,9 @@ impl UdpVideoSink {
     }
 
     pub async fn send_video(&self, video_msg: &Bytes, is_keyframe: bool) -> std::io::Result<bool> {
+        if !*self.video_started.borrow() {
+            self.video_started.send_replace(true);
+        }
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
@@ -2499,6 +2510,23 @@ mod tests {
                 "queued requests must expire at the original deadline"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn first_video_send_marks_video_started_even_without_a_peer() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = Arc::new(RwLock::new(None));
+        let sink = UdpVideoSink::new(socket, peer, 42);
+        let mut started = sink.video_started();
+        assert!(!*started.borrow_and_update());
+        assert!(
+            !sink
+                .send_video(&Bytes::from_static(&[0; 16]), false)
+                .await
+                .unwrap(),
+            "without a peer the frame is dropped, but encoding startup is still complete"
+        );
+        assert!(*started.borrow_and_update());
     }
 
     #[tokio::test]
