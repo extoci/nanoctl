@@ -218,12 +218,15 @@ const WS_DEADLINE: Duration = Duration::from_secs(3);
 mod raw_input_probe {
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy)]
     pub(super) enum Packet {
         Other,
         Mouse {
             relative: bool,
             buttons: u16,
             delta: (i32, i32),
+            // Raw vertical/horizontal wheel deltas in Windows wheel units.
+            wheel: (i32, i32),
         },
     }
 
@@ -275,6 +278,7 @@ mod raw_input_probe {
                 relative: true,
                 buttons: 0,
                 delta,
+                ..
             } = packet
             else {
                 return;
@@ -311,6 +315,7 @@ mod raw_input_probe {
                 relative: true,
                 buttons: 0,
                 delta: (i32::from(delta.0), i32::from(delta.1)),
+                wheel: (0, 0),
             }
         }
 
@@ -329,6 +334,7 @@ mod raw_input_probe {
                     relative: false,
                     buttons: 0,
                     delta: (i32::from(delta.0), i32::from(delta.1)),
+                    wheel: (0, 0),
                 },
             ] {
                 probe.observe(packet, received);
@@ -342,6 +348,7 @@ mod raw_input_probe {
                         relative: true,
                         buttons,
                         delta: (i32::from(delta.0), i32::from(delta.1)),
+                        wheel: (0, 0),
                     },
                     received,
                 );
@@ -372,6 +379,71 @@ mod raw_input_probe {
             probe.observe(mouse(delta), started + timeout + Duration::from_millis(1));
             assert!(!probe.ready());
             assert!(probe.begin(started + timeout, timeout).is_none());
+        }
+    }
+}
+
+// Wheel probes are independent from relative-motion probes so a wheel packet
+// carrying no movement can still be correlated exactly by its raw wheel delta.
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+mod wheel_input_probe {
+    use std::time::{Duration, Instant};
+
+    struct Pending {
+        units: i32,
+        started: Instant,
+        timeout: Duration,
+        latency: Option<Duration>,
+    }
+
+    pub(super) struct WheelInputProbe {
+        pending: Option<Pending>,
+        aborted: bool,
+    }
+
+    impl WheelInputProbe {
+        pub(super) const fn new() -> Self {
+            Self {
+                pending: None,
+                aborted: false,
+            }
+        }
+
+        pub(super) fn begin(&mut self, started: Instant, timeout: Duration, units: i32) -> bool {
+            if self.aborted || self.pending.is_some() {
+                return false;
+            }
+            self.pending = Some(Pending {
+                units,
+                started,
+                timeout,
+                latency: None,
+            });
+            true
+        }
+
+        pub(super) fn observe(&mut self, wheel: (i32, i32), buttons: u16, received: Instant) {
+            if buttons & 0x0400 == 0 || buttons & 0x0800 != 0 {
+                return;
+            }
+            if let Some(pending) = &mut self.pending
+                && wheel.0 == pending.units
+                && let Some(latency) = received.checked_duration_since(pending.started)
+                && latency < pending.timeout
+                && pending.latency.is_none()
+            {
+                pending.latency = Some(latency);
+            }
+        }
+
+        pub(super) fn ready(&self) -> bool {
+            self.pending.as_ref().is_some_and(|p| p.latency.is_some())
+        }
+
+        pub(super) fn finish(&mut self) -> Option<Duration> {
+            let latency = self.pending.take().and_then(|p| p.latency);
+            self.aborted |= latency.is_none();
+            latency
         }
     }
 }
@@ -415,6 +487,7 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 mod windows {
     use super::super::*;
     use super::raw_input_probe::{Packet as RawPacket, RawInputProbe};
+    use super::wheel_input_probe::WheelInputProbe;
     use super::*;
     use ::windows::Win32::Foundation::{
         HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -449,6 +522,7 @@ mod windows {
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
     static RAW_INPUT_PROBE: Mutex<RawInputProbe> = Mutex::new(RawInputProbe::new());
+    static WHEEL_INPUT_PROBE: Mutex<WheelInputProbe> = Mutex::new(WheelInputProbe::new());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -473,6 +547,7 @@ mod windows {
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
+        wheel_host_queue_ms: Vec<f64>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
     }
@@ -538,6 +613,24 @@ mod windows {
         ]
     }
 
+    fn compact_f64(value: f64) -> Vec<u8> {
+        let mut bytes = value.to_be_bytes().to_vec();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        bytes
+    }
+
+    fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+        let xb = compact_f64(dx);
+        let yb = compact_f64(dy);
+        let mut out = vec![4, 0, 0, 0, 0, (xb.len() | (yb.len() << 4)) as u8];
+        out.extend(xb);
+        out.extend(yb);
+        out.push(0x40);
+        out
+    }
+
     fn cursor_pos() -> Point {
         let mut point = Point::default();
         unsafe { GetCursorPos(&mut point) };
@@ -567,10 +660,24 @@ mod windows {
         }
         // Read the union only after checking its type and complete mouse size.
         let mouse = unsafe { packet.data.mouse };
+        let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+        let button_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16 as i32;
         RawPacket::Mouse {
             relative: mouse.usFlags == MOUSE_MOVE_RELATIVE,
-            buttons: unsafe { mouse.Anonymous.Anonymous.usButtonFlags },
+            buttons,
             delta: (mouse.lLastX, mouse.lLastY),
+            wheel: (
+                if buttons & 0x0400 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+                if buttons & 0x0800 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+            ),
         }
     }
 
@@ -582,10 +689,14 @@ mod windows {
     ) -> LRESULT {
         if message == WM_INPUT {
             let packet = read_raw_packet(lparam);
-            RAW_INPUT_PROBE
-                .lock()
-                .unwrap()
-                .observe(packet, Instant::now());
+            let received = Instant::now();
+            RAW_INPUT_PROBE.lock().unwrap().observe(packet, received);
+            if let RawPacket::Mouse { buttons, wheel, .. } = packet {
+                WHEEL_INPUT_PROBE
+                    .lock()
+                    .unwrap()
+                    .observe(wheel, buttons, received);
+            }
         }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
@@ -889,6 +1000,7 @@ mod windows {
         Cursor(Point),
         Key { vk: i32, down: bool },
         RawMouse,
+        RawWheel,
     }
 
     impl Probe {
@@ -900,6 +1012,7 @@ mod windows {
                 }
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
+                Self::RawWheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
             }
         }
     }
@@ -1090,6 +1203,39 @@ mod windows {
             latencies.record(Some(latency));
         }
         Ok(latencies)
+    }
+
+    async fn measure_wheel(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        index: usize,
+    ) -> anyhow::Result<Duration> {
+        // Distinct small smooth-scroll deltas produce distinct raw wheel units.
+        // Windows vertical raw input is up-positive, opposite the viewer's
+        // down-positive pixel delta, so the expected raw sign is negative.
+        let pixels = 25.0 + f64::from((index % 16) as u32) * 5.0;
+        let viewer_units = (pixels * 1.2).round() as i32;
+        let expected_raw_units = -viewer_units;
+        let payload = encode_wheel_relative(0.0, pixels);
+        let started = Instant::now();
+        let timeout = Duration::from_millis(100);
+        anyhow::ensure!(
+            WHEEL_INPUT_PROBE
+                .lock()
+                .unwrap()
+                .begin(started, timeout, expected_raw_units),
+            "wheel raw-input probe aborted"
+        );
+        let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+        client.send_to(&packet, host).await?;
+        let _ = observer.measure(Probe::RawWheel, started, timeout).await;
+        WHEEL_INPUT_PROBE
+            .lock()
+            .unwrap()
+            .finish()
+            .ok_or_else(|| anyhow::anyhow!("wheel raw-input probe timed out; benchmark aborted"))
     }
 
     async fn measure_key(
@@ -1364,6 +1510,12 @@ mod windows {
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
+        let mut wheels = Measurements::default();
+        for index in 0..32 {
+            wheels.record(Some(
+                measure_wheel(&observer, &client, host, token, index).await?,
+            ));
+        }
 
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
@@ -1392,6 +1544,7 @@ mod windows {
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
             ("mouse_up_host_queue", &mouse_ups),
+            ("wheel_host_queue", &wheels),
         ] {
             summaries.insert(format!("{label}.{name}"), measurements.summary()?);
         }
@@ -1425,6 +1578,11 @@ mod windows {
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
                 mouse_up_host_queue_ms: mouse_ups
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                wheel_host_queue_ms: wheels
                     .samples
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
