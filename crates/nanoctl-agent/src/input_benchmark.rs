@@ -107,8 +107,8 @@ mod windows {
     use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use ::windows::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow,
+        ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow,
         TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
@@ -286,7 +286,16 @@ mod windows {
                                 };
                             }
                             let mut message = MSG::default();
-                            while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                            loop {
+                                let result = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
+                                if result <= 0 {
+                                    if result < 0 {
+                                        unsafe {
+                                            let _ = DestroyWindow(hwnd);
+                                        }
+                                    }
+                                    break;
+                                }
                                 unsafe {
                                     let _ = TranslateMessage(&message);
                                     let _ = DispatchMessageW(&message);
@@ -672,12 +681,12 @@ mod windows {
         let window = BenchmarkWindow::start()?;
         unsafe {
             ClipCursor(Some(&window.clip))?;
+            guard.clip_cursor = true;
             anyhow::ensure!(
                 SetCursorPos(window.center.x, window.center.y) != 0,
                 "cannot center cursor in benchmark window"
             );
         }
-        guard.clip_cursor = true;
         guard.window = Some(window);
         let session = UdpHostSession::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
