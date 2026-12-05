@@ -591,11 +591,14 @@ async fn connect_once(
             .parse()
             .context("Invalid WebSocket origin")?,
     );
-    let host = endpoint
+    let host = match endpoint
         .socket
-        .host_str()
+        .host()
         .context("WebSocket address has no host")?
-        .to_owned();
+    {
+        url::Host::Ipv6(address) => address.to_string(),
+        host => host.to_string(),
+    };
     let port = endpoint
         .socket
         .port_or_known_default()
