@@ -2930,12 +2930,17 @@ impl EncoderBackend {
         Ok(true)
     }
 
-    #[cfg(test)]
     fn encode(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {
-        self.encode_format(image, PixelFormat::Rgba)
+        self.encode_format_with_constant_mb_inner(
+            image,
+            PixelFormat::Rgba,
+            None,
+            #[cfg(target_os = "windows")]
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -3879,6 +3884,13 @@ pub async fn ensure_codecs_probed_async(preference: EncoderPreference) {
         .await;
 }
 
+fn warm_encoder_probe(encoder: &mut EncoderBackend) -> bool {
+    let pixels = vec![0_u8; 1_280 * 720 * 4];
+    RgbaFrame::from_raw(1_280, 720, pixels.as_slice())
+        .and_then(|frame| encoder.encode(&frame).ok())
+        .is_some()
+}
+
 /// Probes advanced codecs once per process; later calls reuse the recorded host codec set.
 pub fn ensure_codecs_probed(preference: EncoderPreference) {
     static PROBED: std::sync::Once = std::sync::Once::new();
@@ -3908,14 +3920,25 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
                 EncoderPreference::Hardware,
                 (1_280, 720),
             ) {
-                Ok(encoder) => {
-                    tracing::info!(
-                        codec = codec.id(),
-                        backend = encoder.id(),
-                        "hardware encoder available"
-                    );
-                    if !codecs.contains(&codec) {
-                        codecs.push(codec);
+                Ok(mut encoder) => {
+                    // Creating a compression session leaves much of the native
+                    // encoder pipeline cold. Encode one finite black frame while
+                    // validating the codec so the first real session frame does
+                    // not pay that process-wide hardware startup cost.
+                    if warm_encoder_probe(&mut encoder) {
+                        tracing::info!(
+                            codec = codec.id(),
+                            backend = encoder.id(),
+                            "hardware encoder available"
+                        );
+                        if !codecs.contains(&codec) {
+                            codecs.push(codec);
+                        }
+                    } else {
+                        tracing::debug!(
+                            codec = codec.id(),
+                            "hardware encoder warmup encode failed"
+                        );
                     }
                 }
                 Err(error) => {
@@ -5714,7 +5737,7 @@ mod tests {
         ReferenceRecovery, SoftwareEncoder, TimingSample, TimingSamples,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
         bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        video_heartbeat_message, viewport_scaled_rate, warm_encoder_probe,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
@@ -8142,6 +8165,19 @@ mod tests {
             assert_decodable_idr(&frame);
             eprintln!("{} encoded {width}x{height}", encoder.name());
         }
+    }
+
+    #[test]
+    fn encoder_probe_warmup_encodes_one_frame() {
+        let mut encoder = EncoderBackend::new(
+            EncoderPreference::Software,
+            1_000,
+            30,
+            LatencyMode::Balanced,
+            (1_280, 720),
+        )
+        .expect("software probe encoder");
+        assert!(warm_encoder_probe(&mut encoder));
     }
 
     fn preferred_software_id() -> &'static str {
