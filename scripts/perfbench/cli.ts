@@ -572,7 +572,11 @@ async function compareCommand(options: CliOptions): Promise<void> {
   );
   await mkdir(out, { recursive: true });
   const environment = await environmentMetadata(repo);
-  environment.build.features = options.suites.includes("rust-transport") ? ["udp"] : [];
+  environment.build.features = [
+    ...(options.suites.includes("rust-transport") ? ["nanoctl-agent:udp"] : []),
+    ...(options.suites.includes("desktop-video") ? ["nanoctl-desktop:default"] : []),
+    ...(options.suites.includes("windows-input") ? ["nanoctl-agent:media"] : []),
+  ];
   const instrumentation = {
     optIn: true as const,
     enabled: true,

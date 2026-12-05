@@ -102,9 +102,18 @@ export async function environmentMetadata(cwd: string) {
   ]);
   let model = os.hostname();
   let cpu = cpus[0]?.model ?? "unknown CPU";
+  const drivers: Record<string, string> = {};
   if (process.platform === "darwin") {
     model = (await firstLine("sysctl", ["-n", "hw.model"], cwd)) ?? model;
     cpu = (await firstLine("sysctl", ["-n", "machdep.cpu.brand_string"], cwd)) ?? cpu;
+    const display = await firstLine("system_profiler", ["SPDisplaysDataType"], cwd);
+    drivers.display = display?.trim()
+      ? display.trim()
+      : "system_profiler returned no display data (headless or display-less host)";
+  } else if (process.platform === "win32") {
+    drivers.display = "not queried by the portable harness on Windows";
+  } else {
+    drivers.display = "not queried by the portable harness on this platform";
   }
   return {
     platform: process.platform,
@@ -116,7 +125,7 @@ export async function environmentMetadata(cwd: string) {
       logicalCpus: cpus.length,
       memoryBytes: os.totalmem(),
     },
-    drivers: {} as Record<string, string>,
+    drivers,
     build: {
       profile: "release",
       features: [] as string[],
