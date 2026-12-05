@@ -88,4 +88,15 @@ final class SequencedInputWireTests: XCTestCase {
         XCTAssertFalse(SequencedInputWire.isCritical(oversized, allowText: true))
         XCTAssertFalse(SequencedInputWire.isCritical(Data([6, 0, 0]), allowText: false))
     }
+    func testCriticalInputRetryWavesAreSpacedAndBounded() {
+        var queue = CriticalInputRetryQueue()
+        queue.push(Data([1]), waves: 4)
+        queue.push(Data([2]), waves: 2)
+        XCTAssertEqual(queue.wave(), [Data([1]), Data([2])])
+        XCTAssertEqual(queue.wave(), [Data([1]), Data([2])])
+        XCTAssertEqual(queue.wave(), [Data([1])])
+        XCTAssertEqual(queue.wave(), [Data([1])])
+        XCTAssertTrue(queue.isEmpty)
+    }
+
 }

@@ -97,6 +97,33 @@ enum VideoTransport {
     case udp
 }
 
+struct CriticalInputRetryQueue {
+    private var entries: [(packet: Data, remainingWaves: Int)] = []
+
+    var isEmpty: Bool { entries.isEmpty }
+
+    mutating func push(_ packet: Data, waves: Int, capacity: Int = 16) {
+        guard entries.count < capacity else { return }
+        entries.append((packet, waves))
+    }
+
+    mutating func wave() -> [Data] {
+        var out: [Data] = []
+        for _ in 0..<entries.count {
+            let entry = entries.removeFirst()
+            out.append(entry.packet)
+            if entry.remainingWaves > 1 {
+                entries.append((entry.packet, entry.remainingWaves - 1))
+            }
+        }
+        return out
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+    }
+}
+
 @MainActor
 final class Session {
     private let network: URLSession
@@ -152,7 +179,7 @@ final class Session {
     private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSequence: UInt8 = 0
     private var criticalInputSequencer = CriticalInputSequencer()
-    private var criticalInputRetries: [Data] = []
+    private var criticalInputRetries = CriticalInputRetryQueue()
     private var criticalInputRetryTask: Task<Void, Never>?
     /// Viewer caps below the host's maximums; nil means the maximum.
     var maxFps: Int? {
@@ -1016,7 +1043,8 @@ final class Session {
                 udp.sendInput(sequenced)
                 udp.sendInput(sequenced)
                 if let current = connection {
-                    scheduleCriticalInputRetry(sequenced, current: current)
+                    let waves = current.dcVideo?.hasRecentLoss() == true ? 4 : 1
+                    scheduleCriticalInputRetry(sequenced, current: current, waves: waves)
                 }
             }
             // The reliable copy retains its sequence even when speculation is
@@ -1026,24 +1054,35 @@ final class Session {
         return false
     }
 
-    /// Sends one delayed copy of pending sequenced input.
-    /// At most 16 packets share one task. Retry admission does not change
-    /// the immediate UDP or reliable copies.
-    private func scheduleCriticalInputRetry(_ packet: Data, current: Connection) {
-        if criticalInputRetries.count < 16 {
-            criticalInputRetries.append(packet)
-        }
+    /// Sends delayed copies of pending sequenced input. Lossless links get one
+    /// 5 ms copy; once video ordering observes loss, later 10 ms waves add more
+    /// copies. At most 16 packets share one task. Retries do not change the
+    /// immediate UDP or reliable copies.
+    private func scheduleCriticalInputRetry(_ packet: Data, current: Connection, waves: Int) {
+        criticalInputRetries.push(packet, waves: waves)
         guard criticalInputRetryTask == nil else { return }
         criticalInputRetryTask = Task { [weak self, weak current] in
-            try? await Task.sleep(for: .milliseconds(5))
-            guard !Task.isCancelled, let self, let current,
-                  self.connection === current else { return }
-            let retries = self.criticalInputRetries
-            self.criticalInputRetries.removeAll()
-            self.criticalInputRetryTask = nil
-            guard current.udpConnected, let udp = current.udp else { return }
-            for packet in retries {
-                udp.sendInput(packet)
+            var firstWave = true
+            while true {
+                try? await Task.sleep(for: .milliseconds(firstWave ? 5 : 10))
+                firstWave = false
+                guard !Task.isCancelled, let self, let current,
+                      self.connection === current else {
+                    self?.criticalInputRetries.removeAll()
+                    self?.criticalInputRetryTask = nil
+                    return
+                }
+                guard current.udpConnected, let udp = current.udp else {
+                    self.criticalInputRetryTask = nil
+                    return
+                }
+                for packet in self.criticalInputRetries.wave() {
+                    udp.sendInput(packet)
+                }
+                if self.criticalInputRetries.isEmpty {
+                    self.criticalInputRetryTask = nil
+                    return
+                }
             }
         }
     }
