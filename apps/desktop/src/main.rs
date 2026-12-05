@@ -3035,14 +3035,23 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
             all.push(directory.self_host);
             all.extend(directory.hosts);
         }
-        let all = normalize_discovered_hosts(all);
-        let all = futures_util::future::join_all(
-            all.into_iter()
-                .map(|host| enrich_discovered_host(client.clone(), host)),
-        )
-        .await;
-        let _ = tx.send(AppEvent::Hosts(all)).await;
+        publish_discovered_hosts(all, client, tx).await;
     });
+}
+
+async fn publish_discovered_hosts(
+    all: Vec<DiscoveredHost>,
+    client: reqwest::Client,
+    tx: async_channel::Sender<AppEvent>,
+) {
+    let all = normalize_discovered_hosts(all);
+    let _ = tx.send(AppEvent::Hosts(all.clone())).await;
+    let all = futures_util::future::join_all(
+        all.into_iter()
+            .map(|host| enrich_discovered_host(client.clone(), host)),
+    )
+    .await;
+    let _ = tx.send(AppEvent::Hosts(all)).await;
 }
 
 async fn enrich_discovered_host(client: reqwest::Client, host: DiscoveredHost) -> DiscoveredHost {
@@ -4930,6 +4939,46 @@ mod home_ui_tests {
         assert!(
             started.elapsed() < std::time::Duration::from_millis(500),
             "stalled recent serialized discovery: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_hosts_render_before_slow_capability_enrichment() {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = stalled.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _held = socket;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let mut host = discovered("studio", Some("macos"));
+        host.url = format!("http://{stalled_addr}");
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let task = tokio::spawn(publish_discovered_hosts(vec![host], client, tx));
+        let started = std::time::Instant::now();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv())
+            .await
+            .expect("initial host list before enrichment")
+            .unwrap();
+        task.abort();
+        let AppEvent::Hosts(hosts) = event else {
+            panic!("expected host list");
+        };
+        assert_eq!(hosts[0].hostName, "studio");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "initial host list waited for enrichment: {:?}",
             started.elapsed()
         );
     }
