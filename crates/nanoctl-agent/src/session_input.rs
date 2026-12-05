@@ -53,6 +53,7 @@ enum InputReceiver {
 type LatestReport = Option<Bytes>;
 
 const GAMEPAD_QUEUE_CAPACITY: usize = 32;
+const WHEEL_QUEUE_CAPACITY: usize = 32;
 
 #[cfg(all(test, feature = "media"))]
 pub(crate) static FAST_KEY_STATS: [AtomicU64; 11] = [
@@ -136,20 +137,23 @@ impl PointerState {
 }
 
 /// The pointer lane keeps the latest absolute report while summing relative
-/// mouse deltas (kind 14) so rapid FPS turns never drop movement. Gamepads
-/// cannot use one coalescing slot because button press/release transitions are
-/// events, not steady state; they use a small bounded queue instead. Touch
+/// mouse deltas (kind 14) so rapid FPS turns never drop movement. Wheel and
+/// gamepad reports cannot use one coalescing slot because scroll/button
+/// transitions are events, not steady state; they use small bounded queues
+/// instead. Touch
 /// contacts and motion sensors each get their own coalescing watch lane so
 /// independent reports cannot overwrite one another.
 #[derive(Clone)]
 struct MotionSenders {
     pointer: Arc<PointerState>,
+    wheel: tokio::sync::mpsc::Sender<Bytes>,
     gamepad: tokio::sync::mpsc::Sender<Bytes>,
     extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
 }
 
 struct MotionReceivers {
     pointer: Arc<PointerState>,
+    wheel: tokio::sync::mpsc::Receiver<Bytes>,
     gamepad: tokio::sync::mpsc::Receiver<Bytes>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
 }
@@ -160,12 +164,14 @@ fn extended_lane(slot: usize, sublane: usize) -> usize {
 
 fn motion_channel() -> (MotionSenders, MotionReceivers) {
     let pointer = Arc::new(PointerState::new());
+    let (wheel, wheel_receiver) = tokio::sync::mpsc::channel(WHEEL_QUEUE_CAPACITY);
     let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
     let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
     let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
     (
         MotionSenders {
             pointer: pointer.clone(),
+            wheel,
             gamepad,
             extended_gamepads: extended_senders
                 .try_into()
@@ -173,6 +179,7 @@ fn motion_channel() -> (MotionSenders, MotionReceivers) {
         },
         MotionReceivers {
             pointer,
+            wheel: wheel_receiver,
             gamepad: gamepad_receiver,
             extended_gamepads: extended_receivers
                 .try_into()
@@ -222,6 +229,7 @@ impl InputReceiver {
             Self::Motion(slots) => loop {
                 enum Lane {
                     Pointer,
+                    Wheel(Bytes),
                     Gamepad(Bytes),
                     Extended(usize),
                 }
@@ -244,6 +252,8 @@ impl InputReceiver {
                     e15,
                 ] = &mut slots.extended_gamepads;
                 let lane = tokio::select! {
+                    biased;
+                    report = slots.wheel.recv() => report.map(Lane::Wheel),
                     () = slots.pointer.notify.notified() => Some(Lane::Pointer),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
                     changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
@@ -264,7 +274,7 @@ impl InputReceiver {
                     changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
                 }?;
                 match lane {
-                    Lane::Gamepad(report) => return Some(report),
+                    Lane::Wheel(report) | Lane::Gamepad(report) => return Some(report),
                     Lane::Pointer => {
                         if let Some(bytes) = slots.pointer.take_step() {
                             return Some(bytes);
@@ -338,6 +348,9 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
                     1,
                     true,
                 )
+            } else if bytes.first().copied() == Some(4) {
+                let depth = WHEEL_QUEUE_CAPACITY.saturating_sub(slots.wheel.capacity()) as u32;
+                (slots.wheel.send(bytes).await.is_ok(), "wheel", depth, false)
             } else if is_gamepad_report(&bytes) {
                 let depth = GAMEPAD_QUEUE_CAPACITY.saturating_sub(slots.gamepad.capacity()) as u32;
                 (
@@ -1075,6 +1088,51 @@ mod tests {
         assert_eq!(admission, InputAdmission::Accepted);
         assert_eq!(reports.last().unwrap().as_ref(), &[12, 0]);
     }
+    #[tokio::test]
+    async fn wheel_events_are_not_coalesced_away() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let wheel_a = Bytes::from_static(&[4, 0, 0, 0, 0, 0x20, 0x40, 0x49, 0x40]);
+        let wheel_b = Bytes::from_static(&[4, 0, 0, 0, 0, 0x20, 0x40, 0x59, 0x40]);
+        for packet in [&wheel_a, &wheel_b] {
+            assert_eq!(
+                admit_input_message(&sender, packet.clone()).await,
+                InputAdmission::Accepted
+            );
+        }
+        assert_eq!(receiver.recv().await.unwrap(), wheel_a);
+        assert_eq!(receiver.recv().await.unwrap(), wheel_b);
+    }
+
+    #[tokio::test]
+    async fn wheel_events_do_not_clear_relative_pointer_motion() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let relative = Bytes::from_static(&[14, 10, 0, 20, 0]);
+        let wheel = Bytes::from_static(&[4, 0, 0, 0, 0, 0x20, 0x40, 0x49, 0x40]);
+        for packet in [&relative, &wheel] {
+            assert_eq!(
+                admit_input_message(&sender, packet.clone()).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut delivered = vec![
+            receiver.recv().await.unwrap().to_vec(),
+            receiver.recv().await.unwrap().to_vec(),
+        ];
+        delivered.sort();
+        let mut expected = vec![relative.to_vec(), wheel.to_vec()];
+        expected.sort();
+        assert_eq!(delivered, expected);
+        tokio::select! {
+            biased;
+            extra = receiver.recv() => panic!("unexpected extra motion input: {extra:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+
     #[tokio::test]
     async fn pointer_motion_is_coalesced_to_the_latest_event() {
         let (sender, receiver) = motion_channel();
