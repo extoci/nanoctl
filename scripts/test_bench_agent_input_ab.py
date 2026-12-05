@@ -70,6 +70,24 @@ class InputBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             bench.coverage(data)
 
+    def test_background_workload_evidence_is_retained_and_required_for_claims(self):
+        data = self.data()
+        scenario = data["scenarios"][bench.SCENARIO]
+        scenario["wheel_phases"] = {name: {"complete": True, "attempted": 60,
+                                                 "delivered": 60, "failed": 0, "applied": 59,
+                                                 "seconds": 2.0, "applied_hz": 29.5}
+                                    for name in ("keys", "clicks")}
+        with patch.dict(bench.os.environ, {}, clear=True):
+            good = bench.workload_evidence(data)
+            self.assertTrue(good["verified"])
+            retained = json.loads(json.dumps(good))
+            self.assertEqual(retained["wheel_phases"]["keys"]["applied"], 59)
+            scenario["wheel_phases"]["clicks"].update(complete=False, applied=0)
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+            del scenario["wheel_phases"]
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+        self.assertFalse(bench.workloads_verified([{}]))
+
     def test_provenance_requires_commit_sha_and_hashes_file_bytes(self):
         with patch.object(bench, "run", return_value="a" * 40 + "\n") as run:
             self.assertEqual(bench.resolve_ref(Path("."), "HEAD"), "a" * 40)
