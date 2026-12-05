@@ -49,6 +49,8 @@ async fn run_until(
     if ready_file.is_some() && config.service.auto_update == Some(true) {
         spawn_background_update(log_file, shutdown.subscribe());
     }
+    #[cfg(all(feature = "media", target_os = "macos"))]
+    crate::media::prewarm_capture_display_lookup();
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
     #[cfg(feature = "media")]
     {

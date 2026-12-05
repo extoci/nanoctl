@@ -320,6 +320,24 @@ fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfigurati
     }
 }
 
+/// Starts one finite shareable-content lookup so ScreenCaptureKit's service
+/// discovery is warm before a viewer connects. This does not create a capture
+/// stream or read screen pixels.
+pub(super) fn prewarm_shareable_content_lookup() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("capture-content-prewarm".to_owned())
+        .spawn(|| {
+            let display_id = objc2_core_graphics::CGMainDisplayID();
+            if let Err(error) = find_display_once(display_id) {
+                tracing::debug!(%error, "ScreenCaptureKit shareable-content prewarm failed");
+            }
+        });
+}
+
 impl ScreenRecorder {
     pub(super) fn supported() -> bool {
         // Keep click highlights on macOS 14, where only AVCapture can draw them.
@@ -584,6 +602,20 @@ fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Res
 #[cfg(test)]
 mod tests {
     use super::CGRect;
+
+    #[test]
+    #[ignore = "opt-in ScreenCaptureKit lookup latency measurement"]
+    fn benchmark_shareable_content_lookup() {
+        for index in 0..4 {
+            let started = std::time::Instant::now();
+            let result = super::find_display_once(objc2_core_graphics::CGMainDisplayID());
+            println!(
+                "shareable-content lookup index={index} ms={:.3} ok={}",
+                started.elapsed().as_secs_f64() * 1000.0,
+                result.is_ok()
+            );
+        }
+    }
 
     #[test]
     fn capture_queue_depth_accepts_only_documented_range() {
