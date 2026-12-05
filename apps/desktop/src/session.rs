@@ -523,7 +523,7 @@ async fn connect_once(
             .parse()
             .context("Invalid WebSocket origin")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async(request)
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .context("Could not reach the host")?;
     let (write, mut read) = ws.split();
