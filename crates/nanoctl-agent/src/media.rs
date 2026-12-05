@@ -3884,11 +3884,36 @@ pub async fn ensure_codecs_probed_async(preference: EncoderPreference) {
         .await;
 }
 
+const ENCODER_PROBE_MAX_SUBMISSIONS: usize = 8;
+const ENCODER_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
 fn warm_encoder_probe(encoder: &mut EncoderBackend) -> bool {
     let pixels = vec![0_u8; 1_280 * 720 * 4];
-    RgbaFrame::from_raw(1_280, 720, pixels.as_slice())
-        .and_then(|frame| encoder.encode(&frame).ok())
-        .is_some()
+    let Some(frame) = RgbaFrame::from_raw(1_280, 720, pixels.as_slice()) else {
+        return false;
+    };
+    let started = Instant::now();
+    for _ in 0..ENCODER_PROBE_MAX_SUBMISSIONS {
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        // Native encoders can accept input before producing any output. Keep
+        // construct, submit, validation and drop on this probe's calling thread.
+        let Ok(encoded) = encoder.encode(&frame) else {
+            return false;
+        };
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        if !encoded.bytes.is_empty() {
+            return crate::codec::validate_initial_access_unit(
+                encoder.settings.codec,
+                &encoded.bytes,
+            )
+            .is_ok();
+        }
+    }
+    false
 }
 
 /// Probes advanced codecs once per process; later calls reuse the recorded host codec set.
@@ -3922,8 +3947,8 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
             ) {
                 Ok(mut encoder) => {
                     // Creating a compression session leaves much of the native
-                    // encoder pipeline cold. Encode one finite black frame while
-                    // validating the codec so the first real session frame does
+                    // encoder pipeline cold. Submit bounded black frames until
+                    // validated output arrives so the first real session frame does
                     // not pay that process-wide hardware startup cost.
                     if warm_encoder_probe(&mut encoder) {
                         tracing::info!(
@@ -8168,7 +8193,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_probe_warmup_encodes_one_frame() {
+    fn encoder_probe_warmup_encodes_initial_access_unit() {
         let mut encoder = EncoderBackend::new(
             EncoderPreference::Software,
             1_000,
@@ -8178,6 +8203,76 @@ mod tests {
         )
         .expect("software probe encoder");
         assert!(warm_encoder_probe(&mut encoder));
+    }
+
+    #[test]
+    fn encoder_probe_waits_for_output_and_rejects_empty_or_invalid_output() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct BufferedProbe {
+            owner: std::thread::ThreadId,
+            calls: Rc<Cell<usize>>,
+            empty_frames: usize,
+            valid: bool,
+        }
+        impl Drop for BufferedProbe {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, std::thread::current().id());
+            }
+        }
+        impl FrameEncoder for BufferedProbe {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, image: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                assert_eq!(self.owner, std::thread::current().id());
+                let call = self.calls.get() + 1;
+                self.calls.set(call);
+                Ok(EncodedFrame {
+                    bytes: if call <= self.empty_frames {
+                        Vec::new()
+                    } else if self.valid {
+                        vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1]
+                    } else {
+                        vec![0, 0, 1, 0x41, 1]
+                    },
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+        for (empty_frames, valid, expected, submissions) in [
+            (2, true, true, 3),
+            (
+                usize::MAX,
+                true,
+                false,
+                super::ENCODER_PROBE_MAX_SUBMISSIONS,
+            ),
+            (1, false, false, 2),
+        ] {
+            let calls = Rc::new(Cell::new(0));
+            let mut encoder = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: None,
+                    encoder: Box::new(BufferedProbe {
+                        owner: std::thread::current().id(),
+                        calls: calls.clone(),
+                        empty_frames,
+                        valid,
+                    }),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Hardware,
+                settings: TEST_SETTINGS,
+                dimensions: (1_280, 720),
+                network_constrained: false,
+            };
+            assert_eq!(warm_encoder_probe(&mut encoder), expected);
+            assert_eq!(calls.get(), submissions);
+        }
     }
 
     fn preferred_software_id() -> &'static str {
