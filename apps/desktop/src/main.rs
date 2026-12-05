@@ -123,6 +123,7 @@ struct AppView {
     controllers: controllers_view::ControllersUi,
     settings_open: bool,
     hosts_loading: bool,
+    discovery_generation: u64,
     updates: updater::UpdateSnapshot,
     update_events: async_channel::Receiver<updater::UpdateSnapshot>,
     update_commands: async_channel::Sender<updater::UpdateCommand>,
@@ -144,9 +145,14 @@ impl Render for AppView {
         while let Ok(event) = self.events.try_recv() {
             let (session_id, e) = match event {
                 AppEvent::Session { session_id, event } => (session_id, event),
-                AppEvent::Hosts(hosts) => {
-                    self.discovered = hosts;
-                    self.hosts_loading = false;
+                AppEvent::Hosts { generation, hosts } => {
+                    apply_discovery_update(
+                        self.discovery_generation,
+                        generation,
+                        &mut self.discovered,
+                        &mut self.hosts_loading,
+                        hosts,
+                    );
                     continue;
                 }
             };
@@ -2266,7 +2272,8 @@ impl AppView {
                                                             if !this.address.trim().is_empty() {
                                                                 seeds.insert(0, this.address.clone());
                                                             }
-                                                            discover_hosts(seeds, this.event_tx.clone());
+                                                            this.discovery_generation += 1;
+                                                            discover_hosts(seeds, this.event_tx.clone(), this.discovery_generation);
                                                             cx.notify();
                                                         }),
                                                     ),
@@ -3024,7 +3031,20 @@ async fn fetch_host_directory(
     None
 }
 
-fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
+fn apply_discovery_update(
+    active_generation: u64,
+    generation: u64,
+    discovered: &mut Vec<DiscoveredHost>,
+    loading: &mut bool,
+    hosts: Vec<DiscoveredHost>,
+) {
+    if generation == active_generation {
+        *discovered = hosts;
+        *loading = false;
+    }
+}
+
+fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>, generation: u64) {
     rt().spawn(async move {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(2))
@@ -3035,7 +3055,7 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
             all.push(directory.self_host);
             all.extend(directory.hosts);
         }
-        publish_discovered_hosts(all, client, tx).await;
+        publish_discovered_hosts(all, client, tx, generation).await;
     });
 }
 
@@ -3043,15 +3063,26 @@ async fn publish_discovered_hosts(
     all: Vec<DiscoveredHost>,
     client: reqwest::Client,
     tx: async_channel::Sender<AppEvent>,
+    generation: u64,
 ) {
     let all = normalize_discovered_hosts(all);
-    let _ = tx.send(AppEvent::Hosts(all.clone())).await;
+    let _ = tx
+        .send(AppEvent::Hosts {
+            generation,
+            hosts: all.clone(),
+        })
+        .await;
     let all = futures_util::future::join_all(
         all.into_iter()
             .map(|host| enrich_discovered_host(client.clone(), host)),
     )
     .await;
-    let _ = tx.send(AppEvent::Hosts(all)).await;
+    let _ = tx
+        .send(AppEvent::Hosts {
+            generation,
+            hosts: all,
+        })
+        .await;
 }
 
 async fn enrich_discovered_host(client: reqwest::Client, host: DiscoveredHost) -> DiscoveredHost {
@@ -3448,7 +3479,8 @@ fn main() {
                         async_channel::unbounded::<updater::UpdateSnapshot>();
                     rt().spawn(updater::run(update_command_rx, update_snapshots));
                     let recents = store.recents.clone();
-                    discover_hosts(recents, tx.clone());
+                    let discovery_generation = 1;
+                    discover_hosts(recents, tx.clone(), discovery_generation);
                     let view = cx.new(|cx| AppView {
                         store,
                         address: addr,
@@ -3458,6 +3490,7 @@ fn main() {
                         events: rx,
                         event_tx: tx,
                         discovered: vec![],
+                        discovery_generation,
                         agent_child: None,
                         agent_status: "Off".into(),
                         host: None,
@@ -4884,6 +4917,60 @@ mod home_ui_tests {
         assert_eq!(host_os_label(None), None);
     }
 
+    #[test]
+    fn stale_discovery_phases_cannot_replace_a_new_scan() {
+        let mut hosts = Vec::new();
+        let mut loading = true;
+        apply_discovery_update(
+            1,
+            1,
+            &mut hosts,
+            &mut loading,
+            vec![discovered("A initial", None)],
+        );
+        assert_eq!(hosts[0].hostName, "A initial");
+        assert!(!loading);
+        // Refresh B starts after A's initial list, before A's enrichment ends.
+        loading = true;
+        apply_discovery_update(
+            2,
+            1,
+            &mut hosts,
+            &mut loading,
+            vec![discovered("A final", None)],
+        );
+        assert_eq!(hosts[0].hostName, "A initial");
+        assert!(loading);
+        apply_discovery_update(
+            2,
+            2,
+            &mut hosts,
+            &mut loading,
+            vec![discovered("B initial", None)],
+        );
+        assert_eq!(hosts[0].hostName, "B initial");
+        assert!(!loading);
+        for phase in ["A initial late", "A final late"] {
+            apply_discovery_update(
+                2,
+                1,
+                &mut hosts,
+                &mut loading,
+                vec![discovered(phase, None)],
+            );
+            assert_eq!(hosts[0].hostName, "B initial");
+            assert!(!loading);
+        }
+        apply_discovery_update(
+            2,
+            2,
+            &mut hosts,
+            &mut loading,
+            vec![discovered("B final", None)],
+        );
+        assert_eq!(hosts[0].hostName, "B final");
+    }
+
     #[tokio::test]
     async fn host_directory_lookup_races_stalled_and_reachable_recents() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -4947,12 +5034,13 @@ mod home_ui_tests {
     async fn discovered_hosts_render_before_slow_capability_enrichment() {
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled_addr = stalled.local_addr().unwrap();
-        tokio::spawn(async move {
+        let stalled_server = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
             loop {
                 let Ok((socket, _)) = stalled.accept().await else {
                     break;
                 };
-                tokio::spawn(async move {
+                clients.spawn(async move {
                     let _held = socket;
                     std::future::pending::<()>().await;
                 });
@@ -4965,14 +5053,17 @@ mod home_ui_tests {
             .build()
             .unwrap();
         let (tx, rx) = async_channel::unbounded();
-        let task = tokio::spawn(publish_discovered_hosts(vec![host], client, tx));
+        let task = tokio::spawn(publish_discovered_hosts(vec![host], client, tx, 1));
         let started = std::time::Instant::now();
         let event = tokio::time::timeout(std::time::Duration::from_millis(400), rx.recv())
             .await
             .expect("initial host list before enrichment")
             .unwrap();
         task.abort();
-        let AppEvent::Hosts(hosts) = event else {
+        let _ = task.await;
+        stalled_server.abort();
+        let _ = stalled_server.await;
+        let AppEvent::Hosts { hosts, .. } = event else {
             panic!("expected host list");
         };
         assert_eq!(hosts[0].hostName, "studio");

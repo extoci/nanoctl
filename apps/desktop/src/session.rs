@@ -92,8 +92,14 @@ pub enum Event {
 
 // Discovery is independent of the currently connected session.
 pub enum AppEvent {
-    Session { session_id: u64, event: Event },
-    Hosts(Vec<DiscoveredHost>),
+    Session {
+        session_id: u64,
+        event: Event,
+    },
+    Hosts {
+        generation: u64,
+        hosts: Vec<DiscoveredHost>,
+    },
 }
 
 #[derive(Clone)]
