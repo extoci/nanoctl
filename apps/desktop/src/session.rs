@@ -558,15 +558,15 @@ async fn connect_once(
             .parse()
             .context("Invalid WebSocket origin")?,
     );
-    let host = endpoint
-        .socket
-        .host_str()
-        .context("Invalid WebSocket host")?;
+    let host = match endpoint.socket.host().context("Invalid WebSocket host")? {
+        url::Host::Ipv6(address) => address.to_string(),
+        host => host.to_string(),
+    };
     let port = endpoint
         .socket
         .port_or_known_default()
         .context("Invalid WebSocket port")?;
-    let socket = connect_tcp_fastest(host, port)
+    let socket = connect_tcp_fastest(&host, port)
         .await
         .context("Could not reach the host")?;
     socket.set_nodelay(true).ok();
