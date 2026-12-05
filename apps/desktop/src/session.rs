@@ -233,7 +233,14 @@ async fn connect_loop(
                 } else {
                     (attempt * 3).min(30)
                 };
-                tokio::time::sleep(Duration::from_secs(delay.into())).await;
+                // Stay cancellable during reconnect backoff: one long sleep
+                // would ignore Disconnect for up to 30 seconds.
+                let mut remaining = Duration::from_secs(delay.into());
+                while wants.load(Ordering::SeqCst) && !remaining.is_zero() {
+                    let slice = remaining.min(Duration::from_millis(100));
+                    tokio::time::sleep(slice).await;
+                    remaining = remaining.saturating_sub(slice);
+                }
             }
             None => break,
         }
@@ -2491,6 +2498,49 @@ fn seq_distance(newer: u32, older: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reconnect_backoff_stays_cancellable() {
+        let endpoint = Endpoint::parse("http://127.0.0.1:9", true).unwrap();
+        let (events_tx, events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let wants = Arc::new(AtomicBool::new(true));
+        let task_wants = wants.clone();
+        let task = tokio::spawn(connect_loop(
+            endpoint,
+            events,
+            HostSettings::default(),
+            commands_rx,
+            task_wants,
+        ));
+        // Wait for the first failure to enter backoff, then disconnect.
+        let mut entered_backoff = false;
+        for _ in 0..1000 {
+            if let Ok(AppEvent::Session {
+                event: Event::Closed {
+                    reconnecting: true, ..
+                },
+                ..
+            }) = events_rx.try_recv()
+            {
+                entered_backoff = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered_backoff, "connection-refused should enter backoff");
+        let started = Instant::now();
+        wants.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("cancel during backoff must not wait out the reconnect delay")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 
     #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
