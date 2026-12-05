@@ -218,6 +218,12 @@ final class DCVideoReceiver {
         return (total > 0 ? Double(lost) / Double(total) : 0, transit, received, lost)
     }
 
+    /// Whether the current one-second stats window has observed a video
+    /// sequence gap. Input retries use this as a loss-only fanout gate.
+    func hasRecentLoss() -> Bool {
+        queue.sync { lost > 0 }
+    }
+
     func statusSnapshot() -> Status {
         queue.sync {
             Status(stats: stats, codec: codec, decoded: decoder?.decoded ?? 0,
