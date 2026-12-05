@@ -1732,7 +1732,11 @@ mod windows {
         let sends_start = gamepad_sends.snapshot();
         let phase_started = Instant::now();
         let mut wheels = Measurements::default();
+        // Keep the measured window long enough to observe the concurrent load.
+        let mut wheel_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+        wheel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for index in 0..32 {
+            wheel_tick.tick().await;
             wheels.record(Some(
                 measure_wheel(&observer, &client, host, token, index).await?,
             ));
