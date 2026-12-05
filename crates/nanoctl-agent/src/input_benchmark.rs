@@ -116,6 +116,12 @@ mod windows {
         vec![1, x as u8, (x >> 8) as u8, y as u8, (y >> 8) as u8]
     }
 
+    fn encode_relative_move(dx: i16, dy: i16) -> Vec<u8> {
+        let x = dx.to_le_bytes();
+        let y = dy.to_le_bytes();
+        vec![14, x[0], x[1], y[0], y[1]]
+    }
+
     fn encode_key_ex(code: &str, key: &str, down: bool) -> Vec<u8> {
         let code = code.as_bytes();
         let key = key.as_bytes();
@@ -126,12 +132,12 @@ mod windows {
         out
     }
 
-    fn encode_mouse_button(down: bool, x: f64, y: f64) -> Vec<u8> {
+    fn encode_mouse_button(down: bool, x: f64, y: f64, at_current: bool) -> Vec<u8> {
         let xu = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
         let yu = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
         vec![
             3,
-            if down { 0 } else { 0x80 },
+            if down { 0 } else { 0x80 } | (u8::from(at_current) * 0x40),
             xu as u8,
             (xu >> 8) as u8,
             yu as u8,
@@ -248,7 +254,15 @@ mod windows {
             std::thread::Builder::new()
                 .name("nanoctl-input-bench-observer".into())
                 .spawn(move || {
-                    while let Ok((probe, started, timeout, response)) = receiver.recv() {
+                    loop {
+                        let next = receiver.try_recv();
+                        let Ok((probe, started, timeout, response)) = next else {
+                            if matches!(next, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                            continue;
+                        };
                         let result = loop {
                             if probe.ready() {
                                 break Some(started.elapsed());
@@ -256,7 +270,7 @@ mod windows {
                             if started.elapsed() >= timeout {
                                 break None;
                             }
-                            std::thread::yield_now();
+                            std::hint::spin_loop();
                         };
                         let _ = response.send(result);
                     }
@@ -415,8 +429,9 @@ mod windows {
     async fn measure_click(
         observer: &InputObserver,
         session: &UdpHostSession,
+        at_current: bool,
     ) -> anyhow::Result<(Duration, Duration)> {
-        let down = encode_mouse_button(true, 0.5, 0.5);
+        let down = encode_mouse_button(true, 0.5, 0.5, at_current);
         let started = Instant::now();
         session.handle_reliable_control(&down).await;
         let down_latency = observer
@@ -430,7 +445,7 @@ mod windows {
             )
             .await;
         tokio::time::sleep(Duration::from_millis(35)).await;
-        let up = encode_mouse_button(false, 0.5, 0.5);
+        let up = encode_mouse_button(false, 0.5, 0.5, at_current);
         let started = Instant::now();
         session.handle_reliable_control(&up).await;
         let up_latency = observer
@@ -505,10 +520,10 @@ mod windows {
             let mut index = 0_u32;
             while !motion_stop.load(AtomicOrdering::Acquire) {
                 let phase = f64::from(index) * 0.06;
-                let x = 0.5 + 0.22 * phase.cos();
-                let y = 0.5 + 0.22 * phase.sin();
+                let dx = (-phase.sin() * 18.0).round() as i16;
+                let dy = (phase.cos() * 18.0).round() as i16;
                 if !motion_paused.load(AtomicOrdering::Acquire) {
-                    let payload = encode_absolute_move(x, y);
+                    let payload = encode_relative_move(dx, dy);
                     let packet = encode_packet(PacketKind::Input, 0, token, &payload);
                     let _ = motion_client.send_to(&packet, host).await;
                     index = index.wrapping_add(1);
@@ -524,9 +539,10 @@ mod windows {
         }
         let session = guard.session.as_ref().unwrap();
         let observer = InputObserver::start();
-        // Warm up workers and the input controller before measuring.
+        // Warm up workers and the input controller before measuring. Clicks use the
+        // pointer-lock/at-current form because this scenario models game input.
         for _ in 0..8 {
-            measure_click(&observer, session).await?;
+            measure_click(&observer, session, true).await?;
         }
         // Individual absolute-motion probes would be overwritten by the continuous
         // aim stream by design (that lane intentionally keeps only the newest
@@ -554,7 +570,7 @@ mod windows {
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
         for _ in 0..32 {
-            let (down, up) = measure_click(&observer, session).await?;
+            let (down, up) = measure_click(&observer, session, true).await?;
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
