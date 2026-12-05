@@ -151,6 +151,7 @@ final class Session {
     private var lastSentDisplayMaxFps: Int?
     private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSequence: UInt8 = 0
+    private var criticalInputSequence: UInt32 = 0
     /// Viewer caps below the host's maximums; nil means the maximum.
     var maxFps: Int? {
         didSet {
@@ -457,6 +458,7 @@ final class Session {
         selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
         gamepadSequence = 0
+        criticalInputSequence = 0
         statsLine = ""
         lastLoggedGaps = -1
         lastLoggedKf = -1
@@ -975,6 +977,16 @@ final class Session {
             if pointer || gamepad {
                 udp.sendInput(data)
                 return true
+            }
+            if connection?.host?.capabilities.sequencedInput == true,
+               SequencedInputWire.isCritical(data) {
+                let sequenced = SequencedInputWire.encode(sequence: criticalInputSequence, payload: data)
+                criticalInputSequence &+= 1
+                udp.sendInput(sequenced)
+                // The reliable copy must carry the same sequence wrapper. An
+                // unwrapped copy would bypass the host's sequence state and
+                // could apply the event again when the UDP copy arrives.
+                return sendUdpReliableControl(sequenced)
             }
             return sendUdpReliableControl(data)
         }
