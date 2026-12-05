@@ -369,6 +369,7 @@ struct GpuEncoderState {
     encode_device: Arc<crate::windows_gpu::GpuDevice>,
     manager: IMFDXGIDeviceManager,
     nv12_pool: SurfacePool<PooledNv12Surface>,
+    pool_pressure: crate::windows_gpu::GpuPoolPressure,
 }
 
 pub struct WindowsEncoder {
@@ -506,6 +507,10 @@ impl FrameEncoder for WindowsEncoder {
         self.encode_frame(image, format, constant_mb)
     }
 
+    fn supports_d3d11(&self) -> bool {
+        true
+    }
+
     fn encode_d3d11(
         &mut self,
         gpu: &crate::windows_gpu::GpuTexture,
@@ -609,9 +614,6 @@ impl WindowsEncoder {
                 self.gpu_retry.note_success();
                 Ok(Some(frame))
             }
-            // An exhausted NV12 surface pool is transient by construction: the
-            // MFT releases input surfaces as outputs complete. Retrying on the
-            // next frame costs only a pool scan.
             Ok(None) => Ok(None),
             Err(error)
                 if crate::windows_gpu::is_device_lost(&error, Some(gpu.device()))
@@ -702,6 +704,7 @@ impl WindowsEncoder {
                 encode_device,
                 manager,
                 nv12_pool: SurfacePool::new(MAX_NV12_SURFACES),
+                pool_pressure: Default::default(),
             });
             self.reconfigure = false;
             self.force_keyframe = false;
@@ -742,11 +745,21 @@ impl WindowsEncoder {
             },
         )?;
         let Some(surface) = surface else {
-            // Do not overwrite an in-flight input or allocate without a limit.
-            // Return to CPU input on this hardware backend if it retains the
-            // entire pool. Capture will stop sending GPU frames after this.
-            return Ok(None);
+            if !state.pool_pressure.can_wait(Instant::now()) {
+                bail!("hardware MFT retained the NV12 surface pool beyond the watchdog deadline");
+            }
+            // Drain output without submitting a CPU frame. Returning Some, even
+            // for empty output, keeps the caller from replacing this transform.
+            let active = self.active.as_mut().context("GPU encoder is unavailable")?;
+            let bytes =
+                receive_encoded_output(active, Instant::now() + MFT_FRAME_BUDGET, self.codec)?;
+            return Ok(Some(EncodedFrame {
+                bytes,
+                width,
+                height,
+            }));
         };
+        state.pool_pressure.reset();
         gpu.convert_to_nv12_on(
             &encode_device,
             &surface.texture,
@@ -1321,6 +1334,14 @@ fn submit_and_receive(
     }
     active.needs_input = false;
     active.buffered_inputs = active.buffered_inputs.saturating_add(1);
+    receive_encoded_output(active, deadline, codec)
+}
+
+fn receive_encoded_output(
+    active: &mut ActiveEncoder,
+    deadline: Instant,
+    codec: VideoCodec,
+) -> Result<Vec<u8>> {
     let mut bytes = wait_for_output(active, deadline)?;
     if bytes.is_empty() {
         return Ok(bytes);
@@ -1778,6 +1799,55 @@ mod tests {
         assert!(is_modifiable_hresult(E_NOTIMPL));
         assert!(!is_modifiable_hresult(windows::Win32::Foundation::S_FALSE));
         assert!(!is_modifiable_hresult(windows::Win32::Foundation::E_FAIL));
+    }
+
+    #[test]
+    fn retained_pool_preserves_transform_until_watchdog_then_bounds_retry() {
+        use crate::windows_gpu::{GpuPoolPressure, GpuRetry};
+        use std::rc::Rc;
+        let start = Instant::now();
+        let mut pool = SurfacePool::new(1);
+        let held = pool
+            .acquire(
+                |entry: &Rc<()>| Rc::strong_count(entry) == 1,
+                || Ok::<_, anyhow::Error>(Rc::new(())),
+            )
+            .unwrap()
+            .unwrap()
+            .clone();
+        let mut pressure = GpuPoolPressure::default();
+        let mut retry = GpuRetry::default();
+        // Multiple frames may arrive while the MFT retains its last input.
+        for ms in [0, 16, 33, 100, 499] {
+            assert!(
+                pool.acquire(
+                    |entry| Rc::strong_count(entry) == 1,
+                    || Ok::<_, anyhow::Error>(Rc::new(()))
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(pressure.can_wait(start + Duration::from_millis(ms)));
+        }
+        drop(held);
+        assert!(
+            pool.acquire(
+                |entry| Rc::strong_count(entry) == 1,
+                || Ok::<_, anyhow::Error>(Rc::new(()))
+            )
+            .unwrap()
+            .is_some()
+        );
+        pressure.reset();
+        assert!(pressure.can_wait(start + Duration::from_secs(2)));
+        assert!(!pressure.can_wait(start + Duration::from_millis(2500)));
+        retry.note_failure(start + Duration::from_millis(2500));
+        assert!(!retry.cooled(start + Duration::from_secs(3)));
+        assert!(retry.cooled(start + Duration::from_millis(3500)));
+        retry.note_failure(start + Duration::from_millis(3500));
+        assert!(!retry.cooled(start + Duration::from_secs(5)));
+        retry.note_success();
+        assert_eq!(retry.failures(), 0);
     }
 
     #[test]

@@ -83,6 +83,24 @@ impl GpuRetry {
     }
 }
 
+/// A short pool shortage keeps the current transform and its queued output.
+/// A driver that retains every surface must eventually use bounded CPU recovery.
+#[derive(Default)]
+pub struct GpuPoolPressure {
+    since: Option<std::time::Instant>,
+}
+
+impl GpuPoolPressure {
+    pub fn can_wait(&mut self, now: std::time::Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) < std::time::Duration::from_millis(500)
+    }
+
+    pub fn reset(&mut self) {
+        self.since = None;
+    }
+}
+
 static NEXT_VP_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub type CachedInputView = Mutex<Option<(usize, u64, ID3D11VideoProcessorInputView)>>;

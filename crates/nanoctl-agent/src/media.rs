@@ -1254,6 +1254,11 @@ pub(crate) trait FrameEncoder {
     fn encode_native_macos(&mut self, _frame: &NativeVideoFrame) -> Result<Option<EncodedFrame>> {
         Ok(None)
     }
+    /// Includes temporary CPU-upload fallback while GPU input can recover.
+    #[cfg(target_os = "windows")]
+    fn supports_d3d11(&self) -> bool {
+        false
+    }
     /// Encodes a GPU-resident BGRA texture without a CPU readback when the
     /// backend supports it. `Ok(None)` means the active backend has no
     /// GPU-direct input path and the caller should use its CPU fallback.
@@ -2303,6 +2308,15 @@ impl CaptureEncoder {
         Ok((encoded, timing, fresh))
     }
 
+    #[cfg(target_os = "windows")]
+    fn update_gpu_capture_policy(&self) {
+        if !self.encoder.supports_gpu_capture() {
+            self.latest_frame
+                .gpu_capture_disabled
+                .store(true, Ordering::Release);
+        }
+    }
+
     #[cfg(test)]
     fn encode_captured_frame(
         &mut self,
@@ -2490,11 +2504,9 @@ impl CaptureEncoder {
                 .encoder
                 .encode_d3d11(gpu, target_width, target_height)?;
             if direct.is_none() {
-                // Capture keeps emitting GPU frames even while the encoder
-                // falls back per-frame: zero-copy input recovers through the
-                // encoder's bounded retry, and the residual cost of the extra
-                // asynchronous GPU copy is far below the permanent CPU
-                // readback and conversion a session-wide disable would pay.
+                // Keep retry input for Media Foundation hardware recovery.
+                // Other backends must use capture's reusable CPU readback path.
+                self.update_gpu_capture_policy();
                 self.latest_frame
                     .stats
                     .native_cpu_fallbacks
@@ -2633,6 +2645,8 @@ impl CaptureEncoder {
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
         )?;
+        #[cfg(target_os = "windows")]
+        self.update_gpu_capture_policy();
         let encoded_at = Instant::now();
         if let Some(probe) = self.psnr.as_mut() {
             probe.observe(&image, *format, &encoded.bytes);
@@ -3082,6 +3096,13 @@ impl EncoderBackend {
                 Ok(None)
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn supports_gpu_capture(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.hardware.is_some() && active.encoder.supports_d3d11())
     }
 
     fn selected_hardware(&self) -> Option<&'static HardwareBackend> {
@@ -7235,6 +7256,70 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn gpu_capture_stops_for_permanent_cpu_backends_but_keeps_retry_input() {
+        struct RetryHardware;
+        impl FrameEncoder for RetryHardware {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn supports_d3d11(&self) -> bool {
+                true
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                unreachable!()
+            }
+        }
+        let mut capture = super::CaptureEncoder {
+            recorder: None,
+            forwarder: None,
+            latest_frame: Default::default(),
+            display_id: String::new(),
+            encoder: EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(RetryHardware),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: false,
+            },
+            psnr: None,
+            resizer: Default::default(),
+            constant_mb_scratch: Vec::new(),
+            gpu_recovery: Default::default(),
+        };
+        capture.update_gpu_capture_policy();
+        assert!(
+            !capture
+                .latest_frame
+                .gpu_capture_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        // A hardware-to-software switch disables GPU capture even if the old
+        // encoder supported recoverable GPU input.
+        capture.encoder.active.as_mut().unwrap().hardware = None;
+        capture.update_gpu_capture_policy();
+        assert!(
+            capture
+                .latest_frame
+                .gpu_capture_disabled
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        // Hardware with only CPU input must also stop GPU capture.
+        capture.encoder.active.as_mut().unwrap().hardware = Some(&FAILING_HARDWARE);
+        capture.encoder.active.as_mut().unwrap().encoder = Box::new(FakeHardware {
+            frames_left: 1,
+            missing_headers: false,
+        });
+        assert!(!capture.encoder.supports_gpu_capture());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn device_loss_recovers_hardware_after_capture_switches_to_cpu() {
         use windows::Win32::Graphics::Dxgi::{
             DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -7414,6 +7499,9 @@ mod tests {
         }
 
         impl FrameEncoder for FailingDirectHardware {
+            fn supports_d3d11(&self) -> bool {
+                true
+            }
             fn force_keyframe(&mut self) {}
             fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
                 Ok(())
