@@ -231,14 +231,9 @@ async fn connect_loop(
                 if fatal {
                     break;
                 }
-                let delay = if attempt == 1 {
-                    1
-                } else {
-                    (attempt * 3).min(30)
-                };
                 // Stay cancellable during reconnect backoff: one long sleep
                 // would ignore Disconnect for up to 30 seconds.
-                let mut remaining = Duration::from_secs(delay.into());
+                let mut remaining = reconnect_delay(attempt);
                 while wants.load(Ordering::SeqCst) && !remaining.is_zero() {
                     let slice = remaining.min(Duration::from_millis(100));
                     tokio::time::sleep(slice).await;
@@ -247,6 +242,17 @@ async fn connect_loop(
             }
             None => break,
         }
+    }
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    if attempt == 1 {
+        // A transient control drop should be retried while the agent's UDP
+        // session is still healthy enough to resume. Later attempts keep the
+        // existing conservative backoff for unreachable hosts.
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs((attempt * 3).min(30).into())
     }
 }
 
@@ -3032,6 +3038,13 @@ mod tests {
             .expect("cancel during backoff must not wait out the reconnect delay")
             .unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn first_reconnect_retries_quickly_before_backing_off() {
+        assert_eq!(reconnect_delay(1), Duration::from_millis(100));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(6));
+        assert_eq!(reconnect_delay(20), Duration::from_secs(30));
     }
 
     #[test]
