@@ -197,7 +197,7 @@ def workload_evidence(data):
     evidence["requested"] = required
     evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video")}
     evidence["verified"] = all(
-        not enabled or (set(evidence.get(f"{kind}_phases", {})) == {"keys", "clicks"}
+        not enabled or ({"keys", "clicks", "wheels"}.issubset(evidence.get(f"{kind}_phases", {}))
                         and all(phase.get("complete") is True for phase in evidence[f"{kind}_phases"].values()))
         for kind, enabled in required.items()
     )

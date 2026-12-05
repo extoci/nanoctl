@@ -76,7 +76,7 @@ class InputBenchmarkTests(unittest.TestCase):
         scenario["wheel_phases"] = {name: {"complete": True, "attempted": 60,
                                                  "delivered": 60, "failed": 0, "applied": 59,
                                                  "seconds": 2.0, "applied_hz": 29.5}
-                                    for name in ("keys", "clicks")}
+                                    for name in ("keys", "clicks", "wheels")}
         with patch.dict(bench.os.environ, {}, clear=True):
             good = bench.workload_evidence(data)
             self.assertTrue(good["verified"])

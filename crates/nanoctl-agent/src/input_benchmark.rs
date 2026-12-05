@@ -1634,12 +1634,33 @@ mod windows {
             mouse_ups.record(Some(up));
         }
         if video_load {
-            wheel_phases.insert("clicks".into(), workload::Phase::measured(wheel_sends_start, wheel_sends.snapshot(), WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start, phase_started.elapsed(), 30.0));
+            wheel_phases.insert(
+                "clicks".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
         }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
-            gamepad_phases.insert("clicks".into(), workload::Phase::measured(sends_start, gamepad_sends.snapshot(), workload::gamepad_since(path, start)?, phase_started.elapsed(), 120.0));
+            gamepad_phases.insert(
+                "clicks".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
+            );
         }
-        let gamepad_start = gamepad_reports.as_ref().map(std::fs::read_to_string).transpose()?;
+        let gamepad_start = gamepad_reports
+            .as_ref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
         let sends_start = gamepad_sends.snapshot();
         let wheel_sends_start = wheel_sends.snapshot();
         let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
@@ -1656,11 +1677,28 @@ mod windows {
             );
         }
         if video_load {
-            wheel_phases.insert("wheels".into(), workload::Phase::measured(wheel_sends_start, wheel_sends.snapshot(), WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start, phase_started.elapsed(), 30.0));
+            wheel_phases.insert(
+                "wheels".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
         }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
-            gamepad_phases.insert("wheels".into(), workload::Phase::measured(sends_start, gamepad_sends.snapshot(), workload::gamepad_since(path, start)?, phase_started.elapsed(), 120.0));
-
+            gamepad_phases.insert(
+                "wheels".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
+            );
         }
 
         stop.store(true, AtomicOrdering::Release);
