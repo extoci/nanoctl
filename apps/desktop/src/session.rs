@@ -161,6 +161,12 @@ pub async fn run(
     out
 }
 
+#[derive(Default)]
+struct ResumeState {
+    token: Option<String>,
+    host: Option<HostInfo>,
+}
+
 async fn connect_loop(
     endpoint: Endpoint,
     events: SessionEvents,
@@ -170,6 +176,7 @@ async fn connect_loop(
 ) {
     // Owned by this session, so reconnects retain failures and switching hosts resets them.
     let mut failed_codecs = FailedCodecs::default();
+    let mut resume = ResumeState::default();
     let mut attempt = 0u32;
     let mut generation = 0u64;
     while wants.load(Ordering::SeqCst) {
@@ -184,6 +191,7 @@ async fn connect_loop(
                 &commands,
                 &mut gamepad_task,
                 &mut failed_codecs,
+                &mut resume,
                 generation,
             );
             tokio::pin!(connection);
@@ -656,6 +664,7 @@ async fn connect_once(
     commands: &Receiver<Command>,
     gamepad_task: &mut SessionTask,
     failed_codecs: &mut FailedCodecs,
+    resume: &mut ResumeState,
     generation: u64,
 ) -> Result<String> {
     let trace = Arc::new(ConnectTrace::new(events.session_id));
@@ -665,8 +674,12 @@ async fn connect_once(
     if offered.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    let mut request = endpoint
-        .socket
+    let mut socket_url = endpoint.socket.clone();
+    let attempting_resume = failed_codecs.codecs.is_empty() && resume.token.is_some();
+    if attempting_resume {
+        socket_url.query_pairs_mut().append_pair("resume", resume.token.as_deref().unwrap());
+    }
+    let mut request = socket_url
         .as_str()
         .into_client_request()
         .context("Invalid WebSocket address")?;
@@ -701,28 +714,60 @@ async fn connect_once(
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
 
-    // Pipeline codec negotiation with the hello round trip. The host always
-    // intersects this ordered local decode list with its own encode capability
-    // set, so waiting for hello first can add a full signaling RTT whenever hello is delayed by host capability work.
-    let start_msg = encode_udp_start_json(&offered, true);
-    write
-        .lock()
-        .await
-        .send(Message::Text(start_msg.into()))
-        .await
-        .context("Failed to start UDP session")?;
-    trace.mark("udp_start_sent");
+    // A resumed control socket already owns a media session. Older agents
+    // close it on a second udp-start, so wait for their reply before fallback.
+    if !attempting_resume {
+        let start_msg = encode_udp_start_json(&offered, true);
+        write
+            .lock()
+            .await
+            .send(Message::Text(start_msg.into()))
+            .await
+            .context("Failed to start UDP session")?;
+        trace.mark("udp_start_sent");
+    }
 
-    let hello = match read.next().await {
+    let first = match read.next().await {
         Some(Ok(Message::Text(t))) => t.to_string(),
         Some(Ok(_)) => return Err(anyhow!("Unexpected host response")),
         Some(Err(e)) => return Err(e.into()),
         None => return Err(anyhow!("Host closed before signaling started")),
     };
     trace.mark("hello_received");
-    let hello: ServerMessage = serde_json::from_str(&hello).context("Invalid host hello")?;
-    let ServerMessage::Hello { sessionId: _, host } = hello else {
-        return Err(anyhow!("Host did not start the session"));
+    let first: ServerMessage = serde_json::from_str(&first).context("Invalid host hello")?;
+    let (host, immediate_ready, resumed) = match first {
+        ServerMessage::Hello { sessionId: _, host } => {
+            resume.token = None;
+            resume.host = Some(host.clone());
+            (host, None, false)
+        }
+        ServerMessage::UdpResumed {
+            address,
+            port,
+            token,
+            codec,
+            audio,
+            mtu: _,
+            video_repair,
+        } => {
+            let Some(host) = resume.host.clone() else {
+                return Err(anyhow!("Host resumed without a prior host description"));
+            };
+            (
+                host,
+                Some((
+                    address,
+                    port,
+                    token,
+                    codec,
+                    audio,
+                    video_repair.unwrap_or(false),
+                )),
+                true,
+            )
+        }
+        _ => return Err(anyhow!("Host did not start the session")),
+
     };
     let _ = events.send(Event::Host(Box::new(host.clone()))).await;
     if host.capabilities.protocolVersion > 2 {
@@ -745,50 +790,74 @@ async fn connect_once(
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
+    if attempting_resume && !resumed {
+        let start_msg = encode_udp_start_json(&codecs, host.audio_available());
+        write
+            .lock()
+            .await
+            .send(Message::Text(start_msg.into()))
+            .await
+            .context("Failed to start UDP session")?;
+        trace.mark("udp_start_sent");
+    }
+
 
     let _ = events.send(Event::Progress("Networking")).await;
-    let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = loop {
-        match read.next().await {
-            Some(Ok(Message::Text(t))) => {
-                let server: ServerMessage =
-                    serde_json::from_str(&t).context("Invalid signaling message")?;
-                match server {
-                    ServerMessage::UdpReady {
-                        address,
-                        port,
-                        token,
-                        codec,
-                        audio,
-                        mtu: _,
-                        video_repair,
-                    } => {
-                        break (
+    let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = match immediate_ready
+    {
+        Some(ready) => ready,
+        None => loop {
+            match read.next().await {
+                Some(Ok(Message::Text(t))) => {
+                    let server: ServerMessage =
+                        serde_json::from_str(&t).context("Invalid signaling message")?;
+                    match server {
+                        ServerMessage::UdpReady {
                             address,
                             port,
                             token,
                             codec,
                             audio,
-                            video_repair.unwrap_or(false),
-                        );
+                            mtu: _,
+                            video_repair,
+                        }
+                        | ServerMessage::UdpResumed {
+                            address,
+                            port,
+                            token,
+                            codec,
+                            audio,
+                            mtu: _,
+                            video_repair,
+                        } => {
+                            break (
+                                address,
+                                port,
+                                token,
+                                codec,
+                                audio,
+                                video_repair.unwrap_or(false),
+                            );
+                        }
+                        ServerMessage::AudioOutputs {
+                            outputs,
+                            selectedId,
+                        } => {
+                            let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
+                        }
+                        ServerMessage::End { reason } => return Ok(reason),
+                        ServerMessage::Hello { .. }
+                        | ServerMessage::Clipboard { .. }
+                        | ServerMessage::UdpFeedback { .. } => {}
                     }
-                    ServerMessage::AudioOutputs {
-                        outputs,
-                        selectedId,
-                    } => {
-                        let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
-                    }
-                    ServerMessage::End { reason } => return Ok(reason),
-                    ServerMessage::Hello { .. }
-                    | ServerMessage::Clipboard { .. }
-                    | ServerMessage::UdpFeedback { .. } => {}
                 }
+                Some(Ok(Message::Close(_))) | None => {
+                    return Err(anyhow!("Host closed before UDP session was ready"));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.into()),
             }
-            Some(Ok(Message::Close(_))) | None => {
-                return Err(anyhow!("Host closed before UDP session was ready"));
-            }
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(e.into()),
-        }
+        },
     };
 
     trace.mark("udp_ready_received");
@@ -855,6 +924,8 @@ async fn connect_once(
     }
 
     trace.mark("udp_hello_ack");
+    resume.token = Some(token_hex.clone());
+
     let _ = events.send(Event::Progress("Media")).await;
     let _ = events.send(Event::InputReady).await;
     trace.mark("input_ready");
@@ -1107,7 +1178,9 @@ async fn connect_once(
                                 let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
                             }
                             ServerMessage::End { reason } => break Ok(reason),
-                            ServerMessage::Hello { .. } | ServerMessage::UdpReady { .. } => {}
+                            ServerMessage::Hello { .. }
+                            | ServerMessage::UdpReady { .. }
+                            | ServerMessage::UdpResumed { .. } => {}
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
