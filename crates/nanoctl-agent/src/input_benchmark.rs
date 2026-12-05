@@ -109,15 +109,16 @@ mod windows {
     };
     use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use ::windows::Win32::System::Threading::WaitForSingleObject;
+    use ::windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
     use ::windows::Win32::UI::WindowsAndMessaging::{
         ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
         MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
         QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_CLOSE,
-        WM_DESTROY, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        WM_DESTROY, WM_INPUT, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
     use std::os::windows::io::AsRawHandle;
-    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
     static WS_CLIENT_TIMING: [[std::sync::atomic::AtomicU64; 5]; 2] =
         [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
@@ -131,6 +132,7 @@ mod windows {
     const VK_D: i32 = 0x44;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    static RAW_MOUSE_COUNT: AtomicU64 = AtomicU64::new(0);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -154,6 +156,7 @@ mod windows {
         key_up_host_queue_ms: Vec<f64>,
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
+        relative_raw_input_ms: Vec<f64>,
     }
 
     #[derive(Serialize)]
@@ -212,6 +215,9 @@ mod windows {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_INPUT {
+            RAW_MOUSE_COUNT.fetch_add(1, AtomicOrdering::AcqRel);
+        }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
             unsafe { PostQuitMessage(0) };
@@ -308,6 +314,16 @@ mod windows {
                                 None,
                             )?;
                             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let raw_mouse = RAWINPUTDEVICE {
+                                usUsagePage: 0x01,
+                                usUsage: 0x02,
+                                dwFlags: RIDEV_INPUTSINK,
+                                hwndTarget: hwnd,
+                            };
+                            RegisterRawInputDevices(
+                                &[raw_mouse],
+                                size_of::<RAWINPUTDEVICE>() as u32,
+                            )?;
                             let clip = RECT {
                                 left,
                                 top,
@@ -498,6 +514,7 @@ mod windows {
     enum Probe {
         Cursor(Point),
         Key { vk: i32, down: bool },
+        RawMouse(u64),
     }
 
     impl Probe {
@@ -508,6 +525,7 @@ mod windows {
                     (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
                 }
                 Self::Key { vk, down } => key_down(vk) == down,
+                Self::RawMouse(target) => RAW_MOUSE_COUNT.load(AtomicOrdering::Acquire) >= target,
             }
         }
     }
@@ -663,6 +681,36 @@ mod windows {
             latencies.record(
                 observer
                     .measure(Probe::Cursor(target), started, Duration::from_millis(100))
+                    .await,
+            );
+        }
+        latencies
+    }
+
+
+    async fn measure_relative_raw_input(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        samples: usize,
+    ) -> Measurements {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut latencies = Measurements::default();
+        for index in 0..samples {
+            let before = RAW_MOUSE_COUNT.load(AtomicOrdering::Acquire);
+            let dx = if index % 2 == 0 { 48 } else { -48 };
+            let payload = encode_relative_move(dx, 0);
+            let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+            let started = Instant::now();
+            client.send_to(&packet, host).await.unwrap();
+            latencies.record(
+                observer
+                    .measure(
+                        Probe::RawMouse(before + 1),
+                        started,
+                        Duration::from_millis(100),
+                    )
                     .await,
             );
         }
@@ -846,6 +894,7 @@ mod windows {
         // before the pointer-lock motion stream and click measurements resume.
         unsafe { ClipCursor(None)? };
         let pointer = measure_pointer_udp(&observer, &client, host, token, 96).await;
+        let relative_raw = measure_relative_raw_input(&observer, &client, host, token, 96).await;
         let window = guard.window.as_ref().unwrap();
         unsafe {
             ClipCursor(Some(&window.clip))?;
@@ -879,6 +928,7 @@ mod windows {
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
+            ("relative_raw_input", &relative_raw),
             ("key_down_host_queue", &key_downs),
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
@@ -891,6 +941,11 @@ mod windows {
             label.to_owned(),
             ScenarioReport {
                 pointer_udp_ms: pointer
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                relative_raw_input_ms: relative_raw
                     .samples
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
