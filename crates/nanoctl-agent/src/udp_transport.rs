@@ -2718,6 +2718,41 @@ mod tests {
     }
 
     #[test]
+    fn midburst_congestion_clamps_credit_for_video_fec_and_repairs() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(30);
+        let mut pacer = UdpPacer::new(t0);
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        pacer.start_frame(90_000, 20_000, true, t0);
+        pacer.note_link_stats(60, 0, 10, t0);
+        pacer.refill(now);
+        assert_eq!(pacer.tokens, UdpPacer::FRAME_BURST_CAP);
+        for _ in 0..5 {
+            assert!(pacer.delay_for(datagram, now).is_zero());
+        }
+        pacer.note_link_stats(59, 1, 10, now);
+        let remaining = pacer.tokens;
+        assert!(remaining <= pacer.burst(now));
+        assert!(remaining < UdpPacer::FRAME_BURST_CAP / 2.0);
+        pacer.start_repair(3 * datagram, true, now, now).unwrap();
+        // Interleave new video, FEC and repairs at the same instant. None of
+        // these consumers gets a separate burst or restores discarded credit.
+        for _ in 0..3 {
+            assert!(pacer.delay_for(datagram, now).is_zero());
+            assert!(pacer.delay_for(datagram, now).is_zero());
+            assert!(pacer.delay_for(datagram, now).is_zero());
+        }
+        assert_eq!(pacer.tokens, remaining - (9 * datagram) as f64);
+        assert!(!pacer.delay_for(datagram, now).is_zero());
+        pacer.finish_frame(now);
+        pacer.start_frame(90_000, 20_000, true, now);
+        assert!(
+            !pacer.delay_for(datagram, now).is_zero(),
+            "a later keyframe cannot restore credit"
+        );
+    }
+
+    #[test]
     fn variable_gaming_and_scrolling_frames_share_one_pacing_budget() {
         let t0 = Instant::now();
         let mut now = t0;
@@ -3487,6 +3522,14 @@ mod tests {
         #[cfg(feature = "media")]
         let kf_before_roam = *kf_rx.borrow_and_update();
 
+        {
+            let now = Instant::now();
+            let mut pacing = session.test_sink.pacing.lock().unwrap();
+            pacing.start_frame(48_000, 20_000, false, now);
+            pacing.note_link_stats(60, 0, 10, now);
+            assert!(pacing.clean_until.is_some());
+        }
+
         // Intruder with wrong token must not hijack peer_addr or increment roam_count.
         intruder
             .send_to(&encode_packet(PacketKind::Hello, 0, token ^ 1, &[]), host)
@@ -3494,6 +3537,16 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(session.roam_count(), 0);
+
+        assert!(
+            session
+                .test_sink
+                .pacing
+                .lock()
+                .unwrap()
+                .clean_until
+                .is_some()
+        );
 
         // Seamless roam to cellular socket with same authenticated token.
         let roam_started = Instant::now();
@@ -3511,6 +3564,12 @@ mod tests {
         );
         assert!(roam_started.elapsed() < Duration::from_millis(200));
         assert_eq!(session.roam_count(), 1);
+        {
+            let pacing = session.test_sink.pacing.lock().unwrap();
+            assert!(pacing.clean_until.is_none());
+            assert!(pacing.rtt_floor_ms.is_none());
+            assert!(pacing.tokens <= pacing.burst(Instant::now()));
+        }
         #[cfg(feature = "media")]
         assert!(
             *kf_rx.borrow_and_update() > kf_before_roam,
