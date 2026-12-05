@@ -2802,6 +2802,14 @@ impl EncoderBackend {
             if !hardware.codecs.contains(&self.settings.codec) {
                 continue;
             }
+            if encoder_construction_wedged() {
+                // A wedged platform encoder subsystem does not recover in-process;
+                // fall through to the next backend instead of hanging forever.
+                last_error = Some(
+                    anyhow!("hardware encoder subsystem is wedged").context(hardware.name),
+                );
+                continue;
+            }
             match (hardware.open)(self.settings, self.dimensions) {
                 Ok(mut encoder) => {
                     encoder.set_network_constrained(self.network_constrained);
@@ -3825,9 +3833,66 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
         .context("H.264 encoder is unavailable")
 }
 
+/// Upper bound for one encoder-construction probe. Native encoder creation can
+/// hang forever inside the platform subsystem — observed on a macOS VM where
+/// `VTCompressionSessionCreate` blocks permanently in VideoToolbox's
+/// paravirtualization once-token — and an unbounded probe stops the whole agent
+/// from serving. The probe runs on a side thread because the wedged call can
+/// never be cancelled; on timeout the thread is deliberately leaked and the
+/// backend is treated as unavailable so negotiation falls back to software.
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Once any encoder construction hangs, later constructions are skipped for the
+/// rest of the process: a wedged platform encoder subsystem does not recover
+/// in-process, and retrying would charge every connection probe the full timeout.
+static ENCODER_CONSTRUCTION_WEDGED: AtomicBool = AtomicBool::new(false);
+
+fn encoder_construction_wedged() -> bool {
+    ENCODER_CONSTRUCTION_WEDGED.load(Ordering::Relaxed)
+}
+
+fn probe_encoder_construction<T, P>(touches_hardware: bool, probe: P) -> Result<T>
+where
+    T: Send + 'static,
+    P: FnOnce() -> Result<T> + Send + 'static,
+{
+    probe_encoder_construction_within(ENCODER_PROBE_TIMEOUT, touches_hardware, probe)
+}
+
+fn probe_encoder_construction_within<T, P>(
+    timeout: Duration,
+    touches_hardware: bool,
+    probe: P,
+) -> Result<T>
+where
+    T: Send + 'static,
+    P: FnOnce() -> Result<T> + Send + 'static,
+{
+    if touches_hardware && encoder_construction_wedged() {
+        bail!("hardware encoder subsystem is wedged; using software fallback");
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            ENCODER_CONSTRUCTION_WEDGED.store(true, Ordering::Relaxed);
+            bail!("encoder construction timed out after {:?}", timeout);
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("encoder construction thread panicked");
+        }
+    }
+}
+
 pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
-    let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
-    Ok((encoder.id(), encoder.name()))
+    let touches_hardware = !matches!(preference, EncoderPreference::Software);
+    probe_encoder_construction(touches_hardware, move || {
+        let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
+        Ok((encoder.id(), encoder.name()))
+    })
 }
 
 type EncoderProbe = (&'static str, &'static str);
@@ -3941,22 +4006,25 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     }
     if !matches!(preference, EncoderPreference::Software) {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
-            match EncoderBackend::new_for_codec(
-                EncoderSettings {
-                    codec,
-                    h264_high: false,
-                    h264_cabac: false,
-                    bitrate_kbps: 1_000,
-                    max_fps: 30,
-                    latency_mode: LatencyMode::Balanced,
-                },
-                EncoderPreference::Hardware,
-                (1_280, 720),
-            ) {
-                Ok(encoder) => {
+            match probe_encoder_construction(true, move || {
+                let encoder = EncoderBackend::new_for_codec(
+                    EncoderSettings {
+                        codec,
+                        h264_high: false,
+                        h264_cabac: false,
+                        bitrate_kbps: 1_000,
+                        max_fps: 30,
+                        latency_mode: LatencyMode::Balanced,
+                    },
+                    EncoderPreference::Hardware,
+                    (1_280, 720),
+                )?;
+                Ok((encoder.id(), encoder.name()))
+            }) {
+                Ok((backend, _name)) => {
                     tracing::info!(
                         codec = codec.id(),
-                        backend = encoder.id(),
+                        backend,
                         "hardware encoder available"
                     );
                     if !codecs.contains(&codec) {
@@ -5790,8 +5858,9 @@ mod tests {
         FrameEncoder, HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat,
         ReferenceRecovery, SoftwareEncoder, TimingSample, TimingSamples,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
-        bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        bitrate_target, delivery_failure_grace_elapsed, encoder_construction_wedged,
+        fit_dimensions, probe_encoder_construction_within, video_data_messages,
+        video_heartbeat_message, viewport_scaled_rate, ENCODER_CONSTRUCTION_WEDGED,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
@@ -8804,6 +8873,40 @@ mod tests {
         assert_eq!(types, [7, 8, 5]);
         assert!(annex_b_nal_types(&[0, 0, 0, 2, 0x65]).is_err());
         assert!(annex_b_nal_types(&[0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn encoder_probe_construction_bounds_hangs_and_latches_wedge() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let timeout = Duration::from_millis(150);
+        ENCODER_CONSTRUCTION_WEDGED.store(false, Ordering::Relaxed);
+
+        let fast = probe_encoder_construction_within(timeout, true, || Ok(7u8));
+        assert_eq!(fast.unwrap(), 7);
+        assert!(!encoder_construction_wedged());
+
+        let started = Instant::now();
+        let hung = probe_encoder_construction_within(timeout, true, || -> anyhow::Result<u8> {
+            std::thread::sleep(Duration::from_secs(120));
+            Ok(1)
+        });
+        let elapsed = started.elapsed();
+        assert!(hung.is_err());
+        assert!(elapsed < Duration::from_secs(30));
+        assert!(encoder_construction_wedged());
+
+        let started = Instant::now();
+        let skipped = probe_encoder_construction_within(timeout, true, || Ok(3u8));
+        assert!(skipped.is_err());
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Software-only probes never touch the wedged subsystem and still run.
+        let software = probe_encoder_construction_within(timeout, false, || Ok(9u8));
+        assert_eq!(software.unwrap(), 9);
+
+        ENCODER_CONSTRUCTION_WEDGED.store(false, Ordering::Relaxed);
     }
 
     fn encoded_test_frame(keyframe: bool, tag: u8) -> EncodedFrame {
