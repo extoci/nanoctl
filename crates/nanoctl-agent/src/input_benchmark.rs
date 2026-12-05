@@ -40,6 +40,7 @@ impl Measurements {
     /// Record a timeout as a lower-bound latency sample. A packet missing at
     /// the deadline took at least that long (and may have been dropped), so
     /// the cap penalizes loss without claiming a percentile benefit.
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
     fn record_capped(&mut self, latency: Option<Duration>, timeout: Duration) {
         self.attempted += 1;
         if latency.is_none() {
