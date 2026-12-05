@@ -602,6 +602,11 @@ impl RttTracker {
         }
     }
 
+    fn seed(&mut self, sample: Duration, now: Instant) {
+        self.latest_received_at = Some(now);
+        self.rtt_ms = Some(sample.as_millis().max(1) as u64);
+    }
+
     fn timestamp_ms(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.origin).as_millis() as u64
     }
@@ -1056,7 +1061,7 @@ async fn connect_once(
     let handshake_start = Instant::now();
     let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
     let mut recv_buf = vec![0u8; 65_536];
-    let hello_ack_flags = loop {
+    let (hello_ack_flags, handshake_rtt) = loop {
         tokio::select! {
             _ = hello_tick.tick() => {
                 if handshake_start.elapsed() > Duration::from_secs(8) {
@@ -1068,7 +1073,7 @@ async fn connect_once(
                 if let Ok(len) = recv {
                     if let Some((header, _)) = decode_udp_packet(&recv_buf[..len]) {
                         if header.token == token && header.kind == UdpPacketKind::HelloAck {
-                            break header.flags;
+                            break (header.flags, handshake_start.elapsed());
                         }
                     }
                 }
@@ -1249,9 +1254,12 @@ async fn connect_once(
         })))
     };
 
-    let mut recovery = VideoRecovery::new(Instant::now());
+    let now = Instant::now();
+    let mut recovery = VideoRecovery::new(now);
     let mut video = VideoReassembler::new(video_repair);
-    let mut rtt = RttTracker::new(Instant::now());
+    let mut rtt = RttTracker::new(now);
+    rtt.seed(handshake_rtt, now);
+    video.update_rtt_ms(Some(handshake_rtt.as_secs_f64() * 1000.0), now);
     let mut feedback_validator = UdpGamepadFeedbackSequenceValidator::default();
     let mut last_received = Instant::now();
     let mut last_fed = 0usize;
@@ -1283,6 +1291,15 @@ async fn connect_once(
         }
     } else {
         video.defer_startup_keyframe(Instant::now());
+    }
+    if let Some(wire_rtt) = rtt.wire_rtt_ms(Instant::now()) {
+        let pkt = encode_udp_packet(
+            UdpPacketKind::RttReport,
+            0,
+            token,
+            &encode_rtt_report(wire_rtt),
+        );
+        let _ = socket.send(&pkt).await;
     }
 
     let result: Result<String> = loop {
@@ -5046,6 +5063,22 @@ mod tests {
         );
         // Stale after 2 seconds
         assert_eq!(tracker.current_ms(origin + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn udp_handshake_rtt_seed_remains_usable_until_first_pong() {
+        let origin = Instant::now();
+        let mut tracker = RttTracker::new(origin);
+        tracker.seed(Duration::from_millis(300), origin);
+        assert_eq!(tracker.wire_rtt_ms(origin), Some(300));
+        assert_eq!(
+            tracker.record_pong(0, origin + Duration::from_millis(20)),
+            Some(20)
+        );
+        assert_eq!(
+            tracker.wire_rtt_ms(origin + Duration::from_millis(21)),
+            Some(20)
+        );
     }
 
     #[test]
