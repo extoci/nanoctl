@@ -151,7 +151,7 @@ final class Session {
     private var lastSentDisplayMaxFps: Int?
     private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSequence: UInt8 = 0
-    private var criticalInputSequence: UInt32 = 0
+    private var criticalInputSequencer = CriticalInputSequencer()
     /// Viewer caps below the host's maximums; nil means the maximum.
     var maxFps: Int? {
         didSet {
@@ -458,7 +458,7 @@ final class Session {
         selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
         gamepadSequence = 0
-        criticalInputSequence = 0
+        criticalInputSequencer = CriticalInputSequencer()
         statsLine = ""
         lastLoggedGaps = -1
         lastLoggedKf = -1
@@ -547,7 +547,9 @@ final class Session {
             // Input remains blocked until local held state is cleared and the
             // accepted socket has sent release-all. Lost key/button-up events
             // on the retired socket must not leave host input held.
-            try await current.acceptControlResume(newSocket, resetHeldInput: {
+            let release = current.supportsInputRecovery
+                ? criticalInputSequencer.recoveryMarker() : Data([7])
+            try await current.acceptControlResume(newSocket, releasePayload: release, resetHeldInput: {
                 onInputReset?()
                 onControlClosed?()
             })
@@ -978,17 +980,17 @@ final class Session {
                 udp.sendInput(data)
                 return true
             }
-            if connection?.host?.capabilities.sequencedInput == true,
-               SequencedInputWire.isCritical(data) {
-                let sequenced = SequencedInputWire.encode(sequence: criticalInputSequence, payload: data)
-                criticalInputSequence &+= 1
+            let packet = criticalInputSequencer.prepare(
+                data,
+                enabled: connection?.supportsInputRecovery == true,
+                critical: SequencedInputWire.isCritical(data)
+            )
+            if let sequenced = packet.speculative {
                 udp.sendInput(sequenced)
-                // The reliable copy must carry the same sequence wrapper. An
-                // unwrapped copy would bypass the host's sequence state and
-                // could apply the event again when the UDP copy arrives.
-                return sendUdpReliableControl(sequenced)
             }
-            return sendUdpReliableControl(data)
+            // The reliable copy retains its sequence even when speculation is
+            // disabled after text. It fills any earlier UDP sequence holes.
+            return sendUdpReliableControl(packet.reliable)
         }
         return false
     }
@@ -1345,6 +1347,9 @@ final class Connection {
     var videoSilentSeconds: TimeInterval = 0
     var decoderStallSeconds: TimeInterval = 0
     var lastProgress = Date()
+    var supportsInputRecovery: Bool {
+        host?.capabilities.sequencedInput == true && host?.capabilities.sequencedInputRecovery == true
+    }
     /// Both receive callbacks and send failures use this gate. A retiring
     /// socket cannot end a session while its replacement is being accepted.
     func acceptsControlMessages(from socket: URLSessionWebSocketTask) -> Bool {
@@ -1353,17 +1358,18 @@ final class Connection {
 
     func acceptControlResume(
         _ newSocket: URLSessionWebSocketTask,
+        releasePayload: Data = Data([7]),
         resetHeldInput: () -> Void,
-        sendRelease: (URLSessionWebSocketTask) async throws -> Void = { socket in
+        sendRelease: (URLSessionWebSocketTask, Data) async throws -> Void = { socket, payload in
             let release = try JSONSerialization.data(withJSONObject: [
-                "type": "udp-control", "base64": Data([7]).base64EncodedString(),
+                "type": "udp-control", "base64": payload.base64EncodedString(),
             ])
             try await socket.send(.string(String(decoding: release, as: UTF8.self)))
         }
     ) async throws {
         guard resumeSocket === newSocket, resumePolicy.isRecovering else { throw CancellationError() }
         resetHeldInput()
-        try await sendRelease(newSocket)
+        try await sendRelease(newSocket, releasePayload)
         try Task.checkCancellation()
         // Stop, reconnect, or the overall resume deadline can win during send.
         guard resumeSocket === newSocket else { throw CancellationError() }

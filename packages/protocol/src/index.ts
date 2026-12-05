@@ -128,6 +128,8 @@ export type DeviceCapabilities = {
   readonly binaryWebSocketInput?: boolean;
   /** Sequenced critical input can use speculative UDP copies with reliable recovery. */
   readonly sequencedInput?: boolean;
+  /** Reliable resume markers release input and discard older sequence numbers. */
+  readonly sequencedInputRecovery?: boolean;
   readonly gamepad?: boolean;
   readonly gamepadExtended?: boolean;
   readonly ready?: boolean;

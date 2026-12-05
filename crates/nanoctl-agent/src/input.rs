@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::AtomicU32};
 use std::time::{Duration, Instant};
 
 use crate::display::Monitor;
@@ -427,9 +426,7 @@ pub struct InputController {
     held_keys: HashSet<InjectedKey>,
     repeat_keys: HashMap<InjectedKey, Instant>,
     held_buttons: HashSet<Button>,
-    sequenced_next: u32,
-    sequenced_next_shared: Arc<AtomicU32>,
-    sequenced_pending: BTreeMap<u32, Vec<u8>>,
+    sequenced: crate::sequenced_input::SequencedInputState,
     last_physical_input: Instant,
     gamepads: crate::gamepad::Gamepads,
     gamepads_revoked: bool,
@@ -514,7 +511,6 @@ const BINARY_GAMEPAD_SPARSE: u8 = 12;
 const BINARY_KEY_EX: u8 = 13;
 const BINARY_POINTER_RELATIVE: u8 = 14;
 const BINARY_GAMEPAD_EXTENDED_MAX: u8 = 18;
-const MAX_PENDING_SEQUENCED_INPUTS: usize = 64;
 
 const BINARY_KEY_NAMED: u8 = 4;
 
@@ -823,9 +819,7 @@ impl InputController {
             held_keys: HashSet::new(),
             repeat_keys: HashMap::new(),
             held_buttons: HashSet::new(),
-            sequenced_next: 0,
-            sequenced_next_shared: Arc::new(AtomicU32::new(0)),
-            sequenced_pending: BTreeMap::new(),
+            sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
             gamepads_revoked: false,
@@ -837,7 +831,7 @@ impl InputController {
     }
 
     pub(crate) fn sequenced_next_shared(&self) -> Arc<AtomicU32> {
-        self.sequenced_next_shared.clone()
+        self.sequenced.next_shared.clone()
     }
 
     fn dispatch_sequenced(&mut self, bytes: &[u8]) -> Result<Option<String>> {
@@ -852,31 +846,18 @@ impl InputController {
         if !matches!(inner[0], 3 | 5 | 7 | 13) {
             anyhow::bail!("only critical input events may use sequenced UDP input");
         }
-        let next = self.sequenced_next;
-        if sequence < next {
+        let Some(pending) = self.sequenced.admit(sequence, inner) else {
             return Ok(None);
-        }
-        if sequence > next {
-            // UDP datagrams can overtake one another. Reliable WebSocket copies
-            // are ordered and fill true holes, so this only bounds speculative
-            // reordering memory.
-            if self.sequenced_pending.len() < MAX_PENDING_SEQUENCED_INPUTS
-                && !self.sequenced_pending.contains_key(&sequence)
-            {
-                self.sequenced_pending.insert(sequence, inner.to_vec());
-            }
-            return Ok(None);
-        }
-        let mut pending = inner.to_vec();
+        };
+        self.dispatch_sequenced_ready(pending)
+    }
+
+    fn dispatch_sequenced_ready(&mut self, mut pending: Vec<u8>) -> Result<Option<String>> {
         loop {
-            let current = self.sequenced_next;
             let result = self.dispatch(&pending, InputLane::Reliable);
-            self.sequenced_next = current.wrapping_add(1);
-            self.sequenced_next_shared
-                .store(self.sequenced_next, Ordering::Release);
+            self.sequenced.complete();
             result?;
-            let next = current.wrapping_add(1);
-            let Some(following) = self.sequenced_pending.remove(&next) else {
+            let Some(following) = self.sequenced.take_ready() else {
                 break;
             };
             pending = following;
@@ -887,6 +868,16 @@ impl InputController {
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
         if bytes.len() > crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
             anyhow::bail!("control message exceeds maximum size");
+        }
+        if bytes.first().copied() == Some(crate::session_input::BINARY_INPUT_RECOVERY) {
+            if !matches!(lane, InputLane::Reliable) || bytes.len() != 5 {
+                anyhow::bail!("input recovery requires a reliable sequence marker");
+            }
+            let sequence = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+            if !self.sequenced.recover(sequence) {
+                return Ok(None);
+            }
+            return self.dispatch_sequenced_ready(vec![BINARY_RELEASE]);
         }
         if bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT) {
             return self.dispatch_sequenced(bytes);
@@ -1877,19 +1868,19 @@ mod tests {
                 InputLane::PointerMotion,
             )
             .unwrap();
-        assert_eq!(input.sequenced_next, 0);
+        assert_eq!(input.sequenced.next, 0);
         assert_eq!(input.sequenced_next_shared().load(Ordering::Acquire), 0);
-        assert_eq!(input.sequenced_pending.len(), 1);
+        assert_eq!(input.sequenced.pending.len(), 1);
         input
             .dispatch(&sequenced_packet(0, &[BINARY_RELEASE]), InputLane::Reliable)
             .unwrap();
-        assert_eq!(input.sequenced_next, 2);
+        assert_eq!(input.sequenced.next, 2);
         assert_eq!(input.sequenced_next_shared().load(Ordering::Acquire), 2);
-        assert!(input.sequenced_pending.is_empty());
+        assert!(input.sequenced.pending.is_empty());
         input
             .dispatch(&sequenced_packet(1, &[BINARY_RELEASE]), InputLane::Reliable)
             .unwrap();
-        assert_eq!(input.sequenced_next, 2);
+        assert_eq!(input.sequenced.next, 2);
     }
 
     #[test]
@@ -1904,8 +1895,8 @@ mod tests {
                 )
                 .is_err()
         );
-        assert_eq!(input.sequenced_next, 0);
-        assert!(input.sequenced_pending.is_empty());
+        assert_eq!(input.sequenced.next, 0);
+        assert!(input.sequenced.pending.is_empty());
     }
 
     #[test]
