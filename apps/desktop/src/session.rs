@@ -707,6 +707,12 @@ async fn connect_once(
         return Err(anyhow!("No supported video codecs remain"));
     }
     let mut socket_url = endpoint.socket.clone();
+    {
+        let mut query = socket_url.query_pairs_mut();
+        query.append_pair("udp", "1");
+        query.append_pair("codecs", &offered.join(","));
+        query.append_pair("audio", "1");
+    }
     // Sequenced input can leave a hole when both copies die with the old
     // control connection. Such a session needs a host release boundary. A
     // fresh session gives older sequenced hosts a new controller and UDP token.
@@ -778,12 +784,26 @@ async fn connect_once(
     trace.mark("hello_received");
     let first: ServerMessage = serde_json::from_str(&first).context("Invalid host hello")?;
     let (host, immediate_ready, resumed) = match first {
-        ServerMessage::Hello { sessionId: _, host } => {
+        ServerMessage::Hello {
+            sessionId: _,
+            host,
+            udp,
+        } => {
             resume.token = None;
             resume.gamepad_sequence.store(0, Ordering::Relaxed);
             resume.critical_input_sequence = 0;
             resume.host = Some(host.clone());
-            (host, None, false)
+            let ready = udp.map(|udp| {
+                (
+                    udp.address,
+                    udp.port,
+                    udp.token,
+                    udp.codec,
+                    udp.audio,
+                    udp.video_repair.unwrap_or(false),
+                )
+            });
+            (host, ready, false)
         }
         ServerMessage::UdpResumed {
             address,
@@ -836,7 +856,7 @@ async fn connect_once(
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    if attempting_resume && !resumed {
+    if attempting_resume && !resumed && immediate_ready.is_none() {
         let start_msg = encode_udp_start_json(&codecs, host.audio_available());
         write
             .lock()
@@ -4000,6 +4020,27 @@ mod tests {
         let first = rustls_client_config().expect("native TLS roots");
         let second = rustls_client_config().expect("cached native TLS roots");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn udp_offer_intersection_matches_post_hello_codec_order() {
+        let hosts: [Vec<String>; 3] = [
+            vec!["HEVC".into(), "h264".into()],
+            vec!["h264".into(), "HEVC".into()],
+            vec!["AV1".into(), "HEVC".into(), "h264".into()],
+        ];
+        for host in hosts {
+            for preference in [None, Some("hevc"), Some("h264")] {
+                let failed = FailedCodecs::default();
+                let offered = offered_codecs(preference, &failed);
+                let intersected: Vec<&str> = offered
+                    .iter()
+                    .copied()
+                    .filter(|id| host.iter().any(|name| name.eq_ignore_ascii_case(id)))
+                    .collect();
+                assert_eq!(intersected, requested_codecs(&host, preference, &failed));
+            }
+        }
     }
 
     #[test]
