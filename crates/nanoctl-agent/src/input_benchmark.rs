@@ -104,6 +104,19 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 mod windows {
     use super::super::*;
     use super::*;
+    use ::windows::Win32::Foundation::{
+        HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    };
+    use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use ::windows::Win32::System::Threading::WaitForSingleObject;
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
+        QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_CLOSE,
+        WM_DESTROY, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
+    };
+    use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     static WS_CLIENT_TIMING: [[std::sync::atomic::AtomicU64; 5]; 2] =
@@ -193,10 +206,221 @@ mod windows {
         point
     }
 
+    unsafe extern "system" fn benchmark_window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_CLOSE || message == WM_DESTROY {
+            // The owner destroys the window after its message loop exits.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    const WINDOW_DEADLINE: Duration = Duration::from_secs(5);
+
+    fn pump_window_messages(shutdown: &AtomicBool) -> windows_core::Result<()> {
+        let mut message = MSG::default();
+        while !shutdown.load(AtomicOrdering::Acquire) {
+            if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if message.message == WM_QUIT {
+                    break;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            } else {
+                // The timeout observes shutdown even when the message queue is
+                // full or no close message can be posted. Idle waits do not spin.
+                let result = unsafe {
+                    MsgWaitForMultipleObjectsEx(None, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                };
+                if result == WAIT_FAILED {
+                    return Err(windows_core::Error::from_thread());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct OwnerWindow(HWND);
+
+    impl Drop for OwnerWindow {
+        fn drop(&mut self) {
+            if let Err(error) = unsafe { DestroyWindow(self.0) } {
+                eprintln!("cannot destroy benchmark window: {error}");
+            }
+        }
+    }
+
+    /// A small no-activate window gives injected clicks a stable, lightweight
+    /// recipient instead of accidentally activating whatever happened to be
+    /// under the cursor on the benchmark machine. Clipping the cursor models a
+    /// pointer-locked game and keeps relative aim inside that recipient.
+    struct BenchmarkWindow {
+        clip: RECT,
+        center: Point,
+        shutdown: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BenchmarkWindow {
+        fn start() -> anyhow::Result<Self> {
+            let (ready, created) = std::sync::mpsc::channel::<Result<(RECT, Point), String>>();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let stopped = shutdown.clone();
+            let thread = std::thread::Builder::new()
+                .name("nanoctl-input-bench-window".into())
+                .spawn(move || {
+                    let created_window = unsafe {
+                        (|| -> windows_core::Result<(HWND, RECT, Point)> {
+                            let instance = GetModuleHandleW(None)?;
+                            let class_name = ::windows::core::w!("nanoctl-input-benchmark-window");
+                            let class = WNDCLASSW {
+                                lpfnWndProc: Some(benchmark_window_proc),
+                                hInstance: instance.into(),
+                                lpszClassName: class_name,
+                                ..Default::default()
+                            };
+                            // The class can already exist when scenarios run twice in one process.
+                            let _ = RegisterClassW(&class);
+                            let (screen_width, screen_height) = primary_size();
+                            let width = 400.min(screen_width.max(1));
+                            let height = 300.min(screen_height.max(1));
+                            let left = ((screen_width - width) / 2).max(0);
+                            let top = ((screen_height - height) / 2).max(0);
+                            let hwnd = CreateWindowExW(
+                                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                class_name,
+                                ::windows::core::w!("nanoctl input benchmark"),
+                                WS_POPUP,
+                                left,
+                                top,
+                                width,
+                                height,
+                                None,
+                                None,
+                                Some(instance.into()),
+                                None,
+                            )?;
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let clip = RECT {
+                                left,
+                                top,
+                                right: left + width,
+                                bottom: top + height,
+                            };
+                            let center = Point {
+                                x: left + width / 2,
+                                y: top + height / 2,
+                            };
+                            Ok((hwnd, clip, center))
+                        })()
+                    };
+                    match created_window {
+                        Ok((hwnd, clip, center)) => {
+                            let _window = OwnerWindow(hwnd);
+                            if ready.send(Ok((clip, center))).is_ok()
+                                && let Err(error) = pump_window_messages(&stopped)
+                            {
+                                eprintln!("benchmark window message wait failed: {error}");
+                            }
+                        }
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                        }
+                    }
+                })?;
+            // Own the thread before waiting for startup. Every error path must
+            // signal shutdown and join it, including startup timeout.
+            let mut owner = Self {
+                clip: RECT::default(),
+                center: Point::default(),
+                shutdown,
+                thread: Some(thread),
+            };
+            let (clip, center) = created
+                .recv_timeout(WINDOW_DEADLINE)
+                .map_err(|error| anyhow::anyhow!("benchmark window thread stopped: {error}"))?
+                .map_err(|error| {
+                    anyhow::anyhow!("cannot create benchmark input window: {error}")
+                })?;
+            owner.clip = clip;
+            owner.center = center;
+            Ok(owner)
+        }
+    }
+
+    impl Drop for BenchmarkWindow {
+        fn drop(&mut self) {
+            self.shutdown.store(true, AtomicOrdering::Release);
+            if let Some(thread) = self.thread.take() {
+                let result = unsafe {
+                    WaitForSingleObject(
+                        HANDLE(thread.as_raw_handle()),
+                        WINDOW_DEADLINE.as_millis() as u32,
+                    )
+                };
+                if result != WAIT_OBJECT_0 {
+                    // A stuck native call cannot be cancelled safely. Do not
+                    // detach a thread that still owns a visible window.
+                    eprintln!("benchmark window shutdown failed: {result:?}");
+                    std::process::abort();
+                }
+                if thread.join().is_err() {
+                    eprintln!("benchmark window thread panicked");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_shutdown_does_not_require_a_message_queue_slot() {
+        use ::windows::Win32::System::Threading::GetCurrentThreadId;
+        use ::windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PostThreadMessageW, WM_NULL};
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stopped = shutdown.clone();
+        let (ready, created) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // Create only a message queue. This test never shows a window,
+            // clips the cursor, or injects physical input.
+            let mut message = MSG::default();
+            let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
+            ready.send(unsafe { GetCurrentThreadId() }).unwrap();
+            if paused.recv_timeout(WINDOW_DEADLINE).is_ok() {
+                pump_window_messages(&stopped).unwrap();
+            }
+        });
+        let owner = BenchmarkWindow {
+            clip: RECT::default(),
+            center: Point::default(),
+            shutdown,
+            thread: Some(thread),
+        };
+        let thread_id = created.recv_timeout(WINDOW_DEADLINE).unwrap();
+        let queue_full = (0..100_000).any(|_| unsafe {
+            PostThreadMessageW(thread_id, WM_NULL, WPARAM(0), LPARAM(0)).is_err()
+        });
+        let close_failed =
+            unsafe { PostThreadMessageW(thread_id, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() };
+        resume.send(()).unwrap();
+        drop(owner); // Must stop and join despite the failed close post.
+        assert!(queue_full, "could not fill the window message queue");
+        assert!(close_failed, "close post succeeded despite a full queue");
+    }
+
     /// Revocation takes the input-controller lock, so no in-flight or queued
     /// injection can move the pointer after the original position is restored.
     struct ScenarioGuard {
         cursor: Point,
+        window: Option<BenchmarkWindow>,
+        clip_cursor: bool,
         session: Option<UdpHostSession>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     }
@@ -210,6 +434,8 @@ mod windows {
             );
             Ok(Self {
                 cursor,
+                window: None,
+                clip_cursor: false,
                 session: None,
                 tasks: Vec::new(),
             })
@@ -241,9 +467,14 @@ mod windows {
             }
             // UdpHostSession::drop revokes input and aborts its workers.
             drop(self.session.take());
+            if self.clip_cursor {
+                let _ = unsafe { ClipCursor(None) };
+            }
             if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
                 eprintln!("cannot restore cursor position");
             }
+            // Restore input state before any wait for the window owner.
+            drop(self.window.take());
         }
     }
 
@@ -525,6 +756,16 @@ mod windows {
         summaries: &mut std::collections::BTreeMap<String, Summary>,
     ) -> anyhow::Result<()> {
         let mut guard = ScenarioGuard::new()?;
+        guard.window = Some(BenchmarkWindow::start()?);
+        let window = guard.window.as_ref().unwrap();
+        unsafe {
+            ClipCursor(Some(&window.clip))?;
+            guard.clip_cursor = true;
+            anyhow::ensure!(
+                SetCursorPos(window.center.x, window.center.y) != 0,
+                "cannot center cursor in benchmark window"
+            );
+        }
         let session = UdpHostSession::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             &["h264".into()],
@@ -601,7 +842,15 @@ mod windows {
         // still run against the active 120 Hz stream.
         motion_pause.store(true, AtomicOrdering::Release);
         tokio::time::sleep(Duration::from_millis(20)).await;
+        // Absolute probes target the whole primary display. Re-clip and recenter
+        // before the pointer-lock motion stream and click measurements resume.
+        unsafe { ClipCursor(None)? };
         let pointer = measure_pointer_udp(&observer, &client, host, token, 96).await;
+        let window = guard.window.as_ref().unwrap();
+        unsafe {
+            ClipCursor(Some(&window.clip))?;
+            SetCursorPos(window.center.x, window.center.y);
+        }
         motion_pause.store(false, AtomicOrdering::Release);
         let keys = [
             (VK_W, "KeyW", "w"),
