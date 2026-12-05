@@ -41,7 +41,8 @@ struct UdpPacer {
     last_refill: Instant,
     frame_credit: f64,
     congested_until: Option<Instant>,
-    proven_clean: bool,
+    clean_until: Option<Instant>,
+    last_frame_at: Option<Instant>,
     rtt_floor_ms: Option<u16>,
 }
 
@@ -62,8 +63,9 @@ impl UdpPacer {
     // Line-rate bursting covers typical delta frames fully (48KB is a 20Mbps
     // 60fps frame) and the latency-critical head of a keyframe, while bounding
     // the worst transient queue a congestion-detection miss can create.
-    const FRAME_BURST_CAP: f64 = 48_000.0;
+    const FRAME_BURST_CAP: f64 = (48 * 1024) as f64;
     const CONGESTION_MEMORY: Duration = Duration::from_secs(4);
+    const CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(2);
 
     fn new(now: Instant) -> Self {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
@@ -75,12 +77,19 @@ impl UdpPacer {
             last_refill: now,
             frame_credit: 0.0,
             congested_until: None,
-            proven_clean: false,
+            clean_until: None,
+            last_frame_at: None,
             rtt_floor_ms: None,
         }
     }
 
     fn start_frame(&mut self, wire_bytes: usize, target_kbps: u32, keyframe: bool, now: Instant) {
+        if self.last_frame_at.is_some_and(|last| {
+            now.saturating_duration_since(last) >= Self::CLEAN_FEEDBACK_FRESHNESS
+        }) {
+            self.reset_path(now);
+        }
+        self.last_frame_at = Some(now);
         self.refill(now);
         let budget = if keyframe {
             Self::KEYFRAME_PACING_BUDGET
@@ -117,8 +126,9 @@ impl UdpPacer {
     /// Updates the congestion estimate from the viewer's feedback. Loss or an
     /// RTT inflated well above its observed floor means the link is saturated
     /// and frames must keep spreading; a clean report proves the feedback loop
-    /// works and permits line-rate frame bursts until congestion reappears.
-    fn note_link_stats(&mut self, lost: u32, rtt_ms: u16, now: Instant) {
+    /// works. Only fresh reports of delivered media permit frame bursts.
+    fn note_link_stats(&mut self, received: u32, lost: u32, rtt_ms: u16, now: Instant) {
+        self.refill(now);
         if rtt_ms > 0 {
             self.rtt_floor_ms = Some(match self.rtt_floor_ms {
                 Some(floor) => floor.min(rtt_ms),
@@ -134,10 +144,19 @@ impl UdpPacer {
         };
         if lost > 0 || inflated {
             self.congested_until = Some(now + Self::CONGESTION_MEMORY);
-            self.proven_clean = false;
-        } else if self.congested_until.is_none_or(|until| now >= until) {
-            self.proven_clean = true;
+            self.clean_until = None;
+        } else if received > 0 && self.congested_until.is_none_or(|until| now >= until) {
+            self.clean_until = Some(now + Self::CLEAN_FEEDBACK_FRESHNESS);
         }
+        self.tokens = self.tokens.min(self.burst(now));
+    }
+
+    fn reset_path(&mut self, now: Instant) {
+        self.clean_until = None;
+        self.rtt_floor_ms = None;
+        self.last_frame_at = None;
+        self.frame_credit = 0.0;
+        self.refill(now);
     }
 
     fn start_repair(
@@ -208,7 +227,8 @@ impl UdpPacer {
         // still caps any sustained overproduction exactly as before. On a
         // congested or unproven link the frame-sized credit disappears and
         // spreading is unchanged.
-        let bursting = self.proven_clean && self.congested_until.is_none_or(|until| now >= until);
+        let bursting = self.clean_until.is_some_and(|until| now < until)
+            && self.congested_until.is_none_or(|until| now >= until);
         if bursting {
             base.max(self.frame_credit)
         } else {
@@ -1226,7 +1246,7 @@ impl UdpVideoSink {
         self.pacing
             .lock()
             .unwrap()
-            .note_link_stats(lost, rtt_ms, now);
+            .note_link_stats(received, lost, rtt_ms, now);
     }
 
     pub fn take_fec_bytes(&self) -> u64 {
@@ -2024,6 +2044,9 @@ impl UdpHostSession {
                                 }),
                             );
                             tracing::info!(peer_class, roamed, "UDP peer endpoint locked");
+                            if roamed {
+                                udp_sink.pacing.lock().unwrap().reset_path(Instant::now());
+                            }
                             *guard = Some(from);
                         }
                     }
@@ -2126,9 +2149,8 @@ impl UdpHostSession {
                                 if hdr.kind == PacketKind::LinkStats {
                                     udp_sink.note_link_stats(received, lost, rtt_ms, at);
                                 } else {
-                                    // RttReport carries no loss accounting; a
-                                    // timely uninflated RTT still refreshes the
-                                    // pacer's proof that the feedback loop works.
+                                    // RTT-only feedback can revoke clean proof
+                                    // on inflation, but cannot prove delivery.
                                     udp_sink.note_link_stats(0, 0, rtt_ms, at);
                                 }
                                 let sample = crate::adaptive::LinkSample {
@@ -2558,7 +2580,7 @@ mod tests {
         // emit at line rate because credit accumulates to a frame's size
         // during the idle gap between frames.
         now += Duration::from_millis(16);
-        pacer.note_link_stats(0, 10, now);
+        pacer.note_link_stats(60, 0, 10, now);
         for frame in 0..10 {
             let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
             assert!(
@@ -2590,7 +2612,7 @@ mod tests {
         // prove the link clean and idle so burst credit can accumulate.
         simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         now += Duration::from_millis(16);
-        pacer.note_link_stats(0, 10, now);
+        pacer.note_link_stats(60, 0, 10, now);
         now += Duration::from_millis(16);
         let burst = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         assert!(
@@ -2599,7 +2621,7 @@ mod tests {
         );
         // Loss revokes bursting for the congestion memory window.
         now += Duration::from_millis(16);
-        pacer.note_link_stats(3, 10, now);
+        pacer.note_link_stats(57, 3, 10, now);
         now += Duration::from_millis(16);
         let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         assert!(
@@ -2608,7 +2630,7 @@ mod tests {
         );
         // Clean reports inside the memory window do not re-prove the link.
         now += Duration::from_millis(16);
-        pacer.note_link_stats(0, 10, now);
+        pacer.note_link_stats(60, 0, 10, now);
         now += Duration::from_millis(16);
         let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         assert!(
@@ -2617,7 +2639,8 @@ mod tests {
         );
         // After the memory window a clean report re-proves the link.
         now += UdpPacer::CONGESTION_MEMORY;
-        pacer.note_link_stats(0, 10, now);
+        simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
+        pacer.note_link_stats(60, 0, 10, now);
         now += Duration::from_millis(16);
         let burst = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         assert!(
@@ -2626,13 +2649,152 @@ mod tests {
         );
         // RTT inflated far above its floor also revokes bursting.
         now += Duration::from_millis(16);
-        pacer.note_link_stats(0, 60, now);
+        pacer.note_link_stats(0, 0, 60, now);
         now += Duration::from_millis(16);
         let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
         assert!(
             spread > Duration::from_millis(5),
             "RTT inflation must restore spreading, got {spread:?}"
         );
+    }
+
+    #[test]
+    fn clean_proof_requires_media_and_expires_despite_rtt_only_feedback() {
+        let t0 = Instant::now();
+        let mut pacer = UdpPacer::new(t0);
+        pacer.start_frame(48_000, 20_000, false, t0);
+        let base = pacer.burst(t0);
+        for (received, lost, rtt) in [(0, 0, 0), (0, 0, 10)] {
+            pacer.note_link_stats(received, lost, rtt, t0);
+            assert_eq!(pacer.burst(t0), base);
+        }
+        pacer.note_link_stats(60, 0, 10, t0);
+        assert_eq!(pacer.burst(t0), 48_000.0);
+        let almost_stale = t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS - Duration::from_millis(1);
+        pacer.note_link_stats(0, 0, 10, almost_stale);
+        let stale = t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS;
+        pacer.refill(stale);
+        assert_eq!(pacer.burst(stale), base);
+        assert!(pacer.tokens <= base);
+        pacer.note_link_stats(0, 0, 10, stale);
+        assert_eq!(pacer.burst(stale), base);
+        pacer.note_link_stats(60, 0, 10, stale);
+        assert!(pacer.burst(stale) > base);
+        pacer.note_link_stats(0, 0, 60, stale);
+        assert_eq!(pacer.burst(stale), base);
+        let cooldown = stale + UdpPacer::CONGESTION_MEMORY;
+        pacer.note_link_stats(0, 0, 10, cooldown);
+        assert_eq!(pacer.burst(cooldown), base);
+        pacer.note_link_stats(60, 0, 10, cooldown);
+        assert!(pacer.burst(cooldown) > base);
+    }
+
+    #[test]
+    fn idle_and_roam_discard_proof_and_accumulated_adaptive_credit() {
+        let t0 = Instant::now();
+        let mut pacer = UdpPacer::new(t0);
+        pacer.start_frame(48_000, 20_000, false, t0);
+        pacer.note_link_stats(60, 0, 10, t0);
+        let resume = t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS;
+        // Even a late report about pre-idle media does not authorize a burst
+        // when capture resumes after an idle period.
+        pacer.note_link_stats(60, 0, 10, resume);
+        pacer.start_frame(48_000, 20_000, false, resume);
+        assert!(pacer.clean_until.is_none());
+        let base = pacer.burst(resume);
+        assert!(pacer.tokens <= base);
+        pacer.note_link_stats(60, 0, 10, resume);
+        pacer.refill(resume + Duration::from_millis(30));
+        assert!(pacer.tokens > base);
+        pacer.reset_path(resume + Duration::from_millis(30));
+        assert!(pacer.clean_until.is_none());
+        assert!(pacer.rtt_floor_ms.is_none());
+        assert!(pacer.tokens <= pacer.burst(resume + Duration::from_millis(30)));
+        // A new path must prove media delivery, even if its RTT looks healthy.
+        pacer.note_link_stats(0, 0, 40, resume + Duration::from_millis(31));
+        assert!(pacer.clean_until.is_none());
+    }
+
+    #[test]
+    fn variable_gaming_and_scrolling_frames_share_one_pacing_budget() {
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut pacer = UdpPacer::new(now);
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let target_kbps = 20_000;
+        let mut charged = 0usize;
+        let mut next_feedback = t0 + Duration::from_secs(1);
+        let mut state = 0x1234_5678u32;
+        let mut congested_frames = 0;
+        for frame in 0..720 {
+            let scheduled = t0 + Duration::from_micros(frame * 16_667);
+            now = now.max(scheduled);
+            if now >= next_feedback {
+                // A short loss episode in a long, active gaming/scrolling run.
+                let lost = u32::from((180..240).contains(&frame));
+                pacer.note_link_stats(60 - lost, lost, 10, now);
+                next_feedback = now + Duration::from_secs(1);
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let keyframe = frame % 180 == 0;
+            // High motion alternates with small UI changes and text scrolling.
+            // Scene cuts create 180 KiB keyframes. Sizes include datagram headers.
+            let bytes = if keyframe {
+                180 * 1024
+            } else {
+                match (frame / 60) % 3 {
+                    0 => 30_000 + state as usize % 35_000,
+                    1 => 2_000 + state as usize % 10_000,
+                    _ => 18_000 + state as usize % 27_000,
+                }
+            };
+            let video_parts = bytes.div_ceil(datagram);
+            let fec_parts = if (180..480).contains(&frame) {
+                video_parts.div_ceil(10)
+            } else {
+                0
+            };
+            let repair_parts = if (180..240).contains(&frame) { 3 } else { 0 };
+            pacer.start_frame(
+                (video_parts + fec_parts) * datagram,
+                target_kbps,
+                keyframe,
+                now,
+            );
+            let started = now;
+            if repair_parts > 0 {
+                pacer
+                    .start_repair(repair_parts * datagram, keyframe, now, now)
+                    .unwrap();
+            }
+            // Video, parity and requested repairs all call the same pacer.
+            for _ in 0..video_parts + fec_parts + repair_parts {
+                loop {
+                    let delay = pacer.delay_for(datagram, now);
+                    if delay.is_zero() {
+                        break;
+                    }
+                    now += delay;
+                }
+                charged += datagram;
+            }
+            pacer.set_repair_rate(0.0, now);
+            pacer.finish_frame(now);
+            assert!(now - started <= Duration::from_millis(100));
+            if !keyframe && (240..360).contains(&frame) && bytes > 40_000 {
+                congested_frames += 1;
+                assert!(now > started, "congestion must retain packet spreading");
+            }
+            // The one shared ledger cannot create sustained extra bandwidth.
+            assert!(
+                charged as f64
+                    <= UdpPacer::BURST_BYTES
+                        + (now - t0).as_secs_f64() * UdpPacer::target_rate(target_kbps)
+                        + 1.0
+            );
+            assert!(pacer.tokens <= UdpPacer::FRAME_BURST_CAP);
+        }
+        assert!(congested_frames > 0);
     }
 
     #[test]
