@@ -2890,7 +2890,7 @@ impl EncoderBackend {
         )?))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn production_selected(
         bitrate_kbps: u32,
         max_fps: u16,
