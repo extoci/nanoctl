@@ -161,7 +161,8 @@ impl Simulation {
         let frame = &mut self.frames[id];
         let parts = frame.chunks.len();
         let parity_count = if self.fec {
-            self.policy.parity_count(parts, frame.key, self.start + now)
+            self.policy
+                .parity_count(parts, frame.key, false, self.start + now)
         } else {
             0
         };
