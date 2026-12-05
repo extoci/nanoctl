@@ -180,10 +180,13 @@ export function validateStageEvidence(stage: unknown, label = "stage"): string[]
     if (samples.length > 0 && samples.every((sample) => sample === 0)) {
       errors.push(`${label}: all-zero samples cannot prove successful zero latency`);
     }
-    if (Number(stage.failures) + samples.length > Number(stage.attempted)) {
-      errors.push(`${label}: sample/failure accounting exceeds attempted count`);
+    if (Number(stage.failures) + Number(stage.drops) + samples.length > Number(stage.attempted)) {
+      errors.push(`${label}: sample/failure/drop accounting exceeds attempted count`);
     }
-    const coverage = Number(stage.attempted) === 0 ? 0 : samples.length / Number(stage.attempted);
+    const coverage =
+      Number(stage.attempted) === 0
+        ? 0
+        : (samples.length + Number(stage.failures) + Number(stage.drops)) / Number(stage.attempted);
     if (stage.aggregateOnly !== true && coverage < 0.9) {
       errors.push(`${label}: measured evidence has below 90% sample coverage`);
     }

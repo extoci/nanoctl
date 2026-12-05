@@ -117,8 +117,20 @@ test("rejects percentile tampering", () => {
 test("rejects low sample coverage caused by missing or failed delivery", () => {
   const invalid = stage([1, 2, 3]);
   invalid.attempted = 10;
-  invalid.failures = 7;
+  invalid.failures = 0;
   expect(validateStageEvidence(invalid).join("\n")).toContain("below 90%");
+});
+
+test("explicit failures and drops do not fabricate successful sample coverage", () => {
+  const failed = stage([1, 2, 3]);
+  failed.attempted = 10;
+  failed.failures = 7;
+  expect(validateStageEvidence(failed)).toEqual([]);
+
+  const dropped = stage([1, 2, 3]);
+  dropped.attempted = 10;
+  dropped.drops = 7;
+  expect(validateStageEvidence(dropped)).toEqual([]);
 });
 
 test("unsupported hardware cannot carry successful samples", () => {

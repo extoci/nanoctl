@@ -28,7 +28,7 @@ function finish(
   result: Measured,
 ): StageEvidence {
   return {
-    id,
+    id: `${id}-${workload.name}`,
     stage,
     status: "measured",
     pathType,
