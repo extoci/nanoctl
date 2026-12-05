@@ -437,6 +437,7 @@ impl ServerState {
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
         capabilities["sequencedInput"] = json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         capabilities["sequencedInputRecovery"] =
+        capabilities["sequencedWheelInput"] =
             json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         let node = self.node.read().await;
         let payload = json!({

@@ -218,11 +218,13 @@ const WS_DEADLINE: Duration = Duration::from_secs(3);
 mod raw_input_probe {
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy)]
     pub(super) enum Packet {
         Other,
         Mouse {
             relative: bool,
             buttons: u16,
+            wheel_delta: i16,
             delta: (i32, i32),
         },
     }
@@ -275,6 +277,7 @@ mod raw_input_probe {
                 relative: true,
                 buttons: 0,
                 delta,
+                ..
             } = packet
             else {
                 return;
@@ -302,6 +305,96 @@ mod raw_input_probe {
         }
     }
 
+    struct WheelPending {
+        raw_delta: i16,
+        started: Instant,
+        timeout: Duration,
+        latency: Option<Duration>,
+    }
+
+    pub(super) struct WheelInputProbe {
+        next_sample: i16,
+        pending: Option<WheelPending>,
+        aborted: bool,
+    }
+
+    impl WheelInputProbe {
+        pub(super) const fn new() -> Self {
+            Self {
+                next_sample: 0,
+                pending: None,
+                aborted: false,
+            }
+        }
+
+        /// Returns a unique wire pixel delta and the raw vertical wheel delta
+        /// expected from the host. Magnitudes are never a multiple of one
+        /// hardware notch (120 raw units), so physical wheel input cannot
+        /// accidentally satisfy a probe.
+        pub(super) fn begin_vertical(
+            &mut self,
+            started: Instant,
+            timeout: Duration,
+        ) -> Option<(f64, i16)> {
+            if self.aborted || self.pending.is_some() {
+                return None;
+            }
+            let sample = self.next_sample;
+            let magnitude = 125.0 + f64::from(sample / 2) * 10.0;
+            let pixels = if sample % 2 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+            let units = (pixels * 1.2).round() as i32;
+            // Vertical SendInput uses positive wheel data for up, while the
+            // wire format uses positive deltas down.
+            let raw_delta = i16::try_from(-units).ok()?;
+            self.next_sample = self.next_sample.checked_add(1)?;
+            self.pending = Some(WheelPending {
+                raw_delta,
+                started,
+                timeout,
+                latency: None,
+            });
+            Some((pixels, raw_delta))
+        }
+
+        pub(super) fn observe(&mut self, packet: Packet, received: Instant) {
+            let Packet::Mouse {
+                buttons,
+                wheel_delta,
+                ..
+            } = packet
+            else {
+                return;
+            };
+            // RI_MOUSE_WHEEL. Horizontal wheel input uses a different flag and
+            // cannot complete this vertical probe.
+            if buttons & 0x0400 == 0 {
+                return;
+            }
+            if let Some(pending) = &mut self.pending
+                && wheel_delta == pending.raw_delta
+                && let Some(latency) = received.checked_duration_since(pending.started)
+                && latency < pending.timeout
+                && pending.latency.is_none()
+            {
+                pending.latency = Some(latency);
+            }
+        }
+
+        pub(super) fn ready(&self) -> bool {
+            self.pending.as_ref().is_some_and(|p| p.latency.is_some())
+        }
+
+        pub(super) fn finish(&mut self) -> Option<Duration> {
+            let latency = self.pending.take().and_then(|p| p.latency);
+            self.aborted |= latency.is_none();
+            latency
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -310,6 +403,7 @@ mod raw_input_probe {
             Packet::Mouse {
                 relative: true,
                 buttons: 0,
+                wheel_delta: 0,
                 delta: (i32::from(delta.0), i32::from(delta.1)),
             }
         }
@@ -328,6 +422,7 @@ mod raw_input_probe {
                 Packet::Mouse {
                     relative: false,
                     buttons: 0,
+                    wheel_delta: 0,
                     delta: (i32::from(delta.0), i32::from(delta.1)),
                 },
             ] {
@@ -341,6 +436,7 @@ mod raw_input_probe {
                     Packet::Mouse {
                         relative: true,
                         buttons,
+                        wheel_delta: 0,
                         delta: (i32::from(delta.0), i32::from(delta.1)),
                     },
                     received,
@@ -358,6 +454,49 @@ mod raw_input_probe {
             assert!(!probe.ready());
             probe.observe(mouse(next), received + Duration::from_millis(1));
             assert_eq!(probe.finish(), Some(Duration::from_millis(1)));
+        }
+
+        #[test]
+        fn only_current_vertical_wheel_delta_completes_a_wheel_probe() {
+            let mut probe = WheelInputProbe::new();
+            let started = Instant::now();
+            let timeout = Duration::from_millis(100);
+            let (_pixels, raw_delta) = probe.begin_vertical(started, timeout).unwrap();
+            let received = started + Duration::from_millis(2);
+            for packet in [
+                Packet::Other,
+                Packet::Mouse {
+                    relative: true,
+                    buttons: 0,
+                    wheel_delta: raw_delta,
+                    delta: (0, 0),
+                },
+                Packet::Mouse {
+                    relative: true,
+                    buttons: 0x0800,
+                    wheel_delta: raw_delta,
+                    delta: (0, 0),
+                },
+                Packet::Mouse {
+                    relative: true,
+                    buttons: 0x0400,
+                    wheel_delta: raw_delta + 1,
+                    delta: (0, 0),
+                },
+            ] {
+                probe.observe(packet, received);
+                assert!(!probe.ready());
+            }
+            probe.observe(
+                Packet::Mouse {
+                    relative: true,
+                    buttons: 0x0400,
+                    wheel_delta: raw_delta,
+                    delta: (0, 0),
+                },
+                received,
+            );
+            assert_eq!(probe.finish(), Some(Duration::from_millis(2)));
         }
 
         #[test]
@@ -414,7 +553,7 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(all(target_os = "windows", feature = "media"))]
 mod windows {
     use super::super::*;
-    use super::raw_input_probe::{Packet as RawPacket, RawInputProbe};
+    use super::raw_input_probe::{Packet as RawPacket, RawInputProbe, WheelInputProbe};
     use super::*;
     use ::windows::Win32::Foundation::{
         HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -449,6 +588,7 @@ mod windows {
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
     static RAW_INPUT_PROBE: Mutex<RawInputProbe> = Mutex::new(RawInputProbe::new());
+    static WHEEL_INPUT_PROBE: Mutex<WheelInputProbe> = Mutex::new(WheelInputProbe::new());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -475,6 +615,9 @@ mod windows {
         isolated_relative_raw_input_udp_ms: Vec<f64>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
+
+        wheel_udp_ms: Vec<f64>,
+        sequenced_wheel_udp_ms: Vec<f64>,
     }
 
     #[derive(Serialize)]
@@ -512,6 +655,30 @@ mod windows {
         let mut out = vec![12, sequence, 1, 8 | 16];
         out.extend_from_slice(&lx.to_le_bytes());
         out.extend_from_slice(&ly.to_le_bytes());
+
+    fn compact_f64(value: f64) -> Vec<u8> {
+        let mut bytes = value.to_be_bytes().to_vec();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        bytes
+    }
+
+    fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+        let xb = compact_f64(dx);
+        let yb = compact_f64(dy);
+        let mut out = vec![4, 0, 0, 0, 0, (xb.len() | (yb.len() << 4)) as u8];
+        out.extend(xb);
+        out.extend(yb);
+        out.push(0x40);
+        out
+    }
+
+    fn encode_sequenced(sequence: u32, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(inner.len() + 5);
+        out.push(20);
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(inner);
         out
     }
 
@@ -570,6 +737,7 @@ mod windows {
         RawPacket::Mouse {
             relative: mouse.usFlags == MOUSE_MOVE_RELATIVE,
             buttons: unsafe { mouse.Anonymous.Anonymous.usButtonFlags },
+            wheel_delta: unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16,
             delta: (mouse.lLastX, mouse.lLastY),
         }
     }
@@ -582,10 +750,9 @@ mod windows {
     ) -> LRESULT {
         if message == WM_INPUT {
             let packet = read_raw_packet(lparam);
-            RAW_INPUT_PROBE
-                .lock()
-                .unwrap()
-                .observe(packet, Instant::now());
+            let received = Instant::now();
+            RAW_INPUT_PROBE.lock().unwrap().observe(packet, received);
+            WHEEL_INPUT_PROBE.lock().unwrap().observe(packet, received);
         }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
@@ -889,6 +1056,7 @@ mod windows {
         Cursor(Point),
         Key { vk: i32, down: bool },
         RawMouse,
+        Wheel,
     }
 
     impl Probe {
@@ -900,6 +1068,7 @@ mod windows {
                 }
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
+                Self::Wheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
             }
         }
     }
@@ -1090,6 +1259,76 @@ mod windows {
             latencies.record(Some(latency));
         }
         Ok(latencies)
+    }
+
+    async fn measure_one_wheel_udp(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        sequenced: bool,
+        sequence: &mut u32,
+    ) -> anyhow::Result<Duration> {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let (pixels, _) = WHEEL_INPUT_PROBE
+            .lock()
+            .unwrap()
+            .begin_vertical(started, timeout)
+            .ok_or_else(|| anyhow::anyhow!("wheel probe aborted or exhausted"))?;
+        let inner = encode_wheel_relative(0.0, pixels);
+        let payload = if sequenced {
+            let payload = encode_sequenced(*sequence, &inner);
+            *sequence = sequence.wrapping_add(1);
+            payload
+        } else {
+            inner
+        };
+        let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+        client.send_to(&packet, host).await?;
+        let _ = observer.measure(Probe::Wheel, started, timeout).await;
+        WHEEL_INPUT_PROBE
+            .lock()
+            .unwrap()
+            .finish()
+            .ok_or_else(|| anyhow::anyhow!("wheel probe timed out; benchmark aborted"))
+    }
+
+    async fn measure_wheel_udp_interleaved(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        samples: usize,
+    ) -> anyhow::Result<(Measurements, Measurements)> {
+        let mut direct = Measurements::default();
+        let mut sequenced = Measurements::default();
+        let mut sequence = 0_u32;
+        for index in 0..samples {
+            // Adjacent pairs share the same OS/video noise environment, while
+            // alternating order prevents warmup or degradation over the block
+            // from being attributed to either wire form.
+            if index % 2 == 0 {
+                direct.record(Some(
+                    measure_one_wheel_udp(observer, client, host, token, false, &mut sequence)
+                        .await?,
+                ));
+                sequenced.record(Some(
+                    measure_one_wheel_udp(observer, client, host, token, true, &mut sequence)
+                        .await?,
+                ));
+            } else {
+                sequenced.record(Some(
+                    measure_one_wheel_udp(observer, client, host, token, true, &mut sequence)
+                        .await?,
+                ));
+                direct.record(Some(
+                    measure_one_wheel_udp(observer, client, host, token, false, &mut sequence)
+                        .await?,
+                ));
+            }
+        }
+        Ok((direct, sequenced))
     }
 
     async fn measure_key(
@@ -1318,6 +1557,11 @@ mod windows {
         // aim and absolute input without treating a sleep as a queue barrier.
         let relative_raw = measure_relative_raw_input(&observer, &client, host, token, 96).await?;
         motion_pause.store(false, AtomicOrdering::Release);
+        // Measure game-mode scroll at the active aim rate. The direct form is
+        // the pre-change fire-and-forget datagram; the sequenced form isolates
+        // the speculative copy now used for critical weapon-cycle input.
+        let (wheel, sequenced_wheel) =
+            measure_wheel_udp_interleaved(&observer, &client, host, token, 64).await?;
         let keys = [
             (VK_W, "KeyW", "w"),
             (VK_A, "KeyA", "a"),
@@ -1388,6 +1632,8 @@ mod windows {
         for (name, measurements) in [
             ("pointer_udp", &pointer),
             ("isolated_relative_raw_input_udp", &relative_raw),
+            ("wheel_udp", &wheel),
+            ("sequenced_wheel_udp", &sequenced_wheel),
             ("key_down_host_queue", &key_downs),
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
@@ -1405,6 +1651,16 @@ mod windows {
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
                 isolated_relative_raw_input_udp_ms: relative_raw
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                wheel_udp_ms: wheel
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                sequenced_wheel_udp_ms: sequenced_wheel
                     .samples
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
@@ -1474,7 +1730,7 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 3,
+            schema_version: 4,
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,

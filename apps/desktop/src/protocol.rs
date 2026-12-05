@@ -107,6 +107,7 @@ pub struct Capabilities {
     pub sequencedInput: Option<bool>,
     #[serde(default)]
     pub sequencedInputRecovery: Option<bool>,
+    pub sequencedWheelInput: Option<bool>,
     #[serde(default)]
     pub gamepad: Option<bool>,
     #[serde(default)]
