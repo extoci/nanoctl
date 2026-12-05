@@ -894,7 +894,8 @@ mod windows {
         encoder_bytes: u64,
         encoder_enabled: bool,
         encoder_identity: Option<workload::EncoderIdentity>,
-        encoder_workload: &'static str,
+        encoder_backend: String,
+        encoder_workload: String,
         encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
 
@@ -1509,11 +1510,30 @@ mod windows {
         })
     }
 
+    #[derive(Clone, Copy)]
+    enum BenchmarkEncoderBackend {
+        Software,
+        Production,
+    }
+
+    fn benchmark_encoder_backend() -> anyhow::Result<BenchmarkEncoderBackend> {
+        match std::env::var("NANOCTL_INPUT_BENCH_ENCODER_BACKEND")
+            .as_deref()
+            .unwrap_or("software")
+        {
+            "software" => Ok(BenchmarkEncoderBackend::Software),
+            "production" | "auto" => Ok(BenchmarkEncoderBackend::Production),
+            other => anyhow::bail!("unsupported input benchmark encoder backend {other:?}"),
+        }
+    }
+
     fn spawn_encoder_input_load(
         stop: Arc<AtomicBool>,
         frames: Arc<std::sync::atomic::AtomicU64>,
         bytes: Arc<std::sync::atomic::AtomicU64>,
         progress: Arc<workload::EncoderProgress>,
+        backend: BenchmarkEncoderBackend,
+        backend_id: Arc<std::sync::Mutex<Option<&'static str>>>,
     ) -> workload::NativeLoad {
         let worker_stop = stop.clone();
         let thread = std::thread::Builder::new()
@@ -1553,13 +1573,26 @@ mod windows {
                     }
                 }
                 let mut frame = vec![0_u8; width * height * 4];
-                let mut encoder = crate::media::EncoderBackend::software_selected(
-                    false,
-                    workload::ENCODER_IDENTITY.bitrate_kbps,
-                    workload::ENCODER_IDENTITY.configured_fps,
-                    crate::config::LatencyMode::Responsiveness,
-                    (WIDTH, HEIGHT),
-                )?;
+                let mut encoder = match backend {
+                    BenchmarkEncoderBackend::Software => {
+                        crate::media::EncoderBackend::software_selected(
+                            false,
+                            workload::ENCODER_IDENTITY.bitrate_kbps,
+                            workload::ENCODER_IDENTITY.configured_fps,
+                            crate::config::LatencyMode::Responsiveness,
+                            (WIDTH, HEIGHT),
+                        )?
+                    }
+                    BenchmarkEncoderBackend::Production => {
+                        crate::media::EncoderBackend::production_selected(
+                            workload::ENCODER_IDENTITY.bitrate_kbps,
+                            workload::ENCODER_IDENTITY.configured_fps,
+                            crate::config::LatencyMode::Responsiveness,
+                            (WIDTH, HEIGHT),
+                        )?
+                    }
+                };
+                *backend_id.lock().expect("encoder backend id lock") = Some(encoder.id());
                 let frame_interval = workload::ENCODER_INTERVAL;
                 let mut index = 0_u32;
                 while !worker_stop.load(AtomicOrdering::Acquire) {
@@ -1850,6 +1883,12 @@ mod windows {
         let encoder_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let encoder_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let encoder_progress = Arc::new(workload::EncoderProgress::default());
+        let encoder_backend = if encoder_enabled {
+            benchmark_encoder_backend()?
+        } else {
+            BenchmarkEncoderBackend::Software
+        };
+        let encoder_backend_id = Arc::new(std::sync::Mutex::new(None));
         let mut encoder_phases = std::collections::BTreeMap::new();
         if encoder_enabled {
             guard.encoder_threads.push(spawn_encoder_input_load(
@@ -1857,6 +1896,8 @@ mod windows {
                 encoder_frames.clone(),
                 encoder_bytes.clone(),
                 encoder_progress.clone(),
+                encoder_backend,
+                encoder_backend_id.clone(),
             ));
         }
 
@@ -2209,7 +2250,20 @@ mod windows {
                 encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
                 encoder_enabled,
                 encoder_identity: encoder_enabled.then_some(workload::ENCODER_IDENTITY),
-                encoder_workload: "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_backend: if encoder_enabled {
+                    encoder_backend_id
+                        .lock()
+                        .expect("encoder backend id lock")
+                        .unwrap_or("uninitialized")
+                } else {
+                    "disabled"
+                }
+                .to_owned(),
+                encoder_workload: match encoder_backend {
+                    BenchmarkEncoderBackend::Software => "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
+                    BenchmarkEncoderBackend::Production => "deterministic 1080p production-selected H.264 stress targeting 60 fps; completion proves at least 45 fps; no capture or delivery of encoded output",
+                }
+                .to_owned(),
                 encoder_phases,
 
             },
