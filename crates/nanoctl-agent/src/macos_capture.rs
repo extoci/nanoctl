@@ -332,7 +332,7 @@ impl ScreenRecorder {
         display_id: u32,
         latest: &Arc<LatestFrame>,
         target_dimensions: Option<(u32, u32)>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CaptureCompletion)> {
         autoreleasepool(|_| {
             let display = find_display(display_id)?;
             let mode =
@@ -389,29 +389,32 @@ impl ScreenRecorder {
                     _queue: queue,
                 }
             };
-            completion(|done| unsafe {
+            let started = CaptureCompletion::new(|done| unsafe {
                 recorder
                     .stream
                     .startCaptureWithCompletionHandler(Some(done))
-            })
-            .context("starting ScreenCaptureKit")?;
-            let slot = latest
-                .slot
-                .lock()
-                .map_err(|_| anyhow::anyhow!("display capture queue was poisoned"))?;
-            let (slot, _) = latest
-                .ready
-                .wait_timeout_while(slot, CAPTURE_TIMEOUT, |frame| {
-                    frame.is_none() && !latest.finished.load(Ordering::Acquire)
-                })
-                .map_err(|_| anyhow::anyhow!("display capture queue was poisoned"))?;
-            ensure!(
-                slot.is_some(),
-                "ScreenCaptureKit did not deliver an initial frame"
-            );
-            drop(slot);
-            Ok(recorder)
+            });
+            Ok((recorder, started))
         })
+    }
+
+    pub(super) fn wait_initial_frame(&self, latest: &Arc<LatestFrame>) -> Result<()> {
+        let slot = latest
+            .slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("display capture queue was poisoned"))?;
+        let (slot, _) = latest
+            .ready
+            .wait_timeout_while(slot, CAPTURE_TIMEOUT, |frame| {
+                frame.is_none() && !latest.finished.load(Ordering::Acquire)
+            })
+            .map_err(|_| anyhow::anyhow!("display capture queue was poisoned"))?;
+        ensure!(
+            slot.is_some(),
+            "ScreenCaptureKit did not deliver an initial frame"
+        );
+        drop(slot);
+        Ok(())
     }
 
     /// Reconfigures ScreenCaptureKit scaling when the encoder's dynamic size target
@@ -544,20 +547,38 @@ fn error_message(error: *mut NSError) -> String {
         .unwrap_or_else(|| "ScreenCaptureKit returned no result".to_owned())
 }
 
-fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
-    let (ready, result) = mpsc::channel();
-    let handler = RcBlock::new(move |error: *mut NSError| {
-        let _ = ready.send(if error.is_null() {
-            Ok(())
-        } else {
-            Err(error_message(error))
+pub(super) struct CaptureCompletion {
+    result: mpsc::Receiver<std::result::Result<(), String>>,
+    _handler: RcBlock<dyn Fn(*mut NSError)>,
+}
+
+impl CaptureCompletion {
+    fn new(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Self {
+        let (ready, result) = mpsc::channel();
+        let handler = RcBlock::new(move |error: *mut NSError| {
+            let _ = ready.send(if error.is_null() {
+                Ok(())
+            } else {
+                Err(error_message(error))
+            });
         });
-    });
-    call(&handler);
-    result
-        .recv_timeout(CAPTURE_TIMEOUT)
-        .context("ScreenCaptureKit operation timed out")?
-        .map_err(anyhow::Error::msg)
+        call(&handler);
+        Self {
+            result,
+            _handler: handler,
+        }
+    }
+
+    pub(super) fn wait(self) -> Result<()> {
+        self.result
+            .recv_timeout(CAPTURE_TIMEOUT)
+            .context("ScreenCaptureKit operation timed out")?
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+fn completion(call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+    CaptureCompletion::new(call).wait()
 }
 
 #[cfg(test)]
