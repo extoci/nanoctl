@@ -13,7 +13,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -165,6 +165,7 @@ pub async fn run(
 struct ResumeState {
     token: Option<String>,
     host: Option<HostInfo>,
+    gamepad_sequence: Arc<AtomicU8>,
 }
 
 async fn connect_loop(
@@ -738,6 +739,7 @@ async fn connect_once(
     let (host, immediate_ready, resumed) = match first {
         ServerMessage::Hello { sessionId: _, host } => {
             resume.token = None;
+            resume.gamepad_sequence.store(0, Ordering::Relaxed);
             resume.host = Some(host.clone());
             (host, None, false)
         }
@@ -979,9 +981,10 @@ async fn connect_once(
         let write_gp = write.clone();
         let binary_ws_input_gp = binary_ws_input;
         let mut stop_gp = shutdown_rx.clone();
+        let gamepad_sequence = resume.gamepad_sequence.clone();
         SessionTask(Some(tokio::spawn(async move {
             let mut gamepads = crate::gamepad::SessionGamepads::new();
-            let mut sequence = 0u8;
+            let mut sequence = gamepad_sequence.load(Ordering::Relaxed);
             let mut last_snapshot: Option<Vec<u8>> = None;
             let mut last_full_sent = Instant::now() - Duration::from_secs(3);
             let mut last_heartbeat = Instant::now() - Duration::from_secs(1);
@@ -1012,6 +1015,7 @@ async fn connect_once(
                         let repeat_due = repeat_sparse.is_some_and(|deadline| now >= deadline);
                         if changed || full_due || repeat_due {
                             sequence = next_seq;
+                            gamepad_sequence.store(sequence, Ordering::Relaxed);
                             let sparse = crate::gamepad::sparse_snapshot_for_update(
                                 last_snapshot.as_deref(),
                                 &report,
@@ -1053,6 +1057,7 @@ async fn connect_once(
                         }
                     } else if last_snapshot.is_some() {
                         sequence = next_seq;
+                        gamepad_sequence.store(sequence, Ordering::Relaxed);
                         last_snapshot = None;
                         last_full_sent = now;
                         repeat_sparse = None;
