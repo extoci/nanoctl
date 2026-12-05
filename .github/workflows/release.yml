@@ -153,10 +153,10 @@ jobs:
             (cd dist && sha256sum -c "$(basename "$checksum")")
           done
           version="${GITHUB_REF_NAME#v}"
-          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-desktop'
-          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-agent'
+          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -F 'Nanoctl.app/Contents/MacOS/nanoctl-desktop' >/dev/null
+          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -F 'Nanoctl.app/Contents/MacOS/nanoctl-agent' >/dev/null
           unzip -Z1 dist/nanoctl-desktop-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
-          unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -qF "<string>${version}</string>"
+          unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
 
   publish:
     needs: candidate
