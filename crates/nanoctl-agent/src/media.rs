@@ -2131,27 +2131,67 @@ impl CaptureEncoder {
             max_width,
             max_height,
         );
-        let encoder = EncoderBackend::new_for_codec(
-            EncoderSettings {
-                codec,
-                h264_high,
-                h264_cabac,
-                bitrate_kbps: max_bitrate_kbps,
-                max_fps,
-                latency_mode,
-            },
-            encoder_preference,
-            (initial_width, initial_height),
-        )?;
+        let settings = EncoderSettings {
+            codec,
+            h264_high,
+            h264_cabac,
+            bitrate_kbps: max_bitrate_kbps,
+            max_fps,
+            latency_mode,
+        };
+        #[cfg(target_os = "macos")]
+        let (encoder, started_capture) = {
+            if !macos_capture::ScreenRecorder::supported() {
+                bail!("ScreenCaptureKit display capture is unavailable on this macOS version");
+            }
+            let latest_frame = Arc::new(LatestFrame {
+                stats,
+                ..Default::default()
+            });
+            let (recorder, capture_start) = macos_capture::ScreenRecorder::start(
+                monitor.id()?,
+                &latest_frame,
+                Some((max_width, max_height)),
+            )
+            .context("ScreenCaptureKit display capture failed")?;
+            // ScreenCaptureKit startup is asynchronous. Build the encoder while the
+            // stream start completion and first frame are in flight, then preserve the
+            // same validation gates before reporting capture startup success.
+            let encoder = EncoderBackend::new_for_codec(
+                settings,
+                encoder_preference,
+                (initial_width, initial_height),
+            );
+            let capture_started = capture_start.wait().context("starting ScreenCaptureKit");
+            let encoder = encoder?;
+            capture_started?;
+            recorder.wait_initial_frame(&latest_frame)?;
+            let capture = (
+                Some(CaptureRecorder::ScreenCaptureKit(recorder)),
+                latest_frame,
+                None,
+            );
+            (encoder, capture)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (encoder, started_capture) = {
+            let encoder = EncoderBackend::new_for_codec(
+                settings,
+                encoder_preference,
+                (initial_width, initial_height),
+            )?;
+            let gpu_capture = encoder
+                .selected_hardware()
+                .is_some_and(|hardware| hardware.id == "media-foundation");
+            let capture =
+                start_capture(&monitor, stats, Some((max_width, max_height)), gpu_capture)?;
+            (encoder, capture)
+        };
         let display_id = monitor
             .id()
             .context("cannot read primary display identifier")?
             .to_string();
-        let gpu_capture = encoder
-            .selected_hardware()
-            .is_some_and(|hardware| hardware.id == "media-foundation");
-        let (recorder, latest_frame, forwarder) =
-            start_capture(&monitor, stats, Some((max_width, max_height)), gpu_capture)?;
+        let (recorder, latest_frame, forwarder) = started_capture;
         Ok(Self {
             recorder,
             forwarder,
@@ -3449,9 +3489,13 @@ fn start_capture(
             stats,
             ..Default::default()
         });
-        let recorder =
+        let (recorder, capture_started) =
             macos_capture::ScreenRecorder::start(monitor.id()?, &latest_frame, max_dimensions)
                 .context("ScreenCaptureKit display capture failed")?;
+        capture_started
+            .wait()
+            .context("starting ScreenCaptureKit")?;
+        recorder.wait_initial_frame(&latest_frame)?;
         tracing::debug!("using ScreenCaptureKit for display capture");
         Ok((
             Some(CaptureRecorder::ScreenCaptureKit(recorder)),
