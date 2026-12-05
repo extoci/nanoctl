@@ -1,0 +1,514 @@
+[
+  {
+    "id": "doc-next-first-frame-500ms",
+    "source": "docs/NEXT_VERSION.md#smoothness-and-latency",
+    "claim": "On a healthy LAN, first frame is under 500 ms after the host answer.",
+    "metric": "first-frame latency",
+    "measurementBoundary": "host answer emission to first decoded frame availability in the client; physical scanout excluded unless separately stated",
+    "workload": "healthy-LAN interactive 1080p60 session startup",
+    "baseline": "release acceptance target, not a revision baseline",
+    "acceptanceRule": {
+      "kind": "absolute",
+      "metric": "p95",
+      "op": "lt",
+      "value": 500,
+      "unit": "ms"
+    },
+    "evidence": "No current portable benchmark measures the production signaling-to-first-decoded-frame path.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-complete-path"],
+    "selector": {
+      "stage": "connection-setup",
+      "pathType": "complete-path"
+    }
+  },
+  {
+    "id": "doc-next-capture-encode-one-frame",
+    "source": "docs/NEXT_VERSION.md#smoothness-and-latency",
+    "claim": "On a healthy LAN, p95 capture-to-encoded-handoff is under one frame interval.",
+    "metric": "capture-to-encoded-handoff latency p95",
+    "measurementBoundary": "frame availability at capture through completed encoded access-unit handoff; network and decode excluded",
+    "workload": "healthy-LAN 1080p60 and 4K60 realistic motion",
+    "baseline": "16.67 ms at 60 fps; tighter where the display refresh is higher",
+    "acceptanceRule": {
+      "kind": "absolute",
+      "metric": "p95",
+      "op": "lt",
+      "value": 16.67,
+      "unit": "ms"
+    },
+    "evidence": "media-smoke records capture/encode fields, but this inventory has no portable realistic-motion production complete capture-encode run in the current tree.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "encoding",
+      "pathType": "complete-path"
+    }
+  },
+  {
+    "id": "doc-next-constrained-no-unbounded-latency",
+    "source": "docs/NEXT_VERSION.md#smoothness-and-latency",
+    "claim": "Under constrained bandwidth, quality may reduce but interactive input remains responsive and latency does not grow without bound.",
+    "metric": "input latency growth and queue bound",
+    "measurementBoundary": "steady-state constrained-link input generation to host delivery/acknowledgement, with queue length and drops recorded",
+    "workload": "controlled bandwidth reduction during concurrent audio/input/video",
+    "baseline": "before/after controlled impairment in the same session",
+    "acceptanceRule": {
+      "kind": "absolute",
+      "metric": "p95",
+      "op": "lt",
+      "value": 150,
+      "unit": "ms"
+    },
+    "evidence": "Synthetic queue evidence cannot verify the production interactive input claim.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-complete-path"],
+    "selector": {
+      "stage": "input-delivery",
+      "workloadIncludes": "concurrent"
+    }
+  },
+  {
+    "id": "doc-platform-adaptive-fps-floor",
+    "source": "docs/PLATFORMS.md#frame-rate-and-bitrate",
+    "claim": "The adaptive controller lowers frame rate only when bitrate drops below 2.5 Mbps and stays below configured ceilings.",
+    "metric": "frame-rate selection threshold and ceiling compliance",
+    "measurementBoundary": "network estimate input to adaptive controller output; rendered fps is separate evidence",
+    "workload": "controlled bandwidth steps around 2.5 Mbps",
+    "baseline": "controller policy before the candidate revision",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lte",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "Adaptive controller unit tests exist, but no unified production measurement currently verifies this documentation claim end to end.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "transport",
+      "workloadIncludes": "network-impaired"
+    }
+  },
+  {
+    "id": "doc-desktop-audio-40ms-reserve",
+    "source": "docs/DESKTOP.md#capability-checklist",
+    "claim": "Desktop system audio receive uses direct-UDP Opus with a 40 ms reserve, bounded queue, and smooth fade packet-loss concealment.",
+    "metric": "audio playout reserve, queue bound, underruns",
+    "measurementBoundary": "UDP audio packet arrival through decode/playout queue admission; physical speaker output excluded",
+    "workload": "20 ms stereo Opus packets with loss and reordering",
+    "baseline": "pre-optimization desktop audio implementation",
+    "acceptanceRule": {
+      "kind": "absolute",
+      "metric": "p95",
+      "op": "lte",
+      "value": 40,
+      "unit": "ms"
+    },
+    "evidence": "The repository has Opus playout tests, but no unified production audio benchmark result in this comparison yet.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "audio"
+    }
+  },
+  {
+    "id": "pr371-x264-scrolling-bandwidth",
+    "source": "https://github.com/extoci/nanoctl/pull/371 and commit 484d8df",
+    "claim": "Realtime x264 reference tier cut 1080p scrolling bandwidth by 54% without lower quality.",
+    "metric": "encoded bytes and PSNR plus realtime encode latency",
+    "measurementBoundary": "raw realistic 1920x1080 Wikipedia-scroll frames through x264 encode; transport excluded; loopback replay used for end-to-end validation",
+    "workload": "real 1920x1080 Wikipedia scrolling, 180/540 frames at 60 fps; Skydiver gameplay as a gaming control",
+    "baseline": "prior fast/1-2 slice-thread x264 reference tier",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "Commit 484d8df records 180 frames: 3,065,344 to 1,635,323 bytes (-46.7%), PSNR 45.836 to 46.930 dB; 540 frames -58.5%; loopback e2e p50 9.14 ms after harness repair.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "encoding",
+      "workloadIncludes": "scrolling"
+    }
+  },
+  {
+    "id": "pr525-input-dispatch-latency",
+    "source": "https://github.com/extoci/nanoctl/pull/525 and commit 246c1ad",
+    "claim": "Low-latency input dispatch is reduced by inline dispatch, runtime isolation, and idle reliable-key fast path.",
+    "metric": "input delivery latency",
+    "measurementBoundary": "production WebSocket/UDP input receipt through host input dispatch; OS input delivery and application/photon response are separate boundaries",
+    "workload": "Windows realistic gaming input with pointer-lock motion, keys, gamepad-shaped traffic, and concurrent video load",
+    "baseline": "pre-PR serialized input dispatch path on the same Windows host",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "PR #525 titles the optimization but the merged commit body does not carry portable quantified results; PRs #507/#509/#513/#515/#526/#528 built the measurement harness.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "input-delivery"
+    }
+  },
+  {
+    "id": "pr515-binary-websocket-input",
+    "source": "https://github.com/extoci/nanoctl/pull/515 and commit 3107e86",
+    "claim": "Binary WebSocket control plus interleaved profiling improves production input-path latency.",
+    "metric": "WebSocket reliable-input delivery latency",
+    "measurementBoundary": "binary control payload receipt through parse/decode/handle completion in the production host; browser send time excluded",
+    "workload": "Windows pointer-lock gaming input with neutral probes and controlled recipient window",
+    "baseline": "JSON/base64 udp-control production path, interleaved on the same hardware",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "The input benchmark emits machine-readable probe summaries on Windows, but this macOS demonstration cannot measure the Windows host path.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "input-delivery"
+    }
+  },
+  {
+    "id": "pr503-macos-capture-encode-tail",
+    "source": "https://github.com/extoci/nanoctl/pull/503 and commit 6f6bd26",
+    "claim": "macOS capture-to-encode tail latency is reduced; a measured VideoToolbox frame-delay regression was rejected.",
+    "metric": "capture/encode latency distribution and dropped frames",
+    "measurementBoundary": "injected macOS capture frame through production conversion and VideoToolbox submission/encode; display capture callback excluded when injected",
+    "workload": "realistic macOS 1080p/1440p motion, including gameplay-like frames",
+    "baseline": "prior macOS capture encoder path on the same Apple Silicon machine",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "Commit notes record rejecting MaxFrameDelayCount=0 after injected NV12 1440p120 encode p99 regressed 24.766 to 106.932 ms with 45 to 126 drops/240 frames.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "encoding"
+    }
+  },
+  {
+    "id": "pr496-adaptive-recovery-media-hot-path",
+    "source": "https://github.com/extoci/nanoctl/pull/496 and commit fc64990",
+    "claim": "Adaptive recovery and media hot-path tuning improve performance.",
+    "metric": "media-stage latency/throughput and recovery behavior",
+    "measurementBoundary": "production media hot path components; exact per-PR boundary was not recorded in the merge commit",
+    "workload": "realistic motion and constrained/recovering network conditions",
+    "baseline": "pre-PR adaptive/media implementation",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "No quantified portable acceptance evidence is present in the merge-commit metadata; unified evidence therefore starts unverified.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "transport"
+    }
+  },
+  {
+    "id": "pr476-x264-autovariance-aq",
+    "source": "https://github.com/extoci/nanoctl/pull/476 and commit dd1fd21",
+    "claim": "x264 auto-variance AQ mode 2 improves quality per bit.",
+    "metric": "PSNR/SSIM per encoded byte and encode latency",
+    "measurementBoundary": "raw realistic frames through x264 encode and decode-side quality calculation; transport excluded",
+    "workload": "realistic 1080p gaming/scrolling x264 quality-per-bit corpus",
+    "baseline": "x264 with previous AQ configuration",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lte",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "The ignored x264 quality-per-bit benchmark exists; portable acceptance values are not embedded in the merge commit.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "encoding"
+    }
+  },
+  {
+    "id": "pr477-x264-main-cabac-parallel",
+    "source": "https://github.com/extoci/nanoctl/pull/477 and commit 6e26792",
+    "claim": "H.264 Main/CABAC with weightp=0 and parallel lower tiers improves compression while remaining realtime.",
+    "metric": "encoded bytes, quality, encode fps/latency",
+    "measurementBoundary": "raw realistic frames through x264 encode; decode quality calculated in-process; network excluded",
+    "workload": "1080p realistic gaming and scrolling content",
+    "baseline": "previous x264 Tier 0/1/2 settings",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lte",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "Benchmark implementation exists but the merge commit does not carry portable numeric acceptance evidence.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "encoding"
+    }
+  },
+  {
+    "id": "pr458-i420-parallel-conversion",
+    "source": "https://github.com/extoci/nanoctl/pull/458 and commit fd5a32b",
+    "claim": "Band-parallel I420 conversion reduces conversion time and avoids widening tall bottom strips.",
+    "metric": "conversion latency and CPU time",
+    "measurementBoundary": "captured RGBA/BGRA frame bytes through production I420 conversion workers; capture and encode excluded",
+    "workload": "changing text, UI rows, and textured scrolling content on identical frame sequences",
+    "baseline": "previous conversion worker/widening implementation",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "Commit fd5a32b describes the matched workloads but does not record portable numeric results in commit metadata.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "conversion"
+    }
+  },
+  {
+    "id": "pr456-nv12-parallel-simd",
+    "source": "https://github.com/extoci/nanoctl/pull/456 and commit 96f0454",
+    "claim": "Parallel full-frame SIMD RGBA/BGRA-to-NV12 conversion reduces conversion latency.",
+    "metric": "NV12 conversion latency p50/p95",
+    "measurementBoundary": "production RGBA/BGRA input bytes through NV12 output in memory; capture and encode excluded",
+    "workload": "720p, 1080p, 1440p, and 4K deterministic noisy frames",
+    "baseline": "single-thread SIMD conversion retained as benchmark baseline",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "nv12::tests::benchmark_realistic_sizes prints matched single-SIMD and parallel percentiles when run explicitly.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "conversion"
+    }
+  },
+  {
+    "id": "pr454-band-parallel-resizer",
+    "source": "https://github.com/extoci/nanoctl/pull/454 and commit d330486",
+    "claim": "Band-parallel SIMD resizing with persistent output buffers reduces resize latency.",
+    "metric": "resize latency p50/p95/p99",
+    "measurementBoundary": "production resize input image through resized output buffer; capture, conversion, and encode excluded",
+    "workload": "4K-to-1080p, 1440p-to-1080p, and 4K-to-1440p gaming-shaped frames",
+    "baseline": "scalar bilinear and SIMD allocation-per-frame implementations",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "media_resize::tests::benchmark_resize_realistic prints matched percentile rows when run explicitly.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "conversion"
+    }
+  },
+  {
+    "id": "pr459-annexb-zero-alloc-scanner",
+    "source": "https://github.com/extoci/nanoctl/pull/459 and commit 5121c2f",
+    "claim": "Zero-allocation three-byte-skip Annex-B scanning accelerates keyframe/parameter-set checks.",
+    "metric": "Annex-B scan CPU time and allocations",
+    "measurementBoundary": "compressed H.264 access-unit bytes through production Annex-B scanning only; decode excluded",
+    "workload": "valid EBSP payloads and realistic access-unit sizes",
+    "baseline": "prior scanner implementation",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "codec::tests::benchmark_annex_b_scan exists as an explicit ignored benchmark.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "decoding"
+    }
+  },
+  {
+    "id": "pr434-adaptive-fec-nack",
+    "source": "https://github.com/extoci/nanoctl/pull/434 and commit 5b707a1",
+    "claim": "Adaptive GF(2^8) video FEC plus early interior-hole NACK improves loss recovery.",
+    "metric": "assembled frames, assembly latency, recovery count, repair bytes, expired frames",
+    "measurementBoundary": "compressed access-unit fragmentation through production FEC/pacer/loss recovery; decode and display excluded; network is discrete-event simulation",
+    "workload": "gaming/scrolling frame sizes on Wi-Fi/5G/constrained capacity with burst loss",
+    "baseline": "NACK-only recovery policy under identical simulated network sequences",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "udp_fec_benchmark prints assembled/180, mean/p95, expired, recovered, repair bytes and CPU cost for FEC true/false. The current unified harness does not yet expose per-frame p50/p99 from that Rust discrete-event test, so the claim remains unverified until that output is machine-readable.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "reassembly",
+      "workloadIncludes": "loss"
+    }
+  },
+  {
+    "id": "pr410-udp-socket-qos-feedback",
+    "source": "https://github.com/extoci/nanoctl/pull/410 and commit 207f2af",
+    "claim": "UDP socket buffers, QoS/DSCP, and UDP gamepad feedback improve transport latency.",
+    "metric": "transport latency, loss, feedback delivery",
+    "measurementBoundary": "production UDP socket/packet path; exact boundary differs by platform and was not fully recorded in the PR merge commit",
+    "workload": "lossy/constrained links with gamepad feedback and video traffic",
+    "baseline": "pre-PR socket settings and WebSocket-only feedback route",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "No portable quantified acceptance evidence is present in the merge commit; production transport component benchmarks provide partial coverage only.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "transport"
+    }
+  },
+  {
+    "id": "pr468-idle-cpu-memory",
+    "source": "https://github.com/extoci/nanoctl/pull/468 and commit 37aedd3",
+    "claim": "Idle CPU wakeups are eliminated and idle memory footprint is halved.",
+    "metric": "idle CPU percent and resident memory",
+    "measurementBoundary": "idle agent process over a bounded no-session interval; active streaming excluded",
+    "workload": "idle host with no viewer sessions",
+    "baseline": "pre-PR idle agent on the same host/build configuration",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "The commit title carries the intended memory result but no portable before/after table; unified evidence starts unverified.",
+    "hardwareRequired": false,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "connection-setup"
+    }
+  },
+  {
+    "id": "pr475-zero-copy-macos-capture",
+    "source": "https://github.com/extoci/nanoctl/pull/475 and commit 7b78e09",
+    "claim": "Zero-copy macOS capture encoding improves the capture/encode hot path.",
+    "metric": "surface submission latency, encode throughput, memory copies",
+    "measurementBoundary": "ScreenCaptureKit IOSurface availability through encoder submission/encode output; display capture scheduling excluded when injected",
+    "workload": "real-video zero-copy benchmark streams on Apple Silicon",
+    "baseline": "copy-based macOS capture encode path",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "macos_encoder ignored benchmarks generate encoder-benchmark.json when NANOCTL_VT_BENCH_DIR is set; portable PR numbers are not in commit metadata.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "capture"
+    }
+  },
+  {
+    "id": "pr485-windows-gpu-direct-mft",
+    "source": "https://github.com/extoci/nanoctl/pull/485 and commit 959a310",
+    "claim": "Windows GPU-direct MFT stalls, polling jitter, and AV1 IDR gaps are eliminated.",
+    "metric": "encode stall count, polling jitter, IDR continuity, frame drops",
+    "measurementBoundary": "Windows DXGI/D3D capture through Media Foundation encode submission/output on physical GPU hardware",
+    "workload": "Windows realistic gaming motion, including AV1-capable hardware where available",
+    "baseline": "shared-device MFT implementation on the same Windows host",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "This is explicitly hardware/platform evidence; macOS or simulated benchmark output cannot verify it.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "encoding"
+    }
+  },
+  {
+    "id": "pr412-ios-repair-vt-decode",
+    "source": "https://github.com/extoci/nanoctl/pull/412 and commit 042bdef",
+    "claim": "iOS UDP video repair and VideoToolbox decode hot paths are faster.",
+    "metric": "repair CPU time, decode latency, allocations/copies",
+    "measurementBoundary": "UDP fragment receive/repair through VideoToolbox decode callback on iOS; presentation excluded unless separately measured",
+    "workload": "realistic loss/reorder video reassembly and decode benchmarks",
+    "baseline": "prior iOS repair and per-NAL-copy decode implementation",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "iOS VideoReassemblyBenchmarkTests and VideoRenderBenchmarkTests exist, but simulator output cannot verify physical iPhone hardware claims.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component"],
+    "selector": {
+      "stage": "decoding"
+    }
+  },
+  {
+    "id": "pr413-ios-audio-playout",
+    "source": "https://github.com/extoci/nanoctl/pull/413 and commit 325cc69",
+    "claim": "iOS audio playout latency is lower and packet loss concealment is smoother.",
+    "metric": "audio playout latency, underruns, concealment quality",
+    "measurementBoundary": "UDP Opus packet arrival through audio output scheduling; acoustic output excluded",
+    "workload": "20 ms stereo Opus with controlled loss/reordering and concurrent video",
+    "baseline": "prior iOS audio playout scheduler",
+    "acceptanceRule": {
+      "kind": "comparative",
+      "metric": "deltaP95",
+      "op": "lt",
+      "value": 0,
+      "unit": "ms"
+    },
+    "evidence": "OpusAudioPlayoutTests cover behavior, but no portable quantified latency evidence is present in the merge commit.",
+    "hardwareRequired": true,
+    "acceptedEvidenceClasses": ["production-component", "production-complete-path"],
+    "selector": {
+      "stage": "audio"
+    }
+  }
+]

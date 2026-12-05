@@ -24,7 +24,9 @@
     "evidence:media": "bun run scripts/verify-media-evidence.ts",
     "evidence:network": "bun run scripts/verify-network-evidence.ts",
     "evidence:performance": "bun run scripts/verify-performance-evidence.ts",
-    "clean": "bun run scripts/clean.ts"
+    "clean": "bun run scripts/clean.ts",
+    "bench": "bun scripts/perfbench/cli.ts",
+    "bench:validate": "bun scripts/perfbench/cli.ts validate"
   },
   "devDependencies": {
     "@types/bun": "1.3.14",
