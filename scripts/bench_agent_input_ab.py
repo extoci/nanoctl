@@ -168,44 +168,6 @@ def paired_block_comparison(runs):
     return result
 
 
-def paired_block_comparison(runs):
-    """Compare like-with-like within each interleaved block.
-
-    Pooling alone can hide slow machine drift. Since every block runs
-    baseline/candidate/candidate/baseline, the per-block mean ratios are the
-    strongest consistency signal in this report.
-    """
-    result = {}
-    blocks = sorted({run_data["block"] for run_data in runs})
-    for metric in METRICS:
-        deltas = []
-        for block in blocks:
-            means = {}
-            for side in ("baseline", "candidate"):
-                samples = [
-                    sample
-                    for run_data in runs
-                    if run_data["block"] == block and run_data["side"] == side
-                    for sample in run_data["metrics"][metric]
-                ]
-                if samples:
-                    means[side] = sum(samples) / len(samples)
-            if means.get("baseline"):
-                deltas.append((means["candidate"] / means["baseline"] - 1.0) * 100.0)
-        if deltas:
-            ordered = sorted(deltas)
-            result[metric] = {
-                "mean_delta_percent_by_block": deltas,
-                "median_delta_percent": ordered[len(ordered) // 2]
-                if len(ordered) % 2
-                else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2.0,
-                "blocks_improved": sum(delta < 0.0 for delta in deltas),
-                "blocks_regressed": sum(delta > 0.0 for delta in deltas),
-                "block_count": len(deltas),
-            }
-    return result
-
-
 def compare_runs(runs):
     pooled = {}
     for side in ("baseline", "candidate"):
