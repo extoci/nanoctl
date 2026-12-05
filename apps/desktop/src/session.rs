@@ -890,6 +890,11 @@ async fn connect_once(
     let mut last_fed = 0usize;
     let mut last_stats = Instant::now();
     let mut udp_bytes_since_stats = 0u64;
+    // The host's adaptive bursting (clean-feedback proof) only activates after
+    // the first LinkStats report with received media. Waiting a full stats
+    // period leaves every startup frame paced, so the first video packet
+    // triggers one early report; the regular cadence is unchanged afterward.
+    let mut startup_stats_due = false;
 
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
@@ -944,6 +949,7 @@ async fn connect_once(
                         }
                     }
                     UdpPacketKind::Video => {
+                        startup_stats_due = true;
                         let actions = video.receive(payload, now);
                         for action in actions {
                             apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
@@ -1061,6 +1067,14 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
+                if startup_stats_due && video.peek_link_stats().0 > 0 {
+                    startup_stats_due = false;
+                    let (received, lost) = video.take_link_stats();
+                    let rtt_wire = rtt.wire_rtt_ms(now).unwrap_or(0);
+                    let stats_payload = encode_link_stats(received, lost, rtt_wire);
+                    let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
+                    let _ = socket.send(&pkt).await;
+                }
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
@@ -1603,6 +1617,10 @@ impl VideoReassembler {
                 req.retry_at = candidate;
             }
         }
+    }
+
+    pub fn peek_link_stats(&self) -> (u32, u32) {
+        (self.received, self.lost)
     }
 
     pub fn take_link_stats(&mut self) -> (u32, u32) {
@@ -3127,6 +3145,18 @@ mod tests {
     }
 
     #[test]
+    fn link_stats_peek_does_not_consume_and_take_reports_once() {
+        let mut video = VideoReassembler::new(false);
+        assert_eq!(video.peek_link_stats(), (0, 0));
+        video.received = 7;
+        video.lost = 2;
+        assert_eq!(video.peek_link_stats(), (7, 2));
+        assert_eq!(video.peek_link_stats(), (7, 2));
+        assert_eq!(video.take_link_stats(), (7, 2));
+        assert_eq!(video.peek_link_stats(), (0, 0));
+        assert_eq!(video.take_link_stats(), (0, 0));
+    }
+
     fn keyframe_requests_are_bounded_until_decoded_output_resumes() {
         let t0 = Instant::now();
         let mut video = VideoReassembler::new(false);
