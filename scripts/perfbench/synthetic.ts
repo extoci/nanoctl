@@ -27,22 +27,34 @@ function finish(
   boundary: string,
   result: Measured,
 ): StageEvidence {
-  return {
+  const common = {
     id: `${id}-${workload.name}`,
     stage,
-    status: "measured",
     pathType,
     evidenceClass,
     workload: workload.name,
     measurementBoundary: boundary,
-    unit: "ms",
-    samples: result.samples,
-    stats: summarize(result.samples),
+    unit: "ms" as const,
     throughput: result.throughput,
     quality: result.quality,
     attempted: result.attempted,
     failures: result.failures,
     drops: result.drops,
+  };
+  if (result.samples.length === 0) {
+    return {
+      ...common,
+      status: "failed",
+      samples: [],
+      error:
+        "no successful samples were recorded; missing, dropped, or timed-out work is not converted into zero-latency evidence",
+    };
+  }
+  return {
+    ...common,
+    status: "measured",
+    samples: result.samples,
+    stats: summarize(result.samples),
   };
 }
 
@@ -402,7 +414,7 @@ export async function runSyntheticSuite(options: {
       "capture",
       workload,
       "component",
-      "simulated-component",
+      "reference-component",
       "source framebuffer available to copied newest 1080p frame plus sparse damage map; OS capture and scanout excluded",
       captureComponents(frames, samples, workload),
     ),
@@ -411,7 +423,7 @@ export async function runSyntheticSuite(options: {
       "conversion",
       workload,
       "component",
-      "simulated-component",
+      "reference-component",
       "RGBA host frame in memory through integer NV12 conversion; GPU conversion and encoder-owned IOSurface/D3D paths excluded",
       conversionComponents(frames, samples, workload),
     ),
@@ -468,7 +480,7 @@ export async function runSyntheticSuite(options: {
       "audio",
       workload,
       "component",
-      "simulated-component",
+      "reference-component",
       "10 ms stereo float capture callbacks through 20 ms PCM frame formation; real Opus encode and device playback excluded",
       audioComponents(samples),
     ),
@@ -477,7 +489,7 @@ export async function runSyntheticSuite(options: {
       "input-delivery",
       workload,
       "component",
-      "simulated-component",
+      "reference-component",
       "wire-v3 binary input serialization and local validation; OS injection, application receipt, and input-to-photon excluded",
       inputComponents(samples, workload),
     ),
