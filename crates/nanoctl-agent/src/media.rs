@@ -368,11 +368,10 @@ impl PipelineStats {
             queue_ns = self.queue_ns.load(Ordering::Relaxed),
             "video pipeline statistics"
         );
-        let frames_encoded = self.frames_encoded.load(Ordering::Relaxed).max(1) as f64;
-        let frames_captured = self.frames_captured.load(Ordering::Relaxed).max(1) as f64;
-        let encode_attempts = self.encode_attempts.load(Ordering::Relaxed).max(1) as f64;
-        crate::diagnostics::event(
-            "host.video.pipelineRollup",
+        crate::diagnostics::event_lazy("host.video.pipelineRollup", || {
+            let frames_encoded = self.frames_encoded.load(Ordering::Relaxed).max(1) as f64;
+            let frames_captured = self.frames_captured.load(Ordering::Relaxed).max(1) as f64;
+            let encode_attempts = self.encode_attempts.load(Ordering::Relaxed).max(1) as f64;
             serde_json::json!({
                 "framesCaptured": self.frames_captured.load(Ordering::Relaxed),
                 "framesEncoded": self.frames_encoded.load(Ordering::Relaxed),
@@ -402,8 +401,8 @@ impl PipelineStats {
                 "colorConvertMsAvg": self.color_convert_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
                 "captureToEncodeQueueMsAvg": self.queue_ns.load(Ordering::Relaxed) as f64 / encode_attempts / 1e6,
                 "sendMsAvg": self.send_ns.load(Ordering::Relaxed) as f64 / frames_encoded / 1e6,
-            }),
-        );
+            })
+        });
     }
 }
 

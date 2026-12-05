@@ -238,16 +238,44 @@ pub fn dangerous_log_paths() -> Vec<PathBuf> {
 /// counters, sizes, states and correlation identifiers — never pixels,
 /// compressed bitstream contents, clipboard text, key contents or credentials.
 pub fn event(event: &str, fields: serde_json::Value) {
-    if crate::flight_recorder::enabled() {
-        crate::flight_recorder::record_dynamic_json("diagnostics", event, fields.clone());
-    }
-    if !dangerously_enabled() {
+    event_lazy(event, move || fields);
+}
+
+/// Appends one structured host event whose fields are built only when at least
+/// one structured recording mode is enabled.
+pub fn event_lazy(event: &str, fields: impl FnOnce() -> serde_json::Value) {
+    event_lazy_routed(
+        event,
+        fields,
+        crate::flight_recorder::enabled(),
+        dangerously_enabled(),
+        |event, fields| crate::flight_recorder::record_dynamic_json("diagnostics", event, fields),
+        |event, fields| {
+            if let Some(log) = host_event_log() {
+                let _ = log.write_host_event(event, fields);
+            }
+        },
+    );
+}
+
+fn event_lazy_routed(
+    event: &str,
+    fields: impl FnOnce() -> serde_json::Value,
+    flight_enabled: bool,
+    dangerous_enabled: bool,
+    record_flight: impl FnOnce(&str, serde_json::Value),
+    record_dangerous: impl FnOnce(&str, serde_json::Value),
+) {
+    if !flight_enabled && !dangerous_enabled {
         return;
     }
-    let Some(log) = host_event_log() else {
-        return;
-    };
-    let _ = log.write_host_event(event, fields);
+    let fields = fields();
+    if flight_enabled {
+        record_flight(event, fields.clone());
+    }
+    if dangerous_enabled {
+        record_dangerous(event, fields);
+    }
 }
 
 /// Validates and appends a browser-uploaded NDJSON batch. The endpoint accepts
@@ -629,6 +657,72 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_event_skips_field_construction_when_recording_is_disabled() {
+        let builds = std::cell::Cell::new(0);
+        event_lazy_routed(
+            "test.event",
+            || {
+                builds.set(builds.get() + 1);
+                serde_json::json!({ "value": 1 })
+            },
+            false,
+            false,
+            |_, _| panic!("flight recorder must not receive a disabled event"),
+            |_, _| panic!("dangerous log must not receive a disabled event"),
+        );
+        assert_eq!(builds.get(), 0);
+    }
+
+    #[test]
+    fn lazy_event_reaches_each_recording_mode() {
+        let builds = std::cell::Cell::new(0);
+        let flight_events = std::cell::RefCell::new(Vec::new());
+        let dangerous_events = std::cell::RefCell::new(Vec::new());
+        for (flight_enabled, dangerous_enabled) in [(true, false), (false, true), (true, true)] {
+            builds.set(0);
+            flight_events.borrow_mut().clear();
+            dangerous_events.borrow_mut().clear();
+            event_lazy_routed(
+                "test.event",
+                || {
+                    builds.set(builds.get() + 1);
+                    serde_json::json!({ "value": 1 })
+                },
+                flight_enabled,
+                dangerous_enabled,
+                |event, fields| {
+                    assert_eq!(event, "test.event");
+                    flight_events.borrow_mut().push(fields);
+                },
+                |event, fields| {
+                    assert_eq!(event, "test.event");
+                    dangerous_events.borrow_mut().push(fields);
+                },
+            );
+            assert_eq!(builds.get(), 1);
+            assert_eq!(
+                flight_events.borrow().len(),
+                usize::from(flight_enabled),
+                "flight_enabled={flight_enabled} dangerous_enabled={dangerous_enabled}"
+            );
+            assert_eq!(
+                dangerous_events.borrow().len(),
+                usize::from(dangerous_enabled),
+                "flight_enabled={flight_enabled} dangerous_enabled={dangerous_enabled}"
+            );
+            if flight_enabled {
+                assert_eq!(flight_events.borrow()[0], serde_json::json!({ "value": 1 }));
+            }
+            if dangerous_enabled {
+                assert_eq!(
+                    dangerous_events.borrow()[0],
+                    serde_json::json!({ "value": 1 })
+                );
+            }
+        }
+    }
 
     #[test]
     fn rotates_and_tails_across_files() {
