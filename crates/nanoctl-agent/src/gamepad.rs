@@ -305,9 +305,9 @@ pub struct Gamepads {
     pending_feedback: Vec<FeedbackMessage>,
     feedback_renewals: [[Option<(FeedbackMessage, Instant)>; 2]; MAX_PADS],
     last_snapshot: Option<Instant>,
-    sequence: Option<u8>,
-    full_sequence: Option<u8>,
-    slot_sequences: [Option<u8>; MAX_PADS],
+    sequence: Option<i64>,
+    full_sequence: Option<i64>,
+    slot_sequences: [Option<i64>; MAX_PADS],
     waiting_for_full: bool,
 }
 
@@ -323,14 +323,19 @@ impl Gamepads {
         backend_available: impl FnOnce() -> bool,
     ) -> Result<()> {
         let sparse = snapshot.1;
-        let sequence = snapshot.2;
-        let newer = |sequence: u8, last: u8| sequence != last && sequence.wrapping_sub(last) < 0x80;
+        // Unwrap against the latest global state, which advances with sparse
+        // reports. Full snapshots and omitted slots can lag by many wraps.
+        // The wire's half-range rule still bounds each report's distance from
+        // the latest state, but no longer bounds the age of an idle slot.
+        let sequence = self.sequence.map_or(i64::from(snapshot.2), |last| {
+            last + i64::from(snapshot.2.wrapping_sub(last as u8) as i8)
+        });
         let last = if sparse {
             self.sequence
         } else {
             self.full_sequence
         };
-        if last.is_some_and(|last| !newer(sequence, last)) {
+        if last.is_some_and(|last| sequence <= last) {
             return Ok(());
         }
         let missing_base = self.sequence.is_none() || self.waiting_for_full;
@@ -339,7 +344,7 @@ impl Gamepads {
             self.waiting_for_full = true;
             return Ok(());
         }
-        if self.sequence.is_none_or(|last| newer(sequence, last)) {
+        if self.sequence.is_none_or(|last| sequence > last) {
             self.sequence = Some(sequence);
         }
         if !sparse {
@@ -352,7 +357,7 @@ impl Gamepads {
         // rolling back newer button/axis reports on controllers that remain.
         let apply_slots = std::array::from_fn::<_, MAX_PADS, _>(|slot| {
             let applies = (!sparse || snapshot.0[slot].is_some())
-                && self.slot_sequences[slot].is_none_or(|last| newer(sequence, last));
+                && self.slot_sequences[slot].is_none_or(|last| sequence > last);
             if applies {
                 self.slot_sequences[slot] = Some(sequence);
             }
@@ -1500,7 +1505,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(gamepads.pads[0].as_ref().unwrap().last, Some(released));
-            assert_eq!(gamepads.sequence, Some(0));
+            assert_eq!(gamepads.sequence, Some(256));
             assert_eq!(gamepads.full_sequence, Some(255));
             // A later full detach and an older duplicate exercise both lanes.
             gamepads
@@ -1513,6 +1518,159 @@ mod tests {
                 )
                 .unwrap();
             assert!(gamepads.pads.iter().all(Option::is_none));
+        }
+
+        #[test]
+        fn full_snapshots_detach_and_reattach_after_long_sparse_runs() {
+            let held = PadReport {
+                state: Report(0x1000, 0, 0, 0, 0, 0, 0),
+                ds4: None,
+            };
+            let released = PadReport::neutral(PadKind::Xbox360);
+            for start in [0_u16, 250] {
+                for count in [129_u16, 257, 385] {
+                    let mut gamepads = Gamepads::default();
+                    gamepads.pads[0] = Some(scripted_pad(held));
+                    gamepads.pads[1] = Some(scripted_pad(released));
+                    gamepads
+                        .update_with_availability(
+                            Snapshot([Some(held), Some(released), None, None], false, start as u8),
+                            || true,
+                        )
+                        .unwrap();
+                    for sequence in start + 1..=start + count {
+                        gamepads
+                            .update_with_availability(
+                                Snapshot([None, Some(released), None, None], true, sequence as u8),
+                                || true,
+                            )
+                            .unwrap();
+                    }
+                    let detach = start + count + 1;
+                    gamepads
+                        .update_with_availability(
+                            Snapshot([None, Some(released), None, None], false, detach as u8),
+                            || true,
+                        )
+                        .unwrap();
+                    assert!(gamepads.pads[0].is_none(), "start={start}, count={count}");
+                    for sequence in detach + 1..=detach + count {
+                        gamepads
+                            .update_with_availability(
+                                Snapshot([None, Some(released), None, None], true, sequence as u8),
+                                || true,
+                            )
+                            .unwrap();
+                    }
+                    // Supply a new backend without requiring a virtual-controller driver.
+                    gamepads.pads[0] = Some(scripted_pad(released));
+                    gamepads
+                        .update_with_availability(
+                            Snapshot(
+                                [Some(held), Some(released), None, None],
+                                false,
+                                (detach + count + 1) as u8,
+                            ),
+                            || true,
+                        )
+                        .unwrap();
+                    assert_eq!(gamepads.pads[0].as_ref().unwrap().last, Some(held));
+                }
+            }
+        }
+
+        #[test]
+        fn sparse_report_updates_slot_after_long_omission() {
+            let held = PadReport {
+                state: Report(0x1000, 0, 0, 0, 0, 0, 0),
+                ds4: None,
+            };
+            let released = PadReport::neutral(PadKind::Xbox360);
+            let mut gamepads = Gamepads::default();
+            gamepads.pads[1] = Some(scripted_pad(released));
+            gamepads
+                .update_with_availability(
+                    Snapshot([None, Some(released), None, None], false, 250),
+                    || true,
+                )
+                .unwrap();
+            for sequence in 251..=379_u16 {
+                gamepads
+                    .update_with_availability(
+                        Snapshot([None, Some(released), None, None], true, sequence as u8),
+                        || true,
+                    )
+                    .unwrap();
+            }
+            gamepads.pads[0] = Some(scripted_pad(released));
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(held), None, None, None], true, 380_u16 as u8),
+                    || true,
+                )
+                .unwrap();
+            assert_eq!(gamepads.pads[0].as_ref().unwrap().last, Some(held));
+        }
+
+        #[test]
+        fn delayed_full_after_long_sparse_run_preserves_newer_state_and_membership() {
+            let held = PadReport {
+                state: Report(0x1000, 0, 0, 0, 0, 0, 0),
+                ds4: None,
+            };
+            let released = PadReport::neutral(PadKind::Xbox360);
+            for start in [0_u16, 250] {
+                for count in [129_u16, 257, 385] {
+                    let mut gamepads = Gamepads::default();
+                    gamepads.pads[0] = Some(scripted_pad(held));
+                    gamepads.pads[1] = Some(scripted_pad(held));
+                    gamepads
+                        .update_with_availability(
+                            Snapshot([Some(held), Some(held), None, None], false, start as u8),
+                            || true,
+                        )
+                        .unwrap();
+                    for sequence in start + 1..=start + count {
+                        gamepads
+                            .update_with_availability(
+                                Snapshot([None, Some(held), None, None], true, sequence as u8),
+                                || true,
+                            )
+                            .unwrap();
+                    }
+                    let detach = start + count + 1;
+                    // A release on UDP overtakes the reliable detach snapshot.
+                    gamepads
+                        .update_with_availability(
+                            Snapshot([None, Some(released), None, None], true, (detach + 1) as u8),
+                            || true,
+                        )
+                        .unwrap();
+                    gamepads
+                        .update_with_availability(
+                            Snapshot([None, Some(held), None, None], false, detach as u8),
+                            || true,
+                        )
+                        .unwrap();
+                    assert!(gamepads.pads[0].is_none(), "start={start}, count={count}");
+                    assert_eq!(gamepads.pads[1].as_ref().unwrap().last, Some(released));
+                    for (sparse, sequence) in [(false, detach - 1), (false, detach), (true, detach)]
+                    {
+                        gamepads
+                            .update_with_availability(
+                                Snapshot(
+                                    [Some(held), Some(held), None, None],
+                                    sparse,
+                                    sequence as u8,
+                                ),
+                                || panic!("stale report accepted"),
+                            )
+                            .unwrap();
+                    }
+                    assert!(gamepads.pads[0].is_none());
+                    assert_eq!(gamepads.pads[1].as_ref().unwrap().last, Some(released));
+                }
+            }
         }
 
         #[test]
