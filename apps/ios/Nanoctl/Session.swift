@@ -152,6 +152,8 @@ final class Session {
     private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSequence: UInt8 = 0
     private var criticalInputSequencer = CriticalInputSequencer()
+    private var criticalInputRetries: [Data] = []
+    private var criticalInputRetryTask: Task<Void, Never>?
     /// Viewer caps below the host's maximums; nil means the maximum.
     var maxFps: Int? {
         didSet {
@@ -664,6 +666,9 @@ final class Session {
     }
 
     private func teardown() {
+        criticalInputRetryTask?.cancel()
+        criticalInputRetryTask = nil
+        criticalInputRetries.removeAll()
         reconnectTask?.cancel()
         reconnectTask = nil
         let old = connection
@@ -991,12 +996,38 @@ final class Session {
                 // Host deduplication prevents repeat application.
                 udp.sendInput(sequenced)
                 udp.sendInput(sequenced)
+                if let current = connection {
+                    scheduleCriticalInputRetry(sequenced, current: current)
+                }
             }
             // The reliable copy retains its sequence even when speculation is
             // disabled after text. It fills any earlier UDP sequence holes.
             return sendUdpReliableControl(packet.reliable)
         }
         return false
+    }
+
+    /// Retries speculative critical input once after a short burst-decorrelation
+    /// window. Events share one delayed task and a bounded queue, so key repeat
+    /// bursts cannot create unbounded timers or memory. Immediate copies cover
+    /// isolated loss; this copy covers short correlated loss bursts.
+    private func scheduleCriticalInputRetry(_ packet: Data, current: Connection) {
+        if criticalInputRetries.count < 16 {
+            criticalInputRetries.append(packet)
+        }
+        guard criticalInputRetryTask == nil else { return }
+        criticalInputRetryTask = Task { [weak self, weak current] in
+            try? await Task.sleep(for: .milliseconds(5))
+            guard !Task.isCancelled, let self, let current,
+                  self.connection === current else { return }
+            let retries = self.criticalInputRetries
+            self.criticalInputRetries.removeAll()
+            self.criticalInputRetryTask = nil
+            guard current.udpConnected, let udp = current.udp else { return }
+            for packet in retries {
+                udp.sendInput(packet)
+            }
+        }
     }
 
     /// Control-channel send that does not require input admission (used for
