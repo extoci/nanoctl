@@ -1790,14 +1790,21 @@ mod windows {
         let motion_pause = Arc::new(AtomicBool::new(false));
         let motion_paused = motion_pause.clone();
         let token = session_token(session);
+        let absolute_motion = std::env::var_os("NANOCTL_INPUT_BENCH_ABSOLUTE_MOTION").is_some();
         let motion = tokio::spawn(async move {
             let mut index = 0_u32;
             while !motion_stop.load(AtomicOrdering::Acquire) {
                 let phase = f64::from(index) * 0.06;
+                let x = 0.5 + phase.sin() * 0.2;
+                let y = 0.5 + phase.cos() * 0.2;
                 let dx = (-phase.sin() * 18.0).round() as i16;
                 let dy = (phase.cos() * 18.0).round() as i16;
                 if !motion_paused.load(AtomicOrdering::Acquire) {
-                    let payload = encode_relative_move(dx, dy);
+                    let payload = if absolute_motion {
+                        encode_absolute_move(x, y)
+                    } else {
+                        encode_relative_move(dx, dy)
+                    };
                     let packet = encode_packet(PacketKind::Input, 0, token, &payload);
                     let _ = motion_client.send_to(&packet, host).await;
                     index = index.wrapping_add(1);
