@@ -97,6 +97,8 @@ mod workload {
         }
     }
 
+    // Delivered counts successful local UDP sends. Applied counts backend log
+    // updates for gamepads, or observed Raw Input events for background wheel.
     #[derive(Debug, Serialize)]
     pub(super) struct Phase {
         pub seconds: f64,
@@ -106,6 +108,8 @@ mod workload {
         pub delivered: u64,
         pub failed: u64,
         pub applied: u64,
+        pub attempted_hz: f64,
+        pub delivered_hz: f64,
         pub applied_hz: f64,
         pub complete: bool,
     }
@@ -130,6 +134,8 @@ mod workload {
                 delivered,
                 failed,
                 applied,
+                attempted_hz: attempted as f64 / seconds,
+                delivered_hz: delivered as f64 / seconds,
                 applied_hz,
                 complete: seconds > 0.0
                     && attempted > 0
