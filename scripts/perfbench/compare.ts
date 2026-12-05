@@ -40,6 +40,8 @@ export type StageComparison = {
   deltaP95: number | null;
   deltaMean: number | null;
   meanDifferenceCi95: [number, number] | null;
+  p50DifferenceCi95: [number, number] | null;
+  p95DifferenceCi95: [number, number] | null;
   status: "compared" | "missing-baseline" | "missing-candidate" | "failed-or-unsupported";
 };
 
@@ -118,7 +120,19 @@ export function compareRuns(runs: readonly RunEvidence[]): StageComparison[] {
       const candidateMeans = group.candidate
         .map((stage) => stage.stats?.mean)
         .filter((value): value is number => typeof value === "number");
+      const runStats = (stages: StageEvidence[], field: "mean" | "p50" | "p95") =>
+        stages
+          .map((stage) => stage.stats?.[field])
+          .filter((value): value is number => typeof value === "number");
       const difference = bootstrapMeanDifference(baselineMeans, candidateMeans);
+      const p50Difference = bootstrapMeanDifference(
+        runStats(group.baseline, "p50"),
+        runStats(group.candidate, "p50"),
+      );
+      const p95Difference = bootstrapMeanDifference(
+        runStats(group.baseline, "p95"),
+        runStats(group.candidate, "p95"),
+      );
       return {
         key,
         stage: template.stage,
@@ -133,6 +147,8 @@ export function compareRuns(runs: readonly RunEvidence[]): StageComparison[] {
         deltaP95: delta(candidate.p95, baseline.p95),
         deltaMean: delta(candidate.mean, baseline.mean),
         meanDifferenceCi95: difference?.ci95 ?? null,
+        p50DifferenceCi95: p50Difference?.ci95 ?? null,
+        p95DifferenceCi95: p95Difference?.ci95 ?? null,
         status,
       } satisfies StageComparison;
     })
@@ -213,18 +229,20 @@ export function evaluateClaims(
         evidenceKeys: matches.map((comparison) => comparison.key),
       } satisfies ClaimResult;
     }
-    const unsupportedClass = compared.find(
-      (comparison) => !claim.acceptedEvidenceClasses.includes(comparison.evidenceClass),
+    const accepted = compared.filter((comparison) =>
+      claim.acceptedEvidenceClasses.includes(comparison.evidenceClass),
     );
-    if (unsupportedClass) {
+    if (accepted.length === 0) {
       return {
         id: claim.id,
         status: "unverified",
-        reason: `${unsupportedClass.evidenceClass} evidence is not accepted for this ${claim.hardwareRequired ? "hardware" : "portable"} claim`,
+        reason: `no measured evidence uses an accepted evidence class for this ${claim.hardwareRequired ? "hardware" : "portable"} claim`,
         claim,
         evidenceKeys: compared.map((comparison) => comparison.key),
       } satisfies ClaimResult;
     }
+    compared.length = 0;
+    compared.push(...accepted);
     if (claim.acceptanceRule.kind === "comparative") {
       if (
         compared.some((comparison) => comparison.baseline.runs < 2 || comparison.candidate.runs < 2)
@@ -237,48 +255,75 @@ export function evaluateClaims(
           evidenceKeys: compared.map((comparison) => comparison.key),
         } satisfies ClaimResult;
       }
+      const intervalFor = (comparison: StageComparison) => {
+        switch (claim.acceptanceRule.metric) {
+          case "deltaP50":
+            return comparison.p50DifferenceCi95;
+          case "deltaP95":
+            return comparison.p95DifferenceCi95;
+          default:
+            return comparison.meanDifferenceCi95;
+        }
+      };
       const confidenceTests = compared.map((comparison) => {
-        const ci = comparison.meanDifferenceCi95;
+        const ci = intervalFor(comparison);
         if (!ci) return "unknown" as const;
-        if (ci[1] < 0) return "improved" as const;
-        if (ci[0] > 0) return "regressed" as const;
+        const threshold = claim.acceptanceRule.value;
+        const accepted =
+          (claim.acceptanceRule.op === "lt" && ci[1] < threshold) ||
+          (claim.acceptanceRule.op === "lte" && ci[1] <= threshold) ||
+          (claim.acceptanceRule.op === "gt" && ci[0] > threshold) ||
+          (claim.acceptanceRule.op === "gte" && ci[0] >= threshold);
+        if (accepted) return "accepted" as const;
+        const rejected =
+          ((claim.acceptanceRule.op === "lt" || claim.acceptanceRule.op === "lte") &&
+            ci[0] > threshold) ||
+          ((claim.acceptanceRule.op === "gt" || claim.acceptanceRule.op === "gte") &&
+            ci[1] < threshold);
+        if (rejected) return "rejected" as const;
         return "inconclusive" as const;
       });
+      const values = compared
+        .map((comparison) => claimMetric(claim, comparison))
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+      const representative = values.length ? median(values)! : 0;
       if (confidenceTests.includes("inconclusive") || confidenceTests.includes("unknown")) {
         return {
           id: claim.id,
           status: "unverified",
-          reason: "baseline/candidate mean-difference confidence intervals cross zero",
+          reason: "baseline/candidate confidence intervals cross the acceptance threshold",
           claim,
           evidenceKeys: compared.map((comparison) => comparison.key),
+          measuredValue: representative,
         } satisfies ClaimResult;
       }
-      if (confidenceTests.every((result) => result === "improved")) {
+      if (confidenceTests.every((result) => result === "accepted")) {
         return {
           id: claim.id,
           status: "verified",
-          reason: "all selected mean-difference confidence intervals are below zero",
+          reason: "all selected confidence intervals satisfy the comparative acceptance rule",
           claim,
           evidenceKeys: compared.map((comparison) => comparison.key),
-          measuredValue: 0,
+          measuredValue: representative,
         } satisfies ClaimResult;
       }
-      if (confidenceTests.every((result) => result === "regressed")) {
+      if (confidenceTests.every((result) => result === "rejected")) {
         return {
           id: claim.id,
           status: "failed",
-          reason: "all selected mean-difference confidence intervals are above zero",
+          reason: "all selected confidence intervals reject the comparative acceptance rule",
           claim,
           evidenceKeys: compared.map((comparison) => comparison.key),
-          measuredValue: 0,
+          measuredValue: representative,
         } satisfies ClaimResult;
       }
       return {
         id: claim.id,
         status: "unverified",
-        reason: "selected stages disagree about the direction of the revision difference",
+        reason: "selected stages disagree about the comparative acceptance rule",
         claim,
         evidenceKeys: compared.map((comparison) => comparison.key),
+        measuredValue: representative,
       } satisfies ClaimResult;
     }
     const values = compared
