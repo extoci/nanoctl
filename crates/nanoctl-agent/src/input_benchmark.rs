@@ -1522,6 +1522,12 @@ mod windows {
     }
 
     async fn run_websocket_scenario() -> anyhow::Result<()> {
+        // Production streaming raises the agent process priority while a host
+        // game is running. The loopback benchmark must do the same before
+        // measuring input under host CPU load; otherwise it mostly measures an
+        // unrealistic benchmark-process scheduling artifact.
+        #[cfg(windows)]
+        let _streaming_priority = crate::media::StreamingPriorityGuard::acquire();
         let mut config = crate::config::AgentConfig::default();
         config.tailnet.serve_loopback = true;
         config.features.system_audio = false;
