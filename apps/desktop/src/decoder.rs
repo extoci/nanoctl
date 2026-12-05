@@ -398,14 +398,6 @@ impl Codec {
             })
         }
     }
-    #[allow(dead_code)]
-    pub fn sdp_name(self) -> &'static str {
-        match self {
-            Self::H264 => "h264",
-            Self::Hevc => "hevc",
-            Self::Av1 => "av1",
-        }
-    }
 }
 
 #[derive(Clone)]
