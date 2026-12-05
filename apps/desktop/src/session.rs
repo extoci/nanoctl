@@ -628,7 +628,11 @@ async fn connect_websocket<R: IntoClientRequest + Unpin>(
     Ok(ws)
 }
 
-const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+// Authentication runs before the upgrade and can spend five seconds in a
+// Tailscale identity lookup. Reserve another ten seconds for DNS/TCP/TLS,
+// handler scheduling, and the upgrade. This is a failure policy, not a measured
+// upper bound on successful host authentication.
+const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn connect_signaling_websocket<R: IntoClientRequest + Unpin>(
     request: R,
@@ -637,9 +641,7 @@ async fn connect_signaling_websocket<R: IntoClientRequest + Unpin>(
     port: u16,
     timeout_duration: Duration,
 ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>> {
-    // Bound the combined TCP/TLS/WebSocket setup attempt. Normal links complete in a
-    // few round trips, while an unroutable address otherwise waits for the kernel TCP
-    // timeout (75 seconds on macOS) before the reconnect logic can react.
+    // Drop the whole connection future on timeout or caller cancellation.
     let connect = connect_websocket(request, scheme, host, port);
     let result = tokio::time::timeout(timeout_duration, connect).await;
     let result = result.map_err(|_| anyhow!("Timed out connecting to the host"))?;
@@ -3085,6 +3087,36 @@ mod tests {
                 .contains("Timed out connecting to the host")
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn signaling_connect_allows_slow_successful_host_authentication() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Authentication precedes the upgrade. A five-second Tailscale
+            // identity lookup plus handler work must not exhaust the client budget.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let result = connect_signaling_websocket(
+            format!("ws://{address}/v1/connect"),
+            "ws",
+            "127.0.0.1",
+            address.port(),
+            SIGNALING_CONNECT_TIMEOUT,
+        )
+        .await;
+        let succeeded = result.is_ok();
+        host.abort();
+        let _ = host.await;
+        assert!(
+            succeeded,
+            "a successful authentication must have time to upgrade: {result:?}"
+        );
     }
 
     #[test]
