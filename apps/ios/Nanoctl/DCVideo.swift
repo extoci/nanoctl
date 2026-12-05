@@ -1,4 +1,5 @@
 import CoreVideo
+import Darwin
 import Foundation
 
 /// Native UDP access-unit reassembly, packet repair, and decode ordering.
@@ -95,7 +96,18 @@ final class DCVideoReceiver {
     private var stats = Stats()
     // Link-quality counters drained by `takeLinkStats`.
     private var received = 0
-    private var lost = 0
+    // Only the video queue writes the loss counter. Readers use this atomic
+    // snapshot without waiting for reassembly, FEC, or decoder work.
+    private var recentLoss: Int32 = 0
+    private var lost = 0 {
+        didSet {
+            let before: Int32 = oldValue > 0 ? 1 : 0
+            let after: Int32 = lost > 0 ? 1 : 0
+            if before != after {
+                _ = OSAtomicCompareAndSwap32Barrier(before, after, &recentLoss)
+            }
+        }
+    }
     private var undetectedKeys = 0
 
     static let pendingFrameLimit = 32
@@ -144,10 +156,12 @@ final class DCVideoReceiver {
     private var consecutiveFaults = 0
     private var unsupportedNotified = false
     private let maxConsecutiveFaults = 3
-    private let queue = DispatchQueue(label: "nanoctl.dcvideo", qos: .userInteractive)
+    private let queue: DispatchQueue
 
-    init(codec hint: VTDecoder.Codec? = nil) {
+    init(codec hint: VTDecoder.Codec? = nil,
+         queue: DispatchQueue = DispatchQueue(label: "nanoctl.dcvideo", qos: .userInteractive)) {
         codecHint = hint
+        self.queue = queue
     }
 
     deinit {
@@ -221,7 +235,7 @@ final class DCVideoReceiver {
     /// Whether the current one-second stats window has observed a video
     /// sequence gap. Input retries use this as a loss-only fanout gate.
     func hasRecentLoss() -> Bool {
-        queue.sync { lost > 0 }
+        OSAtomicAdd32Barrier(0, &recentLoss) != 0
     }
 
     func statusSnapshot() -> Status {
