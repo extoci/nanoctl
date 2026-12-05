@@ -7252,10 +7252,7 @@ mod tests {
                         )
                         .is_none()
                 );
-                assert_eq!(
-                    *state.borrow(),
-                    crate::udp_transport::ConnectionState::Connecting
-                );
+                assert!(*state.borrow() == crate::udp_transport::ConnectionState::Connecting);
                 assert_eq!(slot.is_occupied(), retain_frame);
                 if retain_frame {
                     let (queued, dropped) = slot.take_with_id().await.expect("retained frame");
