@@ -230,35 +230,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ]; then
-            echo "MACOS_CERTIFICATE_P12_BASE64 is not configured; producing an ad hoc signed development bundle."
-            exit 0
-          fi
           missing=""
+          [ -n "${MACOS_CERTIFICATE_P12_BASE64:-}" ] || missing="$missing MACOS_CERTIFICATE_P12_BASE64"
           [ -n "${MACOS_CERTIFICATE_PASSWORD:-}" ] || missing="$missing MACOS_CERTIFICATE_PASSWORD"
           [ -n "${APPLE_API_KEY_P8_BASE64:-}" ] || missing="$missing APPLE_API_KEY_P8_BASE64"
           [ -n "${APPLE_API_KEY_ID:-}" ] || missing="$missing APPLE_API_KEY_ID"
           [ -n "${APPLE_API_ISSUER_ID:-}" ] || missing="$missing APPLE_API_ISSUER_ID"
           if [ -n "$missing" ]; then
-            printf 'The signing certificate is configured but required secrets are missing:%s\n' "$missing" >&2
+            printf 'macOS release candidates require signing and notarization credentials. Missing:%s\n' "$missing" >&2
             exit 1
           fi
       - name: Import macOS signing certificate
-        if: matrix.platform == 'macos' && env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        if: matrix.platform == 'macos'
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           certificate="$RUNNER_TEMP/nanoctl-codesign.p12"
-          keychain="$RUNNER_TEMP/nanoctl-signing.keychain"
+          keychain="$RUNNER_TEMP/nanoctl-signing.keychain-db"
+          search_list="$RUNNER_TEMP/nanoctl-keychain-search-list.txt"
+          security list-keychains -d user >"$search_list"
           keychain_password="$(openssl rand -hex 32)"
           printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode >"$certificate"
-          rm -f "$keychain"
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
           security import "$certificate" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          python3 - "$search_list" "$keychain" <<'PY'
+          import pathlib, shlex, subprocess, sys
+          original = shlex.split(pathlib.Path(sys.argv[1]).read_text())
+          subprocess.run(["security", "list-keychains", "-d", "user", "-s", sys.argv[2], *original], check=True)
+          PY
           identity="$MACOS_SIGNING_IDENTITY"
           if [ -z "$identity" ]; then
             identity="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' '/Developer ID Application/ { print $2; exit }')"
@@ -304,18 +307,65 @@ jobs:
             checksum "$desktop_asset"
           fi
       - name: Notarize macOS desktop archive
-        if: matrix.platform == 'macos' && env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        if: matrix.platform == 'macos'
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           key="$RUNNER_TEMP/nanoctl-notary-key.p8"
+          submission="$RUNNER_TEMP/nanoctl-notary-submission.json"
+          notary_log="$RUNNER_TEMP/nanoctl-notary-log.json"
+          desktop_asset="nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}.zip"
           printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode >"$key"
+          submission_exit=0
           xcrun notarytool submit \
-            "nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}.zip" \
+            "$desktop_asset" \
             --key "$key" \
             --key-id "$APPLE_API_KEY_ID" \
             --issuer "$APPLE_API_ISSUER_ID" \
-            --wait
+            --wait --output-format json >"$submission" || submission_exit=$?
+          status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", "Unknown"))' "$submission")"
+          submission_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$submission")"
+          if [ "$status" != Accepted ] || [ "$submission_exit" -ne 0 ]; then
+            printf 'Notarization failed: status=%s, submission=%s, exit=%s\n' "$status" "$submission_id" "$submission_exit" >&2
+            if [ -n "$submission_id" ]; then
+              xcrun notarytool log "$submission_id" "$notary_log" \
+                --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" || true
+              if [ -f "$notary_log" ]; then
+                cat "$notary_log" >&2
+              fi
+            fi
+            exit 1
+          fi
+          xcrun stapler staple target/desktop/Nanoctl.app
+          xcrun stapler validate target/desktop/Nanoctl.app
+          spctl --assess --type execute --verbose=4 target/desktop/Nanoctl.app
+          rm -f "$desktop_asset"
+          ditto -c -k --sequesterRsrc --keepParent target/desktop/Nanoctl.app "$desktop_asset"
+          shasum -a 256 "$desktop_asset" >"$desktop_asset.sha256"
+      - name: Clean up macOS signing credentials
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -uo pipefail
+          cleanup_exit=0
+          keychain="$RUNNER_TEMP/nanoctl-signing.keychain-db"
+          search_list="$RUNNER_TEMP/nanoctl-keychain-search-list.txt"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain" || cleanup_exit=1
+          fi
+          if [ -f "$search_list" ]; then
+            python3 - "$search_list" <<'PY' || cleanup_exit=1
+          import pathlib, shlex, subprocess, sys
+          original = shlex.split(pathlib.Path(sys.argv[1]).read_text())
+          subprocess.run(["security", "list-keychains", "-d", "user", "-s", *original], check=True)
+          PY
+          fi
+          rm -f "$RUNNER_TEMP/nanoctl-codesign.p12" \
+            "$RUNNER_TEMP/nanoctl-notary-key.p8" \
+            "$RUNNER_TEMP/nanoctl-notary-submission.json" \
+            "$RUNNER_TEMP/nanoctl-notary-log.json" "$search_list" || cleanup_exit=1
+          exit "$cleanup_exit"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nanoctl-release-${{ matrix.platform }}-${{ matrix.architecture }}
