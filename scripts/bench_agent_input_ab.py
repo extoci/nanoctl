@@ -14,7 +14,6 @@ import argparse
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -65,19 +64,23 @@ def build_binary(worktree, shared_target, out_path):
             "--features",
             "media",
             "--no-run",
+            "--message-format=json",
         ],
         cwd=worktree,
         env=env,
     )
-    matches = re.findall(r"Executable unittests .*?\(([^()]*nanoctl-[^()]+\.exe)\)", output)
-    if matches:
-        binary = Path(matches[-1])
-    else:
-        deps = shared_target / "release" / "deps"
-        candidates = sorted(deps.glob("nanoctl-*.exe"), key=lambda p: p.stat().st_mtime)
-        if not candidates:
-            raise RuntimeError(f"no agent test executable found in {deps}\n{output}")
-        binary = candidates[-1]
+    executables = []
+    for line in output.splitlines():
+        try:
+            artifact = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        executable = artifact.get("executable")
+        if executable and Path(executable).name.startswith("nanoctl-"):
+            executables.append(Path(executable))
+    if not executables:
+        raise RuntimeError(f"no agent test executable found in cargo artifact output\n{output}")
+    binary = executables[-1]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, out_path)
     return binary
