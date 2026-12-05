@@ -493,7 +493,10 @@ mod tests {
             (
                 "audio",
                 Box::new(|| {
-                    std::hint::black_box(crate::audio::available());
+                    #[cfg(target_os = "windows")]
+                    std::hint::black_box(super::audio_outputs(true));
+                    #[cfg(not(target_os = "windows"))]
+                    std::hint::black_box(super::system_audio_available(true));
                 }) as Box<dyn FnMut()>,
             ),
             (
