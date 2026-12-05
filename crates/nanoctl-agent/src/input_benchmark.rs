@@ -1012,6 +1012,8 @@ mod windows {
         scenarios: &mut std::collections::BTreeMap<String, ScenarioReport>,
         summaries: &mut std::collections::BTreeMap<String, Summary>,
     ) -> anyhow::Result<()> {
+        // The default synthetic-video scenario also needs production priority.
+        let _streaming_priority = video_load.then(crate::media::StreamingPriorityGuard::acquire);
         let mut guard = ScenarioGuard::new()?;
         guard.window = Some(BenchmarkWindow::start()?);
         let window = guard.window.as_ref().unwrap();
