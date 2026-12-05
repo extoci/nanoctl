@@ -197,6 +197,8 @@ async fn connect_loop(
     commands: Receiver<Command>,
     wants: Arc<AtomicBool>,
 ) {
+    #[cfg(target_os = "macos")]
+    crate::decoder::spawn_decoder_prewarm();
     // Owned by this session, so reconnects retain failures and switching hosts resets them.
     let mut failed_codecs = FailedCodecs::default();
     let mut resume = ResumeState::default();
