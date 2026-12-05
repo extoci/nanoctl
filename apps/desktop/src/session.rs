@@ -23,6 +23,16 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
+// Keys, gamepad snapshots/detaches, and control JSON share negotiation and
+// fallback encoding so older hosts keep receiving the existing envelope.
+fn encode_websocket_control(payload: Vec<u8>, binary_capability: Option<bool>) -> Message {
+    if binary_capability == Some(true) {
+        Message::Binary(payload.into())
+    } else {
+        Message::Text(encode_udp_control_json(&payload).into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamStats {
     pub fps: usize,
@@ -536,6 +546,7 @@ async fn connect_once(
     if !host.supports_udp() {
         return Err(anyhow!("This host does not support direct UDP transport"));
     }
+    let binary_ws_input = host.capabilities.binaryWebSocketInput;
 
     let codecs = requested_codecs(
         &host.capabilities.codecs,
@@ -704,6 +715,7 @@ async fn connect_once(
     *gamepad_task = {
         let socket_gp = socket.clone();
         let write_gp = write.clone();
+        let binary_ws_input_gp = binary_ws_input;
         let mut stop_gp = shutdown_rx.clone();
         SessionTask(Some(tokio::spawn(async move {
             let mut gamepads = crate::gamepad::SessionGamepads::new();
@@ -728,8 +740,8 @@ async fn connect_once(
                                 last_snapshot = Some(report.clone());
                                 last_full_sent = now;
                                 last_heartbeat = now;
-                                let msg = encode_udp_control_json(&report);
-                                if write_gp.lock().await.send(Message::Text(msg.into())).await.is_err() {
+                                let message = encode_websocket_control(report, binary_ws_input_gp);
+                                if write_gp.lock().await.send(message).await.is_err() {
                                     break;
                                 }
                             } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
@@ -742,8 +754,8 @@ async fn connect_once(
                             last_snapshot = None;
                             last_full_sent = now;
                             let detach = [2u8, sequence, 0];
-                            let msg = encode_udp_control_json(&detach);
-                            if write_gp.lock().await.send(Message::Text(msg.into())).await.is_err() {
+                            let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
+                            if write_gp.lock().await.send(message).await.is_err() {
                                 break;
                             }
                         }
@@ -886,14 +898,14 @@ async fn connect_once(
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
                             } else {
-                                let msg = encode_udp_control_json(&b);
-                                let _ = write.lock().await.send(Message::Text(msg.into())).await;
+                                let message = encode_websocket_control(b, binary_ws_input);
+                                let _ = write.lock().await.send(message).await;
                             }
                         }
                     }
                     Ok(Command::ControlJson(s)) => {
-                        let msg = encode_udp_control_json(s.as_bytes());
-                        let _ = write.lock().await.send(Message::Text(msg.into())).await;
+                        let message = encode_websocket_control(s.into_bytes(), binary_ws_input);
+                        let _ = write.lock().await.send(message).await;
                     }
                     Ok(Command::ClipboardText(t)) => {
                         let msg = encode_clipboard_json(&t);
@@ -2426,6 +2438,45 @@ fn seq_distance(newer: u32, older: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
+        let key = vec![13, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'];
+        let gamepad_snapshot = vec![2, 1, 1, 0, 0, 0, 128, 128, 128, 128];
+        let gamepad_detach = vec![2, 2, 0];
+        let control_json = br#"{"type":"release"}"#.to_vec();
+        for capability in [Some(true), Some(false), None] {
+            for payload in [&key, &gamepad_snapshot, &gamepad_detach, &control_json] {
+                let message = encode_websocket_control(payload.clone(), capability);
+                match (capability, message) {
+                    (Some(true), Message::Binary(bytes)) => assert_eq!(&bytes[..], payload),
+                    (Some(false) | None, Message::Text(text)) => {
+                        let envelope: serde_json::Value =
+                            serde_json::from_str(text.as_str()).unwrap();
+                        assert_eq!(envelope["type"], "udp-control");
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(envelope["base64"].as_str().unwrap())
+                            .unwrap();
+                        assert_eq!(&decoded, payload);
+                    }
+                    (_, message) => {
+                        panic!("wrong frame for capability {capability:?}: {message:?}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absent_websocket_input_capability_preserves_older_host_fallback() {
+        let capabilities: Capabilities =
+            serde_json::from_value(serde_json::json!({"protocolVersion":3})).unwrap();
+        assert_eq!(capabilities.binaryWebSocketInput, None);
+        assert!(matches!(
+            encode_websocket_control(vec![2, 1, 0], capabilities.binaryWebSocketInput),
+            Message::Text(_)
+        ));
+    }
 
     #[test]
     fn failed_codecs_survive_reconnects_and_cannot_be_requested_again() {
