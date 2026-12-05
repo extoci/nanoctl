@@ -55,7 +55,13 @@ type LatestReport = Option<Bytes>;
 const GAMEPAD_QUEUE_CAPACITY: usize = 32;
 
 #[cfg(all(test, feature = "media"))]
-pub(crate) static FAST_KEY_STATS: [AtomicU64; 5] = [
+pub(crate) static FAST_KEY_STATS: [AtomicU64; 11] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -548,12 +554,30 @@ impl SessionInput {
             });
         }
         #[cfg(test)]
+        let fast_started = std::time::Instant::now();
+        #[cfg(test)]
         FAST_KEY_STATS[4].fetch_add(1, Ordering::Relaxed);
         if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
             tracing::warn!(error = %error, "control message rejected");
             if error.downcast_ref::<enigo::InputError>().is_some() {
                 tracing::warn!("host OS blocked remote input");
             }
+        }
+        #[cfg(test)]
+        {
+            let elapsed = fast_started.elapsed().as_nanos() as u64;
+            FAST_KEY_STATS[5].fetch_add(elapsed, Ordering::Relaxed);
+            FAST_KEY_STATS[6].fetch_max(elapsed, Ordering::Relaxed);
+            let bucket = if elapsed < 10_000 {
+                7
+            } else if elapsed < 50_000 {
+                8
+            } else if elapsed < 200_000 {
+                9
+            } else {
+                10
+            };
+            FAST_KEY_STATS[bucket].fetch_add(1, Ordering::Relaxed);
         }
         true
     }
