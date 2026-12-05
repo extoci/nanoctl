@@ -5854,6 +5854,70 @@ mod tests {
     }
 
     #[test]
+    fn encoder_probe_cache_invalidation_during_native_drop_releases_waiters() {
+        use std::sync::{Arc, mpsc};
+
+        struct NativeSession<'a> {
+            owner: std::thread::ThreadId,
+            cache: &'a EncoderProbeCache,
+            dropping: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for NativeSession<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, std::thread::current().id());
+                // Native failure callbacks must be able to invalidate while the
+                // cache miss and native probe locks are both held.
+                self.cache.invalidate();
+                self.dropping.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let (dropping_tx, dropping_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_cache = cache.clone();
+        let worker = std::thread::spawn(move || {
+            worker_cache.probe(EncoderPreference::Auto, || {
+                let _probe = super::encoder_probe_guard();
+                let _session = NativeSession {
+                    owner: std::thread::current().id(),
+                    cache: &worker_cache,
+                    dropping: dropping_tx,
+                    release: release_rx,
+                };
+                Ok(("software-openh264", "OpenH264"))
+            })
+        });
+        dropping_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let _probe = super::encoder_probe_guard();
+            acquired_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || {
+                    let _probe = super::encoder_probe_guard();
+                    Ok(("hardware", "recovered"))
+                })
+                .unwrap()
+                .0,
+            "hardware"
+        );
+    }
+
+    #[test]
     fn video_wire_messages_use_compact_optional_headers() {
         let delta = video_data_messages(1, false, &[7; 10]);
         assert_eq!(delta.len(), 1);
