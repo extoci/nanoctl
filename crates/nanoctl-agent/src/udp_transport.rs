@@ -40,6 +40,8 @@ struct UdpPacer {
     tokens: f64,
     last_refill: Instant,
     frame_credit: f64,
+    // Unused part of the one-shot startup grant. Every paced byte consumes it.
+    startup_credit: f64,
     congested_until: Option<Instant>,
     clean_until: Option<Instant>,
     last_frame_at: Option<Instant>,
@@ -76,6 +78,7 @@ impl UdpPacer {
             tokens: Self::BURST_BYTES,
             last_refill: now,
             frame_credit: 0.0,
+            startup_credit: 0.0,
             congested_until: None,
             clean_until: None,
             last_frame_at: None,
@@ -84,6 +87,7 @@ impl UdpPacer {
     }
 
     fn start_frame(&mut self, wire_bytes: usize, target_kbps: u32, keyframe: bool, now: Instant) {
+        self.startup_credit = 0.0;
         if self.last_frame_at.is_some_and(|last| {
             now.saturating_duration_since(last) >= Self::CLEAN_FEEDBACK_FRESHNESS
         }) {
@@ -101,26 +105,26 @@ impl UdpPacer {
         // that frame over its budget when the ordinary rate would take longer.
         self.frame_floor = wire_bytes as f64 / budget.as_secs_f64();
         self.frame_credit = (wire_bytes as f64).min(Self::FRAME_BURST_CAP);
-        self.tokens = self.tokens.min(self.burst(now));
+        self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
     fn start_initial_keyframe_frame(&mut self, wire_bytes: usize, target_kbps: u32, now: Instant) {
         self.start_frame(wire_bytes, target_kbps, true, now);
-        self.tokens = self
-            .tokens
-            .max(wire_bytes.min(Self::INITIAL_KEYFRAME_BURST_BYTES) as f64);
+        self.startup_credit = wire_bytes.min(Self::INITIAL_KEYFRAME_BURST_BYTES) as f64;
+        self.tokens = self.tokens.max(self.startup_credit);
     }
 
     fn finish_frame(&mut self, now: Instant) {
         self.refill(now);
         self.frame_floor = 0.0;
-        self.tokens = self.tokens.min(self.burst(now));
+        self.startup_credit = 0.0;
+        self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
     fn set_repair_rate(&mut self, bytes_per_second: f64, now: Instant) {
         self.refill(now);
         self.repair_floor = bytes_per_second;
-        self.tokens = self.tokens.min(self.burst(now));
+        self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
     /// Updates the congestion estimate from the viewer's feedback. Loss or an
@@ -148,7 +152,7 @@ impl UdpPacer {
         } else if received > 0 && self.congested_until.is_none_or(|until| now >= until) {
             self.clean_until = Some(now + Self::CLEAN_FEEDBACK_FRESHNESS);
         }
-        self.tokens = self.tokens.min(self.burst(now));
+        self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
     fn reset_path(&mut self, now: Instant) {
@@ -156,6 +160,7 @@ impl UdpPacer {
         self.rtt_floor_ms = None;
         self.last_frame_at = None;
         self.frame_credit = 0.0;
+        self.startup_credit = 0.0;
         self.refill(now);
     }
 
@@ -199,6 +204,7 @@ impl UdpPacer {
         self.refill(now);
         if self.tokens >= bytes as f64 {
             self.tokens -= bytes as f64;
+            self.startup_credit = (self.startup_credit - bytes as f64).max(0.0);
             return Duration::ZERO;
         }
         Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate()).max(Self::MIN_SLEEP)
@@ -208,25 +214,23 @@ impl UdpPacer {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        let refilled = (self.tokens + elapsed * self.rate()).min(self.burst(now));
-        // Never confiscate explicit over-cap credit while its frame is draining;
-        // frame boundaries restore the ordinary burst ceiling afterward.
-        self.tokens = self.tokens.max(refilled);
+        self.tokens = (self.tokens + elapsed * self.rate()).min(self.credit_ceiling(now));
         self.last_refill = now;
+    }
+
+    fn credit_ceiling(&self, now: Instant) -> f64 {
+        // Congestion and stale proof discard adaptive credit immediately. Only
+        // the unused startup grant may exceed that ceiling. Refill cannot
+        // restore startup bytes already spent by video, FEC or repair traffic.
+        self.burst(now).max(self.startup_credit)
     }
 
     fn burst(&self, now: Instant) -> f64 {
         // Preserve throughput when packet spacing is below timer resolution.
         let base = Self::BURST_BYTES.max(self.rate() * Self::TIMER_CREDIT.as_secs_f64());
-        // On a proven-uncongested link the steady-state encoder is already the
-        // rate limiter: production cannot exceed target bitrate no matter how
-        // emission is shaped, so pacing within a frame only delays its wire
-        // completion (~11ms per 60fps frame at 1.5x headroom) without making
-        // the network any safer. Letting credit accumulate to a frame's size
-        // between frames emits each frame at line rate while the token rate
-        // still caps any sustained overproduction exactly as before. On a
-        // congested or unproven link the frame-sized credit disappears and
-        // spreading is unchanged.
+        // Fresh loss-free media delivery permits frame-sized credit between
+        // frames. The normal refill rate still limits sustained traffic. Loss,
+        // stale feedback and path changes restore the ordinary packet ceiling.
         let bursting = self.clean_until.is_some_and(|until| now < until)
             && self.congested_until.is_none_or(|until| now >= until);
         if bursting {
@@ -2792,12 +2796,12 @@ mod tests {
                 0
             };
             let repair_parts = if (180..240).contains(&frame) { 3 } else { 0 };
-            pacer.start_frame(
-                (video_parts + fec_parts) * datagram,
-                target_kbps,
-                keyframe,
-                now,
-            );
+            let wire_bytes = (video_parts + fec_parts) * datagram;
+            if frame == 0 {
+                pacer.start_initial_keyframe_frame(wire_bytes, target_kbps, now);
+            } else {
+                pacer.start_frame(wire_bytes, target_kbps, keyframe, now);
+            }
             let started = now;
             if repair_parts > 0 {
                 pacer
@@ -2825,7 +2829,7 @@ mod tests {
             // The one shared ledger cannot create sustained extra bandwidth.
             assert!(
                 charged as f64
-                    <= UdpPacer::BURST_BYTES
+                    <= UdpPacer::INITIAL_KEYFRAME_BURST_BYTES as f64
                         + (now - t0).as_secs_f64() * UdpPacer::target_rate(target_kbps)
                         + 1.0
             );
@@ -3222,6 +3226,71 @@ mod tests {
         assert_eq!(rtt.loss_evidence, 0);
 
         session.close().await;
+    }
+
+    #[test]
+    fn startup_remainder_survives_congestion_but_is_shared_and_never_refilled() {
+        let t0 = Instant::now();
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let mut pacer = UdpPacer::new(t0);
+        pacer.start_initial_keyframe_frame(40 * datagram, 250, t0);
+        // Interleave video, parity and repairs during the opening keyframe.
+        pacer.start_repair(3 * datagram, true, t0, t0).unwrap();
+        for _ in 0..8 {
+            assert!(pacer.delay_for(datagram, t0).is_zero());
+        }
+        let remainder = UdpPacer::INITIAL_KEYFRAME_BURST_BYTES as f64 - (8 * datagram) as f64;
+        assert_eq!(pacer.startup_credit, remainder);
+        pacer.note_link_stats(10, 1, 10, t0);
+        assert_eq!(pacer.tokens, remainder);
+        // A refill during congestion preserves only the unspent grant, even
+        // after elapsed time. It does not refill the consumed startup bytes.
+        let now = t0 + Duration::from_millis(1);
+        pacer.refill(now);
+        assert_eq!(pacer.tokens, remainder);
+        let mut immediate = 8;
+        while pacer.delay_for(datagram, now).is_zero() {
+            immediate += 1;
+        }
+        assert_eq!(immediate, UdpPacer::INITIAL_KEYFRAME_BURST_BYTES / datagram);
+        assert!(pacer.startup_credit < datagram as f64);
+        pacer.finish_frame(now);
+        assert_eq!(pacer.startup_credit, 0.0);
+        pacer.start_frame(40 * datagram, 250, true, now);
+        assert!(!pacer.delay_for(datagram, now).is_zero());
+    }
+
+    #[test]
+    fn startup_grant_does_not_protect_adaptive_credit_from_loss_or_expiry() {
+        let t0 = Instant::now();
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        for expire in [false, true] {
+            let mut pacer = UdpPacer::new(t0);
+            // Live deltas can precede the first keyframe eligible for a grant.
+            pacer.start_frame(90_000, 20_000, false, t0);
+            pacer.note_link_stats(60, 0, 10, t0);
+            let now = t0 + Duration::from_millis(30);
+            pacer.start_initial_keyframe_frame(90_000, 20_000, now);
+            assert_eq!(pacer.tokens, UdpPacer::FRAME_BURST_CAP);
+            for _ in 0..4 {
+                assert!(pacer.delay_for(datagram, now).is_zero());
+            }
+            let remainder = pacer.startup_credit;
+            assert!(pacer.tokens > remainder);
+            if expire {
+                pacer.refill(t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS);
+            } else {
+                pacer.note_link_stats(0, 0, 60, now);
+            }
+            assert_eq!(pacer.tokens, remainder);
+            assert_eq!(
+                pacer.startup_credit,
+                UdpPacer::INITIAL_KEYFRAME_BURST_BYTES as f64 - (4 * datagram) as f64
+            );
+            pacer.reset_path(t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS);
+            assert_eq!(pacer.startup_credit, 0.0);
+            assert!(pacer.tokens <= pacer.burst(t0 + UdpPacer::CLEAN_FEEDBACK_FRESHNESS));
+        }
     }
 
     #[test]
