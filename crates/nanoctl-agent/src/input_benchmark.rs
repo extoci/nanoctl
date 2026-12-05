@@ -65,6 +65,170 @@ impl Measurements {
 
 const WS_DEADLINE: Duration = Duration::from_secs(3);
 
+// Keep correlation independent of Win32 so packet and timeout handling can be
+// tested without injecting input. This module is used only by the benchmark.
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+mod raw_input_probe {
+    use std::time::{Duration, Instant};
+
+    pub(super) enum Packet {
+        Other,
+        Mouse {
+            relative: bool,
+            buttons: u16,
+            delta: (i32, i32),
+        },
+    }
+
+    struct Pending {
+        delta: (i16, i16),
+        started: Instant,
+        timeout: Duration,
+        latency: Option<Duration>,
+    }
+
+    pub(super) struct RawInputProbe {
+        next_sample: i16,
+        pending: Option<Pending>,
+        aborted: bool,
+    }
+
+    impl RawInputProbe {
+        pub(super) const fn new() -> Self {
+            Self {
+                next_sample: 0,
+                pending: None,
+                aborted: false,
+            }
+        }
+
+        pub(super) fn begin(&mut self, started: Instant, timeout: Duration) -> Option<(i16, i16)> {
+            if self.aborted || self.pending.is_some() {
+                return None;
+            }
+            // Never reuse a delta, including across idle/video scenarios. These
+            // values cannot match the background aim stream, which is +/-18.
+            // Production SendInput carries these deltas without a custom marker.
+            let delta = (
+                1024_i16.checked_add(self.next_sample)?,
+                (-2048_i16).checked_sub(self.next_sample)?,
+            );
+            self.next_sample = self.next_sample.checked_add(1)?;
+            self.pending = Some(Pending {
+                delta,
+                started,
+                timeout,
+                latency: None,
+            });
+            Some(delta)
+        }
+
+        pub(super) fn observe(&mut self, packet: Packet, received: Instant) {
+            let Packet::Mouse {
+                relative: true,
+                buttons: 0,
+                delta,
+            } = packet
+            else {
+                return;
+            };
+            if let Some(pending) = &mut self.pending
+                && delta == (i32::from(pending.delta.0), i32::from(pending.delta.1))
+                && let Some(latency) = received.checked_duration_since(pending.started)
+                && latency < pending.timeout
+                && pending.latency.is_none()
+            {
+                pending.latency = Some(latency);
+            }
+        }
+
+        pub(super) fn ready(&self) -> bool {
+            self.pending.as_ref().is_some_and(|p| p.latency.is_some())
+        }
+
+        pub(super) fn finish(&mut self) -> Option<Duration> {
+            let latency = self.pending.take().and_then(|p| p.latency);
+            // A timeout ends this run. There is no sleep-based queue barrier and
+            // no next sample that a delayed injection could accidentally satisfy.
+            self.aborted |= latency.is_none();
+            latency
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn mouse(delta: (i16, i16)) -> Packet {
+            Packet::Mouse {
+                relative: true,
+                buttons: 0,
+                delta: (i32::from(delta.0), i32::from(delta.1)),
+            }
+        }
+
+        #[test]
+        fn only_current_relative_motion_completes_a_probe() {
+            let mut probe = RawInputProbe::new();
+            let started = Instant::now();
+            let delta = probe.begin(started, Duration::from_millis(100)).unwrap();
+            let received = started + Duration::from_millis(2);
+            for packet in [
+                Packet::Other,
+                mouse((delta.0 + 1, delta.1)),
+                mouse((delta.0, delta.1 + 1)),
+                mouse((18, -18)),
+                Packet::Mouse {
+                    relative: false,
+                    buttons: 0,
+                    delta: (i32::from(delta.0), i32::from(delta.1)),
+                },
+            ] {
+                probe.observe(packet, received);
+                assert!(!probe.ready());
+            }
+            // Button down/up, vertical wheel and horizontal wheel must not
+            // complete a probe, even if the same packet contains its delta.
+            for buttons in [0x0001, 0x0002, 0x0400, 0x0800] {
+                probe.observe(
+                    Packet::Mouse {
+                        relative: true,
+                        buttons,
+                        delta: (i32::from(delta.0), i32::from(delta.1)),
+                    },
+                    received,
+                );
+                assert!(!probe.ready());
+            }
+            probe.observe(mouse(delta), started - Duration::from_millis(1));
+            assert!(!probe.ready());
+            probe.observe(mouse(delta), received);
+            assert_eq!(probe.finish(), Some(Duration::from_millis(2)));
+
+            let next = probe.begin(received, Duration::from_millis(100)).unwrap();
+            assert_ne!(delta, next);
+            probe.observe(mouse(delta), received);
+            assert!(!probe.ready());
+            probe.observe(mouse(next), received + Duration::from_millis(1));
+            assert_eq!(probe.finish(), Some(Duration::from_millis(1)));
+        }
+
+        #[test]
+        fn timeout_aborts_instead_of_accepting_a_late_sample() {
+            let mut probe = RawInputProbe::new();
+            let started = Instant::now();
+            let timeout = Duration::from_millis(100);
+            let delta = probe.begin(started, timeout).unwrap();
+            probe.observe(mouse(delta), started + timeout);
+            assert!(!probe.ready());
+            assert_eq!(probe.finish(), None);
+            probe.observe(mouse(delta), started + timeout + Duration::from_millis(1));
+            assert!(!probe.ready());
+            assert!(probe.begin(started + timeout, timeout).is_none());
+        }
+    }
+}
+
 #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
 async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
@@ -103,20 +267,26 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(all(target_os = "windows", feature = "media"))]
 mod windows {
     use super::super::*;
+    use super::raw_input_probe::{Packet as RawPacket, RawInputProbe};
     use super::*;
     use ::windows::Win32::Foundation::{
         HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
     };
     use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use ::windows::Win32::System::Threading::WaitForSingleObject;
+    use ::windows::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_RELATIVE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+        RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    };
     use ::windows::Win32::UI::WindowsAndMessaging::{
         ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
         MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage,
         QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_CLOSE,
-        WM_DESTROY, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        WM_DESTROY, WM_INPUT, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
     use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     static WS_CLIENT_TIMING: [[std::sync::atomic::AtomicU64; 5]; 2] =
@@ -131,6 +301,7 @@ mod windows {
     const VK_D: i32 = 0x44;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
+    static RAW_INPUT_PROBE: Mutex<RawInputProbe> = Mutex::new(RawInputProbe::new());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -154,6 +325,7 @@ mod windows {
         key_up_host_queue_ms: Vec<f64>,
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
+        isolated_relative_raw_input_udp_ms: Vec<f64>,
     }
 
     #[derive(Serialize)]
@@ -206,12 +378,49 @@ mod windows {
         point
     }
 
+    fn read_raw_packet(lparam: LPARAM) -> RawPacket {
+        // RAWINPUT provides the required alignment. A fixed buffer is enough
+        // for a mouse packet; larger HID packets fail the read and are ignored.
+        let mut packet = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let copied = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut std::ffi::c_void),
+                RID_INPUT,
+                Some((&mut packet as *mut RAWINPUT).cast()),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if copied == u32::MAX
+            || copied != size_of::<RAWINPUT>() as u32
+            || packet.header.dwSize != copied
+            || packet.header.dwType != RIM_TYPEMOUSE.0
+        {
+            return RawPacket::Other;
+        }
+        // Read the union only after checking its type and complete mouse size.
+        let mouse = unsafe { packet.data.mouse };
+        RawPacket::Mouse {
+            relative: mouse.usFlags == MOUSE_MOVE_RELATIVE,
+            buttons: unsafe { mouse.Anonymous.Anonymous.usButtonFlags },
+            delta: (mouse.lLastX, mouse.lLastY),
+        }
+    }
+
     unsafe extern "system" fn benchmark_window_proc(
         hwnd: HWND,
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_INPUT {
+            let packet = read_raw_packet(lparam);
+            RAW_INPUT_PROBE
+                .lock()
+                .unwrap()
+                .observe(packet, Instant::now());
+        }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
             unsafe { PostQuitMessage(0) };
@@ -324,6 +533,21 @@ mod windows {
                     match created_window {
                         Ok((hwnd, clip, center)) => {
                             let _window = OwnerWindow(hwnd);
+                            let raw_mouse = RAWINPUTDEVICE {
+                                usUsagePage: 0x01,
+                                usUsage: 0x02,
+                                dwFlags: RIDEV_INPUTSINK,
+                                hwndTarget: hwnd,
+                            };
+                            if let Err(error) = unsafe {
+                                RegisterRawInputDevices(
+                                    &[raw_mouse],
+                                    size_of::<RAWINPUTDEVICE>() as u32,
+                                )
+                            } {
+                                let _ = ready.send(Err(error.to_string()));
+                                return;
+                            }
                             if ready.send(Ok((clip, center))).is_ok()
                                 && let Err(error) = pump_window_messages(&stopped)
                             {
@@ -498,6 +722,7 @@ mod windows {
     enum Probe {
         Cursor(Point),
         Key { vk: i32, down: bool },
+        RawMouse,
     }
 
     impl Probe {
@@ -508,6 +733,7 @@ mod windows {
                     (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
                 }
                 Self::Key { vk, down } => key_down(vk) == down,
+                Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
             }
         }
     }
@@ -667,6 +893,37 @@ mod windows {
             );
         }
         latencies
+    }
+
+    async fn measure_relative_raw_input(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        samples: usize,
+    ) -> anyhow::Result<Measurements> {
+        let mut latencies = Measurements::default();
+        for _ in 0..samples {
+            let started = Instant::now();
+            let timeout = Duration::from_millis(100);
+            let (dx, dy) = RAW_INPUT_PROBE
+                .lock()
+                .unwrap()
+                .begin(started, timeout)
+                .ok_or_else(|| anyhow::anyhow!("raw-input probe aborted or exhausted"))?;
+            let payload = encode_relative_move(dx, dy);
+            let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+            client.send_to(&packet, host).await?;
+            let _ = observer.measure(Probe::RawMouse, started, timeout).await;
+            // Use the window's receipt time, not the observer's next poll. Stop
+            // on the first timeout rather than attributing a late packet to a
+            // later sample. No production routing or injection override is used.
+            let latency = RAW_INPUT_PROBE.lock().unwrap().finish().ok_or_else(|| {
+                anyhow::anyhow!("relative raw-input probe timed out; benchmark aborted")
+            })?;
+            latencies.record(Some(latency));
+        }
+        Ok(latencies)
     }
 
     async fn measure_key(
@@ -851,6 +1108,10 @@ mod windows {
             ClipCursor(Some(&window.clip))?;
             SetCursorPos(window.center.x, window.center.y);
         }
+        // These are isolated relative-delivery probes. Aim remains paused;
+        // synthetic video continues when enabled. Unique deltas reject queued
+        // aim and absolute input without treating a sleep as a queue barrier.
+        let relative_raw = measure_relative_raw_input(&observer, &client, host, token, 96).await?;
         motion_pause.store(false, AtomicOrdering::Release);
         let keys = [
             (VK_W, "KeyW", "w"),
@@ -879,6 +1140,7 @@ mod windows {
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
+            ("isolated_relative_raw_input_udp", &relative_raw),
             ("key_down_host_queue", &key_downs),
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
@@ -891,6 +1153,11 @@ mod windows {
             label.to_owned(),
             ScenarioReport {
                 pointer_udp_ms: pointer
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                isolated_relative_raw_input_udp_ms: relative_raw
                     .samples
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
@@ -941,8 +1208,8 @@ mod windows {
         .await
         .unwrap();
         let report = BenchmarkReport {
-            schema_version: 2,
-            workload: "WASD taps, left clicks, absolute mouse motion; continuous 120 Hz circular aim",
+            schema_version: 3,
+            workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,
             scenarios,
