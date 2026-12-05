@@ -3780,7 +3780,16 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
         .context("H.264 encoder is unavailable")
 }
 
+// Some drivers allow only one hardware encoder session. Keep all capability
+// probes in the same lane, including calls from doctor and concurrent hellos.
+// This guard must outlive each probe's native encoder and stay on its thread.
+fn encoder_probe_guard() -> MutexGuard<'static, ()> {
+    static PROBE: Mutex<()> = Mutex::new(());
+    PROBE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
+    let _probe = encoder_probe_guard();
     let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
     Ok((encoder.id(), encoder.name()))
 }
@@ -3890,6 +3899,7 @@ pub fn ensure_codecs_probed(preference: EncoderPreference) {
 /// Opens a short-lived native encoder for each advanced codec and records which ones this
 /// host can produce. H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
+    let _probe = encoder_probe_guard();
     let mut codecs = Vec::new();
     if std::env::var_os("NANOCTL_TEST_AV1_IVF").is_some() {
         codecs.push(VideoCodec::Av1);
