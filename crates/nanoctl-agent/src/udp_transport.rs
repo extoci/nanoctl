@@ -3583,3 +3583,7 @@ mod fec_benchmark;
 #[cfg(test)]
 #[path = "udp_perf_benchmark.rs"]
 mod perf_benchmark;
+
+#[cfg(test)]
+#[path = "input_benchmark.rs"]
+mod input_benchmark;
