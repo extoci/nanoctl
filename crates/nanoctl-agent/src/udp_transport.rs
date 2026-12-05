@@ -2224,6 +2224,11 @@ impl UdpHostSession {
     }
 
     #[cfg(feature = "media")]
+    pub fn seed_viewer_limits(&self, limits: crate::adaptive::ViewerLimits) {
+        self.viewer_limits.send_replace(limits);
+    }
+
+    #[cfg(feature = "media")]
     pub fn display_selection(&self) -> watch::Receiver<String> {
         self.display_selection.subscribe()
     }
@@ -2335,6 +2340,30 @@ impl UdpControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn seeded_viewer_limits_are_visible_before_media_subscribes() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let limits = crate::adaptive::ViewerLimits {
+            max_fps: Some(60),
+            max_bitrate_kbps: Some(10_000),
+            ..Default::default()
+        };
+        session.seed_viewer_limits(limits);
+        assert_eq!(*session.viewer_limits().borrow(), limits);
+        session.close().await;
+    }
 
     #[cfg(feature = "udp")]
     #[tokio::test]

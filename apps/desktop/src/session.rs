@@ -561,7 +561,12 @@ async fn connect_once(
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    let start_msg = encode_udp_start_json(&codecs, host.audio_available());
+    let start_msg = encode_udp_start_json(
+        &codecs,
+        host.audio_available(),
+        settings.max_fps,
+        settings.max_bitrate_kbps,
+    );
     write
         .lock()
         .await

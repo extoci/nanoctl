@@ -66,6 +66,21 @@ fn record_ws_input_timing(
     }
 }
 
+#[cfg(feature = "media")]
+fn udp_start_viewer_limits(message: &Value) -> crate::adaptive::ViewerLimits {
+    crate::adaptive::ViewerLimits {
+        max_fps: message
+            .get("maxFps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok()),
+        max_bitrate_kbps: message
+            .get("maxBitrateKbps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        ..Default::default()
+    }
+}
+
 fn parse_resume_token(query: Option<&str>) -> Option<String> {
     query?
         .split('&')
@@ -1000,6 +1015,8 @@ async fn session(
                     .await
                     {
                         Ok(session) => {
+                            #[cfg(feature = "media")]
+                            session.seed_viewer_limits(udp_start_viewer_limits(&message));
                             let ready = session.ready_payload("udp-ready");
                             if socket.as_mut().is_none_or(|_| false)
                                 || send(socket.as_mut().unwrap(), ready).await.is_err()
@@ -1391,6 +1408,29 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn udp_start_viewer_limits_reads_optional_caps() {
+        let limits = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 60,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(limits.max_fps, Some(60));
+        assert_eq!(limits.max_bitrate_kbps, Some(10_000));
+
+        let absent = udp_start_viewer_limits(&json!({"type": "udp-start"}));
+        assert_eq!(absent, crate::adaptive::ViewerLimits::default());
+
+        let invalid = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 70_000,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(invalid.max_fps, None);
+        assert_eq!(invalid.max_bitrate_kbps, Some(10_000));
+    }
 
     #[test]
     fn display_confirmation_reports_capture_target_and_requires_viewer_opt_in() {
