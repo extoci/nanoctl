@@ -108,14 +108,21 @@ selection, audio enablement, quality limits, and noncritical discrete input use
 uses the plain `{"type":"clipboard","text":"..."}` message in both directions
 to preserve the existing 64 KiB limit without base64 expansion.
 
-A desktop control resume with sequenced input requires
+Kind `21` is a reliable-only recovery marker followed by a little-endian u32
+sequence. The viewer reserves that sequence before new input. The marker consumes
+one sequence. The host skips missing earlier events, discards buffered input
+through the marker, releases held input, and applies later input in sequence
+order. Late pre-resume copies are rejected. New UDP input cannot pass the marker.
+
+Desktop control resume with sequenced input requires
 `capabilities.sequencedInputRecovery`. The viewer retains its next critical
-sequence and sends reliable wire-v3 kind `21` followed by that little-endian u32
-sequence before new input. The marker consumes one sequence. The host releases
-held input, skips older missing events, and rejects late copies below this
-boundary. This is a release boundary, not a replay of lost actions. Hosts that
-advertise sequenced input without recovery receive a fresh session instead.
-Hosts without sequenced input keep the existing control-resume path.
+sequence across resume. A sequenced host without recovery receives a fresh
+session instead. Hosts without sequenced input keep the existing resume path.
+
+iOS requires `capabilities.sequencedInputRecovery` before sending sequenced input.
+Hosts without it receive reliable-only critical input. After any reliable-only
+text message, iOS keeps later critical input on the reliable channel until resume
+or reconnect, so UDP keys cannot pass the text.
 
 Host gamepad feedback is split by state semantics. Rumble and trigger rumble are
 absolute transient motor states and use UDP GamepadFeedback packets. Their payload

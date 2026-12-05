@@ -204,6 +204,8 @@ mod nvenc_encoder;
 mod pixel_format;
 mod platform;
 mod self_update;
+#[cfg(any(feature = "media", test))]
+mod sequenced_input;
 mod server;
 mod service;
 mod service_control;
