@@ -513,8 +513,8 @@ impl SessionInput {
     /// admission/completion counters include messages the worker has popped but
     /// not finished, so a successful direct dispatch cannot overtake reliable
     /// input that is still queued or executing.
-    pub(crate) fn try_fast_reliable_key(&self, bytes: &[u8]) -> bool {
-        if !matches!(bytes.first().copied(), Some(5 | 13)) {
+    pub(crate) fn try_fast_reliable_input(&self, bytes: &[u8]) -> bool {
+        if !is_fast_reliable_input(bytes) {
             return false;
         }
         let InputSender::Reliable(reliable) = &self.reliable else {
@@ -590,6 +590,21 @@ impl SessionInput {
         };
         let _ = admit_input_message(sender, bytes).await;
     }
+}
+
+#[cfg(any(feature = "media", test))]
+fn is_fast_reliable_input(bytes: &[u8]) -> bool {
+    if matches!(bytes.first().copied(), Some(5 | 13)) {
+        return true;
+    }
+    // Pointer-lock game clicks carry no coordinates and only mutate button
+    // state, so they can use the same ordered fast path as keys. These flag
+    // checks mirror parse_binary_control's validation for input wire kind 3.
+    bytes.len() == 6
+        && bytes[0] == 3
+        && bytes[1] & 0x40 != 0
+        && bytes[1] & 0x3c == 0
+        && (bytes[1] & 0x03) <= 2
 }
 
 #[cfg(feature = "media")]
@@ -763,6 +778,33 @@ fn spawn_input_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_reliable_input_includes_only_self_contained_pointer_lock_clicks() {
+        for packet in [
+            &[5, 0][..],
+            &[13, 1][..],
+            // Pointer-lock left/right/middle press and release.
+            &[3, 0x40, 0, 0, 0, 0][..],
+            &[3, 0xc1, 0, 0, 0, 0][..],
+            &[3, 0x42, 0, 0, 0, 0][..],
+        ] {
+            assert!(is_fast_reliable_input(packet), "packet {packet:x?}");
+        }
+        for packet in [
+            // Positioned clicks are not self-contained pointer-lock clicks.
+            &[3, 0x00, 0, 0, 0, 0][..],
+            &[3, 0x80, 0, 0, 0, 0][..],
+            // Reserved flags, invalid buttons, truncation, and other input kinds.
+            &[3, 0x44, 0, 0, 0, 0][..],
+            &[3, 0x43, 0, 0, 0, 0][..],
+            &[3, 0x40, 0, 0, 0][..],
+            &[1, 0, 0, 0, 0][..],
+            &[14, 1, 0, 0, 0][..],
+        ] {
+            assert!(!is_fast_reliable_input(packet), "packet {packet:x?}");
+        }
+    }
 
     #[tokio::test]
     async fn cancelling_backpressured_reliable_admission_preserves_fast_path() {

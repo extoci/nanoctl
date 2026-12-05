@@ -2316,7 +2316,7 @@ impl UdpControls {
             }
         }
         if let Some(input) = &self.input {
-            if reliable && input.try_fast_reliable_key(bytes) {
+            if reliable && input.try_fast_reliable_input(bytes) {
                 return;
             }
             input.send(Bytes::copy_from_slice(bytes), reliable).await;
