@@ -153,6 +153,7 @@ struct HostInfo: Decodable {
         let displays: [DisplayInfo]?
         let displaySelection: Bool?
         let binaryInput: Bool?
+        let sequencedInput: Bool?
         let gamepadExtended: Bool?
     }
 
@@ -187,6 +188,27 @@ struct ServerMessage: Decodable {
     let address: String?
     let base64: String?
     let text: String?
+}
+
+/// Wire-v3 kind 20 sequenced critical input. The ordered control channel
+/// remains authoritative recovery; this wrapper only makes the speculative
+/// UDP copy deduplicatable and reorderable on the host.
+enum SequencedInputWire {
+    static let kind: UInt8 = 20
+
+    static func isCritical(_ payload: Data) -> Bool {
+        guard let inner = payload.first else { return false }
+        return inner == 3 || inner == 5 || inner == 7 || inner == 13
+    }
+
+    static func encode(sequence: UInt32, payload: Data) -> Data {
+        var out = Data(capacity: payload.count + 5)
+        out.append(kind)
+        var leSequence = sequence.littleEndian
+        withUnsafeBytes(of: &leSequence) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
+    }
 }
 
 enum GamepadControllerKind: String, Equatable {
