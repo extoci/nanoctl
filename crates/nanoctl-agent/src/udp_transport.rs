@@ -2886,6 +2886,44 @@ mod tests {
         assert!(initial_immediate < parts);
     }
 
+    #[tokio::test]
+    async fn initial_keyframe_burst_requires_connection_and_is_one_shot() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = Arc::new(RwLock::new(None));
+        let sink = UdpVideoSink::new(socket, peer, 42);
+        let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
+        let bytes = 10 * datagram;
+
+        sink.start_video_frame(bytes, 250, true);
+        {
+            let pacing = sink.pacing.lock().unwrap();
+            assert!(
+                pacing.tokens <= pacing.burst(),
+                "disconnected media must not consume the startup credit"
+            );
+        }
+        sink.finish_video_frame();
+
+        sink.mark_connected();
+        sink.start_video_frame(bytes, 250, true);
+        {
+            let pacing = sink.pacing.lock().unwrap();
+            assert!(
+                pacing.tokens > pacing.burst(),
+                "the first connected keyframe receives startup credit"
+            );
+        }
+        sink.finish_video_frame();
+        sink.start_video_frame(bytes, 250, true);
+        {
+            let pacing = sink.pacing.lock().unwrap();
+            assert!(
+                pacing.tokens <= pacing.burst(),
+                "later keyframes use ordinary pacing"
+            );
+        }
+    }
+
     #[test]
     fn udp_pacer_spreads_a_large_recovery_frame_after_a_rate_cut() {
         let start = Instant::now();
