@@ -161,7 +161,13 @@ pub async fn run(
     out
 }
 
-const SIGNALING_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
+// Cold capability discovery can try AV1, HEVC, then H.264. Each codec can
+// enumerate several hardware MFTs with a two-second startup budget per candidate,
+// in addition to activation/destruction and waiting for the shared probe worker.
+// A five-second network-silence budget is therefore not a capability budget.
+// Native drivers have no total completion bound. One minute is an operational
+// failure deadline, not a guarantee that every valid driver finishes in time.
+const SIGNALING_STAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn signaling_stage<T>(
     stage: &'static str,
@@ -3292,6 +3298,98 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(500));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_codec_fallback_can_finish_before_the_signaling_deadline() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Model the serial AV1, HEVC, H.264 fallback sequence, including
+            // small activation/drop overhead. This checks client tolerance;
+            // it does not claim an upper bound on native driver execution.
+            for _ in ["av1", "hevc", "h264"] {
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+            }
+            let hello = serde_json::json!({
+                "type":"hello", "sessionId":"cold-fallback",
+                "host": { "hostName":"test", "remoteInput":true, "udpTransport":true,
+                    "viewer":{"mayControl":true},
+                    "capabilities":{"protocolVersion":2,"codecs":["h264"]} }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            assert!(request.to_text().unwrap().contains("udp-start"));
+            ws.send(Message::Text(
+                r#"{"type":"end","reason":"cold-fallback-complete"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (sender, _events) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands, commands) = async_channel::bounded(1);
+        let mut gamepad = SessionTask(None);
+        let result = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands,
+            &mut gamepad,
+            &mut FailedCodecs::default(),
+            1,
+            SIGNALING_STAGE_TIMEOUT,
+        )
+        .await;
+        if result.is_err() {
+            server.abort();
+        }
+        let server_result = server.await;
+        assert_eq!(result.unwrap(), "cold-fallback-complete");
+        server_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signaling_timeout_drops_work_and_cancellation_does_not_detach_it() {
+        struct Work(std::sync::Arc<AtomicBool>);
+        impl Drop for Work {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for cancel in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let work = Work(dropped.clone());
+            let future = signaling_stage("probe", Duration::from_millis(10), async move {
+                let _work = work;
+                std::future::pending::<()>().await;
+            });
+            if cancel {
+                let task = tokio::spawn(future);
+                tokio::task::yield_now().await;
+                task.abort();
+                let _ = task.await;
+            } else {
+                assert!(future.await.is_err());
+            }
+            assert!(dropped.load(Ordering::SeqCst));
+        }
     }
 
     #[tokio::test]
