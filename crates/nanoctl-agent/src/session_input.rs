@@ -695,6 +695,9 @@ async fn dispatch_control(
         let _stateless_guard = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
         drop(input);
         return Ok(crate::input::inject_absolute_motion(target.0, target.1).map(|()| None));
     }
