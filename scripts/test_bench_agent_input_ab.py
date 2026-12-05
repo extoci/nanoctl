@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -37,6 +38,18 @@ class InputBenchmarkTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, reason):
                         bench.run_benchmark(Path(temp) / "test.exe", path)
                 self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_nocapture_output_can_contain_the_report_before_ok(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.json"
+            def invoke(*args, **kwargs):
+                path.write_text(json.dumps(self.data()))
+                return ("test input::windows_gaming_input_latency_benchmark ... input-latency-benchmark {}\nok\n"
+                        "test result: ok. 1 passed;")
+            with patch.object(bench, "run", side_effect=invoke):
+                data = bench.run_benchmark(Path(temp) / "test.exe", path)
+            self.assertIn("elapsed_seconds", data)
+            self.assertEqual(list(Path(temp).iterdir()), [path])
 
     def test_coverage_preserves_timeouts_and_blocks_improvement_claims(self):
         data = self.data()

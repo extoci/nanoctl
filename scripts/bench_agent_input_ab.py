@@ -157,7 +157,7 @@ def run_benchmark(binary, output_json, timeout=30):
             "-File", Path(__file__).with_name("windows_input_guard.ps1"),
             "-ConfigPath", config_path,
         ], env=env, timeout=timeout + 20, cancel_path=cancel_path)
-        if not re.search(r"test .*windows_gaming_input_latency_benchmark \.\.\. ok", output) or not re.search(r"test result: ok\. 1 passed;", output):
+        if not re.search(r"test .*windows_gaming_input_latency_benchmark \.\.\.", output) or not re.search(r"test result: ok\. 1 passed;", output):
             raise RuntimeError(f"intended benchmark did not run exactly once\n{output}")
         if not output_json.is_file():
             raise RuntimeError("benchmark produced no fresh result")
