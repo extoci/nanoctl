@@ -2988,6 +2988,42 @@ impl Drop for AppView {
         }
     }
 }
+async fn fetch_host_directory(
+    client: reqwest::Client,
+    recents: Vec<String>,
+) -> Option<HostDirectory> {
+    use futures_util::StreamExt as _;
+
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut seen = std::collections::HashSet::new();
+    for recent in recents {
+        let Ok(ep) = Endpoint::parse(&recent, true) else {
+            continue;
+        };
+        if !seen.insert(ep.key()) {
+            continue;
+        }
+        let client = client.clone();
+        pending.push(async move {
+            let url = format!("{}v1/hosts", ep.base.as_str());
+            client
+                .get(url)
+                .send()
+                .await
+                .ok()?
+                .json::<HostDirectory>()
+                .await
+                .ok()
+        });
+    }
+    while let Some(directory) = pending.next().await {
+        if directory.is_some() {
+            return directory;
+        }
+    }
+    None
+}
+
 fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
     rt().spawn(async move {
         let client = reqwest::Client::builder()
@@ -2995,18 +3031,9 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
             .build()
             .unwrap_or_default();
         let mut all = Vec::new();
-        for recent in recents {
-            let Ok(ep) = Endpoint::parse(&recent, true) else {
-                continue;
-            };
-            let url = format!("{}v1/hosts", ep.base.as_str());
-            if let Ok(response) = client.get(url).send().await {
-                if let Ok(directory) = response.json::<HostDirectory>().await {
-                    all.push(directory.self_host);
-                    all.extend(directory.hosts);
-                    break;
-                }
-            }
+        if let Some(directory) = fetch_host_directory(client.clone(), recents).await {
+            all.push(directory.self_host);
+            all.extend(directory.hosts);
         }
         let all = normalize_discovered_hosts(all);
         let all = futures_util::future::join_all(
@@ -4846,6 +4873,65 @@ mod home_ui_tests {
         assert_eq!(host_os_label(Some("linux")), Some("Linux"));
         assert_eq!(host_os_label(Some("freebsd")), None);
         assert_eq!(host_os_label(None), None);
+    }
+
+    #[tokio::test]
+    async fn host_directory_lookup_races_stalled_and_reachable_recents() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = stalled.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _held = socket;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let reachable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable_addr = reachable.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = reachable.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let body = format!(
+                r#"{{"self":{{"hostName":"fast","online":true,"url":"http://{reachable_addr}"}},"hosts":[]}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let directory = fetch_host_directory(
+            client,
+            vec![
+                format!("http://{stalled_addr}"),
+                format!("http://{reachable_addr}"),
+            ],
+        )
+        .await
+        .expect("reachable recent directory");
+        assert_eq!(directory.self_host.hostName, "fast");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "stalled recent serialized discovery: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
