@@ -19,7 +19,7 @@ use openh264_sys2::{
 };
 
 use bytes::Bytes;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -2751,6 +2751,9 @@ impl EncoderBackend {
     }
 
     fn activate_next(&mut self, mut last_error: Option<anyhow::Error>) -> Result<()> {
+        if last_error.is_some() {
+            invalidate_encoder_probe_cache();
+        }
         // Some drivers support only one active hardware session.
         self.active.take();
         while let Some((hardware, remaining)) = self.remaining_hardware.split_first() {
@@ -2770,6 +2773,7 @@ impl EncoderBackend {
                 }
                 Err(error) => {
                     tracing::debug!(backend = hardware.name, error = %error, "hardware encoder unavailable");
+                    invalidate_encoder_probe_cache();
                     last_error = Some(error.context(hardware.name));
                 }
             }
@@ -3779,6 +3783,88 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
 pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
     let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
     Ok((encoder.id(), encoder.name()))
+}
+
+type EncoderProbe = (&'static str, &'static str);
+
+#[derive(Default)]
+struct EncoderProbeEntries {
+    generation: u64,
+    probes: HashMap<EncoderPreference, EncoderProbe>,
+}
+
+struct EncoderProbeCache {
+    entries: Mutex<EncoderProbeEntries>,
+    probe_lock: Mutex<()>,
+}
+
+impl EncoderProbeCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(EncoderProbeEntries::default()),
+            probe_lock: Mutex::new(()),
+        }
+    }
+
+    fn entries(&self) -> MutexGuard<'_, EncoderProbeEntries> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn probe(
+        &self,
+        preference: EncoderPreference,
+        probe: impl FnOnce() -> Result<EncoderProbe>,
+    ) -> Result<EncoderProbe> {
+        if let Some(probed) = self.entries().probes.get(&preference).copied() {
+            return Ok(probed);
+        }
+        let _probe_guard = self
+            .probe_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = {
+            let entries = self.entries();
+            if let Some(probed) = entries.probes.get(&preference).copied() {
+                return Ok(probed);
+            }
+            entries.generation
+        };
+        let probed = probe()?;
+        let mut entries = self.entries();
+        // Native activation failures invalidate this cache too. A successful
+        // software fallback after such a failure is returned to this caller,
+        // but the next request must retry hardware. Never lock probe_lock in
+        // invalidate: native probing calls it while this probe is in flight.
+        if entries.generation == generation {
+            entries.probes.insert(preference, probed);
+        }
+        Ok(probed)
+    }
+
+    fn invalidate(&self) {
+        let mut entries = self.entries();
+        entries.generation = entries.generation.wrapping_add(1);
+        entries.probes.clear();
+    }
+}
+
+static ENCODER_PROBE_CACHE: OnceLock<EncoderProbeCache> = OnceLock::new();
+
+fn encoder_probe_cache() -> &'static EncoderProbeCache {
+    ENCODER_PROBE_CACHE.get_or_init(EncoderProbeCache::new)
+}
+
+/// Successful H.264 backend validation reused across connection setup. Failures are
+/// deliberately not cached: a driver or device may recover, and the next capability
+/// request validates it again. `invalidate_encoder_probe_cache` drops successes when
+/// any hardware backend open fails. In-flight probes from the old generation cannot
+/// refill the cache, including successful software fallback after hardware failure.
+pub fn cached_encoder_probe(preference: EncoderPreference) -> Result<EncoderProbe> {
+    encoder_probe_cache().probe(preference, || probe_encoder(preference))
+}
+
+pub fn invalidate_encoder_probe_cache() {
+    encoder_probe_cache().invalidate();
 }
 
 /// Waits for lazy codec probing without blocking a Tokio worker or queueing work once ready.
@@ -5623,11 +5709,11 @@ fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> (
 #[cfg(test)]
 mod tests {
     use super::{
-        EncodedFrame, EncodedFrameSlot, EncoderBackend, EncoderSettings, FrameEncoder,
-        HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat, ReferenceRecovery,
-        SoftwareEncoder, TimingSample, TimingSamples, VIDEO_DELIVERY_FAILURE_GRACE,
-        annex_b_nal_types, avcc_to_annex_b, await_video_delivery, bitrate_target,
-        delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
+        EncodedFrame, EncodedFrameSlot, EncoderBackend, EncoderProbeCache, EncoderSettings,
+        FrameEncoder, HARDWARE_BACKENDS, HardwareBackend, LatestFrame, PixelFormat,
+        ReferenceRecovery, SoftwareEncoder, TimingSample, TimingSamples,
+        VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
+        bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
         video_heartbeat_message, viewport_scaled_rate,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
@@ -5635,6 +5721,127 @@ mod tests {
     use crate::config::{EncoderPreference, LatencyMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSource};
     use proptest::prelude::*;
+
+    #[test]
+    fn encoder_probe_cache_reuses_success_and_explicit_invalidation_reprobes() {
+        let cache = EncoderProbeCache::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let probe = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(("hardware-test", "test backend"))
+        };
+        assert_eq!(
+            cache.probe(EncoderPreference::Auto, probe).unwrap(),
+            ("hardware-test", "test backend")
+        );
+        assert_eq!(
+            cache.probe(EncoderPreference::Auto, probe).unwrap(),
+            ("hardware-test", "test backend")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        cache.invalidate();
+        assert_eq!(
+            cache.probe(EncoderPreference::Auto, probe).unwrap(),
+            ("hardware-test", "test backend")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn encoder_probe_cache_invalidation_during_probe_rejects_stale_fill() {
+        use std::sync::{Arc, Barrier};
+        let cache = Arc::new(EncoderProbeCache::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker = {
+            let (cache, entered, release) = (cache.clone(), entered.clone(), release.clone());
+            std::thread::spawn(move || {
+                cache
+                    .probe(EncoderPreference::Auto, || {
+                        entered.wait();
+                        release.wait();
+                        Ok(("old-device", "old device"))
+                    })
+                    .unwrap()
+            })
+        };
+        entered.wait();
+        cache.invalidate();
+        release.wait();
+        assert_eq!(worker.join().unwrap().0, "old-device");
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || Ok(("new-device", "new device")))
+                .unwrap()
+                .0,
+            "new-device"
+        );
+    }
+
+    #[test]
+    fn encoder_probe_cache_retries_hardware_after_degraded_auto_success() {
+        let cache = EncoderProbeCache::new();
+        let degraded = cache
+            .probe(EncoderPreference::Auto, || {
+                // Same callback as a native hardware-open failure during probing.
+                // It must neither deadlock nor cache the eventual software success.
+                cache.invalidate();
+                Ok(("software-openh264", "OpenH264"))
+            })
+            .unwrap();
+        assert_eq!(degraded.0, "software-openh264");
+        assert!(cache.entries().probes.is_empty());
+        let recovered = cache
+            .probe(EncoderPreference::Auto, || Ok(("hardware", "recovered")))
+            .unwrap();
+        assert_eq!(recovered.0, "hardware");
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || panic!(
+                    "clean success must be cached"
+                ))
+                .unwrap(),
+            recovered
+        );
+        // An explicit software selection is clean and remains cacheable.
+        cache
+            .probe(EncoderPreference::Software, || {
+                Ok(("software-openh264", "OpenH264"))
+            })
+            .unwrap();
+        cache
+            .probe(EncoderPreference::Software, || {
+                panic!("software success must be cached")
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn encoder_probe_cache_serializes_concurrent_misses() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let cache = Arc::new(EncoderProbeCache::new());
+        let start = Arc::new(Barrier::new(8));
+        let calls = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (cache, start, calls) = (cache.clone(), start.clone(), calls.clone());
+                scope.spawn(move || {
+                    start.wait();
+                    cache
+                        .probe(EncoderPreference::Auto, || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(("hardware", "test backend"))
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn video_wire_messages_use_compact_optional_headers() {

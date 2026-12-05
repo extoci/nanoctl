@@ -76,7 +76,7 @@ pub fn capabilities(
     let encoder_backends = {
         #[cfg(feature = "media")]
         {
-            match crate::media::probe_encoder(encoder_preference) {
+            match crate::media::cached_encoder_probe(encoder_preference) {
                 Ok((id, _))
                     if id != "software-openh264"
                         && matches!(encoder_preference, EncoderPreference::Auto) =>
@@ -435,6 +435,101 @@ fn platform_input_guidance() -> &'static str {
 #[cfg(feature = "media")]
 fn platform_input_guidance() -> &'static str {
     "grant Accessibility permission, then rerun doctor"
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::EncoderPreference;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "manual capability startup benchmark"]
+    fn benchmark_capabilities_cold_and_warm() {
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            let capabilities = super::capabilities(true, true, true, EncoderPreference::Auto);
+            std::hint::black_box(capabilities);
+            samples.push(started.elapsed().as_micros());
+        }
+        let cold = samples[0];
+        let mut warm = samples[1..].to_vec();
+        warm.sort_unstable();
+        let percentile = |p: f64| warm[((warm.len() - 1) as f64 * p).round() as usize];
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "type": "capability-benchmark",
+                "coldMs": cold as f64 / 1000.0,
+                "warmP50Ms": percentile(0.50) as f64 / 1000.0,
+                "warmP95Ms": percentile(0.95) as f64 / 1000.0,
+                "warmP99Ms": percentile(0.99) as f64 / 1000.0,
+                "iterations": samples.len() - 1,
+            })
+        );
+
+        #[cfg(feature = "media")]
+        for (name, mut probe) in [
+            (
+                "displays",
+                Box::new(|| {
+                    std::hint::black_box(super::display_capabilities());
+                }) as Box<dyn FnMut()>,
+            ),
+            (
+                "input",
+                Box::new(|| {
+                    std::hint::black_box(super::input_available());
+                }) as Box<dyn FnMut()>,
+            ),
+            (
+                "encoder",
+                Box::new(|| {
+                    let _ = std::hint::black_box(crate::media::cached_encoder_probe(
+                        EncoderPreference::Auto,
+                    ));
+                }) as Box<dyn FnMut()>,
+            ),
+            (
+                "audio",
+                Box::new(|| {
+                    #[cfg(target_os = "windows")]
+                    std::hint::black_box(super::audio_outputs(true));
+                    #[cfg(not(target_os = "windows"))]
+                    std::hint::black_box(super::system_audio_available(true));
+                }) as Box<dyn FnMut()>,
+            ),
+            (
+                "clipboard",
+                Box::new(|| {
+                    std::hint::black_box(crate::clipboard::backend());
+                }) as Box<dyn FnMut()>,
+            ),
+            (
+                "gamepad",
+                Box::new(|| {
+                    std::hint::black_box(crate::gamepad::available());
+                }) as Box<dyn FnMut()>,
+            ),
+        ] {
+            let mut timings = Vec::new();
+            for _ in 0..30 {
+                let started = Instant::now();
+                probe();
+                timings.push(started.elapsed().as_micros());
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "type": "capability-probe-benchmark",
+                    "probe": name,
+                    "p50Ms": timings[timings.len() / 2] as f64 / 1000.0,
+                    "maxMs": timings[timings.len() - 1] as f64 / 1000.0,
+                })
+            );
+        }
+    }
 }
 
 #[cfg(test)]
