@@ -261,7 +261,6 @@ def main():
 
     pooled, comparison = compare_runs(runs)
     paired_blocks = paired_block_comparison(runs)
-    paired_blocks = paired_block_comparison(runs)
     report = {
         "schema_version": 1,
         "base_ref": args.base_ref,
