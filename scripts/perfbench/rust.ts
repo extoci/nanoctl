@@ -53,10 +53,15 @@ function aggregateStage(options: {
   };
 }
 
-function failureStage(id: string, suite: string, error: string): StageEvidence {
+function failureStage(
+  id: string,
+  suite: string,
+  error: string,
+  stage: StageEvidence["stage"] = "transport",
+): StageEvidence {
   return {
     id,
-    stage: "transport",
+    stage,
     status: "failed",
     pathType: "component",
     evidenceClass: "production-component",
@@ -264,7 +269,12 @@ export async function runDesktopVideoSuite(options: {
           "desktop-video",
           result.timedOut
             ? "desktop video benchmark timed out"
-            : `desktop video benchmark exited with ${result.code ?? result.signal}`,
+            : rawOutput.includes("fixture encoding failed")
+              ? `desktop video fixture/decoder setup failed: ${rawOutput.match(/fixture encoding failed: ([^\n]+)/)?.[1]?.slice(0, 240) ?? `exit ${result.code ?? result.signal}`}`
+              : `desktop video benchmark exited with ${result.code ?? result.signal}`,
+          rawOutput.includes("fixture encoding failed") || rawOutput.includes("decode")
+            ? "decoding"
+            : "transport",
         ),
       ],
       rawOutput,
