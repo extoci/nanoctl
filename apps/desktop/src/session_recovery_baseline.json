@@ -1,0 +1,50 @@
+{
+  "source": "056620d271dbaf0f793dabc9029f75b072d4811a",
+  "keyframe_packet": "61000102030405060708",
+  "traces": {
+    "cold_output_at_7600": {
+      "sent_ms": [0, 2000, 2400, 2800, 3200, 3600, 4000, 4400],
+      "reconnect_ms": null
+    },
+    "partial_keyframe": {
+      "sent_ms": [0, 1300, 1700, 2100, 2500, 2900, 3300, 3700],
+      "reconnect_ms": 8000
+    },
+    "playback_encoded_without_output": {
+      "sent_ms": [0, 110, 510, 910, 1310, 1710, 2110, 2510, 2910],
+      "reconnect_ms": 8100
+    },
+    "playback_fault": {
+      "sent_ms": [0, 110, 510, 910, 1310, 1710, 2110, 2510, 2910],
+      "reconnect_ms": 8100
+    },
+    "playback_progress_reset": {
+      "sent_ms": [0, 110, 510, 910, 1310, 1710, 3800, 4200, 4600, 5000, 5400, 5800, 6200, 6600],
+      "reconnect_ms": 9800
+    },
+    "playback_stall": {
+      "sent_ms": [0, 2100, 2500, 2900, 3300, 3700, 4100, 4500, 4900],
+      "reconnect_ms": 8100
+    },
+    "playback_suppression": {
+      "sent_ms": [0, 110, 1110, 2110, 3110],
+      "reconnect_ms": 8100
+    },
+    "startup_fault": {
+      "sent_ms": [0, 10, 410, 810, 1210, 1610, 2010, 2410],
+      "reconnect_ms": 8000
+    },
+    "startup_suppression": {
+      "sent_ms": [0, 2000, 3000, 4000, 5000],
+      "reconnect_ms": 8000
+    },
+    "startup_total_loss": {
+      "sent_ms": [0, 400, 800, 1200, 1600, 2000, 2400, 2800],
+      "reconnect_ms": 8000
+    },
+    "submitted_without_output": {
+      "sent_ms": [0, 2000, 2400, 2800, 3200, 3600, 4000, 4400],
+      "reconnect_ms": 8000
+    }
+  }
+}
