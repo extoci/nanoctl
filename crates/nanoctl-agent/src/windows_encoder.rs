@@ -1803,8 +1803,12 @@ mod tests {
 
     #[test]
     fn retained_pool_preserves_transform_until_watchdog_then_bounds_retry() {
+        use crate::windows_encode_state::SurfacePool;
         use crate::windows_gpu::{GpuPoolPressure, GpuRetry};
-        use std::{rc::Rc, time::Duration};
+        use std::{
+            rc::Rc,
+            time::{Duration, Instant},
+        };
         let start = Instant::now();
         let mut pool = SurfacePool::new(1);
         let held = pool
@@ -1813,8 +1817,7 @@ mod tests {
                 || Ok::<_, anyhow::Error>(Rc::new(())),
             )
             .unwrap()
-            .unwrap()
-            .clone();
+            .unwrap();
         let mut pressure = GpuPoolPressure::default();
         let mut retry = GpuRetry::default();
         // Multiple frames may arrive while the MFT retains its last input.
