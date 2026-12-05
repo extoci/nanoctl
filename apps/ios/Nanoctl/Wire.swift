@@ -157,6 +157,7 @@ struct HostInfo: Decodable {
         let sequencedInput: Bool?
         let sequencedInputRecovery: Bool?
         let sequencedTextInput: Bool?
+        let sequencedWheelInput: Bool?
         let gamepadExtended: Bool?
     }
 
@@ -201,7 +202,7 @@ enum SequencedInputWire {
     static let recoveryKind: UInt8 = 21
     static let maxSequencedTextBytes = 128
 
-    static func isCritical(_ payload: Data, allowText: Bool = false) -> Bool {
+    static func isCritical(_ payload: Data, allowText: Bool = false, allowWheel: Bool = false) -> Bool {
         guard let inner = payload.first else { return false }
         if inner == 6 {
             guard allowText else { return false }
@@ -210,6 +211,14 @@ enum SequencedInputWire {
             guard payload.count >= 3 else { return false }
             let length = Int(payload[1]) | (Int(payload[2]) << 8)
             return length <= maxSequencedTextBytes && payload.count == length + 3
+        }
+        if inner == 4 {
+            guard allowWheel, payload.count >= 6 else { return false }
+            let xLength = Int(payload[5] & 0x0f)
+            let yLength = Int(payload[5] >> 4)
+            guard xLength <= 8, yLength <= 8 else { return false }
+            let payloadLength = 6 + xLength + yLength
+            return payload.count == payloadLength + 1 && payload[payloadLength] == 0x40
         }
         return inner == 3 || inner == 5 || inner == 7 || inner == 13
     }
