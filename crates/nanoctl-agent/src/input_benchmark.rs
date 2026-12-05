@@ -2041,12 +2041,18 @@ mod windows {
         // Keep the measured window long enough to observe the concurrent load.
         let mut wheel_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
         wheel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for _ in 0..32 {
             wheel_tick.tick().await;
             wheels.record_capped(
                 measure_wheel(&observer, &client, host, token).await?,
                 Duration::from_millis(100),
             );
+        }
+        if encoder_enabled {
+            encoder_phases.insert("wheels".into(), encoder_progress.end_phase(Instant::now()));
         }
         if video_load {
             wheel_phases.insert(

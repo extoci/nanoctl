@@ -99,10 +99,10 @@ class InputBenchmarkTests(unittest.TestCase):
                  "bytes": 120000, "nonempty_fps": 60.0, "missed_deadlines": 0, "complete": True}
         scenario.update(encoder_enabled=True, encoder_frames=150, encoder_bytes=150000,
                         encoder_workload="software CPU stress, no capture or encoded delivery",
-                        encoder_phases={name: dict(phase) for name in ("keys", "clicks")},
+                        encoder_phases={name: dict(phase) for name in ("keys", "clicks", "wheels")},
                         wheel_phases={name: {"complete": True, "attempted": 60, "delivered": 60,
                                              "applied": 59, "seconds": 2.0, "applied_hz": 29.5}
-                                      for name in ("keys", "clicks")})
+                                      for name in ("keys", "clicks", "wheels")})
         # Use full probe coverage so only workload evidence controls claim eligibility.
         for metric in bench.METRICS:
             samples = scenario[metric]
