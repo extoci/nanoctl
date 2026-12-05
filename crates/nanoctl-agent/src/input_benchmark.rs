@@ -413,6 +413,7 @@ mod wheel_input_probe {
 
     pub(super) struct WheelInputProbe {
         next_sample: i32,
+        background_applied: u64,
         pending: Option<Pending>,
     }
 
@@ -420,6 +421,7 @@ mod wheel_input_probe {
         pub(super) const fn new() -> Self {
             Self {
                 next_sample: 0,
+                background_applied: 0,
                 pending: None,
             }
         }
@@ -446,6 +448,9 @@ mod wheel_input_probe {
             if buttons & 0x0400 == 0 || buttons & 0x0800 != 0 {
                 return;
             }
+            if wheel == (-120, 0) {
+                self.background_applied += 1;
+            }
             if let Some(pending) = &mut self.pending
                 && wheel.0 == pending.units
                 && let Some(latency) = received.checked_duration_since(pending.started)
@@ -456,12 +461,58 @@ mod wheel_input_probe {
             }
         }
 
+        pub(super) fn background_applied(&self) -> u64 {
+            self.background_applied
+        }
+
         pub(super) fn ready(&self) -> bool {
             self.pending.as_ref().is_some_and(|p| p.latency.is_some())
         }
 
         pub(super) fn finish(&mut self) -> Option<Duration> {
             self.pending.take().and_then(|p| p.latency)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::udp_transport::input_benchmark::workload::Phase;
+        #[test]
+        fn isolated_probes_do_not_prove_background_wheel_load() {
+            let mut probe = WheelInputProbe::new();
+            let start = Instant::now();
+            for _ in 0..32 {
+                let units = probe.begin(start, Duration::from_millis(100)).unwrap();
+                probe.observe((units, 0), 0x0400, start + Duration::from_millis(1));
+                assert!(probe.finish().is_some());
+            }
+            assert_eq!(probe.background_applied(), 0);
+            assert!(
+                !Phase::measured(
+                    [0; 3],
+                    [0; 3],
+                    probe.background_applied(),
+                    Duration::from_secs(2),
+                    30.0
+                )
+                .complete
+            );
+            for _ in 0..60 {
+                probe.observe((-120, 0), 0x0400, start);
+            }
+            assert!(
+                Phase::measured(
+                    [0; 3],
+                    [60, 60, 0],
+                    probe.background_applied(),
+                    Duration::from_secs(2),
+                    30.0
+                )
+                .complete
+            );
+            assert!(
+                !Phase::measured([0; 3], [60, 60, 0], 10, Duration::from_secs(2), 30.0).complete
+            );
         }
     }
 }
@@ -566,6 +617,7 @@ mod windows {
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
         wheel_host_queue_ms: Vec<f64>,
+        wheel_phases: std::collections::BTreeMap<String, workload::Phase>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
     }
@@ -1407,10 +1459,12 @@ mod windows {
         });
 
         // Precision/continuous scrolling is part of the harder controller-and-mouse
-        // workload. Use one full notch at 10 Hz; probe packets use smaller unique
-        // smooth-scroll units so the streams cannot satisfy each other.
+        // workload. One full notch at jittered 30 Hz has raw delta -120.
+        // Isolated probes use unique deltas of -240 or less.
         let wheel_pause = Arc::new(AtomicBool::new(false));
+        let wheel_sends = Arc::new(workload::Sends::default());
         let wheel = video_load.then(|| {
+            let sends = wheel_sends.clone();
             let wheel_client = client.clone();
             let wheel_stop = stop.clone();
             let payload = encode_wheel_relative(0.0, 100.0);
@@ -1424,7 +1478,7 @@ mod windows {
                 let mut jitter = 0x9e3779b9_u32;
                 while !wheel_stop.load(AtomicOrdering::Acquire) {
                     if !wheel_paused.load(AtomicOrdering::Acquire) {
-                        let _ = wheel_client.send_to(&packet, host).await;
+                        sends.record(wheel_client.send_to(&packet, host).await.is_ok());
                     }
                     jitter = jitter.wrapping_mul(1664525).wrapping_add(1013904223);
                     let period_micros = 25_000 + u64::from(jitter >> 24) * 60;
@@ -1518,18 +1572,33 @@ mod windows {
         ];
         let mut key_downs = Measurements::default();
         let mut key_ups = Measurements::default();
+        let mut wheel_phases = std::collections::BTreeMap::new();
         let mut gamepad_phases = std::collections::BTreeMap::new();
         let gamepad_start = gamepad_reports
             .as_ref()
             .map(std::fs::read_to_string)
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
         for index in 0..48 {
             let (vk, code, key) = keys[index % keys.len()];
             let (down, up) = measure_key(&observer, session, code, key, vk).await?;
             key_downs.record(Some(down));
             key_ups.record(Some(up));
+        }
+        if video_load {
+            wheel_phases.insert(
+                "keys".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
         }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
@@ -1548,6 +1617,8 @@ mod windows {
             .map(std::fs::read_to_string)
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
@@ -1556,23 +1627,16 @@ mod windows {
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
-        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
-            gamepad_phases.insert(
-                "clicks".into(),
-                workload::Phase::measured(
-                    sends_start,
-                    gamepad_sends.snapshot(),
-                    workload::gamepad_since(path, start)?,
-                    phase_started.elapsed(),
-                    120.0,
-                ),
-            );
+        if video_load {
+            wheel_phases.insert("clicks".into(), workload::Phase::measured(wheel_sends_start, wheel_sends.snapshot(), WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start, phase_started.elapsed(), 30.0));
         }
-        let gamepad_start = gamepad_reports
-            .as_ref()
-            .map(std::fs::read_to_string)
-            .transpose()?;
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert("clicks".into(), workload::Phase::measured(sends_start, gamepad_sends.snapshot(), workload::gamepad_since(path, start)?, phase_started.elapsed(), 120.0));
+        }
+        let gamepad_start = gamepad_reports.as_ref().map(std::fs::read_to_string).transpose()?;
         let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
         let mut wheels = Measurements::default();
         // Keep the measured window long enough to observe the concurrent load.
@@ -1585,21 +1649,20 @@ mod windows {
                 Duration::from_millis(100),
             );
         }
-
-        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
-            gamepad_phases.insert(
-                "wheels".into(),
-                workload::Phase::measured(
-                    sends_start,
-                    gamepad_sends.snapshot(),
-                    workload::gamepad_since(path, start)?,
-                    phase_started.elapsed(),
-                    120.0,
-                ),
-            );
+        if video_load {
+            wheel_phases.insert("wheels".into(), workload::Phase::measured(wheel_sends_start, wheel_sends.snapshot(), WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start, phase_started.elapsed(), 30.0));
         }
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert("wheels".into(), workload::Phase::measured(sends_start, gamepad_sends.snapshot(), workload::gamepad_since(path, start)?, phase_started.elapsed(), 120.0));
+
+        }
+
         stop.store(true, AtomicOrdering::Release);
         guard.stop().await?;
+        anyhow::ensure!(
+            wheel_phases.values().all(|phase| phase.complete),
+            "wheel load incomplete during measured phases: {wheel_phases:?}"
+        );
         let gamepad_report_count = gamepad_phases.values().map(|phase| phase.applied).sum();
         anyhow::ensure!(
             gamepad_phases.values().all(|phase| phase.complete),
@@ -1658,6 +1721,7 @@ mod windows {
                     .collect(),
                 gamepad_reports: gamepad_report_count,
                 gamepad_phases,
+                wheel_phases,
             },
         );
         Ok(())

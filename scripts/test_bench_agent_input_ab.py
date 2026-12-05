@@ -11,7 +11,7 @@ import bench_agent_input_ab as bench
 
 class InputBenchmarkTests(unittest.TestCase):
     def data(self):
-        return {
+        data = {
             "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
             "summaries": {
                 f"{bench.SCENARIO}.{metric.removesuffix('_ms')}": {
@@ -19,6 +19,12 @@ class InputBenchmarkTests(unittest.TestCase):
                 } for metric in bench.METRICS
             },
         }
+        # Wheel timeouts remain capped samples, with all 32 probe attempts kept.
+        data["scenarios"][bench.SCENARIO]["wheel_host_queue_ms"] = [1.0] * 31 + [100.0]
+        data["summaries"][f"{bench.SCENARIO}.wheel_host_queue"] = {
+            "attempted": 32, "succeeded": 31, "timed_out": 1,
+        }
+        return data
 
     def test_existing_results_are_refused_before_execution(self):
         with tempfile.TemporaryDirectory() as temp:
