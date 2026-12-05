@@ -192,6 +192,13 @@ jobs:
             binary: nanoctl.exe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+      APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -218,6 +225,50 @@ jobs:
         run: cargo build --release --locked --features media --manifest-path crates/nanoctl-agent/Cargo.toml
       - name: Build desktop (release)
         run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+      - name: Check macOS signing configuration
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ]; then
+            echo "MACOS_CERTIFICATE_P12_BASE64 is not configured; producing an ad hoc signed development bundle."
+            exit 0
+          fi
+          missing=""
+          [ -n "${MACOS_CERTIFICATE_PASSWORD:-}" ] || missing="$missing MACOS_CERTIFICATE_PASSWORD"
+          [ -n "${APPLE_API_KEY_P8_BASE64:-}" ] || missing="$missing APPLE_API_KEY_P8_BASE64"
+          [ -n "${APPLE_API_KEY_ID:-}" ] || missing="$missing APPLE_API_KEY_ID"
+          [ -n "${APPLE_API_ISSUER_ID:-}" ] || missing="$missing APPLE_API_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            printf 'The signing certificate is configured but required secrets are missing:%s\n' "$missing" >&2
+            exit 1
+          fi
+      - name: Import macOS signing certificate
+        if: matrix.platform == 'macos' && env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          certificate="$RUNNER_TEMP/nanoctl-codesign.p12"
+          keychain="$RUNNER_TEMP/nanoctl-signing.keychain"
+          keychain_password="$(openssl rand -hex 32)"
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode >"$certificate"
+          rm -f "$keychain"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity="$MACOS_SIGNING_IDENTITY"
+          if [ -z "$identity" ]; then
+            identity="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' '/Developer ID Application/ { print $2; exit }')"
+          fi
+          if [ -z "$identity" ]; then
+            echo "The certificate did not contain a Developer ID Application code-signing identity." >&2
+            exit 1
+          fi
+          printf 'Using macOS signing identity: %s\n' "$identity"
+          printf 'NANOCTL_MACOS_SIGN_IDENTITY=%s\n' "$identity" >>"$GITHUB_ENV"
       - name: Stage release assets
         shell: bash
         run: |
@@ -252,6 +303,19 @@ jobs:
             test -s "$desktop_asset"
             checksum "$desktop_asset"
           fi
+      - name: Notarize macOS desktop archive
+        if: matrix.platform == 'macos' && env.MACOS_CERTIFICATE_P12_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/nanoctl-notary-key.p8"
+          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode >"$key"
+          xcrun notarytool submit \
+            "nanoctl-desktop-${{ matrix.platform }}-${{ matrix.architecture }}.zip" \
+            --key "$key" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" \
+            --wait
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nanoctl-release-${{ matrix.platform }}-${{ matrix.architecture }}

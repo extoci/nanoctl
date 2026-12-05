@@ -155,6 +155,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-desktop'
           unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/MacOS/nanoctl-agent'
+          unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -qF 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
           unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -qF "<string>${version}</string>"
 
   publish:

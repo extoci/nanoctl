@@ -51,4 +51,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 chmod +x "$APP/Contents/MacOS/nanoctl-desktop" "$APP/Contents/MacOS/nanoctl-agent"
+sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}
+sign_code() {
+  if [ "$sign_identity" = - ]; then
+    codesign --force --sign - "$1"
+  else
+    codesign --force --options runtime --timestamp --sign "$sign_identity" "$1"
+  fi
+}
+sign_code "$APP/Contents/MacOS/nanoctl-agent"
+sign_code "$APP"
+codesign --verify --deep --strict "$APP"
 printf '%s\n' "$APP"

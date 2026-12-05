@@ -634,3 +634,34 @@ describe("one-command Windows installer", () => {
     expect(uninstaller).toContain("Program Files installation requires an administrator");
   });
 });
+
+describe("macOS desktop packaging", () => {
+  test("seals and verifies the app bundle instead of shipping linker-signed executables", async () => {
+    const script = await Bun.file(join(repository, "packaging/macos/build-desktop-app.sh")).text();
+    expect(script).toContain("sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}");
+    expect(script).toContain('codesign --force --sign - "$1"');
+    expect(script).toContain(
+      'codesign --force --options runtime --timestamp --sign "$sign_identity" "$1"',
+    );
+    expect(script).toContain('sign_code "$APP/Contents/MacOS/nanoctl-agent"');
+    expect(script).toContain('sign_code "$APP"');
+    expect(script).toContain('codesign --verify --deep --strict "$APP"');
+    expect(script.indexOf("<key>CFBundlePackageType</key>")).toBeLessThan(
+      script.indexOf('sign_code "$APP"'),
+    );
+  });
+
+  test("release validation rejects macOS desktop archives without sealed resources", async () => {
+    const workflow = await Bun.file(join(repository, ".github/workflows/release.yml")).text();
+    expect(workflow).toContain("Nanoctl.app/Contents/_CodeSignature/CodeResources");
+  });
+
+  test("release candidates use Developer ID signing and notarization when credentials exist", async () => {
+    const workflow = await Bun.file(join(repository, ".github/workflows/ci.yml")).text();
+    expect(workflow).toContain("MACOS_CERTIFICATE_P12_BASE64");
+    expect(workflow).toContain("security set-key-partition-list");
+    expect(workflow).toContain("NANOCTL_MACOS_SIGN_IDENTITY");
+    expect(workflow).toContain("xcrun notarytool submit");
+    expect(workflow).toContain("--wait");
+  });
+});
