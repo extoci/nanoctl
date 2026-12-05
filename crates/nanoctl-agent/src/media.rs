@@ -712,11 +712,11 @@ impl Drop for WlanStreamingGuard {
 }
 
 #[cfg(windows)]
-struct StreamingPriorityGuard;
+pub(crate) struct StreamingPriorityGuard;
 
 #[cfg(windows)]
 impl StreamingPriorityGuard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         use windows::Win32::System::Threading::{
             GetCurrentProcess, GetPriorityClass, HIGH_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
             SetPriorityClass,
