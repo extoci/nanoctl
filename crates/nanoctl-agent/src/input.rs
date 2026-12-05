@@ -417,8 +417,17 @@ enum InjectedKey {
     ScanCode(u16),
 }
 
+#[cfg(not(test))]
+type InputInjector = Enigo;
+
+#[cfg(test)]
+#[path = "input_test_injection.rs"]
+pub(crate) mod test_injection;
+#[cfg(test)]
+use test_injection::InputInjector;
+
 pub struct InputController {
-    enigo: Enigo,
+    enigo: InputInjector,
     origin_x: i32,
     origin_y: i32,
     width: u32,
@@ -432,7 +441,7 @@ pub struct InputController {
     gamepads_revoked: bool,
     // Always lock the controller before this mutex. Revocation uses that order
     // to wait for stateless motion already inside SendInput.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     stateless_input_injection: std::sync::Arc<std::sync::Mutex<()>>,
     #[cfg(not(target_os = "windows"))]
     scroll_remainder_x: f64,
@@ -833,7 +842,12 @@ impl InputController {
             .or_else(|| monitors.first())
             .context("no display available for input")?;
         Ok(Self {
+            #[cfg(not(test))]
             enigo: Enigo::new(&Settings::default()).context("input injection is unavailable")?,
+            #[cfg(test)]
+            enigo: InputInjector::Native(Box::new(
+                Enigo::new(&Settings::default()).context("input injection is unavailable")?,
+            )),
             origin_x: monitor.x()?,
             origin_y: monitor.y()?,
             width: monitor.width()?,
@@ -845,7 +859,7 @@ impl InputController {
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
             gamepads_revoked: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", test))]
             stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
@@ -887,15 +901,16 @@ impl InputController {
             pending = following;
         }
         Ok(None)
+    }
 
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
     pub(crate) fn stateless_input_injection(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
         self.stateless_input_injection.clone()
     }
 
     /// Record liveness for input whose injection carries no controller state.
     /// The caller still performs the actual OS input after dropping the lock.
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
     pub(crate) fn note_stateless_physical_input(&mut self) {
         if !self.gamepads_revoked {
             self.gamepads.heartbeat();
@@ -1070,6 +1085,14 @@ impl InputController {
         delta_y: Option<f64>,
         at_current: bool,
     ) -> Result<()> {
+        // A positioned operation and its edge must be atomic with respect to
+        // admitted stateless motion. The caller already holds the controller.
+        #[cfg(any(target_os = "windows", test))]
+        let stateless_input = self.stateless_input_injection.clone();
+        #[cfg(any(target_os = "windows", test))]
+        let _stateless_input = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let x = display_pixel(position.0, self.width, self.origin_x);
         let y = display_pixel(position.1, self.height, self.origin_y);
         match action {
@@ -1110,6 +1133,11 @@ impl InputController {
     }
 
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::MoveTo(x, y));
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
         {
             win_send::move_abs(x, y)
@@ -1124,6 +1152,11 @@ impl InputController {
         let dx = dx.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
         let dy = dy.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
         if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::MoveBy(dx, dy));
             return Ok(());
         }
         #[cfg(target_os = "windows")]
@@ -1144,6 +1177,11 @@ impl InputController {
     /// units so precision-trackpad deltas accumulate like real hardware
     /// input; elsewhere whole notches are emitted once enough pixels accrue.
     fn wheel(&mut self, pixels: f64, axis: Axis) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::Wheel(pixels, axis));
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
         {
             let units = wheel_units(pixels);
@@ -1207,6 +1245,12 @@ impl InputController {
     }
 
     pub fn release_all(&mut self) {
+        #[cfg(any(target_os = "windows", test))]
+        let stateless_input = self.stateless_input_injection.clone();
+        #[cfg(any(target_os = "windows", test))]
+        let _stateless_input = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.repeat_keys.clear();
         for key in self.held_keys.drain() {
             let _ = inject_key(&mut self.enigo, key, Direction::Release);
@@ -1217,12 +1261,6 @@ impl InputController {
     }
 
     pub fn revoke_input(&mut self) {
-        #[cfg(target_os = "windows")]
-        let stateless_input = self.stateless_input_injection.clone();
-        #[cfg(target_os = "windows")]
-        let _stateless_input = stateless_input
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         self.release_all();
         self.revoke_gamepads();
     }
@@ -1348,7 +1386,12 @@ fn scan_key(_scan: u16, _direction: Direction) -> Result<()> {
     unreachable!("scan-code keys are only selected on Windows")
 }
 
-fn inject_key(enigo: &mut Enigo, key: InjectedKey, direction: Direction) -> Result<()> {
+fn inject_key(enigo: &mut InputInjector, key: InjectedKey, direction: Direction) -> Result<()> {
+    #[cfg(test)]
+    if let Some(mock) = enigo.mock() {
+        mock(test_injection::Event::Key(direction));
+        return Ok(());
+    }
     match key {
         InjectedKey::Mapped(key) => enigo.key(key, direction)?,
         InjectedKey::ScanCode(scan) => scan_key(scan, direction)?,
