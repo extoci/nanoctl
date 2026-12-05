@@ -391,9 +391,47 @@ impl VideoRecovery {
         }
     }
 
-    fn cancel_request(&mut self) {
-        self.requests = self.requests.saturating_sub(1);
-        self.last_request = None;
+    fn configure_requests(&self, video: &mut VideoReassembler) {
+        video.recovery_limit = 4;
+        video.request_interval = Duration::from_secs(1);
+    }
+
+    fn observe_requests(&mut self, video: &VideoReassembler) {
+        // The reassembler's gate is the only counter. All paths, including
+        // begin(), packet loss, and decoder faults, use this same budget.
+        self.requests = video.recovery_requests;
+        self.last_request = video.last_kf;
+    }
+
+    fn begin(&mut self, video: &mut VideoReassembler, now: Instant) -> VideoActions {
+        self.configure_requests(video);
+        let actions = video.begin(now);
+        self.observe_requests(video);
+        actions
+    }
+
+    fn maintain(
+        &mut self,
+        video: &mut VideoReassembler,
+        output: &mut DecoderOutput,
+        now: Instant,
+    ) -> (RecoveryAction, VideoActions) {
+        let last_frame = self.last_frame;
+        self.observe(output);
+        if self.last_frame > last_frame {
+            video.recovery_requests = 0;
+        }
+        self.configure_requests(video);
+        self.observe_requests(video);
+        let decision = self.poll(now);
+        let mut actions = match decision {
+            RecoveryAction::Reconnect => return (decision, VideoActions::new()),
+            RecoveryAction::Keyframe => video.on_decoder_fault(now),
+            RecoveryAction::Continue => VideoActions::new(),
+        };
+        actions.extend(video.poll(now));
+        self.observe_requests(video);
+        (decision, actions)
     }
 
     fn poll(&mut self, now: Instant) -> RecoveryAction {
@@ -411,8 +449,6 @@ impl VideoRecovery {
                 .last_request
                 .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
         {
-            self.requests += 1;
-            self.last_request = Some(now);
             return RecoveryAction::Keyframe;
         }
         RecoveryAction::Continue
@@ -838,7 +874,7 @@ async fn connect_once(
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
     // Request an initial keyframe immediately after handshake.
-    for action in video.begin(Instant::now()) {
+    for action in recovery.begin(&mut video, Instant::now()) {
         apply_video_action(
             action,
             &mut decoder,
@@ -1007,33 +1043,16 @@ async fn connect_once(
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
                 }
-                let last_frame = recovery.last_frame;
-                recovery.observe(&mut decoder_output.lock().unwrap());
-                if recovery.last_frame > last_frame {
-                    video.recovery_requests = 0;
+                let (decision, actions) = recovery.maintain(&mut video, &mut decoder_output.lock().unwrap(), now);
+                if decision == RecoveryAction::Reconnect {
+                    let output = decoder_output.lock().unwrap();
+                    break Err(recovery.reconnect_error(codec, failed_codecs, output.last_error.as_deref()));
                 }
-                match recovery.poll(now) {
-                    RecoveryAction::Reconnect => {
-                        let output = decoder_output.lock().unwrap();
-                        break Err(recovery.reconnect_error(codec, failed_codecs, output.last_error.as_deref()));
-                    }
-                    RecoveryAction::Keyframe => {
-                        let actions = video.on_decoder_fault(now);
-                        if !actions.iter().any(|action| matches!(action, VideoAction::RequestKeyframe)) {
-                            recovery.cancel_request();
-                        }
-                        for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
-                        }
-                    }
-                    RecoveryAction::Continue => {}
+                for action in actions {
+                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                 }
                 if let Some(player) = &mut audio_player {
                     player.poll(now);
-                }
-                let actions = video.poll(now);
-                for action in actions {
-                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                 }
             }
             _ = stats_tick.tick() => {
@@ -1456,6 +1475,8 @@ pub struct VideoReassembler {
     waiting_key: bool,
     last_kf: Option<Instant>,
     recovery_requests: u8,
+    recovery_limit: u8,
+    request_interval: Duration,
     received: u32,
     lost: u32,
     pub gaps: usize,
@@ -1496,6 +1517,8 @@ impl VideoReassembler {
             waiting_key: true,
             last_kf: None,
             recovery_requests: 0,
+            recovery_limit: 8,
+            request_interval: Self::KEYFRAME_COOLDOWN,
             received: 0,
             lost: 0,
             gaps: 0,
@@ -1671,11 +1694,11 @@ impl VideoReassembler {
         }
         if self
             .last_kf
-            .is_some_and(|last| now.saturating_duration_since(last) < Self::KEYFRAME_COOLDOWN)
+            .is_some_and(|last| now.saturating_duration_since(last) < self.request_interval)
         {
             return;
         }
-        if self.recovery_requests >= 8 {
+        if self.recovery_requests >= self.recovery_limit {
             return;
         }
         self.recovery_requests += 1;
@@ -1936,7 +1959,6 @@ impl VideoReassembler {
                 return;
             }
             self.waiting_key = false;
-            self.last_kf = None;
         }
         self.fed += 1;
         self.last_delivered_seq = Some(seq);
@@ -2511,6 +2533,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maintenance_counts_emitted_requests_across_all_recovery_paths() {
+        // Drive the production maintenance method at its real 10 ms cadence.
+        // An initial request is part of the four-request budget.
+        for (scenario, expected, deadline) in [
+            ("total_loss", [0, 1000, 2000, 3000], 5500),
+            ("decoder_fault", [0, 1000, 2000, 3000], 5500),
+            ("no_decoder_output", [0, 2000, 3000, 4000], 6500),
+            ("partial_keyframe", [0, 1300, 2300, 3300], 5800),
+        ] {
+            let t0 = Instant::now();
+            let mut recovery = VideoRecovery::new(t0);
+            let mut video = VideoReassembler::new(true);
+            let mut output = DecoderOutput::default();
+            let mut rtt = RttTracker::new(t0);
+            let mut emitted = Vec::new();
+            let mut count = |actions: VideoActions, ms| {
+                for action in actions {
+                    if matches!(action, VideoAction::RequestKeyframe) {
+                        emitted.push(ms);
+                    }
+                }
+            };
+            count(recovery.begin(&mut video, t0), 0);
+            let mut reconnected_at = None;
+            for ms in (10..=8000).step_by(10) {
+                let now = t0 + Duration::from_millis(ms);
+                if ms % 250 == 0 {
+                    assert!(rtt.record_pong(ms - 20, now).is_some());
+                }
+                if scenario == "decoder_fault" {
+                    output.fault = true;
+                    // Submission failures also call this path between ticks.
+                    count(video.on_decoder_fault(now), ms);
+                }
+                if ms == 10 && scenario == "no_decoder_output" {
+                    count(video.receive(&video_packet(1, true, b"encoded"), now), ms);
+                }
+                if ms == 100 && scenario == "partial_keyframe" {
+                    count(
+                        video.receive(&video_fragment(1, true, 0, 2, b"partial"), now),
+                        ms,
+                    );
+                }
+                let (decision, actions) = recovery.maintain(&mut video, &mut output, now);
+                count(actions, ms);
+                if decision == RecoveryAction::Reconnect {
+                    reconnected_at = Some(ms);
+                    break;
+                }
+            }
+            assert_eq!(emitted, expected, "{scenario}");
+            assert_eq!(video.kf_requests, 4, "{scenario}");
+            assert_eq!(recovery.requests, 4, "{scenario}");
+            assert_eq!(reconnected_at, Some(deadline), "{scenario}");
+        }
+    }
+
+    #[test]
+    fn repeated_submission_faults_keep_one_log_and_the_error() {
+        let t0 = Instant::now();
+        let output = std::sync::Mutex::new(DecoderOutput::default());
+        let (sender, receiver) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender,
+        };
+        let message = "VideoToolbox rejected a frame (-12909)";
+        for _ in 0..2 {
+            record_decoder_fault(&output, &events, message.into());
+        }
+        let mut recovery = VideoRecovery::new(t0);
+        let mut video = VideoReassembler::new(true);
+        recovery.begin(&mut video, t0);
+        recovery.maintain(
+            &mut video,
+            &mut output.lock().unwrap(),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(recovery.fault);
+        assert_eq!(output.lock().unwrap().last_error.as_deref(), Some(message));
+        assert!(
+            matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn decoded_output_resets_the_shared_request_budget() {
+        let t0 = Instant::now();
+        let mut recovery = VideoRecovery::new(t0);
+        let mut video = VideoReassembler::new(true);
+        let mut output = DecoderOutput::default();
+        recovery.begin(&mut video, t0);
+        output.fault = true;
+        let (_, actions) =
+            recovery.maintain(&mut video, &mut output, t0 + Duration::from_millis(10));
+        assert!(actions.is_empty(), "the initial request owns the cooldown");
+        assert_eq!(recovery.requests, 1);
+        video.receive(
+            &video_packet(1, true, b"encoded"),
+            t0 + Duration::from_millis(50),
+        );
+        output.last_frame = Some(t0 + Duration::from_millis(100));
+        recovery.maintain(&mut video, &mut output, t0 + Duration::from_millis(100));
+        assert_eq!(recovery.requests, 0);
+        assert_eq!(video.recovery_requests, 0);
+        assert!(!recovery.fault);
+        let (_, actions) =
+            recovery.maintain(&mut video, &mut output, t0 + Duration::from_millis(2090));
+        assert!(actions.is_empty());
+        let (_, actions) =
+            recovery.maintain(&mut video, &mut output, t0 + Duration::from_millis(2100));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, VideoAction::RequestKeyframe))
+        );
+        assert_eq!(recovery.requests, 1);
+    }
+
+    #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
         let key = vec![13, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'];
         let gamepad_snapshot = vec![2, 1, 1, 0, 0, 0, 128, 128, 128, 128];
@@ -2636,37 +2779,6 @@ mod tests {
     }
 
     #[test]
-    fn submission_fault_keeps_error_and_uses_bounded_recovery_deadline() {
-        let t0 = Instant::now();
-        let mut recovery = VideoRecovery::new(t0);
-        let output = std::sync::Mutex::new(DecoderOutput::default());
-        let (sender, receiver) = async_channel::unbounded();
-        let events = SessionEvents {
-            session_id: 1,
-            sender,
-        };
-        let message = "VideoToolbox rejected a frame (-12909)";
-        for second in 0..5 {
-            record_decoder_fault(&output, &events, message.into());
-            recovery.observe(&mut output.lock().unwrap());
-            assert_ne!(
-                recovery.poll(t0 + Duration::from_secs(second)),
-                RecoveryAction::Reconnect
-            );
-        }
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_millis(5_500)),
-            RecoveryAction::Reconnect
-        );
-        assert!(recovery.fault);
-        assert_eq!(output.lock().unwrap().last_error.as_deref(), Some(message));
-        assert!(
-            matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
-        );
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[test]
     fn pointer_motion_uses_udp_but_button_transitions_use_reliable_control() {
         assert!(is_udp_input_kind(encode_pointer_move(0.5, 0.5)[0]));
         for down in [true, false] {
@@ -2678,83 +2790,7 @@ mod tests {
     }
 
     #[test]
-    fn pong_activity_cannot_extend_the_video_deadline() {
-        let t0 = Instant::now();
-        let mut recovery = VideoRecovery::new(t0);
-        let mut rtt = RttTracker::new(t0);
-        let mut requests = 0;
-        for ms in (250..8_000).step_by(250) {
-            let now = t0 + Duration::from_millis(ms);
-            assert!(rtt.record_pong(ms - 20, now).is_some());
-            if recovery.poll(now) == RecoveryAction::Keyframe {
-                requests += 1;
-            }
-        }
-        assert_eq!(requests, 4);
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_millis(7_500)),
-            RecoveryAction::Reconnect
-        );
-    }
-
-    #[test]
-    fn repeated_decoder_faults_do_not_reset_recovery_but_output_does() {
-        let t0 = Instant::now();
-        let mut recovery = VideoRecovery::new(t0);
-        let mut output = DecoderOutput::default();
-        for second in 0..5 {
-            output.fault = true;
-            recovery.observe(&mut output);
-            assert_ne!(
-                recovery.poll(t0 + Duration::from_secs(second)),
-                RecoveryAction::Reconnect
-            );
-        }
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_millis(5_500)),
-            RecoveryAction::Reconnect
-        );
-        output.last_frame = Some(t0 + Duration::from_secs(8));
-        recovery.observe(&mut output);
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_secs(9)),
-            RecoveryAction::Continue
-        );
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_secs(10)),
-            RecoveryAction::Keyframe
-        );
-        assert_eq!(
-            recovery.poll(t0 + Duration::from_secs(16)),
-            RecoveryAction::Reconnect
-        );
-    }
-
-    #[test]
-    fn suppressed_keyframe_requests_do_not_consume_recovery_budget() {
-        let t0 = Instant::now();
-        let mut recovery = VideoRecovery::new(t0);
-        let mut video = VideoReassembler::new(false);
-        assert_eq!(video.begin(t0).len(), 1);
-        recovery.observe(&mut DecoderOutput {
-            fault: true,
-            ..Default::default()
-        });
-        let requested_at = t0 + Duration::from_millis(10);
-        assert_eq!(recovery.poll(requested_at), RecoveryAction::Keyframe);
-        assert!(
-            !video
-                .on_decoder_fault(requested_at)
-                .iter()
-                .any(|action| matches!(action, VideoAction::RequestKeyframe))
-        );
-        recovery.cancel_request();
-        assert_eq!(recovery.requests, 0);
-        assert_eq!(recovery.last_request, None);
-    }
-
-    #[test]
-    fn keyframe_requests_are_bounded_until_decoded_output_resumes() {
+    fn standalone_reassembler_has_a_bounded_default_request_budget() {
         let t0 = Instant::now();
         let mut video = VideoReassembler::new(false);
         let mut requests = video.begin(t0).len();
