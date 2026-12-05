@@ -12,14 +12,18 @@ Example:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import tempfile
+import re
 from pathlib import Path
 
 SCENARIO = "gaming_video_1080p60_25mbps_motion120hz"
@@ -33,24 +37,53 @@ METRICS = [
 ]
 
 
-def run(cmd, cwd=None, env=None, check=True):
-    result = subprocess.run(
-        [str(part) for part in cmd],
-        cwd=cwd,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+def run(cmd, cwd=None, env=None, check=True, timeout=600, cancel_path=None):
+    process = subprocess.Popen(
+        [str(part) for part in cmd], cwd=cwd, env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+           else {"start_new_session": True}),
     )
-    if check and result.returncode != 0:
-        raise RuntimeError(f"command failed ({result.returncode}): {cmd}\n{result.stdout}")
-    return result.stdout
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except BaseException:
+        # The input owner needs time to cancel the Rust future and restore the desktop.
+        if cancel_path is not None:
+            cancel_path.write_text("stop")
+        elif os.name != "nt":
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            subprocess.run(["taskkill", "/pid", str(process.pid), "/t"],
+                           capture_output=True, timeout=5)
+        try:
+            process.communicate(timeout=20 if cancel_path else 3)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/pid", str(process.pid), "/t", "/f"],
+                               capture_output=True, timeout=5)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=5)
+        raise
+    if check and process.returncode != 0:
+        raise RuntimeError(f"command failed ({process.returncode}): {cmd}\n{output}")
+    return output
 
 
-def reset_worktree(repo, path, ref):
-    if path.exists():
-        run(["git", "worktree", "remove", "--force", str(path)], cwd=repo)
-    run(["git", "worktree", "add", "--detach", str(path), ref], cwd=repo)
+def resolve_ref(repo, ref):
+    sha = run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=repo, timeout=30).strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        raise RuntimeError(f"invalid commit SHA for {ref}")
+    return sha
+
+
+def reset_worktree(repo, path, sha):
+    # Never remove an existing path. Each invocation owns a new directory.
+    run(["git", "worktree", "add", "--detach", str(path), sha], cwd=repo, timeout=30)
+
+
+def executable_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def build_binary(worktree, shared_target, out_path):
@@ -106,28 +139,50 @@ def stats(samples):
 
 
 def run_benchmark(binary, output_json, timeout=30):
+    if output_json.exists():
+        raise RuntimeError(f"refusing an existing result path: {output_json}")
     env = os.environ.copy()
     env["NANOCTL_INPUT_BENCH_OUT"] = str(output_json)
-    started = time.time()
-    result = subprocess.run(
-        [
-            str(binary),
-            "windows_gaming_input_latency_benchmark",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=env,
-        timeout=timeout,
-    )
-    if result.returncode != 0 or not output_json.exists():
-        raise RuntimeError(f"benchmark failed ({result.returncode}) for {binary}\n{result.stdout}")
-    data = json.loads(output_json.read_text())
-    data["elapsed_seconds"] = time.time() - started
-    return data
+    started = time.monotonic()
+    args = ["windows_gaming_input_latency_benchmark", "--ignored", "--nocapture", "--test-threads=1"]
+    cancel_path = output_json.with_suffix(".cancel")
+    config_path = output_json.with_suffix(".command.json")
+    config_path.write_text(json.dumps({
+        "command": str(binary), "args": args, "cwd": str(binary.parent),
+        "cancelPath": str(cancel_path), "timeoutMs": timeout * 1000, "parentPid": os.getpid(),
+    }))
+    try:
+        output = run([
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", Path(__file__).with_name("windows_input_guard.ps1"),
+            "-ConfigPath", config_path,
+        ], env=env, timeout=timeout + 20, cancel_path=cancel_path)
+        if not re.search(r"test .*windows_gaming_input_latency_benchmark \.\.\. ok", output) or not re.search(r"test result: ok\. 1 passed;", output):
+            raise RuntimeError(f"intended benchmark did not run exactly once\n{output}")
+        if not output_json.is_file():
+            raise RuntimeError("benchmark produced no fresh result")
+        data = json.loads(output_json.read_text())
+        data["elapsed_seconds"] = time.monotonic() - started
+        return data
+    finally:
+        config_path.unlink(missing_ok=True)
+        cancel_path.unlink(missing_ok=True)
+
+
+def coverage(data):
+    result = {}
+    metrics = extract(data)
+    for metric in METRICS:
+        summary = data["summaries"][f"{SCENARIO}.{metric.removesuffix('_ms')}"]
+        counts = {key: summary[key] for key in ("attempted", "succeeded", "timed_out")}
+        if any(type(value) is not int or value < 0 for value in counts.values()):
+            raise ValueError(f"invalid probe counts: {metric}")
+        if counts["attempted"] <= 0 or counts["succeeded"] != len(metrics[metric]) or counts["attempted"] != counts["succeeded"] + counts["timed_out"]:
+            raise ValueError(f"inconsistent probe counts: {metric}")
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 for value in metrics[metric]):
+            raise ValueError(f"invalid latency: {metric}")
+        result[metric] = counts
+    return result
 
 
 def extract(data):
@@ -157,7 +212,10 @@ def paired_block_comparison(runs):
                 ]
                 if samples:
                     means[side] = sum(samples) / len(samples)
-            if means.get("baseline"):
+            block_rows = [row for row in runs if row["block"] == block]
+            complete = all(row["coverage"][metric]["timed_out"] == 0 for row in block_rows)
+            attempts = [sum(row["coverage"][metric]["attempted"] for row in block_rows if row["side"] == side) for side in ("baseline", "candidate")]
+            if complete and attempts[0] == attempts[1] and means.get("baseline") and "candidate" in means:
                 deltas.append((means["candidate"] / means["baseline"] - 1.0) * 100.0)
         if deltas:
             ordered = sorted(deltas)
@@ -188,13 +246,21 @@ def compare_runs(runs):
 
     comparison = {}
     for metric in METRICS:
-        comparison[metric] = {}
+        counts = {}
+        for side in ("baseline", "candidate"):
+            counts[side] = {key: sum(row["coverage"][metric][key] for row in runs if row["side"] == side)
+                            for key in ("attempted", "succeeded", "timed_out")}
+        complete = (counts["baseline"]["attempted"] == counts["candidate"]["attempted"]
+                    and counts["baseline"]["attempted"] > 0
+                    and all(row["timed_out"] == 0 for row in counts.values()))
+        comparison[metric] = {"coverage": counts, "verified": complete}
         for key in ("mean_ms", "p50_ms", "p95_ms", "max_ms"):
             base = pooled["baseline"][metric][key]
             candidate = pooled["candidate"][metric][key]
             comparison[metric][key] = {
                 "delta_ms": candidate - base,
                 "delta_percent": (candidate / base - 1.0) * 100.0 if base else math.nan,
+                "eligible_for_claim": complete,
             }
     return pooled, comparison
 
@@ -210,19 +276,44 @@ def main():
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
-    root = Path.home() / ".devin-agent-input-ab"
+    if os.name != "nt":
+        raise RuntimeError("the input benchmark requires an interactive Windows host")
+    if args.blocks <= 0:
+        raise ValueError("blocks must be positive")
+    base_sha = resolve_ref(repo, args.base_ref)
+    candidate_sha = resolve_ref(repo, args.candidate_ref)
+    report_path = Path(args.report).resolve() if args.report else repo / f"input-ab-{time.time_ns()}.json"
+    root = Path(tempfile.mkdtemp(prefix="nanoctl-input-ab-"))
     base_tree = root / "base-src"
     candidate_tree = root / "candidate-src"
     shared_target = root / "cargo-target"
     bin_dir = root / "bin"
     results_dir = root / "results"
-    for directory in (root, shared_target, bin_dir, results_dir):
+    for directory in (shared_target, bin_dir, results_dir):
         directory.mkdir(parents=True, exist_ok=True)
+    try:
+        execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir, results_dir,
+                base_sha, candidate_sha, report_path)
+    finally:
+        errors = []
+        for tree in (base_tree, candidate_tree):
+            if tree.exists():
+                try:
+                    run(["git", "worktree", "remove", "--force", tree], cwd=repo, timeout=30)
+                except Exception as error:
+                    errors.append(str(error))
+        if not errors:
+            shutil.rmtree(root)
+        else:
+            raise RuntimeError(f"cleanup failed; retained {root}: {'; '.join(errors)}")
 
+
+def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir, results_dir,
+            base_sha, candidate_sha, report_path):
     print(f"preparing baseline={args.base_ref}")
-    reset_worktree(repo, base_tree, args.base_ref)
+    reset_worktree(repo, base_tree, base_sha)
     print(f"preparing candidate={args.candidate_ref}")
-    reset_worktree(repo, candidate_tree, args.candidate_ref)
+    reset_worktree(repo, candidate_tree, candidate_sha)
 
     print("building baseline and candidate once; later runs execute copied binaries")
     base_exe = bin_dir / "baseline.exe"
@@ -259,6 +350,7 @@ def main():
             "block": block,
             "replication": replication,
             "metrics": metrics,
+            "coverage": coverage(data),
             "elapsed_seconds": data["elapsed_seconds"],
         }
         runs.append(row)
@@ -274,6 +366,9 @@ def main():
     report = {
         "schema_version": 1,
         "base_ref": args.base_ref,
+        "base_commit": base_sha,
+        "candidate_commit": candidate_sha,
+        "executable_sha256": {"baseline": executable_hash(base_exe), "candidate": executable_hash(candidate_exe)},
         "candidate_ref": args.candidate_ref,
         "scenario": SCENARIO,
         "sequence": "seeded randomized balanced baseline/candidate blocks",
@@ -283,7 +378,6 @@ def main():
         "paired_block_mean_delta_percent": paired_blocks,
         "runs": runs,
     }
-    report_path = Path(args.report) if args.report else results_dir / "report.json"
     report_path.write_text(json.dumps(report, indent=2))
     print("pooled candidate-minus-baseline percentages:")
     for metric in METRICS:
