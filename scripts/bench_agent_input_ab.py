@@ -3,7 +3,8 @@
 
 Builds baseline and candidate agent test binaries in detached worktrees, copies
 both binaries once, then alternates benchmark executions without further source
-or target-dir mutation. Reports the loaded gaming scenario plus regression
+or target-dir mutation. Block orientation alternates so process-start and machine-drift
+bias is not assigned to the same side every time. Reports the loaded gaming scenario plus regression
 metrics for keys and pointer motion.
 
 Example:
@@ -202,7 +203,7 @@ def main():
     parser.add_argument("--repo", default=Path(__file__).resolve().parents[1])
     parser.add_argument("--base-ref", required=True)
     parser.add_argument("--candidate-ref", required=True)
-    parser.add_argument("--blocks", type=int, default=3, help="base/candidate/candidate/base blocks")
+    parser.add_argument("--blocks", type=int, default=4, help="paired base/candidate blocks; orientation alternates")
     parser.add_argument("--report", default=None)
     args = parser.parse_args()
 
@@ -229,14 +230,20 @@ def main():
 
     sequence = []
     for block in range(args.blocks):
-        sequence.extend(
-            [
-                ("baseline", base_exe, block, 0),
+        rows = [
+            ("baseline", base_exe, block, 0),
+            ("candidate", candidate_exe, block, 0),
+            ("candidate", candidate_exe, block, 1),
+            ("baseline", base_exe, block, 1),
+        ]
+        if block % 2:
+            rows = [
                 ("candidate", candidate_exe, block, 0),
-                ("candidate", candidate_exe, block, 1),
+                ("baseline", base_exe, block, 0),
                 ("baseline", base_exe, block, 1),
+                ("candidate", candidate_exe, block, 1),
             ]
-        )
+        sequence.extend(rows)
 
     runs = []
     for ordinal, (side, binary, block, replication) in enumerate(sequence):
@@ -266,7 +273,7 @@ def main():
         "base_ref": args.base_ref,
         "candidate_ref": args.candidate_ref,
         "scenario": SCENARIO,
-        "sequence": "baseline/candidate/candidate/baseline blocks",
+        "sequence": "alternating baseline/candidate paired blocks",
         "pooled": pooled,
         "candidate_minus_baseline": comparison,
         "paired_block_mean_delta_percent": paired_blocks,
