@@ -835,6 +835,21 @@ impl InputController {
         self.sequenced.next_shared.clone()
     }
 
+    pub(crate) fn can_dispatch_inline(&self, bytes: &[u8]) -> bool {
+        if !crate::session_input::is_low_latency_input(bytes) {
+            return false;
+        }
+        if bytes.first() != Some(&crate::session_input::BINARY_SEQUENCED_INPUT) {
+            return true;
+        }
+        let sequence = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        self.sequenced.ready_batch_all(
+            sequence,
+            &bytes[5..],
+            crate::session_input::is_low_latency_input,
+        )
+    }
+
     fn dispatch_sequenced(&mut self, bytes: &[u8]) -> Result<Option<String>> {
         if bytes.len() < 6 {
             anyhow::bail!("truncated sequenced input");
