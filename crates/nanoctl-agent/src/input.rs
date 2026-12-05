@@ -845,6 +845,16 @@ impl InputController {
         self.last_physical_input = Instant::now();
     }
 
+    /// Convert a normalized absolute-motion packet with the currently selected
+    /// display geometry while the controller lock is still held.
+    #[cfg(all(target_os = "windows", feature = "media"))]
+    pub(crate) fn absolute_motion_target(&self, x: f64, y: f64) -> (i32, i32) {
+        (
+            display_pixel(x, self.width, self.origin_x),
+            display_pixel(y, self.height, self.origin_y),
+        )
+    }
+
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
         if bytes.len() > crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
             anyhow::bail!("control message exceeds maximum size");
@@ -1010,6 +1020,15 @@ impl InputController {
                 }
             }
             PointerAction::Down => {
+                // Reduced-lock motion may still be inside SendInput. Serialize
+                // button edges with it so drag start/end positions cannot be
+                // interleaved with a concurrent absolute move.
+                #[cfg(target_os = "windows")]
+                let stateless_input = self.stateless_input_injection.clone();
+                #[cfg(target_os = "windows")]
+                let _stateless_input = stateless_input
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 if !at_current {
                     self.move_to(x, y)?;
                 }
@@ -1018,6 +1037,12 @@ impl InputController {
                 self.held_buttons.insert(button);
             }
             PointerAction::Up => {
+                #[cfg(target_os = "windows")]
+                let stateless_input = self.stateless_input_injection.clone();
+                #[cfg(target_os = "windows")]
+                let _stateless_input = stateless_input
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 if !at_current {
                     self.move_to(x, y)?;
                 }
@@ -1026,6 +1051,12 @@ impl InputController {
                 self.enigo.button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
+                #[cfg(target_os = "windows")]
+                let stateless_input = self.stateless_input_injection.clone();
+                #[cfg(target_os = "windows")]
+                let _stateless_input = stateless_input
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
                 // Legacy wheel packets position the cursor first. Game mouse
                 // packets scroll at its current position without warping it.
                 if !at_current {
@@ -1257,6 +1288,11 @@ fn repeatable_key(key: Key) -> bool {
 #[cfg(all(target_os = "windows", feature = "media"))]
 pub(crate) fn inject_relative_motion(dx: i32, dy: i32) -> Result<()> {
     win_send::move_rel(dx, dy)
+}
+
+#[cfg(all(target_os = "windows", feature = "media"))]
+pub(crate) fn inject_absolute_motion(x: i32, y: i32) -> Result<()> {
+    win_send::move_abs(x, y)
 }
 
 #[cfg(target_os = "windows")]

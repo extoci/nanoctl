@@ -190,6 +190,16 @@ fn parse_relative_pointer_delta(bytes: &[u8]) -> Option<(i32, i32)> {
     (dx != 0 || dy != 0).then_some((i32::from(dx), i32::from(dy)))
 }
 
+#[cfg(all(target_os = "windows", feature = "media"))]
+fn parse_absolute_pointer_position(bytes: &[u8]) -> Option<(f64, f64)> {
+    if bytes.len() != 5 || bytes[0] != 1 {
+        return None;
+    }
+    let x = u16::from_le_bytes([bytes[1], bytes[2]]);
+    let y = u16::from_le_bytes([bytes[3], bytes[4]]);
+    Some((f64::from(x) / 65535.0, f64::from(y) / 65535.0))
+}
+
 fn is_gamepad_report(bytes: &[u8]) -> bool {
     // Input wire v3: byte zero is the kind; kinds 2/12 are gamepad reports
     // and kind 11 their heartbeat. Keep this local because the input module exists
@@ -662,6 +672,26 @@ async fn dispatch_control(
         }
         drop(input);
         return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(lane, crate::input::InputLane::PointerMotion)
+        && let Some((nx, ny)) = parse_absolute_pointer_position(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        let target = input.absolute_motion_target(nx, ny);
+        let stateless_input = input.stateless_input_injection();
+        input.note_stateless_physical_input();
+        let _stateless_guard = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        drop(input);
+        return Ok(crate::input::inject_absolute_motion(target.0, target.1).map(|()| None));
     }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
