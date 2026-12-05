@@ -223,15 +223,21 @@ async fn connect_loop(
                 if fatal {
                     break;
                 }
-                let delay = if attempt == 1 {
-                    1
-                } else {
-                    (attempt * 3).min(30)
-                };
-                tokio::time::sleep(Duration::from_secs(delay.into())).await;
+                tokio::time::sleep(reconnect_delay(attempt)).await;
             }
             None => break,
         }
+    }
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    if attempt == 1 {
+        // A transient control drop should be retried while the agent's UDP
+        // session is still healthy enough to resume. Later attempts keep the
+        // existing conservative backoff for unreachable hosts.
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs((attempt * 3).min(30).into())
     }
 }
 
@@ -2438,6 +2444,13 @@ fn seq_distance(newer: u32, older: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_reconnect_retries_quickly_before_backing_off() {
+        assert_eq!(reconnect_delay(1), Duration::from_millis(100));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(6));
+        assert_eq!(reconnect_delay(20), Duration::from_secs(30));
+    }
 
     #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
