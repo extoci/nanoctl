@@ -844,6 +844,12 @@ async fn dispatch_control(
         let _stateless_guard = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // Revocation marks input revoked before waiting for this mutex. Check
+        // again inside the mutex so a motion packet validated just before
+        // revocation cannot be injected after release-all has completed.
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
         drop(input);
         return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
     }
