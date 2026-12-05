@@ -158,6 +158,18 @@ pub async fn run(
     out
 }
 
+const SIGNALING_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn signaling_stage<T>(
+    stage: &'static str,
+    timeout_duration: Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    tokio::time::timeout(timeout_duration, future)
+        .await
+        .map_err(|_| anyhow!("Timed out waiting for {stage}"))
+}
+
 async fn connect_loop(
     endpoint: Endpoint,
     events: SessionEvents,
@@ -182,6 +194,7 @@ async fn connect_loop(
                 &mut gamepad_task,
                 &mut failed_codecs,
                 generation,
+                SIGNALING_STAGE_TIMEOUT,
             );
             tokio::pin!(connection);
             loop {
@@ -514,6 +527,7 @@ async fn connect_once(
     gamepad_task: &mut SessionTask,
     failed_codecs: &mut FailedCodecs,
     generation: u64,
+    signaling_timeout: Duration,
 ) -> Result<String> {
     let _ = events.send(Event::Progress("Signaling")).await;
     let mut request = endpoint
@@ -534,7 +548,8 @@ async fn connect_once(
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
 
-    let hello = match read.next().await {
+    let hello = signaling_stage("the host hello", signaling_timeout, read.next()).await?;
+    let hello = match hello {
         Some(Ok(Message::Text(t))) => t.to_string(),
         Some(Ok(_)) => return Err(anyhow!("Unexpected host response")),
         Some(Err(e)) => return Err(e.into()),
@@ -571,7 +586,9 @@ async fn connect_once(
 
     let _ = events.send(Event::Progress("Networking")).await;
     let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = loop {
-        match read.next().await {
+        let message =
+            signaling_stage("UDP session readiness", signaling_timeout, read.next()).await?;
+        match message {
             Some(Ok(Message::Text(t))) => {
                 let server: ServerMessage =
                     serde_json::from_str(&t).context("Invalid signaling message")?;
@@ -2646,6 +2663,122 @@ mod tests {
             matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_when_host_never_sends_hello() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(ws);
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let mut gamepad_task = SessionTask(None);
+        let mut failed_codecs = FailedCodecs::default();
+        let started = Instant::now();
+        let error = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands_rx,
+            &mut gamepad_task,
+            &mut failed_codecs,
+            1,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for the host hello")
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_when_udp_ready_never_arrives() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = serde_json::json!({
+                "type":"hello",
+                "sessionId":"test",
+                "host":{
+                    "hostName":"test",
+                    "remoteInput":true,
+                    "udpTransport":true,
+                    "viewer":{"mayControl":true},
+                    "capabilities":{
+                        "protocolVersion":2,
+                        "codecs":["h264"]
+                    }
+                }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let _udp_start = ws.next().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(ws);
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let mut gamepad_task = SessionTask(None);
+        let mut failed_codecs = FailedCodecs::default();
+        let started = Instant::now();
+        let error = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands_rx,
+            &mut gamepad_task,
+            &mut failed_codecs,
+            1,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for UDP session readiness")
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.abort();
     }
 
     #[test]
