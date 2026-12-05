@@ -641,6 +641,22 @@ async fn dispatch_control(
     // a blocking-pool scheduling delay for every mouse move, click, and key.
     // If the controller is contended, fall back to the old blocking dispatch
     // rather than risking input reordering or blocking a runtime worker.
+    #[cfg(target_os = "windows")]
+    if matches!(lane, crate::input::InputLane::PointerMotion)
+        && let Some((dx, dy)) = parse_relative_pointer_delta(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        let stateless_input = input.stateless_input_injection();
+        input.note_stateless_physical_input();
+        let _stateless_guard = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        drop(input);
+        return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
+    }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
     {

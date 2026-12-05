@@ -2341,8 +2341,7 @@ impl UdpHostSession {
         self.controls.revoked.store(true, Ordering::Release);
         if let Some(ctrl) = &self.input {
             let mut guard = ctrl.lock().unwrap();
-            guard.release_all();
-            guard.revoke_gamepads();
+            guard.revoke_input();
         }
     }
 
