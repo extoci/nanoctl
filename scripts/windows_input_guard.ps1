@@ -1,7 +1,7 @@
 # External owner for physical-input benchmarks. Never run this on a working desktop.
 param([Parameter(Mandatory=$true)][string]$ConfigPath)
 $ErrorActionPreference = 'Stop'
-$config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
+$config = Get-Content -Raw -Encoding UTF8 -LiteralPath $ConfigPath | ConvertFrom-Json
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
