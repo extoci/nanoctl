@@ -1207,6 +1207,8 @@ async fn connect_once(
     let mut critical_input_retries = VecDeque::new();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
+    // Keep retry waves separate after a stalled media loop.
+    maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
     // Request an initial keyframe immediately after handshake.
@@ -1359,11 +1361,10 @@ async fn connect_once(
                                     // Host deduplication prevents repeat application.
                                     let _ = socket.send(&pkt).await;
                                     let _ = socket.try_send(&pkt);
-                                    // The maintenance tick retries critical input without
-                                    // per-event tasks. Lossless links keep the existing single
-                                    // 10 ms retry; once the video sequence observes loss, four
-                                    // waves cover correlated bursts without changing steady-state
-                                    // lossless traffic. Keep memory bounded during input bursts.
+                                    // Use one best-effort maintenance retry by default. When
+                                    // current video statistics contain loss, use up to four waves.
+                                    // Scheduling can delay the nominal 10 ms ticks.
+                                    // Keep at most 16 critical events pending.
                                     if critical_input_retries.len() < 16 {
                                         let waves = if video.lost > 0 { 4 } else { 1 };
                                         critical_input_retries.push_back((pkt, waves));
