@@ -608,7 +608,7 @@ async fn connect_websocket<R: IntoClientRequest + Unpin>(
     // Preparing rustls roots is independent of TCP setup. Overlap it on first use,
     // then reuse the immutable parsed trust store for later connects/reconnects.
     let tls_config = (scheme == "wss").then(|| tokio::task::spawn_blocking(rustls_client_config));
-    let socket = TcpStream::connect((host, port))
+    let socket = connect_tcp_fastest(host, port)
         .await
         .context("Could not reach the host")?;
     socket.set_nodelay(true).ok();
@@ -647,6 +647,36 @@ async fn connect_signaling_websocket<R: IntoClientRequest + Unpin>(
     let result = result.map_err(|_| anyhow!("Timed out connecting to the host"))?;
     let ws = result?;
     Ok(ws)
+}
+
+async fn connect_tcp_addresses(addrs: Vec<SocketAddr>) -> Result<TcpStream> {
+    if addrs.is_empty() {
+        return Err(anyhow!("host resolved to no addresses"));
+    }
+    if let [addr] = addrs.as_slice() {
+        return TcpStream::connect(*addr).await.map_err(Into::into);
+    }
+
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
+    for addr in addrs {
+        attempts.push(async move { (addr, TcpStream::connect(addr).await) });
+    }
+    let mut errors = Vec::new();
+    while let Some((addr, result)) = attempts.next().await {
+        match result {
+            Ok(socket) => return Ok(socket),
+            Err(error) => errors.push(format!("{addr}: {error}")),
+        }
+    }
+    Err(anyhow!(errors.join("; ")))
+}
+
+async fn connect_tcp_fastest(host: &str, port: u16) -> Result<TcpStream> {
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("Could not resolve host {host:?}"))?
+        .collect();
+    connect_tcp_addresses(addrs).await
 }
 
 async fn connect_once(
@@ -3187,6 +3217,28 @@ mod tests {
         assert!(
             succeeded,
             "a successful authentication must have time to upgrade: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_candidate_race_reaches_listener_behind_blackhole() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let reachable = listener.local_addr().unwrap();
+        let blackhole = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), reachable.port());
+        let started = Instant::now();
+        let socket = tokio::time::timeout(
+            Duration::from_millis(500),
+            connect_tcp_addresses(vec![blackhole, reachable]),
+        )
+        .await
+        .expect("raced connect should not wait for the blackhole")
+        .unwrap();
+        assert_eq!(socket.peer_addr().unwrap(), reachable);
+        println!(
+            "raced connect with blackhole first: {:.3} ms",
+            started.elapsed().as_secs_f64() * 1000.0
         );
     }
 
