@@ -745,6 +745,16 @@ fn udp_hello_tick_due(tick: u32) -> bool {
     tick < 3 || (tick - 3) % 5 == 4
 }
 
+const UDP_RECV_BUF_TIERS: [usize; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+
+fn tune_udp_socket(socket: &socket2::Socket) {
+    for size in UDP_RECV_BUF_TIERS {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     let local: SocketAddr = match target.ip() {
         IpAddr::V4(ip) if ip.is_loopback() => (Ipv4Addr::LOCALHOST, 0).into(),
@@ -752,9 +762,22 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
         IpAddr::V6(ip) if ip.is_loopback() => (Ipv6Addr::LOCALHOST, 0).into(),
         IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let socket = UdpSocket::bind(local)
-        .await
+    let domain = if local.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("Failed to create local UDP socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("Failed to configure nonblocking UDP socket")?;
+    tune_udp_socket(&socket);
+    socket
+        .bind(&local.into())
         .context("Failed to bind local UDP socket")?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    let socket = UdpSocket::from_std(std_socket).context("Failed to register UDP socket")?;
     socket
         .connect(target)
         .await
@@ -4514,6 +4537,65 @@ mod tests {
         stopped
             .expect("disconnect must cancel the later reconnect backoff")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_socket_receive_buffer_is_tuned_for_startup_bursts() {
+        let socket = bind_udp_for_target(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
+            .await
+            .unwrap();
+        let actual = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+        assert!(
+            actual >= 512 * 1024,
+            "UDP receive buffer remained at {actual} bytes"
+        );
+    }
+
+    async fn udp_startup_burst_received(tuned: bool, datagrams: usize, bytes: usize) -> usize {
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = sender.local_addr().unwrap();
+        let receiver = if tuned {
+            bind_udp_for_target(target).await.unwrap()
+        } else {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            socket.connect(target).await.unwrap();
+            socket
+        };
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        let payload = vec![0x5au8; bytes];
+        for _ in 0..datagrams {
+            let _ = sender.send(&payload);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut received = 0usize;
+        let mut buf = vec![0u8; bytes];
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(20), receiver.recv(&mut buf)).await
+        {
+            received += 1;
+        }
+        received
+    }
+
+    #[tokio::test]
+    #[ignore = "opt-in benchmark: cargo test udp_startup_burst_buffer_benchmark -- --ignored --nocapture --test-threads=1"]
+    async fn udp_startup_burst_buffer_benchmark() {
+        const DATAGRAMS: usize = 1_200;
+        const BYTES: usize = 1_200;
+        let mut results = Vec::new();
+        for tuned in [false, true] {
+            let mut runs = Vec::new();
+            for _ in 0..5 {
+                runs.push(udp_startup_burst_received(tuned, DATAGRAMS, BYTES).await);
+            }
+            results.push(serde_json::json!({
+                "tuned": tuned,
+                "datagrams": DATAGRAMS,
+                "bytesPerDatagram": BYTES,
+                "received": runs,
+            }));
+        }
+        println!("{}", serde_json::to_string_pretty(&results).unwrap());
     }
 
     #[test]
