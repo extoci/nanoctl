@@ -73,6 +73,100 @@ fn parse_resume_token(query: Option<&str>) -> Option<String> {
         .find_map(|(k, v)| (k == "resume" && !v.is_empty()).then(|| v.to_owned()))
 }
 
+#[derive(Debug)]
+#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+struct UdpOffer {
+    codecs: Vec<String>,
+    audio: bool,
+}
+
+fn query_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| -> Option<u8> {
+                match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_udp_offer(query: Option<&str>) -> Option<UdpOffer> {
+    let mut enabled = false;
+    let mut codecs = Vec::new();
+    let mut audio = true;
+    for (key, value) in query?.split('&').filter_map(|pair| pair.split_once('=')) {
+        match key {
+            "udp" => enabled = matches!(value, "1" | "true"),
+            "codecs" => {
+                codecs = query_decode(value)
+                    .split(',')
+                    .filter(|codec| !codec.is_empty() && codec.len() <= 32)
+                    .take(8)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            "audio" => audio = !matches!(value, "0" | "false"),
+            _ => {}
+        }
+    }
+    (enabled && !codecs.is_empty()).then_some(UdpOffer { codecs, audio })
+}
+
+#[cfg(feature = "udp")]
+async fn select_udp_bind_ip(state: &Arc<ServerState>) -> Result<std::net::IpAddr> {
+    let node = state.node.read().await;
+    let loopback = dev_user().is_some()
+        || (cfg!(test)
+            && state.config.tailnet.serve_loopback
+            && node.ips.iter().all(|ip| ip.is_loopback()));
+    crate::udp_transport::select_bind_ip(&node.ips, loopback)
+}
+
+#[cfg(feature = "udp")]
+async fn start_udp_session(
+    state: &Arc<ServerState>,
+    control: bool,
+    codecs: &[String],
+    wants_audio: bool,
+    host_system_audio: bool,
+    outgoing: mpsc::Sender<Value>,
+    audio_output: &watch::Sender<Option<String>>,
+) -> Result<crate::udp_transport::UdpHostSession> {
+    let bind_ip = select_udp_bind_ip(state).await?;
+    #[cfg(feature = "media")]
+    crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
+    crate::udp_transport::UdpHostSession::start(
+        bind_ip,
+        codecs,
+        wants_audio,
+        state.config.features.remote_input && control,
+        state.config.features.clipboard && state.config.features.remote_input && control,
+        (state.config.features.system_audio && host_system_audio).then(|| audio_output.subscribe()),
+        outgoing,
+    )
+    .await
+}
+
 struct ResumeRequest {
     #[cfg_attr(not(feature = "udp"), allow(dead_code))]
     token: String,
@@ -602,6 +696,7 @@ async fn connect(
         Err(error) => return forbidden(error),
     };
     let resume_token = parse_resume_token(uri.query());
+    let udp_offer = parse_udp_offer(uri.query());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |mut socket| async move {
@@ -672,6 +767,7 @@ async fn connect(
                         control,
                         receiver,
                         resume_rx,
+                        udp_offer,
                     )
                     .await;
                 }),
@@ -726,26 +822,13 @@ async fn session(
     control: bool,
     mut stop: watch::Receiver<String>,
     mut resume_rx: mpsc::Receiver<ResumeRequest>,
+    #[cfg_attr(not(feature = "udp"), allow(unused_variables))] udp_offer: Option<UdpOffer>,
 ) {
     let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
     let _recorder_session = crate::flight_recorder::set_session_id(&id);
     crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
-    let info = state.info(&identity, control).await;
-    let host_system_audio = info
-        .pointer("/capabilities/systemAudio")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if send(
-        socket.as_mut().unwrap(),
-        json!({"type":"hello","sessionId":id,"host":info}),
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-    tracing::info!(target: "nanoctl::status", "Viewer connected");
+
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
     let (outgoing, mut messages) = tokio::sync::mpsc::channel::<Value>(64);
     #[cfg(feature = "udp")]
@@ -769,6 +852,70 @@ async fn session(
     let mut display_updates: Option<watch::Receiver<Option<DisplaySelectionResult>>> = None;
     #[cfg_attr(not(feature = "media"), allow(unused_mut))]
     let mut reports_display_selection = false;
+    #[cfg(all(feature = "media", feature = "udp"))]
+    let mut gate_prestart_media = false;
+
+    let info = state.info(&identity, control).await;
+    #[cfg(feature = "udp")]
+    let host_system_audio = info
+        .pointer("/capabilities/systemAudio")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    #[cfg(feature = "udp")]
+    if let Some(offer) = udp_offer {
+        match start_udp_session(
+            &state,
+            control,
+            &offer.codecs,
+            offer.audio,
+            host_system_audio,
+            outgoing.clone(),
+            &audio_output,
+        )
+        .await
+        {
+            Ok(session) => {
+                udp_session = Some(session);
+                #[cfg(all(feature = "media", feature = "udp"))]
+                {
+                    gate_prestart_media = true;
+                }
+            }
+            Err(error) => {
+                // The client can still fall back to explicit udp-start signaling.
+                tracing::warn!(%error, "UDP prestart offer failed");
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "udp"), allow(unused_mut))]
+    let mut hello = json!({"type":"hello","sessionId":id,"host":info});
+    #[cfg(feature = "udp")]
+    if let Some(udp) = &udp_session {
+        hello["udp"] = udp.ready_payload("udp-ready");
+    }
+    if send(socket.as_mut().unwrap(), hello).await.is_err() {
+        return;
+    }
+    tracing::info!(target: "nanoctl::status", "Viewer connected");
+    #[cfg(all(feature = "media", feature = "udp"))]
+    let mut prestart_connection = if gate_prestart_media {
+        udp_session.as_ref().map(|udp| udp.connection_state())
+    } else {
+        None
+    };
+    #[cfg(all(feature = "media", feature = "udp"))]
+    if gate_prestart_media
+        && prestart_connection.as_ref().is_some_and(|state_rx| {
+            *state_rx.borrow() == crate::udp_transport::ConnectionState::Connected
+        })
+        && let Some(udp) = &udp_session
+    {
+        display_updates = Some(udp.display_selection_feedback_sender().subscribe());
+        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+        gate_prestart_media = false;
+        prestart_connection = None;
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let reason = loop {
         tokio::select! {
@@ -798,6 +945,40 @@ async fn session(
                     continue;
                 }
                 let _ = req.reply.send(Err(req.socket));
+            }
+            prestart_connected = async {
+                #[cfg(all(feature = "media", feature = "udp"))]
+                {
+                    let Some(state_rx) = prestart_connection.as_mut() else {
+                        return std::future::pending::<bool>().await;
+                    };
+                    loop {
+                        if *state_rx.borrow() == crate::udp_transport::ConnectionState::Connected {
+                            return true;
+                        }
+                        if state_rx.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(all(feature = "media", feature = "udp")))]
+                std::future::pending::<bool>().await
+            } => {
+                #[cfg(all(feature = "media", feature = "udp"))]
+                {
+                    if prestart_connected
+                        && gate_prestart_media
+                        && media.is_none()
+                        && let Some(udp) = &udp_session
+                    {
+                        display_updates = Some(udp.display_selection_feedback_sender().subscribe());
+                        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+                    }
+                    gate_prestart_media = false;
+                    prestart_connection = None;
+                }
+                #[cfg(not(all(feature = "media", feature = "udp")))]
+                let _ = prestart_connected;
             }
             update = async {
                 let Some(updates) = display_updates.as_mut() else {
@@ -963,8 +1144,14 @@ async fn session(
                 }
                 #[cfg(feature = "udp")]
                 if message["type"] == "udp-start" {
-                    if udp_session.is_some() {
-                        break "invalid-message".into();
+                    if let Some(udp) = &udp_session {
+                        let ready = udp.ready_payload("udp-ready");
+                        if let Some(ws) = socket.as_mut()
+                            && send(ws, ready).await.is_err()
+                        {
+                            socket = None;
+                        }
+                        continue;
                     }
                     let codecs: Vec<String> = message
                         .get("codecs")
@@ -979,28 +1166,14 @@ async fn session(
                         .get("audio")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    let bind_ip = {
-                        let node = state.node.read().await;
-                        let loopback = dev_user().is_some()
-                            || (cfg!(test)
-                                && state.config.tailnet.serve_loopback
-                                && node.ips.iter().all(|ip| ip.is_loopback()));
-                        match crate::udp_transport::select_bind_ip(&node.ips, loopback) {
-                            Ok(ip) => ip,
-                            Err(error) => { tracing::warn!(%error, "UDP address unavailable"); break "udp-failed".into(); }
-                        }
-                    };
-                    #[cfg(feature = "media")]
-                    crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
-                    match crate::udp_transport::UdpHostSession::start(
-                        bind_ip,
+                    match start_udp_session(
+                        &state,
+                        control,
                         &codecs,
                         wants_audio,
-                        state.config.features.remote_input && control,
-                        state.config.features.clipboard && state.config.features.remote_input && control,
-                        (state.config.features.system_audio && host_system_audio)
-                            .then(|| audio_output.subscribe()),
+                        host_system_audio,
                         outgoing.clone(),
+                        &audio_output,
                     )
                     .await
                     {
@@ -1772,6 +1945,15 @@ mod tests {
     }
 
     #[test]
+    fn udp_offer_requires_explicit_enable_and_decodes_codec_list() {
+        assert!(super::parse_udp_offer(Some("codecs=h264")).is_none());
+        assert!(super::parse_udp_offer(Some("udp=1&codecs=")).is_none());
+        let offer = super::parse_udp_offer(Some("udp=1&codecs=hevc%2Ch264&audio=0")).unwrap();
+        assert_eq!(offer.codecs, ["hevc", "h264"]);
+        assert!(!offer.audio);
+    }
+
+    #[test]
     fn parse_audio_output_id_accepts_null_and_string_only() {
         assert_eq!(
             parse_audio_output_id(&json!({"outputId": null})),
@@ -2108,6 +2290,31 @@ mod tests {
             .await
             .expect("fresh hello on mismatched resume token");
         assert_eq!(fresh["type"], "hello");
+        assert!(fresh.get("udp").is_none());
+
+        // 6. A client that did not receive a prestarted offer still uses explicit udp-start.
+        ws_send_text(
+            &mut ws3,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":false}"#,
+        )
+        .await;
+        let explicit = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws3))
+            .await
+            .expect("explicit udp-ready fallback");
+        assert_eq!(explicit["type"], "udp-ready");
+        assert_eq!(explicit["codec"], "h264");
+
+        // 7. A prestart offer is embedded in hello after authentication, and a
+        // client that disconnects before UDP Hello cancels without capture startup.
+        let mut ws4 = ws_connect(addr, "/v1/connect?udp=1&codecs=h264&audio=0").await;
+        let offered = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws4))
+            .await
+            .expect("prestart hello");
+        assert_eq!(offered["type"], "hello");
+        assert_eq!(offered["udp"]["type"], "udp-ready");
+        assert_eq!(offered["udp"]["codec"], "h264");
+        assert_eq!(offered["udp"]["audio"], false);
+        drop(ws4);
 
         state.stop().await;
         server_task.abort();

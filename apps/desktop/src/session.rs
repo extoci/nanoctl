@@ -644,8 +644,14 @@ async fn connect_once(
     if offered.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    let mut request = endpoint
-        .socket
+    let mut socket_url = endpoint.socket.clone();
+    {
+        let mut query = socket_url.query_pairs_mut();
+        query.append_pair("udp", "1");
+        query.append_pair("codecs", &offered.join(","));
+        query.append_pair("audio", "1");
+    }
+    let mut request = socket_url
         .as_str()
         .into_client_request()
         .context("Invalid WebSocket address")?;
@@ -693,7 +699,12 @@ async fn connect_once(
     };
     trace.mark("hello_received");
     let hello: ServerMessage = serde_json::from_str(&hello).context("Invalid host hello")?;
-    let ServerMessage::Hello { sessionId: _, host } = hello else {
+    let ServerMessage::Hello {
+        sessionId: _,
+        host,
+        udp: prestarted_udp,
+    } = hello
+    else {
         return Err(anyhow!("Host did not start the session"));
     };
     let _ = events.send(Event::Host(Box::new(host.clone()))).await;
@@ -718,49 +729,61 @@ async fn connect_once(
     }
 
     let _ = events.send(Event::Progress("Networking")).await;
-    let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = loop {
-        match read.next().await {
-            Some(Ok(Message::Text(t))) => {
-                let server: ServerMessage =
-                    serde_json::from_str(&t).context("Invalid signaling message")?;
-                match server {
-                    ServerMessage::UdpReady {
-                        address,
-                        port,
-                        token,
-                        codec,
-                        audio,
-                        mtu: _,
-                        video_repair,
-                    } => {
-                        break (
-                            address,
-                            port,
-                            token,
-                            codec,
-                            audio,
-                            video_repair.unwrap_or(false),
-                        );
+    let (address, port, token_hex, ready_codec, audio_enabled, video_repair) =
+        if let Some(udp) = prestarted_udp {
+            (
+                udp.address,
+                udp.port,
+                udp.token,
+                udp.codec,
+                udp.audio,
+                udp.video_repair.unwrap_or(false),
+            )
+        } else {
+            loop {
+                match read.next().await {
+                    Some(Ok(Message::Text(t))) => {
+                        let server: ServerMessage =
+                            serde_json::from_str(&t).context("Invalid signaling message")?;
+                        match server {
+                            ServerMessage::UdpReady {
+                                address,
+                                port,
+                                token,
+                                codec,
+                                audio,
+                                mtu: _,
+                                video_repair,
+                            } => {
+                                break (
+                                    address,
+                                    port,
+                                    token,
+                                    codec,
+                                    audio,
+                                    video_repair.unwrap_or(false),
+                                );
+                            }
+                            ServerMessage::AudioOutputs {
+                                outputs,
+                                selectedId,
+                            } => {
+                                let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
+                            }
+                            ServerMessage::End { reason } => return Ok(reason),
+                            ServerMessage::Hello { .. }
+                            | ServerMessage::Clipboard { .. }
+                            | ServerMessage::UdpFeedback { .. } => {}
+                        }
                     }
-                    ServerMessage::AudioOutputs {
-                        outputs,
-                        selectedId,
-                    } => {
-                        let _ = events.send(Event::AudioOutputs(outputs, selectedId)).await;
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err(anyhow!("Host closed before UDP session was ready"));
                     }
-                    ServerMessage::End { reason } => return Ok(reason),
-                    ServerMessage::Hello { .. }
-                    | ServerMessage::Clipboard { .. }
-                    | ServerMessage::UdpFeedback { .. } => {}
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e.into()),
                 }
             }
-            Some(Ok(Message::Close(_))) | None => {
-                return Err(anyhow!("Host closed before UDP session was ready"));
-            }
-            Some(Ok(_)) => {}
-            Some(Err(e)) => return Err(e.into()),
-        }
-    };
+        };
 
     trace.mark("udp_ready_received");
     let token = parse_udp_token(&token_hex)?;
@@ -3108,6 +3131,27 @@ mod tests {
         let first = rustls_client_config().expect("native TLS roots");
         let second = rustls_client_config().expect("cached native TLS roots");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn udp_offer_intersection_matches_post_hello_codec_order() {
+        let hosts: [Vec<String>; 3] = [
+            vec!["HEVC".into(), "h264".into()],
+            vec!["h264".into(), "HEVC".into()],
+            vec!["AV1".into(), "HEVC".into(), "h264".into()],
+        ];
+        for host in hosts {
+            for preference in [None, Some("hevc"), Some("h264")] {
+                let failed = FailedCodecs::default();
+                let offered = offered_codecs(preference, &failed);
+                let intersected: Vec<&str> = offered
+                    .iter()
+                    .copied()
+                    .filter(|id| host.iter().any(|name| name.eq_ignore_ascii_case(id)))
+                    .collect();
+                assert_eq!(intersected, requested_codecs(&host, preference, &failed));
+            }
+        }
     }
 
     #[test]
