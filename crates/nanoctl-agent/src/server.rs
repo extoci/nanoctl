@@ -38,6 +38,34 @@ pub(crate) static WS_CONTROL_TIMING: [std::sync::atomic::AtomicU64; 8] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+#[cfg(all(test, feature = "udp"))]
+pub(crate) static WS_BINARY_CONTROL_TIMING: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(all(test, feature = "udp"))]
+fn record_ws_input_timing(
+    counters: &[std::sync::atomic::AtomicU64; 8],
+    received_us: u64,
+    parse_ns: u64,
+    decode_ns: u64,
+    handle_ns: u64,
+) {
+    use std::sync::atomic::Ordering;
+    let total_us = crate::input_timing::mono_us().saturating_sub(received_us);
+    for (counter, value) in counters.iter().zip([
+        1,
+        parse_ns,
+        decode_ns,
+        handle_ns,
+        total_us.saturating_sub(handle_ns / 1_000),
+        total_us,
+        0,
+        0,
+    ]) {
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+}
+
 fn parse_resume_token(query: Option<&str>) -> Option<String> {
     query?
         .split('&')
@@ -230,6 +258,7 @@ impl ServerState {
         ))
         .unwrap();
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
+        capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
         let node = self.node.read().await;
         let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
@@ -845,8 +874,21 @@ async fn session(
                 }
             }
             message = recv_ws(&mut socket) => {
+                #[cfg(test)]
+                let ws_received_us = crate::input_timing::mono_us();
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
+                    #[cfg(feature = "udp")]
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Some(udp) = &udp_session {
+                            #[cfg(test)]
+                            let started = std::time::Instant::now();
+                            udp.handle_reliable_control(&bytes).await;
+                            #[cfg(test)]
+                            record_ws_input_timing(&WS_BINARY_CONTROL_TIMING, ws_received_us, 0, 0, started.elapsed().as_nanos() as u64);
+                        }
+                        continue;
+                    }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                     _ => {
                         #[cfg(feature = "udp")]
@@ -859,21 +901,10 @@ async fn session(
                     }
                 };
                 #[cfg(test)]
-                let ws_received_us = crate::input_timing::mono_us();
-                #[cfg(test)]
                 let parse_started = std::time::Instant::now();
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
                 #[cfg(test)]
                 let parse_ns = parse_started.elapsed().as_nanos() as u64;
-                #[cfg(test)]
-                if message["type"] == "udp-control" {
-                    use std::sync::atomic::Ordering;
-                    WS_CONTROL_TIMING[0].fetch_add(1, Ordering::Relaxed);
-                    WS_CONTROL_TIMING[1].fetch_add(parse_ns, Ordering::Relaxed);
-                    if let Some(sent) = message.get("bench_send_us").and_then(Value::as_u64) {
-                        WS_CONTROL_TIMING[4].fetch_add(ws_received_us.saturating_sub(sent), Ordering::Relaxed);
-                    }
-                }
                 if crate::flight_recorder::enabled() {
                     let msg_type = message
                         .get("type")
@@ -1023,16 +1054,7 @@ async fn session(
                                 #[cfg(test)]
                                 let handle_ns = handle_started.elapsed().as_nanos() as u64;
                                 #[cfg(test)]
-                                {
-                                    use std::sync::atomic::Ordering;
-                                    WS_CONTROL_TIMING[2].fetch_add(decode_ns, Ordering::Relaxed);
-                                    WS_CONTROL_TIMING[3].fetch_add(handle_ns, Ordering::Relaxed);
-                                    if let Some(sent) = message.get("bench_send_us").and_then(Value::as_u64) {
-                                        let now = crate::input_timing::mono_us();
-                                        WS_CONTROL_TIMING[5].fetch_add(now.saturating_sub(sent).saturating_sub(handle_ns / 1_000), Ordering::Relaxed);
-                                        WS_CONTROL_TIMING[6].fetch_add(now.saturating_sub(sent), Ordering::Relaxed);
-                                    }
-                                }
+                                record_ws_input_timing(&WS_CONTROL_TIMING, ws_received_us, parse_ns, decode_ns, handle_ns);
                             }
                         } else if let Some(text) = message.get("text").and_then(|v| v.as_str()) {
                             udp.handle_reliable_control(text.as_bytes()).await;

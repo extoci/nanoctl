@@ -102,6 +102,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub binaryInput: Option<bool>,
     #[serde(default)]
+    pub binaryWebSocketInput: Option<bool>,
+    #[serde(default)]
     pub gamepad: Option<bool>,
     #[serde(default)]
     pub displays: Vec<DisplayInfo>,

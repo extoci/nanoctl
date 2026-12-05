@@ -106,6 +106,11 @@ mod windows {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+    static WS_CLIENT_TIMING: [[std::sync::atomic::AtomicU64; 5]; 2] =
+        [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 2];
+    static DIRECT_DISPATCH_STATS: [std::sync::atomic::AtomicU64; 6] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
     const VK_LBUTTON: i32 = 0x01;
     const VK_W: i32 = 0x57;
     const VK_A: i32 = 0x41;
@@ -798,11 +803,26 @@ mod windows {
         key: &str,
         vk: i32,
         down: bool,
+        binary: bool,
     ) -> anyhow::Result<Option<Duration>> {
         use base64::Engine as _;
         let started = Instant::now();
-        let message = serde_json::json!({"type":"udp-control", "base64":base64::engine::general_purpose::STANDARD.encode(encode_key_ex(code, key, down)), "bench_send_us":crate::input_timing::mono_us()});
-        ws_send_text(stream, &message.to_string()).await?;
+        let serialize_started = Instant::now();
+        let payload = encode_key_ex(code, key, down);
+        let text = (!binary).then(|| serde_json::json!({"type":"udp-control", "base64":base64::engine::general_purpose::STANDARD.encode(&payload)}).to_string());
+        let serialize_ns = serialize_started.elapsed().as_nanos() as u64;
+        let send_started = Instant::now();
+        if let Some(text) = text {
+            ws_send_text(stream, &text).await?;
+        } else {
+            ws_send_frame(stream, 2, &payload).await?;
+        }
+        let send_ns = send_started.elapsed().as_nanos() as u64;
+        WS_CLIENT_TIMING[usize::from(binary)][0].fetch_add(1, AtomicOrdering::Relaxed);
+        WS_CLIENT_TIMING[usize::from(binary)][1].fetch_add(serialize_ns, AtomicOrdering::Relaxed);
+        WS_CLIENT_TIMING[usize::from(binary)][2].fetch_max(serialize_ns, AtomicOrdering::Relaxed);
+        WS_CLIENT_TIMING[usize::from(binary)][3].fetch_add(send_ns, AtomicOrdering::Relaxed);
+        WS_CLIENT_TIMING[usize::from(binary)][4].fetch_max(send_ns, AtomicOrdering::Relaxed);
         Ok(observer
             .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
             .await)
@@ -814,12 +834,50 @@ mod windows {
         code: &str,
         key: &str,
         vk: i32,
+        binary: bool,
     ) -> anyhow::Result<(Duration, Duration)> {
         anyhow::ensure!(!key_down(vk), "key is not neutral before probe");
-        let down = websocket_edge(observer, stream, code, key, vk, true).await;
+        let down = websocket_edge(observer, stream, code, key, vk, true, binary).await;
         tokio::time::sleep(Duration::from_millis(14)).await;
         // Attempt release even when the press write or observation failed.
-        let up = websocket_edge(observer, stream, code, key, vk, false).await;
+        let up = websocket_edge(observer, stream, code, key, vk, false, binary).await;
+        confirmed_pair(down, up)
+    }
+
+    async fn direct_edge(
+        observer: &InputObserver,
+        input: &mut crate::input::InputController,
+        code: &str,
+        key: &str,
+        vk: i32,
+        down: bool,
+    ) -> anyhow::Result<Option<Duration>> {
+        let started = Instant::now();
+        let payload = encode_key_ex(code, key, down);
+        let dispatch_started = Instant::now();
+        let result = input.dispatch(&payload, crate::input::InputLane::Reliable);
+        let dispatch_ns = dispatch_started.elapsed().as_nanos() as u64;
+        let offset = if down { 0 } else { 3 };
+        DIRECT_DISPATCH_STATS[offset].fetch_add(1, AtomicOrdering::Relaxed);
+        DIRECT_DISPATCH_STATS[offset + 1].fetch_add(dispatch_ns, AtomicOrdering::Relaxed);
+        DIRECT_DISPATCH_STATS[offset + 2].fetch_max(dispatch_ns, AtomicOrdering::Relaxed);
+        result?;
+        Ok(observer
+            .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
+            .await)
+    }
+
+    async fn measure_direct_key(
+        observer: &InputObserver,
+        input: &mut crate::input::InputController,
+        code: &str,
+        key: &str,
+        vk: i32,
+    ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(!key_down(vk), "direct key probe is not neutral");
+        let down = direct_edge(observer, input, code, key, vk, true).await;
+        tokio::time::sleep(Duration::from_millis(14)).await;
+        let up = direct_edge(observer, input, code, key, vk, false).await;
         confirmed_pair(down, up)
     }
 
@@ -1060,7 +1118,9 @@ mod windows {
         }));
         let observer = InputObserver::start();
         for _ in 0..8 {
-            measure_websocket_key(&observer, &mut websocket, "KeyW", "w", VK_W).await?;
+            for binary in [false, true] {
+                measure_websocket_key(&observer, &mut websocket, "KeyW", "w", VK_W, binary).await?;
+            }
         }
         let keys = [
             (VK_W, "KeyW", "w"),
@@ -1070,6 +1130,8 @@ mod windows {
         ];
         let mut downs = Measurements::default();
         let mut ups = Measurements::default();
+        let mut binary_downs = Measurements::default();
+        let mut binary_ups = Measurements::default();
         let mut pings = Measurements::default();
         for _ in 0..64 {
             let started = Instant::now();
@@ -1077,17 +1139,69 @@ mod windows {
             anyhow::ensure!(ws_recv_opcode(&mut websocket).await? == 10, "missing pong");
             pings.record(Some(started.elapsed()));
         }
+        // The allocation scope serializes benchmark runs. Reset maxima after
+        // warm-up, since a maximum cannot be recovered with a counter delta.
+        for counter in &crate::session_input::FAST_KEY_STATS {
+            counter.store(0, AtomicOrdering::Relaxed);
+        }
+        for counters in &WS_CLIENT_TIMING {
+            for counter in counters {
+                counter.store(0, AtomicOrdering::Relaxed);
+            }
+        }
+        for counter in &DIRECT_DISPATCH_STATS {
+            counter.store(0, AtomicOrdering::Relaxed);
+        }
+        let mut direct_input = crate::input::InputController::new()?;
+        let mut direct_downs = Measurements::default();
+        let mut direct_ups = Measurements::default();
         let ws_before = crate::input_timing::snapshot(&crate::server::WS_CONTROL_TIMING);
         let fast_before = crate::input_timing::snapshot(&crate::session_input::FAST_KEY_STATS);
+        let binary_before = crate::input_timing::snapshot(&crate::server::WS_BINARY_CONTROL_TIMING);
         let video_started = Instant::now();
         let video_before = delivered.load(AtomicOrdering::Relaxed);
         for index in 0..64 {
             let (vk, code, key) = keys[index % keys.len()];
             let before = delivered.load(AtomicOrdering::Relaxed);
-            let (down, up) =
-                measure_websocket_key(&observer, &mut websocket, code, key, vk).await?;
-            downs.record(Some(down));
-            ups.record(Some(up));
+            // Every key is tested through all methods. Rotate the first method
+            // on each group so binary/text are not tied to key or run order.
+            for offset in 0..3 {
+                let method = (offset + index) % 3;
+                let measured = match method {
+                    0 => {
+                        measure_websocket_key(&observer, &mut websocket, code, key, vk, false).await
+                    }
+                    1 => {
+                        measure_websocket_key(&observer, &mut websocket, code, key, vk, true).await
+                    }
+                    _ => measure_direct_key(&observer, &mut direct_input, code, key, vk).await,
+                };
+                let (down_samples, up_samples) = match method {
+                    0 => (&mut downs, &mut ups),
+                    1 => (&mut binary_downs, &mut binary_ups),
+                    _ => (&mut direct_downs, &mut direct_ups),
+                };
+                match measured {
+                    Ok((down, up)) => {
+                        down_samples.record(Some(down));
+                        up_samples.record(Some(up));
+                    }
+                    Err(error) => {
+                        down_samples.record(None);
+                        up_samples.record(None);
+                        anyhow::bail!(
+                            "comparison method {method} failed after {} attempts, {} successes, {} failed probes: {error}",
+                            down_samples.attempted,
+                            down_samples.samples.len(),
+                            down_samples.attempted - down_samples.samples.len()
+                        );
+                    }
+                }
+                anyhow::ensure!(
+                    !key_down(vk),
+                    "key release unconfirmed between comparison methods"
+                );
+            }
             // Check every eight probes so a short initial burst cannot qualify.
             if index % 8 == 0 {
                 let deadline = Instant::now();
@@ -1102,38 +1216,25 @@ mod windows {
                 );
             }
         }
+        // A pong confirms the server finished every earlier control frame
+        // before the interval counters are read.
         ws_send_frame(&mut websocket, 9, b"measurement-end").await?;
         ws_recv_opcode(&mut websocket).await?;
         let ws_timing = crate::input_timing::delta(&crate::server::WS_CONTROL_TIMING, ws_before);
         let fast_key_stats =
             crate::input_timing::delta(&crate::session_input::FAST_KEY_STATS, fast_before);
-        let mut direct_input = crate::input::InputController::new()?;
-        let mut direct_downs = Measurements::default();
-        let mut direct_ups = Measurements::default();
-        for index in 0..64 {
-            let (vk, code, key) = keys[index % keys.len()];
-            anyhow::ensure!(!key_down(vk), "direct key probe is not neutral");
-            let mut edges = Vec::new();
-            for down in [true, false] {
-                let started = Instant::now();
-                let result = direct_input.dispatch(
-                    &encode_key_ex(code, key, down),
-                    crate::input::InputLane::Reliable,
-                );
-                let observed = observer
-                    .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
-                    .await;
-                edges.push(result.map(|_| observed));
-                if down {
-                    tokio::time::sleep(Duration::from_millis(14)).await;
-                }
-            }
-            let up = edges.pop().unwrap();
-            let down = edges.pop().unwrap();
-            let (down, up) = confirmed_pair(down, up)?;
-            direct_downs.record(Some(down));
-            direct_ups.record(Some(up));
-        }
+        let ws_client_timing = [
+            crate::input_timing::snapshot(&WS_CLIENT_TIMING[0]),
+            crate::input_timing::snapshot(&WS_CLIENT_TIMING[1]),
+        ];
+        let binary_ws_timing =
+            crate::input_timing::delta(&crate::server::WS_BINARY_CONTROL_TIMING, binary_before);
+        let direct_dispatch_stats = crate::input_timing::snapshot(&DIRECT_DISPATCH_STATS);
+        anyhow::ensure!(
+            ws_timing[0] == (downs.attempted * 2) as u64
+                && binary_ws_timing[0] == (binary_downs.attempted * 2) as u64,
+            "server profiling did not cover all text and binary input edges"
+        );
         let video_bytes = delivered.load(AtomicOrdering::Relaxed) - video_before;
         let video_seconds = video_started.elapsed().as_secs_f64();
         anyhow::ensure!(
@@ -1141,8 +1242,13 @@ mod windows {
             "insufficient synthetic video delivery: {video_bytes} bytes in {video_seconds:.3}s"
         );
         let summaries = std::collections::BTreeMap::from([
-            ("websocket_gaming.key_down_full_path", downs.summary()?),
-            ("websocket_gaming.key_up_full_path", ups.summary()?),
+            ("websocket_gaming.key_down_text_path", downs.summary()?),
+            (
+                "websocket_gaming.key_down_binary_path",
+                binary_downs.summary()?,
+            ),
+            ("websocket_gaming.key_up_binary_path", binary_ups.summary()?),
+            ("websocket_gaming.key_up_text_path", ups.summary()?),
             (
                 "websocket_gaming.websocket_ping_roundtrip",
                 pings.summary()?,
@@ -1156,7 +1262,34 @@ mod windows {
                 direct_ups.summary()?,
             ),
         ]);
-        let report = serde_json::json!({"summaries": summaries, "ws_control_timing":ws_timing, "fast_key_stats":fast_key_stats, "video": {"workload":"synthetic 1080p60 gaming UDP", "fps":60, "target_kbps":25000, "delivered_bytes":video_bytes, "measurement_seconds":video_seconds}});
+        let server_timing = |values: [u64; 8]| {
+            serde_json::json!({
+                "edges":values[0], "parse_ns":values[1], "decode_ns":values[2], "handle_ns":values[3],
+                "before_handle_us":values[4], "receive_to_handled_us":values[5],
+            })
+        };
+        let client_timing = |values: [u64; 5]| {
+            serde_json::json!({
+                "edges":values[0], "serialization_ns":values[1], "max_serialization_ns":values[2],
+                "send_ns":values[3], "max_send_ns":values[4],
+            })
+        };
+        let report = serde_json::json!({
+            "summaries": summaries,
+            "ws_text_control_timing":server_timing(ws_timing),
+            "ws_binary_control_timing":server_timing(binary_ws_timing),
+            "ws_client_timing":{"text":client_timing(ws_client_timing[0]), "binary":client_timing(ws_client_timing[1])},
+            "fast_key_stats":{
+                "attempts":fast_key_stats[0], "ordering_busy":fast_key_stats[1], "lock_busy":fast_key_stats[2],
+                "recheck_busy":fast_key_stats[3], "dispatched":fast_key_stats[4], "dispatch_ns":fast_key_stats[5], "max_dispatch_ns":fast_key_stats[6],
+                "under_10us":fast_key_stats[7], "under_50us":fast_key_stats[8], "under_200us":fast_key_stats[9], "at_least_200us":fast_key_stats[10],
+            },
+            "direct_dispatch_stats":{
+                "down":{"edges":direct_dispatch_stats[0], "dispatch_ns":direct_dispatch_stats[1], "max_dispatch_ns":direct_dispatch_stats[2]},
+                "up":{"edges":direct_dispatch_stats[3], "dispatch_ns":direct_dispatch_stats[4], "max_dispatch_ns":direct_dispatch_stats[5]},
+            },
+            "video":{"workload":"synthetic 1080p60 gaming UDP", "fps":60, "target_kbps":25000, "delivered_bytes":video_bytes, "measurement_seconds":video_seconds},
+        });
         println!(
             "websocket-input-benchmark {}",
             serde_json::to_string_pretty(&report)?
