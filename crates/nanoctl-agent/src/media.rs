@@ -1375,7 +1375,7 @@ struct ActiveEncoder {
     needs_initial_idr: bool,
 }
 
-struct EncoderBackend {
+pub(crate) struct EncoderBackend {
     active: Option<ActiveEncoder>,
     remaining_hardware: &'static [HardwareBackend],
     preference: EncoderPreference,
@@ -2891,7 +2891,7 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
-    fn software_selected(
+    pub(crate) fn software_selected(
         force_openh264: bool,
         bitrate_kbps: u32,
         max_fps: u16,
@@ -2971,7 +2971,7 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
-    fn encode(
+    pub(crate) fn encode(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {

@@ -626,6 +626,9 @@ mod windows {
         wheel_phases: std::collections::BTreeMap<String, workload::Phase>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
+        encoder_frames: u64,
+        encoder_bytes: u64,
+
     }
 
     #[derive(Serialize)]
@@ -1000,6 +1003,7 @@ mod windows {
         clip_cursor: bool,
         session: Option<UdpHostSession>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
+        encoder_threads: Vec<std::thread::JoinHandle<anyhow::Result<()>>>,
     }
 
     impl ScenarioGuard {
@@ -1015,6 +1019,7 @@ mod windows {
                 clip_cursor: false,
                 session: None,
                 tasks: Vec::new(),
+                encoder_threads: Vec::new(),
             })
         }
 
@@ -1033,6 +1038,13 @@ mod windows {
             if let Some(session) = self.session.take() {
                 tokio::time::timeout(WS_DEADLINE * 2, session.close()).await?;
             }
+            for thread in self.encoder_threads.drain(..) {
+                match thread.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => failure = Some(error),
+                    Err(_) => failure = Some(anyhow::anyhow!("encoder load thread panicked")),
+                }
+            }
             failure.map_or(Ok(()), Err)
         }
     }
@@ -1042,6 +1054,10 @@ mod windows {
             for task in &self.tasks {
                 task.abort();
             }
+            // Encoder threads only consume CPU; they never inject input or own
+            // the benchmark window. Error paths may detach one briefly until
+            // process exit rather than deadlocking Drop behind an encoder call.
+            self.encoder_threads.clear();
             // UdpHostSession::drop revokes input and aborts its workers.
             drop(self.session.take());
             if self.clip_cursor {
@@ -1211,6 +1227,85 @@ mod windows {
                 }
             }
         })
+    }
+
+    fn spawn_encoder_input_load(
+        stop: Arc<AtomicBool>,
+        frames: Arc<std::sync::atomic::AtomicU64>,
+        bytes: Arc<std::sync::atomic::AtomicU64>,
+    ) -> std::thread::JoinHandle<anyhow::Result<()>> {
+        std::thread::Builder::new()
+            .name("nanoctl-input-bench-encoder".into())
+            .spawn(move || {
+                const WIDTH: u32 = 1920;
+                const HEIGHT: u32 = 1080;
+                let width = WIDTH as usize;
+                let height = HEIGHT as usize;
+                let mut base = vec![0_u8; width * height * 4];
+                // Deterministic high-frequency texture: dense detail keeps the
+                // encoder honest better than flat synthetic color blocks.
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = (y * width + x) * 4;
+                        let noise =
+                            ((x as u32).wrapping_mul(37) ^ (y as u32).wrapping_mul(91)) as u8;
+                        base[offset] = ((x / 7 + y / 3) as u8).wrapping_add(noise);
+                        base[offset + 1] = ((x / 5 + y / 11) as u8).wrapping_add(noise / 2);
+                        base[offset + 2] = ((x / 13 + y / 17) as u8).wrapping_add(255 - noise);
+                        base[offset + 3] = 255;
+                    }
+                }
+                let mut frame = vec![0_u8; width * height * 4];
+                let mut encoder = crate::media::EncoderBackend::software_selected(
+                    false,
+                    25_000,
+                    60,
+                    crate::config::LatencyMode::Responsiveness,
+                    (WIDTH, HEIGHT),
+                )?;
+                let frame_interval = Duration::from_micros(16_666);
+                let mut index = 0_u32;
+                while !stop.load(AtomicOrdering::Acquire) {
+                    let started = Instant::now();
+                    // Horizontal camera pan makes most macroblocks move every frame,
+                    // while the moving sprites add localized occlusion/detail.
+                    let shift = ((index as usize) * 7) % width;
+                    for y in 0..height {
+                        let row = y * width * 4;
+                        let split = row + (width - shift) * 4;
+                        let next = row + width * 4;
+                        frame[row + shift * 4..next].copy_from_slice(&base[row..split]);
+                        frame[row..row + shift * 4].copy_from_slice(&base[split..next]);
+                    }
+                    for sprite in 0..5_u32 {
+                        let sx = ((index.wrapping_mul(11 + sprite * 5) + sprite * 311) as usize)
+                            % (width - 180);
+                        let sy = ((index.wrapping_mul(7 + sprite * 3) + sprite * 197) as usize)
+                            % (height - 120);
+                        for y in sy..sy + 120 {
+                            for x in sx..sx + 180 {
+                                let offset = (y * width + x) * 4;
+                                frame[offset] = (x as u8).wrapping_add(index as u8);
+                                frame[offset + 1] = (y as u8).wrapping_add(sprite as u8 * 31);
+                                frame[offset + 2] = 255_u8.wrapping_sub(index as u8);
+                                frame[offset + 3] = 255;
+                            }
+                        }
+                    }
+                    let image =
+                        crate::display::ImageBuffer::from_raw(WIDTH, HEIGHT, frame.as_slice())
+                            .ok_or_else(|| anyhow::anyhow!("invalid synthetic encoder frame"))?;
+                    let encoded = encoder.encode(&image)?;
+                    frames.fetch_add(1, AtomicOrdering::Relaxed);
+                    bytes.fetch_add(encoded.bytes.len() as u64, AtomicOrdering::Relaxed);
+                    index = index.wrapping_add(1);
+                    if started.elapsed() < frame_interval {
+                        std::thread::sleep(frame_interval - started.elapsed());
+                    }
+                }
+                Ok(())
+            })
+            .expect("cannot spawn input benchmark encoder thread")
     }
 
     fn spawn_udp_drain(
@@ -1440,6 +1535,17 @@ mod windows {
         let drain = spawn_udp_drain(client.clone(), stop.clone());
         let video =
             video_load.then(|| spawn_gaming_video_load(session.test_sink.clone(), stop.clone()));
+        let encoder_enabled =
+            video_load && std::env::var_os("NANOCTL_INPUT_BENCH_ENCODER").is_some();
+        let encoder_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let encoder_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if encoder_enabled {
+            guard.encoder_threads.push(spawn_encoder_input_load(
+                stop.clone(),
+                encoder_frames.clone(),
+                encoder_bytes.clone(),
+            ));
+        }
 
         // Background mouse motion is part of the gaming workload: discrete WASD and
         // click events must not queue behind a 120 Hz aim stream.
@@ -1712,6 +1818,13 @@ mod windows {
             gamepad_phases.values().all(|phase| phase.complete),
             "gamepad load incomplete during measured phases: {gamepad_phases:?}"
         );
+        if encoder_enabled {
+            anyhow::ensure!(
+                encoder_frames.load(AtomicOrdering::Relaxed) >= 30,
+                "software encoder load did not encode the continuous synthetic frame stream"
+            );
+        }
+
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -1766,6 +1879,9 @@ mod windows {
                 gamepad_reports: gamepad_report_count,
                 gamepad_phases,
                 wheel_phases,
+                encoder_frames: encoder_frames.load(AtomicOrdering::Relaxed),
+                encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
+
             },
         );
         Ok(())
@@ -1809,7 +1925,7 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 3,
+            schema_version: 4,
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,
