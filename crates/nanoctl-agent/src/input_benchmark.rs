@@ -63,6 +63,43 @@ impl Measurements {
     }
 }
 
+const WS_DEADLINE: Duration = Duration::from_secs(3);
+
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> anyhow::Result<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(WS_DEADLINE, async {
+        let mut header = [0; 2];
+        reader.read_exact(&mut header).await?;
+        anyhow::ensure!(
+            header[0] & 0xf0 == 0x80,
+            "fragmented or extended WebSocket frame unsupported"
+        );
+        anyhow::ensure!(header[1] & 0x80 == 0, "server frame must not be masked");
+        let opcode = header[0] & 0x0f;
+        anyhow::ensure!(
+            matches!(opcode, 1 | 2 | 8 | 9 | 10),
+            "unsupported WebSocket opcode"
+        );
+        let len = match header[1] {
+            126 => u64::from(reader.read_u16().await?),
+            127 => reader.read_u64().await?,
+            n => u64::from(n),
+        };
+        anyhow::ensure!(len <= 1024 * 1024, "WebSocket frame exceeds 1 MiB");
+        anyhow::ensure!(
+            opcode < 8 || len <= 125,
+            "oversized WebSocket control frame"
+        );
+        let mut payload = vec![0; len as usize];
+        reader.read_exact(&mut payload).await?;
+        Ok((opcode, payload))
+    })
+    .await?
+}
+
 #[cfg(all(target_os = "windows", feature = "media"))]
 mod windows {
     use super::super::*;
@@ -173,14 +210,22 @@ mod windows {
             })
         }
 
-        async fn stop(&mut self) {
+        async fn stop(&mut self) -> anyhow::Result<()> {
+            let mut failure = None;
             for task in self.tasks.drain(..) {
                 task.abort();
-                let _ = task.await;
+                match tokio::time::timeout(WS_DEADLINE, task).await {
+                    Ok(Err(error)) if !error.is_cancelled() => {
+                        failure = Some(anyhow::anyhow!("benchmark load panicked: {error}"))
+                    }
+                    Err(error) => failure = Some(error.into()),
+                    _ => {}
+                }
             }
             if let Some(session) = self.session.take() {
-                session.close().await;
+                tokio::time::timeout(WS_DEADLINE * 2, session.close()).await?;
             }
+            failure.map_or(Ok(()), Err)
         }
     }
 
@@ -576,7 +621,7 @@ mod windows {
         }
 
         stop.store(true, AtomicOrdering::Release);
-        guard.stop().await;
+        guard.stop().await?;
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -655,8 +700,6 @@ mod windows {
         }
     }
 
-    const WS_DEADLINE: Duration = Duration::from_secs(3);
-
     async fn ws_connect_control(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream =
@@ -711,26 +754,29 @@ mod windows {
         ws_send_frame(stream, 1, text.as_bytes()).await
     }
 
-    async fn ws_recv_json(stream: &mut tokio::net::TcpStream) -> anyhow::Result<serde_json::Value> {
-        use tokio::io::AsyncReadExt;
+    async fn ws_recv(stream: &mut tokio::net::TcpStream, expected: u8) -> anyhow::Result<Vec<u8>> {
         tokio::time::timeout(WS_DEADLINE, async {
-            let mut header = [0; 2];
-            stream.read_exact(&mut header).await?;
-            anyhow::ensure!(
-                header[0] == 0x81 && header[1] & 0x80 == 0,
-                "expected unfragmented text frame"
-            );
-            let len = match header[1] {
-                126 => u64::from(stream.read_u16().await?),
-                127 => stream.read_u64().await?,
-                n => u64::from(n),
-            };
-            anyhow::ensure!(len <= 1024 * 1024, "WebSocket frame too large");
-            let mut payload = vec![0; len as usize];
-            stream.read_exact(&mut payload).await?;
-            Ok(serde_json::from_slice(&payload)?)
+            loop {
+                let (opcode, payload) = read_ws_frame(stream).await?;
+                match opcode {
+                    8 => anyhow::bail!("WebSocket closed during benchmark"),
+                    9 => ws_send_frame(stream, 10, &payload).await?,
+                    _ if opcode == expected => return Ok(payload),
+                    10 | 1 | 2 => {}
+                    _ => unreachable!(),
+                }
+            }
         })
         .await?
+    }
+
+    async fn ws_recv_json(stream: &mut tokio::net::TcpStream) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&ws_recv(stream, 1).await?)?)
+    }
+
+    async fn ws_recv_opcode(stream: &mut tokio::net::TcpStream) -> anyhow::Result<u8> {
+        ws_recv(stream, 10).await?;
+        Ok(10)
     }
 
     // Both transports use this check before the next method can inject a key.
@@ -755,7 +801,7 @@ mod windows {
     ) -> anyhow::Result<Option<Duration>> {
         use base64::Engine as _;
         let started = Instant::now();
-        let message = serde_json::json!({"type":"udp-control", "base64":base64::engine::general_purpose::STANDARD.encode(encode_key_ex(code, key, down))});
+        let message = serde_json::json!({"type":"udp-control", "base64":base64::engine::general_purpose::STANDARD.encode(encode_key_ex(code, key, down)), "bench_send_us":crate::input_timing::mono_us()});
         ws_send_text(stream, &message.to_string()).await?;
         Ok(observer
             .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
@@ -821,6 +867,7 @@ mod windows {
                     let stopped = runtime.block_on(async { tokio::time::timeout(WS_DEADLINE * 2, cleanup_state.stop()).await });
                     runtime.shutdown_timeout(WS_DEADLINE);
                     stopped?;
+                    anyhow::ensure!(!cleanup_state.shutdown_failed.load(AtomicOrdering::Acquire), "active session teardown failed");
                     result.map_err(|_| anyhow::anyhow!("benchmark server panicked"))?
                 })();
                 let _ = done_tx.send(result.map_err(|error| error.to_string()));
@@ -1023,6 +1070,15 @@ mod windows {
         ];
         let mut downs = Measurements::default();
         let mut ups = Measurements::default();
+        let mut pings = Measurements::default();
+        for _ in 0..64 {
+            let started = Instant::now();
+            ws_send_frame(&mut websocket, 9, b"x").await?;
+            anyhow::ensure!(ws_recv_opcode(&mut websocket).await? == 10, "missing pong");
+            pings.record(Some(started.elapsed()));
+        }
+        let ws_before = crate::input_timing::snapshot(&crate::server::WS_CONTROL_TIMING);
+        let fast_before = crate::input_timing::snapshot(&crate::session_input::FAST_KEY_STATS);
         let video_started = Instant::now();
         let video_before = delivered.load(AtomicOrdering::Relaxed);
         for index in 0..64 {
@@ -1046,6 +1102,38 @@ mod windows {
                 );
             }
         }
+        ws_send_frame(&mut websocket, 9, b"measurement-end").await?;
+        ws_recv_opcode(&mut websocket).await?;
+        let ws_timing = crate::input_timing::delta(&crate::server::WS_CONTROL_TIMING, ws_before);
+        let fast_key_stats =
+            crate::input_timing::delta(&crate::session_input::FAST_KEY_STATS, fast_before);
+        let mut direct_input = crate::input::InputController::new()?;
+        let mut direct_downs = Measurements::default();
+        let mut direct_ups = Measurements::default();
+        for index in 0..64 {
+            let (vk, code, key) = keys[index % keys.len()];
+            anyhow::ensure!(!key_down(vk), "direct key probe is not neutral");
+            let mut edges = Vec::new();
+            for down in [true, false] {
+                let started = Instant::now();
+                let result = direct_input.dispatch(
+                    &encode_key_ex(code, key, down),
+                    crate::input::InputLane::Reliable,
+                );
+                let observed = observer
+                    .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
+                    .await;
+                edges.push(result.map(|_| observed));
+                if down {
+                    tokio::time::sleep(Duration::from_millis(14)).await;
+                }
+            }
+            let up = edges.pop().unwrap();
+            let down = edges.pop().unwrap();
+            let (down, up) = confirmed_pair(down, up)?;
+            direct_downs.record(Some(down));
+            direct_ups.record(Some(up));
+        }
         let video_bytes = delivered.load(AtomicOrdering::Relaxed) - video_before;
         let video_seconds = video_started.elapsed().as_secs_f64();
         anyhow::ensure!(
@@ -1055,8 +1143,20 @@ mod windows {
         let summaries = std::collections::BTreeMap::from([
             ("websocket_gaming.key_down_full_path", downs.summary()?),
             ("websocket_gaming.key_up_full_path", ups.summary()?),
+            (
+                "websocket_gaming.websocket_ping_roundtrip",
+                pings.summary()?,
+            ),
+            (
+                "websocket_gaming.key_down_direct_floor",
+                direct_downs.summary()?,
+            ),
+            (
+                "websocket_gaming.key_up_direct_floor",
+                direct_ups.summary()?,
+            ),
         ]);
-        let report = serde_json::json!({"summaries": summaries, "video": {"workload":"synthetic 1080p60 gaming UDP", "fps":60, "target_kbps":25000, "delivered_bytes":video_bytes, "measurement_seconds":video_seconds}});
+        let report = serde_json::json!({"summaries": summaries, "ws_control_timing":ws_timing, "fast_key_stats":fast_key_stats, "video": {"workload":"synthetic 1080p60 gaming UDP", "fps":60, "target_kbps":25000, "delivered_bytes":video_bytes, "measurement_seconds":video_seconds}});
         println!(
             "websocket-input-benchmark {}",
             serde_json::to_string_pretty(&report)?
@@ -1067,7 +1167,7 @@ mod windows {
         ws_send_text(&mut websocket, r#"{"type":"end"}"#).await?;
         drop(websocket);
         stop.store(true, AtomicOrdering::Release);
-        owner.guard.stop().await;
+        owner.guard.stop().await?;
         owner.server.as_mut().unwrap().stop()?;
         Ok(())
     }
@@ -1075,6 +1175,7 @@ mod windows {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "benchmark moves the real cursor and injects real input"]
     async fn windows_websocket_gaming_input_latency_benchmark() {
+        let _allocations = crate::test_alloc::AllocationCountingGuard::disabled();
         run_websocket_scenario().await.unwrap();
     }
 }
@@ -1082,6 +1183,36 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn websocket_reader_consumes_short_16bit_and_64bit_payloads() {
+        for (tag, len) in [(7u8, 7usize), (126, 300), (127, 70_000)] {
+            let payload = vec![b'x'; len];
+            let mut bytes = vec![0x81, tag];
+            match tag {
+                126 => bytes.extend_from_slice(&(len as u16).to_be_bytes()),
+                127 => bytes.extend_from_slice(&(len as u64).to_be_bytes()),
+                _ => {}
+            }
+            bytes.extend_from_slice(&payload);
+            bytes.extend_from_slice(&[0x8a, 1, b'p']);
+            let mut reader = bytes.as_slice();
+            assert_eq!(read_ws_frame(&mut reader).await.unwrap(), (1, payload));
+            assert_eq!(read_ws_frame(&mut reader).await.unwrap(), (10, vec![b'p']));
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_reader_rejects_fragmentation_and_oversized_frames() {
+        for bytes in [
+            &[0x01, 0][..],
+            &[0x81, 127, 0, 0, 0, 0, 0, 0x20, 0, 0][..],
+            &[0x89, 126, 0, 126][..],
+        ] {
+            assert!(read_ws_frame(&mut &bytes[..]).await.is_err());
+        }
+    }
 
     #[test]
     fn rejects_empty_and_insufficient_probe_coverage() {

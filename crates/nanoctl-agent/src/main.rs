@@ -1,13 +1,22 @@
 #[cfg(test)]
 pub(crate) mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
 
     static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
     static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COUNTING_ENABLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
+
+    static COUNTING_SCOPE: Mutex<()> = Mutex::new(());
 
     thread_local! {
+        // Snapshot calls are paired around each existing measurement. Keep the
+        // lock for the entire interval, not just while reading the counters.
+        static GLOBAL_MEASUREMENT: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+        static THREAD_MEASUREMENT: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
         static THREAD_ALLOC_EVENTS: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -15,9 +24,11 @@ pub(crate) mod test_alloc {
 
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = THREAD_ALLOC_EVENTS.try_with(|events| events.set(events.get() + 1));
-            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            if COUNTING_ENABLED.load(Ordering::Relaxed) {
+                let _ = THREAD_ALLOC_EVENTS.try_with(|events| events.set(events.get() + 1));
+                ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
             unsafe { System.alloc(layout) }
         }
 
@@ -26,21 +37,130 @@ pub(crate) mod test_alloc {
         }
     }
 
+    pub(crate) struct AllocationCountingGuard {
+        previous: bool,
+        _scope: MutexGuard<'static, ()>,
+    }
+
+    impl AllocationCountingGuard {
+        pub(crate) fn disabled() -> Self {
+            let scope = COUNTING_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
+            Self {
+                previous: COUNTING_ENABLED.swap(false, Ordering::SeqCst),
+                _scope: scope,
+            }
+        }
+    }
+
+    impl Drop for AllocationCountingGuard {
+        fn drop(&mut self) {
+            COUNTING_ENABLED.store(self.previous, Ordering::SeqCst);
+        }
+    }
+
+    // All callers take a before/after pair on the same thread. A measurement
+    // owns this RAII lock between snapshots, so suppression cannot start in
+    // the middle of an interval. Thread exit also releases it after a panic.
+    fn paired_snapshot<T>(
+        scope: &'static std::thread::LocalKey<RefCell<Option<MutexGuard<'static, ()>>>>,
+        read: impl FnOnce() -> T,
+    ) -> T {
+        scope.with(|scope| {
+            let mut active = scope.borrow_mut();
+            if active.is_some() {
+                let result = read();
+                active.take();
+                result
+            } else {
+                *active = Some(COUNTING_SCOPE.lock().unwrap_or_else(|e| e.into_inner()));
+                read()
+            }
+        })
+    }
+
     pub(crate) fn allocation_snapshot() -> (u64, u64) {
-        (
-            ALLOC_EVENTS.load(Ordering::Relaxed),
-            ALLOC_BYTES.load(Ordering::Relaxed),
-        )
+        paired_snapshot(&GLOBAL_MEASUREMENT, || {
+            (
+                ALLOC_EVENTS.load(Ordering::Relaxed),
+                ALLOC_BYTES.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub(crate) fn thread_allocation_snapshot() -> u64 {
-        THREAD_ALLOC_EVENTS.with(Cell::get)
+        paired_snapshot(&THREAD_MEASUREMENT, || THREAD_ALLOC_EVENTS.with(Cell::get))
+    }
+    #[test]
+    fn allocation_scopes_serialize_and_restore_after_panic() {
+        let (measuring_tx, measuring_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let measurement = std::thread::spawn(move || {
+            let _ = allocation_snapshot();
+            measuring_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            let _ = allocation_snapshot();
+        });
+        measuring_rx.recv().unwrap();
+        let (suppressed_tx, suppressed_rx) = std::sync::mpsc::channel();
+        let suppression = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                let _guard = AllocationCountingGuard::disabled();
+                suppressed_tx.send(()).unwrap();
+                panic!("exercise allocation scope unwind");
+            });
+            assert!(result.is_err());
+            // Taking a measurement lock waits for any other suppression scope.
+            let _ = allocation_snapshot();
+            assert!(COUNTING_ENABLED.load(Ordering::SeqCst));
+            let _ = allocation_snapshot();
+        });
+        assert!(
+            suppressed_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err()
+        );
+        finish_tx.send(()).unwrap();
+        suppressed_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        measurement.join().unwrap();
+        suppression.join().unwrap();
     }
 }
 
 #[cfg(test)]
 #[global_allocator]
 static TEST_ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
+
+#[cfg(test)]
+pub(crate) mod input_timing {
+    use std::time::Instant;
+
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+    pub(crate) fn snapshot<const N: usize>(
+        counters: &[std::sync::atomic::AtomicU64; N],
+    ) -> [u64; N] {
+        std::array::from_fn(|i| counters[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+    pub(crate) fn delta<const N: usize>(
+        counters: &[std::sync::atomic::AtomicU64; N],
+        before: [u64; N],
+    ) -> [u64; N] {
+        let after = snapshot(counters);
+        std::array::from_fn(|i| after[i].saturating_sub(before[i]))
+    }
+
+    fn boot() -> &'static Instant {
+        static BOOT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        BOOT.get_or_init(Instant::now)
+    }
+
+    pub(crate) fn mono_us() -> u64 {
+        boot().elapsed().as_micros() as u64
+    }
+}
 
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod adaptive;
