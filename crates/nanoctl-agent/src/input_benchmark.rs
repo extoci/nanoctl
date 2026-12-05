@@ -654,6 +654,429 @@ mod windows {
             std::fs::write(&path, &json).unwrap();
         }
     }
+
+    const WS_DEADLINE: Duration = Duration::from_secs(3);
+
+    async fn ws_connect_control(addr: SocketAddr) -> anyhow::Result<tokio::net::TcpStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream =
+            tokio::time::timeout(WS_DEADLINE, tokio::net::TcpStream::connect(addr)).await??;
+        stream.set_nodelay(true)?;
+        let request = format!(
+            "GET /v1/connect HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nTailscale-User-Login: owner@example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            port = addr.port()
+        );
+        tokio::time::timeout(WS_DEADLINE, stream.write_all(request.as_bytes())).await??;
+        let response = tokio::time::timeout(WS_DEADLINE, async {
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") {
+                anyhow::ensure!(
+                    response.len() < 16 * 1024,
+                    "HTTP upgrade header exceeds 16 KiB"
+                );
+                response.push(stream.read_u8().await?);
+            }
+            anyhow::Ok(response)
+        })
+        .await??;
+        anyhow::ensure!(
+            response.starts_with(b"HTTP/1.1 101 "),
+            "WebSocket upgrade rejected"
+        );
+        Ok(stream)
+    }
+
+    async fn ws_send_frame(
+        stream: &mut tokio::net::TcpStream,
+        opcode: u8,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        anyhow::ensure!(payload.len() <= 65535, "benchmark frame too large");
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        tokio::time::timeout(WS_DEADLINE, stream.write_all(&frame)).await??;
+        Ok(())
+    }
+
+    async fn ws_send_text(stream: &mut tokio::net::TcpStream, text: &str) -> anyhow::Result<()> {
+        ws_send_frame(stream, 1, text.as_bytes()).await
+    }
+
+    async fn ws_recv_json(stream: &mut tokio::net::TcpStream) -> anyhow::Result<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(WS_DEADLINE, async {
+            let mut header = [0; 2];
+            stream.read_exact(&mut header).await?;
+            anyhow::ensure!(
+                header[0] == 0x81 && header[1] & 0x80 == 0,
+                "expected unfragmented text frame"
+            );
+            let len = match header[1] {
+                126 => u64::from(stream.read_u16().await?),
+                127 => stream.read_u64().await?,
+                n => u64::from(n),
+            };
+            anyhow::ensure!(len <= 1024 * 1024, "WebSocket frame too large");
+            let mut payload = vec![0; len as usize];
+            stream.read_exact(&mut payload).await?;
+            Ok(serde_json::from_slice(&payload)?)
+        })
+        .await?
+    }
+
+    // Both transports use this check before the next method can inject a key.
+    fn confirmed_pair(
+        down: anyhow::Result<Option<Duration>>,
+        up: anyhow::Result<Option<Duration>>,
+    ) -> anyhow::Result<(Duration, Duration)> {
+        let up =
+            up?.ok_or_else(|| anyhow::anyhow!("key release timed out; neutral state unconfirmed"))?;
+        let down =
+            down?.ok_or_else(|| anyhow::anyhow!("key press timed out; comparison aborted"))?;
+        Ok((down, up))
+    }
+
+    async fn websocket_edge(
+        observer: &InputObserver,
+        stream: &mut tokio::net::TcpStream,
+        code: &str,
+        key: &str,
+        vk: i32,
+        down: bool,
+    ) -> anyhow::Result<Option<Duration>> {
+        use base64::Engine as _;
+        let started = Instant::now();
+        let message = serde_json::json!({"type":"udp-control", "base64":base64::engine::general_purpose::STANDARD.encode(encode_key_ex(code, key, down))});
+        ws_send_text(stream, &message.to_string()).await?;
+        Ok(observer
+            .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
+            .await)
+    }
+
+    async fn measure_websocket_key(
+        observer: &InputObserver,
+        stream: &mut tokio::net::TcpStream,
+        code: &str,
+        key: &str,
+        vk: i32,
+    ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(!key_down(vk), "key is not neutral before probe");
+        let down = websocket_edge(observer, stream, code, key, vk, true).await;
+        tokio::time::sleep(Duration::from_millis(14)).await;
+        // Attempt release even when the press write or observation failed.
+        let up = websocket_edge(observer, stream, code, key, vk, false).await;
+        confirmed_pair(down, up)
+    }
+
+    struct BenchmarkServer {
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        done: std::sync::mpsc::Receiver<Result<(), String>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        runtime: tokio::runtime::Handle,
+    }
+
+    impl BenchmarkServer {
+        async fn start(
+            state: Arc<crate::server::ServerState>,
+        ) -> anyhow::Result<(Self, SocketAddr)> {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::Builder::new().name("nanoctl-input-bench-server".into()).spawn(move || {
+                let result = (|| -> anyhow::Result<()> {
+                    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+                    let cleanup_state = state.clone();
+                    let server_state = state.clone();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(async move {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                        let addr = listener.local_addr()?;
+                        let _ = started_tx.send((addr, tokio::runtime::Handle::current()));
+                        let app = crate::server::router(server_state, false);
+                        let mut server = tokio::spawn(async move {
+                            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
+                        });
+                        let result = tokio::select! {
+                            result = &mut server => result.map_err(anyhow::Error::from).and_then(|r| r.map_err(anyhow::Error::from)),
+                            _ = shutdown_rx => Ok(()), // A dropped sender also stops the session.
+                        };
+                        // Stop input/media while the runtime and WS task are alive.
+                        let stopped = tokio::time::timeout(WS_DEADLINE * 2, state.stop()).await;
+                        if !server.is_finished() {
+                            server.abort();
+                            let _ = tokio::time::timeout(WS_DEADLINE, server).await;
+                        }
+                        stopped?;
+                        result
+                    })));
+                    // Also covers panic in setup, serving, or the shutdown path.
+                    let stopped = runtime.block_on(async { tokio::time::timeout(WS_DEADLINE * 2, cleanup_state.stop()).await });
+                    runtime.shutdown_timeout(WS_DEADLINE);
+                    stopped?;
+                    result.map_err(|_| anyhow::anyhow!("benchmark server panicked"))?
+                })();
+                let _ = done_tx.send(result.map_err(|error| error.to_string()));
+            })?;
+            // Construct the owner before awaiting startup, so cancellation also
+            // drops the sender and joins the server.
+            let runtime = tokio::runtime::Handle::current();
+            let mut owner = Self {
+                shutdown: Some(shutdown_tx),
+                done: done_rx,
+                thread: Some(thread),
+                runtime,
+            };
+            let (addr, runtime) = tokio::time::timeout(WS_DEADLINE, started_rx).await??;
+            owner.runtime = runtime;
+            Ok((owner, addr))
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            if self.thread.is_none() {
+                return Ok(());
+            }
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            let result = self
+                .done
+                .recv_timeout(WS_DEADLINE * 4)
+                .map_err(|error| anyhow::anyhow!("benchmark server teardown failed: {error}"))?;
+            if let Some(thread) = self.thread.take() {
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("benchmark server thread panicked"))?;
+            }
+            result.map_err(anyhow::Error::msg)
+        }
+    }
+
+    impl Drop for BenchmarkServer {
+        fn drop(&mut self) {
+            if let Err(error) = self.stop() {
+                if std::thread::panicking() {
+                    eprintln!("{error}");
+                } else {
+                    panic!("{error}");
+                }
+            }
+        }
+    }
+
+    struct WebsocketScenario {
+        guard: ScenarioGuard,
+        server: Option<BenchmarkServer>,
+    }
+
+    impl Drop for WebsocketScenario {
+        fn drop(&mut self) {
+            // Server teardown revokes input before ScenarioGuard restores state.
+            drop(self.server.take());
+        }
+    }
+
+    async fn run_websocket_scenario() -> anyhow::Result<()> {
+        let mut config = crate::config::AgentConfig::default();
+        config.tailnet.serve_loopback = true;
+        config.features.system_audio = false;
+        config.features.remote_input = true;
+        config.tailnet.allow_users = vec!["owner@example.com".into()];
+        let fake = Arc::new(crate::tailnet::FakeTailnet {
+            node: crate::tailnet::Node {
+                ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                owner: "owner@example.com".into(),
+                ..Default::default()
+            },
+            identity: crate::tailnet::Identity {
+                login: "owner@example.com".into(),
+                ..Default::default()
+            },
+        });
+        let state = crate::server::ServerState::new(config, fake);
+        let mut owner = WebsocketScenario {
+            guard: ScenarioGuard::new()?,
+            server: None,
+        };
+        let (server, addr) = BenchmarkServer::start(state).await?;
+        let server_runtime = server.runtime.clone();
+        owner.server = Some(server);
+        let mut websocket = ws_connect_control(addr).await?;
+        anyhow::ensure!(
+            ws_recv_json(&mut websocket).await?["type"] == "hello",
+            "missing hello"
+        );
+        ws_send_text(
+            &mut websocket,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":false}"#,
+        )
+        .await?;
+        let ready = ws_recv_json(&mut websocket).await?;
+        anyhow::ensure!(
+            ready["type"] == "udp-ready",
+            "UDP session unavailable: {ready}"
+        );
+        let port = ready["port"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("missing UDP port"))? as u16;
+        let token = u64::from_str_radix(
+            ready["token"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing token"))?,
+            16,
+        )?;
+        let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        udp.send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), host)
+            .await?;
+        let mut buf = [0; 256];
+        tokio::time::timeout(WS_DEADLINE, udp.recv_from(&mut buf)).await??;
+        let stop = Arc::new(AtomicBool::new(false));
+        owner
+            .guard
+            .tasks
+            .push(spawn_udp_drain(udp.clone(), stop.clone()));
+
+        // Controlled transport video shares the server runtime and network with
+        // the input session. Desktop capture contents cannot define this load.
+        let video_session = tokio::time::timeout(
+            WS_DEADLINE,
+            server_runtime.spawn(async {
+                UdpHostSession::start(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    &["h264".into()],
+                    false,
+                    false,
+                    false,
+                    None,
+                    tokio::sync::mpsc::channel(8).0,
+                )
+                .await
+            }),
+        )
+        .await???;
+        let video_host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), video_session.port());
+        let video_udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        video_udp
+            .send_to(
+                &encode_packet(PacketKind::Hello, 0, session_token(&video_session), &[]),
+                video_host,
+            )
+            .await?;
+        tokio::time::timeout(WS_DEADLINE, video_udp.recv_from(&mut buf)).await??;
+        let delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let received = delivered.clone();
+        owner.guard.tasks.push(tokio::spawn(async move {
+            let mut buffer = [0; 2048];
+            while let Ok((size, _)) = video_udp.recv_from(&mut buffer).await {
+                if decode_packet(&buffer[..size]).is_some_and(|(p, _)| p.kind == PacketKind::Video)
+                {
+                    received.fetch_add(size as u64, AtomicOrdering::Relaxed);
+                }
+            }
+        }));
+        {
+            let _entered = server_runtime.enter();
+            owner.guard.tasks.push(spawn_gaming_video_load(
+                video_session.test_sink.clone(),
+                stop.clone(),
+            ));
+        }
+        owner.guard.session = Some(video_session);
+        let motion_stop = stop.clone();
+        owner.guard.tasks.push(tokio::spawn(async move {
+            let mut index = 0u32;
+            while !motion_stop.load(AtomicOrdering::Acquire) {
+                let phase = f64::from(index) * 0.06;
+                let packet = encode_packet(
+                    PacketKind::Input,
+                    0,
+                    token,
+                    &encode_relative_move(
+                        (-phase.sin() * 18.0).round() as i16,
+                        (phase.cos() * 18.0).round() as i16,
+                    ),
+                );
+                if udp.send_to(&packet, host).await.is_err() {
+                    break;
+                }
+                index = index.wrapping_add(1);
+                tokio::time::sleep(Duration::from_micros(8_333)).await;
+            }
+        }));
+        let observer = InputObserver::start();
+        for _ in 0..8 {
+            measure_websocket_key(&observer, &mut websocket, "KeyW", "w", VK_W).await?;
+        }
+        let keys = [
+            (VK_W, "KeyW", "w"),
+            (VK_A, "KeyA", "a"),
+            (VK_S, "KeyS", "s"),
+            (VK_D, "KeyD", "d"),
+        ];
+        let mut downs = Measurements::default();
+        let mut ups = Measurements::default();
+        let video_started = Instant::now();
+        let video_before = delivered.load(AtomicOrdering::Relaxed);
+        for index in 0..64 {
+            let (vk, code, key) = keys[index % keys.len()];
+            let before = delivered.load(AtomicOrdering::Relaxed);
+            let (down, up) =
+                measure_websocket_key(&observer, &mut websocket, code, key, vk).await?;
+            downs.record(Some(down));
+            ups.record(Some(up));
+            // Check every eight probes so a short initial burst cannot qualify.
+            if index % 8 == 0 {
+                let deadline = Instant::now();
+                while delivered.load(AtomicOrdering::Relaxed) == before
+                    && deadline.elapsed() < Duration::from_millis(250)
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                anyhow::ensure!(
+                    delivered.load(AtomicOrdering::Relaxed) > before,
+                    "synthetic video delivery stalled"
+                );
+            }
+        }
+        let video_bytes = delivered.load(AtomicOrdering::Relaxed) - video_before;
+        let video_seconds = video_started.elapsed().as_secs_f64();
+        anyhow::ensure!(
+            video_bytes as f64 / video_seconds >= 1_000_000.0,
+            "insufficient synthetic video delivery: {video_bytes} bytes in {video_seconds:.3}s"
+        );
+        let summaries = std::collections::BTreeMap::from([
+            ("websocket_gaming.key_down_full_path", downs.summary()?),
+            ("websocket_gaming.key_up_full_path", ups.summary()?),
+        ]);
+        let report = serde_json::json!({"summaries": summaries, "video": {"workload":"synthetic 1080p60 gaming UDP", "fps":60, "target_kbps":25000, "delivered_bytes":video_bytes, "measurement_seconds":video_seconds}});
+        println!(
+            "websocket-input-benchmark {}",
+            serde_json::to_string_pretty(&report)?
+        );
+        if let Some(path) = std::env::var_os("NANOCTL_INPUT_BENCH_OUT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        }
+        ws_send_text(&mut websocket, r#"{"type":"end"}"#).await?;
+        drop(websocket);
+        stop.store(true, AtomicOrdering::Release);
+        owner.guard.stop().await;
+        owner.server.as_mut().unwrap().stop()?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "benchmark moves the real cursor and injects real input"]
+    async fn windows_websocket_gaming_input_latency_benchmark() {
+        run_websocket_scenario().await.unwrap();
+    }
 }
 
 #[cfg(test)]
