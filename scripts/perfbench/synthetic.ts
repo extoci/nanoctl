@@ -139,6 +139,10 @@ function conversionComponents(frames: Uint8Array[], samples: number, workload: W
   };
 }
 
+export function megabitsPerSecond(bytes: number, elapsedMs: number): number {
+  return (bytes * 8) / elapsedMs / 1000;
+}
+
 function encodingComponents(frames: Uint8Array[], samples: number, workload: Workload): Measured {
   const latencies: number[] = [];
   let totalBytes = 0;
@@ -168,7 +172,7 @@ function encodingComponents(frames: Uint8Array[], samples: number, workload: Wor
   const meanMs = latencies.reduce((a, b) => a + b, 0) / latencies.length;
   return {
     ...measured(latencies),
-    throughput: { value: (totalBytes * 8) / (meanMs / 1000) / 1000 / samples, unit: "mbps" },
+    throughput: { value: megabitsPerSecond(totalBytes, meanMs * samples), unit: "mbps" },
     quality: { compressedModel: true, realEncoder: false },
   };
 }

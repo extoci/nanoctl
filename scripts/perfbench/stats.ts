@@ -118,3 +118,27 @@ export function bootstrapMeanDifference(
     ci95: [quantile(differences, 0.025), quantile(differences, 0.975)],
   };
 }
+
+// Use the same median-of-runs estimator as the displayed comparison.
+export function bootstrapMedianDifference(
+  baseline: readonly number[],
+  candidate: readonly number[],
+  iterations = 1000,
+  seed = 0x5eed,
+): { difference: number; ci95: [number, number] } | null {
+  if (!baseline.length || !candidate.length) return null;
+  const random = lcg(seed);
+  const resampleMedian = (values: readonly number[]) =>
+    median(
+      Array.from({ length: values.length }, () => values[Math.floor(random() * values.length)]!),
+    )!;
+  const differences = Array.from(
+    { length: iterations },
+    () => resampleMedian(candidate) - resampleMedian(baseline),
+  );
+  differences.sort((a, b) => a - b);
+  return {
+    difference: median(candidate)! - median(baseline)!,
+    ci95: [quantile(differences, 0.025), quantile(differences, 0.975)],
+  };
+}

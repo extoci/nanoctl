@@ -10,6 +10,8 @@ function stage(options: {
 }): StageEvidence {
   return {
     id: "stage",
+    implementation: "test-encoder",
+    metric: "encode-latency",
     stage: options.stage ?? "encoding",
     status: "measured",
     pathType: "component",
@@ -25,6 +27,7 @@ function stage(options: {
   };
 }
 
+let sequence = 0;
 function run(
   label: "baseline" | "candidate",
   samples: number[],
@@ -38,7 +41,7 @@ function run(
     startedAt: "",
     finishedAt: "",
     durationMs: 1,
-    repetition: 1,
+    repetition: ++sequence,
     orderIndex: 0,
     environment: {
       platform: "test",
@@ -96,7 +99,16 @@ const claim = (overrides: Partial<Claim> = {}): Claim => ({
   evidence: "test",
   hardwareRequired: true,
   acceptedEvidenceClasses: ["production-component"],
-  selector: { stage: "encoding" },
+  selector: {
+    stage: "encoding",
+    pathType: "component",
+    suite: "test",
+    platform: "test",
+    implementation: "test-encoder",
+    metric: "encode-latency",
+    measurementBoundary: "test boundary with explicit limits",
+    workload: "gaming",
+  },
   ...overrides,
 });
 
@@ -151,4 +163,121 @@ test("an acceptance rule violation is failed rather than unverified", () => {
 test("missing evidence is unverified", () => {
   const [result] = evaluateClaims([claim()], []);
   expect(result!.status).toBe("unverified");
+});
+
+test("a timeout under a different stage ID blocks all affected repetitions", () => {
+  const runs = [
+    run("baseline", [10]),
+    run("baseline", [10]),
+    run("baseline", [10]),
+    run("candidate", [2]),
+    run("candidate", [2]),
+    run("candidate", [2]),
+  ];
+  const failed = runs.at(-1)!;
+  failed.execution.timeouts = 1;
+  failed.stages = [
+    {
+      ...failed.stages[0]!,
+      id: "entire-suite-failed",
+      status: "failed",
+      samples: [],
+      stats: undefined,
+      attempted: 1,
+      failures: 1,
+      error: "timed out",
+    },
+  ];
+  const result = evaluateClaims([claim()], compareRuns(runs))[0]!;
+  expect(result.status).toBe("unverified");
+});
+
+test("missing expected repetitions and duplicate repetition IDs block verification", () => {
+  const runs = [
+    run("baseline", [10]),
+    run("baseline", [10]),
+    run("candidate", [2]),
+    run("candidate", [2]),
+  ];
+  for (const row of runs) row.execution.expectedRepetitions = 3;
+  expect(evaluateClaims([claim()], compareRuns(runs))[0]!.status).toBe("unverified");
+  for (const row of runs) {
+    row.execution.expectedRepetitions = 2;
+    row.repetition = 1;
+  }
+  expect(evaluateClaims([claim()], compareRuns(runs))[0]!.status).toBe("unverified");
+});
+
+test("claim identity requires suite, implementation, platform, metric, boundary and workload", () => {
+  const comparisons = compareRuns([
+    run("baseline", [10]),
+    run("baseline", [10]),
+    run("candidate", [2]),
+    run("candidate", [2]),
+  ]);
+  for (const field of [
+    "suite",
+    "implementation",
+    "platform",
+    "metric",
+    "measurementBoundary",
+    "workload",
+    "pathType",
+  ] as const) {
+    for (const invalid of [undefined, "*", "another-path"]) {
+      const spec = claim();
+      Object.assign(spec.selector, { [field]: invalid });
+      expect(evaluateClaims([spec], comparisons)[0]!.status).toBe("unverified");
+    }
+  }
+});
+
+test("desktop decoder evidence cannot verify an iOS claim or a socket claim", () => {
+  const runs = [
+    run("baseline", [10]),
+    run("baseline", [10]),
+    run("candidate", [2]),
+    run("candidate", [2]),
+  ];
+  for (const row of runs) {
+    row.suite = "desktop-video";
+    row.environment.platform = "darwin";
+  }
+  const spec = claim();
+  spec.selector.platform = "ios";
+  spec.selector.suite = "ios-video";
+  expect(evaluateClaims([spec], compareRuns(runs))[0]!.status).toBe("unverified");
+  spec.selector.suite = "rust-transport";
+  spec.selector.implementation = "udp-socket-qos";
+  expect(evaluateClaims([spec], compareRuns(runs))[0]!.status).toBe("unverified");
+});
+
+test("median regression cannot verify an improvement because of a mean interval", () => {
+  const runs = [
+    ...Array.from({ length: 12 }, () => run("baseline", [1])),
+    ...Array.from({ length: 8 }, () => run("baseline", [100])),
+    ...Array.from({ length: 20 }, () => run("candidate", [2])),
+  ];
+  const comparisons = compareRuns(runs);
+  expect(comparisons[0]!.deltaP95).toBe(1);
+  expect(evaluateClaims([claim()], comparisons)[0]!.status).not.toBe("verified");
+});
+
+test("reference and simulation cannot verify hardware even if mistakenly accepted by the claim", () => {
+  for (const evidenceClass of [
+    "reference-component",
+    "simulated-component",
+    "simulated-complete-path",
+  ] as const) {
+    const runs = [
+      run("baseline", [10], evidenceClass),
+      run("baseline", [10], evidenceClass),
+      run("candidate", [2], evidenceClass),
+      run("candidate", [2], evidenceClass),
+    ];
+    expect(
+      evaluateClaims([claim({ acceptedEvidenceClasses: [evidenceClass] })], compareRuns(runs))[0]!
+        .status,
+    ).toBe("unverified");
+  }
 });

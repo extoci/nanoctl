@@ -158,3 +158,24 @@ test("aggregate-only production output is allowed without inventing raw samples"
   aggregate.attempted = 10;
   expect(validateStageEvidence(aggregate)).toEqual([]);
 });
+
+test("aggregate evidence must reconcile sample, failure and drop counts", () => {
+  const aggregate = {
+    ...stage(),
+    samples: [],
+    aggregateOnly: true,
+    stats: { count: 10, mean: 2, p50: 1, p95: 4, p99: 5, ci95Mean: null },
+    attempted: 10,
+  };
+  for (const changes of [{ attempted: 9 }, { failures: 1 }, { drops: 1 }, { attempted: 20 }]) {
+    expect(validateStageEvidence({ ...aggregate, ...changes }).join("\n")).toContain("accounting");
+  }
+  for (const value of [0, -1, NaN, Infinity]) {
+    expect(
+      validateStageEvidence({
+        ...aggregate,
+        stats: { ...aggregate.stats, mean: value, p50: value, p95: value, p99: value },
+      }).length,
+    ).toBeGreaterThan(0);
+  }
+});

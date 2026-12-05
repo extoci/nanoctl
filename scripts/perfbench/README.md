@@ -100,3 +100,10 @@ The engine does not modify production tracing or add always-on instrumentation.
 Existing opt-in production benchmarks are invoked as external commands. Any
 future production trace hooks in the latency or negotiation paths should be
 coordinated with the agents owning those paths before being added here.
+
+Claims require exact selectors for the suite, implementation, platform, metric,
+measurement boundary, workload and path type. Missing requirements leave a claim
+unverified. Broad inventory hints do not prove a claim. Reference and simulation
+evidence cannot verify hardware claims. Each comparison requires all planned
+repetitions with complete probe accounting. Confidence intervals and displayed
+deltas both use the median of per-run statistics.

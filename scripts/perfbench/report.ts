@@ -1,6 +1,6 @@
 import type { ClaimResult, StageComparison } from "./compare";
 
-function escapeHtml(value: unknown): string {
+export function escapeHtml(value: unknown): string {
   return String(value)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -11,7 +11,7 @@ function escapeHtml(value: unknown): string {
 
 function number(value: number | null | undefined, digits = 3): string {
   return value === null || value === undefined || !Number.isFinite(value)
-    ? "—"
+    ? "n/a"
     : value.toFixed(digits);
 }
 
@@ -21,7 +21,7 @@ function spreadCell(value: {
   max: number | null;
   ci95Median?: [number, number] | null;
 }): string {
-  if (value.median === null) return "—";
+  if (value.median === null) return "n/a";
   const range =
     value.min !== null && value.max !== null
       ? ` <small>[${number(value.min)}–${number(value.max)}]</small>`
@@ -73,7 +73,7 @@ export function renderHtmlReport(options: {
         <td>${spreadCell(comparison.candidate.p95)}</td>
         <td class="${deltaClass}">${number(comparison.deltaP50)}</td>
         <td class="${deltaClass}">${number(comparison.deltaP95)}</td>
-        <td>${comparison.meanDifferenceCi95 ? `${number(comparison.meanDifferenceCi95[0])}–${number(comparison.meanDifferenceCi95[1])}` : "—"}</td>
+        <td>${comparison.meanDifferenceCi95 ? `${number(comparison.meanDifferenceCi95[0])}–${number(comparison.meanDifferenceCi95[1])}` : "n/a"}</td>
         <td>${badge(comparison.status)}</td>
       </tr>`;
     })

@@ -1,5 +1,8 @@
 import { execFile, spawn, type SpawnOptionsWithoutStdio } from "node:child_process";
 import os from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 export type CommandResult = {
   code: number | null;
@@ -19,15 +22,17 @@ export async function runCommand(
     timeoutMs: number;
     maxOutputBytes?: number;
     onSpawn?: (pid: number) => void;
+    cooperativeCancelPath?: string;
   },
 ): Promise<CommandResult> {
   const started = performance.now();
   const maxOutputBytes = options.maxOutputBytes ?? 2_000_000;
-  return await new Promise((resolve) => {
+  return await new Promise((resolve, reject) => {
     const spawnOptions: SpawnOptionsWithoutStdio = {
       cwd: options.cwd,
       env: { ...process.env, ...options.env },
-      detached: process.platform !== "win32",
+      detached: process.platform !== "win32" || Boolean(options.cooperativeCancelPath),
+      windowsHide: true,
     };
     const child = spawn(command, args, spawnOptions);
     if (child.pid) options.onSpawn?.(child.pid);
@@ -46,27 +51,75 @@ export async function runCommand(
     child.stderr.on("data", (chunk: Buffer) => {
       stderr = append(stderr, chunk);
     });
-    const timeout = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      try {
-        if (process.platform === "win32") {
-          spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
-        } else if (child.pid) {
-          process.kill(-child.pid, "SIGKILL");
-        }
-      } catch {
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let interrupted = false;
+    const forceStop = () => {
+      if (settled || !child.pid) return;
+      if (process.platform === "win32") {
+        const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", (error) => {
+          stderr += `\nprocess tree cleanup failed: ${error.message}`;
+        });
+        const bound = setTimeout(() => killer.kill(), 5000);
+        killer.once("close", () => clearTimeout(bound));
+      } else {
         try {
-          child.kill("SIGKILL");
+          process.kill(-child.pid, "SIGKILL");
         } catch {
-          // The process may already be gone.
+          /* Already gone. */
         }
       }
+      killTimer = setTimeout(() => {
+        stderr += "\nprocess tree did not close after forced termination";
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        finish(null, "SIGKILL");
+      }, 10_000);
+    };
+    const stop = () => {
+      if (settled || forceTimer) return;
+      if (options.cooperativeCancelPath) {
+        try {
+          writeFileSync(options.cooperativeCancelPath, "stop");
+        } catch (error) {
+          stderr += `\ncannot request cooperative shutdown: ${String(error)}`;
+        }
+      } else if (process.platform !== "win32" && child.pid) {
+        try {
+          process.kill(-child.pid, "SIGTERM");
+        } catch {
+          /* Already gone. */
+        }
+      }
+      forceTimer = setTimeout(forceStop, options.cooperativeCancelPath ? 20_000 : 2000);
+    };
+    const interrupt = () => {
+      interrupted = true;
+      stop();
+    };
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", interrupt);
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      stop();
     }, options.timeoutMs);
     const finish = (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      clearTimeout(forceTimer);
+      clearTimeout(killTimer);
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+      if (interrupted) {
+        reject(new Error("command interrupted after process cleanup"));
+        return;
+      }
       resolve({
         code,
         signal,
@@ -82,6 +135,48 @@ export async function runCommand(
     });
     child.once("close", finish);
   });
+}
+
+export async function runGuardedInputCommand(
+  command: string,
+  args: readonly string[],
+  options: { cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv; maxOutputBytes?: number },
+): Promise<CommandResult> {
+  if (process.platform !== "win32") throw new Error("physical input requires Windows");
+  const root = await mkdtemp(join(os.tmpdir(), "nanoctl-input-owner-"));
+  const configPath = join(root, "command.json");
+  const cancelPath = join(root, "cancel");
+  try {
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        command,
+        args,
+        cwd: options.cwd,
+        timeoutMs: options.timeoutMs,
+        parentPid: process.pid,
+        cancelPath,
+      }),
+    );
+    const result = await runCommand(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        join(import.meta.dir, "..", "windows_input_guard.ps1"),
+        "-ConfigPath",
+        configPath,
+      ],
+      { ...options, timeoutMs: options.timeoutMs + 20_000, cooperativeCancelPath: cancelPath },
+    );
+    if (result.code === 124) result.timedOut = true;
+    return result;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }
 
 export async function firstLine(

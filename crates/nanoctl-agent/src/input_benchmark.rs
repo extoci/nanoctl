@@ -1196,6 +1196,21 @@ mod windows {
     async fn windows_gaming_input_latency_benchmark() {
         let mut scenarios = std::collections::BTreeMap::new();
         let mut summaries = std::collections::BTreeMap::new();
+        let cancelled = async {
+            let path = std::env::var_os("NANOCTL_INPUT_BENCH_CANCEL");
+            loop {
+                if path
+                    .as_ref()
+                    .is_some_and(|path| std::path::Path::new(path).exists())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            _ = cancelled => panic!("input benchmark cancelled by cleanup owner"),
+            _ = async {
         run_scenario("idle", false, &mut scenarios, &mut summaries)
             .await
             .unwrap();
@@ -1207,6 +1222,8 @@ mod windows {
         )
         .await
         .unwrap();
+            } => {}
+        }
         let report = BenchmarkReport {
             schema_version: 3,
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",

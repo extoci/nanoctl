@@ -153,7 +153,7 @@ async function cargoTest(options: {
     "--nocapture",
     "--test-threads=1",
   ];
-  let sampler: ProcessTreeSampler | null = null;
+  const sampler: { current: ProcessTreeSampler | null } = { current: null };
   const result = await runCommand("cargo", args, {
     cwd: options.worktree,
     timeoutMs: options.timeoutMs,
@@ -163,11 +163,11 @@ async function cargoTest(options: {
       CARGO_TERM_COLOR: "never",
     },
     onSpawn: (pid) => {
-      sampler = new ProcessTreeSampler(pid);
-      sampler.start();
+      sampler.current = new ProcessTreeSampler(pid);
+      sampler.current.start();
     },
   });
-  const resources = sampler?.stop();
+  const resources = sampler.current?.stop();
   return { ...result, resources };
 }
 
@@ -306,6 +306,16 @@ export async function runDesktopVideoSuite(options: {
       resources: result.resources,
     };
   }
+  return {
+    stages: parseDesktopVideoReport(parsed),
+    rawOutput,
+    commands: [command],
+    cleanup: [],
+    resources: result.resources,
+  };
+}
+
+export function parseDesktopVideoReport(parsed: unknown): StageEvidence[] {
   const stages: StageEvidence[] = [];
   if (object(parsed) && Array.isArray(parsed.scenarios)) {
     for (const unknownScenario of parsed.scenarios) {
@@ -322,7 +332,7 @@ export async function runDesktopVideoSuite(options: {
               id: `desktop-reassembly-${profile}-loss${loss}`,
               stage: "reassembly",
               workload: `desktop-${profile}-loss${loss}`,
-              evidenceClass: "production-component",
+              evidenceClass: "simulated-component",
               boundary:
                 "production desktop UDP fragment receive/FEC/reassembly actions through complete access-unit handoff in a deterministic shared-link loss simulation; decode excluded",
               count: completed,
@@ -357,10 +367,10 @@ export async function runDesktopVideoSuite(options: {
             aggregateStage({
               id: `desktop-h264-decode-${profile}`,
               stage: "decoding",
-              workload: `desktop-${profile}-scrolling-editor`,
+              workload: `desktop-${profile}-h264-testsrc2`,
               evidenceClass: "production-component",
               boundary:
-                "production desktop H.264 Annex-B parse, VideoToolbox submission, decode callback and frame handoff for generated 1080p/4K scrolling-editor video; presentation excluded",
+                "production desktop H.264 Annex-B parse, VideoToolbox submission, decode callback and frame handoff for generated FFmpeg testsrc2 motion pattern at 1080p/4K; presentation excluded",
               count: numberField(unknownScenario, "measured_frames") ?? 0,
               ...stats,
               quality: {
@@ -438,5 +448,5 @@ export async function runDesktopVideoSuite(options: {
       ),
     );
   }
-  return { stages, rawOutput, commands: [command], cleanup: [], resources: result.resources };
+  return stages;
 }

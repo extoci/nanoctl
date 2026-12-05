@@ -29,6 +29,9 @@ export type StageStatus = "measured" | "failed" | "unsupported";
 
 export type StageEvidence = {
   id: string;
+  suite?: string;
+  implementation?: string;
+  metric?: string;
   stage: Stage;
   status: StageStatus;
   pathType: "component" | "complete-path";
@@ -104,6 +107,7 @@ export type RunEvidence = {
     overheadSamples: number;
   };
   execution: {
+    expectedRepetitions?: number;
     warmupIterations: number;
     samplesRequested: number;
     samplesCompleted: number;
@@ -180,14 +184,15 @@ export function validateStageEvidence(stage: unknown, label = "stage"): string[]
     if (samples.length > 0 && samples.every((sample) => sample === 0)) {
       errors.push(`${label}: all-zero samples cannot prove successful zero latency`);
     }
-    if (Number(stage.failures) + Number(stage.drops) + samples.length > Number(stage.attempted)) {
-      errors.push(`${label}: sample/failure/drop accounting exceeds attempted count`);
+    const count =
+      stage.aggregateOnly === true && object(stage.stats)
+        ? Number(stage.stats.count)
+        : samples.length;
+    const accounted = count + Number(stage.failures) + Number(stage.drops);
+    if (accounted !== Number(stage.attempted)) {
+      errors.push(`${label}: sample/failure/drop accounting must equal attempted count`);
     }
-    const coverage =
-      Number(stage.attempted) === 0
-        ? 0
-        : (samples.length + Number(stage.failures) + Number(stage.drops)) / Number(stage.attempted);
-    if (stage.aggregateOnly !== true && coverage < 0.9) {
+    if (Number(stage.attempted) <= 0 || accounted / Number(stage.attempted) < 0.9) {
       errors.push(`${label}: measured evidence has below 90% sample coverage`);
     }
     if (!object(stage.stats)) {
@@ -226,6 +231,16 @@ export function validateStageEvidence(stage: unknown, label = "stage"): string[]
       if (stage.aggregateOnly === true) {
         if (!Number.isSafeInteger(stats.count) || Number(stats.count) < 1) {
           errors.push(`${label}: aggregate-only stats must include a positive sample count`);
+        }
+        if (samples.length > 0)
+          errors.push(`${label}: aggregate-only evidence cannot also contain raw samples`);
+        if (
+          (stage.unit === "ms" || stage.unit === "us") &&
+          [stats.mean, stats.p50, stats.p95, stats.p99].some(
+            (value) => !finite(value) || value <= 0,
+          )
+        ) {
+          errors.push(`${label}: aggregate latency is zero or below the reported timer resolution`);
         }
       } else if (samples.length > 0) {
         const sorted = [...samples].sort((a, b) => a - b);
@@ -317,6 +332,13 @@ export function validateRunEvidence(record: unknown): string[] {
   if (!object(record.execution)) {
     errors.push("evidence: missing execution metadata");
   } else {
+    if (
+      record.execution.expectedRepetitions !== undefined &&
+      (!Number.isSafeInteger(record.execution.expectedRepetitions) ||
+        Number(record.execution.expectedRepetitions) < 1)
+    ) {
+      errors.push("evidence: invalid expected repetition count");
+    }
     for (const field of [
       "warmupIterations",
       "samplesRequested",

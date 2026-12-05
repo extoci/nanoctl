@@ -1,13 +1,19 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { compareRuns, comparisonSummary, evaluateClaims, type Claim } from "./compare";
-import { environmentMetadata, measureInstrumentationOverhead, runCommand } from "./process";
-import { renderHtmlReport } from "./report";
+import {
+  environmentMetadata,
+  measureInstrumentationOverhead,
+  runCommand,
+  runGuardedInputCommand,
+} from "./process";
+import { escapeHtml, renderHtmlReport } from "./report";
 import { validateRunEvidence, type RunEvidence, type StageEvidence } from "./schema";
 import { runSyntheticSuite } from "./synthetic";
 import { runDesktopVideoSuite, runRustTransportSuite } from "./rust";
 import { summarize } from "./stats";
+import { withOwnedWorktree } from "./workspace";
 import { workloadNames, workloads } from "./workloads";
 
 const allSuites = ["synthetic", "rust-transport", "desktop-video", "windows-input"] as const;
@@ -146,15 +152,22 @@ function unsupportedStage(options: {
   };
 }
 
-function inputRawSamplesStage(options: {
+export function inputRawSamplesStage(options: {
   id: string;
   workload: string;
   boundary: string;
   samples: number[];
   attempted: number;
+  timedOut: number;
+  metric: string;
 }): StageEvidence {
   return {
     id: options.id,
+    implementation:
+      options.metric.includes("pointer") || options.metric.includes("relative")
+        ? "agent-udp-input"
+        : "agent-direct-reliable-control",
+    metric: options.metric,
     stage: "input-delivery",
     status: "measured",
     pathType: "component",
@@ -165,9 +178,51 @@ function inputRawSamplesStage(options: {
     samples: options.samples,
     stats: summarize(options.samples),
     attempted: options.attempted,
-    failures: Math.max(0, options.attempted - options.samples.length),
+    failures: options.timedOut,
     drops: 0,
   };
+}
+
+export function importInputReport(report: {
+  scenarios?: Record<string, Record<string, unknown>>;
+  summaries?: Record<string, { attempted: number; succeeded: number; timed_out: number }>;
+}): StageEvidence[] {
+  const stages: StageEvidence[] = [];
+  for (const [scenario, measurements] of Object.entries(report.scenarios ?? {})) {
+    for (const [name, value] of Object.entries(measurements)) {
+      if (!name.endsWith("_ms") || !Array.isArray(value)) continue;
+      if (!value.every((sample) => typeof sample === "number" && Number.isFinite(sample)))
+        throw new Error("invalid raw input sample");
+      const summary = report.summaries?.[`${scenario}.${name.slice(0, -3)}`];
+      if (
+        !summary ||
+        ![summary.attempted, summary.succeeded, summary.timed_out].every(
+          (count) => Number.isSafeInteger(count) && count >= 0,
+        ) ||
+        summary.succeeded !== value.length ||
+        summary.attempted !== summary.succeeded + summary.timed_out ||
+        !summary.attempted
+      ) {
+        throw new Error(`missing or inconsistent input probe counts: ${scenario}.${name}`);
+      }
+      if (!value.length) throw new Error(`input probe produced no successful samples: ${name}`);
+      stages.push(
+        inputRawSamplesStage({
+          id: `windows-input-${scenario}-${name.slice(0, -3)}`,
+          metric: name,
+          workload: `windows-${scenario}`,
+          boundary:
+            name.includes("pointer") || name.includes("relative")
+              ? "production UDP send through observed OS input delivery in the controlled recipient window; application response/photon excluded"
+              : "direct UdpHostSession.handle_reliable_control call through observed OS key/button state; WebSocket receive, application response and photons excluded",
+          samples: value as number[],
+          attempted: summary.attempted,
+          timedOut: summary.timed_out,
+        }),
+      );
+    }
+  }
+  return stages;
 }
 
 async function runWindowsInputSuite(options: {
@@ -201,7 +256,7 @@ async function runWindowsInputSuite(options: {
   };
   const command =
     "cargo test --release --features media windows_gaming_input_latency_benchmark -- --ignored";
-  const result = await runCommand(
+  const result = await runGuardedInputCommand(
     "cargo",
     [
       "test",
@@ -248,31 +303,16 @@ async function runWindowsInputSuite(options: {
     };
   }
   try {
+    if (
+      !/test .*windows_gaming_input_latency_benchmark \.\.\. ok/.test(rawOutput) ||
+      !/test result: ok\. 1 passed;/.test(rawOutput)
+    )
+      throw new Error("intended input test did not run exactly once");
     const report = JSON.parse(await readFile(outputPath, "utf8")) as {
       scenarios?: Record<string, Record<string, unknown>>;
+      summaries?: Record<string, { attempted: number; succeeded: number; timed_out: number }>;
     };
-    const stages: StageEvidence[] = [];
-    for (const [scenario, measurements] of Object.entries(report.scenarios ?? {})) {
-      for (const [name, value] of Object.entries(measurements)) {
-        if (!name.endsWith("_ms") || !Array.isArray(value) || value.length === 0) continue;
-        const samples = value.filter(
-          (sample): sample is number => typeof sample === "number" && Number.isFinite(sample),
-        );
-        if (samples.length === 0) continue;
-        stages.push(
-          inputRawSamplesStage({
-            id: `windows-input-${scenario}-${name.replaceAll("_ms", "")}`,
-            workload: `windows-${scenario}`,
-            boundary:
-              name.includes("pointer") || name.includes("relative")
-                ? "production UDP input receipt through confirmed raw-input delivery in the controlled recipient window; application response/photon excluded"
-                : "production WebSocket/control input receipt through host queue/dispatch observation; OS delivery and application response excluded",
-            samples,
-            attempted: samples.length,
-          }),
-        );
-      }
-    }
+    const stages = importInputReport(report);
     if (stages.length === 0) throw new Error("input report contained no raw millisecond samples");
     return { stages, rawOutput, commands: [command], cleanup: [], resources: undefined };
   } catch (error) {
@@ -331,6 +371,7 @@ async function runSuites(options: {
   const cleanup: string[] = [];
   let resources: SuiteResult["resources"] = null;
   for (const suite of options.suites) {
+    const firstStage = stages.length;
     if (suite === "synthetic") {
       for (const name of options.workloadNames) {
         stages.push(
@@ -388,6 +429,7 @@ async function runSuites(options: {
         });
       }
     }
+    for (const stage of stages.slice(firstStage)) stage.suite = suite;
   }
   return { stages, rawFiles, commands, cleanup, resources };
 }
@@ -413,28 +455,61 @@ async function executeRevision(
   const started = performance.now();
   const safeName = `${options.label}-r${options.repetition}-${options.sha.slice(0, 12)}`;
   const artifactDir = join(options.out, "artifacts", safeName);
-  const worktree = join(tmpdir(), `nanoctl-perfbench-${process.pid}-${safeName}`);
-  await mkdir(artifactDir, { recursive: true });
+  await mkdir(dirname(artifactDir), { recursive: true });
+  await mkdir(artifactDir, { recursive: false });
   const cleanup: string[] = [];
   const needsWorktree = options.suites.some((suite) => suite !== "synthetic");
-  if (needsWorktree) {
-    await git(options.repo, ["worktree", "add", "--detach", worktree, options.sha], 60_000);
-    cleanup.push("git worktree removed");
-  }
-  const targetDir = join(options.repo, ".perfbench-cache", "cargo-target");
+  const tempRoot = await mkdtemp(join(tmpdir(), "nanoctl-perfbench-"));
+  const worktree = join(tempRoot, "source");
+  const targetDir = join(tempRoot, "cargo-target");
   const rssStart = process.memoryUsage().rss;
   const cpuStart = process.cpuUsage();
+  let cleanupAttempted = false;
+  const cleanupTemp = async () => {
+    cleanupAttempted = true;
+    if (!cleanup.some((item) => item.startsWith("cleanup failed"))) {
+      try {
+        await rm(tempRoot, { recursive: true, force: true });
+        cleanup.push(`temporary directory removed: ${tempRoot}`);
+      } catch (error) {
+        cleanup.push(`cleanup failed; retained temporary directory ${tempRoot}: ${String(error)}`);
+      }
+    }
+  };
   try {
-    const result = await runSuites({
-      suites: options.suites,
-      workloadNames: options.workloadNames,
-      samples: options.samples,
-      warmup: options.warmup,
-      worktree: needsWorktree ? worktree : options.repo,
-      artifactDir,
-      timeoutMs: options.timeoutMs,
-      targetDir,
-    });
+    const run = () =>
+      runSuites({
+        suites: options.suites,
+        workloadNames: options.workloadNames,
+        samples: options.samples,
+        warmup: options.warmup,
+        worktree: needsWorktree ? worktree : options.repo,
+        artifactDir,
+        timeoutMs: options.timeoutMs,
+        targetDir,
+      });
+    const result = needsWorktree
+      ? await withOwnedWorktree({
+          path: worktree,
+          acquire: async () => {
+            await git(options.repo, ["worktree", "add", "--detach", worktree, options.sha], 60_000);
+          },
+          remove: async () => {
+            await git(options.repo, ["worktree", "remove", "--force", worktree], 60_000);
+          },
+          exists: async () => {
+            try {
+              await access(worktree);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          run,
+          cleanup,
+        })
+      : await run();
+    await cleanupTemp();
     cleanup.push(...result.cleanup);
     const rawFiles: { path: string; label: string }[] = [];
     for (const raw of result.rawFiles) {
@@ -482,6 +557,7 @@ async function executeRevision(
       },
       instrumentation: options.instrumentation,
       execution: {
+        expectedRepetitions: options.repeat,
         warmupIterations: options.warmup,
         samplesRequested: options.samples,
         samplesCompleted: stageStats.samples,
@@ -524,12 +600,9 @@ async function executeRevision(
     );
     return { evidence, evidenceFile: evidencePath, rawFiles };
   } finally {
-    if (needsWorktree) {
-      await git(options.repo, ["worktree", "remove", "--force", worktree], 60_000).catch(() => {
-        // The evidence records the cleanup attempt requirement; stale worktrees
-        // are visible to git and can be removed manually without affecting source.
-      });
-    }
+    if (!cleanupAttempted) await cleanupTemp();
+    for (const item of cleanup.filter((item) => item.startsWith("cleanup failed")))
+      console.error(item);
   }
 }
 
@@ -545,12 +618,12 @@ function measureClockUncertainty(): number {
   return Number.isFinite(minimum) ? minimum : 0.001;
 }
 
-function environmentHtml(evidence: RunEvidence): string {
+export function environmentHtml(evidence: RunEvidence): string {
   const env = evidence.environment;
   return `<dl>
-    <dt>Hardware</dt><dd>${env.hardware.model}; ${env.hardware.cpu}; ${env.hardware.logicalCpus} logical CPUs; ${(env.hardware.memoryBytes / 1073741824).toFixed(1)} GiB</dd>
-    <dt>OS</dt><dd>${env.platform} ${env.osVersion} ${env.arch}</dd>
-    <dt>Build</dt><dd>${env.build.profile}; features ${env.build.features.join(",") || "none"}; Bun ${env.build.bunVersion}; ${env.build.rustVersion ?? "rust unknown"}; ${env.build.ffmpegVersion ?? "ffmpeg unavailable"}</dd>
+    <dt>Hardware</dt><dd>${escapeHtml(env.hardware.model)}; ${escapeHtml(env.hardware.cpu)}; ${escapeHtml(env.hardware.logicalCpus)} logical CPUs; ${(env.hardware.memoryBytes / 1073741824).toFixed(1)} GiB</dd>
+    <dt>OS</dt><dd>${escapeHtml(env.platform)} ${escapeHtml(env.osVersion)} ${escapeHtml(env.arch)}</dd>
+    <dt>Build</dt><dd>${escapeHtml(env.build.profile)}; features ${escapeHtml(env.build.features.join(",") || "none")}; Bun ${escapeHtml(env.build.bunVersion)}; ${escapeHtml(env.build.rustVersion ?? "rust unknown")}; ${escapeHtml(env.build.ffmpegVersion ?? "ffmpeg unavailable")}</dd>
   </dl>`;
 }
 

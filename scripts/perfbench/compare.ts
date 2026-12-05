@@ -1,5 +1,5 @@
-import type { RunEvidence, StageEvidence } from "./schema";
-import { bootstrapMeanDifference, median, spread } from "./stats";
+import { validateStageEvidence, type RunEvidence, type StageEvidence } from "./schema";
+import { bootstrapMedianDifference, median, spread } from "./stats";
 
 export type Claim = {
   id: string;
@@ -21,13 +21,23 @@ export type Claim = {
   acceptedEvidenceClasses: StageEvidence["evidenceClass"][];
   selector: {
     stage: StageEvidence["stage"];
-    workloadIncludes?: string;
+    workloadIncludes?: string; // Legacy inventory hint, never proof.
+    suite?: string;
+    implementation?: string;
+    platform?: string;
+    metric?: string;
+    measurementBoundary?: string;
+    workload?: string;
     pathType?: StageEvidence["pathType"];
   };
 };
 
 export type StageComparison = {
   key: string;
+  suite: string;
+  platform: string;
+  implementation?: string;
+  metric?: string;
   stage: StageEvidence["stage"];
   workload: string;
   pathType: StageEvidence["pathType"];
@@ -54,7 +64,7 @@ export type ClaimResult = {
   measuredValue?: number;
 };
 
-function revisionSummary(stages: StageEvidence[]) {
+function revisionSummary(stages: StageEvidence[], expectedRuns: number) {
   const measured = stages.filter((stage) => stage.status === "measured" && stage.stats);
   const metric = (field: "mean" | "p50" | "p95" | "p99") =>
     measured
@@ -67,6 +77,8 @@ function revisionSummary(stages: StageEvidence[]) {
   const pooled = measured.flatMap((stage) => stage.samples);
   return {
     runs: measured.length,
+    expectedRuns,
+    missingRuns: Math.max(0, expectedRuns - measured.length),
     failures: stages.reduce((sum, stage) => sum + stage.failures, 0),
     drops: stages.reduce((sum, stage) => sum + stage.drops, 0),
     mean: spread(means),
@@ -77,35 +89,91 @@ function revisionSummary(stages: StageEvidence[]) {
   };
 }
 
-function keyFor(stage: StageEvidence): string {
-  return [stage.id, stage.stage, stage.workload, stage.pathType].join("|");
+function suiteFor(run: RunEvidence, stage: StageEvidence): string {
+  return stage.suite ?? run.suite;
+}
+
+function keyFor(run: RunEvidence, stage: StageEvidence): string {
+  return JSON.stringify([
+    suiteFor(run, stage),
+    run.environment.platform,
+    stage.implementation,
+    stage.metric,
+    stage.id,
+    stage.stage,
+    stage.workload,
+    stage.pathType,
+    stage.evidenceClass,
+    stage.measurementBoundary,
+    stage.unit,
+  ]);
 }
 
 export function compareRuns(runs: readonly RunEvidence[]): StageComparison[] {
   const groups = new Map<
     string,
-    { baseline: StageEvidence[]; candidate: StageEvidence[]; template?: StageEvidence }
+    {
+      baseline: StageEvidence[];
+      candidate: StageEvidence[];
+      template?: StageEvidence;
+      run?: RunEvidence;
+    }
   >();
   for (const run of runs) {
     for (const stage of run.stages) {
-      const key = keyFor(stage);
+      const key = keyFor(run, stage);
       const group = groups.get(key) ?? { baseline: [], candidate: [] };
       if (run.revision.label === "baseline") group.baseline.push(stage);
       if (run.revision.label === "candidate") group.candidate.push(stage);
       group.template ??= stage;
+      group.run ??= run;
       groups.set(key, group);
     }
   }
   return [...groups.entries()]
     .map(([key, group]) => {
       const template = group.template!;
-      const baseline = revisionSummary(group.baseline);
-      const candidate = revisionSummary(group.candidate);
       const delta = (a: ReturnType<typeof spread>, b: ReturnType<typeof spread>) =>
         a.median === null || b.median === null ? null : a.median - b.median;
-      const failed = [...group.baseline, ...group.candidate].some(
-        (stage) => stage.status !== "measured",
+      const suite = suiteFor(group.run!, template);
+      const relevant = runs.filter(
+        (run) =>
+          run.environment.platform === group.run!.environment.platform &&
+          (run.suite === suite || run.suite.split("+").includes(suite)),
       );
+      const expectedFor = (label: "baseline" | "candidate") => {
+        const side = relevant.filter((run) => run.revision.label === label);
+        return Math.max(0, ...side.map((run) => run.execution.expectedRepetitions ?? side.length));
+      };
+      const baseline = revisionSummary(group.baseline, expectedFor("baseline"));
+      const candidate = revisionSummary(group.candidate, expectedFor("candidate"));
+      const complete = (label: "baseline" | "candidate") => {
+        const side = relevant.filter((run) => run.revision.label === label);
+        const expected = Math.max(
+          0,
+          ...side.map((run) => run.execution.expectedRepetitions ?? side.length),
+        );
+        return (
+          side.length > 0 &&
+          side.length === expected &&
+          new Set(side.map((run) => run.repetition)).size === expected &&
+          side.every((run) => {
+            const matches = run.stages.filter((stage) => keyFor(run, stage) === key);
+            return (
+              run.execution.timeouts === 0 &&
+              matches.length === 1 &&
+              matches.every(
+                (stage) =>
+                  stage.status === "measured" &&
+                  stage.failures === 0 &&
+                  stage.drops === 0 &&
+                  validateStageEvidence(stage).length === 0,
+              )
+            );
+          })
+        );
+      };
+      const failed = !complete("baseline") || !complete("candidate");
       const status =
         baseline.runs === 0
           ? "missing-baseline"
@@ -124,17 +192,21 @@ export function compareRuns(runs: readonly RunEvidence[]): StageComparison[] {
         stages
           .map((stage) => stage.stats?.[field])
           .filter((value): value is number => typeof value === "number");
-      const difference = bootstrapMeanDifference(baselineMeans, candidateMeans);
-      const p50Difference = bootstrapMeanDifference(
+      const difference = bootstrapMedianDifference(baselineMeans, candidateMeans);
+      const p50Difference = bootstrapMedianDifference(
         runStats(group.baseline, "p50"),
         runStats(group.candidate, "p50"),
       );
-      const p95Difference = bootstrapMeanDifference(
+      const p95Difference = bootstrapMedianDifference(
         runStats(group.baseline, "p95"),
         runStats(group.candidate, "p95"),
       );
       return {
         key,
+        suite,
+        platform: group.run!.environment.platform,
+        implementation: template.implementation,
+        metric: template.metric,
         stage: template.stage,
         workload: template.workload,
         pathType: template.pathType,
@@ -156,14 +228,27 @@ export function compareRuns(runs: readonly RunEvidence[]): StageComparison[] {
 }
 
 function comparisonMatches(claim: Claim, comparison: StageComparison): boolean {
-  if (comparison.stage !== claim.selector.stage) return false;
-  if (claim.selector.pathType && comparison.pathType !== claim.selector.pathType) return false;
-  if (
-    claim.selector.workloadIncludes &&
-    !comparison.workload.includes(claim.selector.workloadIncludes)
-  ) {
-    return false;
+  // Omitted fields and broad stage/category hints cannot prove a claim.
+  for (const field of [
+    "suite",
+    "platform",
+    "implementation",
+    "metric",
+    "measurementBoundary",
+    "workload",
+    "pathType",
+  ] as const) {
+    const required = claim.selector[field];
+    if (
+      typeof required !== "string" ||
+      required.length === 0 ||
+      required.includes("*") ||
+      comparison[field] !== required
+    )
+      return false;
   }
+  if (comparison.unit !== claim.acceptanceRule.unit) return false;
+  if (comparison.stage !== claim.selector.stage) return false;
   return true;
 }
 
@@ -220,7 +305,7 @@ export function evaluateClaims(
         comparison.baseline.p95.median !== null &&
         comparison.candidate.p95.median !== null,
     );
-    if (compared.length === 0) {
+    if (compared.length !== matches.length) {
       return {
         id: claim.id,
         status: "unverified",
@@ -229,10 +314,14 @@ export function evaluateClaims(
         evidenceKeys: matches.map((comparison) => comparison.key),
       } satisfies ClaimResult;
     }
-    const accepted = compared.filter((comparison) =>
-      claim.acceptedEvidenceClasses.includes(comparison.evidenceClass),
+    const accepted = compared.filter(
+      (comparison) =>
+        claim.acceptedEvidenceClasses.includes(comparison.evidenceClass) &&
+        (!claim.hardwareRequired ||
+          comparison.evidenceClass === "production-component" ||
+          comparison.evidenceClass === "production-complete-path"),
     );
-    if (accepted.length === 0) {
+    if (accepted.length !== compared.length) {
       return {
         id: claim.id,
         status: "unverified",
@@ -297,7 +386,11 @@ export function evaluateClaims(
           measuredValue: representative,
         } satisfies ClaimResult;
       }
-      if (confidenceTests.every((result) => result === "accepted")) {
+      if (
+        confidenceTests.every((result) => result === "accepted") &&
+        values.length === compared.length &&
+        values.every((value) => pass(claim.acceptanceRule.op, value, claim.acceptanceRule.value))
+      ) {
         return {
           id: claim.id,
           status: "verified",
