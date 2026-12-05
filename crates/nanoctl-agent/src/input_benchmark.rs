@@ -1377,6 +1377,64 @@ mod windows {
         confirmed_pair(down, up)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn sequenced_websocket_edge(
+        observer: &InputObserver,
+        stream: &mut tokio::net::TcpStream,
+        udp: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        sequence: &mut u32,
+        code: &str,
+        key: &str,
+        vk: i32,
+        down: bool,
+    ) -> anyhow::Result<Option<Duration>> {
+        let started = Instant::now();
+        let payload = encode_key_ex(code, key, down);
+        let mut sequenced = Vec::with_capacity(payload.len() + 5);
+        sequenced.push(20);
+        sequenced.extend_from_slice(&sequence.to_le_bytes());
+        sequenced.extend_from_slice(&payload);
+        *sequence = sequence.wrapping_add(1);
+        // Match the desktop viewer: authoritative ordered WebSocket copy first,
+        // speculative UDP copy second. The host deduplicates the two copies.
+        ws_send_frame(stream, 2, &sequenced).await?;
+        udp.send_to(
+            &encode_packet(PacketKind::Input, 0, token, &sequenced),
+            host,
+        )
+        .await?;
+        Ok(observer
+            .measure(Probe::Key { vk, down }, started, Duration::from_millis(100))
+            .await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn measure_sequenced_websocket_key(
+        observer: &InputObserver,
+        stream: &mut tokio::net::TcpStream,
+        udp: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        sequence: &mut u32,
+        code: &str,
+        key: &str,
+        vk: i32,
+    ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(!key_down(vk), "key is not neutral before sequenced probe");
+        let down = sequenced_websocket_edge(
+            observer, stream, udp, host, token, sequence, code, key, vk, true,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(14)).await;
+        let up = sequenced_websocket_edge(
+            observer, stream, udp, host, token, sequence, code, key, vk, false,
+        )
+        .await;
+        confirmed_pair(down, up)
+    }
+
     async fn direct_edge(
         observer: &InputObserver,
         input: &mut crate::input::InputController,
@@ -1629,6 +1687,7 @@ mod windows {
         }
         owner.guard.session = Some(video_session);
         let motion_stop = stop.clone();
+        let motion_udp = udp.clone();
         owner.guard.tasks.push(tokio::spawn(async move {
             let mut index = 0u32;
             while !motion_stop.load(AtomicOrdering::Acquire) {
@@ -1642,7 +1701,7 @@ mod windows {
                         (phase.cos() * 18.0).round() as i16,
                     ),
                 );
-                if udp.send_to(&packet, host).await.is_err() {
+                if motion_udp.send_to(&packet, host).await.is_err() {
                     break;
                 }
                 index = index.wrapping_add(1);
@@ -1650,10 +1709,23 @@ mod windows {
             }
         }));
         let observer = InputObserver::start();
+        let mut critical_sequence = 0u32;
         for _ in 0..8 {
             for binary in [false, true] {
                 measure_websocket_key(&observer, &mut websocket, "KeyW", "w", VK_W, binary).await?;
             }
+            measure_sequenced_websocket_key(
+                &observer,
+                &mut websocket,
+                &udp,
+                host,
+                token,
+                &mut critical_sequence,
+                "KeyW",
+                "w",
+                VK_W,
+            )
+            .await?;
         }
         let keys = [
             (VK_W, "KeyW", "w"),
@@ -1688,6 +1760,8 @@ mod windows {
         let mut direct_input = crate::input::InputController::new()?;
         let mut direct_downs = Measurements::default();
         let mut direct_ups = Measurements::default();
+        let mut sequenced_downs = Measurements::default();
+        let mut sequenced_ups = Measurements::default();
         let ws_before = crate::input_timing::snapshot(&crate::server::WS_CONTROL_TIMING);
         let fast_before = crate::input_timing::snapshot(&crate::session_input::FAST_KEY_STATS);
         let binary_before = crate::input_timing::snapshot(&crate::server::WS_BINARY_CONTROL_TIMING);
@@ -1698,8 +1772,8 @@ mod windows {
             let before = delivered.load(AtomicOrdering::Relaxed);
             // Every key is tested through all methods. Rotate the first method
             // on each group so binary/text are not tied to key or run order.
-            for offset in 0..3 {
-                let method = (offset + index) % 3;
+            for offset in 0..4 {
+                let method = (offset + index) % 4;
                 let measured = match method {
                     0 => {
                         measure_websocket_key(&observer, &mut websocket, code, key, vk, false).await
@@ -1707,12 +1781,27 @@ mod windows {
                     1 => {
                         measure_websocket_key(&observer, &mut websocket, code, key, vk, true).await
                     }
-                    _ => measure_direct_key(&observer, &mut direct_input, code, key, vk).await,
+                    2 => measure_direct_key(&observer, &mut direct_input, code, key, vk).await,
+                    _ => {
+                        measure_sequenced_websocket_key(
+                            &observer,
+                            &mut websocket,
+                            &udp,
+                            host,
+                            token,
+                            &mut critical_sequence,
+                            code,
+                            key,
+                            vk,
+                        )
+                        .await
+                    }
                 };
                 let (down_samples, up_samples) = match method {
                     0 => (&mut downs, &mut ups),
                     1 => (&mut binary_downs, &mut binary_ups),
-                    _ => (&mut direct_downs, &mut direct_ups),
+                    2 => (&mut direct_downs, &mut direct_ups),
+                    _ => (&mut sequenced_downs, &mut sequenced_ups),
                 };
                 match measured {
                     Ok((down, up)) => {
@@ -1765,7 +1854,8 @@ mod windows {
         let direct_dispatch_stats = crate::input_timing::snapshot(&DIRECT_DISPATCH_STATS);
         anyhow::ensure!(
             ws_timing[0] == (downs.attempted * 2) as u64
-                && binary_ws_timing[0] == (binary_downs.attempted * 2) as u64,
+                && binary_ws_timing[0]
+                    == ((binary_downs.attempted + sequenced_downs.attempted) * 2) as u64,
             "server profiling did not cover all text and binary input edges"
         );
         let video_bytes = delivered.load(AtomicOrdering::Relaxed) - video_before;
@@ -1785,6 +1875,14 @@ mod windows {
             (
                 "websocket_gaming.websocket_ping_roundtrip",
                 pings.summary()?,
+            ),
+            (
+                "websocket_gaming.key_down_sequenced_udp",
+                sequenced_downs.summary()?,
+            ),
+            (
+                "websocket_gaming.key_up_sequenced_udp",
+                sequenced_ups.summary()?,
             ),
             (
                 "websocket_gaming.key_down_direct_floor",
