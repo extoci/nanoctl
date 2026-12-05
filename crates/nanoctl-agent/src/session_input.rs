@@ -54,6 +54,7 @@ enum InputReceiver {
 type LatestReport = Option<Bytes>;
 
 const GAMEPAD_QUEUE_CAPACITY: usize = 32;
+const SEQUENCED_INPUT_QUEUE_CAPACITY: usize = 64;
 
 #[cfg(all(test, feature = "media"))]
 pub(crate) static FAST_KEY_STATS: [AtomicU64; 11] = [
@@ -137,20 +138,22 @@ impl PointerState {
 }
 
 /// The pointer lane keeps the latest absolute report while summing relative
-/// mouse deltas (kind 14) so rapid FPS turns never drop movement. Gamepads
-/// cannot use one coalescing slot because button press/release transitions are
-/// events, not steady state; they use a small bounded queue instead. Touch
-/// contacts and motion sensors each get their own coalescing watch lane so
-/// independent reports cannot overwrite one another.
+/// mouse deltas (kind 14) so rapid FPS turns never drop movement. Sequenced
+/// critical input and gamepad button reports are events rather than steady
+/// state, so they use small bounded queues instead of one overwriting slot.
+/// Touch contacts and motion sensors each get their own coalescing watch lane
+/// so independent reports cannot overwrite one another.
 #[derive(Clone)]
 struct MotionSenders {
     pointer: Arc<PointerState>,
+    sequenced: tokio::sync::mpsc::Sender<Bytes>,
     gamepad: tokio::sync::mpsc::Sender<Bytes>,
     extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
 }
 
 struct MotionReceivers {
     pointer: Arc<PointerState>,
+    sequenced: tokio::sync::mpsc::Receiver<Bytes>,
     gamepad: tokio::sync::mpsc::Receiver<Bytes>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
 }
@@ -161,12 +164,15 @@ fn extended_lane(slot: usize, sublane: usize) -> usize {
 
 fn motion_channel() -> (MotionSenders, MotionReceivers) {
     let pointer = Arc::new(PointerState::new());
+    let (sequenced, sequenced_receiver) =
+        tokio::sync::mpsc::channel(SEQUENCED_INPUT_QUEUE_CAPACITY);
     let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
     let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
     let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
     (
         MotionSenders {
             pointer: pointer.clone(),
+            sequenced,
             gamepad,
             extended_gamepads: extended_senders
                 .try_into()
@@ -174,6 +180,7 @@ fn motion_channel() -> (MotionSenders, MotionReceivers) {
         },
         MotionReceivers {
             pointer,
+            sequenced: sequenced_receiver,
             gamepad: gamepad_receiver,
             extended_gamepads: extended_receivers
                 .try_into()
@@ -223,6 +230,7 @@ impl InputReceiver {
             Self::Motion(slots) => loop {
                 enum Lane {
                     Pointer,
+                    Sequenced(Bytes),
                     Gamepad(Bytes),
                     Extended(usize),
                 }
@@ -246,6 +254,7 @@ impl InputReceiver {
                 ] = &mut slots.extended_gamepads;
                 let lane = tokio::select! {
                     () = slots.pointer.notify.notified() => Some(Lane::Pointer),
+                    report = slots.sequenced.recv() => report.map(Lane::Sequenced),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
                     changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
                     changed = e1.changed() => changed.ok().map(|()| Lane::Extended(1)),
@@ -265,7 +274,7 @@ impl InputReceiver {
                     changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
                 }?;
                 match lane {
-                    Lane::Gamepad(report) => return Some(report),
+                    Lane::Sequenced(report) | Lane::Gamepad(report) => return Some(report),
                     Lane::Pointer => {
                         if let Some(bytes) = slots.pointer.take_step() {
                             return Some(bytes);
@@ -332,7 +341,19 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
             (accepted, "reliable", depth, false)
         }
         InputSender::Motion(slots) => {
-            if let Some(index) = extended_gamepad_lane_index(&bytes) {
+            if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
+                let depth = SEQUENCED_INPUT_QUEUE_CAPACITY
+                    .saturating_sub(slots.sequenced.capacity()) as u32;
+                // Speculative sequenced input always has a reliable ordered copy.
+                // Preserve bursts in this FIFO, but if it saturates drop the
+                // speculative copy rather than blocking the shared UDP receive task.
+                (
+                    slots.sequenced.try_send(bytes).is_ok(),
+                    "sequenced",
+                    depth,
+                    false,
+                )
+            } else if let Some(index) = extended_gamepad_lane_index(&bytes) {
                 (
                     slots.extended_gamepads[index].send(Some(bytes)).is_ok(),
                     "gamepad_ext",
@@ -1114,6 +1135,37 @@ mod tests {
             499_u32.to_be_bytes()
         );
     }
+    #[tokio::test]
+    async fn sequenced_critical_input_is_not_coalesced() {
+        let (sender, receiver) = motion_channel();
+        let sender = InputSender::Motion(Box::new(sender));
+        let mut receiver = InputReceiver::Motion(Box::new(receiver));
+        let first = Bytes::from_static(&[20, 0, 0, 0, 0, 5, 0]);
+        let second = Bytes::from_static(&[20, 1, 0, 0, 0, 3, 0x40, 0, 0, 0, 0]);
+        let absolute = Bytes::from_static(&[1, 100, 0, 200, 0]);
+        for report in [&first, &second, &absolute] {
+            assert_eq!(
+                admit_input_message(&sender, report.clone()).await,
+                InputAdmission::Accepted
+            );
+        }
+        let mut sequenced = Vec::new();
+        let mut absolute_seen = false;
+        for _ in 0..3 {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("sequenced or absolute input was overwritten")
+                .unwrap();
+            if bytes.first() == Some(&BINARY_SEQUENCED_INPUT) {
+                sequenced.push(bytes);
+            } else {
+                absolute_seen |= bytes == absolute;
+            }
+        }
+        assert_eq!(sequenced, [first, second]);
+        assert!(absolute_seen);
+    }
+
     #[tokio::test]
     async fn absolute_pointer_discards_older_relative_motion() {
         let (sender, receiver) = motion_channel();
