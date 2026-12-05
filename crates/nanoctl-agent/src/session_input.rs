@@ -253,8 +253,11 @@ impl InputReceiver {
                     e15,
                 ] = &mut slots.extended_gamepads;
                 let lane = tokio::select! {
-                    () = slots.pointer.notify.notified() => Some(Lane::Pointer),
+                    biased;
+                    // Sequenced packets are critical events, while pointer motion is
+                    // steady state that can safely coalesce behind them.
                     report = slots.sequenced.recv() => report.map(Lane::Sequenced),
+                    () = slots.pointer.notify.notified() => Some(Lane::Pointer),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
                     changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
                     changed = e1.changed() => changed.ok().map(|()| Lane::Extended(1)),
@@ -1149,21 +1152,13 @@ mod tests {
                 InputAdmission::Accepted
             );
         }
-        let mut sequenced = Vec::new();
-        let mut absolute_seen = false;
-        for _ in 0..3 {
+        for expected in [&first, &second, &absolute] {
             let bytes = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
                 .await
                 .expect("sequenced or absolute input was overwritten")
                 .unwrap();
-            if bytes.first() == Some(&BINARY_SEQUENCED_INPUT) {
-                sequenced.push(bytes);
-            } else {
-                absolute_seen |= bytes == absolute;
-            }
+            assert_eq!(&bytes, expected);
         }
-        assert_eq!(sequenced, [first, second]);
-        assert!(absolute_seen);
     }
 
     #[tokio::test]
