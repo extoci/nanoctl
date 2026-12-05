@@ -950,8 +950,6 @@ final class Session {
 
     private func sendClipboardText(_ text: String) -> Bool {
         FlightRecorder.recordInput(kind: "clipboard", byteLen: text.utf8.count, redacted: true)
-        guard let data = try? JSONSerialization.data(withJSONObject: ["type": "clipboard", "text": text]),
-              data.count < 64 * 1024 else { return false }
         if connection?.udpConnected == true {
             return sendUdpMessage(["type": "clipboard", "text": text])
         }
