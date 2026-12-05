@@ -48,6 +48,10 @@ mod dualsense;
 mod gamepad;
 mod pointer_lock;
 mod protocol;
+#[cfg(any(target_os = "windows", test))]
+mod relative_mouse_relay;
+#[cfg(target_os = "windows")]
+use relative_mouse_relay::RelativeMouseRelay;
 mod session;
 mod theme;
 mod updater;
@@ -66,6 +70,7 @@ fn rt() -> &'static tokio::runtime::Runtime {
     static R: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     R.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
 }
+
 struct AppView {
     store: DesktopStore,
     address: String,
@@ -104,6 +109,8 @@ struct AppView {
     keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
     pointer_lock: pointer_lock::PointerLock,
+    #[cfg(target_os = "windows")]
+    relative_mouse_relay: Option<RelativeMouseRelay>,
     _activation_subscription: Subscription,
     last_input: Instant,
     controls_touched: Instant,
@@ -2787,12 +2794,24 @@ impl AppView {
             self.controls = false;
             self.pointer_lock.lock();
             if self.pointer_lock.is_active() {
+                #[cfg(target_os = "windows")]
+                {
+                    self.relative_mouse_relay = self
+                        .pointer_lock
+                        .shared_deltas()
+                        .zip(self.session.clone())
+                        .and_then(|(deltas, session)| RelativeMouseRelay::start(deltas, session));
+                }
                 self.status = "Game mouse (Ctrl+Alt+Shift+G to unlock)".into();
             }
         }
         cx.notify();
     }
     fn unlock_pointer_lock(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.relative_mouse_relay = None;
+        }
         if self.pointer_lock.is_active() {
             self.pointer_lock.unlock();
             if self.session.is_some() {
@@ -2803,6 +2822,12 @@ impl AppView {
     fn flush_relative_mouse(&mut self) {
         if !self.pointer_lock.is_active() {
             return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.relative_mouse_relay.is_some() {
+                return;
+            }
         }
         let deltas = self.pointer_lock.drain_deltas();
         if deltas.is_empty() {
@@ -3388,6 +3413,8 @@ fn main() {
                         keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
                         pointer_lock: pointer_lock::PointerLock::new(),
+                        #[cfg(target_os = "windows")]
+                        relative_mouse_relay: None,
                         _activation_subscription: cx.observe_window_activation(
                             window,
                             |this: &mut AppView, window, cx| {

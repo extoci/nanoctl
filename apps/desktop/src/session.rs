@@ -95,6 +95,11 @@ impl SessionEvents {
 #[derive(Debug)]
 pub enum Command {
     Input(Vec<u8>),
+    #[cfg(any(target_os = "windows", test))]
+    RelativeInput {
+        bytes: Vec<u8>,
+        processed: Sender<()>,
+    },
     ControlJson(String),
     ClipboardText(String),
     AudioOutput(String),
@@ -942,6 +947,14 @@ async fn connect_once(
                                 let _ = write.lock().await.send(message).await;
                             }
                         }
+                    }
+                    #[cfg(any(target_os = "windows", test))]
+                    Ok(Command::RelativeInput { bytes, processed }) => {
+                        let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &bytes);
+                        let _ = socket.send(&pkt).await;
+                        // Hold the receipt through transport admission. The relay can
+                        // enqueue only one motion command until this sender is dropped.
+                        drop(processed);
                     }
                     Ok(Command::ControlJson(s)) => {
                         let message = encode_websocket_control(s.into_bytes(), binary_ws_input);
