@@ -335,6 +335,7 @@ struct DecoderOutput {
 #[derive(Debug, PartialEq, Eq)]
 enum RecoveryAction {
     Continue,
+    StartupKeyframe,
     Keyframe,
     Reconnect,
 }
@@ -344,6 +345,7 @@ struct VideoRecovery {
     last_request: Option<Instant>,
     requests: u8,
     fault: bool,
+    decoded_frame: bool,
 }
 
 impl VideoRecovery {
@@ -353,6 +355,7 @@ impl VideoRecovery {
             last_request: None,
             requests: 0,
             fault: false,
+            decoded_frame: false,
         }
     }
 
@@ -363,6 +366,7 @@ impl VideoRecovery {
                 self.last_request = None;
                 self.requests = 0;
                 self.fault = false;
+                self.decoded_frame = true;
             }
         }
         self.fault |= std::mem::take(&mut output.fault);
@@ -391,15 +395,33 @@ impl VideoRecovery {
         if silent >= Duration::from_secs(8) {
             return RecoveryAction::Reconnect;
         }
-        if (self.fault || silent >= Duration::from_secs(2))
+        // Before the first decoded frame there is no startup progress to preserve:
+        // a lost initial keyframe otherwise waits two seconds before the viewer even
+        // asks for another one. Keep the normal steadier recovery cadence after
+        // playback starts so lossy sessions do not pay for repeated full keyframes.
+        let keyframe_after = if self.decoded_frame {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(750)
+        };
+        let request_interval = if self.decoded_frame {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(750)
+        };
+        if (self.fault || silent >= keyframe_after)
             && self.requests < 4
             && self
                 .last_request
-                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+                .is_none_or(|at| now.saturating_duration_since(at) >= request_interval)
         {
             self.requests += 1;
             self.last_request = Some(now);
-            return RecoveryAction::Keyframe;
+            return if self.fault || self.decoded_frame {
+                RecoveryAction::Keyframe
+            } else {
+                RecoveryAction::StartupKeyframe
+            };
         }
         RecoveryAction::Continue
     }
@@ -1003,6 +1025,11 @@ async fn connect_once(
                         let output = decoder_output.lock().unwrap();
                         break Err(recovery.reconnect_error(codec, failed_codecs, output.last_error.as_deref()));
                     }
+                    RecoveryAction::StartupKeyframe => {
+                        for action in video.on_startup_silence(now) {
+                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
+                        }
+                    }
                     RecoveryAction::Keyframe => {
                         for action in video.on_decoder_fault(now) {
                             apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
@@ -1603,6 +1630,13 @@ impl VideoReassembler {
         for entry in entries {
             self.recycle_reordered(entry);
         }
+    }
+
+    pub fn on_startup_silence(&mut self, now: Instant) -> VideoActions {
+        let mut actions = VideoActions::new();
+        self.waiting_key = true;
+        self.request_keyframe_throttled(now, true, &mut actions);
+        actions
     }
 
     pub fn on_decoder_fault(&mut self, now: Instant) -> VideoActions {
@@ -2594,6 +2628,41 @@ mod tests {
     }
 
     #[test]
+    fn startup_video_recovery_requests_keyframe_sooner_until_first_decode() {
+        let t0 = Instant::now();
+        let mut recovery = VideoRecovery::new(t0);
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(749)),
+            RecoveryAction::Continue
+        );
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(750)),
+            RecoveryAction::StartupKeyframe
+        );
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(1_499)),
+            RecoveryAction::Continue
+        );
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(1_500)),
+            RecoveryAction::StartupKeyframe
+        );
+
+        recovery.observe(&mut DecoderOutput {
+            last_frame: Some(t0 + Duration::from_millis(1_600)),
+            ..Default::default()
+        });
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(2_350)),
+            RecoveryAction::Continue
+        );
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(3_600)),
+            RecoveryAction::Keyframe
+        );
+    }
+
+    #[test]
     fn media_silence_and_successful_recovery_do_not_exclude_a_codec() {
         let t0 = Instant::now();
         let mut recovery = VideoRecovery::new(t0);
@@ -2668,7 +2737,10 @@ mod tests {
         for ms in (250..8_000).step_by(250) {
             let now = t0 + Duration::from_millis(ms);
             assert!(rtt.record_pong(ms - 20, now).is_some());
-            if recovery.poll(now) == RecoveryAction::Keyframe {
+            if matches!(
+                recovery.poll(now),
+                RecoveryAction::StartupKeyframe | RecoveryAction::Keyframe
+            ) {
                 requests += 1;
             }
         }
@@ -2792,6 +2864,31 @@ mod tests {
         out.extend_from_slice(&next_seq.to_le_bytes());
         out.push(8);
         out
+    }
+
+    #[test]
+    fn startup_silence_does_not_duplicate_an_in_flight_keyframe() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        assert_eq!(rx.begin(t0).len(), 1);
+        assert!(
+            rx.receive(
+                &video_fragment(1, true, 0, 2, b"AA"),
+                t0 + Duration::from_millis(100)
+            )
+            .is_empty()
+        );
+        assert!(
+            rx.on_startup_silence(t0 + Duration::from_millis(750))
+                .is_empty(),
+            "a partially received startup keyframe must not be duplicated"
+        );
+        assert_eq!(
+            rx.on_startup_silence(t0 + Duration::from_millis(1_400))
+                .len(),
+            1,
+            "expired startup keyframe assembly falls back to a new request"
+        );
     }
 
     #[test]
