@@ -1483,16 +1483,24 @@ mod windows {
                 let width = WIDTH as usize;
                 let height = HEIGHT as usize;
                 let mut base = vec![0_u8; width * height * 4];
-                // Deterministic high-frequency texture: dense detail keeps the
-                // encoder honest better than flat synthetic color blocks.
+                // Deterministic game-like texture: correlated tiles, hard geometry
+                // edges, smooth gradients, and sprites keep motion-estimation work
+                // realistic without turning every pixel into incompressible noise.
                 for y in 0..height {
                     for x in 0..width {
                         let offset = (y * width + x) * 4;
-                        let noise =
-                            ((x as u32).wrapping_mul(37) ^ (y as u32).wrapping_mul(91)) as u8;
-                        base[offset] = ((x / 7 + y / 3) as u8).wrapping_add(noise);
-                        base[offset + 1] = ((x / 5 + y / 11) as u8).wrapping_add(noise / 2);
-                        base[offset + 2] = ((x / 13 + y / 17) as u8).wrapping_add(255 - noise);
+                        let tile_noise = (((x / 8) as u32).wrapping_mul(37)
+                            ^ ((y / 8) as u32).wrapping_mul(91))
+                            as u8;
+                        let edge = u8::from(x % 64 < 2 || y % 64 < 2) * 48;
+                        base[offset] = ((x / 7 + y / 3) as u8)
+                            .wrapping_add(tile_noise / 3)
+                            .wrapping_add(edge);
+                        base[offset + 1] = ((x / 5 + y / 11) as u8)
+                            .wrapping_add(tile_noise / 5)
+                            .wrapping_add(edge / 2);
+                        base[offset + 2] = ((x / 13 + y / 17) as u8)
+                            .wrapping_add(255 - tile_noise / 2);
                         base[offset + 3] = 255;
                     }
                 }
