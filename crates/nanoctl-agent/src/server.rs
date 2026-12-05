@@ -66,6 +66,34 @@ fn record_ws_input_timing(
     }
 }
 
+fn udp_start_viewer_limits(message: &Value) -> crate::adaptive::ViewerLimits {
+    crate::adaptive::ViewerLimits {
+        max_fps: message
+            .get("maxFps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok()),
+        max_bitrate_kbps: message
+            .get("maxBitrateKbps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        ..Default::default()
+    }
+}
+
+fn udp_query_viewer_limits(query: Option<&str>) -> crate::adaptive::ViewerLimits {
+    let mut message = json!({});
+    for (key, value) in query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+    {
+        if matches!(key, "maxFps" | "maxBitrateKbps") {
+            message[key] = value.parse::<u64>().ok().map_or(Value::Null, Value::from);
+        }
+    }
+    udp_start_viewer_limits(&message)
+}
+
 fn parse_resume_token(query: Option<&str>) -> Option<String> {
     query?
         .split('&')
@@ -602,6 +630,7 @@ async fn connect(
         Err(error) => return forbidden(error),
     };
     let resume_token = parse_resume_token(uri.query());
+    let startup_limits = udp_query_viewer_limits(uri.query());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |mut socket| async move {
@@ -672,6 +701,7 @@ async fn connect(
                         control,
                         receiver,
                         resume_rx,
+                        startup_limits,
                     )
                     .await;
                 }),
@@ -726,6 +756,8 @@ async fn session(
     control: bool,
     mut stop: watch::Receiver<String>,
     mut resume_rx: mpsc::Receiver<ResumeRequest>,
+    #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
+    startup_limits: crate::adaptive::ViewerLimits,
 ) {
     let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
@@ -1005,6 +1037,10 @@ async fn session(
                     .await
                     {
                         Ok(session) => {
+                            let mut limits = udp_start_viewer_limits(&message);
+                            limits.max_fps = limits.max_fps.or(startup_limits.max_fps);
+                            limits.max_bitrate_kbps = limits.max_bitrate_kbps.or(startup_limits.max_bitrate_kbps);
+                            session.seed_viewer_limits(limits);
                             let ready = session.ready_payload("udp-ready");
                             if socket.as_mut().is_none_or(|_| false)
                                 || send(socket.as_mut().unwrap(), ready).await.is_err()
@@ -1396,6 +1432,44 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_start_viewer_limits_reads_optional_caps() {
+        let limits = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 60,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(limits.max_fps, Some(60));
+        assert_eq!(limits.max_bitrate_kbps, Some(10_000));
+
+        let absent = udp_start_viewer_limits(&json!({"type": "udp-start"}));
+        assert_eq!(absent, crate::adaptive::ViewerLimits::default());
+
+        let invalid = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 70_000,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(invalid.max_fps, None);
+        assert_eq!(invalid.max_bitrate_kbps, Some(10_000));
+    }
+
+    #[test]
+    fn query_quality_caps_are_available_without_an_explicit_start() {
+        let limits =
+            udp_query_viewer_limits(Some("udp=1&codecs=h264&maxFps=30&maxBitrateKbps=500"));
+        assert_eq!(limits.max_fps, Some(30));
+        assert_eq!(limits.max_bitrate_kbps, Some(500));
+        assert_eq!(
+            udp_query_viewer_limits(None),
+            crate::adaptive::ViewerLimits::default()
+        );
+        assert_eq!(
+            udp_query_viewer_limits(Some("maxFps=70000&maxBitrateKbps=-2")),
+            crate::adaptive::ViewerLimits::default()
+        );
+    }
 
     #[test]
     fn display_confirmation_reports_capture_target_and_requires_viewer_opt_in() {

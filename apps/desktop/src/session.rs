@@ -644,8 +644,17 @@ async fn connect_once(
     if offered.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    let mut request = endpoint
-        .socket
+    let mut socket_url = endpoint.socket.clone();
+    {
+        let mut query = socket_url.query_pairs_mut();
+        if let Some(max_fps) = settings.max_fps {
+            query.append_pair("maxFps", &max_fps.to_string());
+        }
+        if let Some(max_bitrate_kbps) = settings.max_bitrate_kbps {
+            query.append_pair("maxBitrateKbps", &max_bitrate_kbps.to_string());
+        }
+    }
+    let mut request = socket_url
         .as_str()
         .into_client_request()
         .context("Invalid WebSocket address")?;
@@ -676,7 +685,8 @@ async fn connect_once(
     // Pipeline codec negotiation with the hello round trip. The host always
     // intersects this ordered local decode list with its own encode capability
     // set, so waiting for hello first can add a full signaling RTT whenever hello is delayed by host capability work.
-    let start_msg = encode_udp_start_json(&offered, true);
+    let start_msg =
+        encode_udp_start_json(&offered, true, settings.max_fps, settings.max_bitrate_kbps);
     write
         .lock()
         .await
@@ -2907,7 +2917,7 @@ mod tests {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let (write, mut read) = ws.split();
         let write = Arc::new(Mutex::new(write));
-        let start = Message::Text(encode_udp_start_json(&["h264"], false).into());
+        let start = Message::Text(encode_udp_start_json(&["h264"], false, None, None).into());
         if pipelined {
             write.lock().await.send(start.clone()).await.unwrap();
         }
