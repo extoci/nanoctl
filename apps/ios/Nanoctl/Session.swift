@@ -701,7 +701,7 @@ final class Session {
             return false
         }
         guard let data = wire else { return false }
-        guard send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty, limitBacklog: true, binary: true) else { return false }
+        guard send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty) else { return false }
         gamepadSequence &+= 1
         return true
     }
@@ -734,7 +734,7 @@ final class Session {
 
     func sendGamepadHeartbeat() -> Bool {
         guard gamepadAllowed else { return false }
-        return send(Data([11]), pointer: false, gamepad: true, limitBacklog: true, binary: true)
+        return send(Data([11]), pointer: false, gamepad: true)
     }
 
     @discardableResult
@@ -747,7 +747,7 @@ final class Session {
         case .motion: lossy = true
         default: lossy = false
         }
-        return send(data, gamepad: lossy, limitBacklog: lossy, binary: true)
+        return send(data, gamepad: lossy)
     }
 
     private func appendPosition(_ data: inout Data, x: Double, y: Double) {
@@ -759,7 +759,7 @@ final class Session {
     @discardableResult
     func sendKey(_ down: Bool, key: RemoteKey, repeating: Bool = false) -> Bool {
         guard let data = key.binary(down: down, repeating: repeating) else { return false }
-        return send(data, binary: true)
+        return send(data)
     }
 
     @discardableResult
@@ -775,17 +775,17 @@ final class Session {
         FlightRecorder.recordInput(kind: "text", opcode: 6, byteLen: bytes.count, redacted: true)
         var data = Data([6, UInt8(bytes.count & 0xff), UInt8(bytes.count >> 8)])
         data.append(contentsOf: bytes)
-        return send(data, binary: true)
+        return send(data)
     }
 
     @discardableResult
     func sendRelease() -> Bool {
-        send(Data([7]), binary: true)
+        send(Data([7]))
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
         guard let data = MouseInput.encodeRelativeMove(dx: dx, dy: dy) else { return }
-        _ = send(data, pointer: true, limitBacklog: false, binary: true)
+        _ = send(data, pointer: true)
     }
 
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,
@@ -802,7 +802,7 @@ final class Session {
                                                         x: x, y: y, relative: relative) else { return }
             data = encoded
         }
-        _ = send(data, pointer: action == "move", limitBacklog: action == "move", binary: true)
+        _ = send(data, pointer: action == "move")
     }
 
     static func defaultDisplayId(in displays: [DisplayInfo]) -> String? {
@@ -971,12 +971,7 @@ final class Session {
         return true
     }
 
-    private func sendControl(_ value: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: value) else { return false }
-        return send(data)
-    }
-
-    private func send(_ data: Data, pointer: Bool = false, gamepad: Bool = false, limitBacklog: Bool = false, binary: Bool = false) -> Bool {
+    private func send(_ data: Data, pointer: Bool = false, gamepad: Bool = false) -> Bool {
         guard inputReady else { return false }
         if let udp = connection?.udp, connection?.udpConnected == true {
             if pointer || gamepad {
