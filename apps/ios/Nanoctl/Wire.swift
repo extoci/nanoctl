@@ -153,6 +153,7 @@ struct HostInfo: Decodable {
         let displays: [DisplayInfo]?
         let displaySelection: Bool?
         let binaryInput: Bool?
+        let binaryWebSocketInput: Bool?
         let sequencedInput: Bool?
         let sequencedInputRecovery: Bool?
         let gamepadExtended: Bool?
