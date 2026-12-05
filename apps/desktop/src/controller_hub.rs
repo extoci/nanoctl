@@ -130,7 +130,6 @@ pub enum ControllerCommand {
         id: String,
     },
     StopActuators,
-    Rescan,
     Shutdown,
 }
 
@@ -402,7 +401,6 @@ fn run_worker(
 
     loop {
         // 1. Drain commands
-        let mut should_rescan = false;
         let mut should_shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -530,9 +528,6 @@ fn run_worker(
                         dev.stop_actuators_on_close();
                     }
                 }
-                ControllerCommand::Rescan => {
-                    should_rescan = true;
-                }
                 ControllerCommand::Shutdown => {
                     should_shutdown = true;
                     break;
@@ -551,7 +546,7 @@ fn run_worker(
         }
 
         // 2. Periodically scan for new Sony HID devices
-        if should_rescan || last_scan.elapsed() >= Duration::from_secs(2) {
+        if last_scan.elapsed() >= Duration::from_secs(2) {
             last_scan = Instant::now();
             if hid_api.is_none() {
                 hid_api = HidApi::new().ok();

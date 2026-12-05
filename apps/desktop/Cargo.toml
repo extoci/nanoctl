@@ -40,6 +40,9 @@ wgpu = "25"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",

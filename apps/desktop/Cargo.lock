@@ -3648,6 +3648,7 @@ dependencies = [
  "core-video",
  "cpal",
  "directories",
+ "embed-resource",
  "futures-util",
  "gilrs",
  "gpui",

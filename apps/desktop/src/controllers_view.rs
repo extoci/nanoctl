@@ -364,12 +364,6 @@ impl ControllersUi {
             hub.send(ControllerCommand::ResetOutputs { id: id.to_string() });
         }
     }
-
-    pub fn rescan(&self) {
-        if let Some(hub) = &self.hub {
-            hub.send(ControllerCommand::Rescan);
-        }
-    }
 }
 
 fn choose_controller_index(list: &[ControllerState], selected_id: Option<&str>) -> Option<usize> {
@@ -387,25 +381,6 @@ fn scaled_rgb_u32(c: [u8; 3], factor: f32) -> u32 {
     let g = (c[1] as f32 * f).round() as u32;
     let b = (c[2] as f32 * f).round() as u32;
     (r << 16) | (g << 8) | b
-}
-
-fn format_controller_meta(c: &ControllerState) -> String {
-    let mut meta = Vec::new();
-    meta.push(c.colorway.name.to_string());
-    if let Some(t) = c.transport {
-        meta.push(t.label().to_string());
-    }
-    if let Some(pct) = c.battery_percent {
-        if c.charging {
-            meta.push(format!("{pct}% charging"));
-        } else {
-            meta.push(format!("{pct}%"));
-        }
-    }
-    if c.poll_hz > 0 {
-        meta.push(format!("{} Hz", c.poll_hz));
-    }
-    meta.join(" · ")
 }
 
 fn battery_text(c: &ControllerState) -> String {
@@ -602,14 +577,6 @@ pub fn render_controllers_view(
         .as_ref()
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "Controllers".into());
-    let mut title_meta = Vec::new();
-    if let Some(c) = &active_raw {
-        title_meta.push(format_controller_meta(c));
-    }
-    if controllers.len() > 1 {
-        title_meta.push(format!("{} devices", controllers.len()));
-    }
-
     let mut header_actions = div().flex().items_center().gap_2().flex_shrink_0();
     if active_raw.is_some() {
         header_actions = header_actions.child(segmented_pair(
@@ -668,9 +635,6 @@ pub fn render_controllers_view(
                 }));
         }
     }
-    header_actions = header_actions.child(text_tab(cx, "ctrl-rescan", "Rescan", false, |this| {
-        this.controllers.rescan();
-    }));
     if let Some(c) = active_raw.as_ref().filter(|c| c.has_hid_output) {
         let id = c.id.clone();
         header_actions =
@@ -694,16 +658,15 @@ pub fn render_controllers_view(
         .child(
             div()
                 .id("ctrl-back")
-                .h(px(30.))
-                .px_3()
-                .rounded(px(8.))
-                .hover(|d| d.bg(rgb(0x191c22)))
+                .h(px(28.))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .text_sm()
-                .text_color(rgb(0xd7dbe2))
-                .child(if compact { "‹" } else { "‹ Back" })
+                .text_lg()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x7a7a7a))
+                .hover(|d| d.text_color(rgb(0xf5f5f5)))
+                .child(if compact { "←" } else { "← Back" })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -725,17 +688,10 @@ pub fn render_controllers_view(
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf5f7fa))
+                        .text_color(rgb(0xf5f5f5))
                         .truncate()
                         .child(active_name),
-                )
-                .child(div().text_xs().text_color(rgb(0x8f98a5)).truncate().child(
-                    if title_meta.is_empty() {
-                        "Controller testing and tuning".into()
-                    } else {
-                        title_meta.join("  ·  ")
-                    },
-                )),
+                ),
         )
         .child(header_actions);
 
@@ -805,8 +761,8 @@ pub fn render_controllers_view(
 
     div()
         .size_full()
-        .bg(rgb(0x08090c))
-        .text_color(rgb(0xf5f7fa))
+        .bg(rgb(0x000000))
+        .text_color(rgb(0xf5f5f5))
         .flex()
         .flex_col()
         .track_focus(&app.focus)
@@ -842,21 +798,15 @@ fn render_device_rail(
     if controllers.is_empty() {
         list = list.child(
             div()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(0x252a33))
-                .bg(rgb(0x111419))
-                .p_3()
+                .py_3()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("No controllers"))
-                .child(div().text_xs().text_color(rgb(0x8f98a5)).line_clamp(3).child(
+                .child(div().text_xs().text_color(rgb(0xa8a8a8)).line_clamp(3).child(
                     "Connect a DualSense, DualShock 4, or standard gamepad over USB or Bluetooth.",
                 ))
-                .child(text_tab(cx, "rail-empty-rescan", "Rescan", false, |this| {
-                    this.controllers.rescan();
-                })),
+,
         );
     } else {
         for (index, c) in controllers.iter().enumerate() {
@@ -903,7 +853,7 @@ fn render_device_rail(
         footer = footer.child(
             div()
                 .text_xs()
-                .text_color(rgb(0x626c78))
+                .text_color(rgb(0x7a7a7a))
                 .child("↑↓ select device · ←→ switch tab"),
         );
     }
@@ -912,11 +862,10 @@ fn render_device_rail(
         .w(rail_w)
         .flex_shrink_0()
         .h_full()
-        .rounded(px(14.))
-        .bg(rgb(0x0f1116))
-        .border_1()
-        .border_color(rgb(0x20252d))
-        .p_3()
+        .border_r_1()
+        .border_color(rgb(0x1a1a1a))
+        .px_3()
+        .py_3()
         .flex()
         .flex_col()
         .gap_3()
@@ -933,12 +882,8 @@ fn render_device_rail(
                 )
                 .child(
                     div()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_full()
-                        .bg(rgb(0x1a1e25))
                         .text_xs()
-                        .text_color(rgb(0x9aa3af))
+                        .text_color(rgb(0xa8a8a8))
                         .child(controllers.len().to_string()),
                 ),
         )
@@ -960,20 +905,20 @@ fn render_device_card(
     let status = if error {
         rgb(0xff453a)
     } else if c.id.starts_with("preview:") {
-        rgb(0x0a84ff)
+        rgb(0x1f6fd1)
     } else {
         rgb(0x30d158)
     };
     let mut meta = div().flex().items_center().gap_1().flex_wrap();
-    meta = meta.child(badge(c.kind.badge(), rgb(0x223142), rgb(0x8ec9ff)));
-    meta = meta.child(badge(transport, rgb(0x20242b), rgb(0xa7afbb)));
+    meta = meta.child(badge(c.kind.badge(), rgb(0x101010), rgb(0x8fcaff)));
+    meta = meta.child(badge(transport, rgb(0x101010), rgb(0xa8a8a8)));
     meta = meta.child(badge(
         format!("S{}", index + 1),
-        rgb(0x20242b),
-        rgb(0xa7afbb),
+        rgb(0x101010),
+        rgb(0xa8a8a8),
     ));
     if c.id.starts_with("preview:") {
-        meta = meta.child(badge("Demo", rgb(0x172f4a), rgb(0x7cc4ff)));
+        meta = meta.child(badge("Demo", rgb(0x101010), rgb(0x8fcaff)));
     }
     if c.kind.is_dualsense() && !compact {
         meta = meta.child(badge("Adaptive", rgb(0x252f28), rgb(0x80e39a)));
@@ -984,23 +929,23 @@ fn render_device_card(
         .w_full()
         .rounded(px(12.))
         .bg(if selected {
-            rgb(0x172133)
+            rgb(0x101010)
         } else {
-            rgb(0x12151b)
+            rgb(0x080808)
         })
         .border_1()
         .border_color(if selected {
-            rgb(0x0a84ff)
+            rgb(0x1f6fd1)
         } else {
-            rgb(0x242932)
+            rgb(0x262626)
         })
         .p_3()
         .cursor_pointer()
         .hover(|d| {
             d.bg(if selected {
-                rgb(0x1a2740)
+                rgb(0x181818)
             } else {
-                rgb(0x171b22)
+                rgb(0x080808)
             })
         })
         .flex()
@@ -1025,7 +970,7 @@ fn render_device_card(
                         .min_w(px(0.))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xf5f7fa))
+                        .text_color(rgb(0xf5f5f5))
                         .line_clamp(2)
                         .child(c.name.clone()),
                 ),
@@ -1066,7 +1011,7 @@ fn render_battery_strip(c: &ControllerState) -> gpui::Div {
     } else if c.battery_percent.is_some_and(|p| p <= 20) {
         rgb(0xff453a)
     } else {
-        rgb(0x0a84ff)
+        rgb(0x1f6fd1)
     };
     let mut cells = div().flex_1().flex().items_center().gap(px(2.));
     for i in 0..8 {
@@ -1074,7 +1019,7 @@ fn render_battery_strip(c: &ControllerState) -> gpui::Div {
             if (i as f32) < frac * 8.0 {
                 color
             } else {
-                rgb(0x282d36)
+                rgb(0x202020)
             },
         ));
     }
@@ -1082,7 +1027,7 @@ fn render_battery_strip(c: &ControllerState) -> gpui::Div {
         div()
             .w(px(84.))
             .text_xs()
-            .text_color(rgb(0x9aa3af))
+            .text_color(rgb(0xa8a8a8))
             .text_right()
             .whitespace_nowrap()
             .child(if c.charging {
@@ -1094,18 +1039,7 @@ fn render_battery_strip(c: &ControllerState) -> gpui::Div {
 }
 
 fn render_empty_workspace(cx: &Context<AppView>, allow_preview: bool) -> gpui::Div {
-    let mut actions = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .child(text_tab(
-            cx,
-            "workspace-rescan",
-            "Rescan Devices",
-            true,
-            |this| this.controllers.rescan(),
-        ));
+    let mut actions = div().flex().items_center().justify_center().gap_2();
     if allow_preview {
         actions = actions.child(text_tab(cx, "workspace-demo", "Open Demo", false, |this| {
             this.controllers.preview = true;
@@ -1117,10 +1051,6 @@ fn render_empty_workspace(cx: &Context<AppView>, allow_preview: bool) -> gpui::D
         .flex_1()
         .min_w(px(0.))
         .h_full()
-        .rounded(px(14.))
-        .bg(rgb(0x0f1116))
-        .border_1()
-        .border_color(rgb(0x20252d))
         .flex()
         .items_center()
         .justify_center()
@@ -1128,23 +1058,17 @@ fn render_empty_workspace(cx: &Context<AppView>, allow_preview: bool) -> gpui::D
             div()
                 .w(px(390.))
                 .max_w_full()
-                .p_5()
-                .rounded(px(16.))
-                .bg(rgb(0x13161c))
-                .border_1()
-                .border_color(rgb(0x262c35))
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_3()
-                .child(div().size(px(54.)).rounded_full().bg(rgb(0x0a84ff)).opacity(0.18))
                 .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Connect a controller"))
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x9aa3af))
+                        .text_color(rgb(0xa8a8a8))
                         .text_center()
-                        .child("USB and Bluetooth controllers appear here with live input, battery, haptics, lightbar, and calibration controls."),
+                        .child("Connect a controller over USB or Bluetooth. It appears here automatically with live input, battery, haptics, lightbar, and calibration controls."),
                 )
                 .child(actions),
         )
@@ -1243,9 +1167,9 @@ fn render_stage(
         .flex_1()
         .min_h(px(0.))
         .rounded(px(14.))
-        .bg(rgb(0x0f1116))
+        .bg(rgb(0x000000))
         .border_1()
-        .border_color(rgb(0x20252d))
+        .border_color(rgb(0x262626))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1254,7 +1178,7 @@ fn render_stage(
                 .px_4()
                 .py_2()
                 .border_b_1()
-                .border_color(rgb(0x1d222a))
+                .border_color(rgb(0x1a1a1a))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1264,7 +1188,7 @@ fn render_stage(
                         .items_center()
                         .gap_2()
                         .min_w(px(0.))
-                        .child(badge(ctrl.kind.badge(), rgb(0x223142), rgb(0x8ec9ff)))
+                        .child(badge(ctrl.kind.badge(), rgb(0x101010), rgb(0x8fcaff)))
                         .child(
                             div()
                                 .text_sm()
@@ -1276,7 +1200,7 @@ fn render_stage(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x626c78))
+                        .text_color(rgb(0x7a7a7a))
                         .child(if is_3d_frame {
                             "Drag to rotate · double-click to recenter"
                         } else {
@@ -1315,7 +1239,7 @@ fn render_stage(
                     .border_color(if selected {
                         rgb(0xffffff)
                     } else {
-                        rgb(0x2a2e36)
+                        rgb(0x383838)
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1335,7 +1259,7 @@ fn render_stage(
             .px_4()
             .py_2()
             .border_t_1()
-            .border_color(rgb(0x1d222a))
+            .border_color(rgb(0x1a1a1a))
             .child(footer),
     )
 }
@@ -1348,20 +1272,20 @@ fn trigger_meter_compact(label: &str, value: u8) -> gpui::Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
         .child(segment_cells(
             value as f32 / 255.0,
             10,
-            rgb(0x0a84ff),
+            rgb(0x1f6fd1),
             px(5.),
         ))
         .child(
             div()
                 .w(px(34.))
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .child(format!(
                     "{}%",
                     ((value as f32 / 255.0) * 100.0).round() as u32
@@ -1376,7 +1300,7 @@ fn segment_cells(frac: f32, count: usize, color: gpui::Rgba, height: gpui::Pixel
             if (i as f32) < frac.clamp(0.0, 1.0) * count as f32 {
                 color
             } else {
-                rgb(0x282d36)
+                rgb(0x202020)
             },
         ));
     }
@@ -1391,13 +1315,13 @@ fn stick_readout(label: &str, stick: [f32; 2]) -> gpui::Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .child(format!("{:+.2}, {:+.2}", stick[0], stick[1])),
         )
 }
@@ -1413,7 +1337,7 @@ fn touch_readout(ctrl: &ControllerState) -> gpui::Div {
         .join("  ");
     div()
         .text_xs()
-        .text_color(rgb(0x8f98a5))
+        .text_color(rgb(0xa8a8a8))
         .child(if text.is_empty() {
             "Touch idle".into()
         } else {
@@ -1441,9 +1365,9 @@ fn render_inspector(
         .gap_1()
         .p(px(3.))
         .rounded(px(9.))
-        .bg(rgb(0x111419))
+        .bg(rgb(0x080808))
         .border_1()
-        .border_color(rgb(0x22272f));
+        .border_color(rgb(0x262626));
     for tab in InspectorTab::ALL {
         tabs = tabs.child(text_tab(
             cx,
@@ -1479,9 +1403,9 @@ fn render_inspector(
         .h(if short { px(248.) } else { px(292.) })
         .flex_shrink_0()
         .rounded(px(14.))
-        .bg(rgb(0x0f1116))
+        .bg(rgb(0x000000))
         .border_1()
-        .border_color(rgb(0x20252d))
+        .border_color(rgb(0x262626))
         .p_3()
         .flex()
         .flex_col()
@@ -1568,9 +1492,9 @@ fn render_overview_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .flex()
                 .flex_col()
@@ -1606,7 +1530,7 @@ fn info_card(title: &str, rows: Vec<(&str, String)>) -> gpui::Div {
                     div()
                         .w(px(78.))
                         .text_xs()
-                        .text_color(rgb(0x8f98a5))
+                        .text_color(rgb(0xa8a8a8))
                         .child(label.to_string()),
                 )
                 .child(
@@ -1614,7 +1538,7 @@ fn info_card(title: &str, rows: Vec<(&str, String)>) -> gpui::Div {
                         .flex_1()
                         .min_w(px(0.))
                         .text_xs()
-                        .text_color(rgb(0xe6eaf0))
+                        .text_color(rgb(0xf5f5f5))
                         .truncate()
                         .child(value),
                 ),
@@ -1625,9 +1549,9 @@ fn info_card(title: &str, rows: Vec<(&str, String)>) -> gpui::Div {
         .min_w(px(250.))
         .max_w_full()
         .rounded(px(10.))
-        .bg(rgb(0x13161c))
+        .bg(rgb(0x080808))
         .border_1()
-        .border_color(rgb(0x252a33))
+        .border_color(rgb(0x262626))
         .p_3()
         .flex()
         .flex_col()
@@ -1655,7 +1579,7 @@ fn section_header(title: &str, subtitle: &str) -> gpui::Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(subtitle.to_string()),
         )
 }
@@ -1677,7 +1601,7 @@ fn stick_plot(label: &str, raw: [f32; 2], adjusted: [f32; 2]) -> gpui::Div {
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
         .child(
@@ -1685,16 +1609,16 @@ fn stick_plot(label: &str, raw: [f32; 2], adjusted: [f32; 2]) -> gpui::Div {
                 .relative()
                 .size(px(60.))
                 .rounded_full()
-                .bg(rgb(0x191d24))
+                .bg(rgb(0x101010))
                 .border_1()
-                .border_color(rgb(0x2a3039))
-                .child(dot(raw, rgb(0x525c68), 7.0))
-                .child(dot(adjusted, rgb(0x0a84ff), 9.0)),
+                .border_color(rgb(0x262626))
+                .child(dot(raw, rgb(0x7a7a7a), 7.0))
+                .child(dot(adjusted, rgb(0x1f6fd1), 9.0)),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .child(format!("{:+.2}, {:+.2}", adjusted[0], adjusted[1])),
         )
 }
@@ -1704,10 +1628,10 @@ fn trigger_column(ctrl: &ControllerState) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(div().text_xs().text_color(rgb(0x8f98a5)).child("Triggers"))
+        .child(div().text_xs().text_color(rgb(0xa8a8a8)).child("Triggers"))
         .child(trigger_meter_compact("L2", ctrl.l2_analog))
         .child(trigger_meter_compact("R2", ctrl.r2_analog))
-        .child(div().text_xs().text_color(rgb(0x626c78)).child(format!(
+        .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(format!(
             "L {} · R {}",
             ctrl.output.left_trigger.label(),
             ctrl.output.right_trigger.label()
@@ -1720,9 +1644,9 @@ fn touchpad_plot(ctrl: &ControllerState) -> gpui::Div {
         .w(px(110.))
         .h(px(62.))
         .rounded(px(8.))
-        .bg(rgb(0x191d24))
+        .bg(rgb(0x101010))
         .border_1()
-        .border_color(rgb(0x2a3039));
+        .border_color(rgb(0x262626));
     for touch in ctrl.touches {
         if touch.active {
             pad = pad.child(
@@ -1732,7 +1656,7 @@ fn touchpad_plot(ctrl: &ControllerState) -> gpui::Div {
                     .top(px(4.0 + touch.norm_y() * 48.0))
                     .size(px(8.))
                     .rounded_full()
-                    .bg(rgb(0x0a84ff)),
+                    .bg(rgb(0x1f6fd1)),
             );
         }
     }
@@ -1740,7 +1664,7 @@ fn touchpad_plot(ctrl: &ControllerState) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_2()
-        .child(div().text_xs().text_color(rgb(0x8f98a5)).child("Touchpad"))
+        .child(div().text_xs().text_color(rgb(0xa8a8a8)).child("Touchpad"))
         .child(pad)
 }
 
@@ -1775,21 +1699,21 @@ fn button_grid(ctrl: &ControllerState) -> gpui::Div {
                 .py(px(3.))
                 .rounded(px(6.))
                 .bg(if pressed {
-                    rgb(0x0a84ff)
+                    rgb(0x1f6fd1)
                 } else {
-                    rgb(0x1b1f26)
+                    rgb(0x101010)
                 })
                 .border_1()
                 .border_color(if pressed {
-                    rgb(0x66b8ff)
+                    rgb(0x8fcaff)
                 } else {
-                    rgb(0x282e37)
+                    rgb(0x202020)
                 })
                 .text_xs()
                 .text_color(if pressed {
                     rgb(0xffffff)
                 } else {
-                    rgb(0x8f98a5)
+                    rgb(0xa8a8a8)
                 })
                 .child(label),
         );
@@ -1802,11 +1726,11 @@ fn imu_row(ctrl: &ControllerState) -> gpui::Div {
         .flex()
         .gap_3()
         .flex_wrap()
-        .child(div().text_xs().text_color(rgb(0x8f98a5)).child(format!(
+        .child(div().text_xs().text_color(rgb(0xa8a8a8)).child(format!(
             "Gyro {:+.2} {:+.2} {:+.2} rad/s",
             ctrl.imu.gyro[0], ctrl.imu.gyro[1], ctrl.imu.gyro[2]
         )))
-        .child(div().text_xs().text_color(rgb(0x8f98a5)).child(format!(
+        .child(div().text_xs().text_color(rgb(0xa8a8a8)).child(format!(
             "Accel {:+.2} {:+.2} {:+.2} g",
             ctrl.imu.accel[0], ctrl.imu.accel[1], ctrl.imu.accel[2]
         )))
@@ -1924,7 +1848,7 @@ fn render_triggers_tab(
             effect,
         ));
     }
-    let params = render_trigger_params(cx, current_effect, &id, target, is_ds, rgb(0x8f98a5));
+    let params = render_trigger_params(cx, current_effect, &id, target, is_ds, rgb(0xa8a8a8));
 
     let id_test = id.clone();
     let id_l = id.clone();
@@ -1939,9 +1863,9 @@ fn render_triggers_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .opacity(if is_ds { 1.0 } else { 0.48 })
                 .flex()
@@ -1981,7 +1905,7 @@ fn render_triggers_tab(
                                 }
                             },
                         ))
-                        .child(div().text_xs().text_color(rgb(0x626c78)).child(if is_ds {
+                        .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(if is_ds {
                             "Finite pulse; outputs stop automatically"
                         } else {
                             "Requires DualSense adaptive triggers"
@@ -1991,9 +1915,9 @@ fn render_triggers_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .opacity(if hid { 1.0 } else { 0.48 })
                 .flex()
@@ -2010,7 +1934,7 @@ fn render_triggers_tab(
                     &id,
                     hid,
                     true,
-                    rgb(0x8f98a5),
+                    rgb(0xa8a8a8),
                 ))
                 .child(rumble_bar(
                     cx,
@@ -2019,7 +1943,7 @@ fn render_triggers_tab(
                     &id,
                     hid,
                     false,
-                    rgb(0x8f98a5),
+                    rgb(0xa8a8a8),
                 ))
                 .child(
                     div()
@@ -2094,7 +2018,7 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
                 .rounded_full()
                 .bg(rgb(scaled_rgb_u32(color, 1.0)))
                 .border_2()
-                .border_color(if active { rgb(0xffffff) } else { rgb(0x2a2e35) })
+                .border_color(if active { rgb(0xffffff) } else { rgb(0x202020) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2125,9 +2049,9 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
                 .id(SharedString::from(format!("pled-{i}")))
                 .size(px(18.))
                 .rounded_full()
-                .bg(if on { rgb(0xf2f4f7) } else { rgb(0x272a33) })
+                .bg(if on { rgb(0xf5f5f5) } else { rgb(0x202020) })
                 .border_1()
-                .border_color(if on { rgb(0xffffff) } else { rgb(0x2c313a) })
+                .border_color(if on { rgb(0xffffff) } else { rgb(0x202020) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2148,9 +2072,9 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .opacity(if hid { 1.0 } else { 0.48 })
                 .flex()
@@ -2211,7 +2135,7 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0x8f98a5))
+                                    .text_color(rgb(0xa8a8a8))
                                     .child("Brightness"),
                             )
                             .child(
@@ -2250,9 +2174,9 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .opacity(if hid && is_ds { 1.0 } else { 0.48 })
                 .flex()
@@ -2270,7 +2194,7 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0x8f98a5))
+                                .text_color(rgb(0xa8a8a8))
                                 .child("Player LEDs"),
                         )
                         .child(player_dots),
@@ -2280,7 +2204,7 @@ fn render_lightbar_tab(cx: &Context<AppView>, ctrl: &ControllerState) -> gpui::D
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().text_color(rgb(0x8f98a5)).child("Mute LED"))
+                        .child(div().text_xs().text_color(rgb(0xa8a8a8)).child("Mute LED"))
                         .child(
                             div()
                                 .flex()
@@ -2343,9 +2267,9 @@ fn color_channel_bar(
                 .h(px(7.))
                 .rounded(px(2.))
                 .bg(if step <= active_step && value > 0 {
-                    rgb(0x0a84ff)
+                    rgb(0x1f6fd1)
                 } else {
-                    rgb(0x272a33)
+                    rgb(0x202020)
                 })
                 .cursor_pointer()
                 .on_mouse_down(
@@ -2367,7 +2291,7 @@ fn color_channel_bar(
             div()
                 .w(px(48.))
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
         .child(track)
@@ -2375,7 +2299,7 @@ fn color_channel_bar(
             div()
                 .w(px(30.))
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .text_right()
                 .child(value.to_string()),
         )
@@ -2401,9 +2325,9 @@ fn render_calibration_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .flex()
                 .flex_col()
@@ -2424,9 +2348,9 @@ fn render_calibration_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .flex()
                 .flex_col()
@@ -2450,7 +2374,7 @@ fn render_calibration_tab(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0x626c78))
+                                .text_color(rgb(0x7a7a7a))
                                 .child(format!("Centers L {:+.2},{:+.2} · R {:+.2},{:+.2}", left_center[0], left_center[1], right_center[0], right_center[1])),
                         ),
                 ),
@@ -2458,9 +2382,9 @@ fn render_calibration_tab(
         .child(
             div()
                 .rounded(px(10.))
-                .bg(rgb(0x13161c))
+                .bg(rgb(0x080808))
                 .border_1()
-                .border_color(rgb(0x252a33))
+                .border_color(rgb(0x262626))
                 .p_3()
                 .flex()
                 .flex_col()
@@ -2482,7 +2406,7 @@ fn render_calibration_tab(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x626c78))
+                        .text_color(rgb(0x7a7a7a))
                         .child("Standard PlayStation mapping: Cross/Circle/Square/Triangle, shoulders, analog triggers, Create/Options, PS, touchpad."),
                 ),
         )
@@ -2508,9 +2432,9 @@ fn ui_step_bar(
                 .h(px(7.))
                 .rounded(px(2.))
                 .bg(if v <= value && display_value > 0 {
-                    rgb(0x0a84ff)
+                    rgb(0x1f6fd1)
                 } else {
-                    rgb(0x272a33)
+                    rgb(0x202020)
                 })
                 .cursor_pointer()
                 .on_mouse_down(
@@ -2530,7 +2454,7 @@ fn ui_step_bar(
             div()
                 .w(px(72.))
                 .text_xs()
-                .text_color(rgb(0x8f98a5))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
         .child(track)
@@ -2538,7 +2462,7 @@ fn ui_step_bar(
             div()
                 .w(px(34.))
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .text_right()
                 .child(format!("{display_value}%")),
         )
@@ -2561,7 +2485,7 @@ fn toggle_row(
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0xc7cdd6))
+                .text_color(rgb(0xa8a8a8))
                 .child(label.to_string()),
         )
 }
@@ -2579,9 +2503,9 @@ fn segmented_pair(
         .items_center()
         .p(px(2.))
         .rounded(px(8.))
-        .bg(rgb(0x111419))
+        .bg(rgb(0x080808))
         .border_1()
-        .border_color(rgb(0x22272f))
+        .border_color(rgb(0x262626))
         .child(text_tab(
             cx,
             format!("{id}-left"),
@@ -2610,13 +2534,13 @@ fn toggle_switch(
         .h(px(19.))
         .p(px(2.))
         .rounded_full()
-        .bg(if on { rgb(0x4f46e5) } else { rgb(0x272a32) })
+        .bg(if on { rgb(0x1f6fd1) } else { rgb(0x202020) })
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_end()
         .when(!on, |d| d.justify_start())
-        .child(div().size(px(15.)).rounded_full().bg(rgb(0xf8fafc)))
+        .child(div().size(px(15.)).rounded_full().bg(rgb(0xf5f5f5)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -2641,10 +2565,10 @@ fn text_tab(
         .h(px(28.))
         .px_3()
         .rounded(px(7.))
-        .bg(if active { rgb(0x0a84ff) } else { rgb(0x161a20) })
+        .bg(if active { rgb(0x1f6fd1) } else { rgb(0x101010) })
         .border_1()
-        .border_color(if active { rgb(0x3ba4ff) } else { rgb(0x252b34) })
-        .hover(|d| d.bg(if active { rgb(0x2a96ff) } else { rgb(0x1d222a) }))
+        .border_color(if active { rgb(0x1f6fd1) } else { rgb(0x202020) })
+        .hover(|d| d.bg(if active { rgb(0x1f6fd1) } else { rgb(0x1a1a1a) }))
         .cursor_pointer()
         .text_xs()
         .whitespace_nowrap()
@@ -2653,7 +2577,7 @@ fn text_tab(
         } else {
             FontWeight::NORMAL
         })
-        .text_color(if active { rgb(0xffffff) } else { rgb(0xa7afbb) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0xa8a8a8) })
         .child(label.to_string())
         .on_mouse_down(
             MouseButton::Left,
@@ -3109,7 +3033,7 @@ fn step_bar(
                 .flex_1()
                 .h(px(6.))
                 .rounded(px(2.))
-                .bg(if filled { rgb(0x57adff) } else { rgb(0x272a33) })
+                .bg(if filled { rgb(0x1f6fd1) } else { rgb(0x202020) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3139,7 +3063,7 @@ fn step_bar(
             div()
                 .w(px(16.))
                 .text_xs()
-                .text_color(rgb(0xa4abb5))
+                .text_color(rgb(0xa8a8a8))
                 .child(format!("{value}")),
         )
 }
@@ -3175,7 +3099,7 @@ fn rumble_bar(
                 .flex_1()
                 .h(px(6.))
                 .rounded(px(2.))
-                .bg(if filled { rgb(0xf2f4f7) } else { rgb(0x272a33) })
+                .bg(if filled { rgb(0xf5f5f5) } else { rgb(0x202020) })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3206,7 +3130,7 @@ fn rumble_bar(
             div()
                 .w(px(32.))
                 .text_xs()
-                .text_color(rgb(0xa4abb5))
+                .text_color(rgb(0xa8a8a8))
                 .child(format!("{pct:3}%")),
         )
 }
@@ -3244,24 +3168,6 @@ mod tests {
             assert_eq!(mapped.left_stick, [0.0, 0.0]);
             assert_eq!(mapped.right_stick, [0.0, 0.0]);
         }
-    }
-
-    #[test]
-    fn format_controller_meta_includes_transport_battery_and_poll_hz() {
-        let mut c = sample_controller("hid:test");
-        c.transport = Some(Transport::Usb);
-        c.battery_percent = Some(85);
-        c.charging = true;
-        c.poll_hz = 250;
-        assert_eq!(
-            format_controller_meta(&c),
-            "White · USB · 85% charging · 250 Hz"
-        );
-
-        c.charging = false;
-        c.poll_hz = 0;
-        c.transport = None;
-        assert_eq!(format_controller_meta(&c), "White · 85%");
     }
 
     #[test]

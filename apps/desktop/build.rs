@@ -6,4 +6,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }
+    #[cfg(target_os = "windows")]
+    embed_resource::compile("assets/windows.rc", embed_resource::NONE);
 }

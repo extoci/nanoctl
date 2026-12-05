@@ -112,7 +112,7 @@ struct AppView {
     logs: Vec<String>,
     show_controllers: bool,
     controllers: controllers_view::ControllersUi,
-    manual_connect_open: bool,
+    settings_open: bool,
     hosts_loading: bool,
     updates: updater::UpdateSnapshot,
     update_events: async_channel::Receiver<updater::UpdateSnapshot>,
@@ -273,7 +273,7 @@ impl Render for AppView {
             let has_frame = self.frame.is_some();
             #[cfg(not(target_os = "macos"))]
             let has_frame = false;
-            let show_controls = self.controls || self.clipboard_prompt || !has_frame;
+            let show_controls = self.controls || self.clipboard_prompt;
             let mut area = div()
                 .size_full()
                 .flex()
@@ -469,18 +469,16 @@ impl Render for AppView {
                                 .w(px((self.view_w - 32.0)
                                     .clamp(292.0, theme::layout::CONNECT_CARD_WIDTH as f64)
                                     as f32))
-                                .bg(rgb(theme::SURFACE_RAISED))
-                                .border_1()
-                                .border_color(rgb(theme::HAIRLINE))
-                                .rounded(px(theme::radius::SHEET))
-                                .p(px(theme::space::LG))
                                 .flex()
                                 .flex_col()
+                                .items_center()
                                 .gap_4()
+                                .child(nano_mark(72.))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
+                                        .items_center()
                                         .gap_1()
                                         .child(
                                             div()
@@ -509,79 +507,32 @@ impl Render for AppView {
                                 .child(
                                     div()
                                         .text_sm()
+                                        .line_height(px(18.))
+                                        .text_center()
+                                        .line_clamp(4)
                                         .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child(detail),
+                                        .child(connection_detail(&detail)),
                                 )
-                                .child(div().flex().justify_center().child(action_button(
+                                .child(action_button(
                                     cx,
                                     "Cancel",
                                     "cancel-connect",
                                     |this, _, cx| this.disconnect_session(cx),
-                                ))),
+                                )),
                         ),
                 )
             }
-            let output_label = self
-                .audio_outputs
-                .get(self.audio_output_index)
-                .map(|o| o.name.clone())
-                .unwrap_or_else(|| "System output".into());
-            let display_label = self
-                .host
-                .as_ref()
-                .and_then(|h| h.display_list().get(self.display_index))
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "Automatic".into());
-            let preset_label = match self.preset {
-                0 => "Performance",
-                1 => "Balanced",
-                _ => "Quality",
-            };
-            let host_label = self
-                .host
-                .as_ref()
-                .map(|h| h.hostName.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| endpoint_label(&self.address));
-            let compact_chrome = self.view_w < 760.0;
             let mut controls_bar = div()
                 .bg(rgba(theme::OVERLAY))
                 .border_1()
-                .border_color(rgba(theme::GLASS_BORDER))
+                .border_color(rgb(theme::HAIRLINE))
                 .rounded_full()
                 .px_1()
                 .py_1()
                 .flex()
                 .items_center()
-                .gap_1()
-                .shadow_lg();
+                .gap_1();
             if show_controls {
-                if !compact_chrome {
-                    controls_bar = controls_bar
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .pl_2()
-                                .pr_1()
-                                .child(status_dot(if self.reconnect.reconnecting {
-                                    theme::WARNING
-                                } else {
-                                    theme::SUCCESS
-                                }))
-                                .child(
-                                    div()
-                                        .max_w(px(130.))
-                                        .truncate()
-                                        .text_size(px(theme::type_scale::CAPTION))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                        .child(host_label),
-                                ),
-                        )
-                        .child(chrome_separator());
-                }
                 controls_bar = controls_bar
                     .child(chrome_control(
                         cx,
@@ -603,68 +554,6 @@ impl Render for AppView {
                         self.audio_enabled,
                         false,
                         |this, _, cx| this.toggle_audio(cx),
-                    ))
-                    .child(chrome_control(
-                        cx,
-                        if compact_chrome {
-                            "out".into()
-                        } else {
-                            theme::truncate_middle(&output_label, 15)
-                        },
-                        "audio-output",
-                        if compact_chrome { 38. } else { 104. },
-                        false,
-                        false,
-                        |this, _, cx| this.next_audio_output(cx),
-                    ))
-                    .child(chrome_control(
-                        cx,
-                        if compact_chrome {
-                            "dsp".into()
-                        } else {
-                            theme::truncate_middle(&display_label, 13)
-                        },
-                        "display",
-                        if compact_chrome { 38. } else { 92. },
-                        false,
-                        false,
-                        |this, _, cx| this.next_display(cx),
-                    ))
-                    .child(chrome_control(
-                        cx,
-                        if compact_chrome {
-                            "qlt".into()
-                        } else {
-                            preset_label.into()
-                        },
-                        "stream-preset",
-                        if compact_chrome { 38. } else { 82. },
-                        false,
-                        false,
-                        |this, _, cx| this.next_preset(cx),
-                    ))
-                    .child(chrome_separator())
-                    .child(chrome_control(
-                        cx,
-                        "⧉".into(),
-                        "paste",
-                        32.,
-                        false,
-                        false,
-                        |this, _, cx| this.paste_host(cx),
-                    ))
-                    .child(chrome_control(
-                        cx,
-                        "≡".into(),
-                        "toggle-stats",
-                        40.,
-                        self.store.show_stats,
-                        false,
-                        |this, _, cx| {
-                            this.store.show_stats = !this.store.show_stats;
-                            this.store.save();
-                            cx.notify()
-                        },
                     ))
                     .child(chrome_control(
                         cx,
@@ -759,7 +648,9 @@ impl Render for AppView {
                 )
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                 .child(controls_bar);
-            area = area.child(chrome);
+            if has_frame || self.clipboard_prompt {
+                area = area.child(chrome);
+            }
             if self.more_open && show_controls {
                 let output_label = self
                     .audio_outputs
@@ -787,7 +678,6 @@ impl Render for AppView {
                         .border_1()
                         .border_color(rgb(theme::HAIRLINE_STRONG))
                         .rounded(px(12.))
-                        .shadow_lg()
                         .py_1()
                         .flex()
                         .flex_col()
@@ -1084,33 +974,17 @@ fn discovered_codec_labels(host: &DiscoveredHost) -> Vec<&'static str> {
     labels
 }
 
-fn pill(label: String, foreground: u32, soft_background: u32) -> impl IntoElement {
-    div()
-        .h(px(20.))
-        .px_2()
-        .rounded_full()
-        .bg(rgba(soft_background))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(theme::type_scale::CAPTION))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(foreground))
-        .child(label)
-}
-
 fn section_header(title: &str, detail: Option<String>) -> impl IntoElement {
     div()
         .flex()
         .items_end()
         .justify_between()
-        .px_1()
         .child(
             div()
                 .text_size(px(theme::type_scale::CAPTION))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme::TEXT_TERTIARY))
-                .child(title.to_uppercase()),
+                .child(title.to_string()),
         )
         .when_some(detail, |row, detail| {
             row.child(
@@ -1124,10 +998,63 @@ fn section_header(title: &str, detail: Option<String>) -> impl IntoElement {
 
 fn status_dot(color: u32) -> impl IntoElement {
     div()
-        .size(px(8.))
+        .size(px(7.))
         .rounded_full()
         .bg(rgb(color))
         .flex_shrink_0()
+}
+
+fn nano_mark(size: f32) -> impl IntoElement {
+    let monitor_width = size * 0.64;
+    let monitor_height = size * 0.42;
+    let stroke = size * 0.055;
+    div()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(monitor_width))
+                        .h(px(monitor_height))
+                        .child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .rounded(px(size * 0.12))
+                                .bg(rgb(theme::TEXT_INVERSE)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(stroke))
+                                .top(px(stroke))
+                                .w(px(monitor_width - stroke * 2.0))
+                                .h(px(monitor_height - stroke * 2.0))
+                                .rounded(px(size * 0.07))
+                                .bg(rgb(theme::STREAM_BG)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(size * 0.055))
+                        .h(px(size * 0.14))
+                        .bg(rgb(theme::TEXT_INVERSE)),
+                )
+                .child(
+                    div()
+                        .w(px(size * 0.34))
+                        .h(px(size * 0.055))
+                        .rounded_full()
+                        .bg(rgb(theme::TEXT_INVERSE)),
+                ),
+        )
 }
 
 fn host_card(
@@ -1137,19 +1064,30 @@ fn host_card(
     host_count: usize,
 ) -> impl IntoElement {
     let display = host_display_name(&host);
-    let endpoint = theme::truncate_middle(&endpoint_label(&host.url), 38);
+    let endpoint = theme::truncate_middle(&endpoint_label(&host.url), 44);
     let online = host.online;
     let click_url = host.url.trim_end_matches('/').to_string();
-    let os = host_os_label(host.os.as_deref());
     let health = if online {
         theme::Health::Good
     } else {
         theme::Health::Neutral
     };
-    let latency = host.latency_ms;
-    let codecs = discovered_codec_labels(&host);
+    let latency = host
+        .latency_ms
+        .map(theme::format_latency_ms)
+        .unwrap_or_else(|| if online { "—" } else { "Offline" }.into());
+    let mut facts = Vec::new();
+    if let Some(os) = host_os_label(host.os.as_deref()) {
+        facts.push(os.to_string());
+    }
+    facts.extend(
+        discovered_codec_labels(&host)
+            .into_iter()
+            .map(str::to_string),
+    );
+    let facts = facts.join(" · ");
     div()
-        .px_4()
+        .px_1()
         .py_3()
         .when(index + 1 < host_count, |d| {
             d.border_b_1().border_color(rgb(theme::HAIRLINE_SOFT))
@@ -1159,70 +1097,47 @@ fn host_card(
                 .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         })
         .flex()
-        .flex_col()
-        .gap_2()
+        .items_center()
+        .gap_3()
+        .child(status_dot(theme::health_color(health)))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .gap_2()
-                .child(status_dot(theme::health_color(health)))
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
-                        .flex_1()
                         .truncate()
                         .text_size(px(theme::type_scale::BODY))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(if online {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_TERTIARY
+                        }))
                         .child(display),
                 )
                 .child(
                     div()
+                        .truncate()
                         .text_size(px(theme::type_scale::CAPTION))
-                        .text_color(rgb(theme::health_color(health)))
-                        .child(if online { "Online" } else { "Offline" }),
+                        .text_color(rgb(theme::TEXT_TERTIARY))
+                        .child(if facts.is_empty() {
+                            endpoint
+                        } else {
+                            format!("{endpoint} · {facts}")
+                        }),
                 ),
         )
         .child(
             div()
-                .truncate()
-                .text_size(px(theme::type_scale::BODY_SMALL))
+                .flex_shrink_0()
+                .text_size(px(theme::type_scale::CAPTION))
+                .font(theme::tabular_font())
                 .text_color(rgb(theme::TEXT_SECONDARY))
-                .child(endpoint),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .when_some(os, |row, os| {
-                    row.child(pill(
-                        os.to_string(),
-                        theme::TEXT_SECONDARY,
-                        theme::NEUTRAL_PILL,
-                    ))
-                })
-                .child(pill(
-                    latency
-                        .map(|ms| format!("RTT {}", theme::format_latency_ms(ms)))
-                        .unwrap_or_else(|| "RTT —".into()),
-                    latency
-                        .map(|ms| theme::health_color(theme::latency_health(ms)))
-                        .unwrap_or(theme::TEXT_TERTIARY),
-                    latency
-                        .map(|ms| theme::health_soft_color(theme::latency_health(ms)))
-                        .unwrap_or(theme::NEUTRAL_PILL),
-                ))
-                .children(
-                    codecs
-                        .into_iter()
-                        .map(|codec| {
-                            pill(codec.to_string(), theme::ACCENT_TEXT, theme::ACCENT_SOFT)
-                                .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                ),
+                .child(latency),
         )
         .on_mouse_down(
             MouseButton::Left,
@@ -1241,34 +1156,27 @@ fn recent_row(
     index: usize,
     count: usize,
 ) -> impl IntoElement {
-    let label = theme::truncate_middle(&endpoint_label(&recent), 34);
+    let label = theme::truncate_middle(&endpoint_label(&recent), 48);
     let click_recent = recent.clone();
     div()
-        .h(px(44.))
-        .px_4()
+        .h(px(42.))
+        .px_1()
         .cursor_pointer()
         .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         .flex()
         .items_center()
-        .justify_between()
         .gap_3()
         .when(index + 1 < count, |d| {
             d.border_b_1().border_color(rgb(theme::HAIRLINE_SOFT))
         })
+        .child(status_dot(theme::TEXT_TERTIARY))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_3()
                 .flex_1()
-                .child(status_dot(theme::TEXT_TERTIARY))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme::type_scale::BODY))
-                        .text_color(rgb(theme::TEXT))
-                        .child(label),
-                ),
+                .truncate()
+                .text_size(px(theme::type_scale::BODY))
+                .text_color(rgb(theme::TEXT))
+                .child(label),
         )
         .child(
             div()
@@ -1312,6 +1220,15 @@ fn switch_control(enabled: bool) -> impl IntoElement {
                 .rounded_full()
                 .bg(rgb(theme::TEXT_INVERSE)),
         )
+}
+
+fn connection_detail(status: &str) -> String {
+    let lower = status.to_lowercase();
+    if lower.contains("could not reach the host") || lower.contains("failed to lookup") {
+        "Could not reach the host. Check the address and Tailscale.".into()
+    } else {
+        status.to_string()
+    }
 }
 
 fn compact_status_text(status: &str, max_chars: usize) -> String {
@@ -1515,8 +1432,8 @@ fn settings_update_row(
     let update = snapshot.update.clone();
     let checking = snapshot.checking;
     div()
-        .min_h(px(76.))
-        .px_4()
+        .min_h(px(64.))
+        .px_1()
         .py_3()
         .border_b_1()
         .border_color(rgb(theme::HAIRLINE_SOFT))
@@ -1592,91 +1509,64 @@ fn settings_update_row(
 }
 
 fn render_update_banner(cx: &Context<AppView>, update: updater::UpdateInfo) -> impl IntoElement {
-    let version = update.version.clone();
+    let dismiss_version = update.version.clone();
     let download_url = update.asset.url.clone();
     let release_url = update.release_url.clone();
     let skip_version = update.version.clone();
     let size = update
         .asset
         .size
-        .map(|size| format!(" • {}", updater::format_bytes(size)))
+        .map(|size| format!(" · {}", updater::format_bytes(size)))
         .unwrap_or_default();
     div()
-        .rounded(px(theme::radius::XL))
+        .rounded(px(theme::radius::LG))
         .border_1()
-        .border_color(rgb(theme::ACCENT))
-        .bg(rgb(theme::SURFACE_RAISED))
-        .p_3()
+        .border_color(rgb(theme::HAIRLINE))
+        .bg(rgb(theme::SURFACE_INSET))
+        .px_4()
+        .py_3()
         .flex()
-        .flex_col()
-        .gap_2()
+        .items_center()
+        .justify_between()
+        .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size(px(8.)).rounded_full().bg(rgb(theme::SUCCESS)))
-                        .child(
-                            div()
-                                .text_size(px(theme::type_scale::BODY_SMALL))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT))
-                                .child("Update available"),
-                        ),
+                        .text_size(px(theme::type_scale::BODY))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT))
+                        .child("Update available"),
                 )
                 .child(
                     div()
-                        .id("dismiss-update")
-                        .size(px(24.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .text_color(rgb(theme::TEXT_TERTIARY))
-                        .child("×")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.send_update_command(
-                                    updater::UpdateCommand::DismissVersion(version.clone()),
-                                    cx,
-                                );
-                            }),
-                        ),
+                        .truncate()
+                        .text_size(px(theme::type_scale::CAPTION))
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child(format!("nanoctl {}{}", update.version, size)),
                 ),
-        )
-        .child(
-            div()
-                .text_size(px(theme::type_scale::CAPTION))
-                .text_color(rgb(theme::TEXT_SECONDARY))
-                .child(format!("nanoctl {}{}", update.version, size)),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_1()
-                .flex_wrap()
+                .flex_shrink_0()
                 .child(update_action_button(
                     cx,
-                    "Download Update",
+                    "Download",
                     "banner-download-update",
                     true,
                     move |_, _, cx| open_external_url(cx, &download_url),
                 ))
                 .child(update_text_button(
                     cx,
-                    "Release Notes",
+                    "Notes",
                     "banner-release-notes",
                     move |_, _, cx| open_external_url(cx, &release_url),
                 ))
@@ -1687,6 +1577,17 @@ fn render_update_banner(cx: &Context<AppView>, update: updater::UpdateInfo) -> i
                     move |this, _, cx| {
                         this.send_update_command(
                             updater::UpdateCommand::SkipVersion(skip_version.clone()),
+                            cx,
+                        );
+                    },
+                ))
+                .child(update_text_button(
+                    cx,
+                    "Hide",
+                    "dismiss-update",
+                    move |this, _, cx| {
+                        this.send_update_command(
+                            updater::UpdateCommand::DismissVersion(dismiss_version.clone()),
                             cx,
                         );
                     },
@@ -1704,8 +1605,8 @@ fn settings_action_row(
     f: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static + Copy,
 ) -> impl IntoElement {
     div()
-        .min_h(px(68.))
-        .px_4()
+        .min_h(px(58.))
+        .px_1()
         .py_3()
         .when(bordered, |d| {
             d.border_b_1().border_color(rgb(theme::HAIRLINE_SOFT))
@@ -1750,8 +1651,8 @@ fn settings_toggle_row(
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(id.to_string()))
-        .min_h(px(64.))
-        .px_4()
+        .min_h(px(56.))
+        .px_1()
         .py_3()
         .cursor_pointer()
         .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
@@ -1841,28 +1742,20 @@ fn chrome_control(
     } else if active {
         theme::TEXT_INVERSE
     } else {
-        theme::TEXT
+        theme::TEXT_SECONDARY
     };
     div()
         .id(SharedString::from(id.to_string()))
         .h(px(32.))
         .w(px(width))
         .rounded_full()
-        .bg(if danger {
-            rgba(theme::ERROR_SOFT)
-        } else if active {
+        .bg(if active {
             rgb(theme::ACCENT)
         } else {
-            rgba(theme::NEUTRAL_PILL)
+            rgba(0x00000000)
         })
         .border_1()
-        .border_color(if danger {
-            rgba(theme::ERROR_BORDER)
-        } else if active {
-            rgb(theme::ACCENT)
-        } else {
-            rgba(theme::GLASS_BORDER)
-        })
+        .border_color(rgba(0x00000000))
         .hover(|d| {
             d.bg(if danger {
                 rgba(theme::ERROR_HOVER)
@@ -1900,10 +1793,6 @@ fn chrome_control(
         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
 }
 
-fn chrome_separator() -> impl IntoElement {
-    div().w(px(1.)).h(px(18.)).bg(rgba(theme::GLASS_BORDER))
-}
-
 fn menu_label(t: &str) -> impl IntoElement {
     div()
         .px_3()
@@ -1938,7 +1827,7 @@ fn menu_row(
         .flex()
         .items_center()
         .justify_between()
-        .hover(|d| d.bg(rgb(theme::ACCENT)))
+        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         .text_sm()
         .child(t.to_string())
         .on_mouse_move(cx.listener(|this, _, _, cx| {
@@ -1979,7 +1868,7 @@ fn menu_value_row(
         .items_center()
         .justify_between()
         .gap_3()
-        .hover(|d| d.bg(rgb(theme::ACCENT)))
+        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         .text_sm()
         .child(label.to_string())
         .child(
@@ -2024,7 +1913,7 @@ fn menu_danger_row(
         .cursor_pointer()
         .flex()
         .items_center()
-        .hover(|d| d.bg(rgb(theme::ACCENT)))
+        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
         .text_sm()
         .text_color(rgb(theme::ERROR))
         .child(t.to_string())
@@ -2106,36 +1995,9 @@ impl AppView {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let narrow = self.view_w < 760.0;
-        let sidebar = self.render_sidebar(cx, narrow).into_element();
-        let detail = self.render_home_detail(cx, narrow).into_element();
-        let mut shell = div()
-            .id("home-shell")
-            .size_full()
-            .relative()
-            .flex()
-            .bg(rgb(theme::APP_BG))
-            .text_color(rgb(theme::TEXT));
-        if narrow {
-            shell = shell.flex_col().child(sidebar).child(detail);
-        } else {
-            shell = shell.flex_row().child(sidebar).child(detail);
-        }
-        if self.manual_connect_open {
-            shell = shell.child(self.render_manual_connect_sheet(cx).into_element());
-        }
-        if self.show_logs {
-            shell = shell.child(self.render_logs_sheet(cx).into_element());
-        }
-        if !self.status.is_empty() {
-            shell = shell.child(render_status_toast(&self.status));
-        }
-        shell
-    }
-
-    fn render_sidebar(&mut self, cx: &mut Context<Self>, narrow: bool) -> impl IntoElement {
+        let width = (self.view_w - 40.0).clamp(300.0, 720.0);
+        let can_connect = !self.address.trim().is_empty();
         let host_count = self.discovered.len();
-        let online_count = self.discovered.iter().filter(|host| host.online).count();
         let discovered_keys: Vec<String> = self
             .discovered
             .iter()
@@ -2148,6 +2010,7 @@ impl AppView {
             .filter(|host| !discovered_keys.contains(&dedupe_host_key(host)))
             .cloned()
             .collect();
+        let has_recents = !visible_recents.is_empty();
         let host_rows = self
             .discovered
             .clone()
@@ -2166,74 +2029,24 @@ impl AppView {
             .visible_update_at(updater::unix_now())
             .cloned()
             .map(|update| render_update_banner(cx, update).into_element());
-
         let hosts_content = if self.hosts_loading {
             div()
-                .m_3()
-                .rounded(px(theme::radius::XL))
-                .border_1()
-                .border_color(rgb(theme::HAIRLINE))
-                .bg(rgb(theme::SURFACE))
-                .overflow_hidden()
-                .children(
-                    (0..3)
-                        .map(|index| {
-                            div()
-                                .h(px(theme::layout::HOST_CARD_HEIGHT))
-                                .px_4()
-                                .py_3()
-                                .when(index < 2, |d| {
-                                    d.border_b_1().border_color(rgb(theme::HAIRLINE_SOFT))
-                                })
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(150.))
-                                        .h(px(12.))
-                                        .rounded_full()
-                                        .bg(rgb(theme::SURFACE_HOVER)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(210.))
-                                        .h(px(9.))
-                                        .rounded_full()
-                                        .bg(rgb(theme::HAIRLINE_SOFT)),
-                                )
-                                .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                .py_4()
+                .text_size(px(theme::type_scale::BODY_SMALL))
+                .text_color(rgb(theme::TEXT_TERTIARY))
+                .child("Scanning your tailnet…")
                 .into_element()
         } else if host_count == 0 {
             div()
-                .m_3()
-                .rounded(px(theme::radius::XL))
-                .border_1()
-                .border_color(rgb(theme::HAIRLINE))
-                .bg(rgb(theme::SURFACE))
-                .p_4()
+                .py_4()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap_1()
                 .child(
                     div()
-                        .size(px(32.))
-                        .rounded_full()
-                        .bg(rgba(theme::WARNING_SOFT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(rgb(theme::WARNING))
-                        .child("!"),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::type_scale::TITLE))
+                        .text_size(px(theme::type_scale::BODY))
                         .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT))
                         .child("No hosts discovered"),
                 )
                 .child(
@@ -2241,651 +2054,368 @@ impl AppView {
                         .text_size(px(theme::type_scale::BODY_SMALL))
                         .line_height(px(17.))
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("Tailscale may not be running, or no nanoctl hosts are reachable yet. Start Tailscale on a host, enable local sharing, or connect manually."),
+                        .child("Start Tailscale on a host or enter its address above."),
                 )
                 .into_element()
         } else {
-            div()
-                .m_3()
-                .rounded(px(theme::radius::XL))
-                .border_1()
-                .border_color(rgb(theme::HAIRLINE))
-                .bg(rgb(theme::SURFACE))
-                .overflow_hidden()
-                .children(host_rows)
-                .into_element()
+            div().flex().flex_col().children(host_rows).into_element()
         };
 
-        let mut panel = div()
-            .bg(rgb(theme::APP_BG_RAISED))
+        let mut shell = div()
+            .id("home-shell")
+            .size_full()
+            .relative()
             .flex()
-            .flex_col()
-            .flex_shrink_0();
-        if narrow {
-            panel = panel
-                .w_full()
-                .max_h(px((self.view_h * 0.52) as f32))
-                .border_b_1()
-                .border_color(rgb(theme::HAIRLINE_SOFT));
-        } else {
-            panel = panel
-                .w(px(theme::layout::SIDEBAR_WIDTH))
-                .h_full()
-                .border_r_1()
-                .border_color(rgb(theme::HAIRLINE_SOFT));
-        }
-        panel
+            .bg(rgb(theme::APP_BG))
+            .text_color(rgb(theme::TEXT))
             .child(
                 div()
-                    .px_4()
-                    .pt(px(if narrow { 34. } else { 20. }))
-                    .pb_4()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .size(px(34.))
-                            .rounded(px(11.))
-                            .bg(rgb(theme::ACCENT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .bg(rgb(theme::TEXT_INVERSE)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(theme::type_scale::TITLE))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("nanoctl"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme::type_scale::CAPTION))
-                                    .text_color(rgb(theme::TEXT_TERTIARY))
-                                    .child("Native remote desktop"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .pb_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(theme::type_scale::CAPTION))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_TERTIARY))
-                            .child("HOSTS"),
-                    )
-                    .child(
-                        div()
-                            .id("refresh-hosts")
-                            .h(px(28.))
-                            .px_3()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(theme::HAIRLINE))
-                            .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .text_size(px(theme::type_scale::CAPTION))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(if self.hosts_loading {
-                                "Scanning"
-                            } else {
-                                "Refresh"
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.hosts_loading = true;
-                                    let mut seeds = this.store.recents.clone();
-                                    if !this.address.trim().is_empty() {
-                                        seeds.insert(0, this.address.clone());
-                                    }
-                                    discover_hosts(seeds, this.event_tx.clone());
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("host-list-scroll")
-                    .flex_1()
+                    .id("home-scroll")
+                    .size_full()
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .child(hosts_content)
-                    .when(!narrow && !recent_rows.is_empty(), |d| {
-                        d.child(div().px_4().pt_2().child(section_header("Recent", None)))
+                    .child(
+                        div()
+                            .min_h_full()
+                            .w_full()
+                            .flex()
+                            .justify_center()
                             .child(
                                 div()
-                                    .m_3()
-                                    .mt_1()
-                                    .rounded(px(theme::radius::XL))
-                                    .border_1()
-                                    .border_color(rgb(theme::HAIRLINE))
-                                    .bg(rgb(theme::SURFACE))
-                                    .overflow_hidden()
-                                    .children(recent_rows),
+                                    .w(px(width as f32))
+                                    .flex_shrink_0()
+                                    .py(px(48.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(30.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(nano_mark(78.))
+                                    .child(
+                                        div()
+                                            .text_size(px(30.))
+                                            .line_height(px(34.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("nanoctl"),
+                                    ),
                             )
-                    }),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .py_4()
-                    .border_t_1()
-                    .border_color(rgb(theme::HAIRLINE_SOFT))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(update_banner, |d, banner| d.child(banner))
-                    .child(
-                        div()
-                            .text_size(px(theme::type_scale::CAPTION))
-                            .text_color(rgb(theme::TEXT_TERTIARY))
-                            .child(if host_count == 0 {
-                                "No hosts yet".to_string()
-                            } else {
-                                format!("{online_count} of {host_count} online")
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("open-manual-connect")
-                            .h(px(42.))
-                            .rounded_full()
-                            .bg(rgba(theme::ACCENT_SOFT))
-                            .border_1()
-                            .border_color(rgb(theme::ACCENT))
-                            .hover(|d| d.bg(rgb(theme::SURFACE_ACTIVE)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(theme::type_scale::BODY))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::ACCENT_TEXT))
-                            .child("Connect manually")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, w, cx| {
-                                    this.manual_connect_open = true;
-                                    this.editing = true;
-                                    w.focus(&this.focus);
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_home_detail(&mut self, cx: &mut Context<Self>, narrow: bool) -> impl IntoElement {
-        let online_count = self.discovered.iter().filter(|host| host.online).count();
-        let host_count = self.discovered.len();
-        let width = if narrow {
-            (self.view_w - 28.0).clamp(292.0, 680.0)
-        } else {
-            (self.view_w - 330.0 - 72.0).clamp(420.0, 680.0)
-        };
-        let mut page = div().id("home-detail").flex_1().bg(rgb(theme::APP_BG));
-        if narrow {
-            page = page.overflow_y_scroll();
-        } else {
-            page = page.h_full().overflow_y_scroll();
-        }
-        page.child(
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .px_4()
-                .py_6()
-                .child(
-                    div()
-                        .w(px(width as f32))
-                        .flex()
-                        .flex_col()
-                        .gap_6()
-                        .child(
-                            div()
-                                .rounded(px(theme::radius::SHEET))
-                                .border_1()
-                                .border_color(rgb(theme::HAIRLINE))
-                                .bg(rgb(theme::SURFACE))
-                                .p_6()
-                                .flex()
-                                .flex_col()
-                                .gap_5()
-                                .child(
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .h(px(54.))
+                                            .rounded_full()
+                                            .bg(rgb(theme::SURFACE_INSET))
+                                            .border_1()
+                                            .border_color(if self.editing {
+                                                rgb(theme::ACCENT)
+                                            } else {
+                                                rgb(theme::HAIRLINE)
+                                            })
+                                            .pl_4()
+                                            .pr_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(theme::type_scale::BODY))
+                                                    .text_color(if self.address.is_empty() {
+                                                        rgb(theme::TEXT_TERTIARY)
+                                                    } else {
+                                                        rgb(theme::TEXT)
+                                                    })
+                                                    .child(if self.address.is_empty() {
+                                                        "host.tailnet.ts.net".into()
+                                                    } else {
+                                                        self.address.clone()
+                                                    }),
+                                            )
+                                            .when(!self.address.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("clear-address")
+                                                        .size(px(28.))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_color(rgb(theme::TEXT_TERTIARY))
+                                                        .child("×")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.address.clear();
+                                                                cx.notify()
+                                                            }),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("connect")
+                                                    .h(px(44.))
+                                                    .px_5()
+                                                    .rounded_full()
+                                                    .bg(if can_connect {
+                                                        rgb(theme::ACCENT)
+                                                    } else {
+                                                        rgb(theme::SURFACE_HOVER)
+                                                    })
+                                                    .hover(|d| {
+                                                        d.bg(if can_connect {
+                                                            rgb(theme::ACCENT_HOVER)
+                                                        } else {
+                                                            rgb(theme::SURFACE_HOVER)
+                                                        })
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(if can_connect {
+                                                        rgb(theme::TEXT_INVERSE)
+                                                    } else {
+                                                        rgb(theme::TEXT_TERTIARY)
+                                                    })
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(if self.connecting {
+                                                        "Connecting"
+                                                    } else {
+                                                        "Connect"
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.start(window, cx)
+                                                        }),
+                                                    ),
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, w, _| {
+                                                    this.editing = true;
+                                                    w.focus(&this.focus)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_center()
+                                            .text_size(px(theme::type_scale::CAPTION))
+                                            .text_color(rgb(theme::TEXT_TERTIARY))
+                                            .child("Enter connects · ⌘V pastes"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(section_header("On your tailnet", None))
+                                            .child(
+                                                div()
+                                                    .id("refresh-hosts")
+                                                    .h(px(30.))
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(theme::type_scale::CAPTION))
+                                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                                    .child(if self.hosts_loading {
+                                                        "Scanning"
+                                                    } else {
+                                                        "Refresh"
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.hosts_loading = true;
+                                                            let mut seeds = this.store.recents.clone();
+                                                            if !this.address.trim().is_empty() {
+                                                                seeds.insert(0, this.address.clone());
+                                                            }
+                                                            discover_hosts(seeds, this.event_tx.clone());
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(hosts_content)
+                                    .when(has_recents, |d| {
+                                        d.child(
+                                            div()
+                                                .pt_3()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(section_header("Recent", None))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .children(recent_rows),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when_some(update_banner, |d, banner| d.child(banner))
+                            .child(
+                                div()
+                                    .id("toggle-settings")
+                                    .h(px(34.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(section_header("Settings", None))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::type_scale::CAPTION))
+                                            .text_color(rgb(theme::TEXT_TERTIARY))
+                                            .child(if self.settings_open { "Hide" } else { "Show" }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.settings_open = !this.settings_open;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .when(self.settings_open, |d| {
+                                d.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(theme::type_scale::CAPTION))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(theme::ACCENT_TEXT))
-                                                .child("REMOTE DESKTOP"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme::type_scale::DISPLAY))
-                                                .line_height(px(34.))
-                                                .font_weight(FontWeight::BOLD)
-                                                .child("Connect to a computer"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(theme::type_scale::BODY))
-                                                .line_height(px(20.))
-                                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                                .child("Choose a discovered machine from the sidebar, or enter a tailnet address manually. Video, audio, clipboard, input, and controllers stay in one native window."),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .child(pill(
-                                            format!("{online_count} online"),
-                                            theme::health_color(theme::Health::Good),
-                                            theme::health_soft_color(theme::Health::Good),
-                                        ))
-                                        .child(pill(
-                                            format!("{host_count} discovered"),
-                                            theme::TEXT_SECONDARY,
-                                            theme::NEUTRAL_PILL,
-                                        ))
-                                        .child(pill(
-                                            if self.agent_child.is_some() {
-                                                "Sharing on".into()
-                                            } else {
-                                                "Sharing off".into()
-                                            },
-                                            if self.agent_child.is_some() {
-                                                theme::SUCCESS
-                                            } else {
-                                                theme::TEXT_TERTIARY
-                                            },
-                                            if self.agent_child.is_some() {
-                                                theme::SUCCESS_SOFT
-                                            } else {
-                                                theme::NEUTRAL_PILL
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .id("hero-manual-connect")
-                                                .h(px(44.))
-                                                .px_5()
-                                                .rounded_full()
-                                                .bg(rgb(theme::ACCENT))
-                                                .hover(|d| d.bg(rgb(theme::ACCENT_HOVER)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(rgb(theme::TEXT_INVERSE))
-                                                .font_weight(FontWeight::BOLD)
-                                                .child("Connect manually")
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, w, cx| {
-                                                        this.manual_connect_open = true;
-                                                        this.editing = true;
-                                                        w.focus(&this.focus);
+                                                .border_t_1()
+                                                .border_color(rgb(theme::HAIRLINE_SOFT))
+                                                .child(settings_update_row(cx, &self.updates))
+                                                .child(settings_toggle_row(
+                                                    cx,
+                                                    "Stream statistics",
+                                                    "Show FPS, bitrate, latency, codec, and packet loss during sessions.",
+                                                    self.store.show_stats,
+                                                    true,
+                                                    "pref-stats",
+                                                    |this, _, cx| {
+                                                        this.store.show_stats = !this.store.show_stats;
+                                                        this.store.save();
                                                         cx.notify();
-                                                    }),
-                                                ),
-                                        )
+                                                    },
+                                                ))
+                                                .child(settings_toggle_row(
+                                                    cx,
+                                                    "Command acts as Control",
+                                                    "Send Command as Control when connected to Windows hosts.",
+                                                    self.store.command_to_control,
+                                                    false,
+                                                    "pref-command-control",
+                                                    |this, _, cx| {
+                                                        this.store.command_to_control =
+                                                            !this.store.command_to_control;
+                                                        this.store.save();
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(section_header("This computer", None))
                                         .child(
                                             div()
-                                                .text_size(px(theme::type_scale::BODY_SMALL))
-                                                .text_color(rgb(theme::TEXT_TERTIARY))
-                                                .child("HTTPS port 7337 is added automatically"),
+                                                .border_t_1()
+                                                .border_color(rgb(theme::HAIRLINE_SOFT))
+                                                .child(settings_action_row(
+                                                    cx,
+                                                    "Local sharing",
+                                                    format!(
+                                                        "{}. Share this computer as a nanoctl host.",
+                                                        self.agent_status
+                                                    ),
+                                                    if self.agent_child.is_some() { "Stop" } else { "Start" },
+                                                    true,
+                                                    "agent",
+                                                    |this, _, cx| this.toggle_agent(cx),
+                                                ))
+                                                .child(settings_action_row(
+                                                    cx,
+                                                    "Controller testing",
+                                                    "Inspect gamepads, DualSense triggers, rumble, and lightbar output.".to_string(),
+                                                    "Open",
+                                                    false,
+                                                    "open-controllers",
+                                                    |this, _, cx| {
+                                                        this.show_controllers = true;
+                                                        this.show_logs = false;
+                                                        this.editing = false;
+                                                        this.controllers.open();
+                                                        cx.notify();
+                                                    },
+                                                )),
                                         ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(section_header("Preferences", None))
-                                .child(
+                                )
+                                .child(div().flex().justify_center().child(
                                     div()
-                                        .rounded(px(theme::radius::XL))
-                                        .border_1()
-                                        .border_color(rgb(theme::HAIRLINE))
-                                        .bg(rgb(theme::SURFACE))
-                                        .overflow_hidden()
-                                        .child(settings_update_row(cx, &self.updates))
-                                        .child(settings_toggle_row(
-                                            cx,
-                                            "Stream statistics",
-                                            "Show a compact FPS, bitrate, latency, codec, and packet-loss HUD during sessions.",
-                                            self.store.show_stats,
-                                            true,
-                                            "pref-stats",
-                                            |this, _, cx| {
-                                                this.store.show_stats = !this.store.show_stats;
-                                                this.store.save();
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .child(settings_toggle_row(
-                                            cx,
-                                            "Command acts as Control",
-                                            "Send the Command key as Control when connected to Windows hosts.",
-                                            self.store.command_to_control,
-                                            false,
-                                            "pref-command-control",
-                                            |this, _, cx| {
-                                                this.store.command_to_control =
-                                                    !this.store.command_to_control;
-                                                this.store.save();
-                                                cx.notify();
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(section_header("Devices", None))
-                                .child(
-                                    div()
-                                        .rounded(px(theme::radius::XL))
-                                        .border_1()
-                                        .border_color(rgb(theme::HAIRLINE))
-                                        .bg(rgb(theme::SURFACE))
-                                        .overflow_hidden()
-                                        .child(settings_action_row(
-                                            cx,
-                                            "Local sharing",
-                                            format!(
-                                                "{}. Share this computer as a nanoctl host.",
-                                                self.agent_status
-                                            ),
-                                            if self.agent_child.is_some() { "Stop" } else { "Start" },
-                                            true,
-                                            "agent",
-                                            |this, _, cx| this.toggle_agent(cx),
-                                        ))
-                                        .child(settings_action_row(
-                                            cx,
-                                            "Controller testing",
-                                            "Inspect gamepads, DualSense triggers, rumble, and lightbar output.".to_string(),
-                                            "Open",
-                                            false,
-                                            "open-controllers",
-                                            |this, _, cx| {
-                                                this.show_controllers = true;
-                                                this.show_logs = false;
-                                                this.editing = false;
-                                                this.controllers.open();
-                                                cx.notify();
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div().flex().justify_end().child(
-                                div()
-                                    .id("open-logs")
-                                    .h(px(30.))
-                                    .px_3()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(theme::type_scale::CAPTION))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Debug logs")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.show_logs = true;
-                                            this.editing = false;
-                                            cx.notify()
-                                        }),
-                                    ),
-                            ),
-                        ),
-                ),
-        )
-    }
-
-    fn render_manual_connect_sheet(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = (self.view_w - 32.0).clamp(292.0, theme::layout::SHEET_WIDTH as f64);
-        let can_connect = !self.address.trim().is_empty();
-        div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .size_full()
-            .bg(rgba(theme::SCRIM))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(width as f32))
-                    .rounded(px(theme::radius::SHEET))
-                    .border_1()
-                    .border_color(rgb(theme::HAIRLINE_STRONG))
-                    .bg(rgba(theme::OVERLAY_STRONG))
-                    .shadow_lg()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::type_scale::HEADING))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("Connect manually"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::type_scale::BODY_SMALL))
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child("Enter a host name or tailnet address."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("close-manual-connect")
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("×")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.manual_connect_open = false;
-                                            this.editing = false;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(52.))
-                            .rounded(px(theme::radius::LG))
-                            .bg(rgb(theme::SURFACE_INSET))
-                            .border_1()
-                            .border_color(if self.editing {
-                                rgb(theme::ACCENT)
-                            } else {
-                                rgb(theme::HAIRLINE)
-                            })
-                            .px_4()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(theme::type_scale::BODY))
-                                    .text_color(if self.address.is_empty() {
-                                        rgb(theme::TEXT_TERTIARY)
-                                    } else {
-                                        rgb(theme::TEXT)
-                                    })
-                                    .child(if self.address.is_empty() {
-                                        "host.tailnet.ts.net".into()
-                                    } else {
-                                        self.address.clone()
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, w, _| {
-                                            this.editing = true;
-                                            w.focus(&this.focus)
-                                        }),
-                                    ),
-                            )
-                            .when(!self.address.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .id("clear-address")
-                                        .size(px(24.))
+                                        .id("open-logs")
+                                        .h(px(30.))
+                                        .px_3()
                                         .rounded_full()
-                                        .bg(rgb(theme::SURFACE_HOVER))
                                         .cursor_pointer()
-                                        .text_color(rgb(theme::TEXT))
+                                        .hover(|d| d.bg(rgb(theme::SURFACE_HOVER)))
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .child("×")
+                                        .text_size(px(theme::type_scale::CAPTION))
+                                        .text_color(rgb(theme::TEXT_TERTIARY))
+                                        .child("Debug logs")
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.address.clear();
+                                                this.show_logs = true;
+                                                this.editing = false;
                                                 cx.notify()
                                             }),
                                         ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::type_scale::CAPTION))
-                            .text_color(rgb(theme::TEXT_TERTIARY))
-                            .child("Paste with ⌘V · Enter connects · Esc closes"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(action_button(
-                                cx,
-                                "Cancel",
-                                "cancel-manual-connect",
-                                |this, _, cx| {
-                                    this.manual_connect_open = false;
-                                    this.editing = false;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .id("connect")
-                                    .h(px(38.))
-                                    .px_4()
-                                    .rounded_full()
-                                    .bg(if can_connect {
-                                        rgb(theme::ACCENT)
-                                    } else {
-                                        rgb(theme::SURFACE_HOVER)
-                                    })
-                                    .hover(|d| {
-                                        d.bg(if can_connect {
-                                            rgb(theme::ACCENT_HOVER)
-                                        } else {
-                                            rgb(theme::SURFACE_HOVER)
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(if can_connect {
-                                        rgb(theme::TEXT_INVERSE)
-                                    } else {
-                                        rgb(theme::TEXT_TERTIARY)
-                                    })
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(if self.connecting {
-                                        "Connecting"
-                                    } else {
-                                        "Connect"
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.start(window, cx)
-                                        }),
-                                    ),
-                            ),
-                    ),
-            )
+                                ))
+                            })
+                    )),
+            );
+        if self.show_logs {
+            shell = shell.child(self.render_logs_sheet(cx).into_element());
+        }
+        if !self.status.is_empty() {
+            shell = shell.child(render_status_toast(&self.status));
+        }
+        shell
     }
 
     fn render_logs_sheet(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2975,7 +2505,6 @@ impl AppView {
         self.host_key = ep.key();
         self.show_controllers = false;
         self.controllers.close(cx, Some(window));
-        self.manual_connect_open = false;
         self.editing = false;
         self.store.remember(&self.address);
         self.connecting = true;
@@ -3113,12 +2642,6 @@ impl AppView {
                     self.editing = true;
                     cx.notify();
                 }
-                return;
-            }
-            if self.manual_connect_open && e.keystroke.key == "escape" {
-                self.manual_connect_open = false;
-                self.editing = false;
-                cx.notify();
                 return;
             }
             if self.editing {
@@ -3881,7 +3404,7 @@ fn main() {
                         logs: vec![],
                         show_controllers: false,
                         controllers: controllers_view::ControllersUi::default(),
-                        manual_connect_open: false,
+                        settings_open: false,
                         hosts_loading: true,
                         updates: updater::UpdateSnapshot::initial(),
                         update_events: update_snapshot_rx,

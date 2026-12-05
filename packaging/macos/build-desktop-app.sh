@@ -12,6 +12,24 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cargo build --manifest-path "$ROOT/apps/desktop/Cargo.toml" --release
 cp "$ROOT/apps/desktop/target/release/nanoctl-desktop" "$APP/Contents/MacOS/nanoctl-desktop"
+ICON_TMP=$(mktemp -d)
+trap 'rm -rf "$ICON_TMP"' EXIT
+ICONSET="$ICON_TMP/Nanoctl.iconset"
+mkdir -p "$ICONSET"
+make_icon() {
+  sips -z "$2" "$2" "$ROOT/apps/desktop/assets/icon.png" --out "$ICONSET/$1" >/dev/null
+}
+make_icon icon_16x16.png 16
+make_icon icon_16x16@2x.png 32
+make_icon icon_32x32.png 32
+make_icon icon_32x32@2x.png 64
+make_icon icon_128x128.png 128
+make_icon icon_128x128@2x.png 256
+make_icon icon_256x256.png 256
+make_icon icon_256x256@2x.png 512
+make_icon icon_512x512.png 512
+make_icon icon_512x512@2x.png 1024
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Nanoctl.icns"
 if [ ! -x "$ROOT/crates/nanoctl-agent/target/release/nanoctl" ]; then
   (cd "$ROOT" && bun run scripts/cargo.ts build --release --features media)
 fi
@@ -26,6 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
 <key>CFBundleExecutable</key><string>nanoctl-desktop</string>
+<key>CFBundleIconFile</key><string>Nanoctl</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
