@@ -6,7 +6,6 @@ use std::{
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const DEFAULT_REPOSITORY: &str = "extoci/nanoctl";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);
@@ -673,19 +672,6 @@ pub fn parse_sha256_sidecar(text: &str, expected_file_name: &str) -> Result<Stri
     Ok(digest)
 }
 
-#[allow(dead_code)]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[allow(dead_code)]
-pub fn checksum_matches(bytes: &[u8], expected_sha256: &str) -> bool {
-    expected_sha256.len() == 64
-        && expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && sha256_hex(bytes).eq_ignore_ascii_case(expected_sha256)
-}
-
 pub fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
@@ -1168,20 +1154,6 @@ mod tests {
         assert!(
             parse_sha256_sidecar(&format!("{digest}  {name}\n{digest}  {name}"), name).is_err()
         );
-    }
-
-    #[test]
-    fn checksum_helpers_compute_and_compare_sha256() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert!(checksum_matches(
-            b"abc",
-            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
-        ));
-        assert!(!checksum_matches(b"abc", &"0".repeat(64)));
-        assert!(!checksum_matches(b"abc", "not-a-sha256"));
     }
 
     #[test]
