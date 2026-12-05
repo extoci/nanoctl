@@ -3,6 +3,20 @@ import XCTest
 @testable import Nanoctl
 
 final class SequencedInputWireTests: XCTestCase {
+    func testSmallTextSharesSequenceWhileLargeTextStopsLaterSpeculation() {
+        var sequencer = CriticalInputSequencer()
+        let small = Data([6, 2, 0, 104, 105])
+        let first = sequencer.prepare(small, enabled: true, critical: SequencedInputWire.isCritical(small, allowText: true))
+        XCTAssertEqual(first.speculative, SequencedInputWire.encode(sequence: 0, payload: small))
+        var large = Data([6, 129, 0])
+        large.append(contentsOf: repeatElement(UInt8(97), count: 129))
+        XCTAssertNil(sequencer.prepare(large, enabled: true, critical: SequencedInputWire.isCritical(large, allowText: true)).speculative)
+        let enter = Data([5, 4, 3])
+        let last = sequencer.prepare(enter, enabled: true, critical: SequencedInputWire.isCritical(enter, allowText: true))
+        XCTAssertNil(last.speculative)
+        XCTAssertEqual(last.reliable, SequencedInputWire.encode(sequence: 1, payload: enter))
+    }
+
     func testReliableOnlyTextKeepsLaterEnterOnReliableChannelUntilRecovery() {
         for length in [2, 129, 10_000] {
             var sequencer = CriticalInputSequencer()
