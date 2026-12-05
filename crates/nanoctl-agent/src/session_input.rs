@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::sync::Arc;
 #[cfg(feature = "media")]
 use std::sync::atomic::AtomicBool;
@@ -137,6 +138,41 @@ impl PointerState {
     }
 }
 
+struct SequencedInputState {
+    pending: std::sync::Mutex<VecDeque<Bytes>>,
+    notify: tokio::sync::Notify,
+}
+
+impl SequencedInputState {
+    fn new() -> Self {
+        Self {
+            pending: std::sync::Mutex::new(VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn try_push(&self, bytes: Bytes) -> (bool, u32) {
+        let depth = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let depth = pending.len() as u32;
+            if pending.len() >= SEQUENCED_INPUT_QUEUE_CAPACITY {
+                return (false, depth);
+            }
+            pending.push_back(bytes);
+            depth
+        };
+        self.notify.notify_one();
+        (true, depth)
+    }
+
+    fn try_pop(&self) -> Option<Bytes> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+}
+
 /// The pointer lane keeps the latest absolute report while summing relative
 /// mouse deltas (kind 14) so rapid FPS turns never drop movement. Sequenced
 /// critical input and gamepad button reports are events rather than steady
@@ -146,14 +182,14 @@ impl PointerState {
 #[derive(Clone)]
 struct MotionSenders {
     pointer: Arc<PointerState>,
-    sequenced: tokio::sync::mpsc::Sender<Bytes>,
+    sequenced: Arc<SequencedInputState>,
     gamepad: tokio::sync::mpsc::Sender<Bytes>,
     extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
 }
 
 struct MotionReceivers {
     pointer: Arc<PointerState>,
-    sequenced: tokio::sync::mpsc::Receiver<Bytes>,
+    sequenced: Arc<SequencedInputState>,
     gamepad: tokio::sync::mpsc::Receiver<Bytes>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
 }
@@ -164,15 +200,14 @@ fn extended_lane(slot: usize, sublane: usize) -> usize {
 
 fn motion_channel() -> (MotionSenders, MotionReceivers) {
     let pointer = Arc::new(PointerState::new());
-    let (sequenced, sequenced_receiver) =
-        tokio::sync::mpsc::channel(SEQUENCED_INPUT_QUEUE_CAPACITY);
+    let sequenced = Arc::new(SequencedInputState::new());
     let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
     let extended = std::array::from_fn::<_, 16, _>(|_| tokio::sync::watch::channel(None));
     let (extended_senders, extended_receivers): (Vec<_>, Vec<_>) = extended.into_iter().unzip();
     (
         MotionSenders {
             pointer: pointer.clone(),
-            sequenced,
+            sequenced: sequenced.clone(),
             gamepad,
             extended_gamepads: extended_senders
                 .try_into()
@@ -180,7 +215,7 @@ fn motion_channel() -> (MotionSenders, MotionReceivers) {
         },
         MotionReceivers {
             pointer,
-            sequenced: sequenced_receiver,
+            sequenced,
             gamepad: gamepad_receiver,
             extended_gamepads: extended_receivers
                 .try_into()
@@ -228,9 +263,12 @@ impl InputReceiver {
         match self {
             Self::Reliable(receiver) => receiver.recv().await,
             Self::Motion(slots) => loop {
+                if let Some(report) = slots.sequenced.try_pop() {
+                    return Some(report);
+                }
                 enum Lane {
                     Pointer,
-                    Sequenced(Bytes),
+                    Sequenced,
                     Gamepad(Bytes),
                     Extended(usize),
                 }
@@ -256,7 +294,7 @@ impl InputReceiver {
                     biased;
                     // Sequenced packets are critical events, while pointer motion is
                     // steady state that can safely coalesce behind them.
-                    report = slots.sequenced.recv() => report.map(Lane::Sequenced),
+                    () = slots.sequenced.notify.notified() => Some(Lane::Sequenced),
                     () = slots.pointer.notify.notified() => Some(Lane::Pointer),
                     report = slots.gamepad.recv() => report.map(Lane::Gamepad),
                     changed = e0.changed() => changed.ok().map(|()| Lane::Extended(0)),
@@ -277,7 +315,12 @@ impl InputReceiver {
                     changed = e15.changed() => changed.ok().map(|()| Lane::Extended(15)),
                 }?;
                 match lane {
-                    Lane::Sequenced(report) | Lane::Gamepad(report) => return Some(report),
+                    Lane::Gamepad(report) => return Some(report),
+                    Lane::Sequenced => {
+                        if let Some(report) = slots.sequenced.try_pop() {
+                            return Some(report);
+                        }
+                    }
                     Lane::Pointer => {
                         if let Some(bytes) = slots.pointer.take_step() {
                             return Some(bytes);
@@ -345,17 +388,11 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
         }
         InputSender::Motion(slots) => {
             if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
-                let depth = SEQUENCED_INPUT_QUEUE_CAPACITY
-                    .saturating_sub(slots.sequenced.capacity()) as u32;
                 // Speculative sequenced input always has a reliable ordered copy.
                 // Preserve bursts in this FIFO, but if it saturates drop the
                 // speculative copy rather than blocking the shared UDP receive task.
-                (
-                    slots.sequenced.try_send(bytes).is_ok(),
-                    "sequenced",
-                    depth,
-                    false,
-                )
+                let (accepted, depth) = slots.sequenced.try_push(bytes);
+                (accepted, "sequenced", depth, false)
             } else if let Some(index) = extended_gamepad_lane_index(&bytes) {
                 (
                     slots.extended_gamepads[index].send(Some(bytes)).is_ok(),
