@@ -430,6 +430,10 @@ pub struct InputController {
     last_physical_input: Instant,
     gamepads: crate::gamepad::Gamepads,
     gamepads_revoked: bool,
+    // Always lock the controller before this mutex. Revocation uses that order
+    // to wait for stateless motion already inside SendInput.
+    #[cfg(target_os = "windows")]
+    stateless_input_injection: std::sync::Arc<std::sync::Mutex<()>>,
     #[cfg(not(target_os = "windows"))]
     scroll_remainder_x: f64,
     #[cfg(not(target_os = "windows"))]
@@ -841,6 +845,8 @@ impl InputController {
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
             gamepads_revoked: false,
+            #[cfg(target_os = "windows")]
+            stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
             #[cfg(not(target_os = "windows"))]
@@ -881,6 +887,20 @@ impl InputController {
             pending = following;
         }
         Ok(None)
+
+    #[cfg(all(target_os = "windows", feature = "media"))]
+    pub(crate) fn stateless_input_injection(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
+        self.stateless_input_injection.clone()
+    }
+
+    /// Record liveness for input whose injection carries no controller state.
+    /// The caller still performs the actual OS input after dropping the lock.
+    #[cfg(all(target_os = "windows", feature = "media"))]
+    pub(crate) fn note_stateless_physical_input(&mut self) {
+        if !self.gamepads_revoked {
+            self.gamepads.heartbeat();
+        }
+        self.last_physical_input = Instant::now();
     }
 
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
@@ -1196,6 +1216,17 @@ impl InputController {
         }
     }
 
+    pub fn revoke_input(&mut self) {
+        #[cfg(target_os = "windows")]
+        let stateless_input = self.stateless_input_injection.clone();
+        #[cfg(target_os = "windows")]
+        let _stateless_input = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.release_all();
+        self.revoke_gamepads();
+    }
+
     pub fn release_if_idle(&mut self, timeout: Duration, gamepad_timeout: Duration) {
         self.gamepads.neutralize_if_idle(gamepad_timeout);
         if self.last_physical_input.elapsed() >= timeout
@@ -1292,6 +1323,11 @@ fn repeatable_key(key: Key) -> bool {
         key,
         Key::Shift | Key::Control | Key::Alt | Key::Meta | Key::CapsLock
     )
+}
+
+#[cfg(all(target_os = "windows", feature = "media"))]
+pub(crate) fn inject_relative_motion(dx: i32, dy: i32) -> Result<()> {
+    win_send::move_rel(dx, dy)
 }
 
 #[cfg(target_os = "windows")]
