@@ -124,6 +124,8 @@ export type DeviceCapabilities = {
   readonly remoteInput?: boolean;
   /** Compact binary pointer-motion/gamepad messages on the native input lanes. */
   readonly binaryInput?: boolean;
+  /** Raw input wire messages on the reliable WebSocket control lane. */
+  readonly binaryWebSocketInput?: boolean;
   readonly gamepad?: boolean;
   readonly gamepadExtended?: boolean;
   readonly ready?: boolean;
