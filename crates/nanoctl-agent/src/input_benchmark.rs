@@ -1471,9 +1471,12 @@ mod windows {
         let thread = std::thread::Builder::new()
             .name("nanoctl-input-bench-encoder".into())
             .spawn(move || {
-                // Production encode workers use MMCSS; the synthetic load must
-                // compete at the same priority instead of measuring an
-                // artificially weak encoder thread.
+                // Production streaming workers use a high-resolution timer and
+                // MMCSS; the synthetic load must compete under the same
+                // scheduling environment instead of measuring an artificially
+                // weak encoder thread.
+                #[cfg(windows)]
+                let _timer_resolution = crate::media::TimerResolutionGuard::acquire();
                 let _mmcss = crate::media::register_mmcss();
                 const WIDTH: u32 = 1920;
                 const HEIGHT: u32 = 1080;
