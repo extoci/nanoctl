@@ -205,11 +205,49 @@ def workload_evidence(data):
     return evidence
 
 
+def workload_rates_match(rows, tolerance=0.05):
+    """Require equivalent sustained load rates on both sides.
+
+    Phase completion alone proves each side did meaningful work, but a broad
+    throughput floor can still hide a candidate that indirectly ran against a
+    lighter encoder/wheel/gamepad workload. Compare the measured rates within
+    a small noise tolerance before accepting latency deltas as workload-proof.
+    """
+    rate_fields = {
+        "encoder_phases": "nonempty_fps",
+        "wheel_phases": "applied_hz",
+        "gamepad_phases": "applied_hz",
+    }
+    rates = {"baseline": {}, "candidate": {}}
+    for row in rows:
+        side = row.get("side")
+        if side not in rates:
+            continue
+        workload = row.get("workload", {})
+        for phase_key, rate_key in rate_fields.items():
+            for phase, data in workload.get(phase_key, {}).items():
+                rate = data.get(rate_key)
+                if isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0:
+                    rates[side].setdefault((phase_key, phase), []).append(rate)
+    keys = set(rates["baseline"]) | set(rates["candidate"])
+    for key in keys:
+        baseline = rates["baseline"].get(key)
+        candidate = rates["candidate"].get(key)
+        if not baseline or not candidate:
+            return False
+        baseline_mean = sum(baseline) / len(baseline)
+        candidate_mean = sum(candidate) / len(candidate)
+        if abs(candidate_mean / baseline_mean - 1.0) > tolerance:
+            return False
+    return True
+
+
 def workloads_verified(rows):
     # Old binaries without phase evidence cannot certify an equivalent load.
-    return bool(rows) and all(row.get("workload", {}).get("verified") is True for row in rows) and len({
-        json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows
-    }) == 1
+    return (bool(rows)
+            and all(row.get("workload", {}).get("verified") is True for row in rows)
+            and len({json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows}) == 1
+            and workload_rates_match(rows))
 
 
 def extract(data):

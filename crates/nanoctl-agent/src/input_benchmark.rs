@@ -280,14 +280,15 @@ mod workload {
             phase.max_progress_gap_ms = phase
                 .max_progress_gap_ms
                 .max(now.duration_since(phase.last_progress).as_secs_f64() * 1000.0);
-            // One frame may cross a phase boundary. All other configured frames
-            // must produce bytes, with no slow/empty/error calls or stalled tail.
+            // Production software encoding is allowed to skip frames or miss
+            // frame deadlines under load. Requiring perfect 60 fps would mark
+            // a healthy but saturated GPU-less host unusable for benchmarking, so require a
+            // sustained three-quarter-rate stream with no errors or stalled tail.
+            // Skip/deadline counts remain in the report for cross-run comparison.
             phase.complete = phase.seconds > 0.0
                 && phase.nonempty_frames > 0
-                && phase.nonempty_frames + 1 >= phase.expected_frames
-                && phase.empty_outputs == 0
+                && phase.nonempty_frames * 4 >= phase.expected_frames * 3
                 && phase.failed == 0
-                && phase.missed_deadlines == 0
                 && phase.max_progress_gap_ms <= 100.0;
             phase
         }
@@ -364,6 +365,20 @@ mod workload {
             assert!(phase.complete);
             assert_eq!(phase.nonempty_frames, 60);
             assert_eq!(phase.bytes, 60 * 1024);
+
+            for (frames, should_complete) in [(45_u64, true), (44_u64, false)] {
+                progress.begin_phase(start);
+                for index in 0..frames {
+                    let frame = start + Duration::from_nanos(index * 1_000_000_000 / frames);
+                    progress.attempt(frame);
+                    progress.record(frame, frame + Duration::from_millis(20), Ok(1024));
+                }
+                let phase = progress.end_phase(start + Duration::from_secs(1));
+                assert_eq!(phase.complete, should_complete);
+                assert_eq!(phase.nonempty_frames, frames);
+                assert_eq!(phase.missed_deadlines, frames);
+            }
+
             // Warmup completions cannot validate a new phase, nor can a loaded
             // phase borrow progress from the preceding key phase.
             progress.begin_phase(start + Duration::from_secs(1));
@@ -1499,8 +1514,8 @@ mod windows {
                         base[offset + 1] = ((x / 5 + y / 11) as u8)
                             .wrapping_add(tile_noise / 5)
                             .wrapping_add(edge / 2);
-                        base[offset + 2] = ((x / 13 + y / 17) as u8)
-                            .wrapping_add(255 - tile_noise / 2);
+                        base[offset + 2] =
+                            ((x / 13 + y / 17) as u8).wrapping_add(255 - tile_noise / 2);
                         base[offset + 3] = 255;
                     }
                 }
