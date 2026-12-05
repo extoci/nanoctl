@@ -369,6 +369,7 @@ struct GpuEncoderState {
     encode_device: Arc<crate::windows_gpu::GpuDevice>,
     manager: IMFDXGIDeviceManager,
     nv12_pool: SurfacePool<PooledNv12Surface>,
+    pool_pressure: crate::windows_gpu::GpuPoolPressure,
 }
 
 pub struct WindowsEncoder {
@@ -385,7 +386,13 @@ pub struct WindowsEncoder {
     nv12_scratch: Vec<u8>,
     nv12_scratch_valid: bool,
     gpu: Option<GpuEncoderState>,
-    gpu_disabled: bool,
+    /// Bounded retry state for GPU-direct input failures. Conversion/sharing
+    /// errors are often transient (video-memory pressure, a copy-engine or
+    /// driver hiccup); disabling zero-copy input for the rest of the session
+    /// on one error paid a full-frame CPU readback and conversion on every
+    /// frame forever. Retries are bounded because a genuinely incompatible
+    /// driver must not pay a rebuild every frame.
+    gpu_retry: crate::windows_gpu::GpuRetry,
 }
 
 impl Drop for WindowsEncoder {
@@ -424,7 +431,7 @@ impl WindowsEncoder {
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
             gpu: None,
-            gpu_disabled: false,
+            gpu_retry: crate::windows_gpu::GpuRetry::default(),
         };
         // `doctor` calls this constructor. Configure a real encoder rather than treating an
         // enumeration result as proof that its media types and buffers work.
@@ -447,6 +454,9 @@ impl FrameEncoder for WindowsEncoder {
         self.reconfigure = true;
         self.force_keyframe = true;
         self.nv12_scratch_valid = false;
+        // Device loss already resets the encode pipeline; the rebuilt device
+        // gets a clean GPU-input slate instead of inheriting the old backoff.
+        self.gpu_retry.reset();
     }
 
     fn force_keyframe(&mut self) {
@@ -495,6 +505,10 @@ impl FrameEncoder for WindowsEncoder {
         constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         self.encode_frame(image, format, constant_mb)
+    }
+
+    fn supports_d3d11(&self) -> bool {
+        true
     }
 
     fn encode_d3d11(
@@ -589,15 +603,18 @@ impl WindowsEncoder {
         width: u32,
         height: u32,
     ) -> Result<Option<EncodedFrame>> {
-        if self.gpu_disabled {
+        if !self.gpu_retry.cooled(Instant::now()) {
             return Ok(None);
         }
+        // Cooldown elapsed (or no failure yet): probe the GPU-direct path. A
+        // failure below rearms the backoff; a success clears the count.
+        self.gpu_retry.note_attempt();
         match self.encode_gpu_frame_inner(gpu, width, height) {
-            Ok(Some(frame)) => Ok(Some(frame)),
-            Ok(None) => {
-                self.gpu_disabled = true;
-                Ok(None)
+            Ok(Some(frame)) => {
+                self.gpu_retry.note_success();
+                Ok(Some(frame))
             }
+            Ok(None) => Ok(None),
             Err(error)
                 if crate::windows_gpu::is_device_lost(&error, Some(gpu.device()))
                     || self.gpu.as_ref().is_some_and(|state| {
@@ -618,7 +635,7 @@ impl WindowsEncoder {
                     let _ = active.shutdown();
                 }
                 self.gpu = None;
-                self.gpu_disabled = true;
+                self.gpu_retry.note_failure(Instant::now());
                 self.reconfigure = true;
                 self.force_keyframe = true;
                 Ok(None)
@@ -687,6 +704,7 @@ impl WindowsEncoder {
                 encode_device,
                 manager,
                 nv12_pool: SurfacePool::new(MAX_NV12_SURFACES),
+                pool_pressure: Default::default(),
             });
             self.reconfigure = false;
             self.force_keyframe = false;
@@ -727,11 +745,21 @@ impl WindowsEncoder {
             },
         )?;
         let Some(surface) = surface else {
-            // Do not overwrite an in-flight input or allocate without a limit.
-            // Return to CPU input on this hardware backend if it retains the
-            // entire pool. Capture will stop sending GPU frames after this.
-            return Ok(None);
+            if !state.pool_pressure.can_wait(Instant::now()) {
+                bail!("hardware MFT retained the NV12 surface pool beyond the watchdog deadline");
+            }
+            // Drain output without submitting a CPU frame. Returning Some, even
+            // for empty output, keeps the caller from replacing this transform.
+            let active = self.active.as_mut().context("GPU encoder is unavailable")?;
+            let bytes =
+                receive_encoded_output(active, Instant::now() + MFT_FRAME_BUDGET, self.codec)?;
+            return Ok(Some(EncodedFrame {
+                bytes,
+                width,
+                height,
+            }));
         };
+        state.pool_pressure.reset();
         gpu.convert_to_nv12_on(
             &encode_device,
             &surface.texture,
@@ -1306,6 +1334,14 @@ fn submit_and_receive(
     }
     active.needs_input = false;
     active.buffered_inputs = active.buffered_inputs.saturating_add(1);
+    receive_encoded_output(active, deadline, codec)
+}
+
+fn receive_encoded_output(
+    active: &mut ActiveEncoder,
+    deadline: Instant,
+    codec: VideoCodec,
+) -> Result<Vec<u8>> {
     let mut bytes = wait_for_output(active, deadline)?;
     if bytes.is_empty() {
         return Ok(bytes);
@@ -1566,7 +1602,7 @@ mod tests {
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
             gpu: None,
-            gpu_disabled: false,
+            gpu_retry: crate::windows_gpu::GpuRetry::default(),
         };
         let before = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255]));
         let before = ImageBuffer::from_raw(64, 64, before.as_raw()).unwrap();
@@ -1763,5 +1799,110 @@ mod tests {
         assert!(is_modifiable_hresult(E_NOTIMPL));
         assert!(!is_modifiable_hresult(windows::Win32::Foundation::S_FALSE));
         assert!(!is_modifiable_hresult(windows::Win32::Foundation::E_FAIL));
+    }
+
+    #[test]
+    fn retained_pool_preserves_transform_until_watchdog_then_bounds_retry() {
+        use crate::windows_encode_state::SurfacePool;
+        use crate::windows_gpu::{GpuPoolPressure, GpuRetry};
+        use std::{
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+        let start = Instant::now();
+        let mut pool = SurfacePool::new(1);
+        let held = pool
+            .acquire(
+                |entry: &Rc<()>| Rc::strong_count(entry) == 1,
+                || Ok::<_, anyhow::Error>(Rc::new(())),
+            )
+            .unwrap()
+            .unwrap();
+        let mut pressure = GpuPoolPressure::default();
+        let mut retry = GpuRetry::default();
+        // Multiple frames may arrive while the MFT retains its last input.
+        for ms in [0, 16, 33, 100, 499] {
+            assert!(
+                pool.acquire(
+                    |entry| Rc::strong_count(entry) == 1,
+                    || Ok::<_, anyhow::Error>(Rc::new(()))
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(pressure.can_wait(start + Duration::from_millis(ms)));
+        }
+        drop(held);
+        assert!(
+            pool.acquire(
+                |entry| Rc::strong_count(entry) == 1,
+                || Ok::<_, anyhow::Error>(Rc::new(()))
+            )
+            .unwrap()
+            .is_some()
+        );
+        pressure.reset();
+        assert!(pressure.can_wait(start + Duration::from_secs(2)));
+        assert!(!pressure.can_wait(start + Duration::from_millis(2500)));
+        retry.note_failure(start + Duration::from_millis(2500));
+        assert!(!retry.cooled(start + Duration::from_secs(3)));
+        assert!(retry.cooled(start + Duration::from_millis(3500)));
+        retry.note_failure(start + Duration::from_millis(3500));
+        assert!(!retry.cooled(start + Duration::from_secs(5)));
+        retry.note_success();
+        assert_eq!(retry.failures(), 0);
+    }
+
+    #[test]
+    fn gpu_failure_backoff_is_bounded_and_recovers() {
+        use crate::windows_gpu::gpu_retry_backoff;
+        use std::time::Duration;
+
+        assert_eq!(gpu_retry_backoff(0), Duration::from_secs(1));
+        assert_eq!(gpu_retry_backoff(1), Duration::from_secs(2));
+        assert_eq!(gpu_retry_backoff(5), Duration::from_secs(32));
+        assert_eq!(gpu_retry_backoff(6), Duration::from_secs(60));
+        assert_eq!(gpu_retry_backoff(30), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn gpu_retry_backs_off_and_recovers_instead_of_disabling_permanently() {
+        use crate::windows_gpu::GpuRetry;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut retry = GpuRetry::default();
+        assert!(retry.cooled(start));
+
+        // A failure arms a bounded cooldown instead of permanent disablement.
+        retry.note_attempt();
+        retry.note_failure(start);
+        assert_eq!(retry.failures(), 1);
+        assert!(!retry.cooled(start));
+        assert!(retry.cooled(start + Duration::from_secs(2)));
+
+        // During the cooldown no new failure is recorded, so a transient
+        // hiccup cannot escalate by merely being polled every frame.
+        assert_eq!(retry.failures(), 1);
+
+        // After the cooldown the path is retried; repeated failure escalates.
+        let probe = start + Duration::from_secs(2);
+        retry.note_attempt();
+        retry.note_failure(probe);
+        assert_eq!(retry.failures(), 2);
+        assert!(!retry.cooled(probe + Duration::from_secs(1)));
+        assert!(retry.cooled(probe + Duration::from_secs(3)));
+
+        // Success clears the slate; recovery is immediate and complete.
+        retry.note_attempt();
+        retry.note_success();
+        assert_eq!(retry.failures(), 0);
+        assert!(retry.cooled(probe));
+
+        // A device rebuild invalidates earlier failure evidence.
+        retry.note_failure(probe);
+        retry.reset();
+        assert_eq!(retry.failures(), 0);
+        assert!(retry.cooled(probe));
     }
 }

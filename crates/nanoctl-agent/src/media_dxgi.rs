@@ -103,7 +103,11 @@ struct Duplication {
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
     gpu_requested: bool,
-    gpu_active: bool,
+    /// Bounded retry state for GPU capture-copy failures. Texture
+    /// allocation/copy errors are often transient resource pressure;
+    /// degrading to CPU readback for the rest of the session on a single
+    /// failure paid a full-frame readback on every frame forever.
+    gpu_retry: crate::windows_gpu::GpuRetry,
     gpu_frames: Vec<Arc<GpuTexture>>,
     _permit: OutputPermit,
     width: u32,
@@ -217,7 +221,7 @@ impl Duplication {
                         duplication,
                         staging,
                         gpu_requested,
-                        gpu_active: gpu_requested,
+                        gpu_retry: crate::windows_gpu::GpuRetry::default(),
                         gpu_frames: Vec::new(),
                         _permit: permit,
                         width,
@@ -286,10 +290,15 @@ impl Duplication {
                 }];
             }
             let dirty = clip_dirty_rects(self.width, self.height, &rects);
-            if self.gpu_active && !latest.gpu_capture_disabled.load(Ordering::Acquire) {
+            if self.gpu_requested
+                && self.gpu_retry.cooled(Instant::now())
+                && !latest.gpu_capture_disabled.load(Ordering::Acquire)
+            {
+                self.gpu_retry.note_attempt();
                 let copy_started = Instant::now();
                 match self.copy_gpu_frame(&texture) {
                     Ok(gpu) => {
+                        self.gpu_retry.note_success();
                         latest
                             .stats
                             .capture_ns
@@ -305,7 +314,7 @@ impl Duplication {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "GPU capture texture unavailable; using CPU readback");
-                        self.gpu_active = false;
+                        self.gpu_retry.note_failure(Instant::now());
                         self.gpu_frames.clear();
                     }
                 }
