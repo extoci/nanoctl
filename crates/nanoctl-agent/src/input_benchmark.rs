@@ -63,6 +63,153 @@ impl Measurements {
     }
 }
 
+// Counters cover measured key/click phases only. Warmup and teardown cannot
+// satisfy a workload gate. Keep this independent of Win32 for negative controls.
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+mod workload {
+    use super::*;
+    #[derive(Default)]
+    pub(super) struct Sends(std::sync::Mutex<[u64; 3]>);
+
+    impl Sends {
+        pub fn snapshot(&self) -> [u64; 3] {
+            *self.0.lock().unwrap()
+        }
+        pub fn record(&self, delivered: bool) {
+            let mut counts = self.0.lock().unwrap();
+            counts[0] += 1;
+            counts[if delivered { 1 } else { 2 }] += 1;
+        }
+    }
+
+    #[derive(Debug, Serialize)]
+    pub(super) struct Phase {
+        pub seconds: f64,
+        pub configured_hz: f64,
+        pub minimum_applied_hz: f64,
+        pub attempted: u64,
+        pub delivered: u64,
+        pub failed: u64,
+        pub applied: u64,
+        pub applied_hz: f64,
+        pub complete: bool,
+    }
+
+    impl Phase {
+        pub fn measured(
+            start: [u64; 3],
+            end: [u64; 3],
+            applied: u64,
+            elapsed: Duration,
+            configured_hz: f64,
+        ) -> Self {
+            let [attempted, delivered, failed] = std::array::from_fn(|i| end[i] - start[i]);
+            let seconds = elapsed.as_secs_f64();
+            let minimum_applied_hz = configured_hz * 0.8;
+            let applied_hz = applied as f64 / seconds;
+            Self {
+                seconds,
+                configured_hz,
+                minimum_applied_hz,
+                attempted,
+                delivered,
+                failed,
+                applied,
+                applied_hz,
+                complete: seconds > 0.0
+                    && attempted > 0
+                    && attempted == delivered + failed
+                    && failed == 0
+                    && applied > 0
+                    && applied <= delivered + 1
+                    && applied_hz >= minimum_applied_hz,
+            }
+        }
+    }
+
+    // Only the benchmark's positive LX/LY analog reports qualify. Lifecycle,
+    // extended, and neutral release records are not workload updates.
+    pub(super) fn gamepad_updates(contents: &str) -> u64 {
+        contents
+            .lines()
+            .filter(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                fields.len() == 8
+                    && fields[0] == "0"
+                    && fields.iter().all(|v| v.parse::<i32>().is_ok())
+                    && fields[4]
+                        .parse::<i32>()
+                        .is_ok_and(|v| (4000..=24000).contains(&v))
+                    && fields[5]
+                        .parse::<i32>()
+                        .is_ok_and(|v| (4000..=24000).contains(&v))
+            })
+            .count() as u64
+    }
+
+    pub(super) fn fresh_gamepad_log(path: &std::path::Path) -> anyhow::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(())
+    }
+
+    pub(super) fn gamepad_since(path: &std::path::Path, start: &str) -> anyhow::Result<u64> {
+        let current = std::fs::read_to_string(path)?;
+        anyhow::ensure!(
+            current.starts_with(start),
+            "gamepad log was replaced or truncated"
+        );
+        Ok(gamepad_updates(&current[start.len()..]))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn gamepad_log_must_be_fresh_and_checked() {
+            let temp = tempfile::tempdir().unwrap();
+            // A directory cannot be removed as a log file. Do not ignore that error.
+            assert!(fresh_gamepad_log(temp.path()).is_err());
+            let path = temp.path().join("gamepad.log");
+            let stale = "0 0 0 0 14000 15000 0 0\n".repeat(100);
+            std::fs::write(&path, &stale).unwrap();
+            assert_eq!(gamepad_since(&path, &stale).unwrap(), 0);
+            fresh_gamepad_log(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+            assert!(gamepad_since(&path, &stale).is_err());
+        }
+
+        #[test]
+        fn stale_and_lifecycle_records_cannot_validate_disabled_gamepad_load() {
+            let update = "0 0 0 0 14000 15000 0 0\n";
+            let stale = update.repeat(100);
+            let mut current = stale.clone();
+            current.push_str("0 attached\n0 detached\n0 extended state\n0 0 0 0 0 0 0 0\n");
+            assert_eq!(gamepad_updates(&current[stale.len()..]), 0);
+            let disabled = Phase::measured([0; 3], [0; 3], 0, Duration::from_secs(2), 120.0);
+            assert!(!disabled.complete);
+            let undelivered =
+                Phase::measured([0; 3], [240, 0, 240], 0, Duration::from_secs(2), 120.0);
+            assert!(!undelivered.complete);
+            let active = Phase::measured(
+                [10, 10, 0],
+                [250, 250, 0],
+                239,
+                Duration::from_secs(2),
+                120.0,
+            );
+            assert!(active.complete);
+        }
+    }
+}
+
 const WS_DEADLINE: Duration = Duration::from_secs(3);
 
 // Keep correlation independent of Win32 so packet and timeout handling can be
@@ -326,7 +473,8 @@ mod windows {
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
-        gamepad_reports: usize,
+        gamepad_reports: u64,
+        gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
     }
 
     #[derive(Serialize)]
@@ -1104,9 +1252,11 @@ mod windows {
                 .expect("NANOCTL_INPUT_BENCH_GAMEPAD requires NANOCTL_DEV_GAMEPAD_REPORTS")
         });
         if let Some(path) = &gamepad_reports {
-            let _ = std::fs::remove_file(path);
+            workload::fresh_gamepad_log(path)?;
         }
+        let gamepad_sends = Arc::new(workload::Sends::default());
         if gamepad_reports.is_some() {
+            let sends = gamepad_sends.clone();
             let gamepad_client = client.clone();
             let gamepad_stop = stop.clone();
             let gamepad_host = host;
@@ -1129,7 +1279,7 @@ mod windows {
                     first = false;
                     sequence = sequence.wrapping_add(1);
                     let packet = encode_packet(PacketKind::Input, 0, gamepad_token, &payload);
-                    let _ = gamepad_client.send_to(&packet, gamepad_host).await;
+                    sends.record(gamepad_client.send_to(&packet, gamepad_host).await.is_ok());
                     tokio::time::sleep(Duration::from_micros(8_333)).await;
                 }
             });
@@ -1176,12 +1326,37 @@ mod windows {
         ];
         let mut key_downs = Measurements::default();
         let mut key_ups = Measurements::default();
+        let mut gamepad_phases = std::collections::BTreeMap::new();
+        let gamepad_start = gamepad_reports
+            .as_ref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let sends_start = gamepad_sends.snapshot();
+        let phase_started = Instant::now();
         for index in 0..48 {
             let (vk, code, key) = keys[index % keys.len()];
             let (down, up) = measure_key(&observer, session, code, key, vk).await?;
             key_downs.record(Some(down));
             key_ups.record(Some(up));
         }
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert(
+                "keys".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
+            );
+        }
+        let gamepad_start = gamepad_reports
+            .as_ref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let sends_start = gamepad_sends.snapshot();
+        let phase_started = Instant::now();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
         for _ in 0..32 {
@@ -1190,18 +1365,25 @@ mod windows {
             mouse_ups.record(Some(up));
         }
 
-        stop.store(true, AtomicOrdering::Release);
-        guard.stop().await?;
-        let gamepad_report_count = gamepad_reports
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map_or(0, |contents| contents.lines().count());
-        if gamepad_reports.is_some() {
-            anyhow::ensure!(
-                gamepad_report_count >= 100,
-                "mock gamepad backend did not receive the continuous report stream"
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert(
+                "clicks".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
             );
         }
+        stop.store(true, AtomicOrdering::Release);
+        guard.stop().await?;
+        let gamepad_report_count = gamepad_phases.values().map(|phase| phase.applied).sum();
+        anyhow::ensure!(
+            gamepad_phases.values().all(|phase| phase.complete),
+            "gamepad load incomplete during measured phases: {gamepad_phases:?}"
+        );
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -1248,6 +1430,7 @@ mod windows {
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
                 gamepad_reports: gamepad_report_count,
+                gamepad_phases,
             },
         );
         Ok(())
