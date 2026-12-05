@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -636,6 +636,113 @@ describe("one-command Windows installer", () => {
 });
 
 describe("macOS desktop packaging", () => {
+  type Step = { name?: string; if?: string; run?: string };
+
+  async function releaseCandidate() {
+    const workflow = Bun.YAML.parse(
+      await Bun.file(join(repository, ".github/workflows/ci.yml")).text(),
+    ) as { jobs: Record<string, { if: string; steps: Step[] }> };
+    return workflow.jobs["release-candidate"]!;
+  }
+
+  function stepScript(steps: Step[], name: string) {
+    const script = steps.find((step) => step.name === name)?.run;
+    if (!script) throw new Error(`Missing workflow step: ${name}`);
+    return script;
+  }
+
+  async function signingFixture() {
+    const directory = await mkdtemp(join(tmpdir(), "nanoctl-signing-test-"));
+    temporaryDirectories.push(directory);
+    const tools = join(directory, "tools");
+    const runnerTemp = join(directory, "runner temp");
+    await mkdir(tools);
+    await mkdir(runnerTemp);
+    await mkdir(join(directory, "target/desktop/Nanoctl.app/Contents"), { recursive: true });
+    async function command(name: string, script: string) {
+      const path = join(tools, name);
+      await writeFile(path, `#!/bin/sh\nset -eu\n${script}\n`);
+      await chmod(path, 0o755);
+    }
+    await command(
+      "xcrun",
+      `printf '%s %s\\n' "$1" "$2" >>"$RUNNER_TEMP/calls"
+case "$1 $2" in
+  'notarytool submit')
+    case "$*" in *'--wait --output-format json'*) ;; *) exit 99 ;; esac
+    printf '{"status":"%s","id":"submission-123"}\\n' "\${NOTARY_STATUS:-Accepted}"
+    exit "\${NOTARY_EXIT:-0}" ;;
+  'notarytool log')
+    [ "$3" = submission-123 ]
+    printf 'Apple rejected an unsigned executable\\n' >"$4" ;;
+  'stapler staple') printf ticket >"$3/Contents/CodeResources" ;;
+  'stapler validate') test -s "$3/Contents/CodeResources" ;;
+  *) exit 99 ;;
+esac`,
+    );
+    await command(
+      "spctl",
+      `printf 'spctl\\n' >>"$RUNNER_TEMP/calls"
+exit "\${ASSESS_EXIT:-0}"`,
+    );
+    await command(
+      "ditto",
+      `printf 'ditto\\n' >>"$RUNNER_TEMP/calls"
+[ "$1 $2 $3 $4" = '-c -k --sequesterRsrc --keepParent' ]
+cp "$5/Contents/CodeResources" "$6"`,
+    );
+    await command("sha256sum", 'exec shasum -a 256 "$@"');
+    await command(
+      "security",
+      `printf '<%s>' "$@" >>"$RUNNER_TEMP/security-calls"
+printf '\\n' >>"$RUNNER_TEMP/security-calls"
+case "$1" in
+  list-keychains)
+    if [ "$#" = 3 ]; then
+      printf '    "/Users/runner/Library/Keychains/login.keychain-db"\\n    "/custom/keychain with spaces.keychain-db"\\n'
+    fi ;;
+  create-keychain) touch "$4" ;;
+  delete-keychain)
+    [ "\${DELETE_KEYCHAIN_EXIT:-0}" = 0 ] || exit 1
+    rm "$2" ;;
+esac`,
+    );
+    const environment = {
+      ...process.env,
+      PATH: `${tools}:${process.env.PATH ?? ""}`,
+      RUNNER_TEMP: runnerTemp,
+      GITHUB_ENV: join(directory, "github-env"),
+      MACOS_CERTIFICATE_P12_BASE64: btoa("certificate"),
+      MACOS_CERTIFICATE_PASSWORD: "certificate-password",
+      MACOS_SIGNING_IDENTITY: "Developer ID Application: Test",
+      APPLE_API_KEY_P8_BASE64: btoa("api-key"),
+      APPLE_API_KEY_ID: "key-id",
+      APPLE_API_ISSUER_ID: "issuer-id",
+    };
+    return {
+      directory,
+      runnerTemp,
+      async run(script: string, overrides: Record<string, string> = {}) {
+        const child = Bun.spawn(
+          [
+            "bash",
+            "-c",
+            script
+              .replaceAll("${{ matrix.platform }}", "macos")
+              .replaceAll("${{ matrix.architecture }}", "arm64"),
+          ],
+          { cwd: directory, env: { ...environment, ...overrides }, stdout: "pipe", stderr: "pipe" },
+        );
+        const [stdout, stderr, exit] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]);
+        return { stdout, stderr, exit };
+      },
+    };
+  }
+
   test("seals and verifies the app bundle instead of shipping linker-signed executables", async () => {
     const script = await Bun.file(join(repository, "packaging/macos/build-desktop-app.sh")).text();
     expect(script).toContain("sign_identity=${NANOCTL_MACOS_SIGN_IDENTITY:--}");
@@ -651,17 +758,170 @@ describe("macOS desktop packaging", () => {
     );
   });
 
-  test("release validation rejects macOS desktop archives without sealed resources", async () => {
-    const workflow = await Bun.file(join(repository, ".github/workflows/release.yml")).text();
-    expect(workflow).toContain("Nanoctl.app/Contents/_CodeSignature/CodeResources");
+  testUnix.each([
+    ["", 1],
+    ["CodeTicket", 1],
+    ["CodeResources", 0],
+  ])("validates release promotion with stapled ticket entry '%s'", async (ticket, expectedExit) => {
+    const fixture = await signingFixture();
+    const workflow = Bun.YAML.parse(
+      await Bun.file(join(repository, ".github/workflows/release.yml")).text(),
+    ) as { jobs: Record<string, { steps: Step[] }> };
+    const dist = join(fixture.directory, "dist");
+    await mkdir(dist);
+    const assets = [
+      "nanoctl-macos-arm64",
+      "nanoctl-desktop-macos-arm64.zip",
+      "nanoctl-windows-x64.exe",
+      "nanoctl-desktop-windows-x64.exe",
+    ];
+    const archive = await fixture.run(
+      `python3 - <<'PY'
+import os, zipfile
+with zipfile.ZipFile("dist/nanoctl-desktop-macos-arm64.zip", "w") as archive:
+    for path in ["MacOS/nanoctl-desktop", "MacOS/nanoctl-agent", "_CodeSignature/CodeResources"]:
+        archive.writestr("Nanoctl.app/Contents/" + path, "signed")
+    archive.writestr("Nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
+    if os.environ["TICKET_ENTRY"]:
+        archive.writestr("Nanoctl.app/Contents/" + os.environ["TICKET_ENTRY"], "ticket")
+PY`,
+      { TICKET_ENTRY: String(ticket) },
+    );
+    expect(archive.exit).toBe(0);
+    for (const asset of assets) {
+      const path = join(dist, asset);
+      if (!existsSync(path)) await writeFile(path, "binary");
+      const checksum = new Bun.CryptoHasher("sha256")
+        .update(await Bun.file(path).arrayBuffer())
+        .digest("hex");
+      await writeFile(`${path}.sha256`, `${checksum}  ${asset}\n`);
+    }
+    const result = await fixture.run(
+      stepScript(workflow.jobs.candidate!.steps, "Validate release artifacts"),
+      { GITHUB_REF_NAME: "v1.0.0" },
+    );
+    expect(result.exit).toBe(expectedExit);
   });
 
-  test("release candidates use Developer ID signing and notarization when credentials exist", async () => {
-    const workflow = await Bun.file(join(repository, ".github/workflows/ci.yml")).text();
-    expect(workflow).toContain("MACOS_CERTIFICATE_P12_BASE64");
-    expect(workflow).toContain("security set-key-partition-list");
-    expect(workflow).toContain("NANOCTL_MACOS_SIGN_IDENTITY");
-    expect(workflow).toContain("xcrun notarytool submit");
-    expect(workflow).toContain("--wait");
+  test("candidate signing stays outside PR builds and always cleans up credentials", async () => {
+    const job = await releaseCandidate();
+    expect(job.if).toBe(
+      "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')",
+    );
+    for (const name of ["Import macOS signing certificate", "Notarize macOS desktop archive"]) {
+      expect(job.steps.find((step) => step.name === name)?.if).toBe("matrix.platform == 'macos'");
+      expect(stepScript(job.steps, name)).toContain("umask 077");
+    }
+    expect(job.steps.find((step) => step.name === "Clean up macOS signing credentials")?.if).toBe(
+      "always() && matrix.platform == 'macos'",
+    );
   });
+
+  testUnix.each([
+    "MACOS_CERTIFICATE_P12_BASE64",
+    "MACOS_CERTIFICATE_PASSWORD",
+    "APPLE_API_KEY_P8_BASE64",
+    "APPLE_API_KEY_ID",
+    "APPLE_API_ISSUER_ID",
+  ])("rejects a release candidate without %s", async (secret) => {
+    const fixture = await signingFixture();
+    const job = await releaseCandidate();
+    const result = await fixture.run(stepScript(job.steps, "Check macOS signing configuration"), {
+      [secret]: "",
+    });
+    expect(result.exit).toBe(1);
+    expect(result.stderr).toContain(`Missing: ${secret}`);
+  });
+
+  testUnix.each([
+    ["Invalid", "0"],
+    ["In Progress", "0"],
+    ["Invalid", "1"],
+  ])("rejects notarization status %s with exit %s and prints Apple's log", async (status, exit) => {
+    const fixture = await signingFixture();
+    const job = await releaseCandidate();
+    const result = await fixture.run(stepScript(job.steps, "Notarize macOS desktop archive"), {
+      NOTARY_STATUS: status,
+      NOTARY_EXIT: exit,
+    });
+    expect(result.exit).toBe(1);
+    expect(result.stderr).toContain(`status=${status}, submission=submission-123`);
+    expect(result.stderr).toContain("Apple rejected an unsigned executable");
+    expect(await Bun.file(join(fixture.runnerTemp, "calls")).text()).toBe(
+      "notarytool submit\nnotarytool log\n",
+    );
+  });
+
+  testUnix(
+    "archives the stapled app and replaces the pre-staple checksum after acceptance",
+    async () => {
+      const fixture = await signingFixture();
+      const job = await releaseCandidate();
+      const asset = join(fixture.directory, "nanoctl-desktop-macos-arm64.zip");
+      await writeFile(asset, "unstapled archive");
+      await writeFile(`${asset}.sha256`, "old checksum");
+      const result = await fixture.run(stepScript(job.steps, "Notarize macOS desktop archive"));
+      expect(result.exit).toBe(0);
+      expect(await Bun.file(join(fixture.runnerTemp, "calls")).text()).toBe(
+        "notarytool submit\nstapler staple\nstapler validate\nspctl\nditto\n",
+      );
+      expect(await Bun.file(asset).text()).toBe("ticket");
+      const checksum = new Bun.CryptoHasher("sha256").update("ticket").digest("hex");
+      expect(await Bun.file(`${asset}.sha256`).text()).toBe(
+        `${checksum}  nanoctl-desktop-macos-arm64.zip\n`,
+      );
+      expect((await stat(join(fixture.runnerTemp, "nanoctl-notary-key.p8"))).mode & 0o777).toBe(
+        0o600,
+      );
+    },
+  );
+
+  testUnix("does not recreate the release archive when Gatekeeper rejects the app", async () => {
+    const fixture = await signingFixture();
+    const job = await releaseCandidate();
+    const result = await fixture.run(stepScript(job.steps, "Notarize macOS desktop archive"), {
+      ASSESS_EXIT: "1",
+    });
+    expect(result.exit).toBe(1);
+    expect(await Bun.file(join(fixture.runnerTemp, "calls")).text()).not.toContain("ditto");
+  });
+
+  testUnix.each(["0", "1"])(
+    "restores the keychain search list and removes credentials when keychain deletion exits %s",
+    async (deleteExit) => {
+      const fixture = await signingFixture();
+      const job = await releaseCandidate();
+      const imported = await fixture.run(stepScript(job.steps, "Import macOS signing certificate"));
+      expect(imported.exit).toBe(0);
+      const certificate = join(fixture.runnerTemp, "nanoctl-codesign.p12");
+      expect((await stat(certificate)).mode & 0o777).toBe(0o600);
+      const notarized = await fixture.run(stepScript(job.steps, "Notarize macOS desktop archive"), {
+        NOTARY_STATUS: "Invalid",
+      });
+      expect(notarized.exit).toBe(1);
+      const cleaned = await fixture.run(
+        stepScript(job.steps, "Clean up macOS signing credentials"),
+        {
+          DELETE_KEYCHAIN_EXIT: deleteExit,
+        },
+      );
+      expect(cleaned.exit).toBe(Number(deleteExit));
+      const calls = await Bun.file(join(fixture.runnerTemp, "security-calls")).text();
+      expect(calls).toContain(
+        `<delete-keychain><${fixture.runnerTemp}/nanoctl-signing.keychain-db>`,
+      );
+      expect(calls).toEndWith(
+        "<list-keychains><-d><user><-s></Users/runner/Library/Keychains/login.keychain-db></custom/keychain with spaces.keychain-db>\n",
+      );
+      for (const file of [
+        "nanoctl-codesign.p12",
+        "nanoctl-notary-key.p8",
+        "nanoctl-notary-submission.json",
+        "nanoctl-notary-log.json",
+        "nanoctl-keychain-search-list.txt",
+      ]) {
+        expect(existsSync(join(fixture.runnerTemp, file))).toBe(false);
+      }
+    },
+  );
 });
