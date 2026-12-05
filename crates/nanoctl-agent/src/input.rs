@@ -849,7 +849,7 @@ impl InputController {
         if inner.is_empty() || inner[0] == crate::session_input::BINARY_SEQUENCED_INPUT {
             anyhow::bail!("invalid sequenced input payload");
         }
-        if !matches!(inner[0], 3 | 5 | 7 | 13) {
+        if !matches!(inner[0], 3 | 4 | 5 | 7 | 13) {
             anyhow::bail!("only critical input events may use sequenced UDP input");
         }
         let next = self.sequenced_next;
@@ -1890,6 +1890,18 @@ mod tests {
             .dispatch(&sequenced_packet(1, &[BINARY_RELEASE]), InputLane::Reliable)
             .unwrap();
         assert_eq!(input.sequenced_next, 2);
+    }
+
+    #[test]
+    fn sequenced_udp_accepts_at_current_wheel() {
+        let mut input = InputController::new().unwrap();
+        input
+            .dispatch(
+                &sequenced_packet(0, &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0, 0x40]),
+                InputLane::PointerMotion,
+            )
+            .unwrap();
+        assert_eq!(input.sequenced_next, 1);
     }
 
     #[test]

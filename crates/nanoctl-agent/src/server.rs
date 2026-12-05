@@ -260,6 +260,8 @@ impl ServerState {
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
         capabilities["sequencedInput"] = json!(cfg!(feature = "udp") && cfg!(feature = "media"));
+        capabilities["sequencedWheelInput"] =
+            json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         let node = self.node.read().await;
         let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,
