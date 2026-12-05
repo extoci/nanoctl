@@ -89,8 +89,9 @@ if path.exists():
     proc = Path(f"/proc/{pid}/cmdline")
     if proc.exists() and token.encode() in proc.read_bytes().split(b"\0"):
         # pidfds keep a reused PID from receiving our termination signal.
-        fd = os.pidfd_open(pid)
+        fd = None
         try:
+            fd = os.pidfd_open(pid)
             if proc.exists() and token.encode() in proc.read_bytes().split(b"\0"):
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
                 import select
@@ -101,7 +102,8 @@ if path.exists():
         except ProcessLookupError:
             pass
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
     path.unlink(missing_ok=True)
 '''
 

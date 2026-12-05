@@ -144,6 +144,17 @@ class EndpointTests(unittest.TestCase):
                 self.assertEqual(cleanup.call_args.args[0][:3], ["python3", "-c", bench.STOP_SOURCE])
                 self.assertIn(cleanup.call_args.args[0][-1], args)
 
+    def test_endpoint_exit_during_pidfd_acquisition_is_already_clean(self):
+        pidfile, cmdline = Mock(), Mock()
+        pidfile.exists.return_value = True
+        pidfile.read_text.return_value = json.dumps({"pid": 1234, "token": "owned-token"})
+        cmdline.exists.return_value = True
+        cmdline.read_bytes.return_value = b"python3\0owned-token\0"
+        with patch("pathlib.Path", side_effect=[pidfile, cmdline]), patch("sys.argv", ["stop", "/tmp/owned.pid", "owned-token"]), patch("os.pidfd_open", side_effect=ProcessLookupError), patch("signal.pidfd_send_signal") as signal:
+            exec(compile(bench.STOP_SOURCE, "<stop-helper>", "exec"), {})
+            signal.assert_not_called()
+            pidfile.unlink.assert_called_once_with(missing_ok=True)
+
     def test_incomplete_delivery_is_not_reported_as_success(self):
         process = Mock(returncode=0)
         process.poll.return_value = 0
