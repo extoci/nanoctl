@@ -295,6 +295,7 @@ impl OpenSonyHid {
 pub struct ControllerHub {
     snapshot: Arc<Mutex<ControllerSnapshot>>,
     cmd_tx: async_channel::Sender<ControllerCommand>,
+    input_rx: async_channel::Receiver<()>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -302,14 +303,18 @@ impl ControllerHub {
     pub fn start() -> Self {
         let snapshot = Arc::new(Mutex::new(ControllerSnapshot::default()));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        // Capacity one is a coalescing wake-up slot: a session that is busy
+        // serializing one report only needs to know that input changed again.
+        let (input_tx, input_rx) = async_channel::bounded(1);
         let snap_clone = Arc::clone(&snapshot);
         let worker = thread::Builder::new()
             .name("nanoctl-controller-hub".into())
-            .spawn(move || run_worker(snap_clone, cmd_rx))
+            .spawn(move || run_worker(snap_clone, cmd_rx, input_tx))
             .ok();
         Self {
             snapshot,
             cmd_tx,
+            input_rx,
             worker,
         }
     }
@@ -323,6 +328,10 @@ impl ControllerHub {
 
     pub fn send(&self, cmd: ControllerCommand) {
         let _ = self.cmd_tx.try_send(cmd);
+    }
+
+    pub fn input_events(&self) -> async_channel::Receiver<()> {
+        self.input_rx.clone()
     }
 
     pub fn shutdown(&mut self) {
@@ -386,6 +395,7 @@ fn apply_host_feedback(output: &mut DualSenseOutput, feedback: &GamepadFeedback)
 fn run_worker(
     snapshot: Arc<Mutex<ControllerSnapshot>>,
     cmd_rx: async_channel::Receiver<ControllerCommand>,
+    input_tx: async_channel::Sender<()>,
 ) {
     let mut hid_api = HidApi::new().ok();
     let mut hid_error = if hid_api.is_none() {
@@ -397,6 +407,7 @@ fn run_worker(
     let mut gilrs = Gilrs::new().ok();
     let mut effects: HashMap<String, Effect> = HashMap::new();
     let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_input_signature = Vec::new();
     let mut buf = [0u8; 128];
 
     loop {
@@ -752,14 +763,44 @@ fn run_worker(
         }
         sort_controllers(&mut controllers);
 
+        // Only wake sessions for input-relevant state transitions. Output
+        // feedback, battery bookkeeping, and poll-rate metadata change in the
+        // same worker loop but must not make every session reserialize input.
+        let input_signature = input_signature(&controllers);
+        let input_changed = input_signature != last_input_signature;
+        if input_changed {
+            last_input_signature = input_signature;
+        }
+
         if let Ok(mut guard) = snapshot.lock() {
             guard.controllers = controllers;
             guard.hid_available = hid_api.is_some();
             guard.hid_error = hid_error.clone();
         }
+        if input_changed {
+            let _ = input_tx.try_send(());
+        }
 
         thread::sleep(Duration::from_millis(4));
     }
+}
+
+fn input_signature(
+    controllers: &[ControllerState],
+) -> Vec<(String, ButtonState, [f32; 2], [f32; 2], u8, u8)> {
+    controllers
+        .iter()
+        .map(|pad| {
+            (
+                pad.id.clone(),
+                pad.buttons,
+                pad.left_stick,
+                pad.right_stick,
+                pad.l2_analog,
+                pad.r2_analog,
+            )
+        })
+        .collect()
 }
 
 fn should_skip_gilrs_pad(
@@ -1301,6 +1342,61 @@ mod tests {
         assert_eq!(output.right_trigger, TriggerEffect::Off);
         assert_eq!(pulses.trigger_until, None);
         assert!(!pulses.expire(&mut output, until));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn input_event_channel_wake_latency_benchmark() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, rx) = async_channel::bounded(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_producer = Arc::clone(&stop);
+        let producer = thread::spawn(move || {
+            while !stop_producer.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(4));
+                let _ = tx.try_send(Instant::now());
+            }
+        });
+
+        let mut latencies_ms = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while latencies_ms.len() < 400 && Instant::now() < deadline {
+            if let Ok(Ok(sent)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                latencies_ms.push(sent.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = producer.join();
+        latencies_ms.sort_by(f64::total_cmp);
+        assert!(latencies_ms.len() >= 200);
+        let mean = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
+        let p50 = latencies_ms[latencies_ms.len() / 2];
+        let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+        let max = *latencies_ms.last().unwrap();
+        println!(
+            "input-event channel wake latency: mean={mean:.3} ms p50={p50:.3} ms p95={p95:.3} ms max={max:.3} ms samples={}",
+            latencies_ms.len()
+        );
+    }
+
+    #[test]
+    fn input_signature_ignores_output_and_battery_metadata() {
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.id = "pad".into();
+        let before = input_signature(std::slice::from_ref(&pad));
+        pad.output.lightbar_rgb = [9, 8, 7];
+        pad.battery_percent = Some(80);
+        pad.poll_hz = 250;
+        assert_eq!(before, input_signature(std::slice::from_ref(&pad)));
+        pad.buttons.cross = !pad.buttons.cross;
+        assert_ne!(before, input_signature(std::slice::from_ref(&pad)));
     }
 
     #[test]

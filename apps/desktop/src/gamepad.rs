@@ -35,6 +35,10 @@ impl SessionGamepads {
         (out[2] != 0).then_some(out)
     }
 
+    pub fn input_events(&self) -> async_channel::Receiver<()> {
+        self.hub.input_events()
+    }
+
     pub fn feedback(&self, feedback: GamepadFeedback) {
         let slot = match &feedback {
             GamepadFeedback::Rumble { slot, .. }
