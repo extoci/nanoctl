@@ -220,6 +220,11 @@ enum SequencedInputWire {
             let payloadLength = 6 + xLength + yLength
             return payload.count == payloadLength + 1 && payload[payloadLength] == 0x40
         }
+        if (inner == 5 || inner == 13), payload.count > 1, payload[1] & 2 != 0 {
+            // Hosts synthesize typematic repeats locally. Repeat packets are
+            // reliable hold-alives only, not latency-critical sequence entries.
+            return false
+        }
         return inner == 3 || inner == 5 || inner == 7 || inner == 13
     }
 
