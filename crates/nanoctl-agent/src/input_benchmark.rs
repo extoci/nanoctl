@@ -226,6 +226,8 @@ mod raw_input_probe {
             buttons: u16,
             wheel_delta: i16,
             delta: (i32, i32),
+            // Raw vertical/horizontal wheel deltas in Windows wheel units.
+            wheel: (i32, i32),
         },
     }
 
@@ -405,6 +407,7 @@ mod raw_input_probe {
                 buttons: 0,
                 wheel_delta: 0,
                 delta: (i32::from(delta.0), i32::from(delta.1)),
+                wheel: (0, 0),
             }
         }
 
@@ -424,6 +427,7 @@ mod raw_input_probe {
                     buttons: 0,
                     wheel_delta: 0,
                     delta: (i32::from(delta.0), i32::from(delta.1)),
+                    wheel: (0, 0),
                 },
             ] {
                 probe.observe(packet, received);
@@ -438,6 +442,7 @@ mod raw_input_probe {
                         buttons,
                         wheel_delta: 0,
                         delta: (i32::from(delta.0), i32::from(delta.1)),
+                        wheel: (0, 0),
                     },
                     received,
                 );
@@ -511,6 +516,71 @@ mod raw_input_probe {
             probe.observe(mouse(delta), started + timeout + Duration::from_millis(1));
             assert!(!probe.ready());
             assert!(probe.begin(started + timeout, timeout).is_none());
+        }
+    }
+}
+
+// Wheel probes are independent from relative-motion probes so a wheel packet
+// carrying no movement can still be correlated exactly by its raw wheel delta.
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+mod wheel_input_probe {
+    use std::time::{Duration, Instant};
+
+    struct Pending {
+        units: i32,
+        started: Instant,
+        timeout: Duration,
+        latency: Option<Duration>,
+    }
+
+    pub(super) struct WheelInputProbe {
+        pending: Option<Pending>,
+        aborted: bool,
+    }
+
+    impl WheelInputProbe {
+        pub(super) const fn new() -> Self {
+            Self {
+                pending: None,
+                aborted: false,
+            }
+        }
+
+        pub(super) fn begin(&mut self, started: Instant, timeout: Duration, units: i32) -> bool {
+            if self.aborted || self.pending.is_some() {
+                return false;
+            }
+            self.pending = Some(Pending {
+                units,
+                started,
+                timeout,
+                latency: None,
+            });
+            true
+        }
+
+        pub(super) fn observe(&mut self, wheel: (i32, i32), buttons: u16, received: Instant) {
+            if buttons & 0x0400 == 0 || buttons & 0x0800 != 0 {
+                return;
+            }
+            if let Some(pending) = &mut self.pending
+                && wheel.0 == pending.units
+                && let Some(latency) = received.checked_duration_since(pending.started)
+                && latency < pending.timeout
+                && pending.latency.is_none()
+            {
+                pending.latency = Some(latency);
+            }
+        }
+
+        pub(super) fn ready(&self) -> bool {
+            self.pending.as_ref().is_some_and(|p| p.latency.is_some())
+        }
+
+        pub(super) fn finish(&mut self) -> Option<Duration> {
+            let latency = self.pending.take().and_then(|p| p.latency);
+            self.aborted |= latency.is_none();
+            latency
         }
     }
 }
@@ -613,6 +683,7 @@ mod windows {
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
+        wheel_host_queue_ms: Vec<f64>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
 
@@ -707,6 +778,24 @@ mod windows {
         ]
     }
 
+    fn compact_f64(value: f64) -> Vec<u8> {
+        let mut bytes = value.to_be_bytes().to_vec();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        bytes
+    }
+
+    fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+        let xb = compact_f64(dx);
+        let yb = compact_f64(dy);
+        let mut out = vec![4, 0, 0, 0, 0, (xb.len() | (yb.len() << 4)) as u8];
+        out.extend(xb);
+        out.extend(yb);
+        out.push(0x40);
+        out
+    }
+
     fn cursor_pos() -> Point {
         let mut point = Point::default();
         unsafe { GetCursorPos(&mut point) };
@@ -736,11 +825,25 @@ mod windows {
         }
         // Read the union only after checking its type and complete mouse size.
         let mouse = unsafe { packet.data.mouse };
+        let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+        let button_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16 as i32;
         RawPacket::Mouse {
             relative: mouse.usFlags == MOUSE_MOVE_RELATIVE,
             buttons: unsafe { mouse.Anonymous.Anonymous.usButtonFlags },
             wheel_delta: unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16,
             delta: (mouse.lLastX, mouse.lLastY),
+            wheel: (
+                if buttons & 0x0400 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+                if buttons & 0x0800 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+            ),
         }
     }
 
@@ -1610,6 +1713,12 @@ mod windows {
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
+        let mut wheels = Measurements::default();
+        for index in 0..32 {
+            wheels.record(Some(
+                measure_wheel(&observer, &client, host, token, index).await?,
+            ));
+        }
 
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
@@ -1640,6 +1749,7 @@ mod windows {
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
             ("mouse_up_host_queue", &mouse_ups),
+            ("wheel_host_queue", &wheels),
         ] {
             summaries.insert(format!("{label}.{name}"), measurements.summary()?);
         }
@@ -1683,6 +1793,11 @@ mod windows {
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
                 mouse_up_host_queue_ms: mouse_ups
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
+                wheel_host_queue_ms: wheels
                     .samples
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
