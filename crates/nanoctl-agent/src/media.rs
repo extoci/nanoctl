@@ -4042,6 +4042,26 @@ impl EncodedFrameSlot {
     }
 }
 
+async fn take_encoded_when_connected(
+    encoded_slot: &EncodedFrameSlot,
+    connection_state: &mut tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
+) -> Option<(QueuedEncodedFrame, u16)> {
+    loop {
+        tokio::select! {
+            changed = connection_state.changed() => {
+                if changed.is_err()
+                    || *connection_state.borrow() == crate::udp_transport::ConnectionState::Closed
+                {
+                    return None;
+                }
+            }
+            frame = encoded_slot.take_with_id(), if *connection_state.borrow() == crate::udp_transport::ConnectionState::Connected => {
+                return frame;
+            }
+        }
+    }
+}
+
 fn record_handoff_drop(frame: &EncodedFrame, frame_id: Option<u32>, reason: &'static str) {
     if crate::flight_recorder::enabled() {
         crate::flight_recorder::record_video_drop(crate::flight_recorder::VideoDropMeta {
@@ -5418,14 +5438,9 @@ fn spawn_video_inner(
                     }
                     last_activity = Instant::now();
                 }
-                frame = encoded_slot.take_with_id() => {
+                frame = take_encoded_when_connected(&encoded_slot, &mut connection_state) => {
                     let Some((queued, dropped)) = frame else { break; };
                     let QueuedEncodedFrame { frame, frame_id } = queued;
-                    if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
-                        record_handoff_drop(&frame, frame_id, "disconnected");
-                        delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
-                        continue;
-                    }
                     if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) {
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
@@ -7121,6 +7136,64 @@ mod tests {
         assert_eq!(
             slot.take().await.expect("recovery frame").0.bytes,
             vec![0, 0, 0, 1, 0x65]
+        );
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_waits_for_udp_connection_without_dropping() {
+        let slot = std::sync::Arc::new(EncodedFrameSlot::new());
+        let (state, receiver) =
+            tokio::sync::watch::channel(crate::udp_transport::ConnectionState::Connecting);
+        let consumer = {
+            let slot = slot.clone();
+            tokio::spawn(async move {
+                let mut receiver = receiver;
+                super::take_encoded_when_connected(&slot, &mut receiver).await
+            })
+        };
+        assert!(slot.replace_with_id(
+            EncodedFrame {
+                bytes: vec![0, 0, 0, 1, 0x65],
+                width: 2,
+                height: 2,
+            },
+            Some(7),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!consumer.is_finished());
+
+        state
+            .send(crate::udp_transport::ConnectionState::Connected)
+            .unwrap();
+        let (queued, dropped) = tokio::time::timeout(Duration::from_secs(1), consumer)
+            .await
+            .expect("connected consumer should finish")
+            .unwrap()
+            .expect("queued startup frame");
+        assert_eq!(queued.frame.bytes, vec![0, 0, 0, 1, 0x65]);
+        assert_eq!(queued.frame_id, Some(7));
+        assert_eq!(dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_gate_wakes_on_connection_close() {
+        let slot = EncodedFrameSlot::new();
+        let (state, receiver) =
+            tokio::sync::watch::channel(crate::udp_transport::ConnectionState::Connecting);
+        let consumer = tokio::spawn(async move {
+            let mut receiver = receiver;
+            super::take_encoded_when_connected(&slot, &mut receiver).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state
+            .send(crate::udp_transport::ConnectionState::Closed)
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), consumer)
+                .await
+                .expect("closed consumer should finish")
+                .unwrap()
+                .is_none()
         );
     }
 
