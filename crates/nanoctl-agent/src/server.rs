@@ -248,15 +248,24 @@ impl ServerState {
     }
 
     async fn info(&self, identity: &Identity, control: bool) -> Value {
+        let remote_input = self.config.features.remote_input && control;
+        let clipboard = self.config.features.clipboard && remote_input;
+        let system_audio = self.config.features.system_audio;
+        let encoder = self.config.quality.encoder;
+        let capability_task = tokio::task::spawn_blocking(move || {
+            serde_json::to_value(crate::platform::capabilities(
+                remote_input,
+                clipboard,
+                system_audio,
+                encoder,
+            ))
+            .unwrap()
+        });
         #[cfg(feature = "media")]
-        crate::media::ensure_codecs_probed_async(self.config.quality.encoder).await;
-        let mut capabilities = serde_json::to_value(crate::platform::capabilities(
-            self.config.features.remote_input && control,
-            self.config.features.clipboard && self.config.features.remote_input && control,
-            self.config.features.system_audio,
-            self.config.quality.encoder,
-        ))
-        .unwrap();
+        crate::media::ensure_codecs_probed_async(encoder).await;
+        let mut capabilities = capability_task
+            .await
+            .expect("platform capability task failed");
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
         let node = self.node.read().await;
