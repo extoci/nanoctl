@@ -29,8 +29,9 @@ class FakeWsl:
         elif args[:2] == ["tc", "-json"]:
             data = {"qdisc": self.qdiscs, "class": self.classes, "filter": self.filters}[args[2]]
             return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
-        elif args[:3] == ["tc", "qdisc", "add"]:
+        elif args[:3] == ["tc", "qdisc", "replace"]:
             self.qdiscs = [{"kind": "netem", "root": True, "handle": args[args.index("handle") + 1]}]
+            self.classes = []
             if self.fail_add_after_change:
                 raise subprocess.TimeoutExpired("wsl", 30)
         elif args[:3] == ["tc", "qdisc", "del"]:
@@ -72,7 +73,7 @@ class NetworkPolicyTests(unittest.TestCase):
                 except KeyboardInterrupt:
                     pass
             add, remove = fake.mutations()
-            self.assertEqual(add[2], "add")
+            self.assertEqual(add[2], "replace")
             self.assertEqual(remove[2], "del")
             self.assertEqual(add[add.index("handle") + 1], remove[-1])
             self.assertFalse(fake.locked)
@@ -85,14 +86,14 @@ class NetworkPolicyTests(unittest.TestCase):
                 pass
         self.assertEqual(fake.mutations(), [])
 
-    def test_timeout_after_add_cleans_owned_policy(self):
+    def test_timeout_after_replace_cleans_owned_policy(self):
         fake = FakeWsl()
         fake.fail_add_after_change = True
         with patch.object(bench, "run_wsl", side_effect=fake):
             with self.assertRaises(subprocess.TimeoutExpired):
                 with bench.netem("Ubuntu", "eth0", 25, 5):
-                    self.fail("failed add was accepted")
-        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["add", "del"])
+                    self.fail("failed replace was accepted")
+        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["replace", "del"])
         self.assertFalse(fake.locked)
 
     def test_foreign_qdisc_is_not_deleted(self):
@@ -126,6 +127,15 @@ class NetworkPolicyTests(unittest.TestCase):
                 pass
         self.assertTrue(all(cmd[0] != "sh" for cmd in fake.commands))
 
+
+    def test_empty_tc_json_output_means_no_entries(self):
+        def empty_classes(args, distro):
+            if args[:3] == ["tc", "-json", "class"]:
+                return ""
+            return "[]"
+        with patch.object(bench, "checked_wsl", side_effect=empty_classes):
+            self.assertEqual(bench.policy("Ubuntu", "eth0")["class"], [])
+
     def test_competing_probe_does_not_change_policy_or_release_lock(self):
         fake = FakeWsl()
         fake.locked = True
@@ -135,6 +145,33 @@ class NetworkPolicyTests(unittest.TestCase):
                     pass
         self.assertTrue(fake.locked)
         self.assertEqual(len(fake.commands), 1)
+
+
+    def test_multiqueue_kernel_default_is_replaceable_and_restorable(self):
+        fake = FakeWsl()
+        fake.qdiscs = [{"kind": "mq", "handle": "0:", "root": True}] + [
+            {"kind": "pfifo_fast", "handle": "0:", "parent": f":{index}"} for index in range(1, 9)
+        ]
+        fake.classes = [{"kind": "mq", "handle": f":{index}", "root": True} for index in range(1, 9)]
+        with patch.object(bench, "run_wsl", side_effect=fake):
+            with bench.netem("Ubuntu", "eth0", 25, 5):
+                pass
+        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["replace", "del"])
+
+    def test_gemodel_loss_is_encoded_without_shell_evaluation(self):
+        fake = FakeWsl()
+        with patch.object(bench, "run_wsl", side_effect=fake):
+            with bench.netem("Ubuntu", "eth0", 25, 0, bench.parse_gemodel("2,50,90,0")):
+                pass
+        add, remove = fake.mutations()
+        self.assertEqual(add[add.index("loss"):add.index("loss") + 6], ["loss", "gemodel", "2%", "50%", "90%", "0%"])
+        self.assertTrue(all(cmd[0] != "sh" for cmd in fake.commands))
+
+    def test_gemodel_validation(self):
+        for value in ("2,50,90", "2,50,90,101", "2,50,90,x", "2;id,50,90,0"):
+            with self.assertRaises(ValueError):
+                bench.parse_gemodel(value)
+        self.assertEqual(bench.parse_gemodel("2%,50%,90%,0%"), ["2%", "50%", "90%", "0%"])
 
 
 class TimingTests(unittest.TestCase):
