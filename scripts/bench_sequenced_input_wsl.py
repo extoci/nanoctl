@@ -5,7 +5,8 @@ Outbound netem impairment inside WSL therefore affects client-to-host input
 packets directly. The receiver applies input-wire sequence ordering before
 recording an event: a fast out-of-order UDP copy is buffered until earlier
 sequences arrive, matching the nanoctl host. Reports are excess queueing in
-milliseconds after removing the best constant clock/cadence offset.
+milliseconds from the actual first send call to sequence application, after
+removing the best constant clock offset and minimum path delay.
 
 Example:
     python scripts/bench_sequenced_input_wsl.py --loss-percent 5 --delay-ms 25
@@ -14,14 +15,17 @@ Example:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 SERVER_SOURCE = r'''
@@ -93,6 +97,7 @@ print(json.dumps({"events": {str(k): v for k, v in applied.items()}}), flush=Tru
 '''
 
 CLIENT_SOURCE = r'''
+import json
 import socket
 import sys
 import time
@@ -104,6 +109,7 @@ tcp = socket.create_connection((host, port), timeout=5)
 tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if mode == "seq" else None
 started = time.perf_counter()
+sent = {}
 for index in range(count):
     target = started + index * interval
     while True:
@@ -113,9 +119,11 @@ for index in range(count):
         if remaining > 0.002:
             time.sleep(remaining - 0.001)
     payload = str(index).encode() + b"\n"
+    sent[index] = time.perf_counter()
     tcp.sendall(payload)
     if udp is not None:
         udp.sendto(payload, (host, port))
+print(json.dumps({"sends": sent}), flush=True)
 time.sleep(0.2)
 '''
 
@@ -158,23 +166,100 @@ def summarize(samples: list[float]) -> dict[str, float | int]:
     }
 
 
-def configure_netem(distro: str, interface: str, delay_ms: float, loss_percent: float) -> None:
-    if delay_ms == 0 and loss_percent == 0:
-        command = f"tc qdisc del dev {interface} root 2>/dev/null || true"
-    else:
-        parts = []
-        if delay_ms:
-            parts.append(f"delay {delay_ms:g}ms")
-        if loss_percent:
-            parts.append(f"loss {loss_percent:g}%")
-        command = f"tc qdisc replace dev {interface} root netem {' '.join(parts)}"
-    result = run_wsl(["sh", "-lc", command], distro)
+LOCK_SOURCE = r'''
+import sys
+from pathlib import Path
+path, token, action = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if action == "acquire":
+    path.mkdir()
+    try:
+        (path / "owner").write_text(token)
+    except BaseException:
+        path.rmdir()
+        raise
+else:
+    if (path / "owner").read_text() != token:
+        raise RuntimeError("network probe lock owner changed")
+    (path / "owner").unlink()
+    path.rmdir()
+'''
+
+
+def checked_wsl(args: list[str], distro: str) -> str:
+    result = run_wsl(args, distro)
     if result.returncode != 0:
-        raise RuntimeError(f"failed to configure WSL netem: {result.stderr.strip()}")
+        raise RuntimeError(f"WSL command failed: {args!r}: {result.stderr.strip()}")
+    return result.stdout
 
 
-def clear_netem(distro: str, interface: str) -> None:
-    run_wsl(["sh", "-lc", f"tc qdisc del dev {interface} root 2>/dev/null || true"], distro)
+def policy(distro: str, interface: str) -> dict:
+    return {
+        kind: json.loads(checked_wsl(["tc", "-json", kind, "show", "dev", interface], distro))
+        for kind in ("qdisc", "class", "filter")
+    }
+
+
+def is_default_policy(state: dict) -> bool:
+    qdiscs = state["qdisc"]
+    return (len(qdiscs) == 1 and qdiscs[0].get("kind") == "noqueue"
+            and qdiscs[0].get("root") is True and qdiscs[0].get("handle") == "0:"
+            and not state["class"] and not state["filter"])
+
+
+@contextmanager
+def netem(distro: str, interface: str, delay_ms: float, loss_percent: float):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,14}", interface):
+        raise ValueError("invalid interface name")
+    if not math.isfinite(delay_ms) or not 0 <= delay_ms <= 1000:
+        raise ValueError("delay must be from 0 to 1000 ms")
+    if not math.isfinite(loss_percent) or not 0 <= loss_percent <= 100:
+        raise ValueError("loss must be from 0 to 100 percent")
+    token = uuid.uuid4().hex
+    handle = f"{int(token[:4], 16) % 65534 + 1:x}:"
+    lock_path = f"/run/lock/nanoctl-netem-{interface}"
+    checked_wsl(["python3", "-c", LOCK_SOURCE, lock_path, token, "acquire"], distro)
+    attempted = False
+    try:
+        original = policy(distro, interface)
+        if not is_default_policy(original):
+            raise RuntimeError("refusing to change an existing custom network policy")
+        try:
+            if delay_ms or loss_percent:
+                args = ["tc", "qdisc", "add", "dev", interface, "root", "handle", handle, "netem"]
+                if delay_ms:
+                    args.extend(["delay", f"{delay_ms:g}ms"])
+                if loss_percent:
+                    args.extend(["loss", f"{loss_percent:g}%"])
+                # add refuses a competing qdisc. Never replace another policy.
+                attempted = True
+                checked_wsl(args, distro)
+            yield
+        finally:
+            if attempted:
+                current = policy(distro, interface)
+                if current != original:
+                    qdiscs = current["qdisc"]
+                    if (len(qdiscs) != 1 or qdiscs[0].get("kind") != "netem"
+                            or qdiscs[0].get("handle") != handle or not qdiscs[0].get("root")
+                            or current["class"] or current["filter"]):
+                        raise RuntimeError("network policy changed; refusing to remove a qdisc we do not own")
+                    checked_wsl(["tc", "qdisc", "del", "dev", interface, "root", "handle", handle], distro)
+                    if not is_default_policy(policy(distro, interface)):
+                        raise RuntimeError("default qdisc was not restored after probe cleanup")
+    finally:
+        checked_wsl(["python3", "-c", LOCK_SOURCE, lock_path, token, "release"], distro)
+
+
+def excess_queueing(applied: dict[int, float], sent: dict[int, float]) -> list[float]:
+    if not applied or not applied.keys() <= sent.keys():
+        raise RuntimeError("missing actual send timestamps")
+    delays = [timestamp - sent[sequence] for sequence, timestamp in applied.items()]
+    if any(not math.isfinite(value) for value in delays):
+        raise RuntimeError("invalid probe timestamps")
+    # Windows and WSL perf_counter epochs can differ. The minimum also removes
+    # constant path delay, leaving excess time after the first TCP send call.
+    offset = min(delays)
+    return [max(0.0, value - offset) * 1000.0 for value in delays]
 
 
 def wsl_host(distro: str) -> str:
@@ -242,12 +327,13 @@ def run_trial(
     }
     if 0 not in applied or len(applied) < events * 0.9:
         raise RuntimeError(f"probe applied only {len(applied)}/{events} events")
-    scheduled = [(timestamp - applied[0]) - sequence * interval_ms / 1000.0 for sequence, timestamp in applied.items()]
-    # WSL and Windows clocks are not guaranteed to share a perf_counter epoch.
-    # Remove the best constant offset; the remaining quantity is transport-induced
-    # excess queueing rather than path RTT itself.
-    offset = min(scheduled)
-    return [max(0.0, value - offset) * 1000.0 for value in scheduled]
+    sent = {
+        int(sequence): float(timestamp)
+        for sequence, timestamp in json.loads(client.stdout)["sends"].items()
+    }
+    if set(sent) != set(range(events)):
+        raise RuntimeError("incomplete actual send timestamps")
+    return excess_queueing(applied, sent)
 
 
 def main() -> int:
@@ -263,8 +349,7 @@ def main() -> int:
     parser.add_argument("--report", default=None)
     args = parser.parse_args()
 
-    configure_netem(args.distro, args.interface, args.delay_ms, args.loss_percent)
-    try:
+    with netem(args.distro, args.interface, args.delay_ms, args.loss_percent):
         with tempfile.TemporaryDirectory(prefix="nanoctl-seq-probe-") as temp:
             tempdir = Path(temp)
             server_script = tempdir / "server.py"
@@ -294,11 +379,9 @@ def main() -> int:
                         f"p50={trials[-1]['p50_ms']:.3f} p95={trials[-1]['p95_ms']:.3f} "
                         f"max={trials[-1]['max_ms']:.3f} ms"
                     )
-    finally:
-        clear_netem(args.distro, args.interface)
 
     summaries = {mode: summarize(samples) for mode, samples in pooled.items()}
-    print("pooled excess queueing:")
+    print("pooled excess queueing, first TCP send call to sequence application:")
     for mode, summary in summaries.items():
         print(
             f"{mode}: mean={summary['mean_ms']:.3f} p50={summary['p50_ms']:.3f} "
@@ -311,7 +394,7 @@ def main() -> int:
             "events_per_trial": args.events,
             "interval_ms": args.interval_ms,
             "trials": args.trials,
-            "metric": "sequence-applied excess queueing after constant clock/cadence offset removal",
+            "metric": "first TCP send call to sequence application, excess after constant clock offset and minimum path delay removal",
         },
         "pooled": summaries,
         "trials": trials,
