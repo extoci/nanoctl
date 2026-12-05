@@ -449,6 +449,8 @@ impl ServerState {
             json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         capabilities["sequencedWheelInput"] =
             json!(cfg!(feature = "udp") && cfg!(feature = "media"));
+        capabilities["sequencedTextInput"] =
+            json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         let node = self.node.read().await;
         let payload = json!({
             "hostName": host_display_name(&node), "platform":crate::platform::PLATFORM,

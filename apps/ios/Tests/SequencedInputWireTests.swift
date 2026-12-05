@@ -57,9 +57,21 @@ final class SequencedInputWireTests: XCTestCase {
         for kind in [UInt8(3), 5, 7, 13] {
             XCTAssertTrue(SequencedInputWire.isCritical(Data([kind, 0])))
         }
-        for kind in [UInt8(1), 2, 4, 6, 8, 9, 10, 11, 12, 14, 20] {
+        for kind in [UInt8(1), 2, 4, 8, 9, 10, 11, 12, 14, 20] {
             XCTAssertFalse(SequencedInputWire.isCritical(Data([kind, 0])))
         }
         XCTAssertFalse(SequencedInputWire.isCritical(Data()))
+    }
+
+    func testSmallTextIsCriticalButLargeOrMalformedTextIsNot() {
+        XCTAssertTrue(SequencedInputWire.isCritical(Data([6, 2, 0, 104, 105]), allowText: true))
+        XCTAssertTrue(SequencedInputWire.isCritical(Data([6, 0, 0]), allowText: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([6, 2, 0, 104]), allowText: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([6, 1, 0, 104, 105]), allowText: true))
+
+        var oversized = Data([6, 129, 0])
+        oversized.append(contentsOf: repeatElement(UInt8(97), count: 129))
+        XCTAssertFalse(SequencedInputWire.isCritical(oversized, allowText: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([6, 0, 0]), allowText: false))
     }
 }

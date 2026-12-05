@@ -1005,7 +1005,10 @@ final class Session {
             let packet = criticalInputSequencer.prepare(
                 data,
                 enabled: connection?.supportsInputRecovery == true,
-                critical: SequencedInputWire.isCritical(data)
+                critical: SequencedInputWire.isCritical(
+                    data,
+                    allowText: connection?.host?.capabilities.sequencedTextInput == true
+                )
             )
             if let sequenced = packet.speculative {
                 // Send a best-effort second copy of this same sequence.
