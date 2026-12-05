@@ -12,16 +12,19 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
-    net::UdpSocket,
+    net::{TcpStream, UdpSocket},
     sync::{Mutex, watch},
 };
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 
 // Keys, gamepad snapshots/detaches, and control JSON share negotiation and
 // fallback encoding so older hosts keep receiving the existing envelope.
@@ -484,6 +487,42 @@ impl RttTracker {
     }
 }
 
+type RustlsConfigCache = Option<(Instant, Arc<rustls::ClientConfig>)>;
+
+fn load_rustls_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    let rustls_native_certs::CertificateResult { certs, errors, .. } =
+        rustls_native_certs::load_native_certs();
+    if certs.is_empty() {
+        return Err(anyhow!(
+            "no native root CA certificates found (errors: {errors:?})"
+        ));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(certs);
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    // Loading native roots touches the operating-system trust store and can cost
+    // milliseconds. Reuse the immutable parsed store for reconnects, but expire it
+    // so trust-store changes are picked up without restarting the desktop app.
+    const TLS_ROOT_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+    static CONFIG: OnceLock<std::sync::Mutex<RustlsConfigCache>> = OnceLock::new();
+    let cache = CONFIG.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((loaded_at, config)) = cache.lock().unwrap().as_ref()
+        && loaded_at.elapsed() < TLS_ROOT_CACHE_TTL
+    {
+        return Ok(config.clone());
+    }
+    let config = load_rustls_client_config()?;
+    *cache.lock().unwrap() = Some((Instant::now(), config.clone()));
+    Ok(config)
+}
+
 async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     let local: SocketAddr = match target.ip() {
         IpAddr::V4(ip) if ip.is_loopback() => (Ipv4Addr::LOCALHOST, 0).into(),
@@ -499,6 +538,35 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
         .await
         .context("Failed to connect UDP socket to host")?;
     Ok(socket)
+}
+
+async fn connect_websocket<R: IntoClientRequest + Unpin>(
+    request: R,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    // Preparing rustls roots is independent of TCP setup. Overlap it on first use,
+    // then reuse the immutable parsed trust store for later connects/reconnects.
+    let tls_config = (scheme == "wss").then(|| tokio::task::spawn_blocking(rustls_client_config));
+    let socket = TcpStream::connect((host, port))
+        .await
+        .context("Could not reach the host")?;
+    socket.set_nodelay(true).ok();
+    let connector = if let Some(config) = tls_config {
+        Connector::Rustls(
+            config
+                .await
+                .context("TLS root preparation task failed")?
+                .context("Could not load native TLS roots")?,
+        )
+    } else {
+        Connector::Plain
+    };
+    let (ws, _) = client_async_tls_with_config(request, socket, None, Some(connector))
+        .await
+        .context("Could not establish the host WebSocket")?;
+    Ok(ws)
 }
 
 async fn connect_once(
@@ -523,9 +591,19 @@ async fn connect_once(
             .parse()
             .context("Invalid WebSocket origin")?,
     );
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true)
-        .await
-        .context("Could not reach the host")?;
+    let host = match endpoint
+        .socket
+        .host()
+        .context("WebSocket address has no host")?
+    {
+        url::Host::Ipv6(address) => address.to_string(),
+        host => host.to_string(),
+    };
+    let port = endpoint
+        .socket
+        .port_or_known_default()
+        .context("WebSocket address has no port")?;
+    let ws = connect_websocket(request, endpoint.socket.scheme(), &host, port).await?;
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
 
@@ -2516,6 +2594,43 @@ mod tests {
             encode_websocket_control(vec![2, 1, 0], capabilities.binaryWebSocketInput),
             Message::Text(_)
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the public echo.websocket.org service"]
+    async fn rustls_websocket_completes_tls_and_websocket_handshakes() {
+        let request = "wss://echo.websocket.org"
+            .into_client_request()
+            .expect("echo WebSocket request");
+        let mut ws = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_websocket(request, "wss", "echo.websocket.org", 443),
+        )
+        .await
+        .expect("public TLS WebSocket connect timed out")
+        .expect("public TLS WebSocket connect failed");
+        ws.send(Message::Text("nanoctl-tls-test".into()))
+            .await
+            .expect("echo send");
+        let expected = Message::Text("nanoctl-tls-test".into());
+        for _ in 0..4 {
+            let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("echo reply timed out")
+                .expect("echo connection closed")
+                .expect("echo reply failed");
+            if reply == expected {
+                return;
+            }
+        }
+        panic!("echo service did not return the test message");
+    }
+
+    #[test]
+    fn rustls_client_config_is_cached_across_reconnects() {
+        let first = rustls_client_config().expect("native TLS roots");
+        let second = rustls_client_config().expect("cached native TLS roots");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
