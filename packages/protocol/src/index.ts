@@ -40,28 +40,6 @@ export function assertHostsResponse(value: unknown): asserts value is HostsRespo
 
 export type ClipboardMessage = { readonly type: "clipboard"; readonly text: string };
 
-export function parseClipboardMessage(data: unknown): ClipboardMessage | null {
-  if (
-    typeof data !== "string" ||
-    new TextEncoder().encode(data).length >= MAX_CONTROL_MESSAGE_BYTES
-  )
-    return null;
-  try {
-    const value: unknown = JSON.parse(data);
-    if (
-      typeof value !== "object" ||
-      value === null ||
-      !("type" in value) ||
-      value.type !== "clipboard" ||
-      !("text" in value) ||
-      typeof value.text !== "string"
-    )
-      return null;
-    return { type: "clipboard", text: value.text };
-  } catch {
-    return null;
-  }
-}
 /** The wire contract shared by the tailnet viewer and native agent. */
 export const PROTOCOL_VERSION = 2 as const;
 export type SupportedProtocolVersion = typeof PROTOCOL_VERSION;
@@ -345,11 +323,6 @@ function isDisplayInfo(value: unknown): value is DisplayInfo {
 }
 
 export const MAX_CONTROL_MESSAGE_BYTES = 64 * 1024;
-
-export function clampNormalizedCoordinate(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
-}
 
 const boundedStringEncoder = new TextEncoder();
 
