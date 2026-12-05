@@ -1804,7 +1804,7 @@ mod tests {
     #[test]
     fn retained_pool_preserves_transform_until_watchdog_then_bounds_retry() {
         use crate::windows_gpu::{GpuPoolPressure, GpuRetry};
-        use std::rc::Rc;
+        use std::{rc::Rc, time::Duration};
         let start = Instant::now();
         let mut pool = SurfacePool::new(1);
         let held = pool

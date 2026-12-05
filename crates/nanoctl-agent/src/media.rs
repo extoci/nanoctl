@@ -2645,12 +2645,12 @@ impl CaptureEncoder {
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
         )?;
-        #[cfg(target_os = "windows")]
-        self.update_gpu_capture_policy();
         let encoded_at = Instant::now();
         if let Some(probe) = self.psnr.as_mut() {
             probe.observe(&image, *format, &encoded.bytes);
         }
+        #[cfg(target_os = "windows")]
+        self.update_gpu_capture_policy();
         #[cfg(target_os = "linux")]
         trace::encoded(frame, &encoded.bytes, trace_started, trace::now());
         self.latest_frame.stats.backend_ns.fetch_add(
