@@ -3012,32 +3012,45 @@ fn discover_hosts(recents: Vec<String>, tx: async_channel::Sender<AppEvent>) {
     });
 }
 
-async fn enrich_discovered_host(
-    client: reqwest::Client,
-    mut host: DiscoveredHost,
-) -> DiscoveredHost {
+async fn enrich_discovered_host(client: reqwest::Client, host: DiscoveredHost) -> DiscoveredHost {
     if !host.online {
         return host;
     }
     let Ok(ep) = Endpoint::parse(&host.url, true) else {
         return host;
     };
-    if let Some((address, port)) = host_tcp_target(&ep.base) {
+    // The reachability probe is display metadata, while `/v1/info` carries the
+    // codecs needed to choose a startup encoder. Run them together so the probe's
+    // handshake RTT is not added before capability discovery on high-latency links.
+    let probe = async {
+        let (address, port) = host_tcp_target(&ep.base)?;
         let started = std::time::Instant::now();
-        if let Ok(Ok(_)) = tokio::time::timeout(
+        tokio::time::timeout(
             std::time::Duration::from_millis(500),
             tokio::net::TcpStream::connect((address.as_str(), port)),
         )
         .await
-        {
-            host.latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-        }
-    }
-    let info_url = format!("{}v1/info", ep.base.as_str());
-    if let Ok(response) = client.get(info_url).send().await {
-        if let Ok(info) = response.json::<HostInfo>().await {
-            host.codecs = info.capabilities.codecs;
-        }
+        .ok()?
+        .ok()?;
+        Some(started.elapsed().as_secs_f64() * 1000.0)
+    };
+    let info = async {
+        let info_url = format!("{}v1/info", ep.base.as_str());
+        let response = client.get(info_url).send().await.ok()?;
+        response.json::<HostInfo>().await.ok()
+    };
+    enrich_host_metadata(host, probe, info).await
+}
+
+async fn enrich_host_metadata(
+    mut host: DiscoveredHost,
+    probe: impl std::future::Future<Output = Option<f64>>,
+    info: impl std::future::Future<Output = Option<HostInfo>>,
+) -> DiscoveredHost {
+    let (probe_latency, info) = tokio::join!(probe, info);
+    host.latency_ms = probe_latency;
+    if let Some(info) = info {
+        host.codecs = info.capabilities.codecs;
     }
     host
 }
@@ -3740,6 +3753,136 @@ fn scroll_delta_pixels(delta: gpui::ScrollDelta) -> Option<(f64, f64)> {
         dx.clamp(-MAX_DELTA, MAX_DELTA),
         dy.clamp(-MAX_DELTA, MAX_DELTA),
     ))
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn enrichment_starts_probe_and_info_before_either_finishes() {
+        let (probe_started, probe_wait) = tokio::sync::oneshot::channel();
+        let (info_started, info_wait) = tokio::sync::oneshot::channel();
+        let probe = async move {
+            let _ = probe_started.send(());
+            tokio::time::timeout(std::time::Duration::from_millis(100), info_wait)
+                .await
+                .ok()?
+                .ok()?;
+            Some(12.5)
+        };
+        let info = async move {
+            let _ = info_started.send(());
+            tokio::time::timeout(std::time::Duration::from_millis(100), probe_wait)
+                .await
+                .ok()?
+                .ok()?;
+            serde_json::from_value(serde_json::json!({
+                "hostName":"bench",
+                "remoteInput":true,
+                "viewer":{"mayControl":true},
+                "capabilities":{"protocolVersion":2,"codecs":["h264"]}
+            }))
+            .ok()
+        };
+        let host = enrich_host_metadata(
+            DiscoveredHost {
+                hostName: "bench".into(),
+                url: String::new(),
+                dnsName: None,
+                os: None,
+                online: true,
+                codecs: vec![],
+                latency_ms: None,
+            },
+            probe,
+            info,
+        )
+        .await;
+        assert_eq!(host.latency_ms, Some(12.5));
+        assert_eq!(host.codecs, ["h264"]);
+    }
+
+    #[tokio::test]
+    async fn host_enrichment_collects_probe_latency_and_codecs() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        socket.read(&mut buf),
+                    )
+                    .await;
+                    if matches!(read, Ok(Ok(0)) | Err(_)) {
+                        return;
+                    }
+                    let body = r#"{"hostName":"bench","remoteInput":true,"viewer":{"mayControl":true},"capabilities":{"protocolVersion":2,"codecs":["h264","hevc"]}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let host = enrich_discovered_host(
+            client,
+            DiscoveredHost {
+                hostName: "bench".into(),
+                url: format!("http://127.0.0.1:{port}/"),
+                dnsName: None,
+                os: None,
+                online: true,
+                codecs: vec![],
+                latency_ms: None,
+            },
+        )
+        .await;
+        assert!(host.latency_ms.is_some());
+        assert_eq!(host.codecs, ["h264", "hevc"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unreachable_host_enrichment_bounds_probe_and_info_together() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let host = enrich_discovered_host(
+            client,
+            DiscoveredHost {
+                hostName: "unreachable".into(),
+                url: "http://192.0.2.1:81/".into(),
+                dnsName: None,
+                os: None,
+                online: true,
+                codecs: vec![],
+                latency_ms: None,
+            },
+        )
+        .await;
+        assert!(host.latency_ms.is_none());
+        assert!(host.codecs.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(2_350),
+            "serializing the 500 ms probe before the 2 s info timeout would exceed the joined deadline"
+        );
+    }
 }
 
 #[cfg(test)]
