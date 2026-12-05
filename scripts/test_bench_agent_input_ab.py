@@ -60,11 +60,15 @@ class InputBenchmarkTests(unittest.TestCase):
     def test_coverage_preserves_timeouts_and_blocks_improvement_claims(self):
         data = self.data()
         counts = bench.coverage(data)
-        rows = [{"side": side, "block": 0, "metrics": bench.extract(data), "coverage": counts}
+        rows = [{"side": side, "block": 0, "metrics": bench.extract(data), "coverage": counts,
+                 "workload": {"verified": True, "requested": {"wheel": True}}}
                 for side in ("baseline", "candidate")]
         _, compared = bench.compare_runs(rows)
         self.assertEqual(counts[bench.METRICS[0]]["timed_out"], 1)
         self.assertFalse(compared[bench.METRICS[0]]["verified"])
+        self.assertEqual(counts["wheel_host_queue_ms"], {"attempted": 32, "succeeded": 31, "timed_out": 1})
+        self.assertFalse(compared["wheel_host_queue_ms"]["verified"])
+        self.assertFalse(compared["wheel_host_queue_ms"]["mean_ms"]["eligible_for_claim"])
         self.assertEqual(bench.paired_block_comparison(rows), {})
         data["summaries"][f"{bench.SCENARIO}.{bench.METRICS[0].removesuffix('_ms')}"]["succeeded"] = 1
         with self.assertRaisesRegex(ValueError, "inconsistent"):
