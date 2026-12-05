@@ -648,7 +648,7 @@ fn apply(
 
 #[cfg(feature = "media")]
 pub fn available() -> bool {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     if mock_path().is_some() {
         return true;
     }
@@ -677,7 +677,7 @@ pub fn available() -> bool {
 
 #[cfg(feature = "media")]
 fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     if let Some(path) = mock_path() {
         use std::io::Write;
         let mut out = std::fs::OpenOptions::new()
@@ -877,20 +877,25 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
     }
 }
 
-#[cfg(all(feature = "media", debug_assertions))]
+#[cfg(all(feature = "media", any(debug_assertions, test)))]
 fn mock_path() -> Option<std::ffi::OsString> {
+    // Unit-test binaries use this to benchmark gamepad input without a kernel
+    // driver. Interactive debug builds still require the explicit loopback
+    // development identity because production sessions must never use a file
+    // as a gamepad backend accidentally.
+    #[cfg(not(test))]
     crate::server::dev_user()?;
     std::env::var_os("NANOCTL_DEV_GAMEPAD_REPORTS")
 }
 
-#[cfg(all(feature = "media", debug_assertions))]
+#[cfg(all(feature = "media", any(debug_assertions, test)))]
 struct MockPad {
     slot: usize,
     out: std::fs::File,
     feedback: Vec<FeedbackMessage>,
 }
 
-#[cfg(all(feature = "media", debug_assertions))]
+#[cfg(all(feature = "media", any(debug_assertions, test)))]
 impl MockPad {
     #[cfg(test)]
     fn queue_feedback(&mut self, feedback: FeedbackMessage) {
@@ -898,7 +903,7 @@ impl MockPad {
     }
 }
 
-#[cfg(all(feature = "media", debug_assertions))]
+#[cfg(all(feature = "media", any(debug_assertions, test)))]
 impl GamepadBackend for MockPad {
     fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
         use std::io::Write;
@@ -933,7 +938,7 @@ impl GamepadBackend for MockPad {
     }
 }
 
-#[cfg(all(feature = "media", debug_assertions))]
+#[cfg(all(feature = "media", any(debug_assertions, test)))]
 impl Drop for MockPad {
     fn drop(&mut self) {
         use std::io::Write;
