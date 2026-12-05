@@ -821,6 +821,7 @@ async fn connect_once(
     let mut udp_bytes_since_stats = 0u64;
 
     let mut critical_input_sequence = 0u32;
+    let mut critical_input_retries = VecDeque::new();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -973,6 +974,14 @@ async fn connect_once(
                                     // must wait for reliable retransmission.
                                     let _ = socket.send(&pkt).await;
                                     let _ = socket.try_send(&pkt);
+                                    // The existing maintenance tick retries critical input
+                                    // once within 10 ms without a per-event task. Immediate
+                                    // copies cover isolated loss; this spaced copy covers
+                                    // short correlated loss bursts. Keep memory bounded if
+                                    // a viewer generates an unusual input burst.
+                                    if critical_input_retries.len() < 16 {
+                                        critical_input_retries.push_back(pkt);
+                                    }
                                 }
                             }
                         }
@@ -1018,6 +1027,9 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
+                while let Some(pkt) = critical_input_retries.pop_front() {
+                    let _ = socket.try_send(&pkt);
+                }
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
