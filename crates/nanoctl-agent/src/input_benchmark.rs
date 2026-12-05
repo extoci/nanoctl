@@ -104,6 +104,14 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 mod windows {
     use super::super::*;
     use super::*;
+    use ::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow,
+        TranslateMessage, WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
+    };
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     static WS_CLIENT_TIMING: [[std::sync::atomic::AtomicU64; 5]; 2] =
@@ -193,10 +201,140 @@ mod windows {
         point
     }
 
+    unsafe extern "system" fn benchmark_window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_DESTROY {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// A small no-activate window gives injected clicks a stable, lightweight
+    /// recipient instead of accidentally activating whatever happened to be
+    /// under the cursor on the benchmark machine. Clipping the cursor models a
+    /// pointer-locked game and keeps relative aim inside that recipient.
+    struct BenchmarkWindow {
+        hwnd: usize,
+        clip: RECT,
+        center: Point,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BenchmarkWindow {
+        fn start() -> anyhow::Result<Self> {
+            let (ready, created) =
+                std::sync::mpsc::channel::<Result<(usize, RECT, Point), String>>();
+            let thread = std::thread::Builder::new()
+                .name("nanoctl-input-bench-window".into())
+                .spawn(move || {
+                    let created_window = unsafe {
+                        (|| -> windows_core::Result<(HWND, RECT, Point)> {
+                            let instance = GetModuleHandleW(None)?;
+                            let class_name = ::windows::core::w!("nanoctl-input-benchmark-window");
+                            let class = WNDCLASSW {
+                                lpfnWndProc: Some(benchmark_window_proc),
+                                hInstance: instance.into(),
+                                lpszClassName: class_name,
+                                ..Default::default()
+                            };
+                            // The class can already exist when scenarios run twice in one process.
+                            let _ = RegisterClassW(&class);
+                            let (screen_width, screen_height) = primary_size();
+                            let width = 400.min(screen_width.max(1));
+                            let height = 300.min(screen_height.max(1));
+                            let left = ((screen_width - width) / 2).max(0);
+                            let top = ((screen_height - height) / 2).max(0);
+                            let hwnd = CreateWindowExW(
+                                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                class_name,
+                                ::windows::core::w!("nanoctl input benchmark"),
+                                WS_POPUP,
+                                left,
+                                top,
+                                width,
+                                height,
+                                None,
+                                None,
+                                Some(instance.into()),
+                                None,
+                            )?;
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            let clip = RECT {
+                                left,
+                                top,
+                                right: left + width,
+                                bottom: top + height,
+                            };
+                            let center = Point {
+                                x: left + width / 2,
+                                y: top + height / 2,
+                            };
+                            Ok((hwnd, clip, center))
+                        })()
+                    };
+                    match created_window {
+                        Ok((hwnd, clip, center)) => {
+                            if ready.send(Ok((hwnd.0 as usize, clip, center))).is_err() {
+                                unsafe {
+                                    let _ =
+                                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                };
+                            }
+                            let mut message = MSG::default();
+                            while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                                unsafe {
+                                    let _ = TranslateMessage(&message);
+                                    let _ = DispatchMessageW(&message);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                        }
+                    }
+                })?;
+            let (hwnd, clip, center) = created
+                .recv()
+                .map_err(|error| anyhow::anyhow!("benchmark window thread stopped: {error}"))?
+                .map_err(|error| {
+                    anyhow::anyhow!("cannot create benchmark input window: {error}")
+                })?;
+            Ok(Self {
+                hwnd,
+                clip,
+                center,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    impl Drop for BenchmarkWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut core::ffi::c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     /// Revocation takes the input-controller lock, so no in-flight or queued
     /// injection can move the pointer after the original position is restored.
     struct ScenarioGuard {
         cursor: Point,
+        window: Option<BenchmarkWindow>,
+        clip_cursor: bool,
         session: Option<UdpHostSession>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     }
@@ -210,6 +348,8 @@ mod windows {
             );
             Ok(Self {
                 cursor,
+                window: None,
+                clip_cursor: false,
                 session: None,
                 tasks: Vec::new(),
             })
@@ -241,6 +381,10 @@ mod windows {
             }
             // UdpHostSession::drop revokes input and aborts its workers.
             drop(self.session.take());
+            if self.clip_cursor {
+                let _ = unsafe { ClipCursor(None) };
+            }
+            drop(self.window.take());
             if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
                 eprintln!("cannot restore cursor position");
             }
@@ -525,6 +669,16 @@ mod windows {
         summaries: &mut std::collections::BTreeMap<String, Summary>,
     ) -> anyhow::Result<()> {
         let mut guard = ScenarioGuard::new()?;
+        let window = BenchmarkWindow::start()?;
+        unsafe {
+            ClipCursor(Some(&window.clip))?;
+            anyhow::ensure!(
+                SetCursorPos(window.center.x, window.center.y) != 0,
+                "cannot center cursor in benchmark window"
+            );
+        }
+        guard.clip_cursor = true;
+        guard.window = Some(window);
         let session = UdpHostSession::start(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             &["h264".into()],
@@ -601,7 +755,15 @@ mod windows {
         // still run against the active 120 Hz stream.
         motion_pause.store(true, AtomicOrdering::Release);
         tokio::time::sleep(Duration::from_millis(20)).await;
+        // Absolute probes target the whole primary display. Re-clip and recenter
+        // before the pointer-lock motion stream and click measurements resume.
+        unsafe { ClipCursor(None)? };
         let pointer = measure_pointer_udp(&observer, &client, host, token, 96).await;
+        let window = guard.window.as_ref().unwrap();
+        unsafe {
+            ClipCursor(Some(&window.clip))?;
+            SetCursorPos(window.center.x, window.center.y);
+        }
         motion_pause.store(false, AtomicOrdering::Release);
         let keys = [
             (VK_W, "KeyW", "w"),
