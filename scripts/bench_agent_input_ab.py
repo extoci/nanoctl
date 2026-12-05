@@ -3,8 +3,8 @@
 
 Builds baseline and candidate agent test binaries in detached worktrees, copies
 both binaries once, then alternates benchmark executions without further source
-or target-dir mutation. Block orientation alternates so process-start and machine-drift
-bias is not assigned to the same side every time. Reports the loaded gaming scenario plus regression
+or target-dir mutation. Block order is randomized with balanced side counts so process-start and
+machine-drift bias is not assigned to the same side every time. Reports the loaded gaming scenario plus regression
 metrics for keys and pointer motion.
 
 Example:
@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -203,8 +204,9 @@ def main():
     parser.add_argument("--repo", default=Path(__file__).resolve().parents[1])
     parser.add_argument("--base-ref", required=True)
     parser.add_argument("--candidate-ref", required=True)
-    parser.add_argument("--blocks", type=int, default=4, help="paired base/candidate blocks; orientation alternates")
+    parser.add_argument("--blocks", type=int, default=4, help="paired base/candidate blocks with randomized order")
     parser.add_argument("--report", default=None)
+    parser.add_argument("--seed", type=int, default=None, help="random block-order seed")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -228,21 +230,22 @@ def main():
     print(f"baseline binary: {build_binary(base_tree, shared_target, base_exe)}")
     print(f"candidate binary: {build_binary(candidate_tree, shared_target, candidate_exe)}")
 
+    seed = args.seed if args.seed is not None else time.time_ns()
+    rng = random.Random(seed)
+    print(f"random block-order seed: {seed}")
+    print("warming up both binaries once; warmup results are discarded")
+    run_benchmark(base_exe, results_dir / "warmup-baseline.json")
+    run_benchmark(candidate_exe, results_dir / "warmup-candidate.json")
+
     sequence = []
     for block in range(args.blocks):
         rows = [
             ("baseline", base_exe, block, 0),
+            ("baseline", base_exe, block, 1),
             ("candidate", candidate_exe, block, 0),
             ("candidate", candidate_exe, block, 1),
-            ("baseline", base_exe, block, 1),
         ]
-        if block % 2:
-            rows = [
-                ("candidate", candidate_exe, block, 0),
-                ("baseline", base_exe, block, 0),
-                ("baseline", base_exe, block, 1),
-                ("candidate", candidate_exe, block, 1),
-            ]
+        rng.shuffle(rows)
         sequence.extend(rows)
 
     runs = []
@@ -273,7 +276,8 @@ def main():
         "base_ref": args.base_ref,
         "candidate_ref": args.candidate_ref,
         "scenario": SCENARIO,
-        "sequence": "alternating baseline/candidate paired blocks",
+        "sequence": "seeded randomized balanced baseline/candidate blocks",
+        "seed": seed,
         "pooled": pooled,
         "candidate_minus_baseline": comparison,
         "paired_block_mean_delta_percent": paired_blocks,
