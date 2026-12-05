@@ -1,0 +1,108 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+
+import bench_agent_input_ab as bench
+
+
+class InputBenchmarkTests(unittest.TestCase):
+    def data(self):
+        return {
+            "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
+            "summaries": {
+                f"{bench.SCENARIO}.{metric.removesuffix('_ms')}": {
+                    "attempted": 3, "succeeded": 2, "timed_out": 1,
+                } for metric in bench.METRICS
+            },
+        }
+
+    def test_existing_results_are_refused_before_execution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.json"
+            path.write_text("{}")
+            with patch.object(bench, "run") as run:
+                with self.assertRaisesRegex(RuntimeError, "existing result"):
+                    bench.run_benchmark(Path(temp) / "test.exe", path)
+                run.assert_not_called()
+
+    def test_zero_tests_and_missing_fresh_results_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.json"
+            for output, reason in [("test result: ok. 0 passed;", "did not run"),
+                                   ("test input::windows_gaming_input_latency_benchmark ... ok\ntest result: ok. 1 passed;", "no fresh result")]:
+                with patch.object(bench, "run", return_value=output):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        bench.run_benchmark(Path(temp) / "test.exe", path)
+                self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_nocapture_output_can_contain_the_report_before_ok(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.json"
+            def invoke(*args, **kwargs):
+                path.write_text(json.dumps(self.data()))
+                return ("test input::windows_gaming_input_latency_benchmark ... input-latency-benchmark {}\nok\n"
+                        "test result: ok. 1 passed;")
+            with patch.object(bench, "run", side_effect=invoke):
+                data = bench.run_benchmark(Path(temp) / "test.exe", path)
+            self.assertIn("elapsed_seconds", data)
+            self.assertEqual(list(Path(temp).iterdir()), [path])
+
+    def test_coverage_preserves_timeouts_and_blocks_improvement_claims(self):
+        data = self.data()
+        counts = bench.coverage(data)
+        rows = [{"side": side, "block": 0, "metrics": bench.extract(data), "coverage": counts}
+                for side in ("baseline", "candidate")]
+        _, compared = bench.compare_runs(rows)
+        self.assertEqual(counts[bench.METRICS[0]]["timed_out"], 1)
+        self.assertFalse(compared[bench.METRICS[0]]["verified"])
+        self.assertEqual(bench.paired_block_comparison(rows), {})
+        data["summaries"][f"{bench.SCENARIO}.{bench.METRICS[0].removesuffix('_ms')}"]["succeeded"] = 1
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            bench.coverage(data)
+
+    def test_provenance_requires_commit_sha_and_hashes_file_bytes(self):
+        with patch.object(bench, "run", return_value="a" * 40 + "\n") as run:
+            self.assertEqual(bench.resolve_ref(Path("."), "HEAD"), "a" * 40)
+            self.assertIn("HEAD^{commit}", run.call_args.args[0])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "binary.exe"
+            path.write_bytes(b"abc")
+            self.assertEqual(bench.executable_hash(path), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    def test_timeout_stops_process_group_and_reaps_child(self):
+        with patch.object(bench.subprocess, "Popen") as popen, patch.object(bench.os, "killpg") as kill:
+            child = popen.return_value
+            child.communicate.side_effect = [subprocess.TimeoutExpired("git", 1), ("", None)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                bench.run(["git"], timeout=1)
+            self.assertEqual(child.communicate.call_count, 2)
+            kill.assert_called_once_with(child.pid, bench.signal.SIGTERM)
+
+    def test_build_failure_removes_both_owned_worktrees(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            repo.mkdir()
+            def fail(*args):
+                args[3].mkdir()
+                args[4].mkdir()
+                raise RuntimeError("build failed")
+
+            def remove(command, **kwargs):
+                Path(command[-1]).rmdir()
+                return ""
+
+            with patch.object(bench, "os", SimpleNamespace(name="nt")), patch.object(bench, "resolve_ref", return_value="a" * 40), patch.object(bench.tempfile, "mkdtemp", return_value=str(root / "owned")), patch.object(bench, "execute", side_effect=fail), patch.object(bench, "run", side_effect=remove) as run:
+                with patch("sys.argv", ["bench", "--repo", str(repo), "--base-ref", "a", "--candidate-ref", "b"]):
+                    with self.assertRaisesRegex(RuntimeError, "build failed"):
+                        bench.main()
+                self.assertEqual(run.call_count, 2)
+                self.assertFalse((root / "owned").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
