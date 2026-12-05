@@ -1034,7 +1034,8 @@ final class Session {
                 enabled: connection?.supportsInputRecovery == true,
                 critical: SequencedInputWire.isCritical(
                     data,
-                    allowText: connection?.host?.capabilities.sequencedTextInput == true
+                    allowText: connection?.host?.capabilities.sequencedTextInput == true,
+                    allowWheel: connection?.host?.capabilities.sequencedWheelInput == true
                 )
             )
             if let sequenced = packet.speculative {
