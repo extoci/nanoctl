@@ -723,6 +723,7 @@ async fn connect_once(
             let mut last_snapshot: Option<Vec<u8>> = None;
             let mut last_full_sent = Instant::now() - Duration::from_secs(3);
             let mut last_heartbeat = Instant::now() - Duration::from_secs(1);
+            let mut repeat_sparse = false;
             let mut tick = tokio::time::interval(Duration::from_millis(16));
             loop {
                 tokio::select! {
@@ -735,14 +736,36 @@ async fn connect_once(
                             let changed = last_snapshot
                                 .as_ref()
                                 .is_none_or(|prev| prev[2..] != report[2..]);
-                            if changed || now.duration_since(last_full_sent) >= Duration::from_secs(2) {
+                            let full_due = now.duration_since(last_full_sent) >= Duration::from_secs(2);
+                            if changed || full_due || repeat_sparse {
                                 sequence = next_seq;
                                 last_snapshot = Some(report.clone());
-                                last_full_sent = now;
                                 last_heartbeat = now;
-                                let message = encode_websocket_control(report, binary_ws_input_gp);
-                                if write_gp.lock().await.send(message).await.is_err() {
-                                    break;
+                                let sparse = (!full_due)
+                                    .then(|| crate::gamepad::sparse_snapshot_from_full(&report))
+                                    .flatten();
+                                if let Some(sparse) = sparse {
+                                    let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
+                                    if socket_gp.send(&pkt).await.is_ok() {
+                                        // One exact repeat on the next tick anchors final button/axis
+                                        // state against ordinary UDP loss without reintroducing TCP
+                                        // head-of-line latency for steady-state gamepad reports.
+                                        repeat_sparse = changed;
+                                    } else {
+                                        let message = encode_websocket_control(report.clone(), binary_ws_input_gp);
+                                        if write_gp.lock().await.send(message).await.is_err() {
+                                            break;
+                                        }
+                                        last_full_sent = now;
+                                        repeat_sparse = false;
+                                    }
+                                } else {
+                                    let message = encode_websocket_control(report, binary_ws_input_gp);
+                                    if write_gp.lock().await.send(message).await.is_err() {
+                                        break;
+                                    }
+                                    last_full_sent = now;
+                                    repeat_sparse = false;
                                 }
                             } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
                                 last_heartbeat = now;
@@ -753,6 +776,7 @@ async fn connect_once(
                             sequence = next_seq;
                             last_snapshot = None;
                             last_full_sent = now;
+                            repeat_sparse = false;
                             let detach = [2u8, sequence, 0];
                             let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
                             if write_gp.lock().await.send(message).await.is_err() {

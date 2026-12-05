@@ -72,6 +72,83 @@ fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]
     }
 }
 
+/// Converts the fixed-width full gamepad snapshot into the compact sparse
+/// wire form. Sparse records are absolute replacement state for their slots;
+/// zero-valued fields are omitted, while omitted slots remain unchanged.
+pub(crate) fn sparse_snapshot_from_full(full: &[u8]) -> Option<Vec<u8>> {
+    if full.len() < 3 || full[0] != 2 {
+        return None;
+    }
+    let sequence = full[1];
+    let mask = full[2];
+    if mask & !0x0f != 0 {
+        return None;
+    }
+    let count = mask.count_ones() as usize;
+    if full.len() != 3 + count * 13 {
+        return None;
+    }
+    let mut out = vec![12, sequence, mask];
+    for slot in 0..count {
+        let record = &full[3 + slot * 13..3 + (slot + 1) * 13];
+        let buttons = u16::from_le_bytes([record[0], record[1]]);
+        let left = record[2];
+        let right = record[3];
+        let axes = [
+            i16::from_le_bytes([record[4], record[5]]),
+            i16::from_le_bytes([record[6], record[7]]),
+            i16::from_le_bytes([record[8], record[9]]),
+            i16::from_le_bytes([record[10], record[11]]),
+        ];
+        let ds4_flags = record[12];
+        let mut fields = 0u8;
+        if buttons != 0 {
+            fields |= 1;
+        }
+        if left != 0 {
+            fields |= 2;
+        }
+        if right != 0 {
+            fields |= 4;
+        }
+        for (bit, axis) in axes.iter().enumerate() {
+            if *axis != 0 {
+                fields |= 8 << bit;
+            }
+        }
+        if ds4_flags != 0 {
+            fields |= 128;
+        }
+        out.push(fields);
+        if buttons != 0 {
+            let mut compact = buttons;
+            loop {
+                let byte = (compact & 0x7f) as u8;
+                compact >>= 7;
+                out.push(if compact == 0 { byte } else { byte | 0x80 });
+                if compact == 0 {
+                    break;
+                }
+            }
+        }
+        if left != 0 {
+            out.push(left);
+        }
+        if right != 0 {
+            out.push(right);
+        }
+        for axis in axes {
+            if axis != 0 {
+                out.extend_from_slice(&axis.to_le_bytes());
+            }
+        }
+        if ds4_flags != 0 {
+            out.push(ds4_flags);
+        }
+    }
+    Some(out)
+}
+
 fn append_record(out: &mut Vec<u8>, pad: &ControllerState) {
     let b = &pad.buttons;
     let mut buttons = 0u16;
@@ -116,6 +193,30 @@ mod tests {
     use super::*;
     use crate::controller_hub::preview_dualsense_state;
     use crate::dualsense::{DualSenseColorway, DualSenseOutput};
+
+    #[test]
+    fn sparse_snapshot_matches_ios_golden_vectors() {
+        let full = [
+            2, 9, 4, 0x01, 0x10, 7, 8, 0x00, 0x80, 0xff, 0x7f, 0xff, 0xff, 0x01, 0x00, 0x0b,
+        ];
+        assert_eq!(
+            sparse_snapshot_from_full(&full),
+            Some(vec![
+                12, 9, 4, 0xff, 0x81, 0x20, 7, 8, 0x00, 0x80, 0xff, 0x7f, 0xff, 0xff, 0x01, 0x00,
+                0x0b,
+            ])
+        );
+
+        let compact = [2, 10, 2, 0, 0, 0, 7, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            sparse_snapshot_from_full(&compact),
+            Some(vec![12, 10, 2, 12, 7, 0xfe, 0xff])
+        );
+        assert_eq!(sparse_snapshot_from_full(&[2, 0, 0]), Some(vec![12, 0, 0]));
+        assert_eq!(sparse_snapshot_from_full(&[12, 0, 0]), None);
+        assert_eq!(sparse_snapshot_from_full(&[2, 0, 0x10]), None);
+        assert_eq!(sparse_snapshot_from_full(&[2, 0, 1]), None);
+    }
 
     #[test]
     fn disconnect_keeps_feedback_slots_on_the_reported_controller() {
