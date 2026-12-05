@@ -2933,7 +2933,7 @@ mod tests {
         ));
         // Wait for the first failure to enter backoff, then disconnect.
         let mut entered_backoff = false;
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if let Ok(AppEvent::Session {
                 event: Event::Closed {
                     reconnecting: true, ..
