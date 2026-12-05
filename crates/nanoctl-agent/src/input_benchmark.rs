@@ -326,6 +326,7 @@ mod windows {
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
+        gamepad_reports: usize,
     }
 
     #[derive(Serialize)]
@@ -347,6 +348,23 @@ mod windows {
         let x = dx.to_le_bytes();
         let y = dy.to_le_bytes();
         vec![14, x[0], x[1], y[0], y[1]]
+    }
+
+    fn encode_gamepad_full(sequence: u8, lx: i16, ly: i16) -> Vec<u8> {
+        let mut out = vec![2, sequence, 1, 0, 0, 0, 0];
+        for axis in [lx, ly, 0, 0] {
+            out.extend_from_slice(&axis.to_le_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn encode_gamepad_sparse_axes(sequence: u8, lx: i16, ly: i16) -> Vec<u8> {
+        assert!(lx != 0 && ly != 0, "sparse gamepad axes omit zero fields");
+        let mut out = vec![12, sequence, 1, 8 | 16];
+        out.extend_from_slice(&lx.to_le_bytes());
+        out.extend_from_slice(&ly.to_le_bytes());
+        out
     }
 
     fn encode_key_ex(code: &str, key: &str, down: bool) -> Vec<u8> {
@@ -1080,6 +1098,43 @@ mod windows {
             }
         });
 
+        let gamepad_reports = std::env::var_os("NANOCTL_INPUT_BENCH_GAMEPAD").map(|_| {
+            std::env::var_os("NANOCTL_DEV_GAMEPAD_REPORTS")
+                .map(std::path::PathBuf::from)
+                .expect("NANOCTL_INPUT_BENCH_GAMEPAD requires NANOCTL_DEV_GAMEPAD_REPORTS")
+        });
+        if let Some(path) = &gamepad_reports {
+            let _ = std::fs::remove_file(path);
+        }
+        if gamepad_reports.is_some() {
+            let gamepad_client = client.clone();
+            let gamepad_stop = stop.clone();
+            let gamepad_host = host;
+            let gamepad_token = token;
+            let gamepad = tokio::spawn(async move {
+                let mut sequence = 0_u8;
+                let mut phase = 0.0_f64;
+                let mut first = true;
+                while !gamepad_stop.load(AtomicOrdering::Acquire) {
+                    phase += 0.06;
+                    // Stay away from zero because sparse reports omit unchanged
+                    // zero-valued fields by wire-format design.
+                    let lx = (14_000.0 + phase.sin() * 10_000.0).round() as i16;
+                    let ly = (14_000.0 + phase.cos() * 10_000.0).round() as i16;
+                    let payload = if first {
+                        encode_gamepad_full(sequence, lx, ly)
+                    } else {
+                        encode_gamepad_sparse_axes(sequence, lx, ly)
+                    };
+                    first = false;
+                    sequence = sequence.wrapping_add(1);
+                    let packet = encode_packet(PacketKind::Input, 0, gamepad_token, &payload);
+                    let _ = gamepad_client.send_to(&packet, gamepad_host).await;
+                    tokio::time::sleep(Duration::from_micros(8_333)).await;
+                }
+            });
+            guard.tasks.push(gamepad);
+        }
         guard.tasks.push(motion);
         guard.tasks.push(drain);
         if let Some(video) = video {
@@ -1137,6 +1192,16 @@ mod windows {
 
         stop.store(true, AtomicOrdering::Release);
         guard.stop().await?;
+        let gamepad_report_count = gamepad_reports
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(0, |contents| contents.lines().count());
+        if gamepad_reports.is_some() {
+            anyhow::ensure!(
+                gamepad_report_count >= 100,
+                "mock gamepad backend did not receive the continuous report stream"
+            );
+        }
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -1182,6 +1247,7 @@ mod windows {
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
+                gamepad_reports: gamepad_report_count,
             },
         );
         Ok(())
