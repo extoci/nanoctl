@@ -369,9 +369,7 @@ mod win_send {
     /// Scan-set-1 extended-key marker used internally before SendInput.
     pub const EXTENDED_SCAN: u16 = 0xe000;
 
-    /// Raw scan-code key input. `scan` uses `EXTENDED_SCAN` as a marker for
-    /// E0-prefixed keys; SendInput receives only the low byte plus the flag.
-    pub fn key(scan: u16, press: bool) -> Result<()> {
+    fn key_event(scan: u16, press: bool) -> KeyboardInput {
         let extended = scan & EXTENDED_SCAN != 0;
         let scan = scan & 0xff;
         let mut flags = KEYEVENTF_SCANCODE;
@@ -381,7 +379,7 @@ mod win_send {
         if !press {
             flags |= KEYEVENTF_KEYUP;
         }
-        send(&KeyboardInput {
+        KeyboardInput {
             kind: INPUT_KEYBOARD,
             padding: 0,
             keyboard: KeybdInput {
@@ -392,12 +390,67 @@ mod win_send {
                 extra_info: 0,
             },
             tail: 0,
-        })
+        }
+    }
+
+    /// Raw scan-code key input. `scan` uses `EXTENDED_SCAN` as a marker for
+    /// E0-prefixed keys; SendInput receives only the low byte plus the flag.
+    pub fn key(scan: u16, press: bool) -> Result<()> {
+        send(&key_event(scan, press))
+    }
+
+    fn key_repeat_events(scans: &[u16]) -> Vec<KeyboardInput> {
+        scans.iter().map(|scan| key_event(*scan, true)).collect()
+    }
+
+    /// Batch simultaneous scan-code repeats into one SendInput call. Multi-key
+    /// gaming holds otherwise pay one input-injection round trip per key while
+    /// the shared input controller is locked.
+    pub fn key_repeat_batch(scans: &[u16]) -> Result<()> {
+        if scans.is_empty() {
+            return Ok(());
+        }
+        let inputs = key_repeat_events(scans);
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr() as *const std::ffi::c_void,
+                std::mem::size_of::<KeyboardInput>() as i32,
+            )
+        };
+        if sent as usize != inputs.len() {
+            return Err(
+                enigo::InputError::Simulate("SendInput rejected the key repeat batch").into(),
+            );
+        }
+        Ok(())
     }
 
     fn virtual_normalized(offset: i32, extent: i32) -> i32 {
         let extent = i64::from(extent) - 1;
         ((i64::from(offset) * 65535 + extent / 2) / extent).clamp(0, 65535) as i32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn repeat_batch_events_preserve_scan_code_encoding() {
+            let inputs = key_repeat_events(&[0x11, EXTENDED_SCAN | 0x4b]);
+            assert_eq!(inputs.len(), 2);
+            assert_eq!(inputs[0].keyboard.scan, 0x11);
+            assert_eq!(inputs[0].keyboard.flags, KEYEVENTF_SCANCODE);
+            assert_eq!(inputs[1].keyboard.scan, 0x4b);
+            assert_eq!(
+                inputs[1].keyboard.flags,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+            );
+            for input in inputs {
+                assert_eq!(input.keyboard.flags & KEYEVENTF_KEYUP, 0);
+                assert_eq!(input.kind, INPUT_KEYBOARD);
+            }
+        }
     }
 }
 
@@ -1107,9 +1160,26 @@ impl InputController {
     /// watchdog calls this frequently; it is a no-op unless a repeatable key
     /// is still held.
     pub(crate) fn pump_key_repeats(&mut self, now: Instant) {
+        #[cfg(target_os = "windows")]
+        let mut repeat_scans = Vec::new();
         for (key, due) in &mut self.repeat_keys {
             if key_repeat_due(due, now) {
+                #[cfg(target_os = "windows")]
+                if let InjectedKey::ScanCode(scan) = key {
+                    repeat_scans.push(*scan);
+                    continue;
+                }
                 let _ = inject_key(&mut self.enigo, *key, Direction::Press);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        match repeat_scans.as_slice() {
+            [] => {}
+            [scan] => {
+                let _ = win_send::key(*scan, true);
+            }
+            scans => {
+                let _ = win_send::key_repeat_batch(scans);
             }
         }
     }
