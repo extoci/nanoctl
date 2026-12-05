@@ -887,6 +887,26 @@ pub async fn run_udp(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = output;
+    // ScreenCaptureKit stream creation interferes with concurrent video capture
+    // startup on macOS. Video is the connection-latency critical path and startup
+    // audio is rarely audible content, so wait for the video pipeline to produce
+    // its first frame before creating the audio capture stream. The timeout keeps
+    // audio working when video encode fails entirely.
+    #[cfg(target_os = "macos")]
+    {
+        let mut video_started = sink.video_started();
+        let started = async {
+            while !*video_started.borrow_and_update() {
+                if video_started.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::timeout(Duration::from_millis(2500), started) => {},
+        }
+    }
     #[cfg(target_os = "macos")]
     let captured = tokio::select! {
         _ = shutdown.changed() => return,
