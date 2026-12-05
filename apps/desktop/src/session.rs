@@ -739,11 +739,11 @@ async fn connect_once(
                             let full_due = now.duration_since(last_full_sent) >= Duration::from_secs(2);
                             if changed || full_due || repeat_sparse {
                                 sequence = next_seq;
+                                let sparse = crate::gamepad::sparse_snapshot_for_update(
+                                    last_snapshot.as_deref(), &report, full_due,
+                                );
                                 last_snapshot = Some(report.clone());
                                 last_heartbeat = now;
-                                let sparse = (!full_due)
-                                    .then(|| crate::gamepad::sparse_snapshot_from_full(&report))
-                                    .flatten();
                                 if let Some(sparse) = sparse {
                                     let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
                                     if socket_gp.send(&pkt).await.is_ok() {

@@ -306,38 +306,66 @@ pub struct Gamepads {
     feedback_renewals: [[Option<(FeedbackMessage, Instant)>; 2]; MAX_PADS],
     last_snapshot: Option<Instant>,
     sequence: Option<u8>,
+    full_sequence: Option<u8>,
+    slot_sequences: [Option<u8>; MAX_PADS],
     waiting_for_full: bool,
 }
 
 #[cfg(feature = "media")]
 impl Gamepads {
     pub fn update(&mut self, snapshot: Snapshot) -> Result<()> {
+        self.update_with_availability(snapshot, available)
+    }
+
+    fn update_with_availability(
+        &mut self,
+        snapshot: Snapshot,
+        backend_available: impl FnOnce() -> bool,
+    ) -> Result<()> {
         let sparse = snapshot.1;
         let sequence = snapshot.2;
-        if let Some(last) = self.sequence {
-            let newer = sequence != last && sequence.wrapping_sub(last) < 0x80;
-            if !newer {
-                return Ok(());
-            }
+        let newer = |sequence: u8, last: u8| sequence != last && sequence.wrapping_sub(last) < 0x80;
+        let last = if sparse {
+            self.sequence
+        } else {
+            self.full_sequence
+        };
+        if last.is_some_and(|last| !newer(sequence, last)) {
+            return Ok(());
         }
         let missing_base = self.sequence.is_none() || self.waiting_for_full;
         if sparse && missing_base {
-            // Sparse records arrive on a different lane from their reliable
-            // full baseline. Do not consume their sequence while dropping them:
-            // when the delayed baseline arrives it is still the newest usable
-            // reset point even if its sequence number is lower.
+            // Do not consume a sparse sequence before the first full baseline.
             self.waiting_for_full = true;
             return Ok(());
         }
-        self.sequence = Some(sequence);
+        if self.sequence.is_none_or(|last| newer(sequence, last)) {
+            self.sequence = Some(sequence);
+        }
         if !sparse {
+            self.full_sequence = Some(sequence);
             self.waiting_for_full = false;
         }
+        // Reliable full snapshots can arrive after newer sparse UDP reports.
+        // Track the baseline independently, then apply only slots whose state
+        // is newer. A delayed detach still removes omitted controllers without
+        // rolling back newer button/axis reports on controllers that remain.
+        let apply_slots = std::array::from_fn::<_, MAX_PADS, _>(|slot| {
+            let applies = (!sparse || snapshot.0[slot].is_some())
+                && self.slot_sequences[slot].is_none_or(|last| newer(sequence, last));
+            if applies {
+                self.slot_sequences[slot] = Some(sequence);
+            }
+            applies
+        });
         self.last_snapshot = Some(Instant::now());
         let kinds = std::array::from_fn::<_, MAX_PADS, _>(|slot| {
             snapshot.0[slot].map(|report| self.extended[slot].effective_kind(report.kind()))
         });
         for (slot, report) in snapshot.0.iter().enumerate() {
+            if !apply_slots[slot] {
+                continue;
+            }
             if !sparse && report.is_none() {
                 if self.pads[slot].is_some() || self.extended[slot].arrival.is_some() {
                     self.pads[slot] = None;
@@ -351,11 +379,14 @@ impl Gamepads {
                 self.stop_feedback(slot);
             }
         }
-        if !available() {
+        if !backend_available() {
             return Ok(());
         }
         let mut error = None;
         for (slot, (current, report)) in self.pads.iter_mut().zip(snapshot.0).enumerate() {
+            if !apply_slots[slot] {
+                continue;
+            }
             let (Some(report), Some(kind)) = (report, kinds[slot]) else {
                 continue;
             };
@@ -1373,6 +1404,115 @@ mod tests {
             gamepads.update_extended(sample(4, 2.0)).unwrap();
             gamepads.update_extended(sample(u32::MAX, 3.0)).unwrap();
             assert_eq!(gamepads.extended[0].gyro, Some((4, 2.0, 0.0, 0.0)));
+        }
+
+        fn scripted_pad(report: PadReport) -> Pad {
+            Pad {
+                kind: report.kind(),
+                target: Box::new(ScriptedPad {
+                    outcomes: VecDeque::new(),
+                    updates: Arc::new(Mutex::new(Vec::new())),
+                }),
+                last: Some(report),
+            }
+        }
+
+        #[test]
+        fn delayed_partial_detach_releases_held_pad_without_rolling_back_newer_sparse_state() {
+            let held = PadReport {
+                state: Report(0x1000, 0, 0, 0, 0, 0, 0),
+                ds4: None,
+            };
+            let released = PadReport::neutral(PadKind::Xbox360);
+            let mut gamepads = Gamepads::default();
+            gamepads.pads[0] = Some(scripted_pad(held));
+            gamepads.pads[1] = Some(scripted_pad(held));
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(held), Some(held), None, None], false, 1),
+                    || true,
+                )
+                .unwrap();
+            // Sequence 2 detaches slot 0 over WS. Sequence 3 reaches the host
+            // over UDP first, releasing slot 1 while leaving omitted slots alone.
+            gamepads
+                .update_with_availability(
+                    Snapshot([None, Some(released), None, None], true, 3),
+                    || true,
+                )
+                .unwrap();
+            assert_eq!(gamepads.pads[0].as_ref().unwrap().last, Some(held));
+            gamepads
+                .update_with_availability(
+                    Snapshot([None, Some(held), None, None], false, 2),
+                    || true,
+                )
+                .unwrap();
+            assert!(gamepads.pads[0].is_none());
+            assert_eq!(gamepads.pads[1].as_ref().unwrap().last, Some(released));
+            assert_eq!(gamepads.sequence, Some(3));
+            assert_eq!(gamepads.full_sequence, Some(2));
+            // Old reliable baselines cannot recreate the detached pad. Stale
+            // sparse reports cannot restore the surviving pad's held button.
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(held), Some(held), None, None], false, 1),
+                    || panic!("stale full accepted"),
+                )
+                .unwrap();
+            gamepads
+                .update_with_availability(Snapshot([None, Some(held), None, None], true, 2), || {
+                    panic!("stale sparse accepted")
+                })
+                .unwrap();
+            assert!(gamepads.pads[0].is_none());
+            assert_eq!(gamepads.pads[1].as_ref().unwrap().last, Some(released));
+        }
+
+        #[test]
+        fn delayed_full_attach_preserves_newer_sparse_buttons_and_sequence_wrap() {
+            let held = PadReport {
+                state: Report(0x1000, 0, 0, 0, 0, 0, 0),
+                ds4: None,
+            };
+            let released = PadReport::neutral(PadKind::Xbox360);
+            let mut gamepads = Gamepads::default();
+            gamepads.pads[1] = Some(scripted_pad(released));
+            gamepads
+                .update_with_availability(
+                    Snapshot([None, Some(released), None, None], false, 254),
+                    || true,
+                )
+                .unwrap();
+            // Simulate an attached backend to keep this test independent of
+            // virtual-controller drivers and physical input.
+            gamepads.pads[0] = Some(scripted_pad(held));
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(released), Some(released), None, None], true, 0),
+                    || true,
+                )
+                .unwrap();
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(held), Some(released), None, None], false, 255),
+                    || true,
+                )
+                .unwrap();
+            assert_eq!(gamepads.pads[0].as_ref().unwrap().last, Some(released));
+            assert_eq!(gamepads.sequence, Some(0));
+            assert_eq!(gamepads.full_sequence, Some(255));
+            // A later full detach and an older duplicate exercise both lanes.
+            gamepads
+                .update_with_availability(Snapshot([None; MAX_PADS], false, 1), || true)
+                .unwrap();
+            gamepads
+                .update_with_availability(
+                    Snapshot([Some(held), Some(held), None, None], false, 255),
+                    || panic!("stale full accepted"),
+                )
+                .unwrap();
+            assert!(gamepads.pads.iter().all(Option::is_none));
         }
 
         #[test]

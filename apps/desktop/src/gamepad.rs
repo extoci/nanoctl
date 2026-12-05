@@ -72,6 +72,19 @@ fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]
     }
 }
 
+// A sparse report cannot remove an omitted slot. Send membership changes on
+// the reliable lane, including attachment and partial controller detach.
+pub(crate) fn sparse_snapshot_for_update(
+    previous: Option<&[u8]>,
+    full: &[u8],
+    full_due: bool,
+) -> Option<Vec<u8>> {
+    if full_due || previous.and_then(|snapshot| snapshot.get(2)) != full.get(2) {
+        return None;
+    }
+    sparse_snapshot_from_full(full)
+}
+
 /// Converts the fixed-width full gamepad snapshot into the compact sparse
 /// wire form. Sparse records are absolute replacement state for their slots;
 /// zero-valued fields are omitted, while omitted slots remain unchanged.
@@ -216,6 +229,37 @@ mod tests {
         assert_eq!(sparse_snapshot_from_full(&[12, 0, 0]), None);
         assert_eq!(sparse_snapshot_from_full(&[2, 0, 0x10]), None);
         assert_eq!(sparse_snapshot_from_full(&[2, 0, 1]), None);
+    }
+
+    #[test]
+    fn membership_changes_use_reliable_full_snapshots_between_periodic_refreshes() {
+        let full = |sequence, mask: u8| {
+            let mut report = vec![2, sequence, mask];
+            report.resize(3 + mask.count_ones() as usize * 13, 0);
+            report
+        };
+        let attached = full(1, 0b0011);
+        assert_eq!(sparse_snapshot_for_update(None, &attached, false), None);
+        let detached = full(2, 0b0010);
+        assert_eq!(
+            sparse_snapshot_for_update(Some(&attached), &detached, false),
+            None
+        );
+        let mut released = full(3, 0b0010);
+        released[3] = 1;
+        assert_eq!(
+            sparse_snapshot_for_update(Some(&detached), &released, false),
+            sparse_snapshot_from_full(&released)
+        );
+        let reattached = full(4, 0b0011);
+        assert_eq!(
+            sparse_snapshot_for_update(Some(&released), &reattached, false),
+            None
+        );
+        assert_eq!(
+            sparse_snapshot_for_update(Some(&released), &released, true),
+            None
+        );
     }
 
     #[test]
