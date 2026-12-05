@@ -12,7 +12,7 @@ use objc2::{
 };
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
-    CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB,
+    CGDisplayCopyDisplayMode, CGDisplayMode, CGPreflightScreenCaptureAccess, kCGColorSpaceSRGB,
     kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
@@ -322,15 +322,21 @@ fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfigurati
 
 /// Starts one finite shareable-content lookup so ScreenCaptureKit's service
 /// discovery is warm before a viewer connects. This does not create a capture
-/// stream or read screen pixels.
+/// stream or read screen pixels. Skip it until screen capture access is granted.
 pub(super) fn prewarm_shareable_content_lookup() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+    // Preflight only checks access. Permission requests belong to session startup.
+    if !CGPreflightScreenCaptureAccess() || STARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("capture-content-prewarm".to_owned())
         .spawn(|| {
+            // Access can change while this thread waits to run.
+            if !CGPreflightScreenCaptureAccess() {
+                return;
+            }
             let display_id = objc2_core_graphics::CGMainDisplayID();
             if let Err(error) = find_display_once(display_id) {
                 tracing::debug!(%error, "ScreenCaptureKit shareable-content prewarm failed");
