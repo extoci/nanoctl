@@ -836,7 +836,7 @@ impl InputController {
         match (&message, lane) {
             (
                 ControlMessage::Pointer {
-                    action: PointerAction::Move,
+                    action: PointerAction::Move | PointerAction::Wheel,
                     ..
                 },
                 InputLane::PointerMotion,
@@ -1776,6 +1776,16 @@ mod tests {
                 input.enigo.key(Key::Control, Direction::Release).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn wheel_at_current_is_accepted_on_pointer_motion_lane() {
+        let mut input = InputController::new().unwrap();
+        // Both compact deltas are empty/zero, so validating the lane does not
+        // inject visible wheel or pointer movement into the test machine.
+        input
+            .dispatch(&[4, 0, 0, 0, 0, 0, 0x40], InputLane::PointerMotion)
+            .unwrap();
     }
 
     #[test]
