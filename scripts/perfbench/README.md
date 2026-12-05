@@ -89,7 +89,7 @@ unverified; in particular, simulation cannot verify a hardware claim.
 External commands have hard timeouts and are killed as process trees. Git
 worktrees are removed after use. Cargo uses `.perfbench-cache/cargo-target` as a
 reusable build cache; benchmark output directories contain only evidence,
-reports, raw output, and transient worktree paths that are removed. The portable
+reports and raw output. Temporary Git worktrees live outside the repository so test discovery never scans their nested test files, and are removed after use. The portable
 suite creates no windows and injects no input. `windows-input` delegates input
 state/window cleanup to the existing Windows benchmark and remains explicit
 opt-in.

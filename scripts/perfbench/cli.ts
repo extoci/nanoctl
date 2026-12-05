@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compareRuns, comparisonSummary, evaluateClaims, type Claim } from "./compare";
 import { environmentMetadata, measureInstrumentationOverhead, runCommand } from "./process";
@@ -412,7 +413,7 @@ async function executeRevision(
   const started = performance.now();
   const safeName = `${options.label}-r${options.repetition}-${options.sha.slice(0, 12)}`;
   const artifactDir = join(options.out, "artifacts", safeName);
-  const worktree = join(options.out, "worktrees", safeName);
+  const worktree = join(tmpdir(), `nanoctl-perfbench-${process.pid}-${safeName}`);
   await mkdir(artifactDir, { recursive: true });
   const cleanup: string[] = [];
   const needsWorktree = options.suites.some((suite) => suite !== "synthetic");
