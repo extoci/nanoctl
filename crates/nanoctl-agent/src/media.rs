@@ -550,11 +550,11 @@ impl Drop for MmcssGuard {
 /// session is actively streaming, so an idle agent does not force 1,000 Hz
 /// system-wide timer interrupts.
 #[cfg(windows)]
-struct TimerResolutionGuard(bool);
+pub(crate) struct TimerResolutionGuard(bool);
 
 #[cfg(windows)]
 impl TimerResolutionGuard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         let acquired = unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0;
         if !acquired {
             tracing::warn!("Windows high-resolution timer request failed");
