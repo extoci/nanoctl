@@ -816,7 +816,13 @@ impl VideoFecPolicy {
         }
     }
 
-    fn parity_count(&self, parts: usize, is_keyframe: bool, now: Instant) -> usize {
+    fn parity_count(
+        &self,
+        parts: usize,
+        is_keyframe: bool,
+        startup_keyframe: bool,
+        now: Instant,
+    ) -> usize {
         if !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts) {
             return 0;
         }
@@ -825,7 +831,12 @@ impl VideoFecPolicy {
             return 0;
         }
         if is_keyframe {
-            return parts.saturating_mul(15).div_ceil(100).clamp(2, max_allowed);
+            let percent = if startup_keyframe { 33 } else { 15 };
+            let minimum = if startup_keyframe { 4 } else { 2 };
+            return parts
+                .saturating_mul(percent)
+                .div_ceil(100)
+                .clamp(minimum, max_allowed);
         }
         let loss_active = self
             .last_loss_at
@@ -1117,6 +1128,7 @@ pub struct UdpVideoSink {
     connected: AtomicBool,
     peer_caps: AtomicU8,
     initial_keyframe_burst_pending: AtomicBool,
+    initial_keyframe_fec_pending: AtomicBool,
     pacing: Mutex<UdpPacer>,
     repair: Mutex<VideoRepairCache>,
     repair_bytes: AtomicU64,
@@ -1140,6 +1152,7 @@ impl UdpVideoSink {
             connected: AtomicBool::new(false),
             peer_caps: AtomicU8::new(0),
             initial_keyframe_burst_pending: AtomicBool::new(true),
+            initial_keyframe_fec_pending: AtomicBool::new(false),
             pacing: Mutex::new(UdpPacer::new(Instant::now())),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
@@ -1195,6 +1208,8 @@ impl UdpVideoSink {
                 .swap(false, Ordering::AcqRel);
         let mut pacing = self.pacing.lock().unwrap();
         if initial_keyframe {
+            self.initial_keyframe_fec_pending
+                .store(true, Ordering::Release);
             pacing.start_initial_keyframe_frame(bytes, target_kbps, Instant::now());
         } else {
             pacing.start_frame(bytes, target_kbps, keyframe, Instant::now());
@@ -1202,6 +1217,8 @@ impl UdpVideoSink {
     }
 
     pub(crate) fn finish_video_frame(&self) {
+        self.initial_keyframe_fec_pending
+            .store(false, Ordering::Release);
         let mut pacing = self.pacing.lock().unwrap();
         pacing.finish_frame(Instant::now());
     }
@@ -1258,11 +1275,12 @@ impl UdpVideoSink {
             && let Some((seq, frag_key, part, parts, chunk)) =
                 parse_video_fragment_header(video_msg)
         {
-            let parity_count =
-                self.fec_policy
-                    .lock()
-                    .unwrap()
-                    .parity_count(usize::from(parts), frag_key, now);
+            let parity_count = self.fec_policy.lock().unwrap().parity_count(
+                usize::from(parts),
+                frag_key,
+                frag_key && self.initial_keyframe_fec_pending.load(Ordering::Acquire),
+                now,
+            );
             let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
                 seq,
                 frag_key,
@@ -3561,12 +3579,14 @@ mod tests {
         let mut policy = VideoFecPolicy::default();
         let t0 = Instant::now();
         // Clean LAN: keyframes get ~15% parity (min 2), deltas get 0.
-        assert_eq!(policy.parity_count(20, true, t0), 3);
-        assert_eq!(policy.parity_count(20, false, t0), 0);
+        assert_eq!(policy.parity_count(20, true, false, t0), 3);
+        assert_eq!(policy.parity_count(20, true, true, t0), 7);
+        assert_eq!(policy.parity_count(6, true, true, t0), 4);
+        assert_eq!(policy.parity_count(20, false, false, t0), 0);
 
         // Loss / repair request immediately activates delta FEC.
         policy.note_repair_request(t0 + Duration::from_millis(50));
-        let delta_parity = policy.parity_count(20, false, t0 + Duration::from_millis(60));
+        let delta_parity = policy.parity_count(20, false, false, t0 + Duration::from_millis(60));
         assert!(
             delta_parity >= 2,
             "expected delta parity >= 2, got {delta_parity}"
@@ -3574,14 +3594,83 @@ mod tests {
 
         // Higher packet loss scales delta FEC up without exceeding cap.
         policy.note_link_stats(90, 10, t0 + Duration::from_millis(200));
-        let heavy_parity = policy.parity_count(20, false, t0 + Duration::from_millis(250));
+        let heavy_parity = policy.parity_count(20, false, false, t0 + Duration::from_millis(250));
         assert!(heavy_parity >= delta_parity);
         assert!(heavy_parity <= 12);
 
         // After 10s of clean delivery, delta FEC decays back to 0.
         assert_eq!(
-            policy.parity_count(20, false, t0 + Duration::from_secs(11)),
+            policy.parity_count(20, false, false, t0 + Duration::from_secs(11)),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn first_connected_keyframe_gets_extra_bounded_fec_only_once() {
+        fn fragment(seq: u32, part: u16, parts: u16) -> Bytes {
+            let mut msg = Vec::with_capacity(9 + 64);
+            msg.extend_from_slice(&seq.to_le_bytes());
+            msg.push(2 | 1);
+            msg.extend_from_slice(&part.to_le_bytes());
+            msg.extend_from_slice(&parts.to_le_bytes());
+            msg.extend_from_slice(&[part as u8; 64]);
+            Bytes::from(msg)
+        }
+
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let sink = UdpVideoSink::new(host, peer_addr, 42);
+        sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+        sink.mark_connected();
+
+        let parts = 6_u16;
+        sink.start_video_frame(6 * 128, 100_000, true);
+        for part in 0..parts {
+            sink.send_video(&fragment(20, part, parts), true)
+                .await
+                .unwrap();
+        }
+        sink.finish_video_frame();
+
+        sink.start_video_frame(6 * 128, 100_000, true);
+        for part in 0..parts {
+            sink.send_video(&fragment(21, part, parts), true)
+                .await
+                .unwrap();
+        }
+        sink.finish_video_frame();
+
+        let mut first = (0_usize, 0_usize);
+        let mut later = (0_usize, 0_usize);
+        let mut buf = [0_u8; 2048];
+        for _ in 0..18 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (hdr, payload) = decode_packet(&buf[..n]).unwrap();
+            let seq = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            let counts = if seq == 20 { &mut first } else { &mut later };
+            match hdr.kind {
+                PacketKind::Video => counts.0 += 1,
+                PacketKind::VideoFec => counts.1 += 1,
+                other => panic!("unexpected packet kind {other:?}"),
+            }
+        }
+        assert_eq!(
+            first,
+            (6, 4),
+            "first connected keyframe keeps four parity shards"
+        );
+        assert_eq!(
+            later,
+            (6, 2),
+            "later keyframes keep the ordinary bounded parity"
         );
     }
 

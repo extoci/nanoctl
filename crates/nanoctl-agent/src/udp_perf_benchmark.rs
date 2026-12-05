@@ -232,14 +232,14 @@ fn measure_packetize(
         .into_iter()
         .chain(deltaframes.iter().max_by_key(|frame| frame.messages.len()))
     {
-        let parity = policy.parity_count(frame.messages.len(), frame.key, now);
+        let parity = policy.parity_count(frame.messages.len(), frame.key, false, now);
         black_box(packetize_and_fec(frame, parity, &mut acc, &packet_pool));
     }
 
     let mut keys = Distribution::default();
     let mut deltas = Distribution::default();
     for frame in keyframes.iter().chain(deltaframes.iter()) {
-        let parity = policy.parity_count(frame.messages.len(), frame.key, now);
+        let parity = policy.parity_count(frame.messages.len(), frame.key, false, now);
         let (before_events, _) = allocation_snapshot();
         let started = Instant::now();
         let bytes = packetize_and_fec(frame, parity, &mut acc, &packet_pool);
