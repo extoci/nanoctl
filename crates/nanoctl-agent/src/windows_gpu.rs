@@ -27,6 +27,62 @@ use windows::core::Interface;
 
 const MAX_GPU_FRAME_TEXTURES: usize = 4;
 
+/// Bounded retry backoff for transient GPU resource failures. Capture texture
+/// allocation and zero-copy encode input can fail for reasons that clear on
+/// their own — video-memory pressure, a copy-engine hiccup, a driver recovering
+/// from a desktop composition change — so neither path may permanently degrade
+/// to CPU readback on a single error. Each failed retry rebuilds encoder
+/// state, so the interval must still protect the hot path from a genuinely
+/// incompatible driver: 1s, 2s, 4s, ... capped at one minute.
+pub fn gpu_retry_backoff(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << failures.min(6)).min(std::time::Duration::from_secs(60))
+}
+
+/// Shared retry state for GPU capture-copy and zero-copy encode input. A
+/// failure schedules a bounded backoff instead of permanently disabling the
+/// GPU path; a success or a device rebuild clears the slate.
+#[derive(Default)]
+pub struct GpuRetry {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl GpuRetry {
+    /// Whether a GPU attempt is allowed at `now`. The first failure is free
+    /// (no backoff armed yet); later attempts wait out the cooldown.
+    pub fn cooled(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    /// Marks the start of an attempt so a concurrent cooldown does not count
+    /// as a skipped probe.
+    pub fn note_attempt(&mut self) {
+        self.retry_at = None;
+    }
+
+    pub fn note_success(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+
+    pub fn note_failure(&mut self, now: std::time::Instant) {
+        self.retry_at = Some(now + gpu_retry_backoff(self.failures));
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    /// A device rebuild invalidates the conditions that produced earlier
+    /// failures, so the replacement retries immediately.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+    }
+
+    #[cfg(test)]
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
 static NEXT_VP_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub type CachedInputView = Mutex<Option<(usize, u64, ID3D11VideoProcessorInputView)>>;

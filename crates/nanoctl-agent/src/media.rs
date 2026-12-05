@@ -824,9 +824,10 @@ struct LatestFrame {
     ready: Condvar,
     stopped: AtomicBool,
     finished: AtomicBool,
-    /// Set when the active encoder cannot consume GPU-resident DXGI frames;
-    /// capture then returns to the cheaper direct CPU path instead of adding
-    /// a GPU copy before every compatibility readback.
+    /// Test hook forcing capture off the GPU-texture path. Production no longer
+    /// writes this: a session-wide disable cannot recover zero-copy input and
+    /// saves only one asynchronous GPU copy compared with the encoder's
+    /// per-frame CPU fallback.
     #[cfg(target_os = "windows")]
     gpu_capture_disabled: AtomicBool,
     stats: Arc<PipelineStats>,
@@ -2489,9 +2490,11 @@ impl CaptureEncoder {
                 .encoder
                 .encode_d3d11(gpu, target_width, target_height)?;
             if direct.is_none() {
-                self.latest_frame
-                    .gpu_capture_disabled
-                    .store(true, Ordering::Release);
+                // Capture keeps emitting GPU frames even while the encoder
+                // falls back per-frame: zero-copy input recovers through the
+                // encoder's bounded retry, and the residual cost of the extra
+                // asynchronous GPU copy is far below the permanent CPU
+                // readback and conversion a session-wide disable would pay.
                 self.latest_frame
                     .stats
                     .native_cpu_fallbacks
@@ -7482,8 +7485,11 @@ mod tests {
 
         let (first, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
         assert!(!first.bytes.is_empty());
+        // The capture side must NOT permanently disable GPU frames: doing so
+        // made a single transient encode error a session-wide CPU readback
+        // regression. The real encoder gates re-entry behind a bounded backoff.
         assert!(
-            encoder
+            !encoder
                 .latest_frame
                 .gpu_capture_disabled
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -7494,10 +7500,12 @@ mod tests {
         assert_eq!(encoder.encoder.remaining_hardware.len(), 1);
 
         // Re-encoding the same cached GPU frame (e.g. idle recovery keyframe)
-        // must stay on CPU input and never re-enter the failed GPU-direct path.
+        // still falls back to CPU bytes on this failing mock. GPU-direct input
+        // is re-offered each frame so a recovered encoder can accept it again;
+        // retry pacing is the encoder's responsibility, not capture's.
         let (second, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
         assert!(!second.bytes.is_empty());
-        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(direct_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(cpu_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(encoder.encoder.id(), FAILING_HARDWARE.id);
     }
