@@ -28,3 +28,6 @@ Thumbs.db
 # runtime state and credentials
 .nanoctl/
 *.log
+
+.perfbench-cache/
+artifacts/perfbench/
