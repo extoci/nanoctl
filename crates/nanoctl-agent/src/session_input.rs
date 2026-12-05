@@ -637,7 +637,12 @@ fn is_low_latency_input(bytes: &[u8]) -> bool {
     // Input wire v3 pointer/key packets are a few SendInput calls at most.
     // Text and gamepad updates can do unbounded or driver-dependent work, so
     // those keep using the blocking pool.
-    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14 | 20))
+    if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
+        // Sequenced text can inject an unbounded string; keep it on the
+        // blocking input pool while bounded keys/clicks stay low-latency.
+        return matches!(bytes.get(5).copied(), Some(3 | 5 | 7 | 13));
+    }
+    matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
 }
 
 #[cfg(feature = "media")]
@@ -829,6 +834,30 @@ mod tests {
         ] {
             assert!(!is_fast_reliable_input(packet), "packet {packet:x?}");
         }
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn sequenced_text_stays_off_low_latency_lane() {
+        assert!(is_low_latency_input(&[
+            BINARY_SEQUENCED_INPUT,
+            0,
+            0,
+            0,
+            0,
+            5,
+            0
+        ]));
+        assert!(!is_low_latency_input(&[
+            BINARY_SEQUENCED_INPUT,
+            0,
+            0,
+            0,
+            0,
+            6,
+            0,
+            0
+        ]));
     }
 
     #[tokio::test]
