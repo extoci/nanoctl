@@ -920,7 +920,7 @@ impl InputController {
 
     /// Convert a normalized absolute-motion packet with the currently selected
     /// display geometry while the controller lock is still held.
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
     pub(crate) fn absolute_motion_target(&self, x: f64, y: f64) -> (i32, i32) {
         (
             display_pixel(x, self.width, self.origin_x),
@@ -1078,12 +1078,24 @@ impl InputController {
             .into_iter()
             .find(|monitor| monitor.id().is_ok_and(|id| id.to_string() == display_id))
             .context("selected display is unavailable")?;
-        self.release_all();
-        self.origin_x = monitor.x()?;
-        self.origin_y = monitor.y()?;
-        self.width = monitor.width()?;
-        self.height = monitor.height()?;
+        self.set_display_geometry(
+            monitor.x()?,
+            monitor.y()?,
+            monitor.width()?,
+            monitor.height()?,
+        );
         Ok(())
+    }
+
+    fn set_display_geometry(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        // Release-all drains admitted stateless motion before geometry changes.
+        // The controller stays locked through this update, so no new motion can
+        // resolve a target until the selected geometry is fully installed.
+        self.release_all();
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self.width = width;
+        self.height = height;
     }
 
     fn pointer(
@@ -1114,15 +1126,6 @@ impl InputController {
                 }
             }
             PointerAction::Down => {
-                // Reduced-lock motion may still be inside SendInput. Serialize
-                // button edges with it so drag start/end positions cannot be
-                // interleaved with a concurrent absolute move.
-                #[cfg(target_os = "windows")]
-                let stateless_input = self.stateless_input_injection.clone();
-                #[cfg(target_os = "windows")]
-                let _stateless_input = stateless_input
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 if !at_current {
                     self.move_to(x, y)?;
                 }
@@ -1131,12 +1134,6 @@ impl InputController {
                 self.held_buttons.insert(button);
             }
             PointerAction::Up => {
-                #[cfg(target_os = "windows")]
-                let stateless_input = self.stateless_input_injection.clone();
-                #[cfg(target_os = "windows")]
-                let _stateless_input = stateless_input
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 if !at_current {
                     self.move_to(x, y)?;
                 }
@@ -1145,12 +1142,6 @@ impl InputController {
                 self.enigo.button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
-                #[cfg(target_os = "windows")]
-                let stateless_input = self.stateless_input_injection.clone();
-                #[cfg(target_os = "windows")]
-                let _stateless_input = stateless_input
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
                 // Legacy wheel packets position the cursor first. Game mouse
                 // packets scroll at its current position without warping it.
                 if !at_current {
