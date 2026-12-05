@@ -26,6 +26,18 @@ use crate::{
     tailnet::{self, Identity, Node, Tailnet},
 };
 
+#[cfg(test)]
+pub(crate) static WS_CONTROL_TIMING: [std::sync::atomic::AtomicU64; 8] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 fn parse_resume_token(query: Option<&str>) -> Option<String> {
     query?
         .split('&')
@@ -57,12 +69,21 @@ impl ActiveSession {
     }
 }
 
-async fn stop_session(session: ActiveSession, reason: &'static str) {
+async fn stop_session(mut session: ActiveSession, reason: &'static str) -> bool {
     session.stop.send_replace(reason.into());
-    match tokio::time::timeout(Duration::from_secs(5), session.task).await {
-        Ok(Err(error)) => tracing::warn!(%error, reason, "viewer session task failed"),
-        Err(_) => tracing::warn!(reason, "viewer session teardown timed out"),
-        Ok(Ok(())) => {}
+    match tokio::time::timeout(Duration::from_secs(5), &mut session.task).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, reason, "viewer session task failed");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(reason, "viewer session teardown timed out");
+            // Cancellation drops the owned UDP session and revokes its input.
+            session.task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), session.task).await;
+            false
+        }
     }
 }
 
@@ -93,6 +114,8 @@ pub struct ServerState {
     node: RwLock<Node>,
     active: Mutex<Option<ActiveSession>>,
     stopping: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) shutdown_failed: std::sync::atomic::AtomicBool,
 }
 
 impl ServerState {
@@ -117,6 +140,8 @@ impl ServerState {
             node: RwLock::new(Node::default()),
             active: Mutex::new(None),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown_failed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -124,7 +149,14 @@ impl ServerState {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(active) = self.active.lock().await.take() {
-            stop_session(active, "shutdown").await;
+            let stopped = stop_session(active, "shutdown").await;
+            #[cfg(test)]
+            if !stopped {
+                self.shutdown_failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(not(test))]
+            let _ = stopped;
         }
     }
 
@@ -826,7 +858,22 @@ async fn session(
                         break "disconnected".into();
                     }
                 };
+                #[cfg(test)]
+                let ws_received_us = crate::input_timing::mono_us();
+                #[cfg(test)]
+                let parse_started = std::time::Instant::now();
                 let message: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => break "invalid-message".into() };
+                #[cfg(test)]
+                let parse_ns = parse_started.elapsed().as_nanos() as u64;
+                #[cfg(test)]
+                if message["type"] == "udp-control" {
+                    use std::sync::atomic::Ordering;
+                    WS_CONTROL_TIMING[0].fetch_add(1, Ordering::Relaxed);
+                    WS_CONTROL_TIMING[1].fetch_add(parse_ns, Ordering::Relaxed);
+                    if let Some(sent) = message.get("bench_send_us").and_then(Value::as_u64) {
+                        WS_CONTROL_TIMING[4].fetch_add(ws_received_us.saturating_sub(sent), Ordering::Relaxed);
+                    }
+                }
                 if crate::flight_recorder::enabled() {
                     let msg_type = message
                         .get("type")
@@ -965,8 +1012,27 @@ async fn session(
                     if let Some(udp) = &udp_session {
                         if let Some(encoded) = message.get("base64").and_then(|v| v.as_str()) {
                             use base64::Engine as _;
+                            #[cfg(test)]
+                            let decode_started = std::time::Instant::now();
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                                #[cfg(test)]
+                                let decode_ns = decode_started.elapsed().as_nanos() as u64;
+                                #[cfg(test)]
+                                let handle_started = std::time::Instant::now();
                                 udp.handle_reliable_control(&bytes).await;
+                                #[cfg(test)]
+                                let handle_ns = handle_started.elapsed().as_nanos() as u64;
+                                #[cfg(test)]
+                                {
+                                    use std::sync::atomic::Ordering;
+                                    WS_CONTROL_TIMING[2].fetch_add(decode_ns, Ordering::Relaxed);
+                                    WS_CONTROL_TIMING[3].fetch_add(handle_ns, Ordering::Relaxed);
+                                    if let Some(sent) = message.get("bench_send_us").and_then(Value::as_u64) {
+                                        let now = crate::input_timing::mono_us();
+                                        WS_CONTROL_TIMING[5].fetch_add(now.saturating_sub(sent).saturating_sub(handle_ns / 1_000), Ordering::Relaxed);
+                                        WS_CONTROL_TIMING[6].fetch_add(now.saturating_sub(sent), Ordering::Relaxed);
+                                    }
+                                }
                             }
                         } else if let Some(text) = message.get("text").and_then(|v| v.as_str()) {
                             udp.handle_reliable_control(text.as_bytes()).await;

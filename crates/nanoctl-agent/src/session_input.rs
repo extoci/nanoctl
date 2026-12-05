@@ -54,6 +54,15 @@ type LatestReport = Option<Bytes>;
 
 const GAMEPAD_QUEUE_CAPACITY: usize = 32;
 
+#[cfg(all(test, feature = "media"))]
+pub(crate) static FAST_KEY_STATS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
 #[derive(Default)]
 struct PendingPointerMotion {
     pending_absolute: Option<Bytes>,
@@ -505,16 +514,24 @@ impl SessionInput {
         let InputSender::Reliable(reliable) = &self.reliable else {
             return false;
         };
+        #[cfg(test)]
+        FAST_KEY_STATS[0].fetch_add(1, Ordering::Relaxed);
         if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+            #[cfg(test)]
+            FAST_KEY_STATS[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let Ok(mut input) = self.input.try_lock() else {
+            #[cfg(test)]
+            FAST_KEY_STATS[2].fetch_add(1, Ordering::Relaxed);
             return false;
         };
         // Re-check while holding the input lock. Admission increments before
         // queueing, so any reliable message that arrived before this dispatch
         // won the lock is visible here and must keep worker ordering.
         if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) {
+            #[cfg(test)]
+            FAST_KEY_STATS[3].fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if crate::flight_recorder::enabled() {
@@ -530,6 +547,8 @@ impl SessionInput {
                 redacted,
             });
         }
+        #[cfg(test)]
+        FAST_KEY_STATS[4].fetch_add(1, Ordering::Relaxed);
         if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
             tracing::warn!(error = %error, "control message rejected");
             if error.downcast_ref::<enigo::InputError>().is_some() {
