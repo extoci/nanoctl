@@ -190,6 +190,16 @@ fn parse_relative_pointer_delta(bytes: &[u8]) -> Option<(i32, i32)> {
     (dx != 0 || dy != 0).then_some((i32::from(dx), i32::from(dy)))
 }
 
+#[cfg(all(any(target_os = "windows", test), feature = "media"))]
+fn parse_absolute_pointer_position(bytes: &[u8]) -> Option<(f64, f64)> {
+    if bytes.len() != 5 || bytes[0] != 1 {
+        return None;
+    }
+    let x = u16::from_le_bytes([bytes[1], bytes[2]]);
+    let y = u16::from_le_bytes([bytes[3], bytes[4]]);
+    Some((f64::from(x) / 65535.0, f64::from(y) / 65535.0))
+}
+
 fn is_gamepad_report(bytes: &[u8]) -> bool {
     // Input wire v3: byte zero is the kind; kinds 2/12 are gamepad reports
     // and kind 11 their heartbeat. Keep this local because the input module exists
@@ -671,6 +681,36 @@ async fn dispatch_control(
         #[cfg(target_os = "windows")]
         return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
     }
+    #[cfg(any(target_os = "windows", test))]
+    if matches!(lane, crate::input::InputLane::PointerMotion)
+        && let Some((nx, ny)) = parse_absolute_pointer_position(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        let target = input.absolute_motion_target(nx, ny);
+        let stateless_input = input.stateless_input_injection();
+        input.note_stateless_physical_input();
+        let _stateless_guard = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        #[cfg(test)]
+        let mock = input.mock_injection();
+        drop(input);
+        #[cfg(test)]
+        if let Some(mock) = mock {
+            mock(crate::input::test_injection::Event::MoveTo(
+                target.0, target.1,
+            ));
+            return Ok(Ok(None));
+        }
+        #[cfg(target_os = "windows")]
+        return Ok(crate::input::inject_absolute_motion(target.0, target.1).map(|()| None));
+    }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
     {
@@ -813,7 +853,19 @@ mod tests {
     fn assert_motion_fences_boundary(
         boundary: impl FnOnce(&mut crate::input::InputController) + Send + 'static,
     ) {
-        use crate::input::test_injection::Event;
+        assert_packet_fences_boundary(
+            Bytes::from_static(&[14, 1, 0, 0, 0]),
+            crate::input::test_injection::Event::MoveBy(1, 0),
+            boundary,
+        );
+    }
+
+    #[cfg(feature = "media")]
+    fn assert_packet_fences_boundary(
+        packet: Bytes,
+        expected: crate::input::test_injection::Event,
+        boundary: impl FnOnce(&mut crate::input::InputController) + Send + 'static,
+    ) {
         use std::sync::{Mutex, mpsc};
         use std::time::Duration;
 
@@ -822,9 +874,10 @@ mod tests {
         let (entered, waiting) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let paused = Mutex::new(paused);
+        let blocked_event = expected.clone();
         let input = Arc::new(Mutex::new(
             crate::input::InputController::with_mock_injection(Arc::new(move |event| {
-                if matches!(event, Event::MoveBy(..)) {
+                if event == blocked_event {
                     entered.send(()).unwrap();
                     paused.lock().unwrap().recv().unwrap();
                 }
@@ -845,7 +898,7 @@ mod tests {
                 .unwrap()
                 .block_on(dispatch_control(
                     moving,
-                    Bytes::from_static(&[14, 1, 0, 0, 0]),
+                    packet,
                     crate::input::InputLane::PointerMotion,
                     Arc::new(AtomicBool::new(false)),
                 ))
@@ -870,7 +923,7 @@ mod tests {
             blocked,
             "boundary completed while admitted motion was blocked"
         );
-        assert_eq!(events.lock().unwrap().first(), Some(&Event::MoveBy(1, 0)));
+        assert_eq!(events.lock().unwrap().first(), Some(&expected));
     }
 
     #[cfg(feature = "media")]
@@ -902,6 +955,26 @@ mod tests {
             input.release_if_idle(std::time::Duration::ZERO, std::time::Duration::MAX)
         });
         assert_motion_fences_boundary(|input| input.revoke_input());
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn admitted_absolute_motion_precedes_display_change_and_release() {
+        use crate::input::test_injection::Event;
+        for change_display in [false, true] {
+            assert_packet_fences_boundary(
+                Bytes::from_static(&[1, 0xff, 0xff, 0xff, 0xff]),
+                Event::MoveTo(1919, 1079),
+                move |input| {
+                    if change_display {
+                        input.select_mock_display();
+                        assert_eq!(input.absolute_motion_target(1.0, 1.0), (4479, 1439));
+                    } else {
+                        input.release_all();
+                    }
+                },
+            );
+        }
     }
 
     #[cfg(feature = "media")]

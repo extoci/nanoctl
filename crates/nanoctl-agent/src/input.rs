@@ -859,6 +859,16 @@ impl InputController {
         self.last_physical_input = Instant::now();
     }
 
+    /// Convert a normalized absolute-motion packet with the currently selected
+    /// display geometry while the controller lock is still held.
+    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    pub(crate) fn absolute_motion_target(&self, x: f64, y: f64) -> (i32, i32) {
+        (
+            display_pixel(x, self.width, self.origin_x),
+            display_pixel(y, self.height, self.origin_y),
+        )
+    }
+
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
         if bytes.len() > crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
             anyhow::bail!("control message exceeds maximum size");
@@ -996,12 +1006,24 @@ impl InputController {
             .into_iter()
             .find(|monitor| monitor.id().is_ok_and(|id| id.to_string() == display_id))
             .context("selected display is unavailable")?;
-        self.release_all();
-        self.origin_x = monitor.x()?;
-        self.origin_y = monitor.y()?;
-        self.width = monitor.width()?;
-        self.height = monitor.height()?;
+        self.set_display_geometry(
+            monitor.x()?,
+            monitor.y()?,
+            monitor.width()?,
+            monitor.height()?,
+        );
         Ok(())
+    }
+
+    fn set_display_geometry(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        // Release-all drains admitted stateless motion before geometry changes.
+        // The controller stays locked through this update, so no new motion can
+        // resolve a target until the selected geometry is fully installed.
+        self.release_all();
+        self.origin_x = origin_x;
+        self.origin_y = origin_y;
+        self.width = width;
+        self.height = height;
     }
 
     fn pointer(
@@ -1294,6 +1316,11 @@ fn repeatable_key(key: Key) -> bool {
 #[cfg(all(target_os = "windows", feature = "media"))]
 pub(crate) fn inject_relative_motion(dx: i32, dy: i32) -> Result<()> {
     win_send::move_rel(dx, dy)
+}
+
+#[cfg(all(target_os = "windows", feature = "media"))]
+pub(crate) fn inject_absolute_motion(x: i32, y: i32) -> Result<()> {
+    win_send::move_abs(x, y)
 }
 
 #[cfg(target_os = "windows")]
