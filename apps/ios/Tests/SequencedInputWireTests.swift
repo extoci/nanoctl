@@ -108,4 +108,13 @@ final class SequencedInputWireTests: XCTestCase {
         XCTAssertFalse(SequencedInputWire.isCritical(Data([4, 0, 0, 0, 0, 0x11, 0, 0x40]), allowWheel: true))
     }
 
+    func testRepeatKeysStayOffSequencedCriticalPath() {
+        let fresh = Data([13, 0, 4, 1, 75, 101, 121, 87, 119])
+        let repeated = Data([13, 2, 4, 1, 75, 101, 121, 87, 119])
+        let release = Data([13, 1, 4, 1, 75, 101, 121, 87, 119])
+        XCTAssertTrue(SequencedInputWire.isCritical(fresh))
+        XCTAssertFalse(SequencedInputWire.isCritical(repeated))
+        XCTAssertTrue(SequencedInputWire.isCritical(release))
+    }
+
 }
