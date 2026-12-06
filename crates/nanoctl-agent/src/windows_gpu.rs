@@ -753,9 +753,13 @@ impl GpuTexture {
     }
 
     fn texture_for_device(&self, target: &GpuDevice) -> Result<ID3D11Texture2D> {
-        if target.device_id() == self.device.device_id() {
-            return Ok(self.texture.clone());
-        }
+        // Keep this check at the conversion boundary too. Native encoder work
+        // must never take capture's immediate-context lock, even if a future
+        // caller accidentally passes the capture device as its conversion target.
+        anyhow::ensure!(
+            target.device_id() != self.device.device_id(),
+            "GPU encoder conversion requires an independent D3D11 device"
+        );
         let handle = self
             .shared_handle
             .context("capture texture does not expose a DXGI shared handle")?;
@@ -774,8 +778,8 @@ impl GpuTexture {
         Ok(opened)
     }
 
-    /// Converts this capture texture to NV12 on `target` (either the capture device
-    /// or an isolated same-adapter encoder device), reusing cached video-processor views.
+    /// Converts this shared capture texture to NV12 on an independent same-adapter
+    /// encoder device, reusing cached video-processor views.
     pub fn convert_to_nv12_on(
         &self,
         target: &GpuDevice,
@@ -802,6 +806,18 @@ pub fn gpu_texture_capacity() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_encoder_cannot_open_input_on_the_capture_context() {
+        let Ok(device) = GpuDevice::create() else {
+            return;
+        };
+        let frame = GpuTexture::new(device.clone(), 64, 64).unwrap();
+        // The conversion entry must reject this target before any context use.
+        let _capture_context = device.lock_context();
+        let error = frame.texture_for_device(&device).unwrap_err();
+        assert!(error.to_string().contains("independent D3D11 device"));
+    }
 
     #[test]
     fn constant_bgra_to_nv12_matches_software_conversion_on_warp() {
