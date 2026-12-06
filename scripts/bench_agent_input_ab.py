@@ -34,6 +34,7 @@ METRICS = [
     "key_up_host_queue_ms",
     "pointer_udp_ms",
     "isolated_relative_raw_input_udp_ms",
+    "wheel_host_queue_ms",
 ]
 
 
