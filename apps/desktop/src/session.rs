@@ -657,7 +657,9 @@ async fn connect_once(
     let mut socket_url = endpoint.socket.clone();
     let attempting_resume = failed_codecs.codecs.is_empty() && resume.token.is_some();
     if attempting_resume {
-        socket_url.query_pairs_mut().append_pair("resume", resume.token.as_deref().unwrap());
+        socket_url
+            .query_pairs_mut()
+            .append_pair("resume", resume.token.as_deref().unwrap());
     }
     let mut request = socket_url
         .as_str()
@@ -741,7 +743,6 @@ async fn connect_once(
             )
         }
         _ => return Err(anyhow!("Host did not start the session")),
-
     };
     let _ = events.send(Event::Host(Box::new(host.clone()))).await;
     if host.capabilities.protocolVersion > 2 {
@@ -773,7 +774,6 @@ async fn connect_once(
             .context("Failed to start UDP session")?;
         trace.mark("udp_start_sent");
     }
-
 
     let _ = events.send(Event::Progress("Networking")).await;
     let (address, port, token_hex, ready_codec, audio_enabled, video_repair) = match immediate_ready
@@ -2881,6 +2881,7 @@ mod tests {
                 &command_rx,
                 &mut gamepad_task,
                 &mut failed,
+                &mut ResumeState::default(),
                 1,
             ),
         )
@@ -2916,6 +2917,157 @@ mod tests {
             .await
             .expect("server should observe the client close")
             .unwrap();
+    }
+
+    // A resume-capable agent predates idempotent udp-start. Sending that
+    // message to its resumed socket would close the existing media session.
+    async fn exercise_control_resume(accept_resume: bool, failed_codec: bool) {
+        const TOKEN: u64 = 0x0102_0304_0506_0708;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let (udp_stop, udp_stop_rx) = watch::channel(false);
+        let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let udp_task = tokio::spawn(answer_udp_hello(udp, TOKEN, udp_stop_rx, input_tx));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                      response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let query = request.uri().query().unwrap_or_default();
+                    assert_eq!(query.contains("resume=0102030405060708"), !failed_codec);
+                    Ok(response)
+                },
+            ).await.unwrap();
+            if !failed_codec {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), ws.next())
+                        .await
+                        .is_err(),
+                    "a resume attempt must wait for the host response"
+                );
+            }
+            let ready = serde_json::json!({
+                "type": if accept_resume { "udp-resumed" } else { "udp-ready" },
+                "address": "127.0.0.1", "port": udp_port,
+                "token": format!("{TOKEN:016x}"), "codec": "h264", "audio": false
+            });
+            if !accept_resume {
+                ws.send(Message::Text(test_host_hello(&["h264"]).into()))
+                    .await
+                    .unwrap();
+                let start = ws.next().await.unwrap().unwrap();
+                let Message::Text(start) = start else {
+                    panic!("expected fallback start")
+                };
+                let start: serde_json::Value = serde_json::from_str(&start).unwrap();
+                assert_eq!(start["type"], "udp-start");
+                assert!(
+                    !start["codecs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|c| c == "hevc")
+                        || !failed_codec
+                );
+            }
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            while let Some(message) = ws.next().await {
+                match message.unwrap() {
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(
+                            value["type"], "udp-start",
+                            "second start destroys old-agent resume"
+                        );
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 78,
+            sender: event_tx,
+        };
+        let (command_tx, command_rx) = async_channel::bounded(8);
+        let disconnect = tokio::spawn(async move {
+            while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+                if matches!(event, Event::InputReady) {
+                    command_tx.send(Command::Disconnect).await.unwrap();
+                    return;
+                }
+            }
+        });
+        let ServerMessage::Hello { host, .. } =
+            serde_json::from_str(&test_host_hello(&["h264"])).unwrap()
+        else {
+            unreachable!()
+        };
+        let mut resume = ResumeState {
+            token: Some(format!("{TOKEN:016x}")),
+            host: Some(host),
+            gamepad_sequence: Arc::new(AtomicU8::new(47)),
+        };
+        let mut failed = FailedCodecs::default();
+        if failed_codec {
+            failed.record(Codec::Hevc);
+        }
+        let mut gamepad = SessionTask(None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_once(
+                &endpoint,
+                &events,
+                &HostSettings::default(),
+                &command_rx,
+                &mut gamepad,
+                &mut failed,
+                &mut resume,
+                1,
+            ),
+        )
+        .await
+        .expect("resume or fallback completes")
+        .unwrap();
+        assert_eq!(result, "Disconnected");
+        assert_eq!(resume.token.as_deref(), Some("0102030405060708"));
+        assert_eq!(
+            resume.gamepad_sequence.load(Ordering::Relaxed),
+            if accept_resume { 47 } else { 0 }
+        );
+        assert!(
+            gamepad.0.is_none(),
+            "old sender must be joined before retry"
+        );
+        disconnect.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = udp_stop.send(true);
+        udp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_agent_control_resume_never_receives_udp_start() {
+        exercise_control_resume(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_resume_sends_one_fallback_start_after_hello() {
+        exercise_control_resume(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn codec_recovery_skips_resume_and_pipelines_filtered_offer() {
+        exercise_control_resume(false, true).await;
     }
 
     async fn delayed_socket_copy(
