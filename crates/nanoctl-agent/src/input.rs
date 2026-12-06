@@ -1892,7 +1892,7 @@ mod tests {
                 InputLane::PointerMotion,
             )
             .unwrap();
-        assert_eq!(input.sequenced_next, 1);
+        assert_eq!(input.sequenced.next, 1);
     }
 
     #[test]
