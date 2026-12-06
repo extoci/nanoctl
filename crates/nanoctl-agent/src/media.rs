@@ -550,11 +550,11 @@ impl Drop for MmcssGuard {
 /// session is actively streaming, so an idle agent does not force 1,000 Hz
 /// system-wide timer interrupts.
 #[cfg(windows)]
-struct TimerResolutionGuard(bool);
+pub(crate) struct TimerResolutionGuard(bool);
 
 #[cfg(windows)]
 impl TimerResolutionGuard {
-    fn acquire() -> Self {
+    pub(crate) fn acquire() -> Self {
         let acquired = unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0;
         if !acquired {
             tracing::warn!("Windows high-resolution timer request failed");
@@ -1375,7 +1375,7 @@ struct ActiveEncoder {
     needs_initial_idr: bool,
 }
 
-struct EncoderBackend {
+pub(crate) struct EncoderBackend {
     active: Option<ActiveEncoder>,
     remaining_hardware: &'static [HardwareBackend],
     preference: EncoderPreference,
@@ -2891,7 +2891,7 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
-    fn software_selected(
+    pub(crate) fn software_selected(
         force_openh264: bool,
         bitrate_kbps: u32,
         max_fps: u16,
@@ -2971,7 +2971,7 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
-    fn encode(
+    pub(crate) fn encode(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {

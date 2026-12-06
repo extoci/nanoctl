@@ -11,7 +11,7 @@ import bench_agent_input_ab as bench
 
 class InputBenchmarkTests(unittest.TestCase):
     def data(self):
-        return {
+        data = {
             "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
             "summaries": {
                 f"{bench.SCENARIO}.{metric.removesuffix('_ms')}": {
@@ -19,6 +19,12 @@ class InputBenchmarkTests(unittest.TestCase):
                 } for metric in bench.METRICS
             },
         }
+        # Wheel timeouts remain capped samples, with all 32 probe attempts kept.
+        data["scenarios"][bench.SCENARIO]["wheel_host_queue_ms"] = [1.0] * 31 + [100.0]
+        data["summaries"][f"{bench.SCENARIO}.wheel_host_queue"] = {
+            "attempted": 32, "succeeded": 31, "timed_out": 1,
+        }
+        return data
 
     def test_existing_results_are_refused_before_execution(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -54,15 +60,82 @@ class InputBenchmarkTests(unittest.TestCase):
     def test_coverage_preserves_timeouts_and_blocks_improvement_claims(self):
         data = self.data()
         counts = bench.coverage(data)
-        rows = [{"side": side, "block": 0, "metrics": bench.extract(data), "coverage": counts}
+        rows = [{"side": side, "block": 0, "metrics": bench.extract(data), "coverage": counts,
+                 "workload": {"verified": True, "requested": {"wheel": True}}}
                 for side in ("baseline", "candidate")]
         _, compared = bench.compare_runs(rows)
         self.assertEqual(counts[bench.METRICS[0]]["timed_out"], 1)
         self.assertFalse(compared[bench.METRICS[0]]["verified"])
+        self.assertEqual(counts["wheel_host_queue_ms"], {"attempted": 32, "succeeded": 31, "timed_out": 1})
+        self.assertFalse(compared["wheel_host_queue_ms"]["verified"])
+        self.assertFalse(compared["wheel_host_queue_ms"]["mean_ms"]["eligible_for_claim"])
         self.assertEqual(bench.paired_block_comparison(rows), {})
         data["summaries"][f"{bench.SCENARIO}.{bench.METRICS[0].removesuffix('_ms')}"]["succeeded"] = 1
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             bench.coverage(data)
+
+    def test_background_workload_evidence_is_retained_and_required_for_claims(self):
+        data = self.data()
+        scenario = data["scenarios"][bench.SCENARIO]
+        scenario["wheel_phases"] = {name: {"complete": True, "attempted": 60,
+                                                 "delivered": 60, "failed": 0, "applied": 59,
+                                                 "seconds": 2.0, "applied_hz": 29.5}
+                                    for name in ("keys", "clicks", "wheels")}
+        with patch.dict(bench.os.environ, {}, clear=True):
+            good = bench.workload_evidence(data)
+            self.assertTrue(good["verified"])
+            retained = json.loads(json.dumps(good))
+            self.assertEqual(retained["wheel_phases"]["keys"]["applied"], 59)
+            scenario["wheel_phases"]["clicks"].update(complete=False, applied=0)
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+            del scenario["wheel_phases"]
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+        self.assertFalse(bench.workloads_verified([{}]))
+
+    def test_workload_evidence_survives_raw_cleanup_and_blocks_slow_encoder_claims(self):
+        data = self.data()
+        scenario = data["scenarios"][bench.SCENARIO]
+        phase = {"seconds": 2.0, "attempted": 120, "nonempty_frames": 120,
+                 "bytes": 120000, "nonempty_fps": 60.0, "missed_deadlines": 0, "complete": True}
+        scenario.update(encoder_enabled=True, encoder_frames=150, encoder_bytes=150000,
+                        encoder_workload="software CPU stress, no capture or encoded delivery",
+                        encoder_phases={name: dict(phase) for name in ("keys", "clicks", "wheels")},
+                        wheel_phases={name: {"complete": True, "attempted": 60, "delivered": 60,
+                                             "applied": 59, "seconds": 2.0, "applied_hz": 29.5}
+                                      for name in ("keys", "clicks", "wheels")})
+        # Use full probe coverage so only workload evidence controls claim eligibility.
+        for metric in bench.METRICS:
+            samples = scenario[metric]
+            data["summaries"][f"{bench.SCENARIO}.{metric.removesuffix('_ms')}"] = {
+                "attempted": len(samples), "succeeded": len(samples), "timed_out": 0,
+            }
+        with patch.dict(bench.os.environ, {}, clear=True):
+            good = bench.workload_evidence(data)
+            self.assertTrue(good["verified"])
+            rows = [{"side": side, "block": 0, "metrics": bench.extract(data),
+                     "coverage": bench.coverage(data), "workload": json.loads(json.dumps(good))}
+                    for side in ("baseline", "candidate")]
+            self.assertTrue(bench.compare_runs(rows)[1][bench.METRICS[0]]["verified"])
+            self.assertTrue(bench.paired_block_comparison(rows))
+            scenario["encoder_phases"]["clicks"].update(nonempty_frames=10, nonempty_fps=5.0,
+                                                       missed_deadlines=10, complete=False)
+            rows[1]["workload"] = bench.workload_evidence(data)
+            with tempfile.TemporaryDirectory() as temp:
+                raw = Path(temp) / "run.json"
+                raw.write_text(json.dumps(data))
+                aggregate = json.dumps(rows)
+                raw.unlink()
+            retained = json.loads(aggregate)
+            bad = retained[1]["workload"]["encoder_phases"]["clicks"]
+            self.assertEqual(bad["nonempty_frames"], 10)
+            self.assertEqual(bad["missed_deadlines"], 10)
+            self.assertFalse(bench.compare_runs(retained)[1][bench.METRICS[0]]["verified"])
+            self.assertEqual(bench.paired_block_comparison(retained), {})
+            del scenario["wheel_phases"]
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+        del scenario["encoder_phases"]
+        with patch.dict(bench.os.environ, {"NANOCTL_INPUT_BENCH_ENCODER": "1"}):
+            self.assertFalse(bench.workload_evidence(data)["verified"])
 
     def test_provenance_requires_commit_sha_and_hashes_file_bytes(self):
         with patch.object(bench, "run", return_value="a" * 40 + "\n") as run:

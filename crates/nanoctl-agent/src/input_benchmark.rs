@@ -23,6 +23,7 @@ struct Summary {
 #[derive(Default)]
 struct Measurements {
     attempted: usize,
+    timed_out: usize,
     samples: Vec<Duration>,
 }
 
@@ -31,7 +32,21 @@ impl Measurements {
         self.attempted += 1;
         if let Some(latency) = latency {
             self.samples.push(latency);
+        } else {
+            self.timed_out += 1;
         }
+    }
+
+    /// Record a timeout as a lower-bound latency sample. A packet missing at
+    /// the deadline took at least that long (and may have been dropped), so
+    /// the cap penalizes loss without claiming a percentile benefit.
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+    fn record_capped(&mut self, latency: Option<Duration>, timeout: Duration) {
+        self.attempted += 1;
+        if latency.is_none() {
+            self.timed_out += 1;
+        }
+        self.samples.push(latency.unwrap_or(timeout));
     }
 
     fn summary(&self) -> anyhow::Result<Summary> {
@@ -52,8 +67,8 @@ impl Measurements {
         let pick = |p: f64| samples_ms[((samples_ms.len() - 1) as f64 * p).ceil() as usize];
         Ok(Summary {
             attempted: self.attempted,
-            succeeded: samples_ms.len(),
-            timed_out: self.attempted - samples_ms.len(),
+            succeeded: self.attempted - self.timed_out,
+            timed_out: self.timed_out,
             mean_ms: samples_ms.iter().sum::<f64>() / samples_ms.len() as f64,
             p50_ms: pick(0.50),
             p95_ms: pick(0.95),
@@ -82,6 +97,8 @@ mod workload {
         }
     }
 
+    // Delivered counts successful local UDP sends. Applied counts backend log
+    // updates for gamepads, or observed Raw Input events for background wheel.
     #[derive(Debug, Serialize)]
     pub(super) struct Phase {
         pub seconds: f64,
@@ -91,6 +108,8 @@ mod workload {
         pub delivered: u64,
         pub failed: u64,
         pub applied: u64,
+        pub attempted_hz: f64,
+        pub delivered_hz: f64,
         pub applied_hz: f64,
         pub complete: bool,
     }
@@ -115,6 +134,8 @@ mod workload {
                 delivered,
                 failed,
                 applied,
+                attempted_hz: attempted as f64 / seconds,
+                delivered_hz: delivered as f64 / seconds,
                 applied_hz,
                 complete: seconds > 0.0
                     && attempted > 0
@@ -169,9 +190,226 @@ mod workload {
         Ok(gamepad_updates(&current[start.len()..]))
     }
 
+    pub(super) const ENCODER_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+    #[derive(Debug, Serialize)]
+    pub(super) struct EncoderPhase {
+        pub seconds: f64,
+        pub configured_fps: u64,
+        pub expected_frames: u64,
+        pub attempted: u64,
+        pub nonempty_frames: u64,
+        pub empty_outputs: u64,
+        pub failed: u64,
+        pub bytes: u64,
+        pub nonempty_fps: f64,
+        pub missed_deadlines: u64,
+        pub max_progress_gap_ms: f64,
+        pub complete: bool,
+        #[serde(skip)]
+        started: std::time::Instant,
+        #[serde(skip)]
+        last_progress: std::time::Instant,
+    }
+
+    #[derive(Default)]
+    pub(super) struct EncoderProgress(std::sync::Mutex<Option<EncoderPhase>>);
+
+    impl EncoderProgress {
+        pub fn begin_phase(&self, now: std::time::Instant) {
+            *self.0.lock().unwrap() = Some(EncoderPhase {
+                seconds: 0.0,
+                configured_fps: 60,
+                expected_frames: 0,
+                attempted: 0,
+                nonempty_frames: 0,
+                empty_outputs: 0,
+                failed: 0,
+                bytes: 0,
+                nonempty_fps: 0.0,
+                missed_deadlines: 0,
+                max_progress_gap_ms: 0.0,
+                complete: false,
+                started: now,
+                last_progress: now,
+            });
+        }
+        pub fn attempt(&self, now: std::time::Instant) {
+            if let Some(phase) = self.0.lock().unwrap().as_mut()
+                && now >= phase.started
+            {
+                phase.attempted += 1;
+            }
+        }
+        pub fn record(
+            &self,
+            started: std::time::Instant,
+            finished: std::time::Instant,
+            output: Result<usize, ()>,
+        ) {
+            if let Some(phase) = self.0.lock().unwrap().as_mut()
+                && started >= phase.started
+            {
+                if finished.duration_since(started) > ENCODER_INTERVAL {
+                    phase.missed_deadlines += 1;
+                }
+                match output {
+                    Ok(0) => phase.empty_outputs += 1,
+                    Ok(bytes) => {
+                        phase.nonempty_frames += 1;
+                        phase.bytes += bytes as u64;
+                        phase.max_progress_gap_ms = phase.max_progress_gap_ms.max(
+                            finished.duration_since(phase.last_progress).as_secs_f64() * 1000.0,
+                        );
+                        phase.last_progress = finished;
+                    }
+                    Err(()) => phase.failed += 1,
+                }
+            }
+        }
+        pub fn end_phase(&self, now: std::time::Instant) -> EncoderPhase {
+            let mut phase = self
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("encoder phase started");
+            phase.seconds = now.duration_since(phase.started).as_secs_f64();
+            phase.expected_frames = (phase.seconds * phase.configured_fps as f64).floor() as u64;
+            phase.nonempty_fps = phase.nonempty_frames as f64 / phase.seconds;
+            phase.max_progress_gap_ms = phase
+                .max_progress_gap_ms
+                .max(now.duration_since(phase.last_progress).as_secs_f64() * 1000.0);
+            // One frame may cross a phase boundary. All other configured frames
+            // must produce bytes, with no slow/empty/error calls or stalled tail.
+            phase.complete = phase.seconds > 0.0
+                && phase.nonempty_frames > 0
+                && phase.nonempty_frames + 1 >= phase.expected_frames
+                && phase.empty_outputs == 0
+                && phase.failed == 0
+                && phase.missed_deadlines == 0
+                && phase.max_progress_gap_ms <= 100.0;
+            phase
+        }
+    }
+
+    // Native encoders cannot be cancelled inside an encode call. Signal first,
+    // then allow at most three seconds to exit. If native code hangs, stop this
+    // test process so a detached encoder cannot contaminate later tests.
+    pub(super) struct NativeLoad {
+        pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+    }
+    impl NativeLoad {
+        pub fn new(
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            thread: std::thread::JoinHandle<anyhow::Result<()>>,
+        ) -> Self {
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+        pub fn finish(&mut self) -> anyhow::Result<()> {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let Some(thread) = self.thread.take() else {
+                return Ok(());
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !thread.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("encoder shutdown exceeded three seconds; aborting test process");
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("encoder load thread panicked"))?
+        }
+    }
+    impl Drop for NativeLoad {
+        fn drop(&mut self) {
+            if let Err(error) = self.finish() {
+                eprintln!("encoder shutdown failed: {error}");
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn encoder_requires_nonempty_sustained_output_in_each_phase() {
+            let progress = EncoderProgress::default();
+            let start = std::time::Instant::now();
+            for output in [Ok(0), Ok(1024), Err(())] {
+                progress.begin_phase(start);
+                progress.attempt(start);
+                progress.record(start, start + Duration::from_millis(100), output);
+                let phase = progress.end_phase(start + Duration::from_secs(2));
+                assert!(!phase.complete);
+                assert_eq!(phase.attempted, 1);
+                assert_eq!(phase.missed_deadlines, 1);
+                assert_eq!(phase.empty_outputs, u64::from(output == Ok(0)));
+                assert_eq!(phase.failed, u64::from(output.is_err()));
+            }
+            progress.begin_phase(start);
+            for index in 0..60 {
+                let frame = start + Duration::from_nanos(index * 1_000_000_000 / 60);
+                progress.attempt(frame);
+                progress.record(frame, frame + Duration::from_millis(1), Ok(1024));
+            }
+            let phase = progress.end_phase(start + Duration::from_secs(1));
+            assert!(phase.complete);
+            assert_eq!(phase.nonempty_frames, 60);
+            assert_eq!(phase.bytes, 60 * 1024);
+            // Warmup completions cannot validate a new phase, nor can a loaded
+            // phase borrow progress from the preceding key phase.
+            progress.begin_phase(start + Duration::from_secs(1));
+            progress.record(start, start + Duration::from_secs(1), Ok(1024));
+            let stalled = progress.end_phase(start + Duration::from_secs(2));
+            assert!(!stalled.complete);
+            assert_eq!(stalled.nonempty_frames, 0);
+            assert_eq!(stalled.max_progress_gap_ms, 1000.0);
+        }
+
+        #[test]
+        fn native_load_signals_and_joins_on_success_error_and_cancel() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            for cancel in [false, true] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let observed_stop = stop.clone();
+                let thread = std::thread::spawn(move || {
+                    while !observed_stop.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    Ok(())
+                });
+                let mut owner = NativeLoad::new(stop.clone(), thread);
+                if cancel {
+                    drop(owner);
+                } else {
+                    owner.finish().unwrap();
+                }
+                assert!(stop.load(Ordering::Acquire));
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = std::thread::spawn(|| anyhow::bail!("encode failed"));
+            let mut owner = NativeLoad::new(stop.clone(), thread);
+            assert!(
+                owner
+                    .finish()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("encode failed")
+            );
+            assert!(stop.load(Ordering::Acquire));
+        }
+
         #[test]
         fn gamepad_log_must_be_fresh_and_checked() {
             let temp = tempfile::tempdir().unwrap();
@@ -218,12 +456,15 @@ const WS_DEADLINE: Duration = Duration::from_secs(3);
 mod raw_input_probe {
     use std::time::{Duration, Instant};
 
+    #[derive(Clone, Copy)]
     pub(super) enum Packet {
         Other,
         Mouse {
             relative: bool,
             buttons: u16,
             delta: (i32, i32),
+            // Raw vertical/horizontal wheel deltas in Windows wheel units.
+            wheel: (i32, i32),
         },
     }
 
@@ -275,6 +516,7 @@ mod raw_input_probe {
                 relative: true,
                 buttons: 0,
                 delta,
+                ..
             } = packet
             else {
                 return;
@@ -311,6 +553,7 @@ mod raw_input_probe {
                 relative: true,
                 buttons: 0,
                 delta: (i32::from(delta.0), i32::from(delta.1)),
+                wheel: (0, 0),
             }
         }
 
@@ -329,6 +572,7 @@ mod raw_input_probe {
                     relative: false,
                     buttons: 0,
                     delta: (i32::from(delta.0), i32::from(delta.1)),
+                    wheel: (0, 0),
                 },
             ] {
                 probe.observe(packet, received);
@@ -342,6 +586,7 @@ mod raw_input_probe {
                         relative: true,
                         buttons,
                         delta: (i32::from(delta.0), i32::from(delta.1)),
+                        wheel: (0, 0),
                     },
                     received,
                 );
@@ -372,6 +617,125 @@ mod raw_input_probe {
             probe.observe(mouse(delta), started + timeout + Duration::from_millis(1));
             assert!(!probe.ready());
             assert!(probe.begin(started + timeout, timeout).is_none());
+        }
+    }
+}
+
+// Wheel probes are independent from relative-motion probes so a wheel packet
+// carrying no movement can still be correlated exactly by its raw wheel delta.
+#[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+mod wheel_input_probe {
+    use std::time::{Duration, Instant};
+
+    struct Pending {
+        units: i32,
+        started: Instant,
+        timeout: Duration,
+        latency: Option<Duration>,
+    }
+
+    pub(super) struct WheelInputProbe {
+        next_sample: i32,
+        background_applied: u64,
+        pending: Option<Pending>,
+    }
+
+    impl WheelInputProbe {
+        pub(super) const fn new() -> Self {
+            Self {
+                next_sample: 0,
+                background_applied: 0,
+                pending: None,
+            }
+        }
+
+        pub(super) fn begin(&mut self, started: Instant, timeout: Duration) -> Option<i32> {
+            if self.pending.is_some() {
+                return None;
+            }
+            // Negative because raw vertical wheel input is up-positive. The
+            // sequence is globally unique across idle/video scenarios, so a
+            // late packet can never satisfy a later probe after a timeout.
+            let units = (-240_i32).checked_sub(self.next_sample.checked_mul(12)?)?;
+            self.next_sample = self.next_sample.checked_add(1)?;
+            self.pending = Some(Pending {
+                units,
+                started,
+                timeout,
+                latency: None,
+            });
+            Some(units)
+        }
+
+        pub(super) fn observe(&mut self, wheel: (i32, i32), buttons: u16, received: Instant) {
+            if buttons & 0x0400 == 0 || buttons & 0x0800 != 0 {
+                return;
+            }
+            if wheel == (-120, 0) {
+                self.background_applied += 1;
+            }
+            if let Some(pending) = &mut self.pending
+                && wheel.0 == pending.units
+                && let Some(latency) = received.checked_duration_since(pending.started)
+                && latency < pending.timeout
+                && pending.latency.is_none()
+            {
+                pending.latency = Some(latency);
+            }
+        }
+
+        pub(super) fn background_applied(&self) -> u64 {
+            self.background_applied
+        }
+
+        pub(super) fn ready(&self) -> bool {
+            self.pending.as_ref().is_some_and(|p| p.latency.is_some())
+        }
+
+        pub(super) fn finish(&mut self) -> Option<Duration> {
+            self.pending.take().and_then(|p| p.latency)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::udp_transport::input_benchmark::workload::Phase;
+        #[test]
+        fn isolated_probes_do_not_prove_background_wheel_load() {
+            let mut probe = WheelInputProbe::new();
+            let start = Instant::now();
+            for _ in 0..32 {
+                let units = probe.begin(start, Duration::from_millis(100)).unwrap();
+                probe.observe((units, 0), 0x0400, start + Duration::from_millis(1));
+                assert!(probe.finish().is_some());
+            }
+            assert_eq!(probe.background_applied(), 0);
+            assert!(
+                !Phase::measured(
+                    [0; 3],
+                    [0; 3],
+                    probe.background_applied(),
+                    Duration::from_secs(2),
+                    30.0
+                )
+                .complete
+            );
+            for _ in 0..60 {
+                probe.observe((-120, 0), 0x0400, start);
+            }
+            assert!(
+                Phase::measured(
+                    [0; 3],
+                    [60, 60, 0],
+                    probe.background_applied(),
+                    Duration::from_secs(2),
+                    30.0
+                )
+                .complete
+            );
+            assert!(
+                !Phase::measured([0; 3], [60, 60, 0], 10, Duration::from_secs(2), 30.0).complete
+            );
         }
     }
 }
@@ -415,6 +779,7 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 mod windows {
     use super::super::*;
     use super::raw_input_probe::{Packet as RawPacket, RawInputProbe};
+    use super::wheel_input_probe::WheelInputProbe;
     use super::*;
     use ::windows::Win32::Foundation::{
         HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -449,6 +814,7 @@ mod windows {
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
     static RAW_INPUT_PROBE: Mutex<RawInputProbe> = Mutex::new(RawInputProbe::new());
+    static WHEEL_INPUT_PROBE: Mutex<WheelInputProbe> = Mutex::new(WheelInputProbe::new());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -473,8 +839,15 @@ mod windows {
         mouse_down_host_queue_ms: Vec<f64>,
         mouse_up_host_queue_ms: Vec<f64>,
         isolated_relative_raw_input_udp_ms: Vec<f64>,
+        wheel_host_queue_ms: Vec<f64>,
+        wheel_phases: std::collections::BTreeMap<String, workload::Phase>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
+        encoder_frames: u64,
+        encoder_bytes: u64,
+        encoder_enabled: bool,
+        encoder_workload: &'static str,
+        encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
 
     #[derive(Serialize)]
@@ -538,6 +911,24 @@ mod windows {
         ]
     }
 
+    fn compact_f64(value: f64) -> Vec<u8> {
+        let mut bytes = value.to_be_bytes().to_vec();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        bytes
+    }
+
+    fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+        let xb = compact_f64(dx);
+        let yb = compact_f64(dy);
+        let mut out = vec![4, 0, 0, 0, 0, (xb.len() | (yb.len() << 4)) as u8];
+        out.extend(xb);
+        out.extend(yb);
+        out.push(0x40);
+        out
+    }
+
     fn cursor_pos() -> Point {
         let mut point = Point::default();
         unsafe { GetCursorPos(&mut point) };
@@ -567,10 +958,24 @@ mod windows {
         }
         // Read the union only after checking its type and complete mouse size.
         let mouse = unsafe { packet.data.mouse };
+        let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+        let button_data = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16 as i32;
         RawPacket::Mouse {
             relative: mouse.usFlags == MOUSE_MOVE_RELATIVE,
-            buttons: unsafe { mouse.Anonymous.Anonymous.usButtonFlags },
+            buttons,
             delta: (mouse.lLastX, mouse.lLastY),
+            wheel: (
+                if buttons & 0x0400 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+                if buttons & 0x0800 != 0 {
+                    button_data
+                } else {
+                    0
+                },
+            ),
         }
     }
 
@@ -582,10 +987,14 @@ mod windows {
     ) -> LRESULT {
         if message == WM_INPUT {
             let packet = read_raw_packet(lparam);
-            RAW_INPUT_PROBE
-                .lock()
-                .unwrap()
-                .observe(packet, Instant::now());
+            let received = Instant::now();
+            RAW_INPUT_PROBE.lock().unwrap().observe(packet, received);
+            if let RawPacket::Mouse { buttons, wheel, .. } = packet {
+                WHEEL_INPUT_PROBE
+                    .lock()
+                    .unwrap()
+                    .observe(wheel, buttons, received);
+            }
         }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
@@ -813,6 +1222,9 @@ mod windows {
         clip_cursor: bool,
         session: Option<UdpHostSession>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
+        desktop_restored: bool,
+        stop_signal: Arc<AtomicBool>,
+        encoder_threads: Vec<workload::NativeLoad>,
     }
 
     impl ScenarioGuard {
@@ -828,13 +1240,34 @@ mod windows {
                 clip_cursor: false,
                 session: None,
                 tasks: Vec::new(),
+                encoder_threads: Vec::new(),
+                stop_signal: Arc::new(AtomicBool::new(false)),
+                desktop_restored: false,
             })
         }
 
+        fn restore_desktop(&mut self) {
+            if self.desktop_restored {
+                return;
+            }
+            self.desktop_restored = true;
+            if self.clip_cursor {
+                let _ = unsafe { ClipCursor(None) };
+            }
+            if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
+                eprintln!("cannot restore cursor position");
+            }
+            // Restore input state before any wait for the window owner.
+            drop(self.window.take());
+        }
+
         async fn stop(&mut self) -> anyhow::Result<()> {
+            self.stop_signal.store(true, AtomicOrdering::Release);
             let mut failure = None;
-            for task in self.tasks.drain(..) {
+            for task in &self.tasks {
                 task.abort();
+            }
+            for task in self.tasks.drain(..) {
                 match tokio::time::timeout(WS_DEADLINE, task).await {
                     Ok(Err(error)) if !error.is_cancelled() => {
                         failure = Some(anyhow::anyhow!("benchmark load panicked: {error}"))
@@ -846,25 +1279,27 @@ mod windows {
             if let Some(session) = self.session.take() {
                 tokio::time::timeout(WS_DEADLINE * 2, session.close()).await?;
             }
+            self.restore_desktop();
+            for mut thread in self.encoder_threads.drain(..) {
+                if let Err(error) = thread.finish() {
+                    failure = Some(error);
+                }
+            }
             failure.map_or(Ok(()), Err)
         }
     }
 
     impl Drop for ScenarioGuard {
         fn drop(&mut self) {
+            self.stop_signal.store(true, AtomicOrdering::Release);
             for task in &self.tasks {
                 task.abort();
             }
             // UdpHostSession::drop revokes input and aborts its workers.
             drop(self.session.take());
-            if self.clip_cursor {
-                let _ = unsafe { ClipCursor(None) };
-            }
-            if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
-                eprintln!("cannot restore cursor position");
-            }
-            // Restore input state before any wait for the window owner.
-            drop(self.window.take());
+            self.restore_desktop();
+            // Input release, cursor, and window cleanup precede bounded native waits.
+            self.encoder_threads.clear();
         }
     }
 
@@ -889,6 +1324,7 @@ mod windows {
         Cursor(Point),
         Key { vk: i32, down: bool },
         RawMouse,
+        RawWheel,
     }
 
     impl Probe {
@@ -900,6 +1336,7 @@ mod windows {
                 }
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
+                Self::RawWheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
             }
         }
     }
@@ -1024,6 +1461,107 @@ mod windows {
         })
     }
 
+    fn spawn_encoder_input_load(
+        stop: Arc<AtomicBool>,
+        frames: Arc<std::sync::atomic::AtomicU64>,
+        bytes: Arc<std::sync::atomic::AtomicU64>,
+        progress: Arc<workload::EncoderProgress>,
+    ) -> workload::NativeLoad {
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("nanoctl-input-bench-encoder".into())
+            .spawn(move || {
+                // Production streaming workers use a high-resolution timer and
+                // MMCSS; the synthetic load must compete under the same
+                // scheduling environment instead of measuring an artificially
+                // weak encoder thread.
+                #[cfg(windows)]
+                let _timer_resolution = crate::media::TimerResolutionGuard::acquire();
+                let _mmcss = crate::media::register_mmcss();
+                const WIDTH: u32 = 1920;
+                const HEIGHT: u32 = 1080;
+                let width = WIDTH as usize;
+                let height = HEIGHT as usize;
+                let mut base = vec![0_u8; width * height * 4];
+                // Deterministic high-frequency texture: dense detail keeps the
+                // encoder honest better than flat synthetic color blocks.
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = (y * width + x) * 4;
+                        let noise =
+                            ((x as u32).wrapping_mul(37) ^ (y as u32).wrapping_mul(91)) as u8;
+                        base[offset] = ((x / 7 + y / 3) as u8).wrapping_add(noise);
+                        base[offset + 1] = ((x / 5 + y / 11) as u8).wrapping_add(noise / 2);
+                        base[offset + 2] = ((x / 13 + y / 17) as u8).wrapping_add(255 - noise);
+                        base[offset + 3] = 255;
+                    }
+                }
+                let mut frame = vec![0_u8; width * height * 4];
+                let mut encoder = crate::media::EncoderBackend::software_selected(
+                    false,
+                    25_000,
+                    60,
+                    crate::config::LatencyMode::Responsiveness,
+                    (WIDTH, HEIGHT),
+                )?;
+                let frame_interval = workload::ENCODER_INTERVAL;
+                let mut index = 0_u32;
+                while !worker_stop.load(AtomicOrdering::Acquire) {
+                    let started = Instant::now();
+                    progress.attempt(started);
+                    // Horizontal camera pan makes most macroblocks move every frame,
+                    // while the moving sprites add localized occlusion/detail.
+                    let shift = ((index as usize) * 7) % width;
+                    for y in 0..height {
+                        let row = y * width * 4;
+                        let split = row + (width - shift) * 4;
+                        let next = row + width * 4;
+                        frame[row + shift * 4..next].copy_from_slice(&base[row..split]);
+                        frame[row..row + shift * 4].copy_from_slice(&base[split..next]);
+                    }
+                    for sprite in 0..5_u32 {
+                        let sx = ((index.wrapping_mul(11 + sprite * 5) + sprite * 311) as usize)
+                            % (width - 180);
+                        let sy = ((index.wrapping_mul(7 + sprite * 3) + sprite * 197) as usize)
+                            % (height - 120);
+                        for y in sy..sy + 120 {
+                            for x in sx..sx + 180 {
+                                let offset = (y * width + x) * 4;
+                                frame[offset] = (x as u8).wrapping_add(index as u8);
+                                frame[offset + 1] = (y as u8).wrapping_add(sprite as u8 * 31);
+                                frame[offset + 2] = 255_u8.wrapping_sub(index as u8);
+                                frame[offset + 3] = 255;
+                            }
+                        }
+                    }
+                    let image =
+                        crate::display::ImageBuffer::from_raw(WIDTH, HEIGHT, frame.as_slice())
+                            .ok_or_else(|| anyhow::anyhow!("invalid synthetic encoder frame"))?;
+                    let encoded = encoder.encode(&image);
+                    progress.record(
+                        started,
+                        Instant::now(),
+                        encoded
+                            .as_ref()
+                            .map(|output| output.bytes.len())
+                            .map_err(|_| ()),
+                    );
+                    let encoded = encoded?;
+                    if !encoded.bytes.is_empty() {
+                        frames.fetch_add(1, AtomicOrdering::Relaxed);
+                        bytes.fetch_add(encoded.bytes.len() as u64, AtomicOrdering::Relaxed);
+                    }
+                    index = index.wrapping_add(1);
+                    if started.elapsed() < frame_interval {
+                        std::thread::sleep(frame_interval - started.elapsed());
+                    }
+                }
+                Ok(())
+            })
+            .expect("cannot spawn input benchmark encoder thread");
+        workload::NativeLoad::new(stop, thread)
+    }
+
     fn spawn_udp_drain(
         client: Arc<tokio::net::UdpSocket>,
         stop: Arc<AtomicBool>,
@@ -1090,6 +1628,35 @@ mod windows {
             latencies.record(Some(latency));
         }
         Ok(latencies)
+    }
+
+    async fn measure_wheel(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+    ) -> anyhow::Result<Option<Duration>> {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let expected_raw_units = WHEEL_INPUT_PROBE
+            .lock()
+            .unwrap()
+            .begin(started, timeout)
+            .ok_or_else(|| anyhow::anyhow!("wheel raw-input probe busy"))?;
+        let viewer_units = -expected_raw_units;
+        let pixels = f64::from(viewer_units) / 1.2;
+        anyhow::ensure!(
+            (pixels * 1.2).round() as i32 == viewer_units,
+            "wheel probe pixel conversion is not exact"
+        );
+        let payload = encode_wheel_relative(0.0, pixels);
+        let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+        client.send_to(&packet, host).await?;
+        let _ = observer.measure(Probe::RawWheel, started, timeout).await;
+        // Missing samples are meaningful under wheel load: the production lane
+        // may coalesce one scroll event over another. Record the timeout as a
+        // missing sample instead of aborting the whole scenario.
+        Ok(WHEEL_INPUT_PROBE.lock().unwrap().finish())
     }
 
     async fn measure_key(
@@ -1218,10 +1785,24 @@ mod windows {
             .expect("hello ack")
             .unwrap();
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = guard.stop_signal.clone();
         let drain = spawn_udp_drain(client.clone(), stop.clone());
         let video =
             video_load.then(|| spawn_gaming_video_load(session.test_sink.clone(), stop.clone()));
+        let encoder_enabled =
+            video_load && std::env::var_os("NANOCTL_INPUT_BENCH_ENCODER").is_some();
+        let encoder_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let encoder_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let encoder_progress = Arc::new(workload::EncoderProgress::default());
+        let mut encoder_phases = std::collections::BTreeMap::new();
+        if encoder_enabled {
+            guard.encoder_threads.push(spawn_encoder_input_load(
+                stop.clone(),
+                encoder_frames.clone(),
+                encoder_bytes.clone(),
+                encoder_progress.clone(),
+            ));
+        }
 
         // Background mouse motion is part of the gaming workload: discrete WASD and
         // click events must not queue behind a 120 Hz aim stream.
@@ -1244,6 +1825,35 @@ mod windows {
                 }
                 tokio::time::sleep(Duration::from_micros(8_333)).await;
             }
+        });
+
+        // Precision/continuous scrolling is part of the harder controller-and-mouse
+        // workload. One full notch at jittered 30 Hz has raw delta -120.
+        // Isolated probes use unique deltas of -240 or less.
+        let wheel_pause = Arc::new(AtomicBool::new(false));
+        let wheel_sends = Arc::new(workload::Sends::default());
+        let wheel = video_load.then(|| {
+            let sends = wheel_sends.clone();
+            let wheel_client = client.clone();
+            let wheel_stop = stop.clone();
+            let payload = encode_wheel_relative(0.0, 100.0);
+            let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+            let wheel_paused = wheel_pause.clone();
+            tokio::spawn(async move {
+                // Keep the mean near 30 Hz but decorrelate wheel events from the
+                // fixed key/pointer probe cadence. An exactly periodic stream can
+                // otherwise phase-lock with the benchmark and manufacture
+                // interference that a human scroll burst does not have.
+                let mut jitter = 0x9e3779b9_u32;
+                while !wheel_stop.load(AtomicOrdering::Acquire) {
+                    if !wheel_paused.load(AtomicOrdering::Acquire) {
+                        sends.record(wheel_client.send_to(&packet, host).await.is_ok());
+                    }
+                    jitter = jitter.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let period_micros = 25_000 + u64::from(jitter >> 24) * 60;
+                    tokio::time::sleep(Duration::from_micros(period_micros)).await;
+                }
+            })
         });
 
         let gamepad_reports = std::env::var_os("NANOCTL_INPUT_BENCH_GAMEPAD").map(|_| {
@@ -1287,6 +1897,9 @@ mod windows {
         }
         guard.tasks.push(motion);
         guard.tasks.push(drain);
+        if let Some(wheel) = wheel {
+            guard.tasks.push(wheel);
+        }
         if let Some(video) = video {
             guard.tasks.push(video);
         }
@@ -1303,6 +1916,7 @@ mod windows {
         // and injection latency rather than coalescing drops; keys and clicks below
         // still run against the active 120 Hz stream.
         motion_pause.store(true, AtomicOrdering::Release);
+        wheel_pause.store(true, AtomicOrdering::Release);
         tokio::time::sleep(Duration::from_millis(20)).await;
         // Absolute probes target the whole primary display. Re-clip and recenter
         // before the pointer-lock motion stream and click measurements resume.
@@ -1318,6 +1932,7 @@ mod windows {
         // aim and absolute input without treating a sleep as a queue barrier.
         let relative_raw = measure_relative_raw_input(&observer, &client, host, token, 96).await?;
         motion_pause.store(false, AtomicOrdering::Release);
+        wheel_pause.store(false, AtomicOrdering::Release);
         let keys = [
             (VK_W, "KeyW", "w"),
             (VK_A, "KeyA", "a"),
@@ -1326,18 +1941,39 @@ mod windows {
         ];
         let mut key_downs = Measurements::default();
         let mut key_ups = Measurements::default();
+        let mut wheel_phases = std::collections::BTreeMap::new();
         let mut gamepad_phases = std::collections::BTreeMap::new();
         let gamepad_start = gamepad_reports
             .as_ref()
             .map(std::fs::read_to_string)
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for index in 0..48 {
             let (vk, code, key) = keys[index % keys.len()];
             let (down, up) = measure_key(&observer, session, code, key, vk).await?;
             key_downs.record(Some(down));
             key_ups.record(Some(up));
+        }
+        if encoder_enabled {
+            encoder_phases.insert("keys".into(), encoder_progress.end_phase(Instant::now()));
+        }
+        if video_load {
+            wheel_phases.insert(
+                "keys".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
         }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
@@ -1356,15 +1992,34 @@ mod windows {
             .map(std::fs::read_to_string)
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for _ in 0..32 {
             let (down, up) = measure_click(&observer, session, true).await?;
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
         }
-
+        if encoder_enabled {
+            encoder_phases.insert("clicks".into(), encoder_progress.end_phase(Instant::now()));
+        }
+        if video_load {
+            wheel_phases.insert(
+                "clicks".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
+        }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
                 "clicks".into(),
@@ -1377,13 +2032,69 @@ mod windows {
                 ),
             );
         }
+        let gamepad_start = gamepad_reports
+            .as_ref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let sends_start = gamepad_sends.snapshot();
+        let wheel_sends_start = wheel_sends.snapshot();
+        let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
+        let phase_started = Instant::now();
+        let mut wheels = Measurements::default();
+        // Keep the measured window long enough to observe the concurrent load.
+        let mut wheel_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+        wheel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
+        for _ in 0..32 {
+            wheel_tick.tick().await;
+            wheels.record_capped(
+                measure_wheel(&observer, &client, host, token).await?,
+                Duration::from_millis(100),
+            );
+        }
+        if encoder_enabled {
+            encoder_phases.insert("wheels".into(), encoder_progress.end_phase(Instant::now()));
+        }
+        if video_load {
+            wheel_phases.insert(
+                "wheels".into(),
+                workload::Phase::measured(
+                    wheel_sends_start,
+                    wheel_sends.snapshot(),
+                    WHEEL_INPUT_PROBE.lock().unwrap().background_applied() - wheel_applied_start,
+                    phase_started.elapsed(),
+                    30.0,
+                ),
+            );
+        }
+        if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
+            gamepad_phases.insert(
+                "wheels".into(),
+                workload::Phase::measured(
+                    sends_start,
+                    gamepad_sends.snapshot(),
+                    workload::gamepad_since(path, start)?,
+                    phase_started.elapsed(),
+                    120.0,
+                ),
+            );
+        }
+
         stop.store(true, AtomicOrdering::Release);
         guard.stop().await?;
+        anyhow::ensure!(
+            wheel_phases.values().all(|phase| phase.complete),
+            "wheel load incomplete during measured phases: {wheel_phases:?}"
+        );
         let gamepad_report_count = gamepad_phases.values().map(|phase| phase.applied).sum();
         anyhow::ensure!(
             gamepad_phases.values().all(|phase| phase.complete),
             "gamepad load incomplete during measured phases: {gamepad_phases:?}"
         );
+        // A slow encoder remains counterevidence in the report. The A/B runner
+        // must mark all latency comparisons unverified for incomplete phases.
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -1392,6 +2103,7 @@ mod windows {
             ("key_up_host_queue", &key_ups),
             ("mouse_down_host_queue", &mouse_downs),
             ("mouse_up_host_queue", &mouse_ups),
+            ("wheel_host_queue", &wheels),
         ] {
             summaries.insert(format!("{label}.{name}"), measurements.summary()?);
         }
@@ -1429,8 +2141,20 @@ mod windows {
                     .iter()
                     .map(|d| d.as_secs_f64() * 1_000.0)
                     .collect(),
+                wheel_host_queue_ms: wheels
+                    .samples
+                    .iter()
+                    .map(|d| d.as_secs_f64() * 1_000.0)
+                    .collect(),
                 gamepad_reports: gamepad_report_count,
                 gamepad_phases,
+                wheel_phases,
+                encoder_frames: encoder_frames.load(AtomicOrdering::Relaxed),
+                encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
+                encoder_enabled,
+                encoder_workload: "deterministic 1080p software H.264 CPU stress at 60 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_phases,
+
             },
         );
         Ok(())
@@ -1464,7 +2188,7 @@ mod windows {
             .await
             .unwrap();
         run_scenario(
-            "gaming_video_1080p60_25mbps_motion120hz",
+            "gaming_video_1080p60_25mbps_motion120hz_wheel30hz",
             true,
             &mut scenarios,
             &mut summaries,
@@ -1474,7 +2198,7 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 3,
+            schema_version: 4,
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,
