@@ -1044,7 +1044,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timed_out_stop_request_cleans_up_its_request_and_ack_files() {
         let temporary = tempfile::tempdir().expect("temporary service directory");
         let paths = ServiceControlPaths::in_directory(temporary.path().to_owned());
@@ -1056,7 +1056,7 @@ mod tests {
 
         let mut stop = Box::pin(request_stop_with_paths(
             paths.clone(),
-            Duration::from_millis(120),
+            Duration::from_secs(30),
             || Ok(LegacyStopOutcome::NotNeeded),
         ));
         // Poll once to publish the request and enter the wait for the service lock.
@@ -1072,6 +1072,7 @@ mod tests {
         assert!(control.take_stop_request().expect("acknowledge stop"));
         assert!(requests[0].acknowledged());
 
+        tokio::time::advance(Duration::from_secs(30)).await;
         let result = stop.await;
         assert!(
             result.is_err(),
