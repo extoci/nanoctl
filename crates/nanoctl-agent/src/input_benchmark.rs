@@ -215,6 +215,71 @@ mod workload {
         pixel_format: "rgba",
     };
 
+    #[derive(Clone, Debug, Default, Serialize)]
+    pub(super) struct BackendHistory {
+        segments: Vec<BackendSegment>,
+        transitions: usize,
+        mixed: bool,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    struct BackendSegment {
+        backend: &'static str,
+        attempted: u64,
+        nonempty_frames: u64,
+        empty_outputs: u64,
+        failed: u64,
+    }
+
+    impl BackendHistory {
+        fn record(&mut self, backends: &[&'static str], output: Result<usize, ()>) {
+            for (index, &backend) in backends.iter().enumerate() {
+                if self
+                    .segments
+                    .last()
+                    .is_none_or(|last| last.backend != backend)
+                {
+                    self.segments.push(BackendSegment {
+                        backend,
+                        attempted: 0,
+                        nonempty_frames: 0,
+                        empty_outputs: 0,
+                        failed: 0,
+                    });
+                }
+                let segment = self.segments.last_mut().unwrap();
+                segment.attempted += 1;
+                // Earlier attempts failed inside the encoder, even if the
+                // fallback succeeded and the outer encode call returned Ok.
+                match if index + 1 == backends.len() {
+                    output
+                } else {
+                    Err(())
+                } {
+                    Ok(0) => segment.empty_outputs += 1,
+                    Ok(_) => segment.nonempty_frames += 1,
+                    Err(()) => segment.failed += 1,
+                }
+            }
+            self.transitions = self.segments.len().saturating_sub(1);
+            self.mixed = self.transitions > 0;
+        }
+
+        pub fn label(&self) -> &'static str {
+            if self.mixed {
+                "mixed"
+            } else {
+                self.final_backend()
+            }
+        }
+
+        pub fn final_backend(&self) -> &'static str {
+            self.segments
+                .last()
+                .map_or("uninitialized", |last| last.backend)
+        }
+    }
+
     #[derive(Debug, Serialize)]
     pub(super) struct EncoderPhase {
         pub seconds: f64,
@@ -229,6 +294,7 @@ mod workload {
         pub missed_deadlines: u64,
         pub max_progress_gap_ms: f64,
         pub complete: bool,
+        pub backend_history: BackendHistory,
         #[serde(skip)]
         started: std::time::Instant,
         #[serde(skip)]
@@ -236,11 +302,17 @@ mod workload {
     }
 
     #[derive(Default)]
-    pub(super) struct EncoderProgress(std::sync::Mutex<Option<EncoderPhase>>);
+    pub(super) struct EncoderProgress(std::sync::Mutex<EncoderState>);
+
+    #[derive(Default)]
+    struct EncoderState {
+        phase: Option<EncoderPhase>,
+        backends: BackendHistory,
+    }
 
     impl EncoderProgress {
         pub fn begin_phase(&self, now: std::time::Instant) {
-            *self.0.lock().unwrap() = Some(EncoderPhase {
+            self.0.lock().unwrap().phase = Some(EncoderPhase {
                 seconds: 0.0,
                 configured_fps: 60,
                 expected_frames: 0,
@@ -253,12 +325,13 @@ mod workload {
                 missed_deadlines: 0,
                 max_progress_gap_ms: 0.0,
                 complete: false,
+                backend_history: BackendHistory::default(),
                 started: now,
                 last_progress: now,
             });
         }
         pub fn attempt(&self, now: std::time::Instant) {
-            if let Some(phase) = self.0.lock().unwrap().as_mut()
+            if let Some(phase) = self.0.lock().unwrap().phase.as_mut()
                 && now >= phase.started
             {
                 phase.attempted += 1;
@@ -270,9 +343,26 @@ mod workload {
             finished: std::time::Instant,
             output: Result<usize, ()>,
         ) {
-            if let Some(phase) = self.0.lock().unwrap().as_mut()
+            self.record_with_backends(started, finished, output, &[]);
+        }
+
+        pub fn backend_history(&self) -> BackendHistory {
+            self.0.lock().unwrap().backends.clone()
+        }
+
+        pub fn record_with_backends(
+            &self,
+            started: std::time::Instant,
+            finished: std::time::Instant,
+            output: Result<usize, ()>,
+            backends: &[&'static str],
+        ) {
+            let mut state = self.0.lock().unwrap();
+            state.backends.record(backends, output);
+            if let Some(phase) = state.phase.as_mut()
                 && started >= phase.started
             {
+                phase.backend_history.record(backends, output);
                 if finished.duration_since(started) > ENCODER_INTERVAL {
                     phase.missed_deadlines += 1;
                 }
@@ -295,6 +385,7 @@ mod workload {
                 .0
                 .lock()
                 .unwrap()
+                .phase
                 .take()
                 .expect("encoder phase started");
             phase.seconds = now.duration_since(phase.started).as_secs_f64();
@@ -419,6 +510,51 @@ mod workload {
             assert!(!stalled.complete);
             assert_eq!(stalled.nonempty_frames, 0);
             assert_eq!(stalled.max_progress_gap_ms, 1000.0);
+        }
+
+        #[test]
+        fn backend_history_keeps_hidden_failures_and_excludes_warmup_from_phases() {
+            let progress = EncoderProgress::default();
+            let start = std::time::Instant::now();
+            progress.record_with_backends(start, start, Ok(100), &["hardware-a"]);
+            progress.begin_phase(start + Duration::from_secs(1));
+            // A warmup encode that finishes after begin_phase is still warmup.
+            progress.record_with_backends(
+                start,
+                start + Duration::from_secs(1),
+                Ok(100),
+                &["hardware-a"],
+            );
+            let frame = start + Duration::from_secs(1);
+            progress.attempt(frame);
+            progress.record_with_backends(
+                frame,
+                frame + Duration::from_millis(1),
+                Ok(100),
+                &["hardware-a", "hardware-b", "software-openh264"],
+            );
+            let phase = progress.end_phase(frame + Duration::from_millis(16));
+            assert_eq!(phase.failed, 0);
+            assert_eq!(phase.nonempty_frames, 1);
+            assert_eq!(phase.backend_history.label(), "mixed");
+            assert_eq!(phase.backend_history.transitions, 2);
+            assert_eq!(phase.backend_history.segments[0].failed, 1);
+            assert_eq!(phase.backend_history.segments[0].attempted, 1);
+            assert_eq!(phase.backend_history.segments[1].failed, 1);
+            assert_eq!(phase.backend_history.segments[2].nonempty_frames, 1);
+            assert_eq!(progress.backend_history().segments[0].attempted, 3);
+
+            progress.begin_phase(frame + Duration::from_secs(1));
+            let next = frame + Duration::from_secs(1);
+            progress.attempt(next);
+            progress.record_with_backends(next, next, Ok(100), &["software-openh264"]);
+            let phase = progress.end_phase(next + Duration::from_millis(16));
+            assert!(!phase.backend_history.mixed);
+            assert_eq!(phase.backend_history.final_backend(), "software-openh264");
+            assert_eq!(phase.backend_history.segments.len(), 1);
+            let retained = serde_json::to_value(progress.backend_history()).unwrap();
+            assert_eq!(retained["mixed"], true);
+            assert_eq!(retained["segments"][0]["failed"], 1);
         }
 
         #[test]
@@ -894,7 +1030,11 @@ mod windows {
         encoder_bytes: u64,
         encoder_enabled: bool,
         encoder_identity: Option<workload::EncoderIdentity>,
-        encoder_workload: &'static str,
+        encoder_backend: String,
+        encoder_requested_backend: &'static str,
+        encoder_final_backend: &'static str,
+        encoder_backend_history: workload::BackendHistory,
+        encoder_workload: String,
         encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
 
@@ -1509,11 +1649,38 @@ mod windows {
         })
     }
 
+    #[derive(Clone, Copy)]
+    enum BenchmarkEncoderBackend {
+        Software,
+        Production,
+    }
+
+    impl BenchmarkEncoderBackend {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Software => "software",
+                Self::Production => "production",
+            }
+        }
+    }
+
+    fn benchmark_encoder_backend() -> anyhow::Result<BenchmarkEncoderBackend> {
+        match std::env::var("NANOCTL_INPUT_BENCH_ENCODER_BACKEND")
+            .as_deref()
+            .unwrap_or("software")
+        {
+            "software" => Ok(BenchmarkEncoderBackend::Software),
+            "production" | "auto" => Ok(BenchmarkEncoderBackend::Production),
+            other => anyhow::bail!("unsupported input benchmark encoder backend {other:?}"),
+        }
+    }
+
     fn spawn_encoder_input_load(
         stop: Arc<AtomicBool>,
         frames: Arc<std::sync::atomic::AtomicU64>,
         bytes: Arc<std::sync::atomic::AtomicU64>,
         progress: Arc<workload::EncoderProgress>,
+        backend: BenchmarkEncoderBackend,
     ) -> workload::NativeLoad {
         let worker_stop = stop.clone();
         let thread = std::thread::Builder::new()
@@ -1553,13 +1720,25 @@ mod windows {
                     }
                 }
                 let mut frame = vec![0_u8; width * height * 4];
-                let mut encoder = crate::media::EncoderBackend::software_selected(
-                    false,
-                    workload::ENCODER_IDENTITY.bitrate_kbps,
-                    workload::ENCODER_IDENTITY.configured_fps,
-                    crate::config::LatencyMode::Responsiveness,
-                    (WIDTH, HEIGHT),
-                )?;
+                let mut encoder = match backend {
+                    BenchmarkEncoderBackend::Software => {
+                        crate::media::EncoderBackend::software_selected(
+                            false,
+                            workload::ENCODER_IDENTITY.bitrate_kbps,
+                            workload::ENCODER_IDENTITY.configured_fps,
+                            crate::config::LatencyMode::Responsiveness,
+                            (WIDTH, HEIGHT),
+                        )?
+                    }
+                    BenchmarkEncoderBackend::Production => {
+                        crate::media::EncoderBackend::production_selected(
+                            workload::ENCODER_IDENTITY.bitrate_kbps,
+                            workload::ENCODER_IDENTITY.configured_fps,
+                            crate::config::LatencyMode::Responsiveness,
+                            (WIDTH, HEIGHT),
+                        )?
+                    }
+                };
                 let frame_interval = workload::ENCODER_INTERVAL;
                 let mut index = 0_u32;
                 while !worker_stop.load(AtomicOrdering::Acquire) {
@@ -1593,14 +1772,15 @@ mod windows {
                     let image =
                         crate::display::ImageBuffer::from_raw(WIDTH, HEIGHT, frame.as_slice())
                             .ok_or_else(|| anyhow::anyhow!("invalid synthetic encoder frame"))?;
-                    let encoded = encoder.encode(&image);
-                    progress.record(
+                    let (encoded, backends) = encoder.encode_with_backend_history(&image);
+                    progress.record_with_backends(
                         started,
                         Instant::now(),
                         encoded
                             .as_ref()
                             .map(|output| output.bytes.len())
                             .map_err(|_| ()),
+                        &backends,
                     );
                     let encoded = encoded?;
                     if !encoded.bytes.is_empty() {
@@ -1850,6 +2030,11 @@ mod windows {
         let encoder_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let encoder_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let encoder_progress = Arc::new(workload::EncoderProgress::default());
+        let encoder_backend = if encoder_enabled {
+            benchmark_encoder_backend()?
+        } else {
+            BenchmarkEncoderBackend::Software
+        };
         let mut encoder_phases = std::collections::BTreeMap::new();
         if encoder_enabled {
             guard.encoder_threads.push(spawn_encoder_input_load(
@@ -1857,6 +2042,7 @@ mod windows {
                 encoder_frames.clone(),
                 encoder_bytes.clone(),
                 encoder_progress.clone(),
+                encoder_backend,
             ));
         }
 
@@ -2209,7 +2395,15 @@ mod windows {
                 encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
                 encoder_enabled,
                 encoder_identity: encoder_enabled.then_some(workload::ENCODER_IDENTITY),
-                encoder_workload: "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_backend: if encoder_enabled { encoder_progress.backend_history().label() } else { "disabled" }.to_owned(),
+                encoder_requested_backend: if encoder_enabled { encoder_backend.name() } else { "disabled" },
+                encoder_final_backend: if encoder_enabled { encoder_progress.backend_history().final_backend() } else { "disabled" },
+                encoder_backend_history: encoder_progress.backend_history(),
+                encoder_workload: match encoder_backend {
+                    BenchmarkEncoderBackend::Software => "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
+                    BenchmarkEncoderBackend::Production => "deterministic 1080p production-selected H.264 stress targeting 60 fps; completion proves at least 45 fps; no capture or delivery of encoded output",
+                }
+                .to_owned(),
                 encoder_phases,
 
             },

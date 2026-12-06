@@ -11,11 +11,16 @@ import bench_agent_input_ab as bench
 
 class InputBenchmarkTests(unittest.TestCase):
     def encoder_rows(self):
+        history = {"segments": [{"backend": "software-openh264", "attempted": 60,
+                                 "nonempty_frames": 45, "empty_outputs": 15, "failed": 0}],
+                   "transitions": 0, "mixed": False}
         phase = {"seconds": 1.0, "configured_fps": 60, "attempted": 60,
                  "nonempty_frames": 45, "empty_outputs": 15, "failed": 0,
                  "bytes": 45000, "nonempty_fps": 45.0, "missed_deadlines": 0,
-                 "complete": True}
+                 "complete": True, "backend_history": history}
         workload = {"verified": True, "requested": {"encoder": True},
+                    "encoder_requested_backend": "software", "encoder_expected_backend": "software",
+                    "encoder_backend_history": history,
                     "encoder_identity": {"scene": "tiles-pan-sprites-v1", "width": 1920,
                                          "height": 1080, "configured_fps": 60,
                                          "bitrate_kbps": 25000, "codec": "h264",
@@ -23,6 +28,65 @@ class InputBenchmarkTests(unittest.TestCase):
                     "encoder_phases": {name: dict(phase) for name in ("keys", "clicks", "wheels")}}
         return [{"side": side, "workload": json.loads(json.dumps(workload))}
                 for side in ("baseline", "candidate")]
+
+    def test_backend_mode_and_actual_history_are_required_for_claims(self):
+        for field in ("encoder_requested_backend", "encoder_backend_history"):
+            rows = self.encoder_rows()
+            del rows[0]["workload"][field]
+            self.assertFalse(bench.workloads_verified(rows), field)
+        rows = self.encoder_rows()
+        rows[1]["workload"]["encoder_requested_backend"] = "production"
+        self.assertFalse(bench.workloads_verified(rows))
+        rows = self.encoder_rows()
+        rows[1]["workload"]["encoder_phases"]["keys"]["backend_history"]["segments"][0]["backend"] = "hardware-mf"
+        self.assertFalse(bench.workloads_verified(rows))
+        rows = self.encoder_rows()
+        for row in rows:
+            row["workload"]["encoder_requested_backend"] = "production"
+            row["workload"]["encoder_expected_backend"] = "production"
+        # Production may legitimately select software on both sides.
+        self.assertTrue(bench.workloads_verified(rows))
+
+    def test_equal_fps_cannot_hide_backend_changes_or_different_fallback_timing(self):
+        rows = self.encoder_rows()
+        for phase in rows[1]["workload"]["encoder_phases"].values():
+            phase["backend_history"]["segments"][0]["backend"] = "software-x264"
+        rows[1]["workload"]["encoder_backend_history"]["segments"][0]["backend"] = "software-x264"
+        self.assertFalse(bench.workloads_verified(rows))
+        rows = self.encoder_rows()
+        for row in rows:
+            workload = row["workload"]
+            workload.update(encoder_requested_backend="production", encoder_expected_backend="production")
+            for history in [workload["encoder_backend_history"]] + [phase["backend_history"] for phase in workload["encoder_phases"].values()]:
+                # Hardware fails inside encode, then software returns the frame.
+                history["segments"].insert(0, {"backend": "hardware-mf", "attempted": 1,
+                                               "nonempty_frames": 0, "empty_outputs": 0, "failed": 1})
+                history.update(transitions=1, mixed=True)
+        self.assertTrue(bench.workloads_verified(rows))
+        # Same frame rate and backend sequence, but hardware does half the work
+        # on one side. This is not equivalent measured encoder contention.
+        segments = rows[1]["workload"]["encoder_phases"]["keys"]["backend_history"]["segments"]
+        segments[0].update(attempted=31, nonempty_frames=30)
+        segments[1].update(attempted=30, nonempty_frames=15)
+        self.assertFalse(bench.workloads_verified(rows))
+
+    def test_production_request_cannot_be_ignored_by_an_old_binary(self):
+        data = self.data()
+        scenario = data["scenarios"][bench.SCENARIO]
+        scenario["wheel_phases"] = {name: {"complete": True} for name in ("keys", "clicks", "wheels")}
+        with patch.dict(bench.os.environ, {"NANOCTL_INPUT_BENCH_ENCODER_BACKEND": "production"}, clear=True):
+            missing = bench.workload_evidence(data)
+        self.assertTrue(missing["requested"]["encoder"])
+        self.assertFalse(missing["verified"])
+        fixture = self.encoder_rows()[0]["workload"]
+        scenario.update({key: value for key, value in fixture.items() if key.startswith("encoder_")})
+        scenario["encoder_enabled"] = True
+        for mode in ("production", "auto"):
+            with patch.dict(bench.os.environ, {"NANOCTL_INPUT_BENCH_ENCODER_BACKEND": mode}, clear=True):
+                workload = bench.workload_evidence(data)
+            self.assertFalse(bench.workloads_verified([{"side": side, "workload": workload}
+                                                     for side in ("baseline", "candidate")]))
+            self.assertEqual(workload.get("encoder_expected_backend"), "production")
 
     def test_equal_fps_cannot_certify_different_or_missing_scene_and_settings(self):
         rows = self.encoder_rows()
@@ -147,7 +211,12 @@ class InputBenchmarkTests(unittest.TestCase):
         phase = {"seconds": 2.0, "attempted": 120, "nonempty_frames": 120,
                  "configured_fps": 60, "empty_outputs": 0, "failed": 0,
                  "bytes": 120000, "nonempty_fps": 60.0, "missed_deadlines": 0, "complete": True}
+        history = {"segments": [{"backend": "software-openh264", "attempted": 120,
+                                 "nonempty_frames": 120, "empty_outputs": 0, "failed": 0}],
+                   "transitions": 0, "mixed": False}
+        phase["backend_history"] = history
         scenario.update(encoder_enabled=True, encoder_frames=150, encoder_bytes=150000,
+                        encoder_requested_backend="software", encoder_backend_history=history,
                         encoder_identity=self.encoder_rows()[0]["workload"]["encoder_identity"],
                         encoder_workload="software CPU stress, no capture or encoded delivery",
                         encoder_phases={name: dict(phase) for name in ("keys", "clicks", "wheels")},
