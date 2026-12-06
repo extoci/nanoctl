@@ -1534,6 +1534,9 @@ mod windows {
             key_downs.record(Some(down));
             key_ups.record(Some(up));
         }
+        if video_load {
+            video_delivery.insert("keys", traffic.finish(before_video)?);
+        }
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
             gamepad_phases.insert(
                 "keys".into(),
@@ -1552,9 +1555,6 @@ mod windows {
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
         let phase_started = Instant::now();
-        if video_load {
-            video_delivery.insert("keys", traffic.finish(before_video)?);
-        }
         let before_video = traffic.snapshot();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
@@ -1562,6 +1562,9 @@ mod windows {
             let (down, up) = measure_click(&observer, session, true).await?;
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
+        }
+        if video_load {
+            video_delivery.insert("clicks", traffic.finish(before_video)?);
         }
 
         if let (Some(path), Some(start)) = (&gamepad_reports, &gamepad_start) {
@@ -1575,9 +1578,6 @@ mod windows {
                     120.0,
                 ),
             );
-        }
-        if video_load {
-            video_delivery.insert("clicks", traffic.finish(before_video)?);
         }
         stop.store(true, AtomicOrdering::Release);
         guard.stop().await?;
