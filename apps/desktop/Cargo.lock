@@ -3636,7 +3636,7 @@ dependencies = [
 
 [[package]]
 name = "nanoctl-desktop"
-version = "3.0.0-alpha.46"
+version = "3.0.0-alpha.47"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
