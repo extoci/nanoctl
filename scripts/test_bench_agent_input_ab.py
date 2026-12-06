@@ -10,6 +10,55 @@ import bench_agent_input_ab as bench
 
 
 class InputBenchmarkTests(unittest.TestCase):
+    def encoder_rows(self):
+        phase = {"seconds": 1.0, "configured_fps": 60, "attempted": 60,
+                 "nonempty_frames": 45, "empty_outputs": 15, "failed": 0,
+                 "bytes": 45000, "nonempty_fps": 45.0, "missed_deadlines": 0,
+                 "complete": True}
+        workload = {"verified": True, "requested": {"encoder": True},
+                    "encoder_identity": {"scene": "tiles-pan-sprites-v1", "width": 1920,
+                                         "height": 1080, "configured_fps": 60,
+                                         "bitrate_kbps": 25000, "codec": "h264",
+                                         "latency_mode": "responsiveness", "pixel_format": "rgba"},
+                    "encoder_phases": {name: dict(phase) for name in ("keys", "clicks", "wheels")}}
+        return [{"side": side, "workload": json.loads(json.dumps(workload))}
+                for side in ("baseline", "candidate")]
+
+    def test_equal_fps_cannot_certify_different_or_missing_scene_and_settings(self):
+        rows = self.encoder_rows()
+        self.assertTrue(bench.workloads_verified(rows))
+        for field, value in (("scene", "pixel-noise-v1"), ("bitrate_kbps", 8000)):
+            with self.subTest(field=field):
+                changed = json.loads(json.dumps(rows))
+                changed[0]["workload"]["encoder_identity"][field] = value
+                self.assertFalse(bench.workloads_verified(changed))
+        for row in rows:
+            del row["workload"]["encoder_identity"]
+        self.assertFalse(bench.workloads_verified(rows))
+
+    def test_equal_output_fps_cannot_hide_different_attempts_and_skips(self):
+        rows = self.encoder_rows()
+        rows[1]["workload"]["encoder_phases"]["keys"].update(attempted=45, empty_outputs=0)
+        self.assertFalse(bench.workloads_verified(rows))
+        rows = self.encoder_rows()
+        rows[1]["workload"]["encoder_phases"]["keys"]["missed_deadlines"] = 20
+        self.assertFalse(bench.workloads_verified(rows))
+        rows = self.encoder_rows()
+        del rows[0]["workload"]["encoder_phases"]["keys"]["empty_outputs"]
+        self.assertFalse(bench.workloads_verified(rows))
+
+    def test_benchmark_source_must_match_before_building_either_side(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trees = [Path(temp) / side for side in ("base", "candidate")]
+            for tree, source in zip(trees, (b"old scene", b"new scene")):
+                path = tree / "crates/nanoctl-agent/src/input_benchmark.rs"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(source)
+            with self.assertRaisesRegex(RuntimeError, "same benchmark"):
+                bench.benchmark_source_hash(*trees)
+            (trees[0] / "crates/nanoctl-agent/src/input_benchmark.rs").write_bytes(b"new scene")
+            self.assertEqual(len(bench.benchmark_source_hash(*trees)), 64)
+
     def data(self):
         data = {
             "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
@@ -96,8 +145,10 @@ class InputBenchmarkTests(unittest.TestCase):
         data = self.data()
         scenario = data["scenarios"][bench.SCENARIO]
         phase = {"seconds": 2.0, "attempted": 120, "nonempty_frames": 120,
+                 "configured_fps": 60, "empty_outputs": 0, "failed": 0,
                  "bytes": 120000, "nonempty_fps": 60.0, "missed_deadlines": 0, "complete": True}
         scenario.update(encoder_enabled=True, encoder_frames=150, encoder_bytes=150000,
+                        encoder_identity=self.encoder_rows()[0]["workload"]["encoder_identity"],
                         encoder_workload="software CPU stress, no capture or encoded delivery",
                         encoder_phases={name: dict(phase) for name in ("keys", "clicks", "wheels")},
                         wheel_phases={name: {"complete": True, "attempted": 60, "delivered": 60,
