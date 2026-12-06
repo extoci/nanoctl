@@ -379,6 +379,21 @@ fn is_udp_input_kind(kind: u8) -> bool {
     matches!(kind, 1 | 4 | 11 | 12 | 14 | 17)
 }
 
+fn send_critical_input_retry_wave(
+    retries: &mut VecDeque<(Vec<u8>, u8)>,
+    mut send: impl FnMut(&[u8]),
+) {
+    for _ in 0..retries.len() {
+        let Some((pkt, remaining)) = retries.pop_front() else {
+            break;
+        };
+        send(&pkt);
+        if remaining > 1 {
+            retries.push_back((pkt, remaining - 1));
+        }
+    }
+}
+
 // Decoder submission can succeed without producing a frame. Only output callbacks
 // advance this clock. Packet activity, including Pong, cannot extend the deadline.
 #[derive(Default)]
@@ -981,6 +996,8 @@ async fn connect_once(
     let mut critical_input_retries = VecDeque::new();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
+    // Keep retry waves separate after a stalled media loop.
+    maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
     // Request an initial keyframe immediately after handshake.
@@ -1131,13 +1148,14 @@ async fn connect_once(
                                     // must wait for reliable retransmission.
                                     let _ = socket.send(&pkt).await;
                                     let _ = socket.try_send(&pkt);
-                                    // The existing maintenance tick retries critical input
-                                    // once within 10 ms without a per-event task. Immediate
-                                    // copies cover isolated loss; this spaced copy covers
-                                    // short correlated loss bursts. Keep memory bounded if
-                                    // a viewer generates an unusual input burst.
+                                    // The maintenance tick retries critical input without
+                                    // per-event tasks. Lossless links keep the existing single
+                                    // 10 ms retry; once the video sequence observes loss, four
+                                    // waves cover correlated bursts without changing steady-state
+                                    // lossless traffic. Keep memory bounded during input bursts.
                                     if critical_input_retries.len() < 16 {
-                                        critical_input_retries.push_back(pkt);
+                                        let waves = if video.lost > 0 { 4 } else { 1 };
+                                        critical_input_retries.push_back((pkt, waves));
                                     }
                                 }
                             }
@@ -1184,9 +1202,9 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
-                while let Some(pkt) = critical_input_retries.pop_front() {
-                    let _ = socket.try_send(&pkt);
-                }
+                send_critical_input_retry_wave(&mut critical_input_retries, |pkt| {
+                    let _ = socket.try_send(pkt);
+                });
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
@@ -3149,6 +3167,19 @@ mod tests {
         let first = rustls_client_config().expect("native TLS roots");
         let second = rustls_client_config().expect("cached native TLS roots");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn critical_input_retry_waves_are_spaced_and_bounded() {
+        let mut retries = VecDeque::from([(vec![1], 4), (vec![2], 2)]);
+        let mut waves = Vec::new();
+        for _ in 0..4 {
+            let mut wave = Vec::new();
+            send_critical_input_retry_wave(&mut retries, |pkt| wave.push(pkt[0]));
+            waves.push(wave);
+        }
+        assert_eq!(waves, vec![vec![1, 2], vec![1, 2], vec![1], vec![1]]);
+        assert!(retries.is_empty());
     }
 
     #[test]
