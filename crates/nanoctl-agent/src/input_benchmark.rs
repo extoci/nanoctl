@@ -1012,6 +1012,8 @@ mod windows {
         scenarios: &mut std::collections::BTreeMap<String, ScenarioReport>,
         summaries: &mut std::collections::BTreeMap<String, Summary>,
     ) -> anyhow::Result<()> {
+        // The default synthetic-video scenario also needs production priority.
+        let _streaming_priority = video_load.then(crate::media::StreamingPriorityGuard::acquire);
         let mut guard = ScenarioGuard::new()?;
         guard.window = Some(BenchmarkWindow::start()?);
         let window = guard.window.as_ref().unwrap();
@@ -1522,6 +1524,12 @@ mod windows {
     }
 
     async fn run_websocket_scenario() -> anyhow::Result<()> {
+        // Production streaming raises the agent process priority while a host
+        // game is running. The loopback benchmark must do the same before
+        // measuring input under host CPU load; otherwise it mostly measures an
+        // unrealistic benchmark-process scheduling artifact.
+        #[cfg(windows)]
+        let _streaming_priority = crate::media::StreamingPriorityGuard::acquire();
         let mut config = crate::config::AgentConfig::default();
         config.tailnet.serve_loopback = true;
         config.features.system_audio = false;
