@@ -859,6 +859,112 @@ fn spawn_input_worker(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn sequenced_backfill_preserves_order_during_continuous_motion() {
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::new().unwrap(),
+        ));
+        let sequenced_next = input.lock().unwrap().sequenced_next_shared();
+        // One slot forces the reliable WebSocket copy to wait behind a
+        // speculative UDP packet that arrived with a sequence gap.
+        let (sender, mut reliable_receiver) = tokio::sync::mpsc::channel(1);
+        let reliable = ReliableInputSender::new(sender);
+        let (motion, receiver) = motion_channel();
+        let session = SessionInput {
+            reliable: InputSender::Reliable(reliable.clone()),
+            motion: InputSender::Motion(Box::new(motion)),
+            input: input.clone(),
+            sequenced_next: sequenced_next.clone(),
+            revoked: Arc::new(AtomicBool::new(false)),
+        };
+        let mut motion_receiver = InputReceiver::Motion(Box::new(receiver));
+        let packet = |sequence: u32| {
+            let mut bytes = vec![BINARY_SEQUENCED_INPUT];
+            bytes.extend_from_slice(&sequence.to_le_bytes());
+            // Repeat clock ticks parse as keys but generate no native input.
+            bytes.extend_from_slice(&[5, 2, b'a']);
+            Bytes::from(bytes)
+        };
+        let first = packet(0);
+        let second = packet(1);
+        let third = packet(2);
+        // Match the transport's fallback after a contended controller lock.
+        {
+            let _guard = input.lock().unwrap();
+            assert!(!session.try_fast_reliable_input(&second));
+        }
+        session.send(second.clone(), true).await;
+        let backfill = session.send(first.clone(), true);
+        tokio::pin!(backfill);
+        tokio::select! {
+            biased;
+            () = &mut backfill => panic!("backfill bypassed the full reliable queue"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let release = Bytes::from_static(&[12, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        session.send(release.clone(), false).await;
+        let wheel = Bytes::from_static(&[4, 0, 0, 0, 0, 0, 0x40]);
+        let mut release_delivered = false;
+        let mut wheels = 0;
+        for _ in 0..MOTION_LANE_COUNT {
+            session
+                .send(Bytes::from_static(&[14, 1, 0, 0, 0]), false)
+                .await;
+            session.send(wheel.clone(), false).await;
+            for slot in 0..4 {
+                for kind in [16, 17] {
+                    for sublane in 0..2 {
+                        session
+                            .send(Bytes::from(vec![kind, slot, sublane]), false)
+                            .await;
+                    }
+                }
+            }
+            let report = motion_receiver.recv().await.unwrap();
+            release_delivered |= report == release;
+            wheels += usize::from(report == wheel);
+            assert!(!session.try_fast_reliable_input(&third));
+            assert!(!session.is_duplicate_sequenced_input(&second));
+        }
+        assert!(release_delivered, "motion starved the gamepad release");
+        assert_eq!(wheels, 1);
+
+        // Receiving is not completion. A newer fast packet must still wait
+        // while the first worker dispatch buffers sequence 1 behind the gap.
+        assert_eq!(reliable_receiver.recv().await.unwrap(), second);
+        assert!(!session.try_fast_reliable_input(&third));
+        input
+            .lock()
+            .unwrap()
+            .dispatch(&second, crate::input::InputLane::Reliable)
+            .unwrap();
+        assert_eq!(sequenced_next.load(Ordering::Acquire), 0);
+        reliable.ordering.completed.fetch_add(1, Ordering::AcqRel);
+        backfill.await;
+        assert_eq!(reliable_receiver.recv().await.unwrap(), first);
+        assert!(!session.try_fast_reliable_input(&third));
+        input
+            .lock()
+            .unwrap()
+            .dispatch(&first, crate::input::InputLane::Reliable)
+            .unwrap();
+        reliable.ordering.completed.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(sequenced_next.load(Ordering::Acquire), 2);
+        assert!(session.is_duplicate_sequenced_input(&first));
+        assert!(session.is_duplicate_sequenced_input(&second));
+        // A copy admitted before the high-water mark advanced is also harmless.
+        input
+            .lock()
+            .unwrap()
+            .dispatch(&second, crate::input::InputLane::Reliable)
+            .unwrap();
+        assert_eq!(sequenced_next.load(Ordering::Acquire), 2);
+        assert!(session.try_fast_reliable_input(&third));
+        assert_eq!(sequenced_next.load(Ordering::Acquire), 3);
+    }
+
     #[tokio::test]
     async fn continuous_pointer_and_wheel_cannot_starve_gamepad_release() {
         for feed_wheel in [false, true] {
