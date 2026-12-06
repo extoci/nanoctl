@@ -3047,6 +3047,77 @@ mod tests {
         assert_eq!(reconnect_delay(20), Duration::from_secs(30));
     }
 
+    #[tokio::test]
+    async fn connect_loop_retries_promptly_and_cancels_the_later_backoff() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            // Close two TCP connections before upgrade to force two real
+            // connection failures without starting media or input devices.
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+            }
+        });
+        let endpoint = Endpoint::parse(&format!("http://{address}"), true).unwrap();
+        let (sender, events) = async_channel::unbounded();
+        let (_commands, commands) = async_channel::bounded(1);
+        let wants = Arc::new(AtomicBool::new(true));
+        let mut connection = tokio::spawn(connect_loop(
+            endpoint,
+            SessionEvents {
+                session_id: 1,
+                sender,
+            },
+            HostSettings::default(),
+            commands,
+            wants.clone(),
+        ));
+        for generation in 1..=2 {
+            let budget = if generation == 1 {
+                Duration::from_secs(5)
+            } else {
+                // Allow scheduling slack while rejecting the old one-second
+                // first retry. This observes the production connect loop.
+                Duration::from_millis(750)
+            };
+            tokio::time::timeout(budget, async {
+                loop {
+                    if let AppEvent::Session {
+                        event:
+                            Event::Closed {
+                                generation: actual,
+                                reconnecting,
+                                ..
+                            },
+                        ..
+                    } = events.recv().await.unwrap()
+                    {
+                        assert_eq!(actual, generation);
+                        assert!(reconnecting);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the first retry must finish before the old one-second delay");
+        }
+        host.await.unwrap();
+        // The second failure enters the unchanged six-second backoff.
+        // Disconnect must still finish after at most one 100 ms sleep slice.
+        wants.store(false, Ordering::SeqCst);
+        let stopped = tokio::time::timeout(Duration::from_millis(500), &mut connection).await;
+        if stopped.is_err() {
+            connection.abort();
+            let _ = connection.await;
+        }
+        stopped
+            .expect("disconnect must cancel the later reconnect backoff")
+            .unwrap();
+    }
+
     #[test]
     fn websocket_input_capability_selects_binary_or_base64_for_all_control_sends() {
         let key = vec![13, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'];
