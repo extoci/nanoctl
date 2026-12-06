@@ -99,4 +99,13 @@ final class SequencedInputWireTests: XCTestCase {
         XCTAssertTrue(queue.isEmpty)
     }
 
+    func testAtCurrentWheelUsesSequencedUdpOnlyWithWheelCapability() {
+        let valid = Data([4, 0, 0, 0, 0, 0, 0x40])
+        XCTAssertTrue(SequencedInputWire.isCritical(valid, allowWheel: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(valid))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([4, 0, 0, 0, 0, 0]), allowWheel: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([4, 0, 0, 0, 0, 0, 0]), allowWheel: true))
+        XCTAssertFalse(SequencedInputWire.isCritical(Data([4, 0, 0, 0, 0, 0x11, 0, 0x40]), allowWheel: true))
+    }
+
 }
