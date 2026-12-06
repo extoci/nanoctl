@@ -192,6 +192,29 @@ mod workload {
 
     pub(super) const ENCODER_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
+    #[derive(Serialize)]
+    pub(super) struct EncoderIdentity {
+        pub(super) scene: &'static str,
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) configured_fps: u16,
+        pub(super) bitrate_kbps: u32,
+        pub(super) codec: &'static str,
+        pub(super) latency_mode: &'static str,
+        pub(super) pixel_format: &'static str,
+    }
+
+    pub(super) const ENCODER_IDENTITY: EncoderIdentity = EncoderIdentity {
+        scene: "tiles-pan-sprites-v1",
+        width: 1920,
+        height: 1080,
+        configured_fps: 60,
+        bitrate_kbps: 25_000,
+        codec: "h264",
+        latency_mode: "responsiveness",
+        pixel_format: "rgba",
+    };
+
     #[derive(Debug, Serialize)]
     pub(super) struct EncoderPhase {
         pub seconds: f64,
@@ -280,10 +303,8 @@ mod workload {
             phase.max_progress_gap_ms = phase
                 .max_progress_gap_ms
                 .max(now.duration_since(phase.last_progress).as_secs_f64() * 1000.0);
-            // Production software encoding is allowed to skip frames or miss
-            // frame deadlines under load. Requiring perfect 60 fps would mark
-            // a healthy but saturated GPU-less host unusable for benchmarking, so require a
-            // sustained three-quarter-rate stream with no errors or stalled tail.
+            // This proves at least 45 fps for a 60 fps target, not sustained
+            // 60 fps. Require no errors or stalled tail as well.
             // Skip/deadline counts remain in the report for cross-run comparison.
             phase.complete = phase.seconds > 0.0
                 && phase.nonempty_frames > 0
@@ -861,6 +882,7 @@ mod windows {
         encoder_frames: u64,
         encoder_bytes: u64,
         encoder_enabled: bool,
+        encoder_identity: Option<workload::EncoderIdentity>,
         encoder_workload: &'static str,
         encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
@@ -1493,8 +1515,8 @@ mod windows {
                 #[cfg(windows)]
                 let _timer_resolution = crate::media::TimerResolutionGuard::acquire();
                 let _mmcss = crate::media::register_mmcss();
-                const WIDTH: u32 = 1920;
-                const HEIGHT: u32 = 1080;
+                const WIDTH: u32 = workload::ENCODER_IDENTITY.width;
+                const HEIGHT: u32 = workload::ENCODER_IDENTITY.height;
                 let width = WIDTH as usize;
                 let height = HEIGHT as usize;
                 let mut base = vec![0_u8; width * height * 4];
@@ -1522,8 +1544,8 @@ mod windows {
                 let mut frame = vec![0_u8; width * height * 4];
                 let mut encoder = crate::media::EncoderBackend::software_selected(
                     false,
-                    25_000,
-                    60,
+                    workload::ENCODER_IDENTITY.bitrate_kbps,
+                    workload::ENCODER_IDENTITY.configured_fps,
                     crate::config::LatencyMode::Responsiveness,
                     (WIDTH, HEIGHT),
                 )?;
@@ -2175,7 +2197,8 @@ mod windows {
                 encoder_frames: encoder_frames.load(AtomicOrdering::Relaxed),
                 encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
                 encoder_enabled,
-                encoder_workload: "deterministic 1080p software H.264 CPU stress at 60 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_identity: encoder_enabled.then_some(workload::ENCODER_IDENTITY),
+                encoder_workload: "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
                 encoder_phases,
 
             },
