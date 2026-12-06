@@ -729,6 +729,8 @@ with zipfile.ZipFile("dist/nanoctl-desktop-macos-arm64.zip", "w") as archive:
     if os.environ["SIGNATURE_ENTRY"] == "1":
         archive.writestr("Nanoctl.app/Contents/_CodeSignature/CodeResources", "signed")
     archive.writestr("Nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
+    for index in range(2048):
+        archive.writestr(f"Nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
 PY`,
         { SIGNATURE_ENTRY: signed ? "1" : "0" },
       );
