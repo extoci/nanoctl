@@ -26,7 +26,7 @@ import tempfile
 import re
 from pathlib import Path
 
-SCENARIO = "gaming_video_1080p60_25mbps_motion120hz"
+SCENARIO = "gaming_video_1080p60_25mbps_motion120hz_wheel30hz"
 METRICS = [
     "mouse_down_host_queue_ms",
     "mouse_up_host_queue_ms",
@@ -178,12 +178,37 @@ def coverage(data):
         counts = {key: summary[key] for key in ("attempted", "succeeded", "timed_out")}
         if any(type(value) is not int or value < 0 for value in counts.values()):
             raise ValueError(f"invalid probe counts: {metric}")
-        if counts["attempted"] <= 0 or counts["succeeded"] != len(metrics[metric]) or counts["attempted"] != counts["succeeded"] + counts["timed_out"]:
+        expected_samples = counts["attempted"] if metric == "wheel_host_queue_ms" else counts["succeeded"]
+        if counts["attempted"] <= 0 or expected_samples != len(metrics[metric]) or counts["attempted"] != counts["succeeded"] + counts["timed_out"]:
             raise ValueError(f"inconsistent probe counts: {metric}")
         if any(not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 for value in metrics[metric]):
             raise ValueError(f"invalid latency: {metric}")
         result[metric] = counts
     return result
+
+
+def workload_evidence(data):
+    """Keep workload proof in the aggregate report after owned run files are removed."""
+    scenario = data["scenarios"][SCENARIO]
+    required = {"wheel": True,
+                "gamepad": "NANOCTL_INPUT_BENCH_GAMEPAD" in os.environ or bool(scenario.get("gamepad_phases"))}
+    evidence = {key: value for key, value in scenario.items()
+                if key.startswith(("gamepad_", "wheel_", "encoder_")) and not key.endswith("_ms")}
+    evidence["requested"] = required
+    evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video")}
+    evidence["verified"] = all(
+        not enabled or ({"keys", "clicks", "wheels"}.issubset(evidence.get(f"{kind}_phases", {}))
+                        and all(phase.get("complete") is True for phase in evidence[f"{kind}_phases"].values()))
+        for kind, enabled in required.items()
+    )
+    return evidence
+
+
+def workloads_verified(rows):
+    # Old binaries without phase evidence cannot certify an equivalent load.
+    return bool(rows) and all(row.get("workload", {}).get("verified") is True for row in rows) and len({
+        json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows
+    }) == 1
 
 
 def extract(data):
@@ -214,7 +239,7 @@ def paired_block_comparison(runs):
                 if samples:
                     means[side] = sum(samples) / len(samples)
             block_rows = [row for row in runs if row["block"] == block]
-            complete = all(row["coverage"][metric]["timed_out"] == 0 for row in block_rows)
+            complete = workloads_verified(block_rows) and all(row["coverage"][metric]["timed_out"] == 0 for row in block_rows)
             attempts = [sum(row["coverage"][metric]["attempted"] for row in block_rows if row["side"] == side) for side in ("baseline", "candidate")]
             if complete and attempts[0] == attempts[1] and means.get("baseline") and "candidate" in means:
                 deltas.append((means["candidate"] / means["baseline"] - 1.0) * 100.0)
@@ -251,7 +276,7 @@ def compare_runs(runs):
         for side in ("baseline", "candidate"):
             counts[side] = {key: sum(row["coverage"][metric][key] for row in runs if row["side"] == side)
                             for key in ("attempted", "succeeded", "timed_out")}
-        complete = (counts["baseline"]["attempted"] == counts["candidate"]["attempted"]
+        complete = (workloads_verified(runs) and counts["baseline"]["attempted"] == counts["candidate"]["attempted"]
                     and counts["baseline"]["attempted"] > 0
                     and all(row["timed_out"] == 0 for row in counts.values()))
         comparison[metric] = {"coverage": counts, "verified": complete}
@@ -352,6 +377,7 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
             "replication": replication,
             "metrics": metrics,
             "coverage": coverage(data),
+            "workload": workload_evidence(data),
             "elapsed_seconds": data["elapsed_seconds"],
         }
         runs.append(row)
@@ -365,7 +391,9 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     pooled, comparison = compare_runs(runs)
     paired_blocks = paired_block_comparison(runs)
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "claim_scope": "Input latency under recorded input and synthetic UDP workloads. Only verified phases can support comparisons.",
+        "workloads_verified": workloads_verified(runs),
         "base_ref": args.base_ref,
         "base_commit": base_sha,
         "candidate_commit": candidate_sha,
@@ -380,6 +408,8 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
         "runs": runs,
     }
     report_path.write_text(json.dumps(report, indent=2))
+    if not report["workloads_verified"]:
+        print("Workload coverage is incomplete or missing. All latency comparisons are unverified.")
     print("pooled candidate-minus-baseline percentages:")
     for metric in METRICS:
         row = comparison[metric]
