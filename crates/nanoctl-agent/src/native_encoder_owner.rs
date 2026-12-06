@@ -1,0 +1,930 @@
+//! Native encoders never leave their owner thread. A deadline abandons the caller's
+//! handle, not the native object. Admission stays reserved until native drop returns.
+
+use super::{EncodedFrame, FrameEncoder, PixelFormat, RgbaFrame};
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+pub(super) const NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_NATIVE_WORKERS: usize = 4;
+
+#[derive(Default)]
+struct Slots {
+    workers: HashMap<&'static str, Arc<Worker>>,
+}
+
+pub(super) struct Admission {
+    slots: Mutex<Slots>,
+    changed: Condvar,
+    invalidate: Box<dyn Fn() + Send + Sync>,
+}
+
+struct Worker {
+    probe: bool,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone)]
+struct WorkerHandle {
+    admission: Arc<Admission>,
+    id: &'static str,
+    worker: Arc<Worker>,
+}
+
+struct Reservation(WorkerHandle);
+
+impl Admission {
+    pub(super) fn new(invalidate: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::new(Slots::default()),
+            changed: Condvar::new(),
+            invalidate: Box::new(invalidate),
+        })
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        id: &'static str,
+        probe: bool,
+        timeout: Duration,
+    ) -> Result<Reservation> {
+        let started = Instant::now();
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            // A timed-out worker still owns its native session. Never start another
+            // worker for this backend, including a different codec or frame size.
+            if let Some(worker) = slots.workers.get(id)
+                && worker.failed()
+            {
+                bail!("native encoder {id} still has an outstanding owner");
+            }
+            // Serialize probes through native drop, including direct doctor calls.
+            // A failed probe blocks its own backend only. Other APIs can still run.
+            let probing = slots.workers.values().any(|w| w.probe && !w.failed());
+            if !probing && !slots.workers.contains_key(id) {
+                if slots.workers.len() >= MAX_NATIVE_WORKERS {
+                    bail!("native encoder worker limit reached");
+                }
+                let worker = Arc::new(Worker {
+                    probe,
+                    failed: std::sync::atomic::AtomicBool::new(false),
+                });
+                slots.workers.insert(id, worker.clone());
+                return Ok(Reservation(WorkerHandle {
+                    admission: self.clone(),
+                    id,
+                    worker,
+                }));
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                bail!("native encoder admission timed out");
+            };
+            let (next, _) = self
+                .changed
+                .wait_timeout(slots, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots = next;
+        }
+    }
+}
+
+impl Worker {
+    fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl WorkerHandle {
+    fn fail(&self) {
+        let slots = self
+            .admission
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slots
+            .workers
+            .get(self.id)
+            .is_some_and(|w| Arc::ptr_eq(w, &self.worker))
+            && !self
+                .worker
+                .failed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            // Keep the cache's generation check valid for both cached and in-flight
+            // successes. No cache miss lock is needed by this callback.
+            (self.admission.invalidate)();
+            self.admission.changed.notify_all();
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let handle = &self.0;
+        let mut slots = handle
+            .admission
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.workers.remove(handle.id);
+        if handle.worker.failed() {
+            // Late completion restores admission. Discard cached software fallback
+            // so the next request can retry this backend.
+            (handle.admission.invalidate)();
+        }
+        handle.admission.changed.notify_all();
+    }
+}
+
+fn shared_admission() -> Arc<Admission> {
+    static ADMISSION: OnceLock<Arc<Admission>> = OnceLock::new();
+    ADMISSION
+        .get_or_init(|| Admission::new(super::invalidate_encoder_probe_cache))
+        .clone()
+}
+
+/// Only Send results cross the thread boundary. The closure must construct, use,
+/// and drop all native objects before returning, including any warm-up work.
+pub(super) fn probe<T: Send + 'static>(
+    id: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    probe_with(shared_admission(), id, NATIVE_TIMEOUT, work)
+}
+
+pub(super) fn probe_with<T: Send + 'static>(
+    admission: Arc<Admission>,
+    id: &'static str,
+    timeout: Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let owner = admission.reserve(id, true, timeout)?;
+    let reservation = owner.0.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("nanoctl-native-probe".into())
+        .spawn(move || {
+            let result = work();
+            drop(owner);
+            let _ = tx.send(result);
+        })
+        .context("native encoder probe thread could not start")?;
+    let result = receive(&rx, timeout);
+    if result.is_err() {
+        reservation.fail();
+    }
+    result?
+}
+
+fn receive<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
+    match rx.recv_timeout(timeout) {
+        Ok(value) => Ok(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            bail!("native encoder operation timed out after {timeout:?}")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("native encoder owner exited"),
+    }
+}
+
+#[derive(Default)]
+struct Status {
+    color_convert_ns: u64,
+    adapt_state: Option<(u8, u32)>,
+    buffered_frames: usize,
+    #[cfg(target_os = "windows")]
+    supports_d3d11: bool,
+}
+
+impl Status {
+    fn read(encoder: &dyn FrameEncoder) -> Self {
+        Self {
+            color_convert_ns: encoder.color_convert_ns(),
+            adapt_state: encoder.adapt_state(),
+            buffered_frames: encoder.buffered_frames(),
+            #[cfg(target_os = "windows")]
+            supports_d3d11: encoder.supports_d3d11(),
+        }
+    }
+}
+
+type Command = Box<dyn FnOnce(&mut dyn FrameEncoder) + Send>;
+
+pub(super) struct NativeOwner {
+    commands: Option<mpsc::SyncSender<Command>>,
+    finished: mpsc::Receiver<()>,
+    reservation: WorkerHandle,
+    status: Status,
+    timeout: Duration,
+    pixels: Vec<u8>,
+    constant_mb: Vec<u8>,
+}
+
+impl NativeOwner {
+    pub(super) fn open(
+        id: &'static str,
+        open: impl FnOnce() -> Result<Box<dyn FrameEncoder>> + Send + 'static,
+    ) -> Result<Self> {
+        Self::open_with(shared_admission(), id, NATIVE_TIMEOUT, open)
+    }
+
+    pub(super) fn open_with(
+        admission: Arc<Admission>,
+        id: &'static str,
+        timeout: Duration,
+        open: impl FnOnce() -> Result<Box<dyn FrameEncoder>> + Send + 'static,
+    ) -> Result<Self> {
+        let owner = admission.reserve(id, false, timeout)?;
+        let reservation = owner.0.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (commands, requests) = mpsc::sync_channel::<Command>(1);
+        let (finished_tx, finished) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("nanoctl-native-encoder".into())
+            .spawn(move || {
+                // The reservation must outlive the encoder even during unwinding.
+                let reservation = owner;
+                #[cfg(windows)]
+                let mmcss = super::register_mmcss();
+                match open() {
+                    Ok(mut encoder) => {
+                        if ready_tx.send(Ok(Status::read(&*encoder))).is_ok() {
+                            while let Ok(command) = requests.recv() {
+                                command(&mut *encoder);
+                            }
+                        }
+                        drop(encoder);
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                }
+                #[cfg(windows)]
+                drop(mmcss);
+                drop(reservation);
+                let _ = finished_tx.send(());
+            })
+            .context("native encoder owner thread could not start")?;
+        let mut proxy = Self {
+            commands: Some(commands),
+            finished,
+            reservation,
+            status: Status::default(),
+            timeout,
+            pixels: Vec::new(),
+            constant_mb: Vec::new(),
+        };
+        match proxy.wait(&ready_rx) {
+            Ok(status) => {
+                proxy.status = status;
+                Ok(proxy)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_operation_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn wait<T>(&mut self, rx: &mpsc::Receiver<Result<T>>) -> Result<T> {
+        match receive(rx, self.timeout) {
+            Ok(result) => result,
+            Err(error) => {
+                self.reservation.fail();
+                self.commands.take();
+                Err(error)
+            }
+        }
+    }
+
+    fn call<T: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&mut dyn FrameEncoder) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let commands = self
+            .commands
+            .as_ref()
+            .context("native encoder owner is unavailable")?;
+        let (tx, rx) = mpsc::channel();
+        commands
+            .try_send(Box::new(move |encoder| {
+                let result = call(encoder);
+                let _ = tx.send(Ok((result, Status::read(encoder))));
+            }))
+            .map_err(|_| anyhow::anyhow!("native encoder owner cannot accept work"))?;
+        let (result, status) = self.wait(&rx)?;
+        self.status = status;
+        result
+    }
+}
+
+impl Drop for NativeOwner {
+    fn drop(&mut self) {
+        self.commands.take();
+        if !self.reservation.worker.failed() && receive(&self.finished, self.timeout).is_err() {
+            self.reservation.fail();
+        }
+    }
+}
+
+impl FrameEncoder for NativeOwner {
+    fn force_keyframe(&mut self) {
+        let _ = self.call(|encoder| {
+            encoder.force_keyframe();
+            Ok(())
+        });
+    }
+
+    fn set_bitrate(&mut self, target: u32) -> Result<()> {
+        self.call(move |encoder| encoder.set_bitrate(target))
+    }
+
+    fn set_network_constrained(&mut self, constrained: bool) {
+        let _ = self.call(move |encoder| {
+            encoder.set_network_constrained(constrained);
+            Ok(())
+        });
+    }
+
+    fn color_convert_ns(&self) -> u64 {
+        self.status.color_convert_ns
+    }
+    fn adapt_state(&self) -> Option<(u8, u32)> {
+        self.status.adapt_state
+    }
+    fn buffered_frames(&self) -> usize {
+        self.status.buffered_frames
+    }
+
+    fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+        self.encode_format_with_constant_mb(frame, PixelFormat::Rgba, None)
+    }
+
+    fn encode_format_with_constant_mb(
+        &mut self,
+        frame: &RgbaFrame<'_>,
+        format: PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        // The owner may outlive this call after a timeout, so it must own the input.
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.clear();
+        pixels.extend_from_slice(frame.as_raw());
+        let dimensions = frame.dimensions();
+        let has_constant_mb = constant_mb.is_some();
+        let mut owned_constant_mb = std::mem::take(&mut self.constant_mb);
+        owned_constant_mb.clear();
+        if let Some(constant_mb) = constant_mb {
+            owned_constant_mb.extend_from_slice(constant_mb);
+        }
+        let (result, pixels, constant_mb) = self.call(move |encoder| {
+            let frame = RgbaFrame::from_raw(dimensions.0, dimensions.1, pixels.as_slice())
+                .context("invalid native encoder input")?;
+            let hint = has_constant_mb.then_some(owned_constant_mb.as_slice());
+            let result = encoder.encode_format_with_constant_mb(&frame, format, hint);
+            Ok((result, pixels, owned_constant_mb))
+        })?;
+        self.pixels = pixels;
+        self.constant_mb = constant_mb;
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_native_macos(
+        &mut self,
+        frame: &super::NativeVideoFrame,
+    ) -> Result<Option<EncodedFrame>> {
+        let frame = frame.clone();
+        self.call(move |encoder| encoder.encode_native_macos(&frame))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn supports_d3d11(&self) -> bool {
+        self.status.supports_d3d11
+    }
+
+    #[cfg(target_os = "windows")]
+    fn encode_shared_d3d11(
+        &mut self,
+        gpu: &super::GpuFrameRef,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        let gpu = gpu.clone();
+        self.call(move |encoder| encoder.encode_d3d11(&gpu, width, height))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn device_lost(&mut self) {
+        let _ = self.call(|encoder| {
+            encoder.device_lost();
+            Ok(())
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+    use std::thread::{self, ThreadId};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const DEADLINE: Duration = Duration::from_millis(50);
+
+    // Rc makes the encoder !Send. Only its factory and owned input cross threads.
+    struct AffineEncoder {
+        owner: ThreadId,
+        _local: Rc<()>,
+        events: mpsc::Sender<&'static str>,
+        encode_release: Option<mpsc::Receiver<()>>,
+        drop_release: Option<mpsc::Receiver<()>>,
+    }
+
+    impl AffineEncoder {
+        fn new(events: mpsc::Sender<&'static str>) -> Self {
+            events.send("open").unwrap();
+            Self {
+                owner: thread::current().id(),
+                _local: Rc::new(()),
+                events,
+                encode_release: None,
+                drop_release: None,
+            }
+        }
+
+        fn event(&self, event: &'static str) {
+            assert_eq!(self.owner, thread::current().id());
+            self.events.send(event).unwrap();
+        }
+    }
+
+    impl FrameEncoder for AffineEncoder {
+        fn force_keyframe(&mut self) {
+            self.event("keyframe");
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            self.event("bitrate");
+            Ok(())
+        }
+        fn set_network_constrained(&mut self, _: bool) {
+            self.event("network");
+        }
+        fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+            self.event("encode");
+            if let Some(release) = self.encode_release.take() {
+                release.recv_timeout(WAIT).unwrap();
+            }
+            Ok(EncodedFrame {
+                bytes: frame.as_raw().to_vec(),
+                width: frame.width(),
+                height: frame.height(),
+            })
+        }
+    }
+
+    impl Drop for AffineEncoder {
+        fn drop(&mut self) {
+            self.event("drop");
+            if let Some(release) = self.drop_release.take() {
+                release.recv_timeout(WAIT).unwrap();
+            }
+        }
+    }
+
+    fn wait_empty(admission: &Admission) {
+        let slots = admission.slots.lock().unwrap();
+        let (slots, timeout) = admission
+            .changed
+            .wait_timeout_while(slots, WAIT, |slots| !slots.workers.is_empty())
+            .unwrap();
+        assert!(!timeout.timed_out(), "native owner did not exit");
+        assert!(slots.workers.is_empty());
+    }
+
+    #[test]
+    fn native_owner_constructs_uses_and_drops_non_send_encoder_on_one_thread() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            Ok(Box::new(AffineEncoder::new(events)))
+        })
+        .unwrap();
+        owner.force_keyframe();
+        owner.set_bitrate(2_000).unwrap();
+        owner.set_network_constrained(true);
+        let pixels = [17; 16 * 16 * 4];
+        let frame = RgbaFrame::from_raw(16, 16, pixels.as_slice()).unwrap();
+        assert_eq!(owner.encode(&frame).unwrap().bytes, pixels);
+        drop(owner);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            ["open", "keyframe", "bitrate", "network", "encode", "drop"]
+        );
+        wait_empty(&admission);
+    }
+
+    #[test]
+    fn native_admission_has_a_fixed_total_worker_limit() {
+        let admission = Admission::new(|| {});
+        let mut reservations = Vec::new();
+        for id in ["one", "two", "three", "four"] {
+            reservations.push(admission.reserve(id, false, WAIT).unwrap());
+        }
+        assert!(admission.reserve("five", false, WAIT).is_err());
+        drop(reservations.pop());
+        assert!(admission.reserve("five", false, WAIT).is_ok());
+        drop(reservations);
+        wait_empty(&admission);
+    }
+
+    #[test]
+    fn native_owner_bounds_real_size_open_and_recovers_after_late_drop() {
+        let admission = Admission::new(|| {});
+        let (release, stalled) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let result = NativeOwner::open_with(admission.clone(), "native", DEADLINE, move || {
+            // This models a live open at the capture dimensions, after a probe
+            // at a different size succeeded. No native object crosses threads.
+            stalled.recv_timeout(WAIT).unwrap();
+            Ok(Box::new(AffineEncoder::new(events)))
+        });
+        assert!(result.is_err());
+        assert!(
+            probe_with::<()>(admission.clone(), "native", WAIT, || panic!(
+                "started a second native worker"
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            probe_with(admission.clone(), "other-api", WAIT, || Ok(42)).unwrap(),
+            42
+        );
+        release.send(()).unwrap();
+        wait_empty(&admission);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["open", "drop"]);
+        assert!(probe_with(admission, "native", WAIT, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn native_owner_bounds_encode_and_retains_owned_input_until_late_completion() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            let mut encoder = AffineEncoder::new(events);
+            encoder.encode_release = Some(stalled);
+            Ok(Box::new(encoder))
+        })
+        .unwrap();
+        owner.timeout = DEADLINE;
+        let pixels = vec![19; 16 * 16 * 4];
+        let frame = RgbaFrame::from_raw(16, 16, pixels.as_slice()).unwrap();
+        assert!(owner.encode(&frame).is_err());
+        drop(pixels);
+        assert!(owner.set_bitrate(2_000).is_err());
+        // Dropping the failed handle must not wait for the stuck encode.
+        drop(owner);
+        assert!(admission.slots.lock().unwrap().workers["native"].failed());
+        release.send(()).unwrap();
+        wait_empty(&admission);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            ["open", "encode", "drop"]
+        );
+    }
+
+    #[test]
+    fn native_owner_drop_timeout_keeps_admission_reserved_until_drop_returns() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            let mut encoder = AffineEncoder::new(events);
+            encoder.drop_release = Some(stalled);
+            Ok(Box::new(encoder))
+        })
+        .unwrap();
+        owner.timeout = DEADLINE;
+        drop(owner);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["open", "drop"]);
+        assert!(admission.slots.lock().unwrap().workers["native"].failed());
+        assert!(
+            NativeOwner::open_with(admission.clone(), "native", WAIT, || panic!(
+                "drop still owns the session"
+            ))
+            .is_err()
+        );
+        release.send(()).unwrap();
+        wait_empty(&admission);
+    }
+
+    #[test]
+    fn native_probes_and_live_open_share_admission_without_spawning_waiters() {
+        let admission = Admission::new(|| {});
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let first = admission.clone();
+        let probe = thread::spawn(move || {
+            probe_with(first, "native", DEADLINE, move || {
+                entered.send(()).unwrap();
+                stalled.recv_timeout(WAIT).unwrap();
+                Ok(())
+            })
+        });
+        entered_rx.recv_timeout(WAIT).unwrap();
+        let start = Arc::new(std::sync::Barrier::new(9));
+        thread::scope(|scope| {
+            for index in 0..8 {
+                let admission = admission.clone();
+                let start = start.clone();
+                scope.spawn(move || {
+                    start.wait();
+                    if index % 2 == 0 {
+                        assert!(
+                            probe_with::<()>(admission, "native", WAIT, || panic!(
+                                "concurrent probe entered"
+                            ))
+                            .is_err()
+                        );
+                    } else {
+                        assert!(
+                            NativeOwner::open_with(admission, "native", WAIT, || panic!(
+                                "concurrent live open entered"
+                            ))
+                            .is_err()
+                        );
+                    }
+                });
+            }
+            start.wait();
+        });
+        assert!(probe.join().unwrap().is_err());
+        assert_eq!(admission.slots.lock().unwrap().workers.len(), 1);
+        release.send(()).unwrap();
+        wait_empty(&admission);
+    }
+
+    #[test]
+    fn native_probe_timeout_invalidates_cached_and_inflight_successes_then_recovers() {
+        use super::super::EncoderProbeCache;
+        use crate::config::EncoderPreference;
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        cache
+            .probe(EncoderPreference::Auto, || Ok(("native", "native")))
+            .unwrap();
+        let changed_cache = cache.clone();
+        let admission = Admission::new(move || changed_cache.invalidate());
+        let (release, stalled) = mpsc::channel();
+        let generation = cache.entries().generation;
+        let failed = probe_with(admission.clone(), "native", DEADLINE, move || {
+            stalled.recv_timeout(WAIT).unwrap();
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(cache.entries().generation > generation);
+        assert!(cache.entries().probes.is_empty());
+
+        let (entered, entered_rx) = mpsc::channel();
+        let (fill, filling) = mpsc::channel();
+        let inflight_cache = cache.clone();
+        let inflight = thread::spawn(move || {
+            inflight_cache.probe(EncoderPreference::Auto, || {
+                entered.send(()).unwrap();
+                filling.recv_timeout(WAIT).unwrap();
+                Ok(("software-openh264", "OpenH264"))
+            })
+        });
+        entered_rx.recv_timeout(WAIT).unwrap();
+        release.send(()).unwrap();
+        wait_empty(&admission);
+        fill.send(()).unwrap();
+        assert_eq!(inflight.join().unwrap().unwrap().0, "software-openh264");
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || {
+                    probe_with(admission, "native", WAIT, || Ok(("recovered", "native")))
+                })
+                .unwrap()
+                .0,
+            "recovered"
+        );
+    }
+
+    #[test]
+    fn native_probe_admission_lasts_through_affine_drop_and_releases_on_panic() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        assert!(
+            probe_with(admission.clone(), "native", DEADLINE, move || {
+                let mut encoder = AffineEncoder::new(events);
+                encoder.drop_release = Some(stalled);
+                drop(encoder);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["open", "drop"]);
+        assert!(
+            probe_with::<()>(admission.clone(), "native", WAIT, || panic!(
+                "drop still running"
+            ))
+            .is_err()
+        );
+        release.send(()).unwrap();
+        wait_empty(&admission);
+        let panic = probe_with::<()>(admission.clone(), "native", WAIT, || {
+            panic!("native factory panic")
+        });
+        assert!(panic.is_err());
+        wait_empty(&admission);
+        assert!(probe_with(admission, "native", WAIT, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn healthy_probes_serialize_through_native_drop_before_admitting_another_api() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let probing_admission = admission.clone();
+        let probe = thread::spawn(move || {
+            probe_with(probing_admission, "native", WAIT, move || {
+                let mut encoder = AffineEncoder::new(events);
+                encoder.drop_release = Some(stalled);
+                drop(encoder);
+                Ok(())
+            })
+        });
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "open");
+        assert_eq!(rx.recv_timeout(WAIT).unwrap(), "drop");
+        assert!(!admission.slots.lock().unwrap().workers["native"].failed());
+        assert!(
+            admission
+                .reserve("other-api", true, Duration::ZERO)
+                .is_err()
+        );
+        assert!(
+            admission
+                .reserve("other-api", false, Duration::ZERO)
+                .is_err()
+        );
+        release.send(()).unwrap();
+        probe.join().unwrap().unwrap();
+        assert!(probe_with(admission, "other-api", WAIT, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn recoverable_native_open_error_does_not_disable_future_attempts() {
+        let admission = Admission::new(|| {});
+        assert!(
+            NativeOwner::open_with(admission.clone(), "native", WAIT, || {
+                bail!("recoverable native open failure")
+            })
+            .is_err()
+        );
+        wait_empty(&admission);
+        assert!(probe_with(admission, "native", WAIT, || Ok(())).is_ok());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GpuInput {
+        Shared,
+        NotShareable,
+        IsolationFailed,
+        CaptureAlias,
+    }
+
+    fn readback_and_capture_after_gpu_timeout(input: GpuInput) {
+        use crate::windows_encode_state::isolated_gpu_device;
+
+        // Model the D3D11 immediate-context mutexes without requiring a GPU or
+        // hardware MFT. The owner uses the production device-selection policy;
+        // readback and subsequent capture both need capture's original context.
+        type Device = Mutex<Vec<u8>>;
+        struct GpuEncoder {
+            thread: ThreadId,
+            _local: Rc<()>,
+            capture: Arc<Device>,
+            encoder: Arc<Device>,
+            cpu_upload: Arc<Device>,
+            input: GpuInput,
+            entered: mpsc::Sender<bool>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Drop for GpuEncoder {
+            fn drop(&mut self) {
+                assert_eq!(self.thread, thread::current().id());
+            }
+        }
+
+        impl FrameEncoder for GpuEncoder {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+                assert_eq!(self.thread, thread::current().id());
+                let isolated = isolated_gpu_device(
+                    &self.capture,
+                    !matches!(self.input, GpuInput::NotShareable),
+                    || match self.input {
+                        GpuInput::NotShareable => panic!("non-shareable input attempted GPU setup"),
+                        GpuInput::IsolationFailed => bail!("independent device creation failed"),
+                        GpuInput::CaptureAlias => Ok(self.capture.clone()),
+                        GpuInput::Shared => Ok(self.encoder.clone()),
+                    },
+                );
+                let direct = isolated.is_ok();
+                // This mirrors WindowsEncoder's ordinary GPU-error fallback to
+                // CPU upload. A stalled CPU MFT also must not own capture's lock.
+                let device = isolated.unwrap_or_else(|_| self.cpu_upload.clone());
+                let _context = device.lock().unwrap();
+                self.entered.send(direct).unwrap();
+                self.release.recv_timeout(WAIT * 2).unwrap();
+                Ok(EncodedFrame {
+                    bytes: frame.as_raw().to_vec(),
+                    width: frame.width(),
+                    height: frame.height(),
+                })
+            }
+        }
+
+        let admission = Admission::new(|| {});
+        let capture = Arc::new(Mutex::new(vec![37; 16 * 16 * 4]));
+        let held_frame = capture.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            Ok(Box::new(GpuEncoder {
+                thread: thread::current().id(),
+                _local: Rc::new(()),
+                capture: held_frame,
+                encoder: Arc::new(Mutex::new(Vec::new())),
+                cpu_upload: Arc::new(Mutex::new(Vec::new())),
+                input,
+                entered,
+                release: stalled,
+            }))
+        })
+        .unwrap();
+        owner.timeout = DEADLINE;
+        let pixels = [0; 16 * 16 * 4];
+        let frame = RgbaFrame::from_raw(16, 16, pixels.as_slice()).unwrap();
+        let error = owner.encode(&frame).err().expect("owner did not time out");
+        assert!(error.to_string().contains("operation timed out"));
+        let direct = entered_rx.recv_timeout(WAIT).unwrap();
+        assert!(admission.slots.lock().unwrap().workers["native"].failed());
+
+        let (recovered, recovered_rx) = mpsc::channel();
+        let recovery = thread::spawn(move || {
+            let readback = capture.lock().unwrap().clone();
+            // A later capture-copy/readback must also finish before the old
+            // owner returns. Avoid testing just a single bypassed readback.
+            capture.lock().unwrap().fill(53);
+            let next_capture = capture.lock().unwrap().clone();
+            recovered.send((readback, next_capture)).unwrap();
+        });
+        let result = recovered_rx.recv_timeout(WAIT);
+        // Release and join even on failure, so this test leaves no blocked
+        // native owner or capture worker behind.
+        release.send(()).unwrap();
+        recovery.join().unwrap();
+        drop(owner);
+        wait_empty(&admission);
+        let (readback, next_capture) = result.expect("capture reused the stalled owner's context");
+        assert_eq!(direct, matches!(input, GpuInput::Shared));
+        assert!(readback.iter().all(|byte| *byte == 37));
+        assert!(next_capture.iter().all(|byte| *byte == 53));
+    }
+
+    #[test]
+    fn isolated_gpu_owner_timeout_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::Shared);
+    }
+
+    #[test]
+    fn nonshareable_gpu_input_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::NotShareable);
+    }
+
+    #[test]
+    fn gpu_device_creation_failure_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::IsolationFailed);
+    }
+
+    #[test]
+    fn capture_device_alias_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::CaptureAlias);
+    }
+}

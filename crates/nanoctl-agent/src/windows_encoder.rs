@@ -676,16 +676,15 @@ impl WindowsEncoder {
             self.device_lost();
         }
         if self.reconfigure || dimensions_changed || device_changed {
-            // Isolate the encoder onto its own D3D11 device on the same DXGI adapter
-            // when the capture texture is shareable, so Desktop Duplication's
-            // AcquireNextFrame timeout never stalls VideoProcessorBlt or the hardware MFT.
-            let encode_device = if gpu.is_shareable() {
-                capture_device
-                    .create_on_same_adapter()
-                    .unwrap_or_else(|_| capture_device.clone())
-            } else {
-                capture_device.clone()
-            };
+            // A timed-out owner may still hold its context lock inside the driver.
+            // Sharing capture's context would also block CPU readback and later
+            // capture frames. Reject GPU input when isolation is unavailable;
+            // encode_gpu_frame retains the CPU-upload path and GPU retry backoff.
+            let encode_device = crate::windows_encode_state::isolated_gpu_device(
+                &capture_device,
+                gpu.is_shareable(),
+                || capture_device.create_on_same_adapter(),
+            )?;
             let mut reset_token = 0;
             let mut manager = None;
             unsafe {
