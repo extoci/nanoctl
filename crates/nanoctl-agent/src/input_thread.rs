@@ -1,247 +1,456 @@
-//! Experimental dedicated input receiver thread, env-gated.
-//!
-//! Motivation: on an otherwise idle host (the realistic hardware-encoded
-//! gaming case) a blocked UDP socket receive costs a measured ~100us of
-//! sleep/wake latency per packet before any input processing can begin,
-//! while a spinning pickup sees the same packet in ~16us. Moving latency
-//! critical input reception to a dedicated thread that spin-polls the socket
-//! removes that wake cost for every input event without starving tokio
-//! runtime workers.
-//!
-//! This module is strictly additive and opt-in: with no environment override
-//! nothing changes. When NANOCTL_INPUT_THREAD_PORT is set, the agent binds a
-//! second UDP socket on that port and services it from a dedicated thread.
-//! Input packets are dispatched inline in that thread through the same
-//! controller fast paths the network task uses. Anything the thread cannot
-//! complete inline is forwarded to a bridge task that runs the original
-//! control handler, so behavior falls back to the existing lanes.
-//!
-//! NANOCTL_UDP_SPIN_RECV_US bounds how long the thread spin-polls after the
-//! most recent packet before falling back to a blocking receive (default
-//! 4000us). Blocking (rather than sleep-polling) keeps sparse-input pickup
-//! interrupt-driven, so single events never pay a polling granularity
-//! penalty; when the viewer stops sending input entirely the thread sleeps
-//! in the kernel and CPU use drops to zero.
+//! Opt-in UDP input receiver. Both sockets use the session's production queues.
+//! Only admitted input extends the bounded spin window. Idle reception blocks.
 
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::input::InputLane;
-use crate::session_input::{
-    SessionInput, dispatch_locked,
-};
 use crate::udp_transport::{PacketKind, decode_packet};
 
-pub(crate) fn env_config() -> Option<(u16, u64)> {
-    let port: u16 = std::env::var("NANOCTL_INPUT_THREAD_PORT").ok()?.parse().ok()?;
-    if port == 0 {
-        return None;
-    }
-    let spin_us = std::env::var("NANOCTL_UDP_SPIN_RECV_US")
-        .ok()
-        .and_then(|v| v.parse().ok())
+const MAX_SPIN_US: u64 = 10_000;
+
+fn config(port: &str, spin_us: Option<&str>) -> Option<(u16, Duration)> {
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let spin_us = spin_us
+        .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(4000);
-    Some((port, spin_us))
+    Some((port, Duration::from_micros(spin_us.min(MAX_SPIN_US))))
 }
 
-/// Start the dedicated input thread plus the async bridge task. Returns the
-/// bridge task handle; the receiver thread is joined on shutdown through the
-/// returned std handle inside the caller's shutdown path.
+#[cfg(feature = "media")]
+fn env_config() -> Option<(u16, Duration)> {
+    config(
+        &std::env::var("NANOCTL_INPUT_THREAD_PORT").ok()?,
+        std::env::var("NANOCTL_UDP_SPIN_RECV_US").ok().as_deref(),
+    )
+}
+
+struct Stop {
+    stopped: AtomicBool,
+    cancel: tokio::sync::watch::Sender<bool>,
+    wake: UdpSocket,
+    address: SocketAddr,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.cancel.send_replace(true);
+        // Wake a blocking recv_from. This packet cannot dispatch input.
+        let _ = self.wake.send_to(&[], self.address);
+    }
+}
+
+/// The session owns this handle outside its abortable task list. Drop cancels
+/// bounded queue admission, wakes blocked reception, and joins the OS thread.
+pub(crate) struct InputReceiverThread {
+    stop: Arc<Stop>,
+    monitor: tokio::task::JoinHandle<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InputReceiverThread {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.monitor.abort();
+    }
+}
+
+#[cfg(feature = "media")]
 pub(crate) fn spawn(
     bind_ip: IpAddr,
     token: u64,
-    input: SessionInput,
+    input: crate::session_input::UdpInputSender,
     shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Option<(
-    std::thread::JoinHandle<()>,
-    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-)> {
-    let (port, spin_us) = env_config()?;
-    // Bind before returning so the port never drops packets once the session
-    // reports ready; a datagram to a not-yet-bound port triggers an ICMP
-    // reset that poisons the sender's next receive on Windows.
-    // A previous session's receiver thread can still be inside its short
-    // blocking receive when a new session starts; retry briefly rather than
-    // silently losing the thread for the whole session.
-    let addr = std::net::SocketAddr::new(bind_ip, port);
-    let mut socket = None;
-    for attempt in 0..10 {
-        match UdpSocket::bind(addr) {
-            Ok(bound) => {
-                socket = Some(bound);
-                break;
+) -> Option<InputReceiverThread> {
+    let (port, spin) = env_config()?;
+    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, port)).ok()?;
+    let runtime = tokio::runtime::Handle::current();
+    spawn_receiver(socket, token, spin, shutdown, move |bytes, cancel| {
+        runtime.block_on(async {
+            if *cancel.borrow() {
+                return false;
             }
-            Err(error) if attempt < 9 => {
-                tracing::debug!(%error, "input thread port busy, retrying");
-                std::thread::sleep(Duration::from_millis(10));
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => false,
+                accepted = input.send(bytes) => accepted,
             }
-            Err(_) => return None,
+        })
+    })
+    .ok()
+}
+
+fn spawn_receiver(
+    socket: UdpSocket,
+    token: u64,
+    spin: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut admit: impl FnMut(&[u8], &mut tokio::sync::watch::Receiver<bool>) -> bool + Send + 'static,
+) -> std::io::Result<InputReceiverThread> {
+    let address = socket.local_addr()?;
+    let bind_ip = address.ip();
+    let wake_ip = if bind_ip.is_unspecified() {
+        if bind_ip.is_ipv4() {
+            "127.0.0.1"
+        } else {
+            "::1"
         }
-    }
-    let socket = socket?;
-    if socket.set_nonblocking(true).is_err() {
-        return None;
-    }
-    let (bridge, bridge_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let thread_shutdown = shutdown.clone();
-    let controller = input.input_controller().clone();
-    let revoked = input.input_revoked().clone();
-    let handle = std::thread::Builder::new()
+        .parse()
+        .unwrap()
+    } else {
+        bind_ip
+    };
+    let wake = UdpSocket::bind(SocketAddr::new(wake_ip, 0))?;
+    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+    let stop = Arc::new(Stop {
+        stopped: AtomicBool::new(false),
+        cancel,
+        wake,
+        address: SocketAddr::new(wake_ip, address.port()),
+    });
+    socket.set_nonblocking(true)?;
+    let thread_stop = stop.clone();
+    let thread = std::thread::Builder::new()
         .name("nanoctl-input-recv".into())
         .spawn(move || {
-            // The whole point of a dedicated input thread is picking up input
-            // before anything else; it must not lose scheduling races to
-            // encoder or video-processing threads on the host.
-            #[cfg(target_os = "windows")]
-            unsafe {
-                #[link(name = "kernel32")]
-                unsafe extern "system" {
-                    fn GetCurrentThread() -> *mut std::ffi::c_void;
-                    fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
-                }
-                const THREAD_PRIORITY_HIGHEST: i32 = 2;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            }
-            tracing::info!(port, spin_us, "dedicated input receiver thread ready");
+            // Queue admission has no OS dispatch and never waits on the input
+            // controller. A full queue waits here, with shutdown cancellation.
             let mut buf = vec![0_u8; 64 * 1024];
-            let mut since_packet = Instant::now();
-            let mut shutdown = thread_shutdown;
-            let mut stop = *shutdown.borrow_and_update();
-            let mut last_shutdown_check = Instant::now();
-            while !stop {
-                // Continuous input can keep the thread out of the blocking
-                // branch indefinitely, so shutdown is polled here on a cheap
-                // time throttle rather than only when parked.
-                if last_shutdown_check.elapsed() >= Duration::from_millis(5) {
-                    last_shutdown_check = Instant::now();
-                    if shutdown.has_changed().unwrap_or(false) {
-                        stop = *shutdown.borrow_and_update();
-                        continue;
+            let mut hot_until = Instant::now();
+            let mut blocking = false;
+            while !thread_stop.stopped.load(Ordering::Acquire) {
+                let should_block = Instant::now() >= hot_until;
+                if blocking != should_block {
+                    if socket.set_nonblocking(!should_block).is_err() {
+                        break;
                     }
-                }
-                // Hybrid receive: spin hot for a bounded window after the last
-                // packet so bursts are picked up without a sleep/wake cycle,
-                // then block interrupt-driven on the socket. Blocking (unlike
-                // a sleep-poll) wakes the moment the kernel sees the datagram,
-                // so sparse input pays no polling granularity penalty.
-                if since_packet.elapsed().as_micros() as u64 >= spin_us {
-                    let _ = socket.set_nonblocking(false);
-                    let _ = socket.set_read_timeout(Some(Duration::from_millis(10)));
-                    let blocked = socket.recv_from(&mut buf);
-                    let _ = socket.set_nonblocking(true);
-                    if shutdown.has_changed().unwrap_or(false) {
-                        stop = *shutdown.borrow_and_update();
-                    }
-                    match blocked {
-                        Ok((len, from)) => {
-                            since_packet = Instant::now();
-                            process_packet(
-                                &input, &controller, &revoked, &socket, token, bind_ip,
-                                &buf[..len], from, &bridge,
-                            );
-                        }
-                        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(ref error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
-                    }
-                    continue;
+                    blocking = should_block;
                 }
                 match socket.recv_from(&mut buf) {
                     Ok((len, from)) => {
-                        since_packet = Instant::now();
-                        process_packet(
-                            &input, &controller, &revoked, &socket, token, bind_ip,
-                            &buf[..len], from, &bridge,
-                        );
+                        if thread_stop.stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if process_packet(&socket, token, bind_ip, &buf[..len], from, |payload| {
+                            admit(payload, &mut cancelled)
+                        }) {
+                            hot_until =
+                                Instant::now() + spin.min(Duration::from_micros(MAX_SPIN_US));
+                        }
                     }
-                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::hint::spin_loop();
                     }
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
             }
-            tracing::info!("input receiver thread stopped");
-        })
-        .ok()?;
-    Some((handle, bridge_rx))
+        })?;
+    let monitor_stop = stop.clone();
+    let monitor = tokio::spawn(async move {
+        if !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+            loop {
+                if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        monitor_stop.stop();
+    });
+    Ok(InputReceiverThread {
+        stop,
+        monitor,
+        thread: Some(thread),
+    })
 }
 
-
-#[allow(clippy::too_many_arguments)]
+/// True only when the production queues accepted input. Authenticated control
+/// packets, invalid envelopes and refused admission never rearm the spin window.
 fn process_packet(
-    input: &SessionInput,
-    controller: &Arc<std::sync::Mutex<crate::input::InputController>>,
-    revoked: &Arc<std::sync::atomic::AtomicBool>,
     socket: &UdpSocket,
     token: u64,
     bind_ip: IpAddr,
     packet: &[u8],
-    from: std::net::SocketAddr,
-    bridge: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-) {
-    let Some((hdr, payload)) = decode_packet(packet) else {
-        return;
+    from: SocketAddr,
+    admit: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    let Some((header, payload)) = decode_packet(packet) else {
+        return false;
     };
-    if hdr.token != token
+    if header.token != token
         || !(crate::tailnet::is_tailnet_ip(from.ip())
             || (bind_ip.is_loopback() && from.ip().is_loopback()))
     {
-        return;
+        return false;
     }
-    match hdr.kind {
-        PacketKind::Hello => {
+    match header.kind {
+        PacketKind::Hello if payload.is_empty() => {
             let ack = crate::udp_transport::encode_packet(PacketKind::HelloAck, 0, token, &[]);
             let _ = socket.send_to(&ack, from);
+            false
         }
         PacketKind::Ping => {
             let pong = crate::udp_transport::encode_packet(PacketKind::Pong, 0, token, payload);
             let _ = socket.send_to(&pong, from);
+            false
         }
-        PacketKind::Input => {
-            handle_input_packet(input, controller, revoked, payload, bridge);
-        }
-        _ => {}
+        PacketKind::Input => admit(payload),
+        _ => false,
     }
 }
 
-fn handle_input_packet(
-    input: &SessionInput,
-    controller: &Arc<std::sync::Mutex<crate::input::InputController>>,
-    revoked: &Arc<std::sync::atomic::AtomicBool>,
-    payload: &[u8],
-    bridge: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-) {
-    // Fast reliable path: keys and self-contained clicks dispatch inline
-    // exactly as the production network task fast path does.
-    if input.try_fast_reliable_input(payload) {
-        return;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_input::{TestUdpQueues, UdpInputSender};
+    use crate::udp_transport::encode_packet;
+    use std::sync::atomic::AtomicUsize;
+
+    const TOKEN: u64 = 123;
+
+    fn receiver(
+        sender: UdpInputSender,
+        spin: Duration,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> (InputReceiverThread, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let observed = entered.clone();
+        let receiver = spawn_receiver(socket, TOKEN, spin, shutdown, move |bytes, stop| {
+            observed.fetch_add(1, Ordering::Release);
+            runtime.block_on(async {
+                if *stop.borrow() {
+                    return false;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => false,
+                    accepted = sender.admit(bytes) => accepted,
+                }
+            })
+        })
+        .unwrap();
+        (receiver, entered)
     }
-    // Motion and wheel input is dispatched inline under the controller lock:
-    // this thread is the only UDP input receiver when active, so no lane
-    // queue can hold older events of these kinds and inline dispatch cannot
-    // reorder them. Blocking briefly on contention is exactly what the
-    // production input workers do and keeps the socket draining in order.
-    if matches!(payload.first(), Some(1 | 4 | 14)) && !revoked.load(Ordering::Acquire) {
-        let lane = InputLane::PointerMotion;
-        let mut guard = controller.lock().unwrap_or_else(|e| e.into_inner());
-        if revoked.load(Ordering::Acquire) {
-            return;
+
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("receiver did not make progress");
+    }
+
+    async fn send(client: &tokio::net::UdpSocket, receiver: &InputReceiverThread, payload: &[u8]) {
+        client
+            .send_to(
+                &encode_packet(PacketKind::Input, 0, TOKEN, payload),
+                receiver.stop.address,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn barrier(client: &tokio::net::UdpSocket, receiver: &InputReceiverThread) {
+        client
+            .send_to(
+                &encode_packet(PacketKind::Ping, 0, TOKEN, b"barrier"),
+                receiver.stop.address,
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 128];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (header, bytes) = decode_packet(&buf[..len]).unwrap();
+        assert_eq!(header.kind, PacketKind::Pong);
+        assert_eq!(bytes, b"barrier");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receiver_preserves_keys_clicks_and_release_all_while_worker_is_busy() {
+        let mut queues = TestUdpQueues::new();
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, _) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Leave the worker stopped. Every event must remain queued in order.
+        let events: &[&[u8]] = &[
+            &[5, 0, b'w'],
+            &[5, 1, b'w'],
+            &[3, 0x40, 0, 0, 0, 0],
+            &[3, 0xc0, 0, 0, 0, 0],
+            &[7],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+        ];
+        for bytes in events {
+            send(&client, &receiver, bytes).await;
         }
-        if let Err(error) = dispatch_locked(&mut guard, payload, lane) {
-            tracing::warn!(error = %error, "input thread dispatch rejected");
+        barrier(&client, &receiver).await;
+        for expected in events {
+            assert_eq!(queues.reliable().await.as_ref(), *expected);
         }
-        return;
+        queues.revoke();
+        assert!(!queues.sender.admit(&[5, 0, b'w']).await);
+        drop(receiver);
     }
-    // Admit directly into the production lanes synchronously: a bounded lane
-    // is essentially never full for input-rate traffic, so the fallback
-    // bridge hop (an extra task wake) applies only to genuinely exceptional
-    // packets instead of every wheel/gamepad event.
-    if input.try_send_sync(bytes::Bytes::copy_from_slice(payload), false) {
-        return;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overload_keeps_one_pending_admission_and_preserves_release_order() {
+        let mut queues = TestUdpQueues::new();
+        // Fill exactly the real production reliable queue, without consuming.
+        for _ in 0..1024 {
+            assert!(queues.sender.admit(&[5, 0, b'w']).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[5, 1, b'w']).await;
+        send(&client, &receiver, &[7]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        // A later packet must not enter an unbounded bridge or bypass this wait.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entered.load(Ordering::Acquire), 1);
+        for _ in 0..1024 {
+            assert_eq!(queues.reliable().await.as_ref(), &[5, 0, b'w']);
+        }
+        assert_eq!(queues.reliable().await.as_ref(), &[5, 1, b'w']);
+        assert_eq!(queues.reliable().await.as_ref(), &[7]);
+        barrier(&client, &receiver).await;
     }
-    let _ = bridge.send(payload.to_vec());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overloaded_gamepad_route_keeps_the_final_neutral_report() {
+        let mut queues = TestUdpQueues::new();
+        for _ in 0..32 {
+            assert!(queues.sender.admit(&[12, 1, 0]).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[12, 2, 0]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        for _ in 0..32 {
+            assert_eq!(queues.motion().await.as_ref(), &[12, 1, 0]);
+        }
+        assert_eq!(queues.motion().await.as_ref(), &[12, 2, 0]);
+        barrier(&client, &receiver).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_socket_routes_share_pending_absolute_and_relative_motion() {
+        let mut queues = TestUdpQueues::new();
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (original, _) = receiver(queues.sender.clone(), Duration::ZERO, stop.clone());
+        let (dedicated, _) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &original, &[1, 100, 0, 200, 0]).await;
+        barrier(&client, &original).await;
+        send(&client, &dedicated, &[14, 10, 0, 20, 0]).await;
+        barrier(&client, &dedicated).await;
+        assert_eq!(queues.motion().await.as_ref(), &[1, 100, 0, 200, 0]);
+        assert_eq!(queues.motion().await.as_ref(), &[14, 10, 0, 20, 0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_watch_stops_hot_and_blocked_receivers_and_releases_port() {
+        for spin in [Duration::ZERO, Duration::from_micros(MAX_SPIN_US)] {
+            let queues = TestUdpQueues::new();
+            let (shutdown, stop) = tokio::sync::watch::channel(false);
+            let (receiver, _) = receiver(queues.sender.clone(), spin, stop);
+            let address = receiver.stop.address;
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            send(&client, &receiver, &[14, 10, 0, 20, 0]).await;
+            barrier(&client, &receiver).await;
+            drop(shutdown);
+            wait_until(|| receiver.thread.as_ref().unwrap().is_finished()).await;
+            drop(receiver);
+            let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owned_drop_cancels_full_queue_admission_and_joins_without_a_monitor_turn() {
+        let queues = TestUdpQueues::new();
+        for _ in 0..1024 {
+            assert!(queues.sender.admit(&[5, 0, b'w']).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let address = receiver.stop.address;
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[7]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        // This is the session's Drop path, with no async join task to abort.
+        drop(receiver);
+        let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+    }
+
+    #[test]
+    fn invalid_or_non_input_traffic_cannot_grant_spin() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let public: SocketAddr = "192.0.2.1:12345".parse().unwrap();
+        let packet = |kind, token| encode_packet(kind, 0, token, &[14, 10, 0, 20, 0]);
+        for (bytes, from) in [
+            (vec![0], local),
+            (packet(PacketKind::Input, TOKEN + 1), local),
+            (packet(PacketKind::Input, TOKEN), public),
+            (packet(PacketKind::Video, TOKEN), local),
+            (packet(PacketKind::Hello, TOKEN), local),
+            (packet(PacketKind::Ping, TOKEN), local),
+        ] {
+            assert!(!process_packet(
+                &socket,
+                TOKEN,
+                local.ip(),
+                &bytes,
+                from,
+                |_| panic!("invalid traffic reached admission")
+            ));
+        }
+        let input = packet(PacketKind::Input, TOKEN);
+        assert!(!process_packet(
+            &socket,
+            TOKEN,
+            local.ip(),
+            &input,
+            local,
+            |_| false
+        ));
+        assert!(process_packet(
+            &socket,
+            TOKEN,
+            local.ip(),
+            &input,
+            local,
+            |_| true
+        ));
+        assert!(!process_packet(
+            &socket,
+            TOKEN,
+            "0.0.0.0".parse().unwrap(),
+            &input,
+            local,
+            |_| panic!("source fence lost")
+        ));
+        assert_eq!(
+            config("1234", Some("18446744073709551615")),
+            Some((1234, Duration::from_micros(MAX_SPIN_US)))
+        );
+        assert_eq!(config("1234", Some("0")), Some((1234, Duration::ZERO)));
+        assert!(config("0", None).is_none());
+    }
 }

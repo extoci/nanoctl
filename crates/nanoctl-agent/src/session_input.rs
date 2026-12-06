@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::sync::Arc;
-#[cfg(feature = "media")]
+#[cfg(any(feature = "media", test))]
 use std::sync::atomic::AtomicBool;
 #[cfg(any(feature = "media", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -591,58 +591,87 @@ impl SessionInput {
         let _ = admit_input_message(sender, bytes).await;
     }
 
-    #[cfg(feature = "media")]
-    pub(crate) fn input_controller(&self) -> &Arc<std::sync::Mutex<crate::input::InputController>> {
-        &self.input
-    }
-
-    #[cfg(feature = "media")]
-    pub(crate) fn input_revoked(&self) -> &Arc<AtomicBool> {
-        &self.revoked
-    }
-
-    /// Synchronous admission for the dedicated input receiver thread, which
-    /// has no async runtime of its own. Uses try_send on the bounded lanes;
-    /// a full lane reports false so the caller can fall back to the async
-    /// path. The ordering counter inflates briefly in that failure case,
-    /// which only makes the fast path conservatively skip.
-    #[cfg(feature = "media")]
-    pub(crate) fn try_send_sync(&self, bytes: Bytes, reliable: bool) -> bool {
-        let sender = if reliable {
-            &self.reliable
-        } else {
-            &self.motion
-        };
-        match sender {
-            InputSender::Reliable(sender) => {
-                sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
-                match sender.sender.try_send(bytes) {
-                    Ok(()) => true,
-                    Err(_) => {
-                        sender.ordering.admitted.fetch_sub(1, Ordering::AcqRel);
-                        false
-                    }
-                }
-            }
-            InputSender::Motion(slots) => {
-                if let Some(index) = extended_gamepad_lane_index(&bytes) {
-                    slots.extended_gamepads[index].send(Some(bytes)).is_ok()
-                } else if is_gamepad_report(&bytes) {
-                    slots.gamepad.try_send(bytes).is_ok()
-                } else {
-                    if slots.gamepad.is_closed() {
-                        false
-                    } else {
-                        if let Some((dx, dy)) = parse_relative_pointer_delta(&bytes) {
-                            slots.pointer.push_relative(dx, dy);
-                        } else {
-                            slots.pointer.send_absolute(bytes);
-                        }
-                        true
-                    }
-                }
-            }
+    pub(crate) fn udp_sender(&self) -> UdpInputSender {
+        UdpInputSender {
+            reliable: self.reliable.clone(),
+            motion: self.motion.clone(),
+            revoked: self.revoked.clone(),
         }
+    }
+}
+
+/// Both UDP sockets admit through these same bounded production queues.
+/// Admission never waits for the OS controller lock or dispatches around a worker.
+#[cfg(any(feature = "media", test))]
+#[derive(Clone)]
+pub(crate) struct UdpInputSender {
+    reliable: InputSender,
+    motion: InputSender,
+    revoked: Arc<AtomicBool>,
+}
+
+#[cfg(any(feature = "media", test))]
+impl UdpInputSender {
+    #[cfg(feature = "media")]
+    pub(crate) async fn send(&self, bytes: &[u8]) -> bool {
+        if !crate::input::valid_udp_input(bytes) {
+            return false;
+        }
+        self.admit(bytes).await
+    }
+
+    pub(crate) async fn admit(&self, bytes: &[u8]) -> bool {
+        if self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        // Only replaceable motion and bounded gamepad reports use this lane.
+        // Keys, clicks, releases, wheel steps and touch transitions are events.
+        let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
+            || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
+        let sender = if motion { &self.motion } else { &self.reliable };
+        admit_input_message(sender, Bytes::copy_from_slice(bytes)).await == InputAdmission::Accepted
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestUdpQueues {
+    pub(crate) sender: UdpInputSender,
+    reliable: InputReceiver,
+    motion: InputReceiver,
+}
+
+#[cfg(test)]
+impl TestUdpQueues {
+    pub(crate) fn new() -> Self {
+        let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion, motion_receiver) = motion_channel();
+        Self {
+            sender: UdpInputSender {
+                reliable: InputSender::Reliable(ReliableInputSender::new(reliable)),
+                motion: InputSender::Motion(Box::new(motion)),
+                revoked: Arc::new(AtomicBool::new(false)),
+            },
+            reliable: InputReceiver::Reliable(receiver),
+            motion: InputReceiver::Motion(Box::new(motion_receiver)),
+        }
+    }
+
+    pub(crate) async fn reliable(&mut self) -> Bytes {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.reliable.recv())
+            .await
+            .expect("reliable input was lost")
+            .expect("reliable lane closed")
+    }
+
+    pub(crate) async fn motion(&mut self) -> Bytes {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.motion.recv())
+            .await
+            .expect("motion input was lost")
+            .expect("motion lane closed")
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.sender.revoked.store(true, Ordering::Release);
     }
 }
 

@@ -1774,6 +1774,8 @@ pub struct UdpHostSession {
     #[cfg(test)]
     test_sink: Arc<UdpVideoSink>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "media")]
+    input_thread: Option<crate::input_thread::InputReceiverThread>,
 }
 
 #[cfg(feature = "udp")]
@@ -1896,29 +1898,10 @@ impl UdpHostSession {
         let audio_available =
             cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
 
-        // Optional dedicated input receiver thread (env-gated experiment).
-        // With NANOCTL_INPUT_THREAD_PORT unset this is entirely inert.
         #[cfg(feature = "media")]
-        if let Some(session_input) = controls.input.clone()
-            && let Some((input_thread, mut bridge_rx)) = crate::input_thread::spawn(
-                bind_ip,
-                token,
-                session_input,
-                shutdown_rx.clone(),
-            )
-        {
-            let bridge_controls = controls.clone();
-            tasks.push(tokio::spawn(async move {
-                while let Some(bytes) = bridge_rx.recv().await {
-                    bridge_controls.handle(&bytes, false).await;
-                }
-            }));
-            let mut stop_join = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ = stop_join.changed().await;
-                let _ = tokio::task::spawn_blocking(move || input_thread.join()).await;
-            }));
-        }
+        let input_thread = controls.input.as_ref().and_then(|input| {
+            crate::input_thread::spawn(bind_ip, token, input.udp_sender(), shutdown_rx.clone())
+        });
 
         #[cfg(feature = "media")]
         if let Some(output) = audio_output
@@ -2243,6 +2226,8 @@ impl UdpHostSession {
             #[cfg(test)]
             test_sink: udp_sink,
             tasks,
+            #[cfg(feature = "media")]
+            input_thread,
         })
     }
 
@@ -2373,6 +2358,8 @@ impl UdpHostSession {
     pub async fn close(mut self) {
         let _ = self.shutdown.send(true);
         #[cfg(feature = "media")]
+        drop(self.input_thread.take());
+        #[cfg(feature = "media")]
         {
             self.connection_state.send_replace(ConnectionState::Closed);
             self.revoke_input();
@@ -2388,6 +2375,8 @@ impl UdpHostSession {
 impl Drop for UdpHostSession {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
+        #[cfg(feature = "media")]
+        drop(self.input_thread.take());
         #[cfg(feature = "media")]
         self.revoke_input();
         for task in &self.tasks {
@@ -2433,7 +2422,11 @@ impl UdpControls {
             if reliable && input.try_fast_reliable_input(bytes) {
                 return;
             }
-            input.send(Bytes::copy_from_slice(bytes), reliable).await;
+            if reliable {
+                input.send(Bytes::copy_from_slice(bytes), true).await;
+            } else {
+                input.udp_sender().send(bytes).await;
+            }
         } else if reliable && bytes.first() == Some(&10) {
             // Display selection also belongs to view-only sessions.
             if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())

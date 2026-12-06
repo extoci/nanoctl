@@ -185,7 +185,7 @@ mod gamepad;
 mod gamepad_wire;
 #[cfg(feature = "media")]
 mod input;
-#[cfg(feature = "media")]
+#[cfg(any(feature = "media", all(test, feature = "udp")))]
 mod input_thread;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;

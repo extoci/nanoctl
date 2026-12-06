@@ -411,6 +411,167 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
     .await?
 }
 
+#[cfg(feature = "udp")]
+mod udp_load {
+    use super::*;
+    use crate::udp_transport::{PacketKind, UdpVideoSink, decode_packet, encode_packet};
+    use bytes::Bytes;
+    use std::net::SocketAddr;
+
+    pub(super) async fn connect(
+        client: &tokio::net::UdpSocket,
+        media_host: SocketAddr,
+        input_port: Option<u16>,
+        token: u64,
+    ) -> anyhow::Result<SocketAddr> {
+        let input_host = SocketAddr::new(media_host.ip(), input_port.unwrap_or(media_host.port()));
+        anyhow::ensure!(input_host.port() != 0, "input port must be nonzero");
+        client
+            .send_to(&encode_packet(PacketKind::Hello, 0, token, &[]), media_host)
+            .await?;
+        let mut buf = [0; 256];
+        let (size, from) = tokio::time::timeout(WS_DEADLINE, client.recv_from(&mut buf)).await??;
+        let (header, _) = decode_packet(&buf[..size])
+            .ok_or_else(|| anyhow::anyhow!("invalid media handshake"))?;
+        anyhow::ensure!(
+            from == media_host && header.kind == PacketKind::HelloAck && header.token == token,
+            "media handshake identity mismatch"
+        );
+        Ok(input_host)
+    }
+
+    pub(super) async fn send_fragment(
+        sink: &UdpVideoSink,
+        message: &Bytes,
+        key: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            sink.send_video(message, key).await?,
+            "video peer is not registered"
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+    pub(super) struct Traffic {
+        pub(super) sent: std::sync::atomic::AtomicU64,
+        pub(super) received: std::sync::atomic::AtomicU64,
+        pub(super) failed: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Serialize)]
+    pub(super) struct Delivery {
+        sent_bytes: u64,
+        received_bytes: u64,
+        elapsed_seconds: f64,
+    }
+
+    #[cfg_attr(not(all(target_os = "windows", feature = "media")), allow(dead_code))]
+    impl Traffic {
+        pub(super) fn snapshot(&self) -> (std::time::Instant, u64, u64) {
+            use std::sync::atomic::Ordering::Acquire;
+            (
+                std::time::Instant::now(),
+                self.sent.load(Acquire),
+                self.received.load(Acquire),
+            )
+        }
+
+        pub(super) fn finish(
+            &self,
+            before: (std::time::Instant, u64, u64),
+        ) -> anyhow::Result<Delivery> {
+            use std::sync::atomic::Ordering::Acquire;
+            let sent_bytes = self.sent.load(Acquire).saturating_sub(before.1);
+            let received_bytes = self.received.load(Acquire).saturating_sub(before.2);
+            anyhow::ensure!(!self.failed.load(Acquire), "video workload send failed");
+            anyhow::ensure!(
+                sent_bytes > 0 && received_bytes > 0,
+                "video workload was not delivered during probe phase"
+            );
+            Ok(Delivery {
+                sent_bytes,
+                received_bytes,
+                elapsed_seconds: before.0.elapsed().as_secs_f64(),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::udp_transport::UdpHostSession;
+
+        async fn session() -> UdpHostSession {
+            UdpHostSession::start(
+                "127.0.0.1".parse().unwrap(),
+                &["h264".into()],
+                false,
+                false,
+                false,
+                None,
+                tokio::sync::mpsc::channel(8).0,
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn redirected_input_keeps_real_media_handshake_and_delivered_video() {
+            let session = session().await;
+            let token = u64::from_str_radix(&session.token_hex(), 16).unwrap();
+            let media_host = SocketAddr::new("127.0.0.1".parse().unwrap(), session.port());
+            let input = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let input_host = input.local_addr().unwrap();
+            // A dedicated-port HELLO can succeed while the media peer stays unset.
+            let ack = tokio::spawn(async move {
+                let mut buf = [0; 256];
+                let (_, from) = input.recv_from(&mut buf).await.unwrap();
+                input
+                    .send_to(&encode_packet(PacketKind::HelloAck, 0, token, &[]), from)
+                    .await
+                    .unwrap();
+            });
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = connect(&client, media_host, Some(input_host.port()), token)
+                .await
+                .unwrap();
+            assert_eq!(target, input_host);
+            let message = Bytes::from_static(&[0, 0, 0, 0, 3, 0, 0, 1, 0, 42]);
+            send_fragment(&session.test_sink, &message, true)
+                .await
+                .unwrap();
+            let mut buf = [0; 256];
+            let (size, from) =
+                tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                    .await
+                    .expect("video load was not delivered")
+                    .unwrap();
+            let (header, payload) = decode_packet(&buf[..size]).unwrap();
+            assert_eq!(from, media_host);
+            assert_eq!(header.kind, PacketKind::Video);
+            assert_eq!(header.token, token);
+            assert_eq!(payload, message.as_ref());
+            ack.abort();
+            let _ = ack.await;
+            session.close().await;
+        }
+
+        #[tokio::test]
+        async fn absent_media_peer_is_a_workload_failure() {
+            let session = session().await;
+            assert!(
+                send_fragment(&session.test_sink, &Bytes::from_static(b"frame"), false)
+                    .await
+                    .is_err(),
+                "Ok(false) is no video delivery"
+            );
+            session.close().await;
+        }
+    }
+}
+
 #[cfg(all(target_os = "windows", feature = "media"))]
 mod windows {
     use super::super::*;
@@ -475,6 +636,7 @@ mod windows {
         isolated_relative_raw_input_udp_ms: Vec<f64>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
+        video_delivery: std::collections::BTreeMap<&'static str, super::udp_load::Delivery>,
     }
 
     #[derive(Serialize)]
@@ -999,6 +1161,7 @@ mod windows {
     fn spawn_gaming_video_load(
         sink: Arc<UdpVideoSink>,
         stop: Arc<AtomicBool>,
+        traffic: Arc<super::udp_load::Traffic>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut seq = 0_u32;
@@ -1008,9 +1171,16 @@ mod windows {
                 seq = seq.wrapping_add(1);
                 sink.start_video_frame(payload, 25_000, key);
                 for message in &messages {
-                    if sink.send_video(message, key).await.is_err() {
+                    if super::udp_load::send_fragment(&sink, message, key)
+                        .await
+                        .is_err()
+                    {
+                        traffic.failed.store(true, AtomicOrdering::Release);
                         return;
                     }
+                    traffic
+                        .sent
+                        .fetch_add(message.len() as u64, AtomicOrdering::Release);
                 }
                 sink.finish_video_frame();
                 // The pacer already smooths datagrams to a realistic bitrate; this
@@ -1027,11 +1197,24 @@ mod windows {
     fn spawn_udp_drain(
         client: Arc<tokio::net::UdpSocket>,
         stop: Arc<AtomicBool>,
+        video: Option<(SocketAddr, u64, Arc<super::udp_load::Traffic>)>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut buf = vec![0_u8; 2048];
             while !stop.load(AtomicOrdering::Acquire) {
-                let _ = client.recv_from(&mut buf).await;
+                let Ok((size, from)) = client.recv_from(&mut buf).await else {
+                    break;
+                };
+                if let Some((host, token, traffic)) = &video
+                    && from == *host
+                    && let Some((header, payload)) = decode_packet(&buf[..size])
+                    && header.kind == PacketKind::Video
+                    && header.token == *token
+                {
+                    traffic
+                        .received
+                        .fetch_add(payload.len() as u64, AtomicOrdering::Release);
+                }
             }
         })
     }
@@ -1205,32 +1388,26 @@ mod windows {
         let session = guard.session.as_ref().unwrap();
         let client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
-        // When the experimental input receiver thread is enabled, input probes
-        // target its dedicated port instead of the shared session socket.
-        let host = match std::env::var("NANOCTL_INPUT_BENCH_INPUT_PORT") {
-            Ok(port) => SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port.parse().expect("input bench input port"),
-            ),
-            Err(_) => host,
-        };
-        client
-            .send_to(
-                &encode_packet(PacketKind::Hello, 0, session_token(session), &[]),
-                host,
-            )
-            .await
-            .unwrap();
-        let mut buf = [0_u8; 256];
-        tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
-            .await
-            .expect("hello ack")
-            .unwrap();
+        let media_host = host;
+        let input_port = std::env::var("NANOCTL_INPUT_BENCH_INPUT_PORT")
+            .ok()
+            .map(|port| port.parse::<u16>())
+            .transpose()?;
+        let host =
+            super::udp_load::connect(&client, media_host, input_port, session_token(session))
+                .await?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let drain = spawn_udp_drain(client.clone(), stop.clone());
-        let video =
-            video_load.then(|| spawn_gaming_video_load(session.test_sink.clone(), stop.clone()));
+        let traffic = Arc::new(super::udp_load::Traffic::default());
+        let drain = spawn_udp_drain(
+            client.clone(),
+            stop.clone(),
+            Some((media_host, session_token(session), traffic.clone())),
+        );
+        let video = video_load.then(|| {
+            spawn_gaming_video_load(session.test_sink.clone(), stop.clone(), traffic.clone())
+        });
+        let mut video_delivery = std::collections::BTreeMap::new();
 
         // Background mouse motion is part of the gaming workload: discrete WASD and
         // click events must not queue behind a 120 Hz aim stream.
@@ -1316,7 +1493,11 @@ mod windows {
         // Absolute probes target the whole primary display. Re-clip and recenter
         // before the pointer-lock motion stream and click measurements resume.
         unsafe { ClipCursor(None)? };
+        let before_video = traffic.snapshot();
         let pointer = measure_pointer_udp(&observer, &client, host, token, 96).await;
+        if video_load {
+            video_delivery.insert("pointer", traffic.finish(before_video)?);
+        }
         let window = guard.window.as_ref().unwrap();
         unsafe {
             ClipCursor(Some(&window.clip))?;
@@ -1325,7 +1506,11 @@ mod windows {
         // These are isolated relative-delivery probes. Aim remains paused;
         // synthetic video continues when enabled. Unique deltas reject queued
         // aim and absolute input without treating a sleep as a queue barrier.
+        let before_video = traffic.snapshot();
         let relative_raw = measure_relative_raw_input(&observer, &client, host, token, 96).await?;
+        if video_load {
+            video_delivery.insert("relative", traffic.finish(before_video)?);
+        }
         motion_pause.store(false, AtomicOrdering::Release);
         let keys = [
             (VK_W, "KeyW", "w"),
@@ -1342,6 +1527,7 @@ mod windows {
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
         let phase_started = Instant::now();
+        let before_video = traffic.snapshot();
         for index in 0..48 {
             let (vk, code, key) = keys[index % keys.len()];
             let (down, up) = measure_key(&observer, session, code, key, vk).await?;
@@ -1366,6 +1552,10 @@ mod windows {
             .transpose()?;
         let sends_start = gamepad_sends.snapshot();
         let phase_started = Instant::now();
+        if video_load {
+            video_delivery.insert("keys", traffic.finish(before_video)?);
+        }
+        let before_video = traffic.snapshot();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
         for _ in 0..32 {
@@ -1385,6 +1575,9 @@ mod windows {
                     120.0,
                 ),
             );
+        }
+        if video_load {
+            video_delivery.insert("clicks", traffic.finish(before_video)?);
         }
         stop.store(true, AtomicOrdering::Release);
         guard.stop().await?;
@@ -1408,6 +1601,7 @@ mod windows {
         scenarios.insert(
             label.to_owned(),
             ScenarioReport {
+                video_delivery,
                 pointer_udp_ms: pointer
                     .samples
                     .iter()
@@ -1838,7 +2032,7 @@ mod windows {
         owner
             .guard
             .tasks
-            .push(spawn_udp_drain(udp.clone(), stop.clone()));
+            .push(spawn_udp_drain(udp.clone(), stop.clone(), None));
 
         // Controlled transport video shares the server runtime and network with
         // the input session. Desktop capture contents cannot define this load.
@@ -1883,6 +2077,7 @@ mod windows {
             owner.guard.tasks.push(spawn_gaming_video_load(
                 video_session.test_sink.clone(),
                 stop.clone(),
+                Arc::new(super::udp_load::Traffic::default()),
             ));
         }
         owner.guard.session = Some(video_session);
