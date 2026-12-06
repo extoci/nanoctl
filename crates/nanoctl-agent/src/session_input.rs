@@ -641,6 +641,36 @@ async fn dispatch_control(
     // a blocking-pool scheduling delay for every mouse move, click, and key.
     // If the controller is contended, fall back to the old blocking dispatch
     // rather than risking input reordering or blocking a runtime worker.
+    #[cfg(any(target_os = "windows", test))]
+    if matches!(lane, crate::input::InputLane::PointerMotion)
+        && let Some((dx, dy)) = parse_relative_pointer_delta(&bytes)
+        && let Ok(mut input) = input.try_lock()
+    {
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        let stateless_input = input.stateless_input_injection();
+        input.note_stateless_physical_input();
+        let _stateless_guard = stateless_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Revocation marks input revoked before waiting for this mutex. Check
+        // again inside the mutex so a motion packet validated just before
+        // revocation cannot be injected after release-all has completed.
+        if input_revoked.load(Ordering::Acquire) {
+            return Ok(Ok(None));
+        }
+        #[cfg(test)]
+        let mock = input.mock_injection();
+        drop(input);
+        #[cfg(test)]
+        if let Some(mock) = mock {
+            mock(crate::input::test_injection::Event::MoveBy(dx, dy));
+            return Ok(Ok(None));
+        }
+        #[cfg(target_os = "windows")]
+        return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
+    }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()
     {
@@ -778,6 +808,148 @@ fn spawn_input_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "media")]
+    fn assert_motion_fences_boundary(
+        boundary: impl FnOnce(&mut crate::input::InputController) + Send + 'static,
+    ) {
+        use crate::input::test_injection::Event;
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let (entered, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let paused = Mutex::new(paused);
+        let input = Arc::new(Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |event| {
+                if matches!(event, Event::MoveBy(..)) {
+                    entered.send(()).unwrap();
+                    paused.lock().unwrap().recv().unwrap();
+                }
+                log.lock().unwrap().push(event);
+            })),
+        ));
+        // Start with a held button so release-all exercises an actual edge.
+        input
+            .lock()
+            .unwrap()
+            .dispatch(&[3, 0x40, 0, 0, 0, 0], crate::input::InputLane::Reliable)
+            .unwrap();
+        events.lock().unwrap().clear();
+        let moving = input.clone();
+        let motion = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(dispatch_control(
+                    moving,
+                    Bytes::from_static(&[14, 1, 0, 0, 0]),
+                    crate::input::InputLane::PointerMotion,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap()
+                .unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (started, starting) = mpsc::channel();
+        let (finished, finishing) = mpsc::channel();
+        let boundary = std::thread::spawn(move || {
+            let mut input = input.lock().unwrap();
+            started.send(()).unwrap();
+            boundary(&mut input);
+            finished.send(()).unwrap();
+        });
+        starting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = finishing.recv_timeout(Duration::from_millis(100)).is_err();
+        resume.send(()).unwrap();
+        motion.join().unwrap();
+        boundary.join().unwrap();
+        assert!(
+            blocked,
+            "boundary completed while admitted motion was blocked"
+        );
+        assert_eq!(events.lock().unwrap().first(), Some(&Event::MoveBy(1, 0)));
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn admitted_motion_precedes_pointer_edges_and_positioning() {
+        // Pointer-lock edges, positioned edges, and positioned wheel packets.
+        for flags in [0x40, 0xc0, 0, 0x80] {
+            assert_motion_fences_boundary(move |input| {
+                input
+                    .dispatch(
+                        &[3, flags, 0xff, 0xff, 0xff, 0xff],
+                        crate::input::InputLane::Reliable,
+                    )
+                    .unwrap();
+            });
+        }
+        assert_motion_fences_boundary(|input| {
+            input
+                .dispatch(&[4, 0, 0, 0, 0, 0], crate::input::InputLane::PointerMotion)
+                .unwrap();
+        });
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn admitted_motion_precedes_general_idle_and_revocation_releases() {
+        assert_motion_fences_boundary(|input| input.release_all());
+        assert_motion_fences_boundary(|input| {
+            input.release_if_idle(std::time::Duration::ZERO, std::time::Duration::MAX)
+        });
+        assert_motion_fences_boundary(|input| input.revoke_input());
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn revocation_cancels_motion_waiting_at_injection_fence() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let input = Arc::new(Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |event| {
+                log.lock().unwrap().push(event)
+            })),
+        ));
+        let fence = input.lock().unwrap().stateless_input_injection();
+        let blocked = fence.lock().unwrap();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let moving = input.clone();
+        let worker_revoked = revoked.clone();
+        let motion = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(dispatch_control(
+                    moving,
+                    Bytes::from_static(&[14, 1, 0, 0, 0]),
+                    crate::input::InputLane::PointerMotion,
+                    worker_revoked,
+                ))
+                .unwrap()
+                .unwrap();
+        });
+        // The controller becomes unavailable only once the admitted dispatch
+        // holds it while waiting for the injection fence.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while input.try_lock().is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "motion never reached the injection fence"
+            );
+            std::thread::yield_now();
+        }
+        revoked.store(true, Ordering::Release);
+        drop(blocked);
+        motion.join().unwrap();
+        assert!(events.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn fast_reliable_input_includes_only_self_contained_pointer_lock_clicks() {
