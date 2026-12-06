@@ -2970,12 +2970,17 @@ impl EncoderBackend {
         Ok(true)
     }
 
-    #[cfg(test)]
     fn encode(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<EncodedFrame> {
-        self.encode_format(image, PixelFormat::Rgba)
+        self.encode_format_with_constant_mb_inner(
+            image,
+            PixelFormat::Rgba,
+            None,
+            #[cfg(target_os = "windows")]
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -3824,7 +3829,16 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
         .context("H.264 encoder is unavailable")
 }
 
+// Some drivers allow only one hardware encoder session. The cache's single-flight
+// lock covers H.264 misses only, so advanced probes need this shared native lock.
+// Declare the guard before each encoder so native drop runs before unlocking.
+fn encoder_probe_guard() -> MutexGuard<'static, ()> {
+    static PROBE: Mutex<()> = Mutex::new(());
+    PROBE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
+    let _probe = encoder_probe_guard();
     let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
     Ok((encoder.id(), encoder.name()))
 }
@@ -3923,6 +3937,38 @@ pub async fn ensure_codecs_probed_async(preference: EncoderPreference) {
         .await;
 }
 
+const ENCODER_PROBE_MAX_SUBMISSIONS: usize = 8;
+const ENCODER_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+fn warm_encoder_probe(encoder: &mut EncoderBackend) -> bool {
+    let pixels = vec![0_u8; 1_280 * 720 * 4];
+    let Some(frame) = RgbaFrame::from_raw(1_280, 720, pixels.as_slice()) else {
+        return false;
+    };
+    let started = Instant::now();
+    for _ in 0..ENCODER_PROBE_MAX_SUBMISSIONS {
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        // Native encoders can accept input before producing any output. Keep
+        // construct, submit, validation and drop on this probe's calling thread.
+        let Ok(encoded) = encoder.encode(&frame) else {
+            return false;
+        };
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        if !encoded.bytes.is_empty() {
+            return crate::codec::validate_initial_access_unit(
+                encoder.settings.codec,
+                &encoded.bytes,
+            )
+            .is_ok();
+        }
+    }
+    false
+}
+
 /// Probes advanced codecs once per process; later calls reuse the recorded host codec set.
 pub fn ensure_codecs_probed(preference: EncoderPreference) {
     static PROBED: std::sync::Once = std::sync::Once::new();
@@ -3934,6 +3980,7 @@ pub fn ensure_codecs_probed(preference: EncoderPreference) {
 /// Opens a short-lived native encoder for each advanced codec and records which ones this
 /// host can produce. H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
+    let _probe = encoder_probe_guard();
     let mut codecs = Vec::new();
     if std::env::var_os("NANOCTL_TEST_AV1_IVF").is_some() {
         codecs.push(VideoCodec::Av1);
@@ -3952,14 +3999,25 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
                 EncoderPreference::Hardware,
                 (1_280, 720),
             ) {
-                Ok(encoder) => {
-                    tracing::info!(
-                        codec = codec.id(),
-                        backend = encoder.id(),
-                        "hardware encoder available"
-                    );
-                    if !codecs.contains(&codec) {
-                        codecs.push(codec);
+                Ok(mut encoder) => {
+                    // Creating a compression session leaves much of the native
+                    // encoder pipeline cold. Submit bounded black frames until
+                    // validated output arrives so the first real session frame does
+                    // not pay that process-wide hardware startup cost.
+                    if warm_encoder_probe(&mut encoder) {
+                        tracing::info!(
+                            codec = codec.id(),
+                            backend = encoder.id(),
+                            "hardware encoder available"
+                        );
+                        if !codecs.contains(&codec) {
+                            codecs.push(codec);
+                        }
+                    } else {
+                        tracing::debug!(
+                            codec = codec.id(),
+                            "hardware encoder warmup encode failed"
+                        );
                     }
                 }
                 Err(error) => {
@@ -5758,7 +5816,7 @@ mod tests {
         ReferenceRecovery, SoftwareEncoder, TimingSample, TimingSamples,
         VIDEO_DELIVERY_FAILURE_GRACE, annex_b_nal_types, avcc_to_annex_b, await_video_delivery,
         bitrate_target, delivery_failure_grace_elapsed, fit_dimensions, video_data_messages,
-        video_heartbeat_message, viewport_scaled_rate,
+        video_heartbeat_message, viewport_scaled_rate, warm_encoder_probe,
     };
     const VIDEO_CHUNK: usize = crate::udp_transport::UDP_VIDEO_CHUNK;
     use crate::codec::VideoCodec;
@@ -5885,6 +5943,70 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn encoder_probe_cache_invalidation_during_native_drop_releases_waiters() {
+        use std::sync::{Arc, mpsc};
+
+        struct NativeSession<'a> {
+            owner: std::thread::ThreadId,
+            cache: &'a EncoderProbeCache,
+            dropping: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for NativeSession<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, std::thread::current().id());
+                // Native failure callbacks must be able to invalidate while the
+                // cache miss and native probe locks are both held.
+                self.cache.invalidate();
+                self.dropping.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let (dropping_tx, dropping_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_cache = cache.clone();
+        let worker = std::thread::spawn(move || {
+            worker_cache.probe(EncoderPreference::Auto, || {
+                let _probe = super::encoder_probe_guard();
+                let _session = NativeSession {
+                    owner: std::thread::current().id(),
+                    cache: &worker_cache,
+                    dropping: dropping_tx,
+                    release: release_rx,
+                };
+                Ok(("software-openh264", "OpenH264"))
+            })
+        });
+        dropping_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let _probe = super::encoder_probe_guard();
+            acquired_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || {
+                    let _probe = super::encoder_probe_guard();
+                    Ok(("hardware", "recovered"))
+                })
+                .unwrap()
+                .0,
+            "hardware"
+        );
     }
 
     #[test]
@@ -8185,6 +8307,89 @@ mod tests {
             assert_eq!((frame.width, frame.height), (width, height));
             assert_decodable_idr(&frame);
             eprintln!("{} encoded {width}x{height}", encoder.name());
+        }
+    }
+
+    #[test]
+    fn encoder_probe_warmup_encodes_initial_access_unit() {
+        let mut encoder = EncoderBackend::new(
+            EncoderPreference::Software,
+            1_000,
+            30,
+            LatencyMode::Balanced,
+            (1_280, 720),
+        )
+        .expect("software probe encoder");
+        assert!(warm_encoder_probe(&mut encoder));
+    }
+
+    #[test]
+    fn encoder_probe_waits_for_output_and_rejects_empty_or_invalid_output() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct BufferedProbe {
+            owner: std::thread::ThreadId,
+            calls: Rc<Cell<usize>>,
+            empty_frames: usize,
+            valid: bool,
+        }
+        impl Drop for BufferedProbe {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, std::thread::current().id());
+            }
+        }
+        impl FrameEncoder for BufferedProbe {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, image: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                assert_eq!(self.owner, std::thread::current().id());
+                let call = self.calls.get() + 1;
+                self.calls.set(call);
+                Ok(EncodedFrame {
+                    bytes: if call <= self.empty_frames {
+                        Vec::new()
+                    } else if self.valid {
+                        vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1]
+                    } else {
+                        vec![0, 0, 1, 0x41, 1]
+                    },
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+        for (empty_frames, valid, expected, submissions) in [
+            (2, true, true, 3),
+            (
+                usize::MAX,
+                true,
+                false,
+                super::ENCODER_PROBE_MAX_SUBMISSIONS,
+            ),
+            (1, false, false, 2),
+        ] {
+            let calls = Rc::new(Cell::new(0));
+            let mut encoder = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: None,
+                    encoder: Box::new(BufferedProbe {
+                        owner: std::thread::current().id(),
+                        calls: calls.clone(),
+                        empty_frames,
+                        valid,
+                    }),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Hardware,
+                settings: TEST_SETTINGS,
+                dimensions: (1_280, 720),
+                network_constrained: false,
+            };
+            assert_eq!(warm_encoder_probe(&mut encoder), expected);
+            assert_eq!(calls.get(), submissions);
         }
     }
 
