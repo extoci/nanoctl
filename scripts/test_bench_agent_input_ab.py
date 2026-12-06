@@ -19,6 +19,7 @@ class InputBenchmarkTests(unittest.TestCase):
                  "bytes": 45000, "nonempty_fps": 45.0, "missed_deadlines": 0,
                  "complete": True, "backend_history": history}
         workload = {"verified": True, "requested": {"encoder": True},
+                    "description": {"schema_version": 5, "observer": {"key_button_endpoint": "GetAsyncKeyState-high-bit", "active_wait": "spin", "idle_wait": "blocking-channel"}},
                     "encoder_requested_backend": "software", "encoder_expected_backend": "software",
                     "encoder_backend_history": history,
                     "encoder_identity": {"scene": "tiles-pan-sprites-v1", "width": 1920,
@@ -28,6 +29,16 @@ class InputBenchmarkTests(unittest.TestCase):
                     "encoder_phases": {name: dict(phase) for name in ("keys", "clicks", "wheels")}}
         return [{"side": side, "workload": json.loads(json.dumps(workload))}
                 for side in ("baseline", "candidate")]
+
+    def test_observer_endpoint_and_polling_method_must_match(self):
+        rows = self.encoder_rows()
+        self.assertTrue(bench.workloads_verified(rows))
+        for field in ("key_button_endpoint", "active_wait", "idle_wait"):
+            changed = json.loads(json.dumps(rows))
+            changed[1]["workload"]["description"]["observer"][field] = "raw-event"
+            self.assertFalse(bench.workloads_verified(changed), field)
+        del rows[0]["workload"]["description"]
+        self.assertFalse(bench.workloads_verified(rows))
 
     def test_backend_mode_and_actual_history_are_required_for_claims(self):
         for field in ("encoder_requested_backend", "encoder_backend_history"):
@@ -125,6 +136,8 @@ class InputBenchmarkTests(unittest.TestCase):
 
     def data(self):
         data = {
+            "schema_version": 5,
+            "observer": dict(bench.OBSERVER_IDENTITY),
             "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
             "summaries": {
                 f"{bench.SCENARIO}.{metric.removesuffix('_ms')}": {

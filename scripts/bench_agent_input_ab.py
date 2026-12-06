@@ -208,7 +208,7 @@ def workload_evidence(data):
     evidence["requested"] = required
     requested_backend = os.environ.get("NANOCTL_INPUT_BENCH_ENCODER_BACKEND", "software")
     evidence["encoder_expected_backend"] = "production" if requested_backend == "auto" else requested_backend
-    evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video")}
+    evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video", "observer")}
     evidence["verified"] = all(
         not enabled or ({"keys", "clicks", "wheels"}.issubset(evidence.get(f"{kind}_phases", {}))
                         and all(phase.get("complete") is True for phase in evidence[f"{kind}_phases"].values()))
@@ -385,11 +385,25 @@ def encoder_provenance_match(rows, tolerance=0.05):
     return True
 
 
+OBSERVER_IDENTITY = {
+    "key_button_endpoint": "GetAsyncKeyState-high-bit",
+    "active_wait": "spin",
+    "idle_wait": "blocking-channel",
+}
+
+
+def observer_methods_match(rows):
+    return all(row.get("workload", {}).get("description", {}).get("schema_version") == 5
+               and row["workload"]["description"].get("observer") == OBSERVER_IDENTITY
+               for row in rows)
+
+
 def workloads_verified(rows):
     # Old binaries without phase evidence cannot certify an equivalent load.
     return (bool(rows) and {row.get("side") for row in rows} == {"baseline", "candidate"}
             and all(row.get("workload", {}).get("verified") is True for row in rows)
             and len({json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows}) == 1
+            and observer_methods_match(rows)
             and workload_rates_match(rows)
             and encoder_workloads_match(rows)
             and encoder_provenance_match(rows))
