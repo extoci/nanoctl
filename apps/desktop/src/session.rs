@@ -3090,6 +3090,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signaling_timeout_and_cancellation_close_the_connecting_socket() {
+        use tokio::io::AsyncReadExt;
+
+        for cancel in [false, true] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (request_sent, request_received) = tokio::sync::oneshot::channel();
+            let host = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET /v1/connect?probe=preserved HTTP/1.1\r\n"));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("origin: http://test\r\n")
+                );
+                request_sent.send(()).unwrap();
+                assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            });
+            let mut request = format!("ws://127.0.0.1:{port}/v1/connect?probe=preserved")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("Origin", "http://test".parse().unwrap());
+            let client = tokio::spawn(connect_signaling_websocket(
+                request,
+                "ws",
+                "127.0.0.1",
+                port,
+                if cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(100)
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), request_received)
+                .await
+                .unwrap()
+                .unwrap();
+            if cancel {
+                client.abort();
+                assert!(client.await.unwrap_err().is_cancelled());
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(2), client)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Timed out connecting to the host")
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(2), host)
+                .await
+                .expect("timeout and cancellation must close the connecting socket")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn signaling_connect_allows_slow_successful_host_authentication() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
