@@ -287,6 +287,12 @@ impl NativeOwner {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_operation_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     fn wait<T>(&mut self, rx: &mpsc::Receiver<Result<T>>) -> Result<T> {
         match receive(rx, self.timeout) {
             Ok(result) => result,

@@ -8297,11 +8297,16 @@ mod tests {
         })
         .unwrap();
         let (release, stalled) = mpsc::channel();
-        let owner =
-            NativeOwner::open_with(admission, "native", Duration::from_millis(50), move || {
-                Ok(Box::new(StalledEncoder(stalled)))
-            })
-            .unwrap();
+        // Thread startup is setup. Only the deliberately stalled operation uses
+        // the short deadline; setup retains the production construction budget.
+        let owner = NativeOwner::open_with(
+            admission,
+            "native",
+            super::native_encoder_owner::NATIVE_TIMEOUT,
+            move || Ok(Box::new(StalledEncoder(stalled))),
+        )
+        .unwrap()
+        .with_test_operation_timeout(Duration::from_millis(50));
         let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
         let mut encoder = EncoderBackend {
             active: Some(super::ActiveEncoder {
@@ -8347,13 +8352,16 @@ mod tests {
         }
 
         let (release, stalled) = mpsc::channel();
+        // Thread startup is setup. Only the deliberately stalled operation uses
+        // the short deadline; setup retains the production construction budget.
         let owner = NativeOwner::open_with(
             Admission::new(|| {}),
             "native",
-            Duration::from_millis(50),
+            super::native_encoder_owner::NATIVE_TIMEOUT,
             move || Ok(Box::new(StalledDrop(stalled))),
         )
-        .unwrap();
+        .unwrap()
+        .with_test_operation_timeout(Duration::from_millis(50));
         let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
         let mut encoder = EncoderBackend {
             active: Some(super::ActiveEncoder {
