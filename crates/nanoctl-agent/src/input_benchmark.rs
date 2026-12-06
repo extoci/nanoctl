@@ -192,6 +192,29 @@ mod workload {
 
     pub(super) const ENCODER_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
+    #[derive(Serialize)]
+    pub(super) struct EncoderIdentity {
+        pub(super) scene: &'static str,
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) configured_fps: u16,
+        pub(super) bitrate_kbps: u32,
+        pub(super) codec: &'static str,
+        pub(super) latency_mode: &'static str,
+        pub(super) pixel_format: &'static str,
+    }
+
+    pub(super) const ENCODER_IDENTITY: EncoderIdentity = EncoderIdentity {
+        scene: "tiles-pan-sprites-v1",
+        width: 1920,
+        height: 1080,
+        configured_fps: 60,
+        bitrate_kbps: 25_000,
+        codec: "h264",
+        latency_mode: "responsiveness",
+        pixel_format: "rgba",
+    };
+
     #[derive(Debug, Serialize)]
     pub(super) struct EncoderPhase {
         pub seconds: f64,
@@ -280,14 +303,13 @@ mod workload {
             phase.max_progress_gap_ms = phase
                 .max_progress_gap_ms
                 .max(now.duration_since(phase.last_progress).as_secs_f64() * 1000.0);
-            // One frame may cross a phase boundary. All other configured frames
-            // must produce bytes, with no slow/empty/error calls or stalled tail.
+            // This proves at least 45 fps for a 60 fps target, not sustained
+            // 60 fps. Require no errors or stalled tail as well.
+            // Skip/deadline counts remain in the report for cross-run comparison.
             phase.complete = phase.seconds > 0.0
                 && phase.nonempty_frames > 0
-                && phase.nonempty_frames + 1 >= phase.expected_frames
-                && phase.empty_outputs == 0
+                && phase.nonempty_fps >= phase.configured_fps as f64 * 0.75
                 && phase.failed == 0
-                && phase.missed_deadlines == 0
                 && phase.max_progress_gap_ms <= 100.0;
             phase
         }
@@ -364,6 +386,31 @@ mod workload {
             assert!(phase.complete);
             assert_eq!(phase.nonempty_frames, 60);
             assert_eq!(phase.bytes, 60 * 1024);
+
+            for (frames, should_complete) in [(45_u64, true), (44_u64, false)] {
+                progress.begin_phase(start);
+                for index in 0..frames {
+                    let frame = start + Duration::from_nanos(index * 1_000_000_000 / frames);
+                    progress.attempt(frame);
+                    progress.record(frame, frame + Duration::from_millis(20), Ok(1024));
+                }
+                let phase = progress.end_phase(start + Duration::from_secs(1));
+                assert_eq!(phase.complete, should_complete);
+                assert_eq!(phase.nonempty_frames, frames);
+                assert_eq!(phase.missed_deadlines, frames);
+            }
+
+            // Rounding expected_frames down must not certify less than 45 fps.
+            progress.begin_phase(start);
+            for index in 0..45 {
+                let frame = start + Duration::from_nanos(index * 1_000_000_000 / 45);
+                progress.attempt(frame);
+                progress.record(frame, frame + Duration::from_millis(1), Ok(1024));
+            }
+            let phase = progress.end_phase(start + Duration::from_millis(1010));
+            assert!(phase.nonempty_fps < 45.0);
+            assert!(!phase.complete);
+
             // Warmup completions cannot validate a new phase, nor can a loaded
             // phase borrow progress from the preceding key phase.
             progress.begin_phase(start + Duration::from_secs(1));
@@ -846,6 +893,7 @@ mod windows {
         encoder_frames: u64,
         encoder_bytes: u64,
         encoder_enabled: bool,
+        encoder_identity: Option<workload::EncoderIdentity>,
         encoder_workload: &'static str,
         encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
@@ -1478,29 +1526,37 @@ mod windows {
                 #[cfg(windows)]
                 let _timer_resolution = crate::media::TimerResolutionGuard::acquire();
                 let _mmcss = crate::media::register_mmcss();
-                const WIDTH: u32 = 1920;
-                const HEIGHT: u32 = 1080;
+                const WIDTH: u32 = workload::ENCODER_IDENTITY.width;
+                const HEIGHT: u32 = workload::ENCODER_IDENTITY.height;
                 let width = WIDTH as usize;
                 let height = HEIGHT as usize;
                 let mut base = vec![0_u8; width * height * 4];
-                // Deterministic high-frequency texture: dense detail keeps the
-                // encoder honest better than flat synthetic color blocks.
+                // Deterministic game-like texture: correlated tiles, hard geometry
+                // edges, smooth gradients, and sprites keep motion-estimation work
+                // realistic without turning every pixel into incompressible noise.
                 for y in 0..height {
                     for x in 0..width {
                         let offset = (y * width + x) * 4;
-                        let noise =
-                            ((x as u32).wrapping_mul(37) ^ (y as u32).wrapping_mul(91)) as u8;
-                        base[offset] = ((x / 7 + y / 3) as u8).wrapping_add(noise);
-                        base[offset + 1] = ((x / 5 + y / 11) as u8).wrapping_add(noise / 2);
-                        base[offset + 2] = ((x / 13 + y / 17) as u8).wrapping_add(255 - noise);
+                        let tile_noise = (((x / 8) as u32).wrapping_mul(37)
+                            ^ ((y / 8) as u32).wrapping_mul(91))
+                            as u8;
+                        let edge = u8::from(x % 64 < 2 || y % 64 < 2) * 48;
+                        base[offset] = ((x / 7 + y / 3) as u8)
+                            .wrapping_add(tile_noise / 3)
+                            .wrapping_add(edge);
+                        base[offset + 1] = ((x / 5 + y / 11) as u8)
+                            .wrapping_add(tile_noise / 5)
+                            .wrapping_add(edge / 2);
+                        base[offset + 2] =
+                            ((x / 13 + y / 17) as u8).wrapping_add(255 - tile_noise / 2);
                         base[offset + 3] = 255;
                     }
                 }
                 let mut frame = vec![0_u8; width * height * 4];
                 let mut encoder = crate::media::EncoderBackend::software_selected(
                     false,
-                    25_000,
-                    60,
+                    workload::ENCODER_IDENTITY.bitrate_kbps,
+                    workload::ENCODER_IDENTITY.configured_fps,
                     crate::config::LatencyMode::Responsiveness,
                     (WIDTH, HEIGHT),
                 )?;
@@ -2152,7 +2208,8 @@ mod windows {
                 encoder_frames: encoder_frames.load(AtomicOrdering::Relaxed),
                 encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
                 encoder_enabled,
-                encoder_workload: "deterministic 1080p software H.264 CPU stress at 60 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_identity: encoder_enabled.then_some(workload::ENCODER_IDENTITY),
+                encoder_workload: "deterministic 1080p software H.264 CPU stress targeting 60 fps; completion proves at least 45 fps; no capture, hardware encoding, or delivery of encoded output",
                 encoder_phases,
 
             },

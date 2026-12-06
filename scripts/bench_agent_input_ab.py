@@ -87,6 +87,14 @@ def executable_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def benchmark_source_hash(base_tree, candidate_tree):
+    source = Path("crates/nanoctl-agent/src/input_benchmark.rs")
+    baseline = executable_hash(base_tree / source)
+    if baseline != executable_hash(candidate_tree / source):
+        raise RuntimeError("apply the same benchmark code to both refs before comparing input latency")
+    return baseline
+
+
 def build_binary(worktree, shared_target, out_path):
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(shared_target)
@@ -205,11 +213,109 @@ def workload_evidence(data):
     return evidence
 
 
+def workload_rates_match(rows, tolerance=0.05):
+    """Require equivalent sustained load rates on both sides.
+
+    Phase completion alone proves each side did meaningful work, but a broad
+    throughput floor can still hide a candidate that indirectly ran against a
+    lighter encoder/wheel/gamepad workload. Compare the measured rates within
+    a small noise tolerance before accepting latency deltas as workload-proof.
+    """
+    rate_fields = {
+        "wheel_phases": "applied_hz",
+        "gamepad_phases": "applied_hz",
+    }
+    rates = {"baseline": {}, "candidate": {}}
+    for row in rows:
+        side = row.get("side")
+        if side not in rates:
+            continue
+        workload = row.get("workload", {})
+        for phase_key, rate_key in rate_fields.items():
+            for phase, data in workload.get(phase_key, {}).items():
+                rate = data.get(rate_key)
+                if isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0:
+                    rates[side].setdefault((phase_key, phase), []).append(rate)
+    keys = set(rates["baseline"]) | set(rates["candidate"])
+    for key in keys:
+        baseline = rates["baseline"].get(key)
+        candidate = rates["candidate"].get(key)
+        if not baseline or not candidate:
+            return False
+        baseline_mean = sum(baseline) / len(baseline)
+        candidate_mean = sum(candidate) / len(candidate)
+        if abs(candidate_mean / baseline_mean - 1.0) > tolerance:
+            return False
+    return True
+
+
+def encoder_workloads_match(rows, tolerance=0.05):
+    """Equal output fps alone does not prove equal encode work or frame skipping."""
+    if not any(row.get("workload", {}).get("requested", {}).get("encoder") for row in rows):
+        return True
+    identities = []
+    values = {"baseline": {}, "candidate": {}}
+    for row in rows:
+        workload = row.get("workload", {})
+        identity = workload.get("encoder_identity")
+        if (not isinstance(identity, dict)
+                or any(type(identity.get(key)) is not int or identity[key] <= 0
+                       for key in ("width", "height", "configured_fps", "bitrate_kbps"))
+                or any(not isinstance(identity.get(key), str) or not identity[key]
+                       for key in ("scene", "codec", "latency_mode", "pixel_format"))):
+            return False
+        identities.append(identity)
+        phases = workload.get("encoder_phases", {})
+        if set(phases) != {"keys", "clicks", "wheels"} or row.get("side") not in values:
+            return False
+        for name, phase in phases.items():
+            seconds = phase.get("seconds")
+            counters = {key: phase.get(key) for key in
+                        ("attempted", "nonempty_frames", "empty_outputs", "failed", "bytes", "missed_deadlines")}
+            if (not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0
+                    or any(type(value) is not int or value < 0 for value in counters.values())
+                    or phase.get("configured_fps") != identity["configured_fps"]
+                    or phase.get("complete") is not True):
+                return False
+            attempts = counters["attempted"]
+            completed = sum(counters[key] for key in ("nonempty_frames", "empty_outputs", "failed"))
+            # One encode can be in flight when the measured phase ends.
+            if (attempts <= 0 or not 0 <= attempts - completed <= 1
+                    or counters["bytes"] < counters["nonempty_frames"]
+                    or counters["failed"] != 0 or counters["missed_deadlines"] > completed):
+                return False
+            output_fps = counters["nonempty_frames"] / seconds
+            reported_fps = phase.get("nonempty_fps")
+            if (not isinstance(reported_fps, (int, float)) or not math.isfinite(reported_fps)
+                    or not math.isclose(output_fps, reported_fps, rel_tol=0.001)
+                    or output_fps < identity["configured_fps"] * 0.75):
+                return False
+            measured = {key: counters[key] / seconds for key in ("attempted", "nonempty_frames", "bytes")}
+            measured.update({key: counters[key] / attempts for key in ("empty_outputs", "missed_deadlines")})
+            for key, value in measured.items():
+                values[row["side"]].setdefault((name, key), []).append(value)
+    if any(identity != identities[0] for identity in identities):
+        return False
+    for key in set(values["baseline"]) | set(values["candidate"]):
+        sides = [values[side].get(key) for side in ("baseline", "candidate")]
+        if not all(sides):
+            return False
+        baseline, candidate = [sum(side) / len(side) for side in sides]
+        # Skip/deadline fractions use percentage points so one boundary frame
+        # does not make a zero-versus-one comparison automatically incompatible.
+        scale = 1.0 if key[1] in ("empty_outputs", "missed_deadlines") else baseline
+        if abs(candidate - baseline) > tolerance * scale:
+            return False
+    return True
+
+
 def workloads_verified(rows):
     # Old binaries without phase evidence cannot certify an equivalent load.
-    return bool(rows) and all(row.get("workload", {}).get("verified") is True for row in rows) and len({
-        json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows
-    }) == 1
+    return (bool(rows) and {row.get("side") for row in rows} == {"baseline", "candidate"}
+            and all(row.get("workload", {}).get("verified") is True for row in rows)
+            and len({json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows}) == 1
+            and workload_rates_match(rows)
+            and encoder_workloads_match(rows))
 
 
 def extract(data):
@@ -341,6 +447,7 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     reset_worktree(repo, base_tree, base_sha)
     print(f"preparing candidate={args.candidate_ref}")
     reset_worktree(repo, candidate_tree, candidate_sha)
+    benchmark_hash = benchmark_source_hash(base_tree, candidate_tree)
 
     print("building baseline and candidate once; later runs execute copied binaries")
     base_exe = bin_dir / "baseline.exe"
@@ -393,7 +500,8 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     paired_blocks = paired_block_comparison(runs)
     report = {
         "schema_version": 2,
-        "claim_scope": "Input latency under the recorded workloads. Optional software H.264 CPU stress does not measure capture, hardware encoding, or delivery of encoded output.",
+        "claim_scope": "Input latency under the recorded workloads. Encoder completion requires at least 75% of the target output rate, at least 45 fps for a 60 fps target. It does not prove sustained 60 fps, capture, or delivery of encoded output.",
+        "benchmark_source_sha256": benchmark_hash,
         "workloads_verified": workloads_verified(runs),
         "base_ref": args.base_ref,
         "base_commit": base_sha,
