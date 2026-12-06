@@ -153,6 +153,8 @@ struct HostInfo: Decodable {
         let displays: [DisplayInfo]?
         let displaySelection: Bool?
         let binaryInput: Bool?
+        let sequencedInput: Bool?
+        let sequencedInputRecovery: Bool?
         let gamepadExtended: Bool?
     }
 
@@ -187,6 +189,53 @@ struct ServerMessage: Decodable {
     let address: String?
     let base64: String?
     let text: String?
+}
+
+/// Wire-v3 kind 20 sequenced critical input. The ordered control channel
+/// remains authoritative recovery; this wrapper only makes the speculative
+/// UDP copy deduplicatable and reorderable on the host.
+enum SequencedInputWire {
+    static let kind: UInt8 = 20
+    static let recoveryKind: UInt8 = 21
+
+    static func isCritical(_ payload: Data) -> Bool {
+        guard let inner = payload.first else { return false }
+        return inner == 3 || inner == 5 || inner == 7 || inner == 13
+    }
+
+    static func encode(sequence: UInt32, payload: Data) -> Data {
+        var out = Data(capacity: payload.count + 5)
+        out.append(kind)
+        var leSequence = sequence.littleEndian
+        withUnsafeBytes(of: &leSequence) { out.append(contentsOf: $0) }
+        out.append(payload)
+        return out
+    }
+}
+
+/// Keeps reliable-only text ahead of later critical input. A recovery marker
+/// consumes a sequence, so new UDP input cannot pass the resume release.
+struct CriticalInputSequencer {
+    private(set) var nextSequence: UInt32 = 0
+    private var allowsSpeculation = true
+
+    mutating func prepare(_ payload: Data, enabled: Bool, critical: Bool) -> (reliable: Data, speculative: Data?) {
+        guard enabled else { return (payload, nil) }
+        if payload.first == 6 && !critical { allowsSpeculation = false }
+        guard critical else { return (payload, nil) }
+        let wrapped = SequencedInputWire.encode(sequence: nextSequence, payload: payload)
+        nextSequence &+= 1
+        return (wrapped, allowsSpeculation ? wrapped : nil)
+    }
+
+    mutating func recoveryMarker() -> Data {
+        var marker = Data([SequencedInputWire.recoveryKind])
+        var sequence = nextSequence.littleEndian
+        withUnsafeBytes(of: &sequence) { marker.append(contentsOf: $0) }
+        nextSequence &+= 1
+        allowsSpeculation = true
+        return marker
+    }
 }
 
 enum GamepadControllerKind: String, Equatable {

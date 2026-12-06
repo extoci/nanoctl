@@ -108,6 +108,17 @@ selection, audio enablement, quality limits, and noncritical discrete input use
 uses the plain `{"type":"clipboard","text":"..."}` message in both directions
 to preserve the existing 64 KiB limit without base64 expansion.
 
+iOS also requires `capabilities.sequencedInputRecovery` before it sends sequenced
+input. Kind `21` is a reliable-only recovery marker with a little-endian u32
+sequence number. On control resume, the viewer reserves that sequence and sends
+the marker before new input. The host skips missing earlier sequences, discards
+buffered input through the marker, releases held input, and then applies input
+after the marker in sequence order. Late copies from before resume are rejected.
+New UDP input cannot pass the marker because it occupies a sequence number.
+Hosts without this capability receive reliable-only critical input from iOS.
+After any reliable-only text message, iOS keeps later critical input on the
+reliable channel until resume or reconnect, so UDP keys cannot pass the text.
+
 Host gamepad feedback is split by state semantics. Rumble and trigger rumble are
 absolute transient motor states and use UDP GamepadFeedback packets. Their payload
 is a little-endian u32 sequence followed by the wire-v3 feedback encoding. Each
