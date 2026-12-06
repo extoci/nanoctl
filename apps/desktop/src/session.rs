@@ -3269,7 +3269,12 @@ mod tests {
         }
     }
 
-    async fn exercise_critical_input_resume(sequenced: bool, recovery: bool) {
+    async fn exercise_critical_input_resume(
+        sequenced: bool,
+        recovery: bool,
+        prestarted: bool,
+        reject_resume: bool,
+    ) {
         const TOKEN: u64 = 0x0102_0304_0506_0708;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp.local_addr().unwrap().port();
@@ -3327,18 +3332,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let resumed = attempt == 1 && (!sequenced || recovery);
+                let attempted_resume = attempt == 1 && (!sequenced || recovery);
+                let resumed = attempted_resume && !reject_resume;
                 let token = if attempt == 1 && !resumed {
                     TOKEN + 1
                 } else {
                     TOKEN
                 };
-                if resumed {
+                if attempted_resume {
                     assert!(
                         tokio::time::timeout(Duration::from_millis(30), ws.next())
                             .await
                             .is_err(),
-                        "no eager start on resume"
+                        "no eager start while a resume response is pending"
                     );
                 } else {
                     let start = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -3346,16 +3352,37 @@ mod tests {
                         serde_json::from_str::<serde_json::Value>(&start).unwrap()["type"],
                         "udp-start"
                     );
+                }
+                let ready = serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" },
+                    "address":"127.0.0.1", "port":udp_port, "token":format!("{token:016x}"),
+                    "codec":"h264", "audio":false});
+                if !resumed {
                     let mut hello: serde_json::Value =
                         serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
                     hello["host"]["capabilities"]["sequencedInput"] = sequenced.into();
                     hello["host"]["capabilities"]["sequencedInputRecovery"] = recovery.into();
+                    if prestarted {
+                        hello["udp"] = ready.clone();
+                    }
                     ws.send(Message::Text(hello.to_string().into()))
                         .await
                         .unwrap();
+                    if attempted_resume && !prestarted {
+                        let fallback = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&fallback).unwrap()["type"],
+                            "udp-start"
+                        );
+                    }
                     host = ResumeInputPeer::default();
                 }
-                ws.send(Message::Text(serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" }, "address": "127.0.0.1", "port": udp_port, "token": format!("{token:016x}"), "codec": "h264", "audio": false}).to_string().into())).await.unwrap();
+                // A fresh eager compatibility start receives the same readiness.
+                // A rejected resume with embedded readiness sends no fallback start.
+                if resumed || !prestarted || !attempted_resume {
+                    ws.send(Message::Text(ready.to_string().into()))
+                        .await
+                        .unwrap();
+                }
                 let boundary = if resumed && recovery {
                     let marker = ws.next().await.unwrap().unwrap();
                     let Message::Binary(marker) = marker else {
@@ -3526,17 +3553,32 @@ mod tests {
 
     #[tokio::test]
     async fn critical_input_resume_recovers_lost_event_and_rejects_late_udp() {
-        exercise_critical_input_resume(true, true).await;
+        exercise_critical_input_resume(true, true, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_uses_fresh_session_without_host_recovery() {
-        exercise_critical_input_resume(true, false).await;
+        exercise_critical_input_resume(true, false, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_keeps_older_unsequenced_hosts_working() {
-        exercise_critical_input_resume(false, false).await;
+        exercise_critical_input_resume(false, false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_critical_input_resume_preserves_recovery_boundary_and_counter() {
+        exercise_critical_input_resume(true, true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_critical_input_without_recovery_uses_new_token_and_sequence_zero() {
+        exercise_critical_input_resume(true, false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_rejected_resume_uses_embedded_ready_without_a_fallback_start() {
+        exercise_critical_input_resume(true, true, true, true).await;
     }
 
     #[tokio::test]
