@@ -106,6 +106,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub sequencedInput: Option<bool>,
     #[serde(default)]
+    pub sequencedInputRecovery: Option<bool>,
+    #[serde(default)]
     pub gamepad: Option<bool>,
     #[serde(default)]
     pub displays: Vec<DisplayInfo>,

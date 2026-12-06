@@ -166,6 +166,7 @@ struct ResumeState {
     token: Option<String>,
     host: Option<HostInfo>,
     gamepad_sequence: Arc<AtomicU8>,
+    critical_input_sequence: u32,
 }
 
 async fn connect_loop(
@@ -676,7 +677,15 @@ async fn connect_once(
         return Err(anyhow!("No supported video codecs remain"));
     }
     let mut socket_url = endpoint.socket.clone();
-    let attempting_resume = failed_codecs.codecs.is_empty() && resume.token.is_some();
+    // Sequenced input can leave a hole when both copies die with the old
+    // control connection. Such a session needs a host release boundary. A
+    // fresh session gives older sequenced hosts a new controller and UDP token.
+    let attempting_resume = failed_codecs.codecs.is_empty()
+        && resume.token.is_some()
+        && resume.host.as_ref().is_some_and(|host| {
+            host.capabilities.sequencedInput != Some(true)
+                || host.capabilities.sequencedInputRecovery == Some(true)
+        });
     if attempting_resume {
         socket_url
             .query_pairs_mut()
@@ -742,6 +751,7 @@ async fn connect_once(
         ServerMessage::Hello { sessionId: _, host } => {
             resume.token = None;
             resume.gamepad_sequence.store(0, Ordering::Relaxed);
+            resume.critical_input_sequence = 0;
             resume.host = Some(host.clone());
             (host, None, false)
         }
@@ -754,6 +764,9 @@ async fn connect_once(
             mtu: _,
             video_repair,
         } => {
+            if !attempting_resume || resume.token.as_deref() != Some(token.as_str()) {
+                return Err(anyhow!("Host resumed an unexpected UDP session"));
+            }
             let Some(host) = resume.host.clone() else {
                 return Err(anyhow!("Host resumed without a prior host description"));
             };
@@ -870,6 +883,22 @@ async fn connect_once(
     let target = SocketAddr::new(ip, port);
     let socket = Arc::new(bind_udp_for_target(target).await?);
     trace.mark("udp_socket_ready");
+
+    if resumed && sequenced_input {
+        // Kind 21 releases held input and skips lost pre-resume sequences.
+        // It consumes a sequence, so new speculative UDP input cannot pass
+        // the release, and late old UDP input stays below the host boundary.
+        // Reserve before awaiting: cancellation may leave the write buffered.
+        let mut marker = vec![21];
+        marker.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
+        resume.critical_input_sequence = resume.critical_input_sequence.wrapping_add(1);
+        write
+            .lock()
+            .await
+            .send(encode_websocket_control(marker, binary_ws_input))
+            .await
+            .context("Failed to recover input after control resume")?;
+    }
 
     // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
     let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, UDP_CAP_VIDEO_FEC, token, &[]);
@@ -1081,7 +1110,6 @@ async fn connect_once(
     let mut last_stats = Instant::now();
     let mut udp_bytes_since_stats = 0u64;
 
-    let mut critical_input_sequence = 0u32;
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
@@ -1211,9 +1239,9 @@ async fn connect_once(
                                 let (payload, udp_copy) = if sequenced_input && matches!(kind, 3 | 5 | 7 | 13) {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
                                     sequenced.push(20);
-                                    sequenced.extend_from_slice(&critical_input_sequence.to_le_bytes());
+                                    sequenced.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
                                     sequenced.extend_from_slice(&b);
-                                    critical_input_sequence = critical_input_sequence.wrapping_add(1);
+                                    resume.critical_input_sequence = resume.critical_input_sequence.wrapping_add(1);
                                     let pkt = encode_udp_packet(
                                         UdpPacketKind::Input,
                                         0,
@@ -1228,9 +1256,12 @@ async fn connect_once(
                                 // lossless path is unchanged. UDP is a speculative
                                 // copy that wins when reliable transport is delayed.
                                 let message = encode_websocket_control(payload, binary_ws_input);
-                                let _ = write.lock().await.send(message).await;
+                                let reliable = write.lock().await.send(message).await;
                                 if let Some(pkt) = udp_copy {
                                     let _ = socket.send(&pkt).await;
+                                }
+                                if let Err(error) = reliable {
+                                    break Err(error.into());
                                 }
                             }
                         }
@@ -3066,6 +3097,7 @@ mod tests {
             token: Some(format!("{TOKEN:016x}")),
             host: Some(host),
             gamepad_sequence: Arc::new(AtomicU8::new(47)),
+            critical_input_sequence: 0,
         };
         let mut failed = FailedCodecs::default();
         if failed_codec {
@@ -3120,6 +3152,404 @@ mod tests {
     #[tokio::test]
     async fn codec_recovery_skips_resume_and_pipelines_filtered_offer() {
         exercise_control_resume(false, true).await;
+    }
+
+    // Wire peer only. It models host sequence admission and the advertised
+    // kind-21 release boundary, without creating an OS input controller.
+    #[derive(Default)]
+    struct ResumeInputPeer {
+        next: u32,
+        pending: std::collections::BTreeMap<u32, Vec<u8>>,
+        applied: Vec<Vec<u8>>,
+    }
+
+    impl ResumeInputPeer {
+        fn input(&mut self, payload: &[u8]) {
+            assert_eq!(payload[0], 20);
+            let sequence = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            if sequence < self.next {
+                return;
+            }
+            self.pending
+                .entry(sequence)
+                .or_insert_with(|| payload[5..].to_vec());
+            while let Some(payload) = self.pending.remove(&self.next) {
+                self.applied.push(payload);
+                self.next += 1;
+            }
+        }
+
+        fn recover(&mut self, payload: &[u8]) {
+            assert_eq!(
+                payload[0], 21,
+                "resume must send a reliable release boundary"
+            );
+            assert_eq!(payload.len(), 5);
+            let sequence = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            assert_eq!(
+                sequence, 2,
+                "the boundary follows every allocated old event"
+            );
+            assert!(sequence >= self.next);
+            self.pending.retain(|&seq, _| seq > sequence);
+            self.next = sequence;
+            let mut release = vec![20];
+            release.extend_from_slice(&sequence.to_le_bytes());
+            release.push(7);
+            self.input(&release);
+        }
+    }
+
+    async fn exercise_critical_input_resume(sequenced: bool, recovery: bool) {
+        const TOKEN: u64 = 0x0102_0304_0506_0708;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let (packet_tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
+                let Some((header, payload)) = decode_udp_packet(&buf[..len]) else {
+                    continue;
+                };
+                if header.kind == UdpPacketKind::Hello {
+                    udp.send_to(
+                        &encode_udp_packet(UdpPacketKind::HelloAck, 0, header.token, &[]),
+                        peer,
+                    )
+                    .await
+                    .unwrap();
+                }
+                if packet_tx
+                    .send((header.kind, header.token, payload.to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let down_a = encode_key(true, false, "KeyA", "a").unwrap();
+        let down_b = encode_key(true, false, "KeyB", "b").unwrap();
+        let down_c = encode_key(true, false, "KeyC", "c").unwrap();
+        let expected_a = down_a.clone();
+        let expected_c = down_c.clone();
+        let server = tokio::spawn(async move {
+            let mut host = ResumeInputPeer::default();
+            let mut late_packet = Vec::new();
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                          response| {
+                        let has_resume = request
+                            .uri()
+                            .query()
+                            .unwrap_or_default()
+                            .contains("resume=0102030405060708");
+                        assert_eq!(
+                            has_resume,
+                            attempt == 1 && (!sequenced || recovery),
+                            "sequenced hosts without recovery need a fresh session"
+                        );
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                let resumed = attempt == 1 && (!sequenced || recovery);
+                let token = if attempt == 1 && !resumed {
+                    TOKEN + 1
+                } else {
+                    TOKEN
+                };
+                if resumed {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(30), ws.next())
+                            .await
+                            .is_err(),
+                        "no eager start on resume"
+                    );
+                } else {
+                    let start = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&start).unwrap()["type"],
+                        "udp-start"
+                    );
+                    let mut hello: serde_json::Value =
+                        serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
+                    hello["host"]["capabilities"]["sequencedInput"] = sequenced.into();
+                    hello["host"]["capabilities"]["sequencedInputRecovery"] = recovery.into();
+                    ws.send(Message::Text(hello.to_string().into()))
+                        .await
+                        .unwrap();
+                    host = ResumeInputPeer::default();
+                }
+                ws.send(Message::Text(serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" }, "address": "127.0.0.1", "port": udp_port, "token": format!("{token:016x}"), "codec": "h264", "audio": false}).to_string().into())).await.unwrap();
+                let boundary = if resumed && recovery {
+                    let marker = ws.next().await.unwrap().unwrap();
+                    let Message::Binary(marker) = marker else {
+                        panic!("expected a reliable binary recovery marker")
+                    };
+                    assert_eq!(
+                        u32::from_le_bytes(marker[1..5].try_into().unwrap()),
+                        2,
+                        "resume must continue beyond both old critical events"
+                    );
+                    assert_eq!(
+                        marker[0], 21,
+                        "resume must send a reliable release boundary before new input"
+                    );
+                    Some(marker)
+                } else {
+                    None
+                };
+                let count = if attempt == 0 { 2 } else { 1 };
+                let mut wire = Vec::new();
+                for _ in 0..count {
+                    let message = ws.next().await.unwrap().unwrap();
+                    let Message::Binary(payload) = message else {
+                        panic!("expected binary critical input")
+                    };
+                    wire.push(payload.to_vec());
+                }
+                if attempt == 0 {
+                    if sequenced {
+                        host.input(&wire[0]);
+                        assert_eq!(host.next, 1);
+                        assert_eq!(host.applied, [expected_a.clone()]);
+                        late_packet = wire[1].clone();
+                        assert_eq!(u32::from_le_bytes(late_packet[1..5].try_into().unwrap()), 1);
+                        // Both copies of event 1 fail admission at the old host.
+                        // Reading its WS frame models a write buffered before loss.
+                        while let Some((kind, _, bytes)) = packets.recv().await {
+                            if kind == UdpPacketKind::Input && bytes == late_packet {
+                                late_packet = bytes;
+                                break;
+                            }
+                        }
+                    } else {
+                        assert_eq!(wire[0], expected_a);
+                    }
+                    ws.close(None).await.unwrap();
+                } else {
+                    // A fresh viewer decoder still requests an IDR on resume.
+                    let mut idr = false;
+                    let mut udp_input = None;
+                    while !idr || (sequenced && udp_input.is_none()) {
+                        let (kind, packet_token, bytes) = packets.recv().await.unwrap();
+                        if packet_token != token {
+                            continue;
+                        }
+                        idr |= kind == UdpPacketKind::KeyframeReq;
+                        if kind == UdpPacketKind::Input && bytes == wire[0] {
+                            udp_input = Some(bytes);
+                        }
+                    }
+                    if sequenced {
+                        if let Some(boundary) = boundary {
+                            // Delay WS admission until new UDP input has overtaken it.
+                            host.input(udp_input.as_deref().unwrap());
+                            assert_eq!(host.next, 1, "lost old event leaves a gap");
+                            assert_eq!(
+                                host.applied,
+                                [expected_a.clone()],
+                                "UDP cannot pass the boundary"
+                            );
+                            host.recover(&boundary);
+                            assert_eq!(
+                                host.applied,
+                                [expected_a.clone(), vec![7], expected_c.clone()]
+                            );
+                            let before = host.applied.clone();
+                            host.input(&late_packet);
+                            host.input(&wire[0]);
+                            assert_eq!(
+                                host.applied, before,
+                                "late old UDP and duplicate new input must be rejected"
+                            );
+                            assert_eq!(host.next, 4);
+                        } else {
+                            assert_ne!(
+                                token, TOKEN,
+                                "fresh fallback must replace the old UDP token"
+                            );
+                            // The old packet cannot enter this token's input controller.
+                            assert_eq!(u32::from_le_bytes(wire[0][1..5].try_into().unwrap()), 0);
+                            host.input(&wire[0]);
+                            assert_eq!(host.applied, [expected_c.clone()]);
+                        }
+                    } else {
+                        assert_eq!(wire[0], expected_c);
+                    }
+                    ws.send(Message::Text(
+                        serde_json::json!({"type":"end", "reason":"test complete"})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let mut resume = ResumeState::default();
+        let mut failed = FailedCodecs::default();
+        for attempt in 0..2 {
+            let (event_tx, event_rx) = async_channel::unbounded();
+            let events = SessionEvents {
+                session_id: 79,
+                sender: event_tx,
+            };
+            let (command_tx, command_rx) = async_channel::bounded(8);
+            let inputs = if attempt == 0 {
+                vec![down_a.clone(), down_b.clone()]
+            } else {
+                vec![down_c.clone()]
+            };
+            let input_task = tokio::spawn(async move {
+                while let Ok(AppEvent::Session { event, .. }) = event_rx.recv().await {
+                    if matches!(event, Event::InputReady) {
+                        for payload in &inputs {
+                            command_tx
+                                .send(Command::Input(payload.clone()))
+                                .await
+                                .unwrap()
+                        }
+                        // Keep the command channel open until connect_once ends.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            });
+            let mut gamepad = SessionTask(None);
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                connect_once(
+                    &endpoint,
+                    &events,
+                    &HostSettings::default(),
+                    &command_rx,
+                    &mut gamepad,
+                    &mut failed,
+                    &mut resume,
+                    attempt + 1,
+                ),
+            )
+            .await;
+            input_task.abort();
+            let _ = input_task.await;
+            gamepad.stop().await;
+            let result = result.expect("critical-input reconnect must complete");
+            if attempt == 0 {
+                assert!(result.is_err())
+            } else {
+                assert_eq!(result.unwrap(), "test complete")
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        udp_task.abort();
+        let _ = udp_task.await;
+    }
+
+    #[tokio::test]
+    async fn critical_input_resume_recovers_lost_event_and_rejects_late_udp() {
+        exercise_critical_input_resume(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn critical_input_resume_uses_fresh_session_without_host_recovery() {
+        exercise_critical_input_resume(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn critical_input_resume_keeps_older_unsequenced_hosts_working() {
+        exercise_critical_input_resume(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn critical_input_resume_cancellation_closes_socket_before_input_ready() {
+        const TOKEN: u64 = 0x0102_0304_0506_0708;
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(serde_json::json!({"type":"udp-resumed", "address":"127.0.0.1", "port":udp_port, "token":format!("{TOKEN:016x}"), "codec":"h264", "audio":false}).to_string().into())).await.unwrap();
+            let marker = ws.next().await.unwrap().unwrap();
+            assert_eq!(marker, Message::Binary(vec![21, 47, 0, 0, 0].into()));
+            let mut buf = [0; 128];
+            let (len, _) = udp.recv_from(&mut buf).await.unwrap();
+            let (header, _) = decode_udp_packet(&buf[..len]).unwrap();
+            assert_eq!(header.kind, UdpPacketKind::Hello);
+            // Withhold HelloAck so cancellation happens before InputReady.
+            cancel_tx.send(()).unwrap();
+            assert!(matches!(
+                ws.next().await,
+                None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+            ));
+        });
+        let mut hello: serde_json::Value =
+            serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
+        hello["host"]["capabilities"]["sequencedInput"] = true.into();
+        hello["host"]["capabilities"]["sequencedInputRecovery"] = true.into();
+        let ServerMessage::Hello { host, .. } = serde_json::from_value(hello).unwrap() else {
+            unreachable!()
+        };
+        let mut resume = ResumeState {
+            token: Some(format!("{TOKEN:016x}")),
+            host: Some(host),
+            critical_input_sequence: 47,
+            ..Default::default()
+        };
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 80,
+            sender: event_tx,
+        };
+        let (_command_tx, command_rx) = async_channel::bounded(8);
+        let mut gamepad = SessionTask(None);
+        let mut failed = FailedCodecs::default();
+        let settings = HostSettings::default();
+        {
+            let connection = connect_once(
+                &endpoint,
+                &events,
+                &settings,
+                &command_rx,
+                &mut gamepad,
+                &mut failed,
+                &mut resume,
+                2,
+            );
+            tokio::pin!(connection);
+            tokio::select! {
+                result = &mut connection => panic!("connection ended before cancellation: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(2), cancel_rx) => result.unwrap().unwrap(),
+            }
+        }
+        assert_eq!(
+            resume.critical_input_sequence, 48,
+            "a possibly buffered marker retains its sequence on cancellation"
+        );
+        assert!(
+            gamepad.0.is_none(),
+            "no gamepad sender before UDP admission"
+        );
+        while let Ok(AppEvent::Session { event, .. }) = event_rx.try_recv() {
+            assert!(!matches!(event, Event::InputReady));
+        }
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn delayed_socket_copy(

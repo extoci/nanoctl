@@ -108,6 +108,15 @@ selection, audio enablement, quality limits, and noncritical discrete input use
 uses the plain `{"type":"clipboard","text":"..."}` message in both directions
 to preserve the existing 64 KiB limit without base64 expansion.
 
+A desktop control resume with sequenced input requires
+`capabilities.sequencedInputRecovery`. The viewer retains its next critical
+sequence and sends reliable wire-v3 kind `21` followed by that little-endian u32
+sequence before new input. The marker consumes one sequence. The host releases
+held input, skips older missing events, and rejects late copies below this
+boundary. This is a release boundary, not a replay of lost actions. Hosts that
+advertise sequenced input without recovery receive a fresh session instead.
+Hosts without sequenced input keep the existing control-resume path.
+
 Host gamepad feedback is split by state semantics. Rumble and trigger rumble are
 absolute transient motor states and use UDP GamepadFeedback packets. Their payload
 is a little-endian u32 sequence followed by the wire-v3 feedback encoding. Each
