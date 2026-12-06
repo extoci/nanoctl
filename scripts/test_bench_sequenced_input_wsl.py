@@ -1,5 +1,6 @@
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,6 +17,7 @@ class FakeWsl:
         self.locked = False
         self.fail_add_after_change = False
         self.fail_delete = False
+        self.competing_root = None
 
     def __call__(self, args, distro):
         self.commands.append(args)
@@ -29,7 +31,12 @@ class FakeWsl:
         elif args[:2] == ["tc", "-json"]:
             data = {"qdisc": self.qdiscs, "class": self.classes, "filter": self.filters}[args[2]]
             return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
-        elif args[:3] == ["tc", "qdisc", "replace"]:
+        elif args[:2] == ["tc", "qdisc"] and args[2] in ("add", "replace"):
+            if self.competing_root is not None:
+                self.qdiscs = [self.competing_root.copy()]
+                self.competing_root = None
+            if args[2] == "add" and self.qdiscs[0]["kind"] != "noqueue":
+                return subprocess.CompletedProcess(args, 1, "", "File exists")
             self.qdiscs = [{"kind": "netem", "root": True, "handle": args[args.index("handle") + 1]}]
             self.classes = []
             if self.fail_add_after_change:
@@ -62,6 +69,48 @@ class NetworkPolicyTests(unittest.TestCase):
                 self.assertEqual(fake.mutations(), [])
                 self.assertFalse(fake.locked)
 
+    def test_foreign_root_installed_after_inspection_is_never_replaced(self):
+        fake = FakeWsl()
+        foreign = {"kind": "htb", "handle": "123:", "root": True}
+        fake.competing_root = foreign
+        with patch.object(bench, "run_wsl", side_effect=fake):
+            with self.assertRaises(RuntimeError):
+                with bench.netem("Ubuntu", "eth0", 25, 5):
+                    self.fail("concurrent custom policy was overwritten")
+        self.assertEqual(fake.qdiscs, [foreign])
+        self.assertFalse(any(command[2] == "del" for command in fake.mutations()))
+        self.assertFalse(fake.locked)
+
+    def test_custom_multiqueue_child_is_never_replaced(self):
+        fake = FakeWsl()
+        fake.qdiscs = [
+            {"kind": "mq", "handle": "0:", "root": True},
+            {"kind": "pfifo_fast", "handle": "123:", "parent": ":1"},
+        ]
+        original = [entry.copy() for entry in fake.qdiscs]
+        with patch.object(bench, "run_wsl", side_effect=fake):
+            with self.assertRaisesRegex(RuntimeError, "custom network policy"):
+                with bench.netem("Ubuntu", "eth0", 25, 5):
+                    self.fail("custom child was accepted")
+        self.assertEqual(fake.qdiscs, original)
+        self.assertEqual(fake.mutations(), [])
+
+    def test_report_contains_only_the_applied_loss_model(self):
+        for options, percent, gemodel in [
+            ([], 5.0, None),
+            (["--loss-percent", "0"], 0.0, None),
+            (["--loss-gemodel", "2,50,90,0"], None, ["2%", "50%", "90%", "0%"]),
+        ]:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as temp:
+                report = Path(temp) / "report.json"
+                args = ["probe", "--trials", "1", "--events", "1", "--report", str(report), *options]
+                with patch("sys.argv", args), patch.object(bench, "netem") as network, patch.object(bench, "wsl_host", return_value="host"), patch.object(bench, "run_trial", return_value=[1.0]), patch("builtins.print"):
+                    self.assertEqual(bench.main(), 0)
+                scenario = json.loads(report.read_text())["scenario"]
+                self.assertEqual(scenario["loss_percent"], percent)
+                self.assertEqual(scenario["loss_gemodel"], gemodel)
+                self.assertEqual(network.call_args.args[3], percent or 0.0)
+
     def test_owned_qdisc_is_removed_on_success_and_interrupt(self):
         for interrupt in (False, True):
             fake = FakeWsl()
@@ -73,7 +122,7 @@ class NetworkPolicyTests(unittest.TestCase):
                 except KeyboardInterrupt:
                     pass
             add, remove = fake.mutations()
-            self.assertEqual(add[2], "replace")
+            self.assertEqual(add[2], "add")
             self.assertEqual(remove[2], "del")
             self.assertEqual(add[add.index("handle") + 1], remove[-1])
             self.assertFalse(fake.locked)
@@ -86,14 +135,14 @@ class NetworkPolicyTests(unittest.TestCase):
                 pass
         self.assertEqual(fake.mutations(), [])
 
-    def test_timeout_after_replace_cleans_owned_policy(self):
+    def test_timeout_after_add_cleans_owned_policy(self):
         fake = FakeWsl()
         fake.fail_add_after_change = True
         with patch.object(bench, "run_wsl", side_effect=fake):
             with self.assertRaises(subprocess.TimeoutExpired):
                 with bench.netem("Ubuntu", "eth0", 25, 5):
-                    self.fail("failed replace was accepted")
-        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["replace", "del"])
+                    self.fail("failed add was accepted")
+        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["add", "del"])
         self.assertFalse(fake.locked)
 
     def test_foreign_qdisc_is_not_deleted(self):
@@ -147,16 +196,19 @@ class NetworkPolicyTests(unittest.TestCase):
         self.assertEqual(len(fake.commands), 1)
 
 
-    def test_multiqueue_kernel_default_is_replaceable_and_restorable(self):
+    def test_existing_multiqueue_root_is_not_replaced(self):
         fake = FakeWsl()
         fake.qdiscs = [{"kind": "mq", "handle": "0:", "root": True}] + [
             {"kind": "pfifo_fast", "handle": "0:", "parent": f":{index}"} for index in range(1, 9)
         ]
         fake.classes = [{"kind": "mq", "handle": f":{index}", "root": True} for index in range(1, 9)]
         with patch.object(bench, "run_wsl", side_effect=fake):
-            with bench.netem("Ubuntu", "eth0", 25, 5):
-                pass
-        self.assertEqual([cmd[2] for cmd in fake.mutations()], ["replace", "del"])
+            with self.assertRaisesRegex(RuntimeError, "custom network policy"):
+                with bench.netem("Ubuntu", "eth0", 25, 5):
+                    self.fail("existing multiqueue root was accepted")
+        self.assertEqual(fake.mutations(), [])
+        self.assertFalse(fake.locked)
+
 
     def test_gemodel_loss_is_encoded_without_shell_evaluation(self):
         fake = FakeWsl()

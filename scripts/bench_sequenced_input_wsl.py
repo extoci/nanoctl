@@ -220,19 +220,9 @@ def policy(distro: str, interface: str) -> dict:
 
 def is_default_policy(state: dict) -> bool:
     qdiscs = state["qdisc"]
-    roots = [qdisc for qdisc in qdiscs if qdisc.get("root") is True]
-    children = [qdisc for qdisc in qdiscs if qdisc.get("root") is not True]
-    default_qdiscs = (
-        len(roots) == 1
-        and roots[0].get("handle") == "0:"
-        and (
-            roots[0].get("kind") == "noqueue" and not children
-            or roots[0].get("kind") == "mq"
-            and all(qdisc.get("kind") == "pfifo_fast" for qdisc in children)
-        )
-    )
-    default_classes = all(entry.get("kind") == "mq" and entry.get("root") is True for entry in state["class"])
-    return default_qdiscs and default_classes and not state["filter"]
+    return (len(qdiscs) == 1 and qdiscs[0].get("kind") == "noqueue"
+            and qdiscs[0].get("root") is True and qdiscs[0].get("handle") == "0:"
+            and not state["class"] and not state["filter"])
 
 
 def parse_gemodel(value: str) -> list[str]:
@@ -264,14 +254,14 @@ def netem(distro: str, interface: str, delay_ms: float, loss_percent: float, gem
             raise RuntimeError("refusing to change an existing custom network policy")
         try:
             if delay_ms or loss_percent or gemodel:
-                args = ["tc", "qdisc", "replace", "dev", interface, "root", "handle", handle, "netem"]
+                args = ["tc", "qdisc", "add", "dev", interface, "root", "handle", handle, "netem"]
                 if delay_ms:
                     args.extend(["delay", f"{delay_ms:g}ms"])
                 if gemodel:
                     args.extend(["loss", "gemodel", *gemodel])
                 elif loss_percent:
                     args.extend(["loss", f"{loss_percent:g}%"])
-                # replace is safe only after proving that the current policy is the kernel default.
+                # add fails if another user installed a root after inspection. Never replace it.
                 attempted = True
                 checked_wsl(args, distro)
             yield
@@ -383,7 +373,7 @@ def main() -> int:
     parser.add_argument("--interface", default="eth0")
     parser.add_argument("--delay-ms", type=float, default=25.0)
     loss_group = parser.add_mutually_exclusive_group()
-    loss_group.add_argument("--loss-percent", type=float, default=5.0)
+    loss_group.add_argument("--loss-percent", type=float, default=None)
     loss_group.add_argument("--loss-gemodel", type=parse_gemodel, metavar="P,R,ONE_MINUS_H,K", help="use correlated burst loss, for example 2,50,90,0")
     parser.add_argument("--events", type=int, default=180)
     parser.add_argument("--interval-ms", type=float, default=25.0)
@@ -392,7 +382,8 @@ def main() -> int:
     parser.add_argument("--report", default=None)
     args = parser.parse_args()
 
-    with netem(args.distro, args.interface, args.delay_ms, args.loss_percent, args.loss_gemodel):
+    loss_percent = None if args.loss_gemodel is not None else (5.0 if args.loss_percent is None else args.loss_percent)
+    with netem(args.distro, args.interface, args.delay_ms, loss_percent or 0.0, args.loss_gemodel):
         with tempfile.TemporaryDirectory(prefix="nanoctl-seq-probe-") as temp:
             tempdir = Path(temp)
             server_script = tempdir / "server.py"
@@ -433,7 +424,7 @@ def main() -> int:
     report = {
         "scenario": {
             "delay_ms": args.delay_ms,
-            "loss_percent": args.loss_percent,
+            "loss_percent": loss_percent,
             "loss_gemodel": args.loss_gemodel,
             "events_per_trial": args.events,
             "interval_ms": args.interval_ms,
