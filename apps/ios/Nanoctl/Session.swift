@@ -934,7 +934,23 @@ final class Session {
     }
 
     private func sendUdpReliableControl(_ data: Data) -> Bool {
-        sendUdpMessage(["type": "udp-control", "base64": data.base64EncodedString()])
+        guard let current = connection, current.udpConnected, !current.resumePolicy.isRecovering else { return false }
+        guard current.host?.capabilities.binaryWebSocketInput == true else {
+            return sendUdpMessage(["type": "udp-control", "base64": data.base64EncodedString()])
+        }
+        if FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "session", event: "session.ws_tx",
+                fields: ["msg_type": "udp-control", "bytes": data.count, "redacted": false])
+        }
+        let socket = current.socket
+        socket.send(.data(data)) { [weak self, weak current] error in
+            guard let error else { return }
+            Task { @MainActor in
+                guard let self, let current, self.connection === current else { return }
+                self.handleSocketDrop(error.localizedDescription, socket: socket, current: current)
+            }
+        }
+        return true
     }
 
     private func sendUdpMessage(_ message: [String: Any]) -> Bool {
