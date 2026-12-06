@@ -27,8 +27,7 @@ jobs:
       pull-requests: read
       statuses: write
     steps:
-      - name: Require the PR head to contain the current base branch
-        if: github.event_name == 'pull_request'
+      - name: Check PR freshness against current master and its base branch
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -36,49 +35,77 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          current_base="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${BASE_REF}" --jq '.commit.sha')"
-          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${current_base}...${HEAD_SHA}" --jq '.status')"
-          state=failure
-          description="stale: rebase onto latest ${BASE_REF} before merging"
-          if [ "$status" = ahead ] || [ "$status" = identical ]; then
-            state=success
-            description="contains latest ${BASE_REF}"
-          fi
-          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" --method POST \
-            -f state="$state" -f context=branch-freshness -f description="$description" >/dev/null
-          if [ "$state" = failure ]; then
-            echo "PR head compare status is '$status' against ${BASE_REF}@${current_base}." >&2
-            echo "Rebase onto the latest ${BASE_REF}; merging a stale branch can silently overwrite freshly merged work." >&2
-            exit 1
-          fi
-          echo "PR head contains ${BASE_REF}@${current_base}."
-      - name: Re-mark open PR freshness after master moves
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
-            --json headRefOid,baseRefName,isCrossRepository \
-            --jq '.[] | select(.isCrossRepository | not) | [.baseRefName, .headRefOid] | @tsv' |
-            while IFS="$(printf '\t')" read -r base_ref head_sha; do
+          check_freshness() {
+            local base_ref="$1" head_sha="$2" master_sha base_sha status
+            local state=success description="contains latest master and PR base"
+            if ! master_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/master" --jq '.commit.sha')"; then
+              state=error
+              description="cannot read current master; rerun freshness check"
+            else
+              base_sha="$master_sha"
+              if [ "$base_ref" != master ]; then
+                if ! base_sha="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${base_ref}" --jq '.commit.sha')"; then
+                  state=error
+                  description="cannot read PR base; rerun freshness check"
+                fi
+              fi
+              if [ "$state" = success ]; then
+                for required_sha in "$master_sha" "$base_sha"; do
+                  if ! status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${required_sha}...${head_sha}" --jq '.status')"; then
+                    state=error
+                    description="cannot compare PR head; rerun freshness check"
+                    break
+                  fi
+                  if [ "$status" != ahead ] && [ "$status" != identical ]; then
+                    state=failure
+                    description="stale: rebase onto latest master and PR base"
+                    break
+                  fi
+                done
+              fi
+              # Do not publish a success from a comparison against an old tip.
+              if [ "$state" = success ]; then
+                local latest_master latest_base
+                if ! latest_master="$(gh api "repos/${GITHUB_REPOSITORY}/branches/master" --jq '.commit.sha')" ||
+                   ! latest_base="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${base_ref}" --jq '.commit.sha')"; then
+                  state=error
+                  description="cannot recheck branch tips; rerun freshness check"
+                elif [ "$latest_master" != "$master_sha" ] || [ "$latest_base" != "$base_sha" ]; then
+                  state=failure
+                  description="branch tip moved; rerun freshness check"
+                fi
+              fi
+            fi
+            if ! gh api "repos/${GITHUB_REPOSITORY}/statuses/${head_sha}" --method POST \
+              -f state="$state" -f context=branch-freshness -f description="$description" >/dev/null; then
+              return 2
+            fi
+            [ "$state" != error ] || return 2
+            [ "$state" = success ]
+          }
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            check_freshness "$BASE_REF" "$HEAD_SHA"
+          else
+            # gh paginates this query. Fail explicitly at the cap instead of
+            # silently leaving checks unchanged beyond the first 100 PRs.
+            prs="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 1000 \
+              --json headRefOid,baseRefName,isCrossRepository \
+              --jq 'if length >= 1000 then error("PR freshness scan reached its 1000 PR limit") else .[] | select(.isCrossRepository | not) | [.baseRefName, .headRefOid] | @tsv end')"
+            failed=0
+            while IFS=$'\t' read -r base_ref head_sha; do
               [ -n "$head_sha" ] || continue
-              if ! current_base="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${base_ref}" --jq '.commit.sha' 2>/dev/null)"; then
+              # Stale PRs keep their failed statuses. Only API errors fail the
+              # scan itself, since stale PRs are expected after master moves.
+              if check_freshness "$base_ref" "$head_sha"; then
                 continue
+              else
+                result=$?
+                [ "$result" -eq 1 ] || failed=1
               fi
-              if ! status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${current_base}...${head_sha}" --jq '.status' 2>/dev/null)"; then
-                continue
-              fi
-              state=failure
-              description="stale: rebase onto latest ${base_ref} before merging"
-              if [ "$status" = ahead ] || [ "$status" = identical ]; then
-                state=success
-                description="contains latest ${base_ref}"
-              fi
-              gh api "repos/${GITHUB_REPOSITORY}/statuses/${head_sha}" --method POST \
-                -f state="$state" -f context=branch-freshness -f description="$description" >/dev/null
-            done
+            done <<< "$prs"
+            exit "$failed"
+          fi
+
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
