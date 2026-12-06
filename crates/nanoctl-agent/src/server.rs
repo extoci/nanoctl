@@ -732,6 +732,10 @@ async fn session(
     let _recorder_session = crate::flight_recorder::set_session_id(&id);
     crate::flight_recorder::record_json("session", "session.start", json!({ "control": control }));
     let info = state.info(&identity, control).await;
+    let host_system_audio = info
+        .pointer("/capabilities/systemAudio")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if send(
         socket.as_mut().unwrap(),
         json!({"type":"hello","sessionId":id,"host":info}),
@@ -994,7 +998,8 @@ async fn session(
                         wants_audio,
                         state.config.features.remote_input && control,
                         state.config.features.clipboard && state.config.features.remote_input && control,
-                        state.config.features.system_audio.then(|| audio_output.subscribe()),
+                        (state.config.features.system_audio && host_system_audio)
+                            .then(|| audio_output.subscribe()),
                         outgoing.clone(),
                     )
                     .await
@@ -2011,17 +2016,23 @@ mod tests {
             .await;
         });
 
-        // 1. Initial connection + udp-start.
+        // 1. Initial connection + udp-start. Native desktop clients pipeline
+        // udp-start behind the WebSocket handshake so host capability work does not
+        // serialize another signaling RTT; the ordered stream must still yield hello first.
         let mut ws1 = ws_connect(addr, "/v1/connect").await;
-        let hello = ws_recv_json(&mut ws1).await;
-        assert_eq!(hello["type"], "hello");
         ws_send_text(
             &mut ws1,
-            r#"{"type":"udp-start","codecs":["h264"],"audio":false}"#,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":true}"#,
         )
         .await;
+        let hello = ws_recv_json(&mut ws1).await;
+        assert_eq!(hello["type"], "hello");
         let ready = ws_recv_json(&mut ws1).await;
         assert_eq!(ready["type"], "udp-ready");
+        assert_eq!(
+            ready["audio"], false,
+            "host capability gates pipelined audio"
+        );
         let port = ready["port"].as_u64().unwrap() as u16;
         let token_hex = ready["token"].as_str().unwrap().to_owned();
         let token = u64::from_str_radix(&token_hex, 16).unwrap();
