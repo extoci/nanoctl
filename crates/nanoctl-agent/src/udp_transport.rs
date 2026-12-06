@@ -2525,15 +2525,43 @@ mod tests {
             }
             let nack = encode_packet(PacketKind::VideoRepair, 0, token, &request);
             client.send_to(&nack, host).await.unwrap();
-            // This is a socket-receive watchdog for slow CI scheduling.
-            // repair_pacing_finishes_before_viewer_expiry checks the viewer
-            // deadlines with a simulated clock and the host's actual pacer.
+            // A repair batch stops at its production deadline. Slow scheduling
+            // can leave parts for a later NACK, just as on the viewer path.
+            // Keep the socket watchdog separate from the simulated-clock test
+            // that checks pacing against viewer assembly deadlines.
+            let mut pending = missing.collect::<std::collections::BTreeSet<_>>();
+            let budget = if is_key {
+                KEYFRAME_REPAIR_BUDGET
+            } else {
+                DELTA_REPAIR_BUDGET
+            };
+            let mut retry = tokio::time::interval(budget);
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            retry.tick().await;
             tokio::time::timeout(Duration::from_secs(2), async {
-                for part in missing {
-                    let (n, _) = client.recv_from(&mut buf).await.unwrap();
-                    let (_, fragment) = decode_packet(&buf[..n]).unwrap();
-                    assert_eq!(&fragment[..4], &seq.to_le_bytes());
-                    assert_eq!(&fragment[5..7], &part.to_le_bytes());
+                while !pending.is_empty() {
+                    tokio::select! {
+                        received = client.recv_from(&mut buf) => {
+                            let (n, _) = received.unwrap();
+                            let (header, fragment) = decode_packet(&buf[..n]).unwrap();
+                            assert_eq!(header.token, token);
+                            assert_eq!(header.kind, PacketKind::Video);
+                            assert_eq!(&fragment[..4], &seq.to_le_bytes());
+                            let part = u16::from_le_bytes(fragment[5..7].try_into().unwrap());
+                            assert!(part < parts);
+                            assert_eq!(&fragment[7..9], &parts.to_le_bytes());
+                            assert_eq!(&fragment[9..], &[part as u8; UDP_VIDEO_CHUNK]);
+                            pending.remove(&part);
+                        }
+                        _ = retry.tick() => {
+                            let mut request = seq.to_le_bytes().to_vec();
+                            for part in &pending {
+                                request.extend_from_slice(&part.to_le_bytes());
+                            }
+                            let nack = encode_packet(PacketKind::VideoRepair, 0, token, &request);
+                            client.send_to(&nack, host).await.unwrap();
+                        }
+                    }
                 }
             })
             .await
