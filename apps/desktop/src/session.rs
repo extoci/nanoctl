@@ -379,6 +379,15 @@ fn is_udp_input_kind(kind: u8) -> bool {
     matches!(kind, 1 | 4 | 11 | 12 | 14 | 17)
 }
 
+fn is_repeat_key_input(bytes: &[u8]) -> bool {
+    matches!(bytes.first().copied(), Some(5 | 13))
+        && bytes.get(1).is_some_and(|flags| flags & 2 != 0)
+}
+
+fn is_sequenced_critical_input(bytes: &[u8]) -> bool {
+    matches!(bytes.first().copied(), Some(3 | 5 | 7 | 13)) && !is_repeat_key_input(bytes)
+}
+
 fn send_critical_input_retry_wave(
     retries: &mut VecDeque<(Vec<u8>, u8)>,
     mut send: impl FnMut(&[u8]),
@@ -1120,7 +1129,7 @@ async fn connect_once(
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
                             } else {
-                                let (payload, udp_copy) = if sequenced_input && matches!(kind, 3 | 5 | 7 | 13) {
+                                let (payload, udp_copy) = if sequenced_input && is_sequenced_critical_input(&b) {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
                                     sequenced.push(20);
                                     sequenced.extend_from_slice(&critical_input_sequence.to_le_bytes());
@@ -3308,6 +3317,16 @@ mod tests {
             ));
         }
         assert!(!is_udp_input_kind(encode_release()[0]));
+    }
+
+    #[test]
+    fn repeated_keys_stay_off_the_sequenced_critical_path() {
+        let fresh = crate::protocol::encode_key(true, false, "KeyW", "w").unwrap();
+        let repeat = crate::protocol::encode_key(true, true, "KeyW", "w").unwrap();
+        let release = crate::protocol::encode_key(false, false, "KeyW", "w").unwrap();
+        assert!(is_sequenced_critical_input(&fresh));
+        assert!(!is_sequenced_critical_input(&repeat));
+        assert!(is_sequenced_critical_input(&release));
     }
 
     #[test]
