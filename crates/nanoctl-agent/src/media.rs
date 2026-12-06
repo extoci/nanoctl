@@ -1200,6 +1200,11 @@ impl CaptureRecorder {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn prewarm_capture_display_lookup() {
+    macos_capture::prewarm_shareable_content_lookup();
+}
+
 pub(crate) use crate::pixel_format::PixelFormat;
 
 #[cfg(target_os = "windows")]
