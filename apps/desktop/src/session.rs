@@ -628,6 +628,27 @@ async fn connect_websocket<R: IntoClientRequest + Unpin>(
     Ok(ws)
 }
 
+// Authentication runs before the upgrade and can spend five seconds in a
+// Tailscale identity lookup. Reserve another ten seconds for DNS/TCP/TLS,
+// handler scheduling, and the upgrade. This is a failure policy, not a measured
+// upper bound on successful host authentication.
+const SIGNALING_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn connect_signaling_websocket<R: IntoClientRequest + Unpin>(
+    request: R,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    timeout_duration: Duration,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>> {
+    // Drop the whole connection future on timeout or caller cancellation.
+    let connect = connect_websocket(request, scheme, host, port);
+    let result = tokio::time::timeout(timeout_duration, connect).await;
+    let result = result.map_err(|_| anyhow!("Timed out connecting to the host"))?;
+    let ws = result?;
+    Ok(ws)
+}
+
 async fn connect_once(
     endpoint: &Endpoint,
     events: &SessionEvents,
@@ -668,7 +689,14 @@ async fn connect_once(
         .socket
         .port_or_known_default()
         .context("WebSocket address has no port")?;
-    let ws = connect_websocket(request, endpoint.socket.scheme(), &host, port).await?;
+    let ws = connect_signaling_websocket(
+        request,
+        endpoint.socket.scheme(),
+        &host,
+        port,
+        SIGNALING_CONNECT_TIMEOUT,
+    )
+    .await?;
     trace.mark("websocket_connected");
     let (write, mut read) = ws.split();
     let write = Arc::new(Mutex::new(write));
@@ -3032,6 +3060,134 @@ mod tests {
             .expect("cancel during backoff must not wait out the reconnect delay")
             .unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn signaling_connect_timeout_cancels_a_hung_websocket_upgrade() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = format!("ws://127.0.0.1:{port}/v1/connect")
+            .into_client_request()
+            .unwrap();
+        let started = Instant::now();
+        let error = connect_signaling_websocket(
+            request,
+            "ws",
+            "127.0.0.1",
+            port,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out connecting to the host")
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn signaling_timeout_and_cancellation_close_the_connecting_socket() {
+        use tokio::io::AsyncReadExt;
+
+        for cancel in [false, true] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (request_sent, request_received) = tokio::sync::oneshot::channel();
+            let host = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET /v1/connect?probe=preserved HTTP/1.1\r\n"));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains("origin: http://test\r\n")
+                );
+                request_sent.send(()).unwrap();
+                assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            });
+            let mut request = format!("ws://127.0.0.1:{port}/v1/connect?probe=preserved")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("Origin", "http://test".parse().unwrap());
+            let client = tokio::spawn(connect_signaling_websocket(
+                request,
+                "ws",
+                "127.0.0.1",
+                port,
+                if cancel {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_millis(100)
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(2), request_received)
+                .await
+                .unwrap()
+                .unwrap();
+            if cancel {
+                client.abort();
+                assert!(client.await.unwrap_err().is_cancelled());
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(2), client)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Timed out connecting to the host")
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(2), host)
+                .await
+                .expect("timeout and cancellation must close the connecting socket")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn signaling_connect_allows_slow_successful_host_authentication() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Authentication precedes the upgrade. A five-second Tailscale
+            // identity lookup plus handler work must not exhaust the client budget.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let result = connect_signaling_websocket(
+            format!("ws://{address}/v1/connect"),
+            "ws",
+            "127.0.0.1",
+            address.port(),
+            SIGNALING_CONNECT_TIMEOUT,
+        )
+        .await;
+        let succeeded = result.is_ok();
+        host.abort();
+        let _ = host.await;
+        assert!(
+            succeeded,
+            "a successful authentication must have time to upgrade: {result:?}"
+        );
     }
 
     #[test]
