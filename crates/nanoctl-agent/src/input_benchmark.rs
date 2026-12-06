@@ -1041,6 +1041,8 @@ mod windows {
     #[derive(Serialize)]
     struct ObserverIdentity {
         key_button_endpoint: &'static str,
+        key_button_attribution: &'static str,
+        key_button_delivery_claim_eligible: bool,
         active_wait: &'static str,
         idle_wait: &'static str,
     }
@@ -1532,7 +1534,9 @@ mod windows {
                 }
                 // Production SendInput has no per-probe marker in raw key or
                 // button events. An unrelated or queued event cannot confirm
-                // release. Keep the actual OS state as this endpoint.
+                // release. Keep the actual OS state as this endpoint. This is
+                // observational: competing physical or injected input is not
+                // excluded, so these samples cannot verify probe attribution.
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
                 Self::RawWheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
@@ -2467,6 +2471,8 @@ mod windows {
             schema_version: 5,
             observer: ObserverIdentity {
                 key_button_endpoint: "GetAsyncKeyState-high-bit",
+                key_button_attribution: "unattributed-os-state",
+                key_button_delivery_claim_eligible: false,
                 active_wait: "spin",
                 idle_wait: "blocking-channel",
             },
