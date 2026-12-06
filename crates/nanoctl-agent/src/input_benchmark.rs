@@ -190,9 +190,226 @@ mod workload {
         Ok(gamepad_updates(&current[start.len()..]))
     }
 
+    pub(super) const ENCODER_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+    #[derive(Debug, Serialize)]
+    pub(super) struct EncoderPhase {
+        pub seconds: f64,
+        pub configured_fps: u64,
+        pub expected_frames: u64,
+        pub attempted: u64,
+        pub nonempty_frames: u64,
+        pub empty_outputs: u64,
+        pub failed: u64,
+        pub bytes: u64,
+        pub nonempty_fps: f64,
+        pub missed_deadlines: u64,
+        pub max_progress_gap_ms: f64,
+        pub complete: bool,
+        #[serde(skip)]
+        started: std::time::Instant,
+        #[serde(skip)]
+        last_progress: std::time::Instant,
+    }
+
+    #[derive(Default)]
+    pub(super) struct EncoderProgress(std::sync::Mutex<Option<EncoderPhase>>);
+
+    impl EncoderProgress {
+        pub fn begin_phase(&self, now: std::time::Instant) {
+            *self.0.lock().unwrap() = Some(EncoderPhase {
+                seconds: 0.0,
+                configured_fps: 60,
+                expected_frames: 0,
+                attempted: 0,
+                nonempty_frames: 0,
+                empty_outputs: 0,
+                failed: 0,
+                bytes: 0,
+                nonempty_fps: 0.0,
+                missed_deadlines: 0,
+                max_progress_gap_ms: 0.0,
+                complete: false,
+                started: now,
+                last_progress: now,
+            });
+        }
+        pub fn attempt(&self, now: std::time::Instant) {
+            if let Some(phase) = self.0.lock().unwrap().as_mut()
+                && now >= phase.started
+            {
+                phase.attempted += 1;
+            }
+        }
+        pub fn record(
+            &self,
+            started: std::time::Instant,
+            finished: std::time::Instant,
+            output: Result<usize, ()>,
+        ) {
+            if let Some(phase) = self.0.lock().unwrap().as_mut()
+                && started >= phase.started
+            {
+                if finished.duration_since(started) > ENCODER_INTERVAL {
+                    phase.missed_deadlines += 1;
+                }
+                match output {
+                    Ok(0) => phase.empty_outputs += 1,
+                    Ok(bytes) => {
+                        phase.nonempty_frames += 1;
+                        phase.bytes += bytes as u64;
+                        phase.max_progress_gap_ms = phase.max_progress_gap_ms.max(
+                            finished.duration_since(phase.last_progress).as_secs_f64() * 1000.0,
+                        );
+                        phase.last_progress = finished;
+                    }
+                    Err(()) => phase.failed += 1,
+                }
+            }
+        }
+        pub fn end_phase(&self, now: std::time::Instant) -> EncoderPhase {
+            let mut phase = self
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("encoder phase started");
+            phase.seconds = now.duration_since(phase.started).as_secs_f64();
+            phase.expected_frames = (phase.seconds * phase.configured_fps as f64).floor() as u64;
+            phase.nonempty_fps = phase.nonempty_frames as f64 / phase.seconds;
+            phase.max_progress_gap_ms = phase
+                .max_progress_gap_ms
+                .max(now.duration_since(phase.last_progress).as_secs_f64() * 1000.0);
+            // One frame may cross a phase boundary. All other configured frames
+            // must produce bytes, with no slow/empty/error calls or stalled tail.
+            phase.complete = phase.seconds > 0.0
+                && phase.nonempty_frames > 0
+                && phase.nonempty_frames + 1 >= phase.expected_frames
+                && phase.empty_outputs == 0
+                && phase.failed == 0
+                && phase.missed_deadlines == 0
+                && phase.max_progress_gap_ms <= 100.0;
+            phase
+        }
+    }
+
+    // Native encoders cannot be cancelled inside an encode call. Signal first,
+    // then allow at most three seconds to exit. If native code hangs, stop this
+    // test process so a detached encoder cannot contaminate later tests.
+    pub(super) struct NativeLoad {
+        pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+    }
+    impl NativeLoad {
+        pub fn new(
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            thread: std::thread::JoinHandle<anyhow::Result<()>>,
+        ) -> Self {
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+        pub fn finish(&mut self) -> anyhow::Result<()> {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let Some(thread) = self.thread.take() else {
+                return Ok(());
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !thread.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    eprintln!("encoder shutdown exceeded three seconds; aborting test process");
+                    std::process::abort();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("encoder load thread panicked"))?
+        }
+    }
+    impl Drop for NativeLoad {
+        fn drop(&mut self) {
+            if let Err(error) = self.finish() {
+                eprintln!("encoder shutdown failed: {error}");
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn encoder_requires_nonempty_sustained_output_in_each_phase() {
+            let progress = EncoderProgress::default();
+            let start = std::time::Instant::now();
+            for output in [Ok(0), Ok(1024), Err(())] {
+                progress.begin_phase(start);
+                progress.attempt(start);
+                progress.record(start, start + Duration::from_millis(100), output);
+                let phase = progress.end_phase(start + Duration::from_secs(2));
+                assert!(!phase.complete);
+                assert_eq!(phase.attempted, 1);
+                assert_eq!(phase.missed_deadlines, 1);
+                assert_eq!(phase.empty_outputs, u64::from(output == Ok(0)));
+                assert_eq!(phase.failed, u64::from(output.is_err()));
+            }
+            progress.begin_phase(start);
+            for index in 0..60 {
+                let frame = start + Duration::from_nanos(index * 1_000_000_000 / 60);
+                progress.attempt(frame);
+                progress.record(frame, frame + Duration::from_millis(1), Ok(1024));
+            }
+            let phase = progress.end_phase(start + Duration::from_secs(1));
+            assert!(phase.complete);
+            assert_eq!(phase.nonempty_frames, 60);
+            assert_eq!(phase.bytes, 60 * 1024);
+            // Warmup completions cannot validate a new phase, nor can a loaded
+            // phase borrow progress from the preceding key phase.
+            progress.begin_phase(start + Duration::from_secs(1));
+            progress.record(start, start + Duration::from_secs(1), Ok(1024));
+            let stalled = progress.end_phase(start + Duration::from_secs(2));
+            assert!(!stalled.complete);
+            assert_eq!(stalled.nonempty_frames, 0);
+            assert_eq!(stalled.max_progress_gap_ms, 1000.0);
+        }
+
+        #[test]
+        fn native_load_signals_and_joins_on_success_error_and_cancel() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            for cancel in [false, true] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let observed_stop = stop.clone();
+                let thread = std::thread::spawn(move || {
+                    while !observed_stop.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    Ok(())
+                });
+                let mut owner = NativeLoad::new(stop.clone(), thread);
+                if cancel {
+                    drop(owner);
+                } else {
+                    owner.finish().unwrap();
+                }
+                assert!(stop.load(Ordering::Acquire));
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = std::thread::spawn(|| anyhow::bail!("encode failed"));
+            let mut owner = NativeLoad::new(stop.clone(), thread);
+            assert!(
+                owner
+                    .finish()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("encode failed")
+            );
+            assert!(stop.load(Ordering::Acquire));
+        }
+
         #[test]
         fn gamepad_log_must_be_fresh_and_checked() {
             let temp = tempfile::tempdir().unwrap();
@@ -626,6 +843,11 @@ mod windows {
         wheel_phases: std::collections::BTreeMap<String, workload::Phase>,
         gamepad_reports: u64,
         gamepad_phases: std::collections::BTreeMap<String, workload::Phase>,
+        encoder_frames: u64,
+        encoder_bytes: u64,
+        encoder_enabled: bool,
+        encoder_workload: &'static str,
+        encoder_phases: std::collections::BTreeMap<String, workload::EncoderPhase>,
     }
 
     #[derive(Serialize)]
@@ -1000,6 +1222,9 @@ mod windows {
         clip_cursor: bool,
         session: Option<UdpHostSession>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
+        desktop_restored: bool,
+        stop_signal: Arc<AtomicBool>,
+        encoder_threads: Vec<workload::NativeLoad>,
     }
 
     impl ScenarioGuard {
@@ -1015,13 +1240,34 @@ mod windows {
                 clip_cursor: false,
                 session: None,
                 tasks: Vec::new(),
+                encoder_threads: Vec::new(),
+                stop_signal: Arc::new(AtomicBool::new(false)),
+                desktop_restored: false,
             })
         }
 
+        fn restore_desktop(&mut self) {
+            if self.desktop_restored {
+                return;
+            }
+            self.desktop_restored = true;
+            if self.clip_cursor {
+                let _ = unsafe { ClipCursor(None) };
+            }
+            if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
+                eprintln!("cannot restore cursor position");
+            }
+            // Restore input state before any wait for the window owner.
+            drop(self.window.take());
+        }
+
         async fn stop(&mut self) -> anyhow::Result<()> {
+            self.stop_signal.store(true, AtomicOrdering::Release);
             let mut failure = None;
-            for task in self.tasks.drain(..) {
+            for task in &self.tasks {
                 task.abort();
+            }
+            for task in self.tasks.drain(..) {
                 match tokio::time::timeout(WS_DEADLINE, task).await {
                     Ok(Err(error)) if !error.is_cancelled() => {
                         failure = Some(anyhow::anyhow!("benchmark load panicked: {error}"))
@@ -1033,25 +1279,27 @@ mod windows {
             if let Some(session) = self.session.take() {
                 tokio::time::timeout(WS_DEADLINE * 2, session.close()).await?;
             }
+            self.restore_desktop();
+            for mut thread in self.encoder_threads.drain(..) {
+                if let Err(error) = thread.finish() {
+                    failure = Some(error);
+                }
+            }
             failure.map_or(Ok(()), Err)
         }
     }
 
     impl Drop for ScenarioGuard {
         fn drop(&mut self) {
+            self.stop_signal.store(true, AtomicOrdering::Release);
             for task in &self.tasks {
                 task.abort();
             }
             // UdpHostSession::drop revokes input and aborts its workers.
             drop(self.session.take());
-            if self.clip_cursor {
-                let _ = unsafe { ClipCursor(None) };
-            }
-            if unsafe { SetCursorPos(self.cursor.x, self.cursor.y) } == 0 {
-                eprintln!("cannot restore cursor position");
-            }
-            // Restore input state before any wait for the window owner.
-            drop(self.window.take());
+            self.restore_desktop();
+            // Input release, cursor, and window cleanup precede bounded native waits.
+            self.encoder_threads.clear();
         }
     }
 
@@ -1211,6 +1459,104 @@ mod windows {
                 }
             }
         })
+    }
+
+    fn spawn_encoder_input_load(
+        stop: Arc<AtomicBool>,
+        frames: Arc<std::sync::atomic::AtomicU64>,
+        bytes: Arc<std::sync::atomic::AtomicU64>,
+        progress: Arc<workload::EncoderProgress>,
+    ) -> workload::NativeLoad {
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("nanoctl-input-bench-encoder".into())
+            .spawn(move || {
+                // Production encode workers use MMCSS; the synthetic load must
+                // compete at the same priority instead of measuring an
+                // artificially weak encoder thread.
+                let _mmcss = crate::media::register_mmcss();
+                const WIDTH: u32 = 1920;
+                const HEIGHT: u32 = 1080;
+                let width = WIDTH as usize;
+                let height = HEIGHT as usize;
+                let mut base = vec![0_u8; width * height * 4];
+                // Deterministic high-frequency texture: dense detail keeps the
+                // encoder honest better than flat synthetic color blocks.
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = (y * width + x) * 4;
+                        let noise =
+                            ((x as u32).wrapping_mul(37) ^ (y as u32).wrapping_mul(91)) as u8;
+                        base[offset] = ((x / 7 + y / 3) as u8).wrapping_add(noise);
+                        base[offset + 1] = ((x / 5 + y / 11) as u8).wrapping_add(noise / 2);
+                        base[offset + 2] = ((x / 13 + y / 17) as u8).wrapping_add(255 - noise);
+                        base[offset + 3] = 255;
+                    }
+                }
+                let mut frame = vec![0_u8; width * height * 4];
+                let mut encoder = crate::media::EncoderBackend::software_selected(
+                    false,
+                    25_000,
+                    60,
+                    crate::config::LatencyMode::Responsiveness,
+                    (WIDTH, HEIGHT),
+                )?;
+                let frame_interval = workload::ENCODER_INTERVAL;
+                let mut index = 0_u32;
+                while !worker_stop.load(AtomicOrdering::Acquire) {
+                    let started = Instant::now();
+                    progress.attempt(started);
+                    // Horizontal camera pan makes most macroblocks move every frame,
+                    // while the moving sprites add localized occlusion/detail.
+                    let shift = ((index as usize) * 7) % width;
+                    for y in 0..height {
+                        let row = y * width * 4;
+                        let split = row + (width - shift) * 4;
+                        let next = row + width * 4;
+                        frame[row + shift * 4..next].copy_from_slice(&base[row..split]);
+                        frame[row..row + shift * 4].copy_from_slice(&base[split..next]);
+                    }
+                    for sprite in 0..5_u32 {
+                        let sx = ((index.wrapping_mul(11 + sprite * 5) + sprite * 311) as usize)
+                            % (width - 180);
+                        let sy = ((index.wrapping_mul(7 + sprite * 3) + sprite * 197) as usize)
+                            % (height - 120);
+                        for y in sy..sy + 120 {
+                            for x in sx..sx + 180 {
+                                let offset = (y * width + x) * 4;
+                                frame[offset] = (x as u8).wrapping_add(index as u8);
+                                frame[offset + 1] = (y as u8).wrapping_add(sprite as u8 * 31);
+                                frame[offset + 2] = 255_u8.wrapping_sub(index as u8);
+                                frame[offset + 3] = 255;
+                            }
+                        }
+                    }
+                    let image =
+                        crate::display::ImageBuffer::from_raw(WIDTH, HEIGHT, frame.as_slice())
+                            .ok_or_else(|| anyhow::anyhow!("invalid synthetic encoder frame"))?;
+                    let encoded = encoder.encode(&image);
+                    progress.record(
+                        started,
+                        Instant::now(),
+                        encoded
+                            .as_ref()
+                            .map(|output| output.bytes.len())
+                            .map_err(|_| ()),
+                    );
+                    let encoded = encoded?;
+                    if !encoded.bytes.is_empty() {
+                        frames.fetch_add(1, AtomicOrdering::Relaxed);
+                        bytes.fetch_add(encoded.bytes.len() as u64, AtomicOrdering::Relaxed);
+                    }
+                    index = index.wrapping_add(1);
+                    if started.elapsed() < frame_interval {
+                        std::thread::sleep(frame_interval - started.elapsed());
+                    }
+                }
+                Ok(())
+            })
+            .expect("cannot spawn input benchmark encoder thread");
+        workload::NativeLoad::new(stop, thread)
     }
 
     fn spawn_udp_drain(
@@ -1436,10 +1782,24 @@ mod windows {
             .expect("hello ack")
             .unwrap();
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = guard.stop_signal.clone();
         let drain = spawn_udp_drain(client.clone(), stop.clone());
         let video =
             video_load.then(|| spawn_gaming_video_load(session.test_sink.clone(), stop.clone()));
+        let encoder_enabled =
+            video_load && std::env::var_os("NANOCTL_INPUT_BENCH_ENCODER").is_some();
+        let encoder_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let encoder_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let encoder_progress = Arc::new(workload::EncoderProgress::default());
+        let mut encoder_phases = std::collections::BTreeMap::new();
+        if encoder_enabled {
+            guard.encoder_threads.push(spawn_encoder_input_load(
+                stop.clone(),
+                encoder_frames.clone(),
+                encoder_bytes.clone(),
+                encoder_progress.clone(),
+            ));
+        }
 
         // Background mouse motion is part of the gaming workload: discrete WASD and
         // click events must not queue behind a 120 Hz aim stream.
@@ -1588,11 +1948,17 @@ mod windows {
         let wheel_sends_start = wheel_sends.snapshot();
         let wheel_applied_start = WHEEL_INPUT_PROBE.lock().unwrap().background_applied();
         let phase_started = Instant::now();
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for index in 0..48 {
             let (vk, code, key) = keys[index % keys.len()];
             let (down, up) = measure_key(&observer, session, code, key, vk).await?;
             key_downs.record(Some(down));
             key_ups.record(Some(up));
+        }
+        if encoder_enabled {
+            encoder_phases.insert("keys".into(), encoder_progress.end_phase(Instant::now()));
         }
         if video_load {
             wheel_phases.insert(
@@ -1628,10 +1994,16 @@ mod windows {
         let phase_started = Instant::now();
         let mut mouse_downs = Measurements::default();
         let mut mouse_ups = Measurements::default();
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for _ in 0..32 {
             let (down, up) = measure_click(&observer, session, true).await?;
             mouse_downs.record(Some(down));
             mouse_ups.record(Some(up));
+        }
+        if encoder_enabled {
+            encoder_phases.insert("clicks".into(), encoder_progress.end_phase(Instant::now()));
         }
         if video_load {
             wheel_phases.insert(
@@ -1669,12 +2041,18 @@ mod windows {
         // Keep the measured window long enough to observe the concurrent load.
         let mut wheel_tick = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
         wheel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        if encoder_enabled {
+            encoder_progress.begin_phase(Instant::now());
+        }
         for _ in 0..32 {
             wheel_tick.tick().await;
             wheels.record_capped(
                 measure_wheel(&observer, &client, host, token).await?,
                 Duration::from_millis(100),
             );
+        }
+        if encoder_enabled {
+            encoder_phases.insert("wheels".into(), encoder_progress.end_phase(Instant::now()));
         }
         if video_load {
             wheel_phases.insert(
@@ -1712,6 +2090,8 @@ mod windows {
             gamepad_phases.values().all(|phase| phase.complete),
             "gamepad load incomplete during measured phases: {gamepad_phases:?}"
         );
+        // A slow encoder remains counterevidence in the report. The A/B runner
+        // must mark all latency comparisons unverified for incomplete phases.
 
         for (name, measurements) in [
             ("pointer_udp", &pointer),
@@ -1766,6 +2146,12 @@ mod windows {
                 gamepad_reports: gamepad_report_count,
                 gamepad_phases,
                 wheel_phases,
+                encoder_frames: encoder_frames.load(AtomicOrdering::Relaxed),
+                encoder_bytes: encoder_bytes.load(AtomicOrdering::Relaxed),
+                encoder_enabled,
+                encoder_workload: "deterministic 1080p software H.264 CPU stress at 60 fps; no capture, hardware encoding, or delivery of encoded output",
+                encoder_phases,
+
             },
         );
         Ok(())
@@ -1809,7 +2195,7 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 3,
+            schema_version: 4,
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,

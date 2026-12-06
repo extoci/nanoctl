@@ -92,6 +92,51 @@ class InputBenchmarkTests(unittest.TestCase):
             self.assertFalse(bench.workload_evidence(data)["verified"])
         self.assertFalse(bench.workloads_verified([{}]))
 
+    def test_workload_evidence_survives_raw_cleanup_and_blocks_slow_encoder_claims(self):
+        data = self.data()
+        scenario = data["scenarios"][bench.SCENARIO]
+        phase = {"seconds": 2.0, "attempted": 120, "nonempty_frames": 120,
+                 "bytes": 120000, "nonempty_fps": 60.0, "missed_deadlines": 0, "complete": True}
+        scenario.update(encoder_enabled=True, encoder_frames=150, encoder_bytes=150000,
+                        encoder_workload="software CPU stress, no capture or encoded delivery",
+                        encoder_phases={name: dict(phase) for name in ("keys", "clicks", "wheels")},
+                        wheel_phases={name: {"complete": True, "attempted": 60, "delivered": 60,
+                                             "applied": 59, "seconds": 2.0, "applied_hz": 29.5}
+                                      for name in ("keys", "clicks", "wheels")})
+        # Use full probe coverage so only workload evidence controls claim eligibility.
+        for metric in bench.METRICS:
+            samples = scenario[metric]
+            data["summaries"][f"{bench.SCENARIO}.{metric.removesuffix('_ms')}"] = {
+                "attempted": len(samples), "succeeded": len(samples), "timed_out": 0,
+            }
+        with patch.dict(bench.os.environ, {}, clear=True):
+            good = bench.workload_evidence(data)
+            self.assertTrue(good["verified"])
+            rows = [{"side": side, "block": 0, "metrics": bench.extract(data),
+                     "coverage": bench.coverage(data), "workload": json.loads(json.dumps(good))}
+                    for side in ("baseline", "candidate")]
+            self.assertTrue(bench.compare_runs(rows)[1][bench.METRICS[0]]["verified"])
+            self.assertTrue(bench.paired_block_comparison(rows))
+            scenario["encoder_phases"]["clicks"].update(nonempty_frames=10, nonempty_fps=5.0,
+                                                       missed_deadlines=10, complete=False)
+            rows[1]["workload"] = bench.workload_evidence(data)
+            with tempfile.TemporaryDirectory() as temp:
+                raw = Path(temp) / "run.json"
+                raw.write_text(json.dumps(data))
+                aggregate = json.dumps(rows)
+                raw.unlink()
+            retained = json.loads(aggregate)
+            bad = retained[1]["workload"]["encoder_phases"]["clicks"]
+            self.assertEqual(bad["nonempty_frames"], 10)
+            self.assertEqual(bad["missed_deadlines"], 10)
+            self.assertFalse(bench.compare_runs(retained)[1][bench.METRICS[0]]["verified"])
+            self.assertEqual(bench.paired_block_comparison(retained), {})
+            del scenario["wheel_phases"]
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+        del scenario["encoder_phases"]
+        with patch.dict(bench.os.environ, {"NANOCTL_INPUT_BENCH_ENCODER": "1"}):
+            self.assertFalse(bench.workload_evidence(data)["verified"])
+
     def test_provenance_requires_commit_sha_and_hashes_file_bytes(self):
         with patch.object(bench, "run", return_value="a" * 40 + "\n") as run:
             self.assertEqual(bench.resolve_ref(Path("."), "HEAD"), "a" * 40)

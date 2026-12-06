@@ -191,7 +191,8 @@ def workload_evidence(data):
     """Keep workload proof in the aggregate report after owned run files are removed."""
     scenario = data["scenarios"][SCENARIO]
     required = {"wheel": True,
-                "gamepad": "NANOCTL_INPUT_BENCH_GAMEPAD" in os.environ or bool(scenario.get("gamepad_phases"))}
+                "gamepad": "NANOCTL_INPUT_BENCH_GAMEPAD" in os.environ or bool(scenario.get("gamepad_phases")),
+                "encoder": "NANOCTL_INPUT_BENCH_ENCODER" in os.environ or scenario.get("encoder_enabled", False)}
     evidence = {key: value for key, value in scenario.items()
                 if key.startswith(("gamepad_", "wheel_", "encoder_")) and not key.endswith("_ms")}
     evidence["requested"] = required
@@ -392,7 +393,7 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     paired_blocks = paired_block_comparison(runs)
     report = {
         "schema_version": 2,
-        "claim_scope": "Input latency under recorded input and synthetic UDP workloads. Only verified phases can support comparisons.",
+        "claim_scope": "Input latency under the recorded workloads. Optional software H.264 CPU stress does not measure capture, hardware encoding, or delivery of encoded output.",
         "workloads_verified": workloads_verified(runs),
         "base_ref": args.base_ref,
         "base_commit": base_sha,
