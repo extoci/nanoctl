@@ -649,10 +649,6 @@ mod raw_input_probe {
             // Raw vertical/horizontal wheel deltas in Windows wheel units.
             wheel: (i32, i32),
         },
-        Key {
-            vkey: u16,
-            down: bool,
-        },
     }
 
     struct Pending {
@@ -975,7 +971,7 @@ mod windows {
     use ::windows::Win32::System::Threading::WaitForSingleObject;
     use ::windows::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_RELATIVE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-        RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use ::windows::Win32::UI::WindowsAndMessaging::{
         ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
@@ -1043,10 +1039,18 @@ mod windows {
     }
 
     #[derive(Serialize)]
+    struct ObserverIdentity {
+        key_button_endpoint: &'static str,
+        active_wait: &'static str,
+        idle_wait: &'static str,
+    }
+
+    #[derive(Serialize)]
     struct BenchmarkReport {
         schema_version: u32,
         workload: &'static str,
         video: &'static str,
+        observer: ObserverIdentity,
         summaries: std::collections::BTreeMap<String, Summary>,
         scenarios: std::collections::BTreeMap<String, ScenarioReport>,
     }
@@ -1121,42 +1125,6 @@ mod windows {
         out
     }
 
-    // Lock-free log of the latest raw-input key/button event per virtual key
-    // and direction, as nanoseconds since KEY_EVENT_EPOCH. Spin-polling
-    // GetAsyncKeyState in the observer thread measurably inflates the SendInput
-    // syscall cost under observation, so key probes must be event-driven.
-    static KEY_EVENT_LOG: [std::sync::atomic::AtomicU64; 512] =
-        [const { std::sync::atomic::AtomicU64::new(0) }; 512];
-    static KEY_EVENT_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
-    fn key_event_epoch() -> &'static Instant {
-        KEY_EVENT_EPOCH.get_or_init(Instant::now)
-    }
-
-    fn log_key_event(vk: i32, down: bool, at: Instant) {
-        if !(0..256).contains(&vk) {
-            return;
-        }
-        let nanos = at.saturating_duration_since(*key_event_epoch()).as_nanos() as u64;
-        KEY_EVENT_LOG[(vk as usize) * 2 + usize::from(down)]
-            .store(nanos.max(1), AtomicOrdering::Release);
-    }
-
-    fn key_event_since(vk: i32, down: bool, started: Instant) -> bool {
-        if !(0..256).contains(&vk) {
-            return false;
-        }
-        let stored = KEY_EVENT_LOG[(vk as usize) * 2 + usize::from(down)]
-            .load(AtomicOrdering::Acquire);
-        if stored == 0 {
-            return false;
-        }
-        let start = started
-            .saturating_duration_since(*key_event_epoch())
-            .as_nanos() as u64;
-        stored >= start
-    }
-
     fn cursor_pos() -> Point {
         let mut point = Point::default();
         unsafe { GetCursorPos(&mut point) };
@@ -1177,25 +1145,11 @@ mod windows {
                 size_of::<RAWINPUTHEADER>() as u32,
             )
         };
-        if copied == u32::MAX || packet.header.dwSize != copied {
-            return RawPacket::Other;
-        }
-        if packet.header.dwType == RIM_TYPEKEYBOARD.0 {
-            let needed = (size_of::<RAWINPUTHEADER>()
-                + size_of::<::windows::Win32::UI::Input::RAWKEYBOARD>())
-                as u32;
-            if copied < needed {
-                return RawPacket::Other;
-            }
-            // Read the union only after checking its type and complete size.
-            // RI_KEY_BREAK (0x01) marks a release; anything else is a press.
-            let keyboard = unsafe { packet.data.keyboard };
-            return RawPacket::Key {
-                vkey: keyboard.VKey,
-                down: keyboard.Flags & 0x01 == 0,
-            };
-        }
-        if packet.header.dwType != RIM_TYPEMOUSE.0 || copied != size_of::<RAWINPUT>() as u32 {
+        if copied == u32::MAX
+            || copied != size_of::<RAWINPUT>() as u32
+            || packet.header.dwSize != copied
+            || packet.header.dwType != RIM_TYPEMOUSE.0
+        {
             return RawPacket::Other;
         }
         // Read the union only after checking its type and complete mouse size.
@@ -1230,26 +1184,6 @@ mod windows {
         if message == WM_INPUT {
             let packet = read_raw_packet(lparam);
             let received = Instant::now();
-            match &packet {
-                RawPacket::Key { vkey, down } => {
-                    log_key_event(i32::from(*vkey), *down, received);
-                }
-                RawPacket::Mouse { buttons, .. } => {
-                    for (flag_down, flag_up, vk) in [
-                        (0x0001_u16, 0x0002_u16, 0x01_i32),
-                        (0x0004, 0x0008, 0x02),
-                        (0x0010, 0x0020, 0x04),
-                    ] {
-                        if buttons & flag_down != 0 {
-                            log_key_event(vk, true, received);
-                        }
-                        if buttons & flag_up != 0 {
-                            log_key_event(vk, false, received);
-                        }
-                    }
-                }
-                RawPacket::Other => {}
-            }
             RAW_INPUT_PROBE.lock().unwrap().observe(packet, received);
             if let RawPacket::Mouse { buttons, wheel, .. } = packet {
                 WHEEL_INPUT_PROBE
@@ -1376,15 +1310,9 @@ mod windows {
                                 dwFlags: RIDEV_INPUTSINK,
                                 hwndTarget: hwnd,
                             };
-                            let raw_keyboard = RAWINPUTDEVICE {
-                                usUsagePage: 0x01,
-                                usUsage: 0x06,
-                                dwFlags: RIDEV_INPUTSINK,
-                                hwndTarget: hwnd,
-                            };
                             if let Err(error) = unsafe {
                                 RegisterRawInputDevices(
-                                    &[raw_mouse, raw_keyboard],
+                                    &[raw_mouse],
                                     size_of::<RAWINPUTDEVICE>() as u32,
                                 )
                             } {
@@ -1596,15 +1524,16 @@ mod windows {
     }
 
     impl Probe {
-        fn ready(self, started: Instant) -> bool {
+        fn ready(self) -> bool {
             match self {
                 Self::Cursor(target) => {
                     let point = cursor_pos();
                     (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
                 }
-                // Event-driven raw-input match: one atomic load instead of a
-                // hammered GetAsyncKeyState syscall in the observer loop.
-                Self::Key { vk, down } => key_event_since(vk, down, started),
+                // Production SendInput has no per-probe marker in raw key or
+                // button events. An unrelated or queued event cannot confirm
+                // release. Keep the actual OS state as this endpoint.
+                Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
                 Self::RawWheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
             }
@@ -1635,20 +1564,19 @@ mod windows {
                 .name("nanoctl-input-bench-observer".into())
                 .spawn(move || {
                     loop {
-                        let next = receiver.try_recv();
-                        let Ok((probe, started, timeout, response)) = next else {
-                            if matches!(next, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                            continue;
+                        // Park between probes. Active probes still spin and can
+                        // contend with SendInput; the report records this method.
+                        let Ok((probe, started, timeout, response)) = receiver.recv() else {
+                            break;
                         };
                         let result = loop {
-                            if probe.ready(started) {
-                                break Some(started.elapsed());
-                            }
-                            if started.elapsed() >= timeout {
+                            let ready = probe.ready();
+                            let elapsed = started.elapsed();
+                            if elapsed >= timeout {
                                 break None;
+                            }
+                            if ready {
+                                break Some(elapsed);
                             }
                             std::hint::spin_loop();
                         };
@@ -1984,6 +1912,7 @@ mod windows {
         key: &str,
         vk: i32,
     ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(!key_down(vk), "key probe contaminated: key is already held");
         let down = encode_key_ex(code, key, true);
         let started = Instant::now();
         session.handle_reliable_control(&down).await;
@@ -2020,6 +1949,10 @@ mod windows {
         session: &UdpHostSession,
         at_current: bool,
     ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(
+            !key_down(VK_LBUTTON),
+            "button probe contaminated: button is already held"
+        );
         let down = encode_mouse_button(true, 0.5, 0.5, at_current);
         let started = Instant::now();
         session.handle_reliable_control(&down).await;
@@ -2531,7 +2464,12 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 4,
+            schema_version: 5,
+            observer: ObserverIdentity {
+                key_button_endpoint: "GetAsyncKeyState-high-bit",
+                active_wait: "spin",
+                idle_wait: "blocking-channel",
+            },
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,
