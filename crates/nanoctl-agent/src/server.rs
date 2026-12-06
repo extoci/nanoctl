@@ -155,7 +155,7 @@ async fn start_udp_session(
     let bind_ip = select_udp_bind_ip(state).await?;
     #[cfg(feature = "media")]
     crate::media::ensure_codecs_probed_async(state.config.quality.encoder).await;
-    crate::udp_transport::UdpHostSession::start(
+    let session = crate::udp_transport::UdpHostSession::start(
         bind_ip,
         codecs,
         wants_audio,
@@ -164,7 +164,37 @@ async fn start_udp_session(
         (state.config.features.system_audio && host_system_audio).then(|| audio_output.subscribe()),
         outgoing,
     )
-    .await
+    .await?;
+    #[cfg(test)]
+    state
+        .udp_starts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(test, feature = "media"))]
+    {
+        *state.udp_observation.lock().unwrap() = Some(UdpStartupObservation {
+            keyframes: session.keyframe_requests(),
+            limits: session.viewer_limits(),
+        });
+    }
+    Ok(session)
+}
+
+#[cfg(all(test, feature = "media"))]
+struct UdpStartupObservation {
+    keyframes: watch::Receiver<u64>,
+    limits: watch::Receiver<crate::adaptive::ViewerLimits>,
+}
+
+#[cfg(feature = "media")]
+fn spawn_session_media(
+    session: &crate::udp_transport::UdpHostSession,
+    state: &ServerState,
+) -> crate::media::VideoPipeline {
+    #[cfg(test)]
+    state
+        .media_starts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::service::spawn_media_udp(session, &state.config)
 }
 
 struct ResumeRequest {
@@ -238,6 +268,12 @@ pub struct ServerState {
     stopping: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) shutdown_failed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    udp_starts: std::sync::atomic::AtomicU64,
+    #[cfg(all(test, feature = "media"))]
+    media_starts: std::sync::atomic::AtomicU64,
+    #[cfg(all(test, feature = "media"))]
+    udp_observation: std::sync::Mutex<Option<UdpStartupObservation>>,
 }
 
 impl ServerState {
@@ -264,6 +300,12 @@ impl ServerState {
             stopping: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             shutdown_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            udp_starts: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(all(test, feature = "media"))]
+            media_starts: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(all(test, feature = "media"))]
+            udp_observation: std::sync::Mutex::new(None),
         })
     }
 
@@ -912,7 +954,7 @@ async fn session(
         && let Some(udp) = &udp_session
     {
         display_updates = Some(udp.display_selection_feedback_sender().subscribe());
-        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+        media = Some(spawn_session_media(udp, &state));
         gate_prestart_media = false;
         prestart_connection = None;
     }
@@ -972,7 +1014,7 @@ async fn session(
                         && let Some(udp) = &udp_session
                     {
                         display_updates = Some(udp.display_selection_feedback_sender().subscribe());
-                        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+                        media = Some(spawn_session_media(udp, &state));
                     }
                     gate_prestart_media = false;
                     prestart_connection = None;
@@ -1050,7 +1092,7 @@ async fn session(
                     );
                     if !restart_allowed { break "media-failed".into(); }
                     if let Some(udp) = &udp_session {
-                        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+                        media = Some(spawn_session_media(udp, &state));
                     }
                 }
                 #[cfg(feature = "udp")]
@@ -1198,7 +1240,7 @@ async fn session(
                             #[cfg(feature = "media")]
                             {
                                 display_updates = Some(session.display_selection_feedback_sender().subscribe());
-                                media = Some(crate::service::spawn_media_udp(&session, &state.config));
+                                media = Some(spawn_session_media(&session, &state));
                             }
                             udp_session = Some(session);
                             continue;
@@ -1953,6 +1995,58 @@ mod tests {
         assert!(!offer.audio);
     }
 
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn udp_start_uses_computed_audio_capability_and_viewer_permissions() {
+        let mut config = AgentConfig::default();
+        config.tailnet.serve_loopback = true;
+        config.features.remote_input = true;
+        config.features.system_audio = true;
+        let state = ServerState::new(
+            config,
+            Arc::new(crate::tailnet::FakeTailnet {
+                node: Node::default(),
+                identity: Identity::default(),
+            }),
+        );
+        state.node.write().await.ips = vec!["127.0.0.1".parse().unwrap()];
+        let (outgoing, _) = mpsc::channel(8);
+        let (audio_output, _) = watch::channel(None);
+        let session = start_udp_session(
+            &state,
+            false,
+            &["unknown-codec".into(), "h264".into()],
+            true,
+            false,
+            outgoing.clone(),
+            &audio_output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.video_codec(), crate::codec::VideoCodec::H264);
+        assert!(
+            !session.audio_available(),
+            "config alone must not enable unavailable audio"
+        );
+        #[cfg(feature = "media")]
+        assert_eq!(session.test_control_permissions(), (false, false));
+        session.close().await;
+        assert!(
+            start_udp_session(
+                &state,
+                false,
+                &["unknown-codec".into()],
+                true,
+                false,
+                outgoing,
+                &audio_output,
+            )
+            .await
+            .is_err(),
+            "host codec selection must reject an empty intersection"
+        );
+    }
+
     #[test]
     fn parse_audio_output_id_accepts_null_and_string_only() {
         assert_eq!(
@@ -2306,7 +2400,14 @@ mod tests {
 
         // 7. A prestart offer is embedded in hello after authentication, and a
         // client that disconnects before UDP Hello cancels without capture startup.
-        let mut ws4 = ws_connect(addr, "/v1/connect?udp=1&codecs=h264&audio=0").await;
+        let starts_before = state.udp_starts.load(std::sync::atomic::Ordering::Relaxed);
+        let mut ws4 = ws_connect(addr, "/v1/connect?udp=1&codecs=h264&audio=1").await;
+        // Match the desktop's eager compatibility start while hello is pending.
+        ws_send_text(
+            &mut ws4,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":true}"#,
+        )
+        .await;
         let offered = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws4))
             .await
             .expect("prestart hello");
@@ -2314,7 +2415,120 @@ mod tests {
         assert_eq!(offered["udp"]["type"], "udp-ready");
         assert_eq!(offered["udp"]["codec"], "h264");
         assert_eq!(offered["udp"]["audio"], false);
+        let duplicate = ws_recv_json(&mut ws4).await;
+        assert_eq!(
+            duplicate, offered["udp"],
+            "compatibility start reuses owned port/token/codec/audio"
+        );
+        assert_eq!(
+            state.udp_starts.load(std::sync::atomic::Ordering::Relaxed),
+            starts_before + 1
+        );
+        #[cfg(feature = "media")]
+        let media_before = state
+            .media_starts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "media")]
+        {
+            let observed = state.udp_observation.lock().unwrap();
+            assert_eq!(*observed.as_ref().unwrap().keyframes.borrow(), 0);
+        }
+        // Later duplicate offers cannot reset quality or renegotiate codecs.
+        ws_send_text(&mut ws4, r#"{"type":"udp-control","text":"{\"type\":\"quality\",\"maxFps\":30,\"maxBitrateKbps\":500}"}"#).await;
+        #[cfg(feature = "media")]
+        let (connected_media_starts, connected_keyframes) = {
+            let udp_target = SocketAddr::new(
+                "127.0.0.1".parse().unwrap(),
+                offered["udp"]["port"].as_u64().unwrap() as u16,
+            );
+            let prestart_token =
+                u64::from_str_radix(offered["udp"]["token"].as_str().unwrap(), 16).unwrap();
+            udp_client
+                .send_to(
+                    &crate::udp_transport::encode_packet(
+                        crate::udp_transport::PacketKind::Hello,
+                        0,
+                        prestart_token,
+                        &[],
+                    ),
+                    udp_target,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while state
+                    .media_starts
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == media_before
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("one media spawn after Connected");
+            let starts = state
+                .media_starts
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(starts, media_before + 1);
+            let observed = state.udp_observation.lock().unwrap();
+            (starts, *observed.as_ref().unwrap().keyframes.borrow())
+        };
+        ws_send_text(
+            &mut ws4,
+            r#"{"type":"udp-start","codecs":["unknown-codec"],"audio":false}"#,
+        )
+        .await;
+        assert_eq!(ws_recv_json(&mut ws4).await, offered["udp"]);
+        #[cfg(feature = "media")]
+        {
+            let observed = state.udp_observation.lock().unwrap();
+            let observed = observed.as_ref().unwrap();
+            assert_eq!(
+                *observed.keyframes.borrow(),
+                connected_keyframes,
+                "duplicates must not request IDR"
+            );
+            assert_eq!(observed.limits.borrow().max_fps, Some(30));
+            assert_eq!(observed.limits.borrow().max_bitrate_kbps, Some(500));
+            assert_eq!(
+                state
+                    .media_starts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                connected_media_starts,
+                "duplicate start must not spawn a second media pipeline"
+            );
+        }
+        // Explicit cancellation tears down the owned prestarted session.
+        ws_send_text(&mut ws4, r#"{"type":"end"}"#).await;
+        let ended = ws_recv_json(&mut ws4).await;
+        assert_eq!(ended["type"], "end");
+        assert_eq!(
+            state.udp_starts.load(std::sync::atomic::Ordering::Relaxed),
+            starts_before + 1
+        );
         drop(ws4);
+        let mut ws5 = ws_connect(addr, "/v1/connect?udp=1&codecs=h264&audio=0").await;
+        let cancelled = ws_recv_json(&mut ws5).await;
+        assert!(cancelled["udp"]["token"].is_string());
+        #[cfg(feature = "media")]
+        let cancelled_media_starts = state
+            .media_starts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ws_send_text(&mut ws5, r#"{"type":"end"}"#).await;
+        assert_eq!(ws_recv_json(&mut ws5).await["type"], "end");
+        #[cfg(feature = "media")]
+        assert_eq!(
+            state
+                .media_starts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            cancelled_media_starts,
+            "cancellation before UDP Hello must not spawn media"
+        );
+        drop(ws5);
 
         state.stop().await;
         server_task.abort();
