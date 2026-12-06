@@ -655,6 +655,8 @@ mod windows {
         let mut out = vec![12, sequence, 1, 8 | 16];
         out.extend_from_slice(&lx.to_le_bytes());
         out.extend_from_slice(&ly.to_le_bytes());
+        out
+    }
 
     fn compact_f64(value: f64) -> Vec<u8> {
         let mut bytes = value.to_be_bytes().to_vec();
