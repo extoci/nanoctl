@@ -106,6 +106,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub sequencedInput: Option<bool>,
     #[serde(default)]
+    pub sequencedInputRecovery: Option<bool>,
+    #[serde(default)]
     pub gamepad: Option<bool>,
     #[serde(default)]
     pub displays: Vec<DisplayInfo>,
@@ -153,6 +155,18 @@ pub enum ServerMessage {
     Hello { sessionId: String, host: HostInfo },
     #[serde(rename = "udp-ready")]
     UdpReady {
+        address: String,
+        port: u16,
+        token: String,
+        codec: String,
+        audio: bool,
+        #[serde(default)]
+        mtu: Option<u16>,
+        #[serde(default, rename = "videoRepair")]
+        video_repair: Option<bool>,
+    },
+    #[serde(rename = "udp-resumed")]
+    UdpResumed {
         address: String,
         port: u16,
         token: String,
@@ -660,6 +674,30 @@ pub fn encode_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_resumed_uses_udp_ready_payload_fields() {
+        let message: ServerMessage = serde_json::from_str(
+            r#"{"type":"udp-resumed","address":"127.0.0.1","port":7000,"token":"0100000000000000","codec":"hevc","audio":false}"#,
+        )
+        .unwrap();
+        let ServerMessage::UdpResumed {
+            address,
+            port,
+            token,
+            codec,
+            audio,
+            ..
+        } = message
+        else {
+            panic!("expected udp-resumed");
+        };
+        assert_eq!(address, "127.0.0.1");
+        assert_eq!(port, 7000);
+        assert_eq!(token, "0100000000000000");
+        assert_eq!(codec, "hevc");
+        assert!(!audio);
+    }
 
     fn sequenced_rumble(seq: u32, slot: u8, low: u16, high: u16, duration_ms: u16) -> Vec<u8> {
         let mut out = Vec::with_capacity(14);
