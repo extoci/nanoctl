@@ -19,6 +19,7 @@ class InputBenchmarkTests(unittest.TestCase):
                  "bytes": 45000, "nonempty_fps": 45.0, "missed_deadlines": 0,
                  "complete": True, "backend_history": history}
         workload = {"verified": True, "requested": {"encoder": True},
+                    "description": {"schema_version": 5, "observer": {"key_button_endpoint": "GetAsyncKeyState-high-bit", "key_button_attribution": "unattributed-os-state", "key_button_delivery_claim_eligible": False, "active_wait": "spin", "idle_wait": "blocking-channel"}},
                     "encoder_requested_backend": "software", "encoder_expected_backend": "software",
                     "encoder_backend_history": history,
                     "encoder_identity": {"scene": "tiles-pan-sprites-v1", "width": 1920,
@@ -28,6 +29,38 @@ class InputBenchmarkTests(unittest.TestCase):
                     "encoder_phases": {name: dict(phase) for name in ("keys", "clicks", "wheels")}}
         return [{"side": side, "workload": json.loads(json.dumps(workload))}
                 for side in ("baseline", "candidate")]
+
+    def test_observer_endpoint_and_polling_method_must_match(self):
+        rows = self.encoder_rows()
+        self.assertTrue(bench.workloads_verified(rows))
+        for field in ("key_button_endpoint", "key_button_attribution", "key_button_delivery_claim_eligible", "active_wait", "idle_wait"):
+            changed = json.loads(json.dumps(rows))
+            changed[1]["workload"]["description"]["observer"][field] = "raw-event"
+            self.assertFalse(bench.workloads_verified(changed), field)
+        del rows[0]["workload"]["description"]
+        self.assertFalse(bench.workloads_verified(rows))
+
+    def test_unattributed_state_samples_cannot_verify_key_or_button_delivery(self):
+        rows = self.encoder_rows()
+        for row in rows:
+            row.update(block=0, metrics={metric: [1.0, 2.0] for metric in bench.METRICS},
+                       coverage={metric: {"attempted": 2, "succeeded": 2, "timed_out": 0}
+                                 for metric in bench.METRICS})
+        self.assertTrue(bench.workloads_verified(rows))
+        pooled, compared = bench.compare_runs(rows)
+        paired = bench.paired_block_comparison(rows)
+        for metric in bench.METRICS[:4]:
+            self.assertEqual(pooled["candidate"][metric]["mean_ms"], 1.5)
+            self.assertEqual(compared[metric]["mean_ms"]["delta_percent"], 0.0)
+            self.assertFalse(compared[metric]["verified"], metric)
+            self.assertFalse(compared[metric]["mean_ms"]["eligible_for_claim"], metric)
+            self.assertIn("unattributed", compared[metric]["unverified_reason"])
+            self.assertNotIn(metric, paired)
+        self.assertTrue(compared["pointer_udp_ms"]["verified"])
+        self.assertIn("pointer_udp_ms", paired)
+        # Old run metadata cannot grant attribution or crash report generation.
+        rows[0]["workload"]["description"]["observer"] = None
+        self.assertFalse(bench.compare_runs(rows)[1]["key_down_host_queue_ms"]["verified"])
 
     def test_backend_mode_and_actual_history_are_required_for_claims(self):
         for field in ("encoder_requested_backend", "encoder_backend_history"):
@@ -125,6 +158,8 @@ class InputBenchmarkTests(unittest.TestCase):
 
     def data(self):
         data = {
+            "schema_version": 5,
+            "observer": dict(bench.OBSERVER_IDENTITY),
             "scenarios": {bench.SCENARIO: {metric: [1.0, 2.0] for metric in bench.METRICS}},
             "summaries": {
                 f"{bench.SCENARIO}.{metric.removesuffix('_ms')}": {
@@ -235,7 +270,8 @@ class InputBenchmarkTests(unittest.TestCase):
             rows = [{"side": side, "block": 0, "metrics": bench.extract(data),
                      "coverage": bench.coverage(data), "workload": json.loads(json.dumps(good))}
                     for side in ("baseline", "candidate")]
-            self.assertTrue(bench.compare_runs(rows)[1][bench.METRICS[0]]["verified"])
+            self.assertTrue(bench.compare_runs(rows)[1]["pointer_udp_ms"]["verified"])
+            self.assertFalse(bench.compare_runs(rows)[1]["key_down_host_queue_ms"]["verified"])
             self.assertTrue(bench.paired_block_comparison(rows))
             scenario["encoder_phases"]["clicks"].update(nonempty_frames=10, nonempty_fps=5.0,
                                                        missed_deadlines=10, complete=False)

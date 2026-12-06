@@ -1039,10 +1039,20 @@ mod windows {
     }
 
     #[derive(Serialize)]
+    struct ObserverIdentity {
+        key_button_endpoint: &'static str,
+        key_button_attribution: &'static str,
+        key_button_delivery_claim_eligible: bool,
+        active_wait: &'static str,
+        idle_wait: &'static str,
+    }
+
+    #[derive(Serialize)]
     struct BenchmarkReport {
         schema_version: u32,
         workload: &'static str,
         video: &'static str,
+        observer: ObserverIdentity,
         summaries: std::collections::BTreeMap<String, Summary>,
         scenarios: std::collections::BTreeMap<String, ScenarioReport>,
     }
@@ -1522,6 +1532,11 @@ mod windows {
                     let point = cursor_pos();
                     (point.x - target.x).abs() <= 2 && (point.y - target.y).abs() <= 2
                 }
+                // Production SendInput has no per-probe marker in raw key or
+                // button events. An unrelated or queued event cannot confirm
+                // release. Keep the actual OS state as this endpoint. This is
+                // observational: competing physical or injected input is not
+                // excluded, so these samples cannot verify probe attribution.
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
                 Self::RawWheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
@@ -1553,20 +1568,19 @@ mod windows {
                 .name("nanoctl-input-bench-observer".into())
                 .spawn(move || {
                     loop {
-                        let next = receiver.try_recv();
-                        let Ok((probe, started, timeout, response)) = next else {
-                            if matches!(next, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                            continue;
+                        // Park between probes. Active probes still spin and can
+                        // contend with SendInput; the report records this method.
+                        let Ok((probe, started, timeout, response)) = receiver.recv() else {
+                            break;
                         };
                         let result = loop {
-                            if probe.ready() {
-                                break Some(started.elapsed());
-                            }
-                            if started.elapsed() >= timeout {
+                            let ready = probe.ready();
+                            let elapsed = started.elapsed();
+                            if elapsed >= timeout {
                                 break None;
+                            }
+                            if ready {
+                                break Some(elapsed);
                             }
                             std::hint::spin_loop();
                         };
@@ -1902,6 +1916,7 @@ mod windows {
         key: &str,
         vk: i32,
     ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(!key_down(vk), "key probe contaminated: key is already held");
         let down = encode_key_ex(code, key, true);
         let started = Instant::now();
         session.handle_reliable_control(&down).await;
@@ -1938,6 +1953,10 @@ mod windows {
         session: &UdpHostSession,
         at_current: bool,
     ) -> anyhow::Result<(Duration, Duration)> {
+        anyhow::ensure!(
+            !key_down(VK_LBUTTON),
+            "button probe contaminated: button is already held"
+        );
         let down = encode_mouse_button(true, 0.5, 0.5, at_current);
         let started = Instant::now();
         session.handle_reliable_control(&down).await;
@@ -2449,7 +2468,14 @@ mod windows {
             } => {}
         }
         let report = BenchmarkReport {
-            schema_version: 4,
+            schema_version: 5,
+            observer: ObserverIdentity {
+                key_button_endpoint: "GetAsyncKeyState-high-bit",
+                key_button_attribution: "unattributed-os-state",
+                key_button_delivery_claim_eligible: false,
+                active_wait: "spin",
+                idle_wait: "blocking-channel",
+            },
             workload: "WASD taps and left clicks during 120 Hz circular aim; isolated absolute and correlated relative UDP motion with aim paused",
             video: "synthetic 1080p60 gaming-sized H.264 UDP frames at 25 Mbps when enabled",
             summaries,

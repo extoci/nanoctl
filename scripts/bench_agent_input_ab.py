@@ -208,7 +208,7 @@ def workload_evidence(data):
     evidence["requested"] = required
     requested_backend = os.environ.get("NANOCTL_INPUT_BENCH_ENCODER_BACKEND", "software")
     evidence["encoder_expected_backend"] = "production" if requested_backend == "auto" else requested_backend
-    evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video")}
+    evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video", "observer")}
     evidence["verified"] = all(
         not enabled or ({"keys", "clicks", "wheels"}.issubset(evidence.get(f"{kind}_phases", {}))
                         and all(phase.get("complete") is True for phase in evidence[f"{kind}_phases"].values()))
@@ -385,11 +385,46 @@ def encoder_provenance_match(rows, tolerance=0.05):
     return True
 
 
+OBSERVER_IDENTITY = {
+    "key_button_endpoint": "GetAsyncKeyState-high-bit",
+    "key_button_attribution": "unattributed-os-state",
+    "key_button_delivery_claim_eligible": False,
+    "active_wait": "spin",
+    "idle_wait": "blocking-channel",
+}
+
+
+def observer_methods_match(rows):
+    return all(row.get("workload", {}).get("description", {}).get("schema_version") == 5
+               and row["workload"]["description"].get("observer") == OBSERVER_IDENTITY
+               for row in rows)
+
+
+KEY_BUTTON_METRICS = {
+    "key_down_host_queue_ms", "key_up_host_queue_ms",
+    "mouse_down_host_queue_ms", "mouse_up_host_queue_ms",
+}
+
+
+def metric_attribution_verified(rows, metric):
+    if metric not in KEY_BUTTON_METRICS:
+        return True
+    # A matching OS state can come from physical, delayed, or other injected
+    # input. Matching observer methods and full coverage do not attribute it.
+    observers = [(row.get("workload", {}).get("description", {}).get("observer") or {}) for row in rows]
+    return bool(observers) and all(
+        isinstance(observer, dict) and observer.get("key_button_delivery_claim_eligible") is True
+        and observer.get("key_button_attribution") == "current-probe-correlated"
+        for observer in observers
+    )
+
+
 def workloads_verified(rows):
     # Old binaries without phase evidence cannot certify an equivalent load.
     return (bool(rows) and {row.get("side") for row in rows} == {"baseline", "candidate"}
             and all(row.get("workload", {}).get("verified") is True for row in rows)
             and len({json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows}) == 1
+            and observer_methods_match(rows)
             and workload_rates_match(rows)
             and encoder_workloads_match(rows)
             and encoder_provenance_match(rows))
@@ -423,7 +458,8 @@ def paired_block_comparison(runs):
                 if samples:
                     means[side] = sum(samples) / len(samples)
             block_rows = [row for row in runs if row["block"] == block]
-            complete = workloads_verified(block_rows) and all(row["coverage"][metric]["timed_out"] == 0 for row in block_rows)
+            complete = (workloads_verified(block_rows) and metric_attribution_verified(block_rows, metric)
+                        and all(row["coverage"][metric]["timed_out"] == 0 for row in block_rows))
             attempts = [sum(row["coverage"][metric]["attempted"] for row in block_rows if row["side"] == side) for side in ("baseline", "candidate")]
             if complete and attempts[0] == attempts[1] and means.get("baseline") and "candidate" in means:
                 deltas.append((means["candidate"] / means["baseline"] - 1.0) * 100.0)
@@ -460,10 +496,13 @@ def compare_runs(runs):
         for side in ("baseline", "candidate"):
             counts[side] = {key: sum(row["coverage"][metric][key] for row in runs if row["side"] == side)
                             for key in ("attempted", "succeeded", "timed_out")}
-        complete = (workloads_verified(runs) and counts["baseline"]["attempted"] == counts["candidate"]["attempted"]
+        complete = (workloads_verified(runs) and metric_attribution_verified(runs, metric)
+                    and counts["baseline"]["attempted"] == counts["candidate"]["attempted"]
                     and counts["baseline"]["attempted"] > 0
                     and all(row["timed_out"] == 0 for row in counts.values()))
         comparison[metric] = {"coverage": counts, "verified": complete}
+        if not metric_attribution_verified(runs, metric):
+            comparison[metric]["unverified_reason"] = "unattributed OS state; physical, delayed, or other injected input is not excluded"
         for key in ("mean_ms", "p50_ms", "p95_ms", "max_ms"):
             base = pooled["baseline"][metric][key]
             candidate = pooled["candidate"][metric][key]
@@ -577,7 +616,7 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     paired_blocks = paired_block_comparison(runs)
     report = {
         "schema_version": 2,
-        "claim_scope": "Input latency under the recorded workloads. Encoder completion requires at least 75% of the target output rate, at least 45 fps for a 60 fps target. It does not prove sustained 60 fps, capture, or delivery of encoded output.",
+        "claim_scope": "Input latency under the recorded workloads. Encoder completion requires at least 75% of the target output rate, at least 45 fps for a 60 fps target. It does not prove sustained 60 fps, capture, or delivery of encoded output. Key/button values observe OS state and cannot prove delivery of the current injection. Their improvement claims remain unverified.",
         "benchmark_source_sha256": benchmark_hash,
         "workloads_verified": workloads_verified(runs),
         "base_ref": args.base_ref,
@@ -596,12 +635,13 @@ def execute(args, repo, root, base_tree, candidate_tree, shared_target, bin_dir,
     report_path.write_text(json.dumps(report, indent=2))
     if not report["workloads_verified"]:
         print("Workload coverage is incomplete or missing. All latency comparisons are unverified.")
+    print("Key/button samples are unattributed OS state. Their delivery and improvement claims are unverified.")
     print("pooled candidate-minus-baseline percentages:")
     for metric in METRICS:
         row = comparison[metric]
         paired = paired_blocks.get(metric, {})
         print(
-            f"{metric}: mean={row['mean_ms']['delta_percent']:+.1f}% "
+            f"{metric}: claim-eligible={row['verified']} mean={row['mean_ms']['delta_percent']:+.1f}% "
             f"p50={row['p50_ms']['delta_percent']:+.1f}% "
             f"p95={row['p95_ms']['delta_percent']:+.1f}% "
             f"paired-median={paired.get('median_delta_percent', math.nan):+.1f}% "
