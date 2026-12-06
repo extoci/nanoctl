@@ -712,6 +712,12 @@ async fn connect_once(
         query.append_pair("udp", "1");
         query.append_pair("codecs", &offered.join(","));
         query.append_pair("audio", "1");
+        if let Some(max_fps) = settings.max_fps {
+            query.append_pair("maxFps", &max_fps.to_string());
+        }
+        if let Some(max_bitrate_kbps) = settings.max_bitrate_kbps {
+            query.append_pair("maxBitrateKbps", &max_bitrate_kbps.to_string());
+        }
     }
     // Sequenced input can leave a hole when both copies die with the old
     // control connection. Such a session needs a host release boundary. A
@@ -765,7 +771,8 @@ async fn connect_once(
     // A resumed control socket already owns a media session. Older agents
     // close it on a second udp-start, so wait for their reply before fallback.
     if !attempting_resume {
-        let start_msg = encode_udp_start_json(&offered, true);
+        let start_msg =
+            encode_udp_start_json(&offered, true, settings.max_fps, settings.max_bitrate_kbps);
         write
             .lock()
             .await
@@ -857,7 +864,12 @@ async fn connect_once(
         return Err(anyhow!("No supported video codecs remain"));
     }
     if attempting_resume && !resumed && immediate_ready.is_none() {
-        let start_msg = encode_udp_start_json(&codecs, host.audio_available());
+        let start_msg = encode_udp_start_json(
+            &codecs,
+            host.audio_available(),
+            settings.max_fps,
+            settings.max_bitrate_kbps,
+        );
         write
             .lock()
             .await
@@ -2940,6 +2952,8 @@ mod tests {
                     assert_eq!(query.get("udp").map(String::as_str), Some("1"));
                     assert_eq!(query.get("codecs").map(String::as_str), Some("h264"));
                     assert_eq!(query.get("audio").map(String::as_str), Some("1"));
+                    assert_eq!(query.get("maxFps").map(String::as_str), Some("30"));
+                    assert_eq!(query.get("maxBitrateKbps").map(String::as_str), Some("500"));
                     Ok(response)
                 },
             ).await.unwrap();
@@ -3022,6 +3036,8 @@ mod tests {
         failed.record(Codec::Hevc);
         let settings = HostSettings {
             codec: Some("h264".into()),
+            max_fps: Some(30),
+            max_bitrate_kbps: Some(500),
             ..Default::default()
         };
         let result = tokio::time::timeout(
@@ -3050,6 +3066,8 @@ mod tests {
         let first = first_rx.await.unwrap();
         assert_eq!(first["type"], "udp-start");
         assert_eq!(first["audio"], true);
+        assert_eq!(first["maxFps"], 30);
+        assert_eq!(first["maxBitrateKbps"], 500);
         assert_eq!(first["codecs"][0], "h264");
         assert!(
             !first["codecs"]
@@ -3317,6 +3335,13 @@ mod tests {
                     stream,
                     move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                           response| {
+                        let query: HashMap<_, _> = url::form_urlencoded::parse(
+                            request.uri().query().unwrap_or_default().as_bytes(),
+                        )
+                        .into_owned()
+                        .collect();
+                        assert_eq!(query.get("maxFps").map(String::as_str), Some("30"));
+                        assert_eq!(query.get("maxBitrateKbps").map(String::as_str), Some("500"));
                         let has_resume = request
                             .uri()
                             .query()
@@ -3348,10 +3373,10 @@ mod tests {
                     );
                 } else {
                     let start = ws.next().await.unwrap().unwrap().into_text().unwrap();
-                    assert_eq!(
-                        serde_json::from_str::<serde_json::Value>(&start).unwrap()["type"],
-                        "udp-start"
-                    );
+                    let start: serde_json::Value = serde_json::from_str(&start).unwrap();
+                    assert_eq!(start["type"], "udp-start");
+                    assert_eq!(start["maxFps"], 30, "caps precede readiness and InputReady");
+                    assert_eq!(start["maxBitrateKbps"], 500);
                 }
                 let ready = serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" },
                     "address":"127.0.0.1", "port":udp_port, "token":format!("{token:016x}"),
@@ -3524,7 +3549,11 @@ mod tests {
                 connect_once(
                     &endpoint,
                     &events,
-                    &HostSettings::default(),
+                    &HostSettings {
+                        max_fps: Some(30),
+                        max_bitrate_kbps: Some(500),
+                        ..Default::default()
+                    },
                     &command_rx,
                     &mut gamepad,
                     &mut failed,
@@ -3790,7 +3819,7 @@ mod tests {
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let (write, mut read) = ws.split();
         let write = Arc::new(Mutex::new(write));
-        let start = Message::Text(encode_udp_start_json(&["h264"], false).into());
+        let start = Message::Text(encode_udp_start_json(&["h264"], false, None, None).into());
         if pipelined {
             write.lock().await.send(start.clone()).await.unwrap();
         }
