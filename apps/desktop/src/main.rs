@@ -3489,7 +3489,10 @@ fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> 
 }
 
 #[derive(Default)]
-struct RemoteKeys(std::collections::BTreeMap<String, (String, String)>);
+struct RemoteKeys {
+    pressed: std::collections::BTreeMap<String, (String, String)>,
+    repeat_sent_at: std::collections::BTreeMap<String, Instant>,
+}
 
 impl RemoteKeys {
     fn press(
@@ -3500,23 +3503,60 @@ impl RemoteKeys {
         command_to_control: bool,
         repeat: bool,
     ) -> Option<Vec<u8>> {
+        self.press_at(
+            raw_key,
+            key_char,
+            windows_host,
+            command_to_control,
+            repeat,
+            Instant::now(),
+        )
+    }
+
+    fn press_at(
+        &mut self,
+        raw_key: &str,
+        key_char: Option<&str>,
+        windows_host: bool,
+        command_to_control: bool,
+        repeat: bool,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         let physical_code = dom_key_code(raw_key);
-        if let Some((code, key)) = self.0.get(&physical_code) {
+        if let Some((code, key)) = self.pressed.get(&physical_code) {
+            if repeat {
+                // The host synthesizes typematic input locally. Keep a one-second
+                // hold-alive without queuing every OS repeat ahead of real input.
+                if self
+                    .repeat_sent_at
+                    .get(&physical_code)
+                    .is_some_and(|sent| {
+                        now.duration_since(*sent) < std::time::Duration::from_secs(1)
+                    })
+                {
+                    return None;
+                }
+                self.repeat_sent_at.insert(physical_code, now);
+            }
             return encode_key(true, repeat, code, key);
         }
         let (code, key) = map_key_for_host(raw_key, key_char, windows_host, command_to_control);
         let bytes = encode_key(true, repeat, &code, &key)?;
-        self.0.insert(physical_code, (code, key));
+        self.repeat_sent_at.remove(&physical_code);
+        self.pressed.insert(physical_code, (code, key));
         Some(bytes)
     }
 
     fn release(&mut self, raw_key: &str) -> Option<Vec<u8>> {
-        let (code, key) = self.0.remove(&dom_key_code(raw_key))?;
+        let physical_code = dom_key_code(raw_key);
+        self.repeat_sent_at.remove(&physical_code);
+        let (code, key) = self.pressed.remove(&physical_code)?;
         encode_key(false, false, &code, &key)
     }
 
     fn release_all(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.0)
+        self.repeat_sent_at.clear();
+        std::mem::take(&mut self.pressed)
             .into_values()
             .filter_map(|(code, key)| encode_key(false, false, &code, &key))
             .collect()
@@ -3524,7 +3564,8 @@ impl RemoteKeys {
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.0.clear();
+        self.pressed.clear();
+        self.repeat_sent_at.clear();
     }
 }
 
@@ -4016,6 +4057,40 @@ mod input_tests {
         keys.press("1", Some("1"), false, false, false).unwrap();
         keys.clear();
         assert_eq!(keys.release("1"), None);
+    }
+
+    #[test]
+    fn repeated_keys_are_throttled_to_hold_alives() {
+        let mut keys = RemoteKeys::default();
+        let start = Instant::now();
+        keys.press_at("1", Some("1"), false, false, false, start)
+            .unwrap();
+        assert!(
+            keys.press_at("1", Some("1"), false, false, true, start)
+                .is_some()
+        );
+        assert!(
+            keys.press_at(
+                "1",
+                Some("1"),
+                false,
+                false,
+                true,
+                start + std::time::Duration::from_millis(999),
+            )
+            .is_none()
+        );
+        assert!(
+            keys.press_at(
+                "1",
+                Some("1"),
+                false,
+                false,
+                true,
+                start + std::time::Duration::from_secs(1),
+            )
+            .is_some()
+        );
     }
 
     #[test]
