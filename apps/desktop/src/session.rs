@@ -707,6 +707,12 @@ async fn connect_once(
         return Err(anyhow!("No supported video codecs remain"));
     }
     let mut socket_url = endpoint.socket.clone();
+    {
+        let mut query = socket_url.query_pairs_mut();
+        query.append_pair("udp", "1");
+        query.append_pair("codecs", &offered.join(","));
+        query.append_pair("audio", "1");
+    }
     // Sequenced input can leave a hole when both copies die with the old
     // control connection. Such a session needs a host release boundary. A
     // fresh session gives older sequenced hosts a new controller and UDP token.
@@ -778,12 +784,26 @@ async fn connect_once(
     trace.mark("hello_received");
     let first: ServerMessage = serde_json::from_str(&first).context("Invalid host hello")?;
     let (host, immediate_ready, resumed) = match first {
-        ServerMessage::Hello { sessionId: _, host } => {
+        ServerMessage::Hello {
+            sessionId: _,
+            host,
+            udp,
+        } => {
             resume.token = None;
             resume.gamepad_sequence.store(0, Ordering::Relaxed);
             resume.critical_input_sequence = 0;
             resume.host = Some(host.clone());
-            (host, None, false)
+            let ready = udp.map(|udp| {
+                (
+                    udp.address,
+                    udp.port,
+                    udp.token,
+                    udp.codec,
+                    udp.audio,
+                    udp.video_repair.unwrap_or(false),
+                )
+            });
+            (host, ready, false)
         }
         ServerMessage::UdpResumed {
             address,
@@ -836,7 +856,7 @@ async fn connect_once(
     if codecs.is_empty() {
         return Err(anyhow!("No supported video codecs remain"));
     }
-    if attempting_resume && !resumed {
+    if attempting_resume && !resumed && immediate_ready.is_none() {
         let start_msg = encode_udp_start_json(&codecs, host.audio_available());
         write
             .lock()
@@ -906,6 +926,9 @@ async fn connect_once(
     };
 
     trace.mark("udp_ready_received");
+    let codec = codec_from_str(&ready_codec)
+        .filter(|codec| codecs.contains(&codec_id(*codec)))
+        .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let token = parse_udp_token(&token_hex)?;
     let ip: IpAddr = address
         .parse()
@@ -991,9 +1014,6 @@ async fn connect_once(
     let _ = events.send(Event::InputReady).await;
     trace.mark("input_ready");
 
-    let codec = codec_from_str(&ready_codec)
-        .filter(|codec| codecs.contains(&codec_id(*codec)))
-        .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     let mut decoder = Decoder::new(codec, frame_tx);
     trace.mark("decoder_created");
@@ -2897,8 +2917,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn udp_start_is_pipelined_before_hello_and_disconnect_cancels_cleanly() {
+    async fn exercise_fresh_start(prestarted: bool) {
         const TOKEN: u64 = 0x0102_0304_0506_0708;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp.local_addr().unwrap().port();
@@ -2911,7 +2930,19 @@ mod tests {
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let query: HashMap<_, _> = url::form_urlencoded::parse(
+                        request.uri().query().unwrap_or_default().as_bytes(),
+                    ).into_owned().collect();
+                    assert_eq!(query.get("udp").map(String::as_str), Some("1"));
+                    assert_eq!(query.get("codecs").map(String::as_str), Some("h264"));
+                    assert_eq!(query.get("audio").map(String::as_str), Some("1"));
+                    Ok(response)
+                },
+            ).await.unwrap();
             let first = tokio::time::timeout(Duration::from_secs(1), ws.next())
                 .await
                 .expect("pipelined udp-start before hello")
@@ -2924,26 +2955,34 @@ mod tests {
                 .send(serde_json::from_str::<serde_json::Value>(&first_text).unwrap())
                 .map_err(|_| ())
                 .unwrap();
-            ws.send(Message::Text(test_host_hello(&["h264"]).into()))
+            let ready = serde_json::json!({
+                "type": "udp-ready", "address": "127.0.0.1", "port": udp_port,
+                "token": format!("{TOKEN:016x}"), "codec": "h264", "audio": false
+            });
+            let mut hello: serde_json::Value =
+                serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
+            if prestarted {
+                hello["udp"] = ready.clone();
+            }
+            ws.send(Message::Text(hello.to_string().into()))
                 .await
                 .unwrap();
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "type": "udp-ready",
-                    "address": "127.0.0.1",
-                    "port": udp_port,
-                    "token": format!("{TOKEN:016x}"),
-                    "codec": "h264",
-                    "audio": false
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            // A modern agent also answers the compatibility start with the
+            // existing ready payload. An older host sends only this follow-up.
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
             while let Some(message) = ws.next().await {
-                if matches!(message, Ok(Message::Close(_))) {
-                    break;
+                match message.unwrap() {
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(
+                            value["type"], "udp-start",
+                            "fresh hello must not cause another start"
+                        );
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
         });
@@ -3230,7 +3269,12 @@ mod tests {
         }
     }
 
-    async fn exercise_critical_input_resume(sequenced: bool, recovery: bool) {
+    async fn exercise_critical_input_resume(
+        sequenced: bool,
+        recovery: bool,
+        prestarted: bool,
+        reject_resume: bool,
+    ) {
         const TOKEN: u64 = 0x0102_0304_0506_0708;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp.local_addr().unwrap().port();
@@ -3288,18 +3332,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let resumed = attempt == 1 && (!sequenced || recovery);
+                let attempted_resume = attempt == 1 && (!sequenced || recovery);
+                let resumed = attempted_resume && !reject_resume;
                 let token = if attempt == 1 && !resumed {
                     TOKEN + 1
                 } else {
                     TOKEN
                 };
-                if resumed {
+                if attempted_resume {
                     assert!(
                         tokio::time::timeout(Duration::from_millis(30), ws.next())
                             .await
                             .is_err(),
-                        "no eager start on resume"
+                        "no eager start while a resume response is pending"
                     );
                 } else {
                     let start = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -3307,16 +3352,37 @@ mod tests {
                         serde_json::from_str::<serde_json::Value>(&start).unwrap()["type"],
                         "udp-start"
                     );
+                }
+                let ready = serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" },
+                    "address":"127.0.0.1", "port":udp_port, "token":format!("{token:016x}"),
+                    "codec":"h264", "audio":false});
+                if !resumed {
                     let mut hello: serde_json::Value =
                         serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
                     hello["host"]["capabilities"]["sequencedInput"] = sequenced.into();
                     hello["host"]["capabilities"]["sequencedInputRecovery"] = recovery.into();
+                    if prestarted {
+                        hello["udp"] = ready.clone();
+                    }
                     ws.send(Message::Text(hello.to_string().into()))
                         .await
                         .unwrap();
+                    if attempted_resume && !prestarted {
+                        let fallback = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&fallback).unwrap()["type"],
+                            "udp-start"
+                        );
+                    }
                     host = ResumeInputPeer::default();
                 }
-                ws.send(Message::Text(serde_json::json!({"type": if resumed { "udp-resumed" } else { "udp-ready" }, "address": "127.0.0.1", "port": udp_port, "token": format!("{token:016x}"), "codec": "h264", "audio": false}).to_string().into())).await.unwrap();
+                // A fresh eager compatibility start receives the same readiness.
+                // A rejected resume with embedded readiness sends no fallback start.
+                if resumed || !prestarted || !attempted_resume {
+                    ws.send(Message::Text(ready.to_string().into()))
+                        .await
+                        .unwrap();
+                }
                 let boundary = if resumed && recovery {
                     let marker = ws.next().await.unwrap().unwrap();
                     let Message::Binary(marker) = marker else {
@@ -3487,17 +3553,32 @@ mod tests {
 
     #[tokio::test]
     async fn critical_input_resume_recovers_lost_event_and_rejects_late_udp() {
-        exercise_critical_input_resume(true, true).await;
+        exercise_critical_input_resume(true, true, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_uses_fresh_session_without_host_recovery() {
-        exercise_critical_input_resume(true, false).await;
+        exercise_critical_input_resume(true, false, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_keeps_older_unsequenced_hosts_working() {
-        exercise_critical_input_resume(false, false).await;
+        exercise_critical_input_resume(false, false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_critical_input_resume_preserves_recovery_boundary_and_counter() {
+        exercise_critical_input_resume(true, true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_critical_input_without_recovery_uses_new_token_and_sequence_zero() {
+        exercise_critical_input_resume(true, false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_rejected_resume_uses_embedded_ready_without_a_fallback_start() {
+        exercise_critical_input_resume(true, true, true, true).await;
     }
 
     #[tokio::test]
@@ -3580,6 +3661,66 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_fresh_host_ignores_query_and_uses_one_pipelined_start() {
+        exercise_fresh_start(false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_hello_and_followup_ready_do_not_repeat_start() {
+        exercise_fresh_start(true).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_rejects_an_excluded_codec_before_udp_or_input_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let mut hello: serde_json::Value =
+                serde_json::from_str(&test_host_hello(&["hevc", "h264"])).unwrap();
+            hello["udp"] = serde_json::json!({
+                "address": "127.0.0.1", "port": 9, "token": "0102030405060708",
+                "codec": "hevc", "audio": false
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+        });
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let (sender, events) = async_channel::unbounded();
+        let (commands, receiver) = async_channel::unbounded();
+        let mut failed = FailedCodecs::default();
+        failed.record(Codec::Hevc);
+        let error = connect_once(
+            &endpoint,
+            &SessionEvents {
+                session_id: 79,
+                sender,
+            },
+            &HostSettings::default(),
+            &receiver,
+            &mut SessionTask(None),
+            &mut failed,
+            &mut ResumeState::default(),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Host selected an unrequested codec: hevc")
+        );
+        while let Ok(AppEvent::Session { event, .. }) = events.try_recv() {
+            assert!(!matches!(event, Event::InputReady));
+        }
+        drop(commands);
+        server.await.unwrap();
     }
 
     async fn delayed_socket_copy(
@@ -4000,6 +4141,27 @@ mod tests {
         let first = rustls_client_config().expect("native TLS roots");
         let second = rustls_client_config().expect("cached native TLS roots");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn udp_offer_intersection_matches_post_hello_codec_order() {
+        let hosts: [Vec<String>; 3] = [
+            vec!["HEVC".into(), "h264".into()],
+            vec!["h264".into(), "HEVC".into()],
+            vec!["AV1".into(), "HEVC".into(), "h264".into()],
+        ];
+        for host in hosts {
+            for preference in [None, Some("hevc"), Some("h264")] {
+                let failed = FailedCodecs::default();
+                let offered = offered_codecs(preference, &failed);
+                let intersected: Vec<&str> = offered
+                    .iter()
+                    .copied()
+                    .filter(|id| host.iter().any(|name| name.eq_ignore_ascii_case(id)))
+                    .collect();
+                assert_eq!(intersected, requested_codecs(&host, preference, &failed));
+            }
+        }
     }
 
     #[test]

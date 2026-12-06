@@ -148,11 +148,30 @@ impl HostInfo {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code, non_snake_case)]
+pub struct UdpReadyInfo {
+    pub address: String,
+    pub port: u16,
+    pub token: String,
+    pub codec: String,
+    pub audio: bool,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default, rename = "videoRepair")]
+    pub video_repair: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code, non_snake_case)]
 pub enum ServerMessage {
     #[serde(rename = "hello")]
-    Hello { sessionId: String, host: HostInfo },
+    Hello {
+        sessionId: String,
+        host: HostInfo,
+        #[serde(default)]
+        udp: Option<Box<UdpReadyInfo>>,
+    },
     #[serde(rename = "udp-ready")]
     UdpReady {
         address: String,
