@@ -515,6 +515,11 @@ pub(crate) fn is_binary_input_message(bytes: &[u8]) -> bool {
         .is_some_and(|kind| (BINARY_POINTER_MOVE..=BINARY_GAMEPAD_EXTENDED_MAX).contains(kind))
 }
 
+/// Validate with the same parser as OS dispatch before granting receiver spin.
+pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
+    matches!(parse_binary_control(bytes), Ok(message) if !matches!(message, ControlMessage::Unsupported))
+}
+
 fn binary_named_key(id: u8) -> Option<&'static str> {
     match id {
         1 => Some("Backspace"),
@@ -1427,6 +1432,32 @@ fn map_key(code: &str, value: &str) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_validation_rejects_malformed_input_before_receiver_spin() {
+        for bytes in [
+            &[][..],
+            &[5],
+            &[5, 0xff, b'w'],
+            &[3, 0x7f, 0, 0, 0, 0],
+            &[7, 0],
+            &[14, 0, 0, 0, 0],
+            &[4, 0, 0, 0, 0, 0xff],
+            &[9, 1],
+        ] {
+            assert!(!valid_udp_input(bytes), "accepted {bytes:?}");
+        }
+        for bytes in [
+            &[5, 0, b'w'][..],
+            &[5, 1, b'w'],
+            &[3, 0xc0, 0, 0, 0, 0],
+            &[7],
+            &[14, 1, 0, 2, 0],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+        ] {
+            assert!(valid_udp_input(bytes), "rejected {bytes:?}");
+        }
+    }
 
     #[test]
     fn key_repeat_schedule_and_repeatable_key_classification() {

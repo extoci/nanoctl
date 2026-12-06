@@ -1,0 +1,531 @@
+//! Opt-in UDP input receiver. Both sockets use the session's production queues.
+//! Only admitted input extends the bounded spin window. Idle reception blocks.
+
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::udp_transport::{PacketKind, decode_packet};
+
+const MAX_SPIN_US: u64 = 10_000;
+
+fn config(port: &str, spin_us: Option<&str>) -> Option<(u16, Duration)> {
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let spin_us = spin_us
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(4000);
+    Some((port, Duration::from_micros(spin_us.min(MAX_SPIN_US))))
+}
+
+#[cfg(feature = "media")]
+fn env_config() -> Option<(u16, Duration)> {
+    config(
+        &std::env::var("NANOCTL_INPUT_THREAD_PORT").ok()?,
+        std::env::var("NANOCTL_UDP_SPIN_RECV_US").ok().as_deref(),
+    )
+}
+
+struct Stop {
+    stopped: AtomicBool,
+    cancel: tokio::sync::watch::Sender<bool>,
+    wake: UdpSocket,
+    address: SocketAddr,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.cancel.send_replace(true);
+        // Wake a blocking recv_from. This packet cannot dispatch input.
+        let _ = self.wake.send_to(&[], self.address);
+    }
+}
+
+/// The session owns this handle outside its abortable task list. Drop cancels
+/// bounded queue admission, wakes blocked reception, and joins the OS thread.
+pub(crate) struct InputReceiverThread {
+    stop: Arc<Stop>,
+    monitor: tokio::task::JoinHandle<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InputReceiverThread {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.monitor.abort();
+    }
+}
+
+#[cfg(feature = "media")]
+pub(crate) fn spawn(
+    bind_ip: IpAddr,
+    token: u64,
+    input: crate::session_input::UdpInputSender,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<InputReceiverThread> {
+    let (port, spin) = env_config()?;
+    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, port)).ok()?;
+    let runtime = tokio::runtime::Handle::current();
+    spawn_receiver(
+        socket,
+        token,
+        spin,
+        shutdown,
+        UdpSocket::recv_from,
+        move |bytes, cancel| {
+            runtime.block_on(async {
+                if *cancel.borrow() {
+                    return false;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => false,
+                    accepted = input.send(bytes) => accepted,
+                }
+            })
+        },
+    )
+    .ok()
+}
+
+fn spawn_receiver(
+    socket: UdpSocket,
+    token: u64,
+    spin: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut recv: impl FnMut(&UdpSocket, &mut [u8]) -> std::io::Result<(usize, SocketAddr)> + Send + 'static,
+    mut admit: impl FnMut(&[u8], &mut tokio::sync::watch::Receiver<bool>) -> bool + Send + 'static,
+) -> std::io::Result<InputReceiverThread> {
+    let address = socket.local_addr()?;
+    let bind_ip = address.ip();
+    let wake_ip = if bind_ip.is_unspecified() {
+        if bind_ip.is_ipv4() {
+            "127.0.0.1"
+        } else {
+            "::1"
+        }
+        .parse()
+        .unwrap()
+    } else {
+        bind_ip
+    };
+    let wake = UdpSocket::bind(SocketAddr::new(wake_ip, 0))?;
+    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+    let stop = Arc::new(Stop {
+        stopped: AtomicBool::new(false),
+        cancel,
+        wake,
+        address: SocketAddr::new(wake_ip, address.port()),
+    });
+    socket.set_nonblocking(true)?;
+    let thread_stop = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("nanoctl-input-recv".into())
+        .spawn(move || {
+            // Queue admission has no OS dispatch and never waits on the input
+            // controller. A full queue waits here, with shutdown cancellation.
+            let mut buf = vec![0_u8; 64 * 1024];
+            let mut hot_until = Instant::now();
+            let mut blocking = false;
+            while !thread_stop.stopped.load(Ordering::Acquire) {
+                let should_block = Instant::now() >= hot_until;
+                if blocking != should_block {
+                    if socket.set_nonblocking(!should_block).is_err() {
+                        break;
+                    }
+                    blocking = should_block;
+                }
+                match recv(&socket, &mut buf) {
+                    Ok((len, from)) => {
+                        if thread_stop.stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if process_packet(&socket, token, bind_ip, &buf[..len], from, |payload| {
+                            admit(payload, &mut cancelled)
+                        }) {
+                            hot_until =
+                                Instant::now() + spin.min(Duration::from_micros(MAX_SPIN_US));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::hint::spin_loop();
+                    }
+                    // An ICMP reply to an earlier HelloAck/Pong can surface
+                    // as WSAECONNRESET on Windows, or connection refused on
+                    // other hosts. The shared socket remains usable. Retry
+                    // without granting these errors a new spin window.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+    let monitor_stop = stop.clone();
+    let monitor = tokio::spawn(async move {
+        if !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+            loop {
+                if shutdown.changed().await.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        monitor_stop.stop();
+    });
+    Ok(InputReceiverThread {
+        stop,
+        monitor,
+        thread: Some(thread),
+    })
+}
+
+/// True only when the production queues accepted input. Authenticated control
+/// packets, invalid envelopes and refused admission never rearm the spin window.
+fn process_packet(
+    socket: &UdpSocket,
+    token: u64,
+    bind_ip: IpAddr,
+    packet: &[u8],
+    from: SocketAddr,
+    admit: impl FnOnce(&[u8]) -> bool,
+) -> bool {
+    let Some((header, payload)) = decode_packet(packet) else {
+        return false;
+    };
+    if header.token != token
+        || !(crate::tailnet::is_tailnet_ip(from.ip())
+            || (bind_ip.is_loopback() && from.ip().is_loopback()))
+    {
+        return false;
+    }
+    match header.kind {
+        PacketKind::Hello if payload.is_empty() => {
+            let ack = crate::udp_transport::encode_packet(PacketKind::HelloAck, 0, token, &[]);
+            let _ = socket.send_to(&ack, from);
+            false
+        }
+        PacketKind::Ping => {
+            let pong = crate::udp_transport::encode_packet(PacketKind::Pong, 0, token, payload);
+            let _ = socket.send_to(&pong, from);
+            false
+        }
+        PacketKind::Input => admit(payload),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_input::{TestUdpQueues, UdpInputSender};
+    use crate::udp_transport::encode_packet;
+    use std::sync::atomic::AtomicUsize;
+
+    const TOKEN: u64 = 123;
+
+    fn receiver(
+        sender: UdpInputSender,
+        spin: Duration,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> (InputReceiverThread, Arc<AtomicUsize>) {
+        receiver_with_recv(sender, spin, shutdown, UdpSocket::recv_from)
+    }
+
+    fn receiver_with_recv(
+        sender: UdpInputSender,
+        spin: Duration,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        recv: impl FnMut(&UdpSocket, &mut [u8]) -> std::io::Result<(usize, SocketAddr)> + Send + 'static,
+    ) -> (InputReceiverThread, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let runtime = tokio::runtime::Handle::current();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let observed = entered.clone();
+        let receiver = spawn_receiver(socket, TOKEN, spin, shutdown, recv, move |bytes, stop| {
+            observed.fetch_add(1, Ordering::Release);
+            runtime.block_on(async {
+                if *stop.borrow() {
+                    return false;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => false,
+                    accepted = sender.admit(bytes) => accepted,
+                }
+            })
+        })
+        .unwrap();
+        (receiver, entered)
+    }
+
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("receiver did not make progress");
+    }
+
+    async fn send(client: &tokio::net::UdpSocket, receiver: &InputReceiverThread, payload: &[u8]) {
+        client
+            .send_to(
+                &encode_packet(PacketKind::Input, 0, TOKEN, payload),
+                receiver.stop.address,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn barrier(client: &tokio::net::UdpSocket, receiver: &InputReceiverThread) {
+        client
+            .send_to(
+                &encode_packet(PacketKind::Ping, 0, TOKEN, b"barrier"),
+                receiver.stop.address,
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 128];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (header, bytes) = decode_packet(&buf[..len]).unwrap();
+        assert_eq!(header.kind, PacketKind::Pong);
+        assert_eq!(bytes, b"barrier");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receive_error_from_an_old_peer_does_not_stop_later_input() {
+        use std::io::{Error, ErrorKind};
+        for (spin, kind) in [
+            (Duration::ZERO, ErrorKind::ConnectionReset),
+            (
+                Duration::from_micros(MAX_SPIN_US),
+                ErrorKind::ConnectionReset,
+            ),
+            (Duration::ZERO, ErrorKind::ConnectionRefused),
+        ] {
+            let mut queues = TestUdpQueues::new();
+            let (_shutdown, stop) = tokio::sync::watch::channel(false);
+            let injected = Arc::new(AtomicBool::new(false));
+            let observed = injected.clone();
+            // Windows reports ICMP from a previous HelloAck/Pong send as
+            // WSAECONNRESET on a later receive, not as a failed input packet.
+            let mut error = Some(
+                if cfg!(target_os = "windows") && kind == ErrorKind::ConnectionReset {
+                    Error::from_raw_os_error(10054)
+                } else {
+                    Error::from(kind)
+                },
+            );
+            let mut received = false;
+            let (receiver, _) =
+                receiver_with_recv(queues.sender.clone(), spin, stop, move |socket, buf| {
+                    if received && let Some(error) = error.take() {
+                        observed.store(true, Ordering::Release);
+                        return Err(error);
+                    }
+                    let result = socket.recv_from(buf);
+                    received |= result.is_ok();
+                    result
+                });
+            let address = receiver.stop.address;
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            send(&client, &receiver, &[14, 10, 0, 20, 0]).await;
+            assert_eq!(queues.motion().await.as_ref(), &[14, 10, 0, 20, 0]);
+            wait_until(|| injected.load(Ordering::Acquire)).await;
+            send(&client, &receiver, &[7]).await;
+            assert_eq!(queues.reliable().await.as_ref(), &[7]);
+            barrier(&client, &receiver).await;
+            drop(receiver);
+            let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receiver_preserves_keys_clicks_and_release_all_while_worker_is_busy() {
+        let mut queues = TestUdpQueues::new();
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, _) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Leave the worker stopped. Every event must remain queued in order.
+        let events: &[&[u8]] = &[
+            &[5, 0, b'w'],
+            &[5, 1, b'w'],
+            &[3, 0x40, 0, 0, 0, 0],
+            &[3, 0xc0, 0, 0, 0, 0],
+            &[7],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+        ];
+        for bytes in events {
+            send(&client, &receiver, bytes).await;
+        }
+        barrier(&client, &receiver).await;
+        for expected in events {
+            assert_eq!(queues.reliable().await.as_ref(), *expected);
+        }
+        queues.revoke();
+        assert!(!queues.sender.admit(&[5, 0, b'w']).await);
+        drop(receiver);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overload_keeps_one_pending_admission_and_preserves_release_order() {
+        let mut queues = TestUdpQueues::new();
+        // Fill exactly the real production reliable queue, without consuming.
+        for _ in 0..1024 {
+            assert!(queues.sender.admit(&[5, 0, b'w']).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[5, 1, b'w']).await;
+        send(&client, &receiver, &[7]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        // A later packet must not enter an unbounded bridge or bypass this wait.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(entered.load(Ordering::Acquire), 1);
+        for _ in 0..1024 {
+            assert_eq!(queues.reliable().await.as_ref(), &[5, 0, b'w']);
+        }
+        assert_eq!(queues.reliable().await.as_ref(), &[5, 1, b'w']);
+        assert_eq!(queues.reliable().await.as_ref(), &[7]);
+        barrier(&client, &receiver).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overloaded_gamepad_route_keeps_the_final_neutral_report() {
+        let mut queues = TestUdpQueues::new();
+        for _ in 0..32 {
+            assert!(queues.sender.admit(&[12, 1, 0]).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[12, 2, 0]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        for _ in 0..32 {
+            assert_eq!(queues.motion().await.as_ref(), &[12, 1, 0]);
+        }
+        assert_eq!(queues.motion().await.as_ref(), &[12, 2, 0]);
+        barrier(&client, &receiver).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_socket_routes_share_pending_absolute_and_relative_motion() {
+        let mut queues = TestUdpQueues::new();
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (original, _) = receiver(queues.sender.clone(), Duration::ZERO, stop.clone());
+        let (dedicated, _) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &original, &[1, 100, 0, 200, 0]).await;
+        barrier(&client, &original).await;
+        send(&client, &dedicated, &[14, 10, 0, 20, 0]).await;
+        barrier(&client, &dedicated).await;
+        assert_eq!(queues.motion().await.as_ref(), &[1, 100, 0, 200, 0]);
+        assert_eq!(queues.motion().await.as_ref(), &[14, 10, 0, 20, 0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_watch_stops_hot_and_blocked_receivers_and_releases_port() {
+        for spin in [Duration::ZERO, Duration::from_micros(MAX_SPIN_US)] {
+            let queues = TestUdpQueues::new();
+            let (shutdown, stop) = tokio::sync::watch::channel(false);
+            let (receiver, _) = receiver(queues.sender.clone(), spin, stop);
+            let address = receiver.stop.address;
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            send(&client, &receiver, &[14, 10, 0, 20, 0]).await;
+            barrier(&client, &receiver).await;
+            drop(shutdown);
+            wait_until(|| receiver.thread.as_ref().unwrap().is_finished()).await;
+            drop(receiver);
+            let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owned_drop_cancels_full_queue_admission_and_joins_without_a_monitor_turn() {
+        let queues = TestUdpQueues::new();
+        for _ in 0..1024 {
+            assert!(queues.sender.admit(&[5, 0, b'w']).await);
+        }
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let (receiver, entered) = receiver(queues.sender.clone(), Duration::ZERO, stop);
+        let address = receiver.stop.address;
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, &receiver, &[7]).await;
+        wait_until(|| entered.load(Ordering::Acquire) == 1).await;
+        // This is the session's Drop path, with no async join task to abort.
+        drop(receiver);
+        let _reused = UdpSocket::bind(address).expect("receiver leaked the port");
+    }
+
+    #[test]
+    fn invalid_or_non_input_traffic_cannot_grant_spin() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let public: SocketAddr = "192.0.2.1:12345".parse().unwrap();
+        let packet = |kind, token| encode_packet(kind, 0, token, &[14, 10, 0, 20, 0]);
+        for (bytes, from) in [
+            (vec![0], local),
+            (packet(PacketKind::Input, TOKEN + 1), local),
+            (packet(PacketKind::Input, TOKEN), public),
+            (packet(PacketKind::Video, TOKEN), local),
+            (packet(PacketKind::Hello, TOKEN), local),
+            (packet(PacketKind::Ping, TOKEN), local),
+        ] {
+            assert!(!process_packet(
+                &socket,
+                TOKEN,
+                local.ip(),
+                &bytes,
+                from,
+                |_| panic!("invalid traffic reached admission")
+            ));
+        }
+        let input = packet(PacketKind::Input, TOKEN);
+        assert!(!process_packet(
+            &socket,
+            TOKEN,
+            local.ip(),
+            &input,
+            local,
+            |_| false
+        ));
+        assert!(process_packet(
+            &socket,
+            TOKEN,
+            local.ip(),
+            &input,
+            local,
+            |_| true
+        ));
+        assert!(!process_packet(
+            &socket,
+            TOKEN,
+            "0.0.0.0".parse().unwrap(),
+            &input,
+            local,
+            |_| panic!("source fence lost")
+        ));
+        assert_eq!(
+            config("1234", Some("18446744073709551615")),
+            Some((1234, Duration::from_micros(MAX_SPIN_US)))
+        );
+        assert_eq!(config("1234", Some("0")), Some((1234, Duration::ZERO)));
+        assert!(config("0", None).is_none());
+    }
+}
