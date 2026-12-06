@@ -200,10 +200,14 @@ def workload_evidence(data):
     scenario = data["scenarios"][SCENARIO]
     required = {"wheel": True,
                 "gamepad": "NANOCTL_INPUT_BENCH_GAMEPAD" in os.environ or bool(scenario.get("gamepad_phases")),
-                "encoder": "NANOCTL_INPUT_BENCH_ENCODER" in os.environ or scenario.get("encoder_enabled", False)}
+                "encoder": ("NANOCTL_INPUT_BENCH_ENCODER" in os.environ
+                            or "NANOCTL_INPUT_BENCH_ENCODER_BACKEND" in os.environ
+                            or scenario.get("encoder_enabled", False))}
     evidence = {key: value for key, value in scenario.items()
                 if key.startswith(("gamepad_", "wheel_", "encoder_")) and not key.endswith("_ms")}
     evidence["requested"] = required
+    requested_backend = os.environ.get("NANOCTL_INPUT_BENCH_ENCODER_BACKEND", "software")
+    evidence["encoder_expected_backend"] = "production" if requested_backend == "auto" else requested_backend
     evidence["description"] = {key: data.get(key) for key in ("schema_version", "workload", "video")}
     evidence["verified"] = all(
         not enabled or ({"keys", "clicks", "wheels"}.issubset(evidence.get(f"{kind}_phases", {}))
@@ -309,13 +313,86 @@ def encoder_workloads_match(rows, tolerance=0.05):
     return True
 
 
+def encoder_provenance_match(rows, tolerance=0.05):
+    if not any(row.get("workload", {}).get("requested", {}).get("encoder") for row in rows):
+        return True
+
+    def profile(history, phase=None):
+        if not isinstance(history, dict):
+            return None
+        segments = history.get("segments")
+        if (not isinstance(segments, list) or not segments
+                or history.get("transitions") != len(segments) - 1
+                or history.get("mixed") is not (len(segments) > 1)):
+            return None
+        counts = []
+        backends = []
+        for segment in segments:
+            backend = segment.get("backend")
+            fields = [segment.get(key) for key in ("attempted", "nonempty_frames", "empty_outputs", "failed")]
+            if (not isinstance(backend, str) or not backend or backend in ("mixed", "uninitialized", "disabled")
+                    or any(type(value) is not int or value < 0 for value in fields)
+                    or fields[0] <= 0 or fields[0] != sum(fields[1:])
+                    or (backends and backend == backends[-1])):
+                return None
+            backends.append(backend)
+            counts.append(fields)
+        if phase is not None:
+            if (sum(count[1] for count in counts) != phase.get("nonempty_frames")
+                    or sum(count[2] for count in counts) != phase.get("empty_outputs")
+                    or sum(count[3] for count in counts) < phase.get("failed", 0)):
+                return None
+        attempts = sum(count[0] for count in counts)
+        return backends, [value / attempts for count in counts for value in count]
+
+    modes = set()
+    histories = {"baseline": {}, "candidate": {}}
+    for row in rows:
+        workload = row.get("workload", {})
+        mode = workload.get("encoder_requested_backend")
+        if mode not in ("software", "production") or mode != workload.get("encoder_expected_backend"):
+            return False
+        modes.add(mode)
+        global_profile = profile(workload.get("encoder_backend_history"))
+        if global_profile is None:
+            return False
+        if mode == "software" and any(not backend.startswith("software-") for backend in global_profile[0]):
+            return False
+        histories[row["side"]].setdefault("all", []).append(global_profile)
+        for name, phase in workload.get("encoder_phases", {}).items():
+            phase_profile = profile(phase.get("backend_history"), phase)
+            if phase_profile is None:
+                return False
+            if any(backend not in global_profile[0] for backend in phase_profile[0]):
+                return False
+            histories[row["side"]].setdefault(name, []).append(phase_profile)
+    if len(modes) != 1:
+        return False
+    for name in set(histories["baseline"]) | set(histories["candidate"]):
+        sides = [histories[side].get(name) for side in ("baseline", "candidate")]
+        if not all(sides):
+            return False
+        profiles = sides[0] + sides[1]
+        if any(item[0] != profiles[0][0] for item in profiles):
+            return False
+        # Whole-run history includes startup and teardown. Compare its backend
+        # sequence; compare the amount of work only inside measured phases.
+        if name != "all":
+            means = [[sum(item[1][index] for item in side) / len(side)
+                      for index in range(len(profiles[0][1]))] for side in sides]
+            if any(abs(a - b) > tolerance for a, b in zip(*means)):
+                return False
+    return True
+
+
 def workloads_verified(rows):
     # Old binaries without phase evidence cannot certify an equivalent load.
     return (bool(rows) and {row.get("side") for row in rows} == {"baseline", "candidate"}
             and all(row.get("workload", {}).get("verified") is True for row in rows)
             and len({json.dumps(row["workload"]["requested"], sort_keys=True) for row in rows}) == 1
             and workload_rates_match(rows)
-            and encoder_workloads_match(rows))
+            and encoder_workloads_match(rows)
+            and encoder_provenance_match(rows))
 
 
 def extract(data):
