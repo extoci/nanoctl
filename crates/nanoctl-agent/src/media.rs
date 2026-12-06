@@ -58,6 +58,7 @@ mod resize;
 const VIDEO_DELIVERY_FAILURE_GRACE: Duration = Duration::from_secs(15);
 const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
+const ROAM_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(20);
 
 // Video packets carry a compact sequence/flags header and optional fragment indices.
@@ -4937,6 +4938,10 @@ fn spawn_video_inner(
             );
             (|| -> Result<()> {
                 let mut keyframe_requests = keyframe_requests;
+                let mut seen_roam_keyframes = producer_stream
+                    .roam_keyframe_requests
+                    .load(Ordering::Acquire);
+                let mut last_roam_forced_idr = None;
                 let mut link_feedback = link_feedback;
                 let mut last_feedback_at = None;
                 let mut viewer_limits = viewer_limits;
@@ -5042,6 +5047,20 @@ fn spawn_video_inner(
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
+                    let roam_keyframes = producer_stream
+                        .roam_keyframe_requests
+                        .load(Ordering::Acquire);
+                    if roam_keyframes != seen_roam_keyframes {
+                        seen_roam_keyframes = roam_keyframes;
+                        forced_keyframe = true;
+                        let now = Instant::now();
+                        if last_roam_forced_idr.is_none_or(|at| {
+                            now.saturating_duration_since(at) >= ROAM_FORCED_IDR_INTERVAL
+                        }) {
+                            last_roam_forced_idr = Some(now);
+                            last_forced_idr = None;
+                        }
+                    }
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
                         forced_keyframe = true;
@@ -5084,6 +5103,20 @@ fn spawn_video_inner(
                     if keyframe_requests.has_changed().unwrap_or(false) {
                         keyframe_requests.borrow_and_update();
                         forced_keyframe = true;
+                    }
+                    let roam_keyframes = producer_stream
+                        .roam_keyframe_requests
+                        .load(Ordering::Acquire);
+                    if roam_keyframes != seen_roam_keyframes {
+                        seen_roam_keyframes = roam_keyframes;
+                        forced_keyframe = true;
+                        let now = Instant::now();
+                        if last_roam_forced_idr.is_none_or(|at| {
+                            now.saturating_duration_since(at) >= ROAM_FORCED_IDR_INTERVAL
+                        }) {
+                            last_roam_forced_idr = Some(now);
+                            last_forced_idr = None;
+                        }
                     }
                     if delivery_recovery_requests.has_changed().unwrap_or(false) {
                         delivery_recovery_requests.borrow_and_update();
