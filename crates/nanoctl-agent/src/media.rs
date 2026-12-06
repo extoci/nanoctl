@@ -2684,6 +2684,8 @@ impl CaptureEncoder {
             constant_mb,
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
+            #[cfg(test)]
+            |_| {},
         )?;
         let encoded_at = Instant::now();
         if let Some(probe) = self.psnr.as_mut() {
@@ -2995,6 +2997,23 @@ impl EncoderBackend {
     }
 
     #[cfg(test)]
+    pub(crate) fn encode_with_backend_history(
+        &mut self,
+        image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
+    ) -> (Result<EncodedFrame>, Vec<&'static str>) {
+        let mut history = Vec::new();
+        let encoded = self.encode_format_with_constant_mb_inner(
+            image,
+            PixelFormat::Rgba,
+            None,
+            #[cfg(target_os = "windows")]
+            None,
+            |backend| history.push(backend),
+        );
+        (encoded, history)
+    }
+
+    #[cfg(test)]
     fn encode_format(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
@@ -3016,6 +3035,7 @@ impl EncoderBackend {
             constant_mb,
             #[cfg(target_os = "windows")]
             None,
+            |_| {},
         )
     }
 
@@ -3025,6 +3045,7 @@ impl EncoderBackend {
         format: PixelFormat,
         constant_mb: Option<&[u8]>,
         #[cfg(target_os = "windows")] gpu_device: Option<&crate::windows_gpu::GpuDevice>,
+        #[cfg(test)] mut observe_backend: impl FnMut(&'static str),
     ) -> Result<EncodedFrame> {
         let view = ImageBuffer::from_raw(image.width(), image.height(), image.as_raw())
             .context("invalid RGBA frame")?;
@@ -3036,6 +3057,12 @@ impl EncoderBackend {
         }
         self.dimensions = image.dimensions();
         loop {
+            #[cfg(test)]
+            let before = {
+                let backend = self.id();
+                observe_backend(backend);
+                backend
+            };
             let active = self.active.as_mut().context("no active video encoder")?;
             let encoded = active
                 .encoder
@@ -3050,6 +3077,15 @@ impl EncoderBackend {
                     }
                     Ok(frame)
                 });
+            // A resilient software encoder can also switch internally while
+            // returning Ok. Attribute that output to the backend after encode.
+            #[cfg(test)]
+            {
+                let after = self.id();
+                if after != before {
+                    observe_backend(after);
+                }
+            }
             match encoded {
                 Ok(frame) => return Ok(frame),
                 Err(error) => {
@@ -3057,7 +3093,7 @@ impl EncoderBackend {
                     if crate::windows_gpu::is_device_lost(&error, gpu_device) {
                         return Err(error);
                     }
-                    let Some(hardware) = active.hardware else {
+                    let Some(hardware) = self.selected_hardware() else {
                         return Err(error);
                     };
                     tracing::warn!(backend = hardware.name, %error, "hardware encode failed; switching encoder backend");
@@ -7746,6 +7782,7 @@ mod tests {
                         PixelFormat::Rgba,
                         None,
                         Some(&device),
+                        |_| {},
                     )
                     .is_err()
             );
@@ -8131,6 +8168,81 @@ mod tests {
         assert_eq!(encoder.id(), preferred_software_id());
         encoder.encode(&image).unwrap();
         assert_eq!(encoder.id(), preferred_software_id());
+    }
+
+    #[test]
+    fn benchmark_history_observes_successful_fallback_in_first_or_later_encode() {
+        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
+        for frames_left in [0, 1] {
+            let mut encoder = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(FakeHardware {
+                        frames_left,
+                        missing_headers: false,
+                    }),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: image.dimensions(),
+                network_constrained: false,
+            };
+            if frames_left == 1 {
+                let (frame, history) = encoder.encode_with_backend_history(&image);
+                assert!(frame.is_ok());
+                assert_eq!(history, ["first"]);
+            }
+            let (frame, history) = encoder.encode_with_backend_history(&image);
+            assert_decodable_idr(&frame.unwrap());
+            assert_eq!(history, ["first", preferred_software_id()]);
+            let (frame, history) = encoder.encode_with_backend_history(&image);
+            assert!(frame.is_ok());
+            assert_eq!(history, [preferred_software_id()]);
+        }
+    }
+
+    #[test]
+    fn benchmark_history_observes_an_internal_software_fallback() {
+        struct SwitchingSoftware(bool);
+        impl FrameEncoder for SwitchingSoftware {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn software_backend(&self) -> (&'static str, &'static str) {
+                if self.0 {
+                    ("OpenH264", "software-openh264")
+                } else {
+                    ("x264", "software-x264")
+                }
+            }
+            fn encode(&mut self, image: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                self.0 = true;
+                Ok(EncodedFrame {
+                    bytes: vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
+        let mut encoder = EncoderBackend {
+            active: Some(super::ActiveEncoder {
+                hardware: None,
+                encoder: Box::new(SwitchingSoftware(false)),
+                needs_initial_idr: true,
+            }),
+            remaining_hardware: &[],
+            preference: EncoderPreference::Software,
+            settings: TEST_SETTINGS,
+            dimensions: image.dimensions(),
+            network_constrained: false,
+        };
+        let (frame, history) = encoder.encode_with_backend_history(&image);
+        assert!(frame.is_ok());
+        assert_eq!(history, ["software-x264", "software-openh264"]);
     }
 
     #[test]
