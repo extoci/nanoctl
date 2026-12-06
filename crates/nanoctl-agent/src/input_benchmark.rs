@@ -1205,6 +1205,15 @@ mod windows {
         let session = guard.session.as_ref().unwrap();
         let client = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let host = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        // When the experimental input receiver thread is enabled, input probes
+        // target its dedicated port instead of the shared session socket.
+        let host = match std::env::var("NANOCTL_INPUT_BENCH_INPUT_PORT") {
+            Ok(port) => SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port.parse().expect("input bench input port"),
+            ),
+            Err(_) => host,
+        };
         client
             .send_to(
                 &encode_packet(PacketKind::Hello, 0, session_token(session), &[]),

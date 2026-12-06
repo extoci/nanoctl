@@ -1896,6 +1896,30 @@ impl UdpHostSession {
         let audio_available =
             cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
 
+        // Optional dedicated input receiver thread (env-gated experiment).
+        // With NANOCTL_INPUT_THREAD_PORT unset this is entirely inert.
+        #[cfg(feature = "media")]
+        if let Some(session_input) = controls.input.clone()
+            && let Some((input_thread, mut bridge_rx)) = crate::input_thread::spawn(
+                bind_ip,
+                token,
+                session_input,
+                shutdown_rx.clone(),
+            )
+        {
+            let bridge_controls = controls.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(bytes) = bridge_rx.recv().await {
+                    bridge_controls.handle(&bytes, false).await;
+                }
+            }));
+            let mut stop_join = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = stop_join.changed().await;
+                let _ = tokio::task::spawn_blocking(move || input_thread.join()).await;
+            }));
+        }
+
         #[cfg(feature = "media")]
         if let Some(output) = audio_output
             && client_wants_audio

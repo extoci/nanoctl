@@ -185,6 +185,8 @@ mod gamepad;
 mod gamepad_wire;
 #[cfg(feature = "media")]
 mod input;
+#[cfg(feature = "media")]
+mod input_thread;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;
 #[cfg(all(feature = "media", target_os = "macos"))]

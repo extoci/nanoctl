@@ -590,6 +590,60 @@ impl SessionInput {
         };
         let _ = admit_input_message(sender, bytes).await;
     }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn input_controller(&self) -> &Arc<std::sync::Mutex<crate::input::InputController>> {
+        &self.input
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn input_revoked(&self) -> &Arc<AtomicBool> {
+        &self.revoked
+    }
+
+    /// Synchronous admission for the dedicated input receiver thread, which
+    /// has no async runtime of its own. Uses try_send on the bounded lanes;
+    /// a full lane reports false so the caller can fall back to the async
+    /// path. The ordering counter inflates briefly in that failure case,
+    /// which only makes the fast path conservatively skip.
+    #[cfg(feature = "media")]
+    pub(crate) fn try_send_sync(&self, bytes: Bytes, reliable: bool) -> bool {
+        let sender = if reliable {
+            &self.reliable
+        } else {
+            &self.motion
+        };
+        match sender {
+            InputSender::Reliable(sender) => {
+                sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
+                match sender.sender.try_send(bytes) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        sender.ordering.admitted.fetch_sub(1, Ordering::AcqRel);
+                        false
+                    }
+                }
+            }
+            InputSender::Motion(slots) => {
+                if let Some(index) = extended_gamepad_lane_index(&bytes) {
+                    slots.extended_gamepads[index].send(Some(bytes)).is_ok()
+                } else if is_gamepad_report(&bytes) {
+                    slots.gamepad.try_send(bytes).is_ok()
+                } else {
+                    if slots.gamepad.is_closed() {
+                        false
+                    } else {
+                        if let Some((dx, dy)) = parse_relative_pointer_delta(&bytes) {
+                            slots.pointer.push_relative(dx, dy);
+                        } else {
+                            slots.pointer.send_absolute(bytes);
+                        }
+                        true
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "media", test))]
@@ -616,7 +670,7 @@ fn is_low_latency_input(bytes: &[u8]) -> bool {
 }
 
 #[cfg(feature = "media")]
-fn dispatch_locked(
+pub(crate) fn dispatch_locked(
     input: &mut crate::input::InputController,
     bytes: &[u8],
     lane: crate::input::InputLane,
