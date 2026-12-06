@@ -789,4 +789,136 @@ mod tests {
         wait_empty(&admission);
         assert!(probe_with(admission, "native", WAIT, || Ok(())).is_ok());
     }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GpuInput {
+        Shared,
+        NotShareable,
+        IsolationFailed,
+        CaptureAlias,
+    }
+
+    fn readback_and_capture_after_gpu_timeout(input: GpuInput) {
+        use crate::windows_encode_state::isolated_gpu_device;
+
+        // Model the D3D11 immediate-context mutexes without requiring a GPU or
+        // hardware MFT. The owner uses the production device-selection policy;
+        // readback and subsequent capture both need capture's original context.
+        type Device = Mutex<Vec<u8>>;
+        struct GpuEncoder {
+            thread: ThreadId,
+            _local: Rc<()>,
+            capture: Arc<Device>,
+            encoder: Arc<Device>,
+            cpu_upload: Arc<Device>,
+            input: GpuInput,
+            entered: mpsc::Sender<bool>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Drop for GpuEncoder {
+            fn drop(&mut self) {
+                assert_eq!(self.thread, thread::current().id());
+            }
+        }
+
+        impl FrameEncoder for GpuEncoder {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+                assert_eq!(self.thread, thread::current().id());
+                let isolated = isolated_gpu_device(
+                    &self.capture,
+                    !matches!(self.input, GpuInput::NotShareable),
+                    || match self.input {
+                        GpuInput::NotShareable => panic!("non-shareable input attempted GPU setup"),
+                        GpuInput::IsolationFailed => bail!("independent device creation failed"),
+                        GpuInput::CaptureAlias => Ok(self.capture.clone()),
+                        GpuInput::Shared => Ok(self.encoder.clone()),
+                    },
+                );
+                let direct = isolated.is_ok();
+                // This mirrors WindowsEncoder's ordinary GPU-error fallback to
+                // CPU upload. A stalled CPU MFT also must not own capture's lock.
+                let device = isolated.unwrap_or_else(|_| self.cpu_upload.clone());
+                let _context = device.lock().unwrap();
+                self.entered.send(direct).unwrap();
+                self.release.recv_timeout(WAIT * 2).unwrap();
+                Ok(EncodedFrame {
+                    bytes: frame.as_raw().to_vec(),
+                    width: frame.width(),
+                    height: frame.height(),
+                })
+            }
+        }
+
+        let admission = Admission::new(|| {});
+        let capture = Arc::new(Mutex::new(vec![37; 16 * 16 * 4]));
+        let held_frame = capture.clone();
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            Ok(Box::new(GpuEncoder {
+                thread: thread::current().id(),
+                _local: Rc::new(()),
+                capture: held_frame,
+                encoder: Arc::new(Mutex::new(Vec::new())),
+                cpu_upload: Arc::new(Mutex::new(Vec::new())),
+                input,
+                entered,
+                release: stalled,
+            }))
+        })
+        .unwrap();
+        owner.timeout = DEADLINE;
+        let pixels = [0; 16 * 16 * 4];
+        let frame = RgbaFrame::from_raw(16, 16, pixels.as_slice()).unwrap();
+        let error = owner.encode(&frame).err().expect("owner did not time out");
+        assert!(error.to_string().contains("operation timed out"));
+        let direct = entered_rx.recv_timeout(WAIT).unwrap();
+        assert!(admission.slots.lock().unwrap().workers["native"].failed());
+
+        let (recovered, recovered_rx) = mpsc::channel();
+        let recovery = thread::spawn(move || {
+            let readback = capture.lock().unwrap().clone();
+            // A later capture-copy/readback must also finish before the old
+            // owner returns. Avoid testing just a single bypassed readback.
+            capture.lock().unwrap().fill(53);
+            let next_capture = capture.lock().unwrap().clone();
+            recovered.send((readback, next_capture)).unwrap();
+        });
+        let result = recovered_rx.recv_timeout(WAIT);
+        // Release and join even on failure, so this test leaves no blocked
+        // native owner or capture worker behind.
+        release.send(()).unwrap();
+        recovery.join().unwrap();
+        drop(owner);
+        wait_empty(&admission);
+        let (readback, next_capture) = result.expect("capture reused the stalled owner's context");
+        assert_eq!(direct, matches!(input, GpuInput::Shared));
+        assert!(readback.iter().all(|byte| *byte == 37));
+        assert!(next_capture.iter().all(|byte| *byte == 53));
+    }
+
+    #[test]
+    fn isolated_gpu_owner_timeout_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::Shared);
+    }
+
+    #[test]
+    fn nonshareable_gpu_input_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::NotShareable);
+    }
+
+    #[test]
+    fn gpu_device_creation_failure_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::IsolationFailed);
+    }
+
+    #[test]
+    fn capture_device_alias_keeps_readback_and_later_capture_running() {
+        readback_and_capture_after_gpu_timeout(GpuInput::CaptureAlias);
+    }
 }

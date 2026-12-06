@@ -1,5 +1,24 @@
 //! Ownership and recovery rules shared by Windows GPU encoding and its tests.
 
+/// A timed-out encoder can retain its immediate-context lock. Capture and CPU
+/// readback must never use that context, including on later frames.
+pub(crate) fn isolated_gpu_device<T>(
+    capture: &std::sync::Arc<T>,
+    shareable: bool,
+    create: impl FnOnce() -> anyhow::Result<std::sync::Arc<T>>,
+) -> anyhow::Result<std::sync::Arc<T>> {
+    anyhow::ensure!(
+        shareable,
+        "GPU encoder input requires a shared capture texture"
+    );
+    let encoder = create()?;
+    anyhow::ensure!(
+        !std::sync::Arc::ptr_eq(capture, &encoder),
+        "GPU encoder requires an independent D3D11 device"
+    );
+    Ok(encoder)
+}
+
 pub(crate) struct SurfacePool<T> {
     surfaces: Vec<T>,
     capacity: usize,
@@ -104,5 +123,24 @@ mod tests {
         recovery.record_loss(2);
         assert!(!recovery.accepts(&2));
         assert!(recovery.accepts(&3));
+    }
+
+    #[test]
+    fn gpu_input_requires_shareable_pixels_and_an_independent_device() {
+        let capture = Arc::new(());
+        assert!(
+            isolated_gpu_device(&capture, false, || panic!(
+                "non-shareable input created a device"
+            ))
+            .is_err()
+        );
+        assert!(
+            isolated_gpu_device(&capture, true, || anyhow::bail!("device creation failed"))
+                .is_err()
+        );
+        assert!(isolated_gpu_device(&capture, true, || Ok(capture.clone())).is_err());
+        let independent = Arc::new(());
+        let chosen = isolated_gpu_device(&capture, true, || Ok(independent.clone())).unwrap();
+        assert!(Arc::ptr_eq(&chosen, &independent));
     }
 }
