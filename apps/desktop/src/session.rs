@@ -2730,7 +2730,18 @@ mod tests {
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let query: HashMap<_, _> = url::form_urlencoded::parse(
+                        request.uri().query().unwrap_or_default().as_bytes(),
+                    ).into_owned().collect();
+                    assert_eq!(query.get("maxFps").map(String::as_str), Some("30"));
+                    assert_eq!(query.get("maxBitrateKbps").map(String::as_str), Some("500"));
+                    Ok(response)
+                },
+            ).await.unwrap();
             let first = tokio::time::timeout(Duration::from_secs(1), ws.next())
                 .await
                 .expect("pipelined udp-start before hello")
@@ -2802,6 +2813,8 @@ mod tests {
         failed.record(Codec::Hevc);
         let settings = HostSettings {
             codec: Some("h264".into()),
+            max_fps: Some(30),
+            max_bitrate_kbps: Some(500),
             ..Default::default()
         };
         let result = tokio::time::timeout(
@@ -2829,6 +2842,8 @@ mod tests {
         let first = first_rx.await.unwrap();
         assert_eq!(first["type"], "udp-start");
         assert_eq!(first["audio"], true);
+        assert_eq!(first["maxFps"], 30);
+        assert_eq!(first["maxBitrateKbps"], 500);
         assert_eq!(first["codecs"][0], "h264");
         assert!(
             !first["codecs"]

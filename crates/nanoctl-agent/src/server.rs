@@ -172,6 +172,8 @@ pub struct ServerState {
     stopping: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) shutdown_failed: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, feature = "media"))]
+    media_start_limits: std::sync::Mutex<Vec<crate::adaptive::ViewerLimits>>,
 }
 
 impl ServerState {
@@ -198,6 +200,8 @@ impl ServerState {
             stopping: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             shutdown_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, feature = "media"))]
+            media_start_limits: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -749,6 +753,20 @@ impl DisplaySelectionResult {
     }
 }
 
+#[cfg(feature = "media")]
+fn spawn_session_media(
+    session: &crate::udp_transport::UdpHostSession,
+    state: &ServerState,
+) -> crate::media::VideoPipeline {
+    #[cfg(test)]
+    state
+        .media_start_limits
+        .lock()
+        .unwrap()
+        .push(*session.viewer_limits().borrow());
+    crate::service::spawn_media_udp(session, &state.config)
+}
+
 async fn session(
     socket: WebSocket,
     state: Arc<ServerState>,
@@ -901,7 +919,7 @@ async fn session(
                     );
                     if !restart_allowed { break "media-failed".into(); }
                     if let Some(udp) = &udp_session {
-                        media = Some(crate::service::spawn_media_udp(udp, &state.config));
+                        media = Some(spawn_session_media(udp, &state));
                     }
                 }
                 #[cfg(feature = "udp")]
@@ -1061,7 +1079,7 @@ async fn session(
                             #[cfg(feature = "media")]
                             {
                                 display_updates = Some(session.display_selection_feedback_sender().subscribe());
-                                media = Some(crate::service::spawn_media_udp(&session, &state.config));
+                                media = Some(spawn_session_media(&session, &state));
                             }
                             udp_session = Some(session);
                             continue;
@@ -2093,7 +2111,7 @@ mod tests {
         // 1. Initial connection + udp-start. Native desktop clients pipeline
         // udp-start behind the WebSocket handshake so host capability work does not
         // serialize another signaling RTT; the ordered stream must still yield hello first.
-        let mut ws1 = ws_connect(addr, "/v1/connect").await;
+        let mut ws1 = ws_connect(addr, "/v1/connect?maxFps=30&maxBitrateKbps=500").await;
         ws_send_text(
             &mut ws1,
             r#"{"type":"udp-start","codecs":["h264"],"audio":true}"#,
@@ -2107,6 +2125,19 @@ mod tests {
             ready["audio"], false,
             "host capability gates pipelined audio"
         );
+        #[cfg(feature = "media")]
+        {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while state.media_start_limits.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("media spawned with initial limits");
+            let initial = state.media_start_limits.lock().unwrap()[0];
+            assert_eq!(initial.max_fps, Some(30));
+            assert_eq!(initial.max_bitrate_kbps, Some(500));
+        }
         let port = ready["port"].as_u64().unwrap() as u16;
         let token_hex = ready["token"].as_str().unwrap().to_owned();
         let token = u64::from_str_radix(&token_hex, 16).unwrap();
