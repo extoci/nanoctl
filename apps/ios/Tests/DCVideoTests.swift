@@ -2,6 +2,47 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    func testInputLossSnapshotDoesNotWaitForBusyVideoQueue() {
+        let queue = DispatchQueue(label: "nanoctl.test.busy-video")
+        let receiver = DCVideoReceiver(queue: queue)
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(message(2, keyframe: true))
+        queue.sync {}
+        let busy = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        defer {
+            release.signal()
+            receiver.stop()
+        }
+        queue.async {
+            busy.signal()
+            release.wait()
+        }
+        XCTAssertEqual(busy.wait(timeout: .now() + 2), .success)
+        let read = expectation(description: "input reads loss while video queue is blocked")
+        DispatchQueue.global(qos: .userInteractive).async {
+            XCTAssertTrue(receiver.hasRecentLoss())
+            read.fulfill()
+        }
+        wait(for: [read], timeout: 1)
+    }
+
+    func testLossSnapshotTracksCurrentStatsWindow() {
+        let queue = DispatchQueue(label: "nanoctl.test.loss-window")
+        let receiver = DCVideoReceiver(queue: queue)
+        defer { receiver.stop() }
+        XCTAssertFalse(receiver.hasRecentLoss())
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(message(2, keyframe: true))
+        queue.sync {}
+        XCTAssertTrue(receiver.hasRecentLoss())
+        XCTAssertEqual(receiver.takeLinkStats().lost, 1)
+        XCTAssertFalse(receiver.hasRecentLoss())
+        receiver.receive(message(4, keyframe: true))
+        queue.sync {}
+        XCTAssertTrue(receiver.hasRecentLoss())
+    }
+
     private func nonzeroSlice(_ data: Data) -> Data {
         var wrapped = Data(repeating: 0xee, count: 10)
         wrapped.append(data)
