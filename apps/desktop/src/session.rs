@@ -376,6 +376,10 @@ fn is_udp_input_kind(kind: u8) -> bool {
     matches!(kind, 1 | 4 | 11 | 12 | 14 | 17)
 }
 
+fn should_request_startup_keyframe(hello_ack_flags: u8) -> bool {
+    hello_ack_flags & UDP_CAP_CONNECTED_KEYFRAME == 0
+}
+
 // Decoder submission can succeed without producing a frame. Only output callbacks
 // advance this clock. Packet activity, including Pong, cannot extend the deadline.
 #[derive(Default)]
@@ -694,11 +698,16 @@ async fn connect_once(
     trace.mark("udp_socket_ready");
 
     // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
-    let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, UDP_CAP_VIDEO_FEC, token, &[]);
+    let hello_pkt = encode_udp_packet(
+        UdpPacketKind::Hello,
+        UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME,
+        token,
+        &[],
+    );
     let handshake_start = Instant::now();
     let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
     let mut recv_buf = vec![0u8; 65_536];
-    loop {
+    let hello_ack_flags = loop {
         tokio::select! {
             _ = hello_tick.tick() => {
                 if handshake_start.elapsed() > Duration::from_secs(8) {
@@ -710,7 +719,7 @@ async fn connect_once(
                 if let Ok(len) = recv {
                     if let Some((header, _)) = decode_udp_packet(&recv_buf[..len]) {
                         if header.token == token && header.kind == UdpPacketKind::HelloAck {
-                            break;
+                            break header.flags;
                         }
                     }
                 }
@@ -745,7 +754,7 @@ async fn connect_once(
                 }
             }
         }
-    }
+    };
 
     trace.mark("udp_hello_ack");
     let _ = events.send(Event::Progress("Media")).await;
@@ -902,18 +911,23 @@ async fn connect_once(
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
-    // Request an initial keyframe immediately after handshake.
-    for action in video.begin(Instant::now()) {
-        apply_video_action(
-            action,
-            &mut decoder,
-            &socket,
-            token,
-            &mut video,
-            &decoder_output,
-            events,
-        )
-        .await;
+    // Current hosts guarantee a startup keyframe after UDP connects. Only send
+    // the compatibility request to older hosts that do not echo that capability.
+    if should_request_startup_keyframe(hello_ack_flags) {
+        for action in video.begin(Instant::now()) {
+            apply_video_action(
+                action,
+                &mut decoder,
+                &socket,
+                token,
+                &mut video,
+                &decoder_output,
+                events,
+            )
+            .await;
+        }
+    } else {
+        video.defer_startup_keyframe(Instant::now());
     }
 
     let result: Result<String> = loop {
@@ -1516,6 +1530,7 @@ pub struct VideoReassembler {
     newest: Option<u32>,
     waiting_key: bool,
     last_kf: Option<Instant>,
+    startup_keyframe_grace_started: Option<Instant>,
     recovery_requests: u8,
     received: u32,
     lost: u32,
@@ -1531,6 +1546,7 @@ impl VideoReassembler {
     const KEYFRAME_INFLIGHT_RETRY_AGE: Duration = Duration::from_millis(1_200);
     const REPAIR_INITIAL_DELAY: Duration = Duration::from_millis(8);
     const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(400);
+    const STARTUP_KEYFRAME_GRACE: Duration = Duration::from_millis(750);
 
     pub fn new(repair_enabled: bool) -> Self {
         Self {
@@ -1556,6 +1572,7 @@ impl VideoReassembler {
             newest: None,
             waiting_key: true,
             last_kf: None,
+            startup_keyframe_grace_started: None,
             recovery_requests: 0,
             received: 0,
             lost: 0,
@@ -1599,6 +1616,10 @@ impl VideoReassembler {
         let mut actions = VideoActions::new();
         self.request_keyframe_throttled(now, false, &mut actions);
         actions
+    }
+
+    pub fn defer_startup_keyframe(&mut self, now: Instant) {
+        self.startup_keyframe_grace_started = Some(now);
     }
 
     pub fn update_rtt_ms(&mut self, value: Option<f64>, _now: Instant) {
@@ -1728,6 +1749,13 @@ impl VideoReassembler {
         actions: &mut VideoActions,
     ) {
         if respect_in_flight && self.is_keyframe_in_flight(now) {
+            return;
+        }
+        if respect_in_flight
+            && self.startup_keyframe_grace_started.is_some_and(|started| {
+                now.saturating_duration_since(started) < Self::STARTUP_KEYFRAME_GRACE
+            })
+        {
             return;
         }
         if self
@@ -3173,6 +3201,29 @@ mod tests {
         assert_eq!(
             recovery.poll(t0 + Duration::from_secs(16)),
             RecoveryAction::Reconnect
+        );
+    }
+
+    #[test]
+    fn startup_keyframe_request_depends_on_host_capability() {
+        assert!(should_request_startup_keyframe(0));
+        assert!(should_request_startup_keyframe(UDP_CAP_VIDEO_FEC));
+        assert!(!should_request_startup_keyframe(UDP_CAP_CONNECTED_KEYFRAME));
+        assert!(!should_request_startup_keyframe(
+            UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC
+        ));
+    }
+
+    #[test]
+    fn guaranteed_startup_keyframe_is_deferred_but_still_recoverable() {
+        let start = Instant::now();
+        let mut video = VideoReassembler::new(true);
+        video.defer_startup_keyframe(start);
+        assert!(video.poll(start).is_empty());
+        assert!(
+            video
+                .poll(start + VideoReassembler::STARTUP_KEYFRAME_GRACE)
+                .contains(&VideoAction::RequestKeyframe)
         );
     }
 
