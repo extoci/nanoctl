@@ -511,6 +511,7 @@ const BINARY_GAMEPAD_SPARSE: u8 = 12;
 const BINARY_KEY_EX: u8 = 13;
 const BINARY_POINTER_RELATIVE: u8 = 14;
 const BINARY_GAMEPAD_EXTENDED_MAX: u8 = 18;
+const MAX_SEQUENCED_TEXT_BYTES: usize = 128;
 
 const BINARY_KEY_NAMED: u8 = 4;
 
@@ -834,6 +835,21 @@ impl InputController {
         self.sequenced.next_shared.clone()
     }
 
+    pub(crate) fn can_dispatch_inline(&self, bytes: &[u8]) -> bool {
+        if !crate::session_input::is_low_latency_input(bytes) {
+            return false;
+        }
+        if bytes.first() != Some(&crate::session_input::BINARY_SEQUENCED_INPUT) {
+            return true;
+        }
+        let sequence = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        self.sequenced.ready_batch_all(
+            sequence,
+            &bytes[5..],
+            crate::session_input::is_low_latency_input,
+        )
+    }
+
     fn dispatch_sequenced(&mut self, bytes: &[u8]) -> Result<Option<String>> {
         if bytes.len() < 6 {
             anyhow::bail!("truncated sequenced input");
@@ -843,8 +859,11 @@ impl InputController {
         if inner.is_empty() || inner[0] == crate::session_input::BINARY_SEQUENCED_INPUT {
             anyhow::bail!("invalid sequenced input payload");
         }
-        if !matches!(inner[0], 3 | 5 | 7 | 13) {
+        if !matches!(inner[0], 3 | 5 | 6 | 7 | 13) {
             anyhow::bail!("only critical input events may use sequenced UDP input");
+        }
+        if inner[0] == BINARY_TEXT && inner.len() > 3 + MAX_SEQUENCED_TEXT_BYTES {
+            anyhow::bail!("sequenced text input exceeds the low-latency limit");
         }
         let Some(pending) = self.sequenced.admit(sequence, inner) else {
             return Ok(None);
@@ -1881,6 +1900,31 @@ mod tests {
             .dispatch(&sequenced_packet(1, &[BINARY_RELEASE]), InputLane::Reliable)
             .unwrap();
         assert_eq!(input.sequenced.next, 2);
+    }
+
+    #[test]
+    fn sequenced_udp_accepts_small_text_and_rejects_oversized_text() {
+        let mut input = InputController::new().unwrap();
+        // Empty text validates the sequenced wire path without injecting
+        // visible characters into the test machine.
+        input
+            .dispatch(
+                &sequenced_packet(0, &[BINARY_TEXT, 0, 0]),
+                InputLane::PointerMotion,
+            )
+            .unwrap();
+        assert_eq!(input.sequenced.next, 1);
+
+        let mut oversized = vec![BINARY_TEXT, 129, 0];
+        oversized.extend(std::iter::repeat_n(b'a', 129));
+        let mut input = InputController::new().unwrap();
+        assert!(
+            input
+                .dispatch(&sequenced_packet(0, &oversized), InputLane::PointerMotion)
+                .is_err()
+        );
+        assert_eq!(input.sequenced.next, 0);
+        assert!(input.sequenced.pending.is_empty());
     }
 
     #[test]
