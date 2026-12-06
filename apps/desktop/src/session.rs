@@ -926,6 +926,9 @@ async fn connect_once(
     };
 
     trace.mark("udp_ready_received");
+    let codec = codec_from_str(&ready_codec)
+        .filter(|codec| codecs.contains(&codec_id(*codec)))
+        .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let token = parse_udp_token(&token_hex)?;
     let ip: IpAddr = address
         .parse()
@@ -1011,9 +1014,6 @@ async fn connect_once(
     let _ = events.send(Event::InputReady).await;
     trace.mark("input_ready");
 
-    let codec = codec_from_str(&ready_codec)
-        .filter(|codec| codecs.contains(&codec_id(*codec)))
-        .ok_or_else(|| anyhow!("Host selected an unrequested codec: {ready_codec}"))?;
     let (frame_tx, frame_rx) = std::sync::mpsc::channel();
     let mut decoder = Decoder::new(codec, frame_tx);
     trace.mark("decoder_created");
@@ -2917,8 +2917,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn udp_start_is_pipelined_before_hello_and_disconnect_cancels_cleanly() {
+    async fn exercise_fresh_start(prestarted: bool) {
         const TOKEN: u64 = 0x0102_0304_0506_0708;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp.local_addr().unwrap().port();
@@ -2931,7 +2930,19 @@ mod tests {
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    let query: HashMap<_, _> = url::form_urlencoded::parse(
+                        request.uri().query().unwrap_or_default().as_bytes(),
+                    ).into_owned().collect();
+                    assert_eq!(query.get("udp").map(String::as_str), Some("1"));
+                    assert_eq!(query.get("codecs").map(String::as_str), Some("h264"));
+                    assert_eq!(query.get("audio").map(String::as_str), Some("1"));
+                    Ok(response)
+                },
+            ).await.unwrap();
             let first = tokio::time::timeout(Duration::from_secs(1), ws.next())
                 .await
                 .expect("pipelined udp-start before hello")
@@ -2944,26 +2955,34 @@ mod tests {
                 .send(serde_json::from_str::<serde_json::Value>(&first_text).unwrap())
                 .map_err(|_| ())
                 .unwrap();
-            ws.send(Message::Text(test_host_hello(&["h264"]).into()))
+            let ready = serde_json::json!({
+                "type": "udp-ready", "address": "127.0.0.1", "port": udp_port,
+                "token": format!("{TOKEN:016x}"), "codec": "h264", "audio": false
+            });
+            let mut hello: serde_json::Value =
+                serde_json::from_str(&test_host_hello(&["h264"])).unwrap();
+            if prestarted {
+                hello["udp"] = ready.clone();
+            }
+            ws.send(Message::Text(hello.to_string().into()))
                 .await
                 .unwrap();
-            ws.send(Message::Text(
-                serde_json::json!({
-                    "type": "udp-ready",
-                    "address": "127.0.0.1",
-                    "port": udp_port,
-                    "token": format!("{TOKEN:016x}"),
-                    "codec": "h264",
-                    "audio": false
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            // A modern agent also answers the compatibility start with the
+            // existing ready payload. An older host sends only this follow-up.
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
             while let Some(message) = ws.next().await {
-                if matches!(message, Ok(Message::Close(_))) {
-                    break;
+                match message.unwrap() {
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(
+                            value["type"], "udp-start",
+                            "fresh hello must not cause another start"
+                        );
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
         });
@@ -3600,6 +3619,66 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_fresh_host_ignores_query_and_uses_one_pipelined_start() {
+        exercise_fresh_start(false).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_hello_and_followup_ready_do_not_repeat_start() {
+        exercise_fresh_start(true).await;
+    }
+
+    #[tokio::test]
+    async fn prestart_rejects_an_excluded_codec_before_udp_or_input_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let mut hello: serde_json::Value =
+                serde_json::from_str(&test_host_hello(&["hevc", "h264"])).unwrap();
+            hello["udp"] = serde_json::json!({
+                "address": "127.0.0.1", "port": 9, "token": "0102030405060708",
+                "codec": "hevc", "audio": false
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+        });
+        let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
+        let (sender, events) = async_channel::unbounded();
+        let (commands, receiver) = async_channel::unbounded();
+        let mut failed = FailedCodecs::default();
+        failed.record(Codec::Hevc);
+        let error = connect_once(
+            &endpoint,
+            &SessionEvents {
+                session_id: 79,
+                sender,
+            },
+            &HostSettings::default(),
+            &receiver,
+            &mut SessionTask(None),
+            &mut failed,
+            &mut ResumeState::default(),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Host selected an unrequested codec: hevc")
+        );
+        while let Ok(AppEvent::Session { event, .. }) = events.try_recv() {
+            assert!(!matches!(event, Event::InputReady));
+        }
+        drop(commands);
+        server.await.unwrap();
     }
 
     async fn delayed_socket_copy(

@@ -2356,6 +2356,11 @@ impl UdpHostSession {
         }
     }
 
+    #[cfg(all(test, feature = "media"))]
+    pub(crate) fn test_control_permissions(&self) -> (bool, bool) {
+        (self.input.is_some(), self.controls.clipboard.is_some())
+    }
+
     pub async fn close(mut self) {
         let _ = self.shutdown.send(true);
         #[cfg(feature = "media")]
