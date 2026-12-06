@@ -975,6 +975,7 @@ async fn connect_once(
     let mut last_fed = 0usize;
     let mut last_stats = Instant::now();
     let mut udp_bytes_since_stats = 0u64;
+    let mut link_stats = SessionLinkStats::default();
 
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
@@ -1146,6 +1147,12 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
+                if let Some((received, lost)) = link_stats.startup_report(&video) {
+                    let rtt_wire = rtt.wire_rtt_ms(now).unwrap_or(0);
+                    let stats_payload = encode_link_stats(received, lost, rtt_wire);
+                    let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
+                    let _ = socket.send(&pkt).await;
+                }
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
@@ -1177,9 +1184,10 @@ async fn connect_once(
             }
             _ = stats_tick.tick() => {
                 let now = Instant::now();
-                let (received, lost) = video.take_link_stats();
+                let ((received, lost), (report_received, report_lost)) =
+                    link_stats.regular_report(&mut video);
                 let rtt_wire = rtt.wire_rtt_ms(now).unwrap_or(0);
-                let stats_payload = encode_link_stats(received, lost, rtt_wire);
+                let stats_payload = encode_link_stats(report_received, report_lost, rtt_wire);
                 let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
                 let _ = socket.send(&pkt).await;
 
@@ -1247,6 +1255,39 @@ async fn apply_video_action(
             let pkt = encode_udp_packet(UdpPacketKind::VideoRepair, 0, token, &payload);
             let _ = socket.send(&pkt).await;
         }
+    }
+}
+
+// The startup report is sent once per session. Keep its counters until the
+// regular tick so the UI includes the full second, then subtract them from
+// the host report so each frame is reported to the host only once.
+#[derive(Default)]
+struct SessionLinkStats {
+    startup_reported: bool,
+    startup_counts: (u32, u32),
+}
+
+impl SessionLinkStats {
+    fn startup_report(&mut self, video: &VideoReassembler) -> Option<(u32, u32)> {
+        let counts = video.peek_link_stats();
+        if self.startup_reported || counts.0 == 0 {
+            return None;
+        }
+        self.startup_reported = true;
+        self.startup_counts = counts;
+        Some(counts)
+    }
+
+    fn regular_report(&mut self, video: &mut VideoReassembler) -> ((u32, u32), (u32, u32)) {
+        let counts = video.take_link_stats();
+        // A regular report can win the select before the maintenance tick.
+        self.startup_reported |= counts.0 > 0;
+        let sent = std::mem::take(&mut self.startup_counts);
+        let report = (
+            counts.0.saturating_sub(sent.0),
+            counts.1.saturating_sub(sent.1),
+        );
+        (counts, report)
     }
 }
 
@@ -1688,6 +1729,10 @@ impl VideoReassembler {
                 req.retry_at = candidate;
             }
         }
+    }
+
+    pub fn peek_link_stats(&self) -> (u32, u32) {
+        (self.received, self.lost)
     }
 
     pub fn take_link_stats(&mut self) -> (u32, u32) {
@@ -3289,6 +3334,76 @@ mod tests {
             recovery.poll(t0 + Duration::from_secs(16)),
             RecoveryAction::Reconnect
         );
+    }
+
+    #[test]
+    fn link_stats_reports_once_at_startup_then_on_regular_ticks() {
+        let t0 = Instant::now();
+        let mut video = VideoReassembler::new(false);
+        let mut stats = SessionLinkStats::default();
+        assert_eq!(stats.startup_report(&video), None);
+        assert_eq!(stats.regular_report(&mut video), ((0, 0), (0, 0)));
+
+        // The first complete frame follows a lost frame. Its loss must survive
+        // all later clean frames and maintenance ticks until the regular tick.
+        video.receive(&video_packet(1, true, b"key"), t0);
+        video.receive(&video_packet(3, true, b"key"), t0);
+        assert_eq!(stats.startup_report(&video), Some((2, 1)));
+        let mut host_total = (2, 1);
+        let mut ui_total = (0, 0);
+        let mut next_seq = 4;
+        for second in 0..3 {
+            for tick in 1..=100 {
+                let now = t0 + Duration::from_millis(second * 1000 + tick * 10);
+                if tick % 2 == 0 {
+                    video.receive(&video_packet(next_seq, true, b"frame"), now);
+                    // A missing frame in each reporting period.
+                    next_seq += if tick == 50 { 2 } else { 1 };
+                }
+                video.poll(now);
+                assert_eq!(stats.startup_report(&video), None);
+            }
+            let (ui, host) = stats.regular_report(&mut video);
+            assert_eq!(
+                ui,
+                (
+                    if second == 0 { 52 } else { 50 },
+                    if second == 0 { 2 } else { 1 }
+                )
+            );
+            assert_eq!(host, (50, 1));
+            host_total.0 += host.0;
+            host_total.1 += host.1;
+            ui_total.0 += ui.0;
+            ui_total.1 += ui.1;
+            assert_eq!(video.peek_link_stats(), (0, 0));
+        }
+        assert_eq!(host_total, (152, 4));
+        assert_eq!(ui_total, host_total);
+    }
+
+    #[test]
+    fn regular_link_stats_with_media_satisfies_startup_report() {
+        let mut video = VideoReassembler::new(false);
+        let mut stats = SessionLinkStats::default();
+        video.receive(&video_packet(1, true, b"key"), Instant::now());
+        assert_eq!(stats.regular_report(&mut video), ((1, 0), (1, 0)));
+        video.receive(&video_packet(2, false, b"frame"), Instant::now());
+        assert_eq!(stats.startup_report(&video), None);
+        assert_eq!(stats.regular_report(&mut video), ((1, 0), (1, 0)));
+    }
+
+    #[test]
+    fn link_stats_peek_does_not_consume_and_take_reports_once() {
+        let mut video = VideoReassembler::new(false);
+        assert_eq!(video.peek_link_stats(), (0, 0));
+        video.received = 7;
+        video.lost = 2;
+        assert_eq!(video.peek_link_stats(), (7, 2));
+        assert_eq!(video.peek_link_stats(), (7, 2));
+        assert_eq!(video.take_link_stats(), (7, 2));
+        assert_eq!(video.peek_link_stats(), (0, 0));
+        assert_eq!(video.take_link_stats(), (0, 0));
     }
 
     #[test]
