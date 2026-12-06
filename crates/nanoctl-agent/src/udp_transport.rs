@@ -1204,6 +1204,7 @@ pub struct UdpVideoSink {
     fec_bytes: AtomicU64,
     packet_pool: Mutex<Vec<Vec<u8>>>,
     gamepad_feedback_sequences: Mutex<[u32; UDP_GAMEPAD_FEEDBACK_LANES]>,
+    video_started: watch::Sender<bool>,
 }
 
 impl UdpVideoSink {
@@ -1227,6 +1228,22 @@ impl UdpVideoSink {
             fec_bytes: AtomicU64::new(0),
             packet_pool: Mutex::new(Vec::new()),
             gamepad_feedback_sequences: Mutex::new([0; UDP_GAMEPAD_FEEDBACK_LANES]),
+            video_started: watch::channel(false).0,
+        }
+    }
+
+    /// First encoded video frame reached the writer: capture and encoder
+    /// startup are complete, so other capture subsystems may start now.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn video_started(&self) -> watch::Receiver<bool> {
+        self.video_started.subscribe()
+    }
+
+    /// Called only for a real encoded frame, before the writer can drop it
+    /// while the UDP handshake is pending. Heartbeats never pass this point.
+    pub fn note_encoded_video_frame(&self) {
+        if !*self.video_started.borrow() {
+            self.video_started.send_replace(true);
         }
     }
 
@@ -2885,6 +2902,29 @@ mod tests {
                 "queued requests must expire at the original deadline"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn heartbeats_do_not_mark_video_startup() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sink = UdpVideoSink::new(socket, Arc::new(RwLock::new(None)), 42);
+        let started = sink.video_started();
+        for seq in 0_u32..3 {
+            let mut heartbeat = seq.to_le_bytes().to_vec();
+            heartbeat.push(8);
+            assert!(
+                !sink
+                    .send_video(&Bytes::from(heartbeat), false)
+                    .await
+                    .unwrap()
+            );
+            assert!(!*started.borrow());
+        }
+        // This is the writer's encoded-frame notification. It must not depend
+        // on a connected peer, because the handshake can still be pending.
+        sink.note_encoded_video_frame();
+        assert!(*started.borrow());
+        assert!(!sink.is_connected());
     }
 
     #[tokio::test]

@@ -253,6 +253,14 @@ fn video_data_messages_with_chunk(
     messages
 }
 
+fn encoded_frame_can_send(
+    sink: &crate::udp_transport::UdpVideoSink,
+    connection: crate::udp_transport::ConnectionState,
+) -> bool {
+    sink.note_encoded_video_frame();
+    connection == crate::udp_transport::ConnectionState::Connected
+}
+
 fn video_heartbeat_message(next_seq: u32) -> Bytes {
     let mut msg = Vec::with_capacity(5);
     msg.extend_from_slice(&next_seq.to_le_bytes());
@@ -5551,7 +5559,7 @@ fn spawn_video_inner(
                 frame = encoded_slot.take_with_id() => {
                     let Some((queued, dropped)) = frame else { break; };
                     let QueuedEncodedFrame { frame, frame_id } = queued;
-                    if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
+                    if !encoded_frame_can_send(&video_stream.udp_sink, *connection_state.borrow_and_update()) {
                         record_handoff_drop(&frame, frame_id, "disconnected");
                         delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
                         continue;
@@ -5765,6 +5773,31 @@ mod tests {
     use crate::config::{EncoderPreference, LatencyMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer, YUVSource};
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn encoded_frame_startup_is_recorded_before_the_handshake_drop() {
+        use crate::udp_transport::{ConnectionState, UdpVideoSink};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sink = UdpVideoSink::new(socket, Arc::new(RwLock::new(None)), 42);
+        let started = sink.video_started();
+        assert!(!*started.borrow());
+        assert!(!super::encoded_frame_can_send(
+            &sink,
+            ConnectionState::Connecting
+        ));
+        assert!(*started.borrow());
+        assert!(!sink.is_connected());
+        assert!(super::encoded_frame_can_send(
+            &sink,
+            ConnectionState::Connected
+        ));
+        assert!(!super::encoded_frame_can_send(
+            &sink,
+            ConnectionState::Closed
+        ));
+    }
 
     #[test]
     fn encoder_probe_cache_reuses_success_and_explicit_invalidation_reprobes() {
