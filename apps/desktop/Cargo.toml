@@ -29,6 +29,8 @@ tokio = { version = "1.49", features = [
   "sync",
 ] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false }
+rustls-native-certs = "0.8"
 url = "2.5"
 gilrs = "0.11"
 hidapi = { version = "2.6", default-features = false, features = ["macos-shared-device"] }

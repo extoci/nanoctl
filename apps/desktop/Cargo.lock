@@ -3661,6 +3661,8 @@ dependencies = [
  "opus",
  "pollster 0.4.0",
  "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "semver",
  "serde",
  "serde_json",
