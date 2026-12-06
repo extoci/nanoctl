@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const BINARY_SEQUENCED_INPUT: u8 = 20;
+#[cfg(feature = "media")]
+pub(crate) const BINARY_INPUT_RECOVERY: u8 = 21;
 pub(crate) const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 const RELIABLE_CONTROL_QUEUE_CAPACITY: usize = 1024;
 
