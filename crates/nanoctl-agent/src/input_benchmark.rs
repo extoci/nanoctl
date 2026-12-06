@@ -308,7 +308,7 @@ mod workload {
             // Skip/deadline counts remain in the report for cross-run comparison.
             phase.complete = phase.seconds > 0.0
                 && phase.nonempty_frames > 0
-                && phase.nonempty_frames * 4 >= phase.expected_frames * 3
+                && phase.nonempty_fps >= phase.configured_fps as f64 * 0.75
                 && phase.failed == 0
                 && phase.max_progress_gap_ms <= 100.0;
             phase
@@ -399,6 +399,17 @@ mod workload {
                 assert_eq!(phase.nonempty_frames, frames);
                 assert_eq!(phase.missed_deadlines, frames);
             }
+
+            // Rounding expected_frames down must not certify less than 45 fps.
+            progress.begin_phase(start);
+            for index in 0..45 {
+                let frame = start + Duration::from_nanos(index * 1_000_000_000 / 45);
+                progress.attempt(frame);
+                progress.record(frame, frame + Duration::from_millis(1), Ok(1024));
+            }
+            let phase = progress.end_phase(start + Duration::from_millis(1010));
+            assert!(phase.nonempty_fps < 45.0);
+            assert!(!phase.complete);
 
             // Warmup completions cannot validate a new phase, nor can a loaded
             // phase borrow progress from the preceding key phase.

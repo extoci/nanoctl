@@ -281,6 +281,7 @@ def encoder_workloads_match(rows, tolerance=0.05):
             completed = sum(counters[key] for key in ("nonempty_frames", "empty_outputs", "failed"))
             # One encode can be in flight when the measured phase ends.
             if (attempts <= 0 or not 0 <= attempts - completed <= 1
+                    or counters["bytes"] < counters["nonempty_frames"]
                     or counters["failed"] != 0 or counters["missed_deadlines"] > completed):
                 return False
             output_fps = counters["nonempty_frames"] / seconds
@@ -302,7 +303,7 @@ def encoder_workloads_match(rows, tolerance=0.05):
         baseline, candidate = [sum(side) / len(side) for side in sides]
         # Skip/deadline fractions use percentage points so one boundary frame
         # does not make a zero-versus-one comparison automatically incompatible.
-        scale = 1.0 if key[1] in ("empty_outputs", "missed_deadlines") else max(baseline, candidate)
+        scale = 1.0 if key[1] in ("empty_outputs", "missed_deadlines") else baseline
         if abs(candidate - baseline) > tolerance * scale:
             return False
     return True
