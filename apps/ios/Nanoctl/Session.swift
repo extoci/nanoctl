@@ -1007,10 +1007,9 @@ final class Session {
         return false
     }
 
-    /// Retries speculative critical input once after a short burst-decorrelation
-    /// window. Events share one delayed task and a bounded queue, so key repeat
-    /// bursts cannot create unbounded timers or memory. Immediate copies cover
-    /// isolated loss; this copy covers short correlated loss bursts.
+    /// Sends one delayed copy of pending sequenced input.
+    /// At most 16 packets share one task. Retry admission does not change
+    /// the immediate UDP or reliable copies.
     private func scheduleCriticalInputRetry(_ packet: Data, current: Connection) {
         if criticalInputRetries.count < 16 {
             criticalInputRetries.append(packet)
