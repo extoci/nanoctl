@@ -18,7 +18,7 @@ use openh264_sys2::{
     SBitrateInfo, SEncoderStatistics, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{
@@ -208,57 +208,75 @@ impl NativeVideoFrame {
     }
 }
 
+#[derive(Default)]
+struct VideoFragmenter {
+    slab: BytesMut,
+    messages: Vec<Bytes>,
+}
+
+impl VideoFragmenter {
+    fn fragment(
+        &mut self,
+        seq: u32,
+        is_keyframe: bool,
+        data: &[u8],
+        chunk: usize,
+    ) -> &[Bytes] {
+        // Release all previous Bytes handles first so BytesMut can reclaim its backing
+        // buffer in O(1) without calling the OS heap allocator.
+        self.messages.clear();
+        self.slab.clear();
+
+        let parts = data.len().div_ceil(chunk).max(1) as u16;
+        let timestamped = is_keyframe || seq.is_multiple_of(16);
+        let sent_ms = if timestamped {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+        if parts > 1 {
+            flags |= VIDEO_FLAG_FRAGMENTED;
+        }
+        if timestamped {
+            flags |= VIDEO_FLAG_TIMESTAMP;
+        }
+        let header_len = 5 + usize::from(timestamped) * 8 + usize::from(parts > 1) * 4;
+        let total_bytes = data.len() + parts as usize * header_len;
+        self.slab.reserve(total_bytes);
+        self.messages.reserve(parts as usize);
+
+        let seq_bytes = seq.to_le_bytes();
+        let parts_bytes = parts.to_le_bytes();
+        let sent_ms_bytes = sent_ms.to_le_bytes();
+        for part in 0..parts {
+            let start = part as usize * chunk;
+            let end = (start + chunk).min(data.len());
+            let frag_len = header_len + (end - start);
+            self.slab.extend_from_slice(&seq_bytes);
+            self.slab.extend_from_slice(&[flags]);
+            if parts > 1 {
+                self.slab.extend_from_slice(&part.to_le_bytes());
+                self.slab.extend_from_slice(&parts_bytes);
+            }
+            if timestamped {
+                self.slab.extend_from_slice(&sent_ms_bytes);
+            }
+            self.slab.extend_from_slice(&data[start..end]);
+            self.messages.push(self.slab.split_to(frag_len).freeze());
+        }
+        &self.messages
+    }
+}
+
 #[cfg(test)]
 fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     let chunk = crate::udp_transport::UDP_VIDEO_CHUNK;
-    video_data_messages_with_chunk(seq, is_keyframe, data, chunk)
-}
-
-fn video_data_messages_with_chunk(
-    seq: u32,
-    is_keyframe: bool,
-    data: &[u8],
-    chunk: usize,
-) -> Vec<Bytes> {
-    let parts = data.len().div_ceil(chunk).max(1) as u16;
-    let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let sent_ms = if timestamped {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default()
-    } else {
-        0
-    };
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
-    if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
-    }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
-    }
-    let mut messages = Vec::with_capacity(parts as usize);
-    for part in 0..parts {
-        let start = part as usize * chunk;
-        let end = (start + chunk).min(data.len());
-        let mut header = 5 + usize::from(timestamped) * 8;
-        if parts > 1 {
-            header += 4;
-        }
-        let mut msg = Vec::with_capacity(end - start + header);
-        msg.extend_from_slice(&seq.to_le_bytes());
-        msg.push(flags);
-        if parts > 1 {
-            msg.extend_from_slice(&part.to_le_bytes());
-            msg.extend_from_slice(&parts.to_le_bytes());
-        }
-        if timestamped {
-            msg.extend_from_slice(&sent_ms.to_le_bytes());
-        }
-        msg.extend_from_slice(&data[start..end]);
-        messages.push(Bytes::from(msg));
-    }
-    messages
+    let mut fragmenter = VideoFragmenter::default();
+    fragmenter.fragment(seq, is_keyframe, data, chunk).to_vec()
 }
 
 fn video_heartbeat_message(next_seq: u32) -> Bytes {
@@ -5685,6 +5703,7 @@ fn spawn_video_inner(
         let mut last_activity = Instant::now();
         let mut failed_since = None;
         let mut write_result = Ok(());
+        let mut fragmenter = VideoFragmenter::default();
         'writer: loop {
             tokio::select! {
                 _ = stats_tick.tick() => writer_stats.log(),
@@ -5741,7 +5760,12 @@ fn spawn_video_inner(
                     }
                     let sink = &video_stream.udp_sink;
                     let udp_seq = seq;
-                    let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
+                    let messages = fragmenter.fragment(
+                        seq,
+                        is_idr,
+                        &frame.bytes,
+                        crate::udp_transport::UDP_VIDEO_CHUNK,
+                    );
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
                     let mut sent = 0_u64;
@@ -5751,7 +5775,7 @@ fn spawn_video_inner(
                         .sum();
                     sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
-                        for message in &messages {
+                        for message in messages {
                             let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
                             if !sink.send_video(message, is_idr).await? {
                                 bail!("UDP peer is unavailable");
@@ -6152,6 +6176,100 @@ mod tests {
 
         let heartbeat = video_heartbeat_message(0x0102_0304);
         assert_eq!(&heartbeat[..], &[4, 3, 2, 1, 8]);
+
+        let mut fragmenter = super::VideoFragmenter::default();
+        let big = vec![0xA5u8; 450 * 1024];
+        let small = vec![0x3Cu8; 36 * 1024];
+        let f1 = fragmenter.fragment(10, true, &big, VIDEO_CHUNK).to_vec();
+        let f2 = fragmenter.fragment(11, false, &small, VIDEO_CHUNK).to_vec();
+        let f3 = fragmenter.fragment(12, true, &big, VIDEO_CHUNK).to_vec();
+        assert_eq!(f1.len(), big.len().div_ceil(VIDEO_CHUNK));
+        assert_eq!(f2.len(), small.len().div_ceil(VIDEO_CHUNK));
+        assert_eq!(f3.len(), f1.len());
+        assert_eq!(&f1[0][17..], &big[..VIDEO_CHUNK]);
+        assert_eq!(&f2[0][9..], &small[..VIDEO_CHUNK]);
+        assert_eq!(&f3[0][17..], &big[..VIDEO_CHUNK]);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_video_fragmentation -- --ignored --nocapture"]
+    fn benchmark_video_fragmentation() {
+        let chunk = VIDEO_CHUNK;
+        let workloads = [
+            ("1080p60 delta    ( 36 KB,  30 frags)", 36 * 1024usize, false),
+            ("1080p60 keyframe (180 KB, 150 frags)", 180 * 1024, true),
+            ("4K60    delta    ( 96 KB,  80 frags)", 96 * 1024, false),
+            ("4K60    keyframe (450 KB, 375 frags)", 450 * 1024, true),
+        ];
+
+        for (label, frame_len, is_keyframe) in workloads {
+            let data: Vec<u8> = (0..frame_len)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+                .collect();
+            let iters = 500usize;
+
+            // Old path: per-fragment Vec::with_capacity + Bytes::from(msg)
+            let mut old_us = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let seq = i as u32 + 1;
+                let start_t = Instant::now();
+                let parts = data.len().div_ceil(chunk).max(1) as u16;
+                let timestamped = is_keyframe || seq.is_multiple_of(16);
+                let sent_ms = if timestamped { 1_700_000_000_000u64 } else { 0 };
+                let mut flags = if is_keyframe { 1u8 } else { 0 };
+                if parts > 1 {
+                    flags |= 2;
+                }
+                if timestamped {
+                    flags |= 4;
+                }
+                let mut msgs = Vec::with_capacity(parts as usize);
+                for part in 0..parts {
+                    let s = part as usize * chunk;
+                    let e = (s + chunk).min(data.len());
+                    let header = 5 + usize::from(timestamped) * 8 + usize::from(parts > 1) * 4;
+                    let mut msg = Vec::with_capacity(e - s + header);
+                    msg.extend_from_slice(&seq.to_le_bytes());
+                    msg.push(flags);
+                    if parts > 1 {
+                        msg.extend_from_slice(&part.to_le_bytes());
+                        msg.extend_from_slice(&parts.to_le_bytes());
+                    }
+                    if timestamped {
+                        msg.extend_from_slice(&sent_ms.to_le_bytes());
+                    }
+                    msg.extend_from_slice(&data[s..e]);
+                    msgs.push(bytes::Bytes::from(msg));
+                }
+                std::hint::black_box(&msgs);
+                drop(msgs);
+                old_us.push(start_t.elapsed().as_nanos() as f64 / 1000.0);
+            }
+            old_us.sort_by(|a, b| a.total_cmp(b));
+
+            // New path: reusable VideoFragmenter slab (zero heap allocs in steady state)
+            let mut fragmenter = super::VideoFragmenter::default();
+            // Warm up 1 frame
+            let _ = fragmenter.fragment(0, is_keyframe, &data, chunk);
+            let mut new_us = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let seq = i as u32 + 1;
+                let start_t = Instant::now();
+                let msgs = fragmenter.fragment(seq, is_keyframe, &data, chunk);
+                std::hint::black_box(msgs);
+                new_us.push(start_t.elapsed().as_nanos() as f64 / 1000.0);
+            }
+            new_us.sort_by(|a, b| a.total_cmp(b));
+
+            let old_p50 = old_us[iters / 2];
+            let old_p95 = old_us[(iters * 95) / 100];
+            let new_p50 = new_us[iters / 2];
+            let new_p95 = new_us[(iters * 95) / 100];
+            println!(
+                "{label} | old P50={old_p50:.1}us P95={old_p95:.1}us | new P50={new_p50:.1}us P95={new_p95:.1}us ({:.2}x)",
+                old_p50 / new_p50.max(0.01)
+            );
+        }
     }
 
     #[test]
