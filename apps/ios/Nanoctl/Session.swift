@@ -986,6 +986,9 @@ final class Session {
                 critical: SequencedInputWire.isCritical(data)
             )
             if let sequenced = packet.speculative {
+                // Send a best-effort second copy of this same sequence.
+                // Host deduplication prevents repeat application.
+                udp.sendInput(sequenced)
                 udp.sendInput(sequenced)
             }
             // The reliable copy retains its sequence even when speculation is
