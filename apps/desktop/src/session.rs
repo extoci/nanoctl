@@ -1,4 +1,5 @@
 use crate::audio::AudioPlayer;
+use crate::audio_startup::AudioStartup;
 #[cfg(all(test, target_os = "macos"))]
 use crate::decoder::ParameterSets;
 use crate::decoder::{Codec, Decoder, SendFrame};
@@ -305,7 +306,7 @@ fn buffer_startup_audio_packet(
 }
 
 fn poll_audio_startup(
-    startup: &mut Option<std::sync::mpsc::Receiver<Option<AudioPlayer>>>,
+    startup: &mut Option<AudioStartup<AudioPlayer>>,
     player: &mut Option<AudioPlayer>,
     pending: &mut VecDeque<StartupAudioPacket>,
     enabled: bool,
@@ -313,27 +314,18 @@ fn poll_audio_startup(
     if player.is_some() {
         return;
     }
-    let Some(result) = startup.as_mut().map(|rx| rx.try_recv()) else {
+    let Some(started) = startup.as_mut().and_then(AudioStartup::poll) else {
         return;
     };
-    match result {
-        Ok(started) => {
-            *startup = None;
-            if let Some(mut started_player) = started {
-                started_player.set_enabled(enabled);
-                for (sequence, timestamp, opus, arrived) in pending.drain(..) {
-                    started_player.push_packet(sequence, timestamp, &opus, arrived);
-                }
-                *player = Some(started_player);
-            } else {
-                pending.clear();
-            }
+    *startup = None;
+    if let Some(mut started_player) = started {
+        started_player.set_enabled(enabled);
+        for (sequence, timestamp, opus, arrived) in pending.drain(..) {
+            started_player.push_packet(sequence, timestamp, &opus, arrived);
         }
-        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-            *startup = None;
-            pending.clear();
-        }
+        *player = Some(started_player);
+    } else {
+        pending.clear();
     }
 }
 
@@ -1304,18 +1296,14 @@ async fn connect_once(
 
     let mut audio_player: Option<AudioPlayer> = None;
     let mut audio_output_enabled = true;
-    let mut audio_startup: Option<std::sync::mpsc::Receiver<Option<AudioPlayer>>> = None;
+    let mut audio_startup = audio_enabled.then(|| AudioStartup::new(|| AudioPlayer::start().ok()));
     let mut pending_audio_startup = VecDeque::new();
-    if audio_enabled {
-        let (tx, rx) = std::sync::mpsc::channel();
-        audio_startup = std::thread::Builder::new()
-            .name("audio-output-start".to_owned())
-            .spawn(move || {
-                let _ = tx.send(AudioPlayer::start().ok());
-            })
-            .ok()
-            .map(|_| rx);
-    }
+    poll_audio_startup(
+        &mut audio_startup,
+        &mut audio_player,
+        &mut pending_audio_startup,
+        audio_output_enabled,
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (feedback_tx, feedback_rx) = async_channel::unbounded();
