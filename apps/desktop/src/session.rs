@@ -404,6 +404,21 @@ fn is_at_current_wheel(bytes: &[u8]) -> bool {
     bytes.len() == payload_len + 1 && bytes[payload_len] == 0x40
 }
 
+fn send_critical_input_retry_wave(
+    retries: &mut VecDeque<(Vec<u8>, u8)>,
+    mut send: impl FnMut(&[u8]),
+) {
+    for _ in 0..retries.len() {
+        let Some((pkt, remaining)) = retries.pop_front() else {
+            break;
+        };
+        send(&pkt);
+        if remaining > 1 {
+            retries.push_back((pkt, remaining - 1));
+        }
+    }
+}
+
 // Decoder submission can succeed without producing a frame. Only output callbacks
 // advance this clock. Packet activity, including Pong, cannot extend the deadline.
 #[derive(Default)]
@@ -1192,6 +1207,8 @@ async fn connect_once(
     let mut critical_input_retries = VecDeque::new();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
+    // Keep retry waves separate after a stalled media loop.
+    maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
     // Request an initial keyframe immediately after handshake.
@@ -1344,10 +1361,13 @@ async fn connect_once(
                                     // Host deduplication prevents repeat application.
                                     let _ = socket.send(&pkt).await;
                                     let _ = socket.try_send(&pkt);
-                                    // Queue one best-effort copy for a later maintenance tick.
-                                    // Keep at most 16 pending datagrams.
+                                    // Use one best-effort maintenance retry by default. When
+                                    // current video statistics contain loss, use up to four waves.
+                                    // Scheduling can delay the nominal 10 ms ticks.
+                                    // Keep at most 16 critical events pending.
                                     if critical_input_retries.len() < 16 {
-                                        critical_input_retries.push_back(pkt);
+                                        let waves = if video.lost > 0 { 4 } else { 1 };
+                                        critical_input_retries.push_back((pkt, waves));
                                     }
                                 }
                                 if let Err(error) = reliable {
@@ -1397,9 +1417,9 @@ async fn connect_once(
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
-                while let Some(pkt) = critical_input_retries.pop_front() {
-                    let _ = socket.try_send(&pkt);
-                }
+                send_critical_input_retry_wave(&mut critical_input_retries, |pkt| {
+                    let _ = socket.try_send(pkt);
+                });
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
                     record_decoder_fault(&decoder_output, events, format!("{error:#}"));
@@ -4222,6 +4242,19 @@ mod tests {
                 assert_eq!(intersected, requested_codecs(&host, preference, &failed));
             }
         }
+    }
+
+    #[test]
+    fn critical_input_retry_waves_are_spaced_and_bounded() {
+        let mut retries = VecDeque::from([(vec![1], 4), (vec![2], 2)]);
+        let mut waves = Vec::new();
+        for _ in 0..4 {
+            let mut wave = Vec::new();
+            send_critical_input_retry_wave(&mut retries, |pkt| wave.push(pkt[0]));
+            waves.push(wave);
+        }
+        assert_eq!(waves, vec![vec![1, 2], vec![1, 2], vec![1], vec![1]]);
+        assert!(retries.is_empty());
     }
 
     #[test]
