@@ -612,6 +612,13 @@ impl HelloRttSample {
     }
 }
 
+async fn send_udp_hello(socket: &UdpSocket, packet: &[u8], sample: &mut HelloRttSample) {
+    let sent_at = Instant::now();
+    if socket.send(packet).await.is_ok() {
+        sample.sent(sent_at);
+    }
+}
+
 struct RttTracker {
     origin: Instant,
     latest_sent_ms: Option<u64>,
@@ -1095,10 +1102,7 @@ async fn connect_once(
                 if handshake_start.elapsed() > Duration::from_secs(8) {
                     return Err(anyhow!("UDP handshake timed out"));
                 }
-                let sent_at = Instant::now();
-                if socket.send(&hello_pkt).await.is_ok() {
-                    hello_rtt.sent(sent_at);
-                }
+                send_udp_hello(&socket, &hello_pkt, &mut hello_rtt).await;
             }
             recv = socket.recv(&mut recv_buf) => {
                 if let Ok(len) = recv {
@@ -3079,6 +3083,10 @@ fn try_fec_recover_entry(entry: &mut FragmentedFrame, workspace: &mut FecWorkspa
 fn seq_distance(newer: u32, older: u32) -> i32 {
     newer.wrapping_sub(older) as i32
 }
+
+#[cfg(test)]
+#[path = "session_handshake_tests.rs"]
+mod handshake_wire_tests;
 
 #[cfg(test)]
 #[path = "session_recovery_tests.rs"]
