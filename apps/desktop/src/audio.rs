@@ -23,6 +23,11 @@ pub enum PlayoutFrame {
     Concealment,
 }
 
+enum PlayoutFrameRef<'a> {
+    Packet { timestamp: u32, opus: &'a [u8] },
+    Concealment,
+}
+
 /// Sequence and timing policy for 20 ms UDP Opus audio.
 /// Primes at least a 40 ms reserve before playback, bounds queued/pending audio
 /// to keep latency low, discards stale/duplicate packets, and conceals up to
@@ -35,6 +40,7 @@ pub struct OpusAudioPlayout {
     queued_until: Option<Instant>,
     callback_duration: Duration,
     pub pending: HashMap<u32, PendingAudioPacket>,
+    spare_packets: Vec<Vec<u8>>,
     priming_deadline: Option<Instant>,
     primed_duration: Duration,
     concealed_frames: usize,
@@ -63,10 +69,28 @@ impl OpusAudioPlayout {
             queued_until: None,
             callback_duration: Duration::ZERO,
             pending: HashMap::new(),
+            spare_packets: Vec::with_capacity(Self::MAX_PENDING_PACKETS + 1),
             priming_deadline: None,
             primed_duration: Duration::ZERO,
             concealed_frames: 0,
             last_arrival: None,
+        }
+    }
+
+    fn recycle_packet(&mut self, mut opus: Vec<u8>) {
+        opus.clear();
+        if self.spare_packets.len() < Self::MAX_PENDING_PACKETS + 1 {
+            self.spare_packets.push(opus);
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        let cap = Self::MAX_PENDING_PACKETS + 1;
+        for (_, mut pkt) in self.pending.drain() {
+            if self.spare_packets.len() < cap {
+                pkt.opus.clear();
+                self.spare_packets.push(pkt.opus);
+            }
         }
     }
 
@@ -76,51 +100,95 @@ impl OpusAudioPlayout {
         self.expected_sequence = None;
         self.queued_until = None;
         self.callback_duration = Duration::ZERO;
-        self.pending.clear();
+        self.clear_pending();
         self.priming_deadline = None;
         self.primed_duration = Duration::ZERO;
         self.concealed_frames = 0;
         self.last_arrival = None;
     }
 
-    pub fn receive(&mut self, sequence: u32, timestamp: u32, opus: Vec<u8>, now: Instant) {
+    fn prepare_receive(&mut self, sequence: u32, now: Instant) -> bool {
         if let Some(last) = self.last_arrival {
             if now.saturating_duration_since(last) > Self::DTX_RESET_GAP {
-                self.pending.clear();
+                self.clear_pending();
                 self.expected_sequence = None;
             }
         }
         if let Some(expected) = self.expected_sequence {
             let distance = sequence.wrapping_sub(expected) as i32;
             if distance < 0 || self.pending.contains_key(&sequence) {
-                return;
+                return false;
             }
         } else {
             self.expected_sequence = Some(sequence);
         }
         self.last_arrival = Some(now);
-        self.pending
-            .insert(sequence, PendingAudioPacket { timestamp, opus });
-        if self.pending.len() > Self::MAX_PENDING_PACKETS {
-            if let Some(expected) = self.expected_sequence {
-                let mut ordered: Vec<u32> = self.pending.keys().copied().collect();
-                ordered.sort_by_key(|seq| seq.wrapping_sub(expected));
-                let trim = ordered.len() - Self::MAX_PENDING_PACKETS;
-                for &old in &ordered[..trim] {
-                    self.pending.remove(&old);
-                }
-                self.expected_sequence = Some(ordered[trim]);
-            }
-        }
+        true
     }
 
-    pub fn next_frame(&mut self, now: Instant) -> Option<PlayoutFrame> {
+    fn trim_pending(&mut self) {
+        if self.pending.len() <= Self::MAX_PENDING_PACKETS {
+            return;
+        }
+        let Some(expected) = self.expected_sequence else {
+            return;
+        };
+        let mut ordered = [0u32; Self::MAX_PENDING_PACKETS + 4];
+        let count = self.pending.len().min(ordered.len());
+        for (slot, &seq) in ordered.iter_mut().zip(self.pending.keys()) {
+            *slot = seq;
+        }
+        let slice = &mut ordered[..count];
+        slice.sort_unstable_by_key(|seq| seq.wrapping_sub(expected));
+        let trim = count - Self::MAX_PENDING_PACKETS;
+        for &old in &slice[..trim] {
+            if let Some(removed) = self.pending.remove(&old) {
+                self.recycle_packet(removed.opus);
+            }
+        }
+        self.expected_sequence = Some(slice[trim]);
+    }
+
+    pub fn receive(&mut self, sequence: u32, timestamp: u32, opus: Vec<u8>, now: Instant) {
+        if !self.prepare_receive(sequence, now) {
+            return;
+        }
+        self.pending
+            .insert(sequence, PendingAudioPacket { timestamp, opus });
+        self.trim_pending();
+    }
+
+    pub fn receive_slice(&mut self, sequence: u32, timestamp: u32, opus: &[u8], now: Instant) {
+        if !self.prepare_receive(sequence, now) {
+            return;
+        }
+        let mut buf = self
+            .spare_packets
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(opus.len().max(256)));
+        buf.clear();
+        buf.extend_from_slice(opus);
+        self.pending.insert(
+            sequence,
+            PendingAudioPacket {
+                timestamp,
+                opus: buf,
+            },
+        );
+        self.trim_pending();
+    }
+
+    fn next_frame_ref(&mut self, now: Instant) -> Option<PlayoutFrameRef<'_>> {
         if self.queued_buffers >= self.max_queued_buffers() {
             return None;
         }
         let sequence = self.expected_sequence?;
-        if let Some(packet) = self.pending.get(&sequence) {
-            return Some(PlayoutFrame::Packet(packet.clone()));
+        if self.pending.contains_key(&sequence) {
+            let packet = &self.pending[&sequence];
+            return Some(PlayoutFrameRef::Packet {
+                timestamp: packet.timestamp,
+                opus: &packet.opus,
+            });
         }
         if self.queued_buffers == 0 || self.concealed_frames >= Self::MAX_CONCEALED_FRAMES {
             let next = self
@@ -128,15 +196,30 @@ impl OpusAudioPlayout {
                 .keys()
                 .copied()
                 .min_by_key(|seq| seq.wrapping_sub(sequence))?;
-            let packet = self.pending.get(&next)?.clone();
             self.expected_sequence = Some(next);
-            return Some(PlayoutFrame::Packet(packet));
+            let packet = &self.pending[&next];
+            return Some(PlayoutFrameRef::Packet {
+                timestamp: packet.timestamp,
+                opus: &packet.opus,
+            });
         }
         let deadline = self.next_wakeup()?;
         if now >= deadline {
-            return Some(PlayoutFrame::Concealment);
+            return Some(PlayoutFrameRef::Concealment);
         }
         None
+    }
+
+    pub fn next_frame(&mut self, now: Instant) -> Option<PlayoutFrame> {
+        match self.next_frame_ref(now)? {
+            PlayoutFrameRef::Packet { timestamp, opus } => {
+                Some(PlayoutFrame::Packet(PendingAudioPacket {
+                    timestamp,
+                    opus: opus.to_vec(),
+                }))
+            }
+            PlayoutFrameRef::Concealment => Some(PlayoutFrame::Concealment),
+        }
     }
 
     fn scheduling_lead(&self) -> Duration {
@@ -168,7 +251,9 @@ impl OpusAudioPlayout {
         let Some(sequence) = self.expected_sequence else {
             return false;
         };
-        self.pending.remove(&sequence);
+        if let Some(removed) = self.pending.remove(&sequence) {
+            self.recycle_packet(removed.opus);
+        }
         self.expected_sequence = Some(sequence.wrapping_add(1));
         self.concealed_frames = if concealed {
             self.concealed_frames + 1
@@ -253,6 +338,20 @@ impl OpusAudioConcealer {
         self.needs_fade_in = false;
     }
 
+    /// Records the trailing samples of a decoded or PLC-synthesized frame
+    /// without requesting a fade-in on the next frame.
+    pub fn record_tail(&mut self, pcm: &[f32]) {
+        let frames = pcm.len() / self.channels;
+        if frames == 0 {
+            return;
+        }
+        let tail_frames = Self::FADE_OUT_FRAMES.min(frames);
+        let start = (frames - tail_frames) * self.channels;
+        self.last_tail.clear();
+        self.last_tail
+            .extend_from_slice(&pcm[start..frames * self.channels]);
+    }
+
     /// Records the trailing samples of a valid decoded interleaved PCM frame
     /// and applies a short linear fade-in if the previous frame was concealed.
     pub fn process_decoded(&mut self, pcm: &mut [f32]) {
@@ -271,11 +370,7 @@ impl OpusAudioConcealer {
             }
             self.needs_fade_in = false;
         }
-        let tail_frames = Self::FADE_OUT_FRAMES.min(frames);
-        let start = (frames - tail_frames) * self.channels;
-        self.last_tail.clear();
-        self.last_tail
-            .extend_from_slice(&pcm[start..frames * self.channels]);
+        self.record_tail(pcm);
     }
 
     /// Writes a concealed interleaved PCM frame: mirrors and smoothly fades the
@@ -315,15 +410,23 @@ impl SharedAudioBuffer {
             data.fill(0.0);
             return;
         }
-        for sample in data {
-            if let Some(value) = self.samples.pop_front() {
-                *sample = value;
-            } else {
-                *sample = 0.0;
-                self.playing = false;
+        let needed = data.len();
+        let available = self.samples.len();
+        let to_copy = needed.min(available);
+        if to_copy > 0 {
+            let (first, second) = self.samples.as_slices();
+            let first_copy = to_copy.min(first.len());
+            data[..first_copy].copy_from_slice(&first[..first_copy]);
+            let remaining = to_copy - first_copy;
+            if remaining > 0 {
+                data[first_copy..to_copy].copy_from_slice(&second[..remaining]);
             }
+            self.samples.drain(..to_copy);
         }
-        if self.samples.is_empty() {
+        if to_copy < needed {
+            data[to_copy..].fill(0.0);
+            self.playing = false;
+        } else if self.samples.is_empty() {
             self.playing = false;
         }
     }
@@ -389,8 +492,9 @@ impl SharedAudioBuffer {
         let slot_samples =
             ((OPUS_FRAME_SAMPLES * rate as usize) / INPUT_RATE as usize).max(1) * channels;
         let cap_samples = slot_samples * playout.max_queued_buffers();
-        while self.samples.len() > cap_samples {
-            self.samples.pop_front();
+        if self.samples.len() > cap_samples {
+            let excess = self.samples.len() - cap_samples;
+            self.samples.drain(..excess);
         }
         if should_start {
             self.playing = true;
@@ -476,8 +580,7 @@ impl AudioPlayer {
         if !self.enabled || opus.is_empty() {
             return;
         }
-        self.playout
-            .receive(sequence, timestamp, opus.to_vec(), now);
+        self.playout.receive_slice(sequence, timestamp, opus, now);
         self.drain_ready(now);
     }
 
@@ -514,41 +617,14 @@ impl AudioPlayer {
 
     fn drain_ready(&mut self, now: Instant) {
         self.sync_completed_buffers(now);
-        while let Some(frame) = self.playout.next_frame(now) {
-            let (decoded_frames, concealed) = match frame {
-                PlayoutFrame::Packet(pkt) => {
-                    if let Some(last) = self.last_timestamp {
-                        if pkt.timestamp.wrapping_sub(last) > (OPUS_FRAME_SAMPLES as u32) * 4 {
-                            if let Ok(decoder) =
-                                opus::Decoder::new(INPUT_RATE, opus::Channels::Stereo)
-                            {
-                                self.decoder = decoder;
-                            }
-                        }
-                    }
-                    self.last_timestamp = Some(pkt.timestamp);
-                    match self
-                        .decoder
-                        .decode_float(&pkt.opus, &mut self.pcm_scratch, false)
-                    {
-                        Ok(frames) if frames > 0 => {
-                            let len = frames * INPUT_CHANNELS;
-                            self.concealer.process_decoded(&mut self.pcm_scratch[..len]);
-                            (frames, false)
-                        }
-                        _ => {
-                            let len = OPUS_FRAME_SAMPLES * INPUT_CHANNELS;
-                            self.concealer.write_concealed(&mut self.pcm_scratch[..len]);
-                            (OPUS_FRAME_SAMPLES, true)
-                        }
-                    }
-                }
-                PlayoutFrame::Concealment => {
-                    let len = OPUS_FRAME_SAMPLES * INPUT_CHANNELS;
-                    self.concealer.write_concealed(&mut self.pcm_scratch[..len]);
-                    (OPUS_FRAME_SAMPLES, true)
-                }
-            };
+        while let Some(frame) = self.playout.next_frame_ref(now) {
+            let (decoded_frames, concealed) = decode_playout_frame(
+                &mut self.decoder,
+                &mut self.concealer,
+                &mut self.last_timestamp,
+                &mut self.pcm_scratch,
+                frame,
+            );
 
             let pcm_len = decoded_frames * INPUT_CHANNELS;
             let samples =
@@ -579,6 +655,56 @@ impl AudioPlayer {
     }
 }
 
+fn decode_playout_frame(
+    decoder: &mut opus::Decoder,
+    concealer: &mut OpusAudioConcealer,
+    last_timestamp: &mut Option<u32>,
+    pcm_scratch: &mut [f32],
+    frame: PlayoutFrameRef<'_>,
+) -> (usize, bool) {
+    match frame {
+        PlayoutFrameRef::Packet { timestamp, opus } => {
+            if let Some(last) = *last_timestamp {
+                if timestamp.wrapping_sub(last) > (OPUS_FRAME_SAMPLES as u32) * 4 {
+                    if let Ok(fresh) = opus::Decoder::new(INPUT_RATE, opus::Channels::Stereo) {
+                        *decoder = fresh;
+                    }
+                }
+            }
+            *last_timestamp = Some(timestamp);
+            match decoder.decode_float(opus, pcm_scratch, false) {
+                Ok(frames) if frames > 0 => {
+                    let len = frames * INPUT_CHANNELS;
+                    concealer.process_decoded(&mut pcm_scratch[..len]);
+                    (frames, false)
+                }
+                _ => {
+                    let len = OPUS_FRAME_SAMPLES * INPUT_CHANNELS;
+                    concealer.write_concealed(&mut pcm_scratch[..len]);
+                    (OPUS_FRAME_SAMPLES, true)
+                }
+            }
+        }
+        PlayoutFrameRef::Concealment => {
+            // Prefer Opus's built-in packet loss concealment (LPC/MDCT pitch
+            // continuation) over fading to silence; fall back to the tail
+            // concealer only if native PLC fails.
+            let plc_len = OPUS_FRAME_SAMPLES * INPUT_CHANNELS;
+            match decoder.decode_float(&[], &mut pcm_scratch[..plc_len], false) {
+                Ok(frames) if frames > 0 => {
+                    let len = frames * INPUT_CHANNELS;
+                    concealer.record_tail(&pcm_scratch[..len]);
+                    (frames, true)
+                }
+                _ => {
+                    concealer.write_concealed(&mut pcm_scratch[..plc_len]);
+                    (OPUS_FRAME_SAMPLES, true)
+                }
+            }
+        }
+    }
+}
+
 fn resample_and_map(
     stereo_in: &[f32],
     input_rate: u32,
@@ -597,31 +723,38 @@ fn resample_and_map(
         mapped_scratch.clear();
         return;
     }
-    resample_scratch.clear();
-    if output_rate == input_rate {
-        resample_scratch.extend_from_slice(stereo_in);
+    let resampled: &[f32] = if output_rate == input_rate {
+        stereo_in
     } else {
+        resample_scratch.clear();
         resample_scratch.reserve(out_frames * INPUT_CHANNELS);
         let denom = out_frames.saturating_sub(1).max(1) as f32;
         let max_idx = in_frames.saturating_sub(1);
+        let step = max_idx as f32 / denom;
         for out in 0..out_frames {
-            let pos = out as f32 * max_idx as f32 / denom;
-            let idx = pos.floor() as usize;
+            let pos = out as f32 * step;
+            let idx = (pos as usize).min(max_idx);
             let frac = pos - idx as f32;
             let next = (idx + 1).min(max_idx);
-            for ch in 0..INPUT_CHANNELS {
-                let a = stereo_in[idx * INPUT_CHANNELS + ch];
-                let b = stereo_in[next * INPUT_CHANNELS + ch];
-                resample_scratch.push(a + (b - a) * frac);
-            }
+            let a_base = idx * INPUT_CHANNELS;
+            let b_base = next * INPUT_CHANNELS;
+            let a0 = stereo_in[a_base];
+            let a1 = stereo_in[a_base + 1];
+            resample_scratch.push(a0 + (stereo_in[b_base] - a0) * frac);
+            resample_scratch.push(a1 + (stereo_in[b_base + 1] - a1) * frac);
         }
-    }
+        resample_scratch.as_slice()
+    };
     mapped_scratch.clear();
     mapped_scratch.reserve(out_frames * output_channels);
-    for frame in resample_scratch.chunks_exact(INPUT_CHANNELS) {
-        if output_channels == 1 {
+    if output_channels == 1 {
+        for frame in resampled.chunks_exact(INPUT_CHANNELS) {
             mapped_scratch.push((frame[0] + frame[1]) * 0.5);
-        } else {
+        }
+    } else if output_channels == INPUT_CHANNELS {
+        mapped_scratch.extend_from_slice(resampled);
+    } else {
+        for frame in resampled.chunks_exact(INPUT_CHANNELS) {
             for ch in 0..output_channels {
                 mapped_scratch.push(frame[ch.min(1)]);
             }
@@ -1122,5 +1255,263 @@ mod tests {
 
         resample_and_map(&stereo, 48_000, 96_000, 2, &mut res, &mut mapped);
         assert_eq!(mapped.len(), 8 * 2);
+    }
+
+    #[test]
+    fn opus_native_plc_preserves_waveform_continuity_over_dropped_packet() {
+        let mut encoder = opus::Encoder::new(
+            INPUT_RATE,
+            opus::Channels::Stereo,
+            opus::Application::LowDelay,
+        )
+        .unwrap();
+        encoder.set_bitrate(opus::Bitrate::Bits(128_000)).unwrap();
+        let mut decoder = opus::Decoder::new(INPUT_RATE, opus::Channels::Stereo).unwrap();
+        let mut concealer = OpusAudioConcealer::new(INPUT_CHANNELS);
+        let mut last_ts = None;
+        let mut pcm_scratch = vec![0.0f32; MAX_OPUS_DECODE_FRAMES * INPUT_CHANNELS];
+
+        let mut encoded_packets = Vec::new();
+        let mut phase = 0.0f32;
+        for frame_idx in 0..12u32 {
+            let mut input = vec![0.0f32; OPUS_FRAME_SAMPLES * INPUT_CHANNELS];
+            for i in 0..OPUS_FRAME_SAMPLES {
+                let t = phase + i as f32 / INPUT_RATE as f32;
+                let left = 0.45 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                let right = 0.45 * (2.0 * std::f32::consts::PI * 330.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 660.0 * t).sin();
+                input[i * 2] = left;
+                input[i * 2 + 1] = right;
+            }
+            phase += OPUS_FRAME_SAMPLES as f32 / INPUT_RATE as f32;
+            let mut out = vec![0u8; 512];
+            let n = encoder.encode_float(&input, &mut out).unwrap();
+            out.truncate(n);
+            encoded_packets.push((frame_idx * OPUS_FRAME_SAMPLES as u32, out));
+        }
+
+        let mut normal_rms = 0.0f32;
+        for (ts, pkt) in &encoded_packets[..8] {
+            let (frames, concealed) = decode_playout_frame(
+                &mut decoder,
+                &mut concealer,
+                &mut last_ts,
+                &mut pcm_scratch,
+                PlayoutFrameRef::Packet {
+                    timestamp: *ts,
+                    opus: pkt,
+                },
+            );
+            assert_eq!(frames, OPUS_FRAME_SAMPLES);
+            assert!(!concealed);
+            let len = frames * INPUT_CHANNELS;
+            normal_rms =
+                (pcm_scratch[..len].iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
+        }
+
+        // Drop packet 8 and synthesize PLC via Opus native PLC.
+        let (plc_frames, concealed) = decode_playout_frame(
+            &mut decoder,
+            &mut concealer,
+            &mut last_ts,
+            &mut pcm_scratch,
+            PlayoutFrameRef::Concealment,
+        );
+        assert_eq!(plc_frames, OPUS_FRAME_SAMPLES);
+        assert!(concealed);
+        let plc_len = plc_frames * INPUT_CHANNELS;
+        let plc_rms =
+            (pcm_scratch[..plc_len].iter().map(|s| s * s).sum::<f32>() / plc_len as f32).sqrt();
+        // Native Opus PLC must keep real energy across the lost 20 ms frame
+        // instead of dropping to 15 ms of hard silence.
+        assert!(
+            plc_rms > normal_rms * 0.45,
+            "expected native Opus PLC to preserve continuity (plc_rms={plc_rms:.4}, normal_rms={normal_rms:.4})"
+        );
+        // The second half of the 20 ms frame must still carry synthesized signal.
+        let second_half_rms = (pcm_scratch[plc_len / 2..plc_len]
+            .iter()
+            .map(|s| s * s)
+            .sum::<f32>()
+            / (plc_len / 2) as f32)
+            .sqrt();
+        assert!(
+            second_half_rms > normal_rms * 0.25,
+            "second half of concealed frame went silent: {second_half_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn shared_audio_buffer_bulk_render_matches_wraparound_and_underrun() {
+        let mut buf = SharedAudioBuffer {
+            samples: VecDeque::with_capacity(64),
+            playing: true,
+            callback_samples: 0,
+        };
+        // Force a VecDeque wraparound by pushing, draining half, then pushing more.
+        buf.samples.extend((0..48).map(|i| i as f32));
+        buf.samples.drain(..32);
+        buf.samples.extend((48..80).map(|i| i as f32));
+        let (a, b) = buf.samples.as_slices();
+        assert!(
+            !a.is_empty() && !b.is_empty(),
+            "expected wrapped ringbuffer"
+        );
+
+        let mut out = vec![-1.0f32; 40];
+        buf.render(&mut out);
+        assert!(buf.playing);
+        assert_eq!(out, (32..72).map(|i| i as f32).collect::<Vec<_>>());
+
+        // Partial underrun fills remainder with silence and clears playing.
+        let mut tail = vec![-1.0f32; 16];
+        buf.render(&mut tail);
+        assert!(!buf.playing);
+        assert_eq!(
+            &tail[..8],
+            &(72..80).map(|i| i as f32).collect::<Vec<_>>()[..]
+        );
+        assert!(tail[8..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn playout_receive_slice_reuses_packet_buffers_in_steady_state() {
+        let mut playout = OpusAudioPlayout::new();
+        let t0 = Instant::now();
+        let payload = [0xAAu8; 160];
+        for seq in 0..32u32 {
+            let now = t0 + Duration::from_millis(20 * u64::from(seq));
+            playout.receive_slice(seq, seq * 960, &payload, now);
+            assert!(matches!(
+                playout.next_frame_ref(now),
+                Some(PlayoutFrameRef::Packet { opus, .. }) if opus == payload
+            ));
+            playout.did_schedule(OpusAudioPlayout::FRAME_DURATION, false, now);
+            playout.did_complete();
+        }
+        assert!(
+            !playout.spare_packets.is_empty(),
+            "recycled packet buffers should be retained for reuse"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml --bin nanoctl-desktop audio::tests::benchmark_audio_playout_hot_path -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_audio_playout_hot_path() {
+        // 1. Realtime callback render: 10,000 callbacks of 512 stereo frames (~106 s of audio).
+        let callbacks = 10_000usize;
+        let callback_samples = 512 * INPUT_CHANNELS;
+        let chunk: Vec<f32> = (0..OPUS_FRAME_SAMPLES * INPUT_CHANNELS)
+            .map(|i| (i as f32 * 0.01).sin())
+            .collect();
+
+        // Baseline scalar pop_front loop
+        let mut scalar_samples = VecDeque::with_capacity(OPUS_FRAME_SAMPLES * INPUT_CHANNELS * 4);
+        let mut out = vec![0.0f32; callback_samples];
+        let t_scalar = Instant::now();
+        for _ in 0..callbacks {
+            if scalar_samples.len() < callback_samples {
+                scalar_samples.extend(&chunk);
+            }
+            for s in &mut out {
+                *s = scalar_samples.pop_front().unwrap_or(0.0);
+            }
+        }
+        let scalar_ms = t_scalar.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(&out);
+
+        // New bulk as_slices + copy_from_slice + drain
+        let mut buf = SharedAudioBuffer {
+            samples: VecDeque::with_capacity(OPUS_FRAME_SAMPLES * INPUT_CHANNELS * 4),
+            playing: true,
+            callback_samples,
+        };
+        let t_bulk = Instant::now();
+        for _ in 0..callbacks {
+            if buf.samples.len() < callback_samples {
+                buf.samples.extend(&chunk);
+                buf.playing = true;
+            }
+            buf.render(&mut out);
+        }
+        let bulk_ms = t_bulk.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(&out);
+
+        // 2. Resample + channel map: 48 kHz stereo -> 48 kHz 7.1 surround (5,000 frames = 100 s)
+        let mut res = Vec::with_capacity(OPUS_FRAME_SAMPLES * INPUT_CHANNELS * 2);
+        let mut mapped = Vec::with_capacity(OPUS_FRAME_SAMPLES * 8 * 2);
+        let t_map = Instant::now();
+        for _ in 0..5_000 {
+            resample_and_map(&chunk, 48_000, 48_000, 8, &mut res, &mut mapped);
+        }
+        let map_ms = t_map.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(&mapped);
+
+        // 3. Opus native PLC vs legacy tail fade-to-silence RMS continuity
+        let mut encoder = opus::Encoder::new(
+            INPUT_RATE,
+            opus::Channels::Stereo,
+            opus::Application::LowDelay,
+        )
+        .unwrap();
+        encoder.set_bitrate(opus::Bitrate::Bits(128_000)).unwrap();
+        let mut decoder = opus::Decoder::new(INPUT_RATE, opus::Channels::Stereo).unwrap();
+        let mut concealer_new = OpusAudioConcealer::new(INPUT_CHANNELS);
+        let mut concealer_old = OpusAudioConcealer::new(INPUT_CHANNELS);
+        let mut pcm = vec![0.0f32; MAX_OPUS_DECODE_FRAMES * INPUT_CHANNELS];
+        let mut last_ts = None;
+        let mut phase = 0.0f32;
+        let mut normal_rms = 0.0f32;
+        for f in 0..10u32 {
+            let mut input = vec![0.0f32; OPUS_FRAME_SAMPLES * INPUT_CHANNELS];
+            for i in 0..OPUS_FRAME_SAMPLES {
+                let t = phase + i as f32 / INPUT_RATE as f32;
+                input[i * 2] = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                input[i * 2 + 1] = 0.5 * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+            }
+            phase += OPUS_FRAME_SAMPLES as f32 / INPUT_RATE as f32;
+            let mut pkt = vec![0u8; 512];
+            let n = encoder.encode_float(&input, &mut pkt).unwrap();
+            let (frames, _) = decode_playout_frame(
+                &mut decoder,
+                &mut concealer_new,
+                &mut last_ts,
+                &mut pcm,
+                PlayoutFrameRef::Packet {
+                    timestamp: f * 960,
+                    opus: &pkt[..n],
+                },
+            );
+            let len = frames * INPUT_CHANNELS;
+            concealer_old.process_decoded(&mut pcm[..len]);
+            normal_rms = (pcm[..len].iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
+        }
+        let mut old_plc = vec![0.0f32; OPUS_FRAME_SAMPLES * INPUT_CHANNELS];
+        concealer_old.write_concealed(&mut old_plc);
+        let old_rms = (old_plc.iter().map(|s| s * s).sum::<f32>() / old_plc.len() as f32).sqrt();
+        let (plc_frames, _) = decode_playout_frame(
+            &mut decoder,
+            &mut concealer_new,
+            &mut last_ts,
+            &mut pcm,
+            PlayoutFrameRef::Concealment,
+        );
+        let new_len = plc_frames * INPUT_CHANNELS;
+        let new_rms = (pcm[..new_len].iter().map(|s| s * s).sum::<f32>() / new_len as f32).sqrt();
+
+        eprintln!(
+            "[audio-perf] callback render (10k x 512 stereo): scalar={scalar_ms:.3}ms bulk={bulk_ms:.3}ms speedup={:.2}x",
+            scalar_ms / bulk_ms.max(1e-6)
+        );
+        eprintln!(
+            "[audio-perf] 48kHz stereo->7.1 map (5k frames): {map_ms:.3}ms ({:.3}us/frame)",
+            map_ms * 1000.0 / 5000.0
+        );
+        eprintln!(
+            "[audio-perf] 20ms packet drop RMS continuity: normal={normal_rms:.4} old_fade_silence={old_rms:.4} ({:.1}%) opus_native_plc={new_rms:.4} ({:.1}%)",
+            100.0 * old_rms / normal_rms,
+            100.0 * new_rms / normal_rms,
+        );
     }
 }
