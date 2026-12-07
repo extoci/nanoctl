@@ -166,6 +166,7 @@ async fn exercise_handshake_with_ack_delay(
             &mut FailedCodecs::default(),
             &mut resume,
             1,
+            SIGNALING_STAGE_TIMEOUT,
         ),
     )
     .await

@@ -169,6 +169,24 @@ struct ResumeState {
     critical_input_sequence: u32,
 }
 
+// Cold capability discovery can try AV1, HEVC, then H.264. Each codec can
+// enumerate several hardware MFTs with a two-second startup budget per candidate,
+// in addition to activation/destruction and waiting for the shared probe worker.
+// A five-second network-silence budget is therefore not a capability budget.
+// Native drivers have no total completion bound. One minute is an operational
+// failure deadline, not a guarantee that every valid driver finishes in time.
+const SIGNALING_STAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn signaling_stage<T>(
+    stage: &'static str,
+    timeout_duration: Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    tokio::time::timeout(timeout_duration, future)
+        .await
+        .map_err(|_| anyhow!("Timed out waiting for {stage}"))
+}
+
 async fn connect_loop(
     endpoint: Endpoint,
     events: SessionEvents,
@@ -195,6 +213,7 @@ async fn connect_loop(
                 &mut failed_codecs,
                 &mut resume,
                 generation,
+                SIGNALING_STAGE_TIMEOUT,
             );
             tokio::pin!(connection);
             loop {
@@ -823,6 +842,7 @@ async fn connect_once(
     failed_codecs: &mut FailedCodecs,
     resume: &mut ResumeState,
     generation: u64,
+    signaling_timeout: Duration,
 ) -> Result<String> {
     let trace = Arc::new(ConnectTrace::new(events.session_id));
     trace.mark("connect_start");
@@ -907,7 +927,8 @@ async fn connect_once(
         trace.mark("udp_start_sent");
     }
 
-    let first = match read.next().await {
+    let first = signaling_stage("the host hello", signaling_timeout, read.next()).await?;
+    let first = match first {
         Some(Ok(Message::Text(t))) => t.to_string(),
         Some(Ok(_)) => return Err(anyhow!("Unexpected host response")),
         Some(Err(e)) => return Err(e.into()),
@@ -1011,7 +1032,9 @@ async fn connect_once(
     {
         Some(ready) => ready,
         None => loop {
-            match read.next().await {
+            let message =
+                signaling_stage("UDP session readiness", signaling_timeout, read.next()).await?;
+            match message {
                 Some(Ok(Message::Text(t))) => {
                     let server: ServerMessage =
                         serde_json::from_str(&t).context("Invalid signaling message")?;
@@ -3329,6 +3352,7 @@ mod tests {
                 &mut failed,
                 &mut ResumeState::default(),
                 1,
+                SIGNALING_STAGE_TIMEOUT,
             ),
         )
         .await
@@ -3480,6 +3504,7 @@ mod tests {
                 &mut failed,
                 &mut resume,
                 1,
+                SIGNALING_STAGE_TIMEOUT,
             ),
         )
         .await
@@ -3853,6 +3878,7 @@ mod tests {
                     &mut failed,
                     &mut resume,
                     attempt + 1,
+                    SIGNALING_STAGE_TIMEOUT,
                 ),
             )
             .await;
@@ -3967,6 +3993,7 @@ mod tests {
                 &mut failed,
                 &mut resume,
                 2,
+                SIGNALING_STAGE_TIMEOUT,
             );
             tokio::pin!(connection);
             tokio::select! {
@@ -4036,6 +4063,7 @@ mod tests {
             &mut failed,
             &mut ResumeState::default(),
             1,
+            SIGNALING_STAGE_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -4595,6 +4623,217 @@ mod tests {
         assert!(!recovery.fault);
         recovery.reconnect_error(Codec::Hevc, &mut failed, None);
         assert!(failed.codecs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_when_host_never_sends_hello() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(ws);
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let mut gamepad_task = SessionTask(None);
+        let mut failed_codecs = FailedCodecs::default();
+        let started = Instant::now();
+        let error = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands_rx,
+            &mut gamepad_task,
+            &mut failed_codecs,
+            &mut ResumeState::default(),
+            1,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for the host hello")
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_codec_fallback_can_finish_before_the_signaling_deadline() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Model the serial AV1, HEVC, H.264 fallback sequence, including
+            // small activation/drop overhead. This checks client tolerance;
+            // it does not claim an upper bound on native driver execution.
+            for _ in ["av1", "hevc", "h264"] {
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+            }
+            let hello = serde_json::json!({
+                "type":"hello", "sessionId":"cold-fallback",
+                "host": { "hostName":"test", "remoteInput":true, "udpTransport":true,
+                    "viewer":{"mayControl":true},
+                    "capabilities":{"protocolVersion":2,"codecs":["h264"]} }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            assert!(request.to_text().unwrap().contains("udp-start"));
+            ws.send(Message::Text(
+                r#"{"type":"end","reason":"cold-fallback-complete"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (sender, _events) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands, commands) = async_channel::bounded(1);
+        let mut gamepad = SessionTask(None);
+        let result = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands,
+            &mut gamepad,
+            &mut FailedCodecs::default(),
+            &mut ResumeState::default(),
+            1,
+            SIGNALING_STAGE_TIMEOUT,
+        )
+        .await;
+        if result.is_err() {
+            server.abort();
+        }
+        let server_result = server.await;
+        assert_eq!(result.unwrap(), "cold-fallback-complete");
+        server_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signaling_timeout_drops_work_and_cancellation_does_not_detach_it() {
+        struct Work(std::sync::Arc<AtomicBool>);
+        impl Drop for Work {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        for cancel in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let work = Work(dropped.clone());
+            let future = signaling_stage("probe", Duration::from_millis(10), async move {
+                let _work = work;
+                std::future::pending::<()>().await;
+            });
+            if cancel {
+                let task = tokio::spawn(future);
+                tokio::task::yield_now().await;
+                task.abort();
+                let _ = task.await;
+            } else {
+                assert!(future.await.is_err());
+            }
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_when_udp_ready_never_arrives() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = serde_json::json!({
+                "type":"hello",
+                "sessionId":"test",
+                "host":{
+                    "hostName":"test",
+                    "remoteInput":true,
+                    "udpTransport":true,
+                    "viewer":{"mayControl":true},
+                    "capabilities":{
+                        "protocolVersion":2,
+                        "codecs":["h264"]
+                    }
+                }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let _udp_start = ws.next().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(ws);
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let mut gamepad_task = SessionTask(None);
+        let mut failed_codecs = FailedCodecs::default();
+        let started = Instant::now();
+        let error = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands_rx,
+            &mut gamepad_task,
+            &mut failed_codecs,
+            &mut ResumeState::default(),
+            1,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for UDP session readiness")
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.abort();
     }
 
     #[test]
