@@ -17,7 +17,8 @@ use crate::codec::VideoCodec;
 #[cfg(any(feature = "media", test))]
 use crate::gamepad_wire::encode_feedback;
 use crate::gamepad_wire::{
-    FeedbackMessage, GAMEPAD_FEEDBACK_MAX_PAYLOAD, encode_feedback_into, transient_feedback_lane,
+    FeedbackMessage, GAMEPAD_FEEDBACK_MAX_PAYLOAD, GAMEPAD_HAPTICS_HEADER_LEN, GamepadHapticsFrame,
+    encode_feedback_into, encode_haptics_frame_into, transient_feedback_lane,
 };
 
 /// Wire protocol version encoded in the top 2 bits of byte 0.
@@ -2064,6 +2065,37 @@ impl UdpVideoSink {
         Ok(true)
     }
 
+    pub async fn send_gamepad_haptics(&self, frame: &GamepadHapticsFrame) -> std::io::Result<bool> {
+        if !self.is_connected() {
+            return Ok(false);
+        }
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(false);
+        };
+        let mut packet = checkout_pooled_packet(&self.packet_pool);
+        let bytes = packet.bytes.as_mut().unwrap();
+        begin_packet(
+            PacketKind::GamepadHaptics,
+            0,
+            self.token,
+            GAMEPAD_HAPTICS_HEADER_LEN + frame.samples.len(),
+            bytes,
+        );
+        encode_haptics_frame_into(frame, bytes).map_err(std::io::Error::other)?;
+        if let Err(error) = self.socket.send_to(packet.as_slice(), peer).await {
+            crate::flight_recorder::record_udp_socket_error(
+                crate::flight_recorder::UdpSocketErrorMeta {
+                    op: "send_gamepad_haptics",
+                    kind: io_error_kind_label(error.kind()),
+                    raw_os_error: error.raw_os_error(),
+                    bytes: packet.len() as u32,
+                },
+            );
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     pub async fn send_gamepad_feedback(&self, feedback: &FeedbackMessage) -> std::io::Result<bool> {
         let Some(lane) = transient_feedback_lane(feedback) else {
             return Ok(false);
@@ -2476,7 +2508,7 @@ impl UdpHostSession {
                     tokio::select! {
                         _ = stop.changed() => break,
                         _ = tick.tick() => {
-                            let feedbacks = {
+                            let (feedbacks, haptics) = {
                                 let mut guard = match input_ctrl.try_lock() {
                                     Ok(guard) => guard,
                                     Err(std::sync::TryLockError::WouldBlock) => {
@@ -2491,8 +2523,11 @@ impl UdpHostSession {
                                 if revoked.load(Ordering::Acquire) { break; }
                                 guard.pump_key_repeats(Instant::now());
                                 guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
-                                guard.take_gamepad_feedback()
+                                (guard.take_gamepad_feedback(), guard.take_gamepad_haptics())
                             };
+                            for frame in haptics {
+                                let _ = feedback_sink.send_gamepad_haptics(&frame).await;
+                            }
                             for feedback in feedbacks {
                                 if transient_feedback_lane(&feedback).is_some() {
                                     let _ = feedback_sink.send_gamepad_feedback(&feedback).await;

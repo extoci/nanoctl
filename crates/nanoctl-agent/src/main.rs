@@ -221,6 +221,9 @@ mod terminal;
 mod tls;
 mod udp_transport;
 mod update;
+#[cfg(feature = "media")]
+#[allow(dead_code)]
+mod usbip_dualsense;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod vigem_ds4;
 #[cfg(any(all(feature = "media", target_os = "windows"), test))]

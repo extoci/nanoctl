@@ -1309,6 +1309,13 @@ impl InputController {
         self.gamepads.take_feedback()
     }
 
+    pub fn take_gamepad_haptics(&mut self) -> Vec<crate::gamepad_wire::GamepadHapticsFrame> {
+        if self.gamepads_revoked {
+            return Vec::new();
+        }
+        self.gamepads.take_haptics()
+    }
+
     pub fn revoke_gamepads(&mut self) {
         self.gamepads_revoked = true;
         self.gamepads = Default::default();

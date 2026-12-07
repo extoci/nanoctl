@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::gamepad_wire::{
     BatteryState, CAPABILITY_ACCEL, CAPABILITY_BATTERY, CAPABILITY_GYRO, CAPABILITY_TOUCHPAD,
-    ControllerKind, EmulationMode, FeedbackMessage, InputMessage,
+    ControllerKind, EmulationMode, FeedbackMessage, GamepadHapticsFrame, InputMessage,
 };
 
 const MAX_PADS: usize = 4;
@@ -15,27 +15,35 @@ const MOTION_RATE_HZ: u16 = 100;
 const FEEDBACK_RENEWAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Report(u16, u8, u8, i16, i16, i16, i16);
+pub(crate) struct Report(
+    pub(crate) u16,
+    pub(crate) u8,
+    pub(crate) u8,
+    pub(crate) i16,
+    pub(crate) i16,
+    pub(crate) i16,
+    pub(crate) i16,
+);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct Ds4Buttons {
-    left_trigger_pressed: bool,
-    right_trigger_pressed: bool,
-    touchpad_pressed: bool,
+pub(crate) struct Ds4Buttons {
+    pub(crate) left_trigger_pressed: bool,
+    pub(crate) right_trigger_pressed: bool,
+    pub(crate) touchpad_pressed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PadKind {
+pub(crate) enum PadKind {
     Xbox360,
     DualShock4,
     DualSense,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PadReport {
-    state: Report,
-    ds4: Option<Ds4Buttons>,
+pub(crate) struct PadReport {
+    pub(crate) state: Report,
+    pub(crate) ds4: Option<Ds4Buttons>,
 }
 
 impl PadReport {
@@ -47,7 +55,7 @@ impl PadReport {
         }
     }
 
-    fn neutral(kind: PadKind) -> Self {
+    pub(crate) fn neutral(kind: PadKind) -> Self {
         Self {
             state: Report::default(),
             ds4: matches!(kind, PadKind::DualShock4 | PadKind::DualSense).then(Ds4Buttons::default),
@@ -257,6 +265,9 @@ trait GamepadBackend: Send {
         Ok(())
     }
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        Vec::new()
+    }
+    fn poll_haptics(&mut self) -> Vec<GamepadHapticsFrame> {
         Vec::new()
     }
 }
@@ -529,6 +540,14 @@ impl Gamepads {
         Ok(())
     }
 
+    pub fn take_haptics(&mut self) -> Vec<GamepadHapticsFrame> {
+        let mut haptics = Vec::new();
+        for pad in self.pads.iter_mut().flatten() {
+            haptics.extend(pad.target.poll_haptics());
+        }
+        haptics
+    }
+
     pub fn take_feedback(&mut self) -> Vec<FeedbackMessage> {
         let mut feedback = std::mem::take(&mut self.pending_feedback);
         for pad in self.pads.iter_mut().flatten() {
@@ -666,7 +685,7 @@ fn apply(
 
 #[cfg(feature = "media")]
 pub fn dualsense_available() -> bool {
-    false
+    crate::usbip_dualsense::usbip_win2_available()
 }
 
 #[cfg(feature = "media")]
@@ -751,7 +770,25 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                 }
                 Ok(Box::new(Xbox360Backend { target, feedback }))
             }
-            PadKind::DualShock4 | PadKind::DualSense => {
+            PadKind::DualSense => {
+                match UsbIpDualSenseBackend::attach(_slot as u8) {
+                    Ok(backend) => return Ok(Box::new(backend)),
+                    Err(err) => {
+                        tracing::warn!(
+                            slot = _slot,
+                            error = %err,
+                            "USB/IP DualSense attach failed; falling back to ViGEmBus DualShock 4"
+                        );
+                    }
+                }
+                let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
+                target.plugin().context("ViGEmBus DualShock 4 plugin")?;
+                target
+                    .wait_ready()
+                    .context("ViGEmBus DualShock 4 wait_ready")?;
+                Ok(Box::new(target))
+            }
+            PadKind::DualShock4 => {
                 let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
                 target.plugin().context("ViGEmBus DualShock 4 plugin")?;
                 target
@@ -763,6 +800,41 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
     }
     #[cfg(not(target_os = "windows"))]
     anyhow::bail!("gamepad forwarding unavailable")
+}
+
+#[cfg(all(feature = "media", target_os = "windows"))]
+struct UsbIpDualSenseBackend {
+    server: crate::usbip_dualsense::UsbIpDualSenseServer,
+}
+
+#[cfg(all(feature = "media", target_os = "windows"))]
+impl UsbIpDualSenseBackend {
+    fn attach(slot: u8) -> Result<Self> {
+        let mut server = crate::usbip_dualsense::UsbIpDualSenseServer::start(slot, "127.0.0.1:0")?;
+        server.attach_windows()?;
+        Ok(Self { server })
+    }
+}
+
+#[cfg(all(feature = "media", target_os = "windows"))]
+impl GamepadBackend for UsbIpDualSenseBackend {
+    fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
+        self.server.update_report(report);
+        Ok(UpdateStatus::Applied)
+    }
+
+    fn update_extended(&mut self, state: &ExtendedPadState) -> Result<()> {
+        self.server.update_extended(state);
+        Ok(())
+    }
+
+    fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+        self.server.poll_feedback()
+    }
+
+    fn poll_haptics(&mut self) -> Vec<GamepadHapticsFrame> {
+        self.server.poll_haptics()
+    }
 }
 
 // ViGEmBus returns STATUS_NO_MORE_ENTRIES (Win32 ERROR_NO_MORE_ITEMS = 259)
