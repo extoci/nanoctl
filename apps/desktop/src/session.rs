@@ -1358,9 +1358,16 @@ async fn connect_once(
                             last_snapshot = Some(report.clone());
                             last_heartbeat = now;
                             if let Some(sparse) = sparse {
-                                let pkt =
-                                    encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
-                                if socket_gp.send(&pkt).await.is_ok() {
+                                if send_udp_packet(
+                                    &socket_gp,
+                                    UdpPacketKind::Input,
+                                    0,
+                                    token,
+                                    &sparse,
+                                )
+                                .await
+                                .is_ok()
+                                {
                                     // Repeat changed state after 16 ms. Input notifications must not
                                     // consume the repeat early or reset its deadline.
                                     repeat_sparse =
@@ -1386,8 +1393,9 @@ async fn connect_once(
                             }
                         } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
                             last_heartbeat = now;
-                            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &[11]);
-                            let _ = socket_gp.send(&pkt).await;
+                            let _ =
+                                send_udp_packet(&socket_gp, UdpPacketKind::Input, 0, token, &[11])
+                                    .await;
                         }
                     } else if last_snapshot.is_some() {
                         sequence = next_seq;
@@ -1447,82 +1455,96 @@ async fn connect_once(
         video.defer_startup_keyframe(Instant::now());
     }
     if let Some(wire_rtt) = rtt.wire_rtt_ms(Instant::now()) {
-        let pkt = encode_udp_packet(
+        let _ = send_udp_packet(
+            &socket,
             UdpPacketKind::RttReport,
             0,
             token,
             &encode_rtt_report(wire_rtt),
-        );
-        let _ = socket.send(&pkt).await;
+        )
+        .await;
     }
 
-    let result: Result<String> = loop {
+    let result: Result<String> = 'session: loop {
         tokio::select! {
             recv = socket.recv(&mut recv_buf) => {
-                let len = match recv {
+                let mut len = match recv {
                     Ok(n) => n,
-                    Err(e) => break Err(e.into()),
+                    Err(e) => break 'session Err(e.into()),
                 };
-                udp_bytes_since_stats = udp_bytes_since_stats.saturating_add(len as u64);
-                let now = Instant::now();
-                let Some((header, payload)) = decode_udp_packet(&recv_buf[..len]) else {
-                    continue;
-                };
-                if header.token != token {
-                    continue;
-                }
-                last_received = now;
-                match header.kind {
-                    UdpPacketKind::Pong => {
-                        if payload.len() >= 8 {
-                            let sent_ms = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                            if let Some(sample_ms) = rtt.record_pong(sent_ms, now) {
-                                video.update_rtt_ms(Some(sample_ms as f64), now);
-                                if let Some(wire_rtt) = rtt.wire_rtt_ms(now) {
-                                    let pkt = encode_udp_packet(
-                                        UdpPacketKind::RttReport,
-                                        0,
-                                        token,
-                                        &encode_rtt_report(wire_rtt),
-                                    );
-                                    let _ = socket.send(&pkt).await;
+                let batch_now = Instant::now();
+                let mut batch_count = 0usize;
+                loop {
+                    udp_bytes_since_stats = udp_bytes_since_stats.saturating_add(len as u64);
+                    if let Some((header, payload)) = decode_udp_packet(&recv_buf[..len])
+                        && header.token == token
+                    {
+                        last_received = batch_now;
+                        match header.kind {
+                            UdpPacketKind::Pong => {
+                                if payload.len() >= 8 {
+                                    let pong_now = Instant::now();
+                                    last_received = pong_now;
+                                    let sent_ms = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                                    if let Some(sample_ms) = rtt.record_pong(sent_ms, pong_now) {
+                                        video.update_rtt_ms(Some(sample_ms as f64), pong_now);
+                                        if let Some(wire_rtt) = rtt.wire_rtt_ms(pong_now) {
+                                            let _ = send_udp_packet(
+                                                &socket,
+                                                UdpPacketKind::RttReport,
+                                                0,
+                                                token,
+                                                &encode_rtt_report(wire_rtt),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    UdpPacketKind::Video => {
-                        let actions = video.receive(payload, now);
-                        for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
-                        }
-                    }
-                    UdpPacketKind::VideoFec => {
-                        let actions = video.receive_fec(payload, now);
-                        for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
-                        }
-                    }
-                    UdpPacketKind::Audio => {
-                        if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
-                            if let Some(player) = &mut audio_player {
-                                player.push_packet(seq, ts, opus, now);
-                            } else if audio_startup.is_some() {
-                                buffer_startup_audio_packet(
-                                    &mut pending_audio_startup,
-                                    seq,
-                                    ts,
-                                    opus,
-                                    now,
-                                );
+                            UdpPacketKind::Video => {
+                                let actions = video.receive(payload, batch_now);
+                                for action in actions {
+                                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
+                                }
                             }
+                            UdpPacketKind::VideoFec => {
+                                let actions = video.receive_fec(payload, batch_now);
+                                for action in actions {
+                                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
+                                }
+                            }
+                            UdpPacketKind::Audio => {
+                                if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
+                                    if let Some(player) = &mut audio_player {
+                                        player.push_packet(seq, ts, opus, batch_now);
+                                    } else if audio_startup.is_some() {
+                                        buffer_startup_audio_packet(
+                                            &mut pending_audio_startup,
+                                            seq,
+                                            ts,
+                                            opus,
+                                            batch_now,
+                                        );
+                                    }
+                                }
+                            }
+                            UdpPacketKind::GamepadFeedback => {
+                                if let Some(feedback) = feedback_validator.accept(payload) {
+                                    let _ = feedback_tx.try_send(feedback);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    UdpPacketKind::GamepadFeedback => {
-                        if let Some(feedback) = feedback_validator.accept(payload) {
-                            let _ = feedback_tx.try_send(feedback);
-                        }
+                    batch_count += 1;
+                    if batch_count >= MAX_UDP_RECV_BATCH {
+                        break;
                     }
-                    _ => {}
+                    match socket.try_recv(&mut recv_buf) {
+                        Ok(n) => len = n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => break 'session Err(e.into()),
+                    }
                 }
             }
             ws_msg = read.next() => {
@@ -1570,8 +1592,7 @@ async fn connect_once(
                                 }
                             }
                             if uses_direct_udp_input(&b, sequenced_wheel_input) {
-                                let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
-                                let _ = socket.send(&pkt).await;
+                                let _ = send_udp_packet(&socket, UdpPacketKind::Input, 0, token, &b).await;
                             } else {
                                 let (payload, udp_copy) = if sequenced_input && is_sequenced_critical_input(&b, sequenced_wheel_input) {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
@@ -1616,8 +1637,7 @@ async fn connect_once(
                     }
                     #[cfg(any(target_os = "windows", test))]
                     Ok(Command::RelativeInput { bytes, processed }) => {
-                        let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &bytes);
-                        let _ = socket.send(&pkt).await;
+                        let _ = send_udp_packet(&socket, UdpPacketKind::Input, 0, token, &bytes).await;
                         // Hold the receipt through transport admission. The relay can
                         // enqueue only one motion command until this sender is dropped.
                         drop(processed);
@@ -1650,8 +1670,7 @@ async fn connect_once(
                     break Err(anyhow!("UDP connection lost"));
                 }
                 let ts = rtt.timestamp_ms(now).to_le_bytes();
-                let pkt = encode_udp_packet(UdpPacketKind::Ping, 0, token, &ts);
-                let _ = socket.send(&pkt).await;
+                let _ = send_udp_packet(&socket, UdpPacketKind::Ping, 0, token, &ts).await;
             }
             _ = maint_tick.tick() => {
                 let now = Instant::now();
@@ -1661,8 +1680,7 @@ async fn connect_once(
                 if let Some((received, lost)) = link_stats.startup_report(&video) {
                     let rtt_wire = rtt.wire_rtt_ms(now).unwrap_or(0);
                     let stats_payload = encode_link_stats(received, lost, rtt_wire);
-                    let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
-                    let _ = socket.send(&pkt).await;
+                    let _ = send_udp_packet(&socket, UdpPacketKind::LinkStats, 0, token, &stats_payload).await;
                 }
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
@@ -1692,8 +1710,7 @@ async fn connect_once(
                     link_stats.regular_report(&mut video);
                 let rtt_wire = rtt.wire_rtt_ms(now).unwrap_or(0);
                 let stats_payload = encode_link_stats(report_received, report_lost, rtt_wire);
-                let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
-                let _ = socket.send(&pkt).await;
+                let _ = send_udp_packet(&socket, UdpPacketKind::LinkStats, 0, token, &stats_payload).await;
 
                 let elapsed = last_stats.elapsed().as_secs_f64().max(0.001);
                 let fps = ((video.fed - last_fed) as f64 / elapsed).round() as usize;
@@ -1727,9 +1744,26 @@ async fn connect_once(
     result
 }
 
+const MAX_UDP_RECV_BATCH: usize = 64;
+
+async fn send_udp_packet(
+    socket: &UdpSocket,
+    kind: UdpPacketKind,
+    flags: u8,
+    token: u64,
+    payload: &[u8],
+) -> std::io::Result<usize> {
+    let mut stack = [0u8; 128];
+    if let Some(pkt) = encode_udp_packet_into(&mut stack, kind, flags, token, payload) {
+        socket.send(pkt).await
+    } else {
+        let pkt = encode_udp_packet(kind, flags, token, payload);
+        socket.send(&pkt).await
+    }
+}
+
 async fn send_keyframe_request(socket: &UdpSocket, token: u64) -> std::io::Result<usize> {
-    let packet = encode_udp_packet(UdpPacketKind::KeyframeReq, 0, token, &[]);
-    socket.send(&packet).await
+    send_udp_packet(socket, UdpPacketKind::KeyframeReq, 0, token, &[]).await
 }
 
 async fn apply_video_action(
@@ -1759,8 +1793,7 @@ async fn apply_video_action(
         }
         VideoAction::RequestRepair { seq, missing_parts } => {
             let payload = encode_video_repair(seq, &missing_parts);
-            let pkt = encode_udp_packet(UdpPacketKind::VideoRepair, 0, token, &payload);
-            let _ = socket.send(&pkt).await;
+            let _ = send_udp_packet(socket, UdpPacketKind::VideoRepair, 0, token, &payload).await;
         }
     }
 }
@@ -7057,6 +7090,123 @@ mod tests {
                 format!("{text}\n"),
             )
             .unwrap();
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml --bin nanoctl-desktop benchmark_udp_batch_recv_and_stack_send -- --ignored --nocapture --test-threads=1"]
+        fn benchmark_udp_batch_recv_and_stack_send() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let token = 0x1234_5678_9abc_def0u64;
+                // 1. 10,000 gaming relative-mouse input packets (stack vs heap encode)
+                let mouse_payload = [1u8, 0, 5, 0, 253, 255, 0, 0, 0, 0];
+                let t_heap = Instant::now();
+                let mut heap_bytes = 0usize;
+                for _ in 0..100_000 {
+                    let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &mouse_payload);
+                    heap_bytes += std::hint::black_box(pkt).len();
+                }
+                let heap_ms = t_heap.elapsed().as_secs_f64() * 1000.0;
+
+                let t_stack = Instant::now();
+                let mut stack_bytes = 0usize;
+                let mut stack = [0u8; 128];
+                for _ in 0..100_000 {
+                    let pkt =
+                        encode_udp_packet_into(&mut stack, UdpPacketKind::Input, 0, token, &mouse_payload)
+                            .unwrap();
+                    stack_bytes += std::hint::black_box(pkt).len();
+                }
+                let stack_ms = t_stack.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(heap_bytes, stack_bytes);
+
+                // 2. Loopback 4K60 burst drain: 1-packet-per-select vs 64-packet try_recv batch
+                let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let rx_addr = rx.local_addr().unwrap();
+                let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                tx.connect(rx_addr).await.unwrap();
+                let datagram = encode_udp_packet(UdpPacketKind::Video, 0, token, &[0xAB; 1160]);
+                let burst_len = 64usize;
+                let bursts = 200usize;
+                let mut recv_buf = vec![0u8; 2048];
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                let (_cmd_tx, cmd_rx) = async_channel::bounded::<u8>(1);
+
+                // Baseline: 1 packet per tokio::select! + Instant::now() per packet
+                let t_single = Instant::now();
+                let mut single_count = 0usize;
+                for _ in 0..bursts {
+                    for _ in 0..burst_len {
+                        tx.send(&datagram).await.unwrap();
+                    }
+                    let mut got = 0usize;
+                    while got < burst_len {
+                        tokio::select! {
+                            res = rx.recv(&mut recv_buf) => {
+                                let n = res.unwrap();
+                                let _now = std::hint::black_box(Instant::now());
+                                if decode_udp_packet(&recv_buf[..n]).is_some() {
+                                    got += 1;
+                                    single_count += 1;
+                                }
+                            }
+                            _ = tick.tick() => {}
+                            _ = cmd_rx.recv() => {}
+                        }
+                    }
+                }
+                let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+
+                // Candidate: 64-packet try_recv batch per tokio::select!
+                let t_batch = Instant::now();
+                let mut batch_count = 0usize;
+                for _ in 0..bursts {
+                    for _ in 0..burst_len {
+                        tx.send(&datagram).await.unwrap();
+                    }
+                    let mut got = 0usize;
+                    while got < burst_len {
+                        tokio::select! {
+                            res = rx.recv(&mut recv_buf) => {
+                                let mut n = res.unwrap();
+                                let _now = std::hint::black_box(Instant::now());
+                                let mut in_batch = 0usize;
+                                loop {
+                                    if decode_udp_packet(&recv_buf[..n]).is_some() {
+                                        got += 1;
+                                        batch_count += 1;
+                                    }
+                                    in_batch += 1;
+                                    if in_batch >= MAX_UDP_RECV_BATCH || got >= burst_len {
+                                        break;
+                                    }
+                                    match rx.try_recv(&mut recv_buf) {
+                                        Ok(len) => n = len,
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                        Err(e) => panic!("{e}"),
+                                    }
+                                }
+                            }
+                            _ = tick.tick() => {}
+                            _ = cmd_rx.recv() => {}
+                        }
+                    }
+                }
+                let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(single_count, batch_count);
+
+                eprintln!(
+                    "[udp-loop-perf] 100k mouse input encode: heap={heap_ms:.3}ms stack={stack_ms:.3}ms speedup={:.2}x",
+                    heap_ms / stack_ms.max(1e-6)
+                );
+                eprintln!(
+                    "[udp-loop-perf] 200x64 video burst recv (12,800 pkts): single_select={single_ms:.3}ms batch64={batch_ms:.3}ms speedup={:.2}x",
+                    single_ms / batch_ms.max(1e-6)
+                );
+            });
         }
     }
 }

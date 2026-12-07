@@ -329,6 +329,24 @@ pub fn encode_udp_packet(kind: UdpPacketKind, flags: u8, token: u64, payload: &[
     out
 }
 
+pub fn encode_udp_packet_into<'a>(
+    buf: &'a mut [u8],
+    kind: UdpPacketKind,
+    flags: u8,
+    token: u64,
+    payload: &[u8],
+) -> Option<&'a [u8]> {
+    let total = UDP_HEADER_LEN.checked_add(payload.len())?;
+    if total > buf.len() {
+        return None;
+    }
+    buf[0] = (UDP_PROTO_VERSION << 6) | (kind as u8 & 0x3F);
+    buf[1] = flags;
+    buf[2..10].copy_from_slice(&token.to_le_bytes());
+    buf[10..total].copy_from_slice(payload);
+    Some(&buf[..total])
+}
+
 pub fn decode_udp_packet(bytes: &[u8]) -> Option<(UdpPacketHeader, &[u8])> {
     if bytes.len() < UDP_HEADER_LEN {
         return None;
@@ -1010,6 +1028,23 @@ mod tests {
                 green: 0,
                 blue: 128,
             })
+        );
+    }
+
+    #[test]
+    fn encode_udp_packet_into_matches_vec_and_rejects_short_buffer() {
+        let token = 0xdead_beef_cafe_babeu64;
+        let payload = b"hello-mouse-input";
+        let expected = encode_udp_packet(UdpPacketKind::Input, 0x03, token, payload);
+        let mut buf = [0u8; 64];
+        let encoded =
+            encode_udp_packet_into(&mut buf, UdpPacketKind::Input, 0x03, token, payload).unwrap();
+        assert_eq!(encoded, expected.as_slice());
+
+        let mut too_small = [0u8; UDP_HEADER_LEN + 4];
+        assert!(
+            encode_udp_packet_into(&mut too_small, UdpPacketKind::Input, 0x03, token, payload)
+                .is_none()
         );
     }
 }
