@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,9 +6,13 @@ import { spawnSync } from "node:child_process";
 
 // Run the actual workflow shell. Only GitHub's API is replaced; ancestry is
 // evaluated by git against real commits, including divergent stacked branches.
-const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+const workflow = readFileSync(
+  new URL("../.github/workflows/ci.yml", import.meta.url),
+  "utf8",
+).replaceAll("\r\n", "\n");
 const job = workflow.split("  branch-freshness:\n")[1]!.split("\n  checks:")[0]!;
 const shell = job.split("        run: |\n")[1]!.replace(/^          /gm, "");
+const describeUnix = describe.skipIf(process.platform === "win32");
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -136,103 +140,110 @@ if (branch) {
   return { git, root, parent, child, movedMaster, movedParent, run };
 }
 
-for (const event of ["pull_request", "push"] as const) {
-  test.each(["master", "parent"])(
-    `${event} accepts a head containing current %s and master`,
-    (base) => {
+test("extracts branch-freshness workflow shell regardless of line endings", () => {
+  expect(shell.length).toBeGreaterThan(0);
+  expect(shell).not.toContain("\r");
+});
+
+describeUnix("branch-freshness workflow shell", () => {
+  for (const event of ["pull_request", "push"] as const) {
+    test.each(["master", "parent"])(
+      `${event} accepts a head containing current %s and master`,
+      (base) => {
+        const f = fixture();
+        const result = f.run(event, base);
+        expect(result.status).toBe(0);
+        expect(result.statuses.map((s) => s.state)).toEqual(["success"]);
+      },
+    );
+
+    test(`${event} accepts a head identical to master`, () => {
       const f = fixture();
-      const result = f.run(event, base);
-      expect(result.status).toBe(0);
-      expect(result.statuses.map((s) => s.state)).toEqual(["success"]);
-    },
-  );
+      expect(f.run(event, "master", f.root).statuses.map((s) => s.state)).toEqual(["success"]);
+    });
 
-  test(`${event} accepts a head identical to master`, () => {
-    const f = fixture();
-    expect(f.run(event, "master", f.root).statuses.map((s) => s.state)).toEqual(["success"]);
-  });
-
-  test(`${event} rejects parent and child that both miss current master`, () => {
-    const f = fixture();
-    f.git("update-ref", "refs/heads/master", f.movedMaster);
-    const result = f.run(event);
-    expect(result.status === 0).toBe(event === "push");
-    expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
-  });
-
-  test(`${event} rejects a child that contains master but misses its latest parent`, () => {
-    const f = fixture();
-    f.git("update-ref", "refs/heads/parent", f.movedParent);
-    const result = f.run(event);
-    expect(result.status === 0).toBe(event === "push");
-    expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
-  });
-
-  test.each(["branches/master", "branches/parent", "compare/"])(
-    `${event} replaces old success with error when %s fails`,
-    (fail) => {
+    test(`${event} rejects parent and child that both miss current master`, () => {
       const f = fixture();
-      const result = f.run(event, "parent", f.child, { fail });
-      expect(result.status).not.toBe(0);
-      expect(result.statuses.map((s) => s.state)).toEqual(["error"]);
-    },
-  );
-
-  test.each(["moveMaster", "moveParent"] as const)(
-    `${event} rejects tips that move during comparison: %s`,
-    (tip) => {
-      const f = fixture();
-      const result = f.run(event, "parent", f.child, {
-        [tip]: tip === "moveMaster" ? f.movedMaster : f.movedParent,
-      });
+      f.git("update-ref", "refs/heads/master", f.movedMaster);
+      const result = f.run(event);
       expect(result.status === 0).toBe(event === "push");
       expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
-    },
-  );
+    });
 
-  test(`${event} does not hide a failed status write`, () => {
+    test(`${event} rejects a child that contains master but misses its latest parent`, () => {
+      const f = fixture();
+      f.git("update-ref", "refs/heads/parent", f.movedParent);
+      const result = f.run(event);
+      expect(result.status === 0).toBe(event === "push");
+      expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
+    });
+
+    test.each(["branches/master", "branches/parent", "compare/"])(
+      `${event} replaces old success with error when %s fails`,
+      (fail) => {
+        const f = fixture();
+        const result = f.run(event, "parent", f.child, { fail });
+        expect(result.status).not.toBe(0);
+        expect(result.statuses.map((s) => s.state)).toEqual(["error"]);
+      },
+    );
+
+    test.each(["moveMaster", "moveParent"] as const)(
+      `${event} rejects tips that move during comparison: %s`,
+      (tip) => {
+        const f = fixture();
+        const result = f.run(event, "parent", f.child, {
+          [tip]: tip === "moveMaster" ? f.movedMaster : f.movedParent,
+        });
+        expect(result.status === 0).toBe(event === "push");
+        expect(result.statuses.map((s) => s.state)).toEqual(["failure"]);
+      },
+    );
+
+    test(`${event} does not hide a failed status write`, () => {
+      const f = fixture();
+      expect(f.run(event, "parent", f.child, { postFails: true }).status).not.toBe(0);
+    });
+
+    test(`${event} replaces old success with error if tip revalidation fails`, () => {
+      const f = fixture();
+      expect(
+        f.run(event, "parent", f.child, { failRecheck: true }).statuses.map((s) => s.state),
+      ).toEqual(["error"]);
+    });
+  }
+
+  test("master push checks PR 101 and skips forks", () => {
     const f = fixture();
-    expect(f.run(event, "parent", f.child, { postFails: true }).status).not.toBe(0);
-  });
+    const prs = Array.from({ length: 99 }, () => ({
+      baseRefName: "master",
+      headRefOid: f.child,
+      isCrossRepository: true,
+    }));
+    prs.push({ baseRefName: "master", headRefOid: f.child, isCrossRepository: false });
+    prs.push({ baseRefName: "parent", headRefOid: f.root, isCrossRepository: false });
+    prs.push({ baseRefName: "master", headRefOid: f.root, isCrossRepository: true });
+    const result = f.run("push", "master", f.child, {}, prs);
+    expect(result.status).toBe(0);
+    expect(result.statuses).toHaveLength(2);
+    expect(result.statuses.at(-1)?.state).toBe("failure");
+  }, 60_000);
 
-  test(`${event} replaces old success with error if tip revalidation fails`, () => {
+  test.each(["list", "cap"])("master push fails explicitly at the scan boundary: %s", (failure) => {
     const f = fixture();
-    expect(
-      f.run(event, "parent", f.child, { failRecheck: true }).statuses.map((s) => s.state),
-    ).toEqual(["error"]);
+    const prs = Array.from({ length: 1000 }, () => ({
+      baseRefName: "master",
+      headRefOid: f.child,
+      isCrossRepository: false,
+    }));
+    const result = f.run(
+      "push",
+      "master",
+      f.child,
+      { fail: failure === "list" ? "list" : undefined },
+      prs,
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.statuses).toEqual([]);
   });
-}
-
-test("master push checks PR 101 and skips forks", () => {
-  const f = fixture();
-  const prs = Array.from({ length: 99 }, () => ({
-    baseRefName: "master",
-    headRefOid: f.child,
-    isCrossRepository: true,
-  }));
-  prs.push({ baseRefName: "master", headRefOid: f.child, isCrossRepository: false });
-  prs.push({ baseRefName: "parent", headRefOid: f.root, isCrossRepository: false });
-  prs.push({ baseRefName: "master", headRefOid: f.root, isCrossRepository: true });
-  const result = f.run("push", "master", f.child, {}, prs);
-  expect(result.status).toBe(0);
-  expect(result.statuses).toHaveLength(2);
-  expect(result.statuses.at(-1)?.state).toBe("failure");
-}, 60_000);
-
-test.each(["list", "cap"])("master push fails explicitly at the scan boundary: %s", (failure) => {
-  const f = fixture();
-  const prs = Array.from({ length: 1000 }, () => ({
-    baseRefName: "master",
-    headRefOid: f.child,
-    isCrossRepository: false,
-  }));
-  const result = f.run(
-    "push",
-    "master",
-    f.child,
-    { fail: failure === "list" ? "list" : undefined },
-    prs,
-  );
-  expect(result.status).not.toBe(0);
-  expect(result.statuses).toEqual([]);
 });
