@@ -73,9 +73,80 @@ pub(crate) static FAST_KEY_STATS: [AtomicU64; 11] = [
     AtomicU64::new(0),
 ];
 
+/// Inline container for fixed-size 5-byte pointer wire packets (kind 1 absolute
+/// move or kind 14 relative move) so 1000 Hz gaming mouse traffic flows from
+/// UDP recv -> `PointerState` -> `SendInput` with zero heap allocations.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InputPacket {
+    Inline5([u8; 5]),
+    Bytes(Bytes),
+}
+
+impl InputPacket {
+    #[inline]
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() == 5 && matches!(bytes[0], 1 | 14) {
+            Self::Inline5([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]])
+        } else {
+            Self::Bytes(Bytes::copy_from_slice(bytes))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline5(arr) => arr.as_slice(),
+            Self::Bytes(bytes) => bytes.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Inline5(arr) => Bytes::copy_from_slice(&arr),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for InputPacket {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for InputPacket {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Bytes> for InputPacket {
+    #[inline]
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl PartialEq<Bytes> for InputPacket {
+    fn eq(&self, other: &Bytes) -> bool {
+        self.as_slice() == other.as_ref()
+    }
+}
+
+impl PartialEq<Vec<u8>> for InputPacket {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 #[derive(Default)]
 struct PendingPointerMotion {
-    pending_absolute: Option<Bytes>,
+    pending_absolute: Option<InputPacket>,
     pending_relative: (i32, i32),
 }
 
@@ -101,17 +172,17 @@ impl PointerState {
         self.notify.notify_one();
     }
 
-    fn send_absolute(&self, bytes: Bytes) {
+    fn send_absolute(&self, packet: impl Into<InputPacket>) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.pending_absolute = Some(bytes);
+            pending.pending_absolute = Some(packet.into());
             // An absolute move ends the previous relative-motion sequence.
             pending.pending_relative = (0, 0);
         }
         self.notify.notify_one();
     }
 
-    fn take_step(&self) -> Option<Bytes> {
+    fn take_step(&self) -> Option<InputPacket> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // Check both kinds under one lock so a producer cannot insert an
         // absolute move between the absolute check and the relative drain.
@@ -128,7 +199,7 @@ impl PointerState {
             relative.1 -= i32::from(step_y);
             let x = step_x.to_le_bytes();
             let y = step_y.to_le_bytes();
-            Bytes::copy_from_slice(&[14, x[0], x[1], y[0], y[1]])
+            InputPacket::Inline5([14, x[0], x[1], y[0], y[1]])
         };
         let more = pending.pending_relative != (0, 0);
         drop(pending);
@@ -165,19 +236,19 @@ struct MotionReceivers {
 const MOTION_LANE_COUNT: usize = 19;
 
 impl MotionReceivers {
-    fn take_ready_report(&mut self) -> Option<Bytes> {
+    fn take_ready_report(&mut self) -> Option<InputPacket> {
         // Start after the last served lane. Even continuously ready pointer
         // and wheel producers cannot postpone a queued gamepad release.
         for offset in 0..MOTION_LANE_COUNT {
             let lane = (self.next_lane + offset) % MOTION_LANE_COUNT;
             let report = match lane {
-                0 => self.wheel.try_recv().ok(),
+                0 => self.wheel.try_recv().ok().map(InputPacket::Bytes),
                 1 => self.pointer.take_step(),
-                2 => self.gamepad.try_recv().ok(),
+                2 => self.gamepad.try_recv().ok().map(InputPacket::Bytes),
                 index => {
                     let receiver = &mut self.extended_gamepads[index - 3];
                     if receiver.has_changed().unwrap_or(false) {
-                        receiver.borrow_and_update().clone()
+                        receiver.borrow_and_update().clone().map(InputPacket::Bytes)
                     } else {
                         None
                     }
@@ -268,9 +339,9 @@ fn extended_gamepad_lane_index(bytes: &[u8]) -> Option<usize> {
 }
 
 impl InputReceiver {
-    async fn recv(&mut self) -> Option<Bytes> {
+    async fn recv(&mut self) -> Option<InputPacket> {
         match self {
-            Self::Reliable(receiver) => receiver.recv().await,
+            Self::Reliable(receiver) => receiver.recv().await.map(InputPacket::Bytes),
             Self::Motion(slots) => loop {
                 if let Some(report) = slots.take_ready_report() {
                     return Some(report);
@@ -324,21 +395,24 @@ impl InputReceiver {
                 match lane {
                     Lane::Wheel(report) => {
                         slots.next_lane = 1;
-                        return Some(report);
+                        return Some(InputPacket::Bytes(report));
                     }
                     Lane::Gamepad(report) => {
                         slots.next_lane = 3;
-                        return Some(report);
+                        return Some(InputPacket::Bytes(report));
                     }
                     Lane::Pointer => {
-                        if let Some(bytes) = slots.pointer.take_step() {
+                        if let Some(packet) = slots.pointer.take_step() {
                             slots.next_lane = 2;
-                            return Some(bytes);
+                            return Some(packet);
                         }
                     }
                     Lane::Extended(index) => {
                         slots.next_lane = (index + 4) % MOTION_LANE_COUNT;
-                        return slots.extended_gamepads[index].borrow_and_update().clone();
+                        return slots.extended_gamepads[index]
+                            .borrow_and_update()
+                            .clone()
+                            .map(InputPacket::Bytes);
                     }
                 }
             },
@@ -358,10 +432,14 @@ pub(crate) fn parse_audio_enabled(bytes: &[u8]) -> Option<bool> {
 }
 
 async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmission {
+    admit_input_packet(sender, InputPacket::Bytes(bytes)).await
+}
+
+async fn admit_input_packet(sender: &InputSender, packet: InputPacket) -> InputAdmission {
     let record_enabled = crate::flight_recorder::enabled();
-    let byte_len = bytes.len() as u32;
-    let classified = record_enabled.then(|| crate::flight_recorder::classify_input_bytes(&bytes));
-    if bytes.len() > MAX_CONTROL_MESSAGE_BYTES {
+    let byte_len = packet.len() as u32;
+    let classified = record_enabled.then(|| crate::flight_recorder::classify_input_bytes(&packet));
+    if packet.len() > MAX_CONTROL_MESSAGE_BYTES {
         if let Some((kind, opcode, redacted)) = classified {
             crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
                 lane: match sender {
@@ -390,7 +468,7 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
                 Ok(permit) => {
                     #[cfg(any(feature = "media", test))]
                     sender.ordering.admitted.fetch_add(1, Ordering::AcqRel);
-                    permit.send(bytes);
+                    permit.send(packet.into_bytes());
                     true
                 }
                 Err(_) => false,
@@ -398,20 +476,27 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
             (accepted, "reliable", depth, false)
         }
         InputSender::Motion(slots) => {
-            if let Some(index) = extended_gamepad_lane_index(&bytes) {
+            if let Some(index) = extended_gamepad_lane_index(&packet) {
                 (
-                    slots.extended_gamepads[index].send(Some(bytes)).is_ok(),
+                    slots.extended_gamepads[index]
+                        .send(Some(packet.into_bytes()))
+                        .is_ok(),
                     "gamepad_ext",
                     1,
                     true,
                 )
-            } else if bytes.first().copied() == Some(4) {
+            } else if packet.first().copied() == Some(4) {
                 let depth = WHEEL_QUEUE_CAPACITY.saturating_sub(slots.wheel.capacity()) as u32;
-                (slots.wheel.send(bytes).await.is_ok(), "wheel", depth, false)
-            } else if is_gamepad_report(&bytes) {
+                (
+                    slots.wheel.send(packet.into_bytes()).await.is_ok(),
+                    "wheel",
+                    depth,
+                    false,
+                )
+            } else if is_gamepad_report(&packet) {
                 let depth = GAMEPAD_QUEUE_CAPACITY.saturating_sub(slots.gamepad.capacity()) as u32;
                 (
-                    slots.gamepad.send(bytes).await.is_ok(),
+                    slots.gamepad.send(packet.into_bytes()).await.is_ok(),
                     "gamepad",
                     depth,
                     false,
@@ -421,10 +506,10 @@ async fn admit_input_message(sender: &InputSender, bytes: Bytes) -> InputAdmissi
                 let accepted = if slots.gamepad.is_closed() {
                     false
                 } else {
-                    if let Some((dx, dy)) = parse_relative_pointer_delta(&bytes) {
+                    if let Some((dx, dy)) = parse_relative_pointer_delta(&packet) {
                         slots.pointer.push_relative(dx, dy);
                     } else {
-                        slots.pointer.send_absolute(bytes);
+                        slots.pointer.send_absolute(packet);
                     }
                     true
                 };
@@ -722,7 +807,7 @@ impl UdpInputSender {
         let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
             || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
         let sender = if motion { &self.motion } else { &self.reliable };
-        admit_input_message(sender, Bytes::copy_from_slice(bytes)).await == InputAdmission::Accepted
+        admit_input_packet(sender, InputPacket::from_slice(bytes)).await == InputAdmission::Accepted
     }
 }
 
@@ -755,6 +840,7 @@ impl TestUdpQueues {
             .await
             .expect("reliable input was lost")
             .expect("reliable lane closed")
+            .into_bytes()
     }
 
     pub(crate) async fn motion(&mut self) -> Bytes {
@@ -762,6 +848,7 @@ impl TestUdpQueues {
             .await
             .expect("motion input was lost")
             .expect("motion lane closed")
+            .into_bytes()
     }
 
     pub(crate) fn revoke(&self) {
@@ -832,10 +919,11 @@ pub(crate) fn dispatch_locked(
 #[cfg(feature = "media")]
 async fn dispatch_control(
     input: Arc<std::sync::Mutex<crate::input::InputController>>,
-    bytes: Bytes,
+    bytes: impl Into<InputPacket>,
     lane: crate::input::InputLane,
     input_revoked: Arc<AtomicBool>,
 ) -> Result<anyhow::Result<Option<String>>, tokio::task::JoinError> {
+    let bytes = bytes.into();
     // SendInput is a short nonblocking user32 call on Windows. Keeping these
     // latency-critical packets on the input task avoids a runtime handoff and
     // a blocking-pool scheduling delay for every mouse move, click, and key.
@@ -1841,8 +1929,14 @@ mod tests {
             absolute_producer.join().unwrap();
             relative_producer.join().unwrap();
         });
-        assert_eq!(receiver.pointer.take_step(), Some(absolute));
-        assert_eq!(receiver.pointer.take_step(), Some(relative));
+        assert_eq!(
+            receiver.pointer.take_step().map(InputPacket::into_bytes),
+            Some(absolute)
+        );
+        assert_eq!(
+            receiver.pointer.take_step().map(InputPacket::into_bytes),
+            Some(relative)
+        );
         assert_eq!(receiver.pointer.take_step(), None);
     }
     #[tokio::test]
@@ -1953,11 +2047,71 @@ mod tests {
         }
         let mut delivered = Vec::new();
         for _ in 0..4 {
-            delivered.push(receiver.recv().await.unwrap());
+            delivered.push(receiver.recv().await.unwrap().into_bytes());
         }
         delivered.sort();
         let mut expected = vec![touch0, touch1, gyro, accel];
         expected.sort();
         assert_eq!(delivered, expected);
+    }
+
+    #[tokio::test]
+    async fn udp_pointer_motion_uses_inline_zero_alloc_packet() {
+        let mut queues = TestUdpQueues::new();
+        let rel = [14u8, 5, 0, 0xfd, 0xff]; // dx=+5, dy=-3
+        assert!(queues.sender.admit(&rel).await);
+        match queues.motion.recv().await.unwrap() {
+            InputPacket::Inline5(arr) => assert_eq!(arr, rel),
+            InputPacket::Bytes(_) => panic!("expected zero-alloc Inline5 for relative mouse"),
+        }
+
+        let abs = [1u8, 0x00, 0x80, 0x00, 0x40];
+        assert!(queues.sender.admit(&abs).await);
+        match queues.motion.recv().await.unwrap() {
+            InputPacket::Inline5(arr) => assert_eq!(arr, abs),
+            InputPacket::Bytes(_) => panic!("expected zero-alloc Inline5 for absolute mouse"),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_agent_1000hz_pointer_zero_alloc -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_agent_1000hz_pointer_zero_alloc() {
+        const EVENTS: usize = 50_000;
+        let rel = [14u8, 3, 0, 0xfe, 0xff];
+
+        // Baseline: simulate old heap Bytes::copy_from_slice on admit + take_step
+        let (sender_old, receiver_old) = motion_channel();
+        let sender_old = InputSender::Motion(Box::new(sender_old));
+        let t_old = std::time::Instant::now();
+        let mut old_sum = 0i64;
+        for _ in 0..EVENTS {
+            let admitted = Bytes::copy_from_slice(&rel);
+            assert_eq!(
+                admit_input_message(&sender_old, admitted).await,
+                InputAdmission::Accepted
+            );
+            let step = receiver_old.pointer.take_step().unwrap().into_bytes();
+            let (dx, dy) = parse_relative_pointer_delta(&step).unwrap();
+            old_sum += i64::from(std::hint::black_box(dx + dy));
+        }
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        // Candidate: zero-alloc UdpInputSender::admit -> Inline5 -> take_step -> Inline5
+        let mut queues = TestUdpQueues::new();
+        let t_new = std::time::Instant::now();
+        let mut new_sum = 0i64;
+        for _ in 0..EVENTS {
+            assert!(queues.sender.admit(&rel).await);
+            let step = queues.motion.recv().await.unwrap();
+            let (dx, dy) = parse_relative_pointer_delta(&step).unwrap();
+            new_sum += i64::from(std::hint::black_box(dx + dy));
+        }
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_sum, new_sum);
+
+        eprintln!(
+            "[agent-1000hz-pointer] {EVENTS} 1000Hz relative mouse events: heap_bytes={old_ms:.3}ms inline5_zero_alloc={new_ms:.3}ms speedup={:.2}x (100k -> 0 heap allocs)",
+            old_ms / new_ms.max(1e-6),
+        );
     }
 }
