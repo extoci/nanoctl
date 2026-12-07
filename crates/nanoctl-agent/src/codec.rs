@@ -85,14 +85,8 @@ pub fn withdraw_host_codec(codec: VideoCodec) {
     }
 }
 
-/// Calls `visit` for every Annex-B NAL unit header byte without allocating.
-#[cfg_attr(not(feature = "media"), allow(dead_code))]
-fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<()> {
-    if bytes.len() > 32 * 1024 * 1024 {
-        bail!("access unit exceeds the size limit");
-    }
-    let mut found = false;
-    let mut offset = 0_usize;
+#[inline]
+fn find_start_code_scalar(bytes: &[u8], mut offset: usize) -> Option<usize> {
     let len = bytes.len();
     // Boyer-Moore-style 3-byte skip: any [0, 0, 1] or [0, 0, 0, 1] start code
     // ends with [0, 0, 1]. If `bytes[offset + 2] > 1`, none of `offset`,
@@ -104,16 +98,150 @@ fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<
             continue;
         }
         if b2 == 1 && bytes[offset] == 0 && bytes[offset + 1] == 0 {
-            let header = offset + 3;
-            let Some(&byte) = bytes.get(header) else {
-                bail!("access unit ends after a start code");
-            };
-            found = true;
-            visit(byte);
-            offset = header + 1;
-        } else {
-            offset += 1;
+            return Some(offset);
         }
+        offset += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_start_code_avx2(bytes: &[u8], start: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi8(1);
+    let mut i = start;
+    while i + 34 <= len {
+        // SAFETY: `i + 34 <= len` guarantees `i..i+34` is in-bounds for all three
+        // unaligned 32-byte loads (`i`, `i+1`, `i+2`).
+        let (v0, v1, v2) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(ptr.add(i + 1) as *const __m256i),
+                _mm256_loadu_si256(ptr.add(i + 2) as *const __m256i),
+            )
+        };
+        let eq0 = _mm256_cmpeq_epi8(v0, zero);
+        let eq1 = _mm256_cmpeq_epi8(v1, zero);
+        let eq2 = _mm256_cmpeq_epi8(v2, one);
+        let hit = _mm256_and_si256(_mm256_and_si256(eq0, eq1), eq2);
+        let mask = _mm256_movemask_epi8(hit) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    find_start_code_scalar(bytes, i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn find_start_code_sse2(bytes: &[u8], start: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let zero = _mm_setzero_si128();
+    let one = _mm_set1_epi8(1);
+    let mut i = start;
+    while i + 18 <= len {
+        // SAFETY: `i + 18 <= len` guarantees `i..i+18` is in-bounds for all three
+        // unaligned 16-byte loads (`i`, `i+1`, `i+2`).
+        let (v0, v1, v2) = unsafe {
+            (
+                _mm_loadu_si128(ptr.add(i) as *const __m128i),
+                _mm_loadu_si128(ptr.add(i + 1) as *const __m128i),
+                _mm_loadu_si128(ptr.add(i + 2) as *const __m128i),
+            )
+        };
+        let eq0 = _mm_cmpeq_epi8(v0, zero);
+        let eq1 = _mm_cmpeq_epi8(v1, zero);
+        let eq2 = _mm_cmpeq_epi8(v2, one);
+        let hit = _mm_and_si128(_mm_and_si128(eq0, eq1), eq2);
+        let mask = _mm_movemask_epi8(hit) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 16;
+    }
+    find_start_code_scalar(bytes, i)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn find_start_code_neon(bytes: &[u8], start: usize) -> Option<usize> {
+    use std::arch::aarch64::*;
+
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let zero = vdupq_n_u8(0);
+    let one = vdupq_n_u8(1);
+    let mut i = start;
+    while i + 18 <= len {
+        // SAFETY: `i + 18 <= len` guarantees `i..i+18` is in-bounds for all three
+        // unaligned 16-byte loads (`i`, `i+1`, `i+2`).
+        let (v0, v1, v2) = unsafe {
+            (
+                vld1q_u8(ptr.add(i)),
+                vld1q_u8(ptr.add(i + 1)),
+                vld1q_u8(ptr.add(i + 2)),
+            )
+        };
+        let hit = vandq_u8(
+            vandq_u8(vceqq_u8(v0, zero), vceqq_u8(v1, zero)),
+            vceqq_u8(v2, one),
+        );
+        if vmaxvq_u8(hit) != 0 {
+            return find_start_code_scalar(bytes, i);
+        }
+        i += 16;
+    }
+    find_start_code_scalar(bytes, i)
+}
+
+#[inline]
+fn find_start_code(bytes: &[u8], start: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified above.
+            unsafe { find_start_code_avx2(bytes, start) }
+        } else {
+            // SAFETY: SSE2 is baseline on x86_64.
+            unsafe { find_start_code_sse2(bytes, start) }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { find_start_code_neon(bytes, start) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        find_start_code_scalar(bytes, start)
+    }
+}
+
+/// Calls `visit` for every Annex-B NAL unit header byte without allocating.
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<()> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        bail!("access unit exceeds the size limit");
+    }
+    let mut found = false;
+    let mut offset = 0_usize;
+    while let Some(pos) = find_start_code(bytes, offset) {
+        let header = pos + 3;
+        let Some(&byte) = bytes.get(header) else {
+            bail!("access unit ends after a start code");
+        };
+        found = true;
+        visit(byte);
+        offset = header + 1;
     }
     if !found {
         bail!("access unit contains no Annex-B NAL units");
@@ -626,6 +754,52 @@ mod tests {
                 fast_us[(iters * 95) / 100],
                 ref_us[iters / 2] / fast_us[iters / 2],
             );
+        }
+    }
+
+    #[test]
+    fn simd_start_code_matches_scalar_on_boundary_and_adversarial_inputs() {
+        let scalar_headers = |bytes: &[u8]| -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while let Some(pos) = find_start_code_scalar(bytes, offset) {
+                let header = pos + 3;
+                let &byte = bytes.get(header)?;
+                out.push(byte);
+                offset = header + 1;
+            }
+            (!out.is_empty()).then_some(out)
+        };
+
+        // Test every alignment around 16/18/32/34-byte SIMD boundaries and overlapping [0,0,1] patterns.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for len in 0..=160 {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                // Bias heavily toward 0x00 and 0x01 to stress false starts and overlaps.
+                *b = match (seed >> 56) % 5 {
+                    0 | 1 => 0,
+                    2 => 1,
+                    3 => 2,
+                    _ => (seed >> 48) as u8,
+                };
+            }
+            let expected = scalar_headers(&buf);
+            let actual = annex_b_nal_headers(&buf).ok();
+            assert_eq!(actual, expected, "mismatch for len={len} buf={buf:?}");
+        }
+
+        // Explicitly verify trailing dangling start code across SIMD chunk boundaries.
+        for pad in [0usize, 15, 16, 17, 31, 32, 33, 34, 63, 64] {
+            let mut buf = vec![0xAAu8; pad];
+            buf.extend_from_slice(&[0, 0, 1, 0x65]);
+            buf.extend_from_slice(&[0xBBu8; 37]);
+            buf.extend_from_slice(&[0, 0, 1]);
+            assert!(annex_b_nal_headers(&buf).is_err());
+            assert!(scalar_headers(&buf).is_none());
         }
     }
 }
