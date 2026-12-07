@@ -11,7 +11,11 @@ use crate::dualsense::{
     encode_ds4_output_into, encode_dualsense_output_into, parse_serial_from_system_info_report,
     parse_sony_calibration,
 };
-use crate::protocol::GamepadFeedback;
+use crate::dualsense_haptics::{
+    BT_HAPTICS_CHUNK_BYTES, DualSenseUsbAudioPlayer, encode_dualsense_bt_haptics_report,
+    haptics_frame_to_bt_pcm_i8,
+};
+use crate::protocol::{GamepadFeedback, GamepadHapticsFrame};
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, Gamepad, Gilrs};
 use hidapi::{HidApi, HidDevice};
@@ -138,6 +142,10 @@ pub enum ControllerCommand {
     HostFeedback {
         id: String,
         feedback: GamepadFeedback,
+    },
+    HostHaptics {
+        id: String,
+        frame: GamepadHapticsFrame,
     },
     SetOutput {
         id: String,
@@ -461,6 +469,8 @@ fn run_worker(
         None
     };
     let mut sony_devices: HashMap<String, OpenSonyHid> = HashMap::new();
+    let mut usb_haptics = DualSenseUsbAudioPlayer::new();
+    let mut bt_haptics_seq: u8 = 0;
     let mut gilrs = Gilrs::new().ok();
     let mut effects: HashMap<String, Effect> = HashMap::new();
     let mut last_scan = Instant::now() - Duration::from_secs(10);
@@ -594,7 +604,28 @@ fn run_worker(
                         dev.reset_and_flush();
                     }
                 }
+                ControllerCommand::HostHaptics { id, frame } => {
+                    if let Some(dev) = sony_devices.get_mut(&id)
+                        && matches!(dev.model, SonyModel::DualSense | SonyModel::DualSenseEdge)
+                    {
+                        match dev.transport {
+                            Transport::Usb => {
+                                usb_haptics.push_frame(&frame);
+                            }
+                            Transport::Bluetooth => {
+                                let pcm = haptics_frame_to_bt_pcm_i8(&frame);
+                                for chunk in pcm.chunks(BT_HAPTICS_CHUNK_BYTES) {
+                                    let report =
+                                        encode_dualsense_bt_haptics_report(bt_haptics_seq, chunk);
+                                    bt_haptics_seq = bt_haptics_seq.wrapping_add(1);
+                                    let _ = dev.device.write(&report);
+                                }
+                            }
+                        }
+                    }
+                }
                 ControllerCommand::StopActuators => {
+                    usb_haptics.clear();
                     for dev in sony_devices.values_mut() {
                         dev.stop_actuators_on_close();
                     }

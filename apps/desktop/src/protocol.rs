@@ -283,6 +283,7 @@ pub enum UdpPacketKind {
     GamepadFeedback = 0x23,
     VideoRepair = 0x24,
     RttReport = 0x25,
+    GamepadHaptics = 0x26,
 }
 
 impl UdpPacketKind {
@@ -301,6 +302,7 @@ impl UdpPacketKind {
             0x23 => Some(Self::GamepadFeedback),
             0x24 => Some(Self::VideoRepair),
             0x25 => Some(Self::RttReport),
+            0x26 => Some(Self::GamepadHaptics),
             _ => None,
         }
     }
@@ -506,6 +508,56 @@ impl UdpGamepadFeedbackSequenceValidator {
     fn is_newer(sequence: u32, last: u32) -> bool {
         sequence != last && sequence.wrapping_sub(last) < 0x8000_0000
     }
+}
+
+pub const GAMEPAD_HAPTICS_HEADER_LEN: usize = 8;
+pub const GAMEPAD_HAPTICS_MAX_SAMPLES_BYTES: usize = 1024;
+pub const HAPTICS_FLAG_PCM16_LE: u8 = 0x01;
+pub const HAPTICS_FLAG_SPEAKER_AUDIO: u8 = 0x02;
+pub const HAPTICS_FLAGS_MASK: u8 = HAPTICS_FLAG_PCM16_LE | HAPTICS_FLAG_SPEAKER_AUDIO;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadHapticsFrame {
+    pub slot: u8,
+    pub sequence: u32,
+    pub sample_rate_hz: u16,
+    pub flags: u8,
+    pub samples: Vec<u8>,
+}
+
+pub fn decode_gamepad_haptics_frame(payload: &[u8]) -> Option<GamepadHapticsFrame> {
+    if payload.len() < GAMEPAD_HAPTICS_HEADER_LEN {
+        return None;
+    }
+    let slot = payload[0];
+    if slot > 3 {
+        return None;
+    }
+    let sequence = u32::from_le_bytes(payload[1..5].try_into().ok()?);
+    let sample_rate_hz = u16::from_le_bytes(payload[5..7].try_into().ok()?);
+    let flags = payload[7];
+    if sample_rate_hz == 0 || (flags & !HAPTICS_FLAGS_MASK) != 0 {
+        return None;
+    }
+    let samples = &payload[GAMEPAD_HAPTICS_HEADER_LEN..];
+    let frame_align = if (flags & HAPTICS_FLAG_PCM16_LE) != 0 {
+        4
+    } else {
+        2
+    };
+    if samples.is_empty()
+        || samples.len() > GAMEPAD_HAPTICS_MAX_SAMPLES_BYTES
+        || !samples.len().is_multiple_of(frame_align)
+    {
+        return None;
+    }
+    Some(GamepadHapticsFrame {
+        slot,
+        sequence,
+        sample_rate_hz,
+        flags,
+        samples: samples.to_vec(),
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -828,6 +880,7 @@ mod tests {
             UdpPacketKind::GamepadFeedback,
             UdpPacketKind::VideoRepair,
             UdpPacketKind::RttReport,
+            UdpPacketKind::GamepadHaptics,
         ] {
             let encoded = encode_udp_packet(kind, 0x05, token, b"payload");
             let (header, payload) = decode_udp_packet(&encoded).expect("valid packet");

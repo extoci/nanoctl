@@ -1351,6 +1351,7 @@ async fn connect_once(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (feedback_tx, feedback_rx) = async_channel::unbounded();
+    let (haptics_tx, haptics_rx) = async_channel::bounded(64);
     // Gamepad polling: full snapshots ride reliable WS `udp-control`, heartbeats ride UDP `Input`.
     *gamepad_task = {
         let socket_gp = socket.clone();
@@ -1373,6 +1374,10 @@ async fn connect_once(
                     _ = stop_gp.changed() => break,
                     Ok(feedback) = feedback_rx.recv() => {
                         gamepads.feedback(feedback);
+                        continue;
+                    }
+                    Ok(frame) = haptics_rx.recv() => {
+                        gamepads.haptics(frame);
                         continue;
                     }
                     _ = tick.tick() => {}
@@ -1587,6 +1592,11 @@ async fn connect_once(
                     UdpPacketKind::GamepadFeedback => {
                         if let Some(feedback) = feedback_validator.accept(payload) {
                             let _ = feedback_tx.try_send(feedback);
+                        }
+                    }
+                    UdpPacketKind::GamepadHaptics => {
+                        if let Some(frame) = decode_gamepad_haptics_frame(payload) {
+                            let _ = haptics_tx.try_send(frame);
                         }
                     }
                     _ => {}

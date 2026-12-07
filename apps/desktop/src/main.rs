@@ -12,6 +12,7 @@ mod controllers_view;
 #[cfg(target_os = "macos")]
 mod decoder;
 mod dualsense_3d;
+mod dualsense_haptics;
 mod dualsense_paths;
 mod dualsense_svg;
 #[cfg(not(target_os = "macos"))]

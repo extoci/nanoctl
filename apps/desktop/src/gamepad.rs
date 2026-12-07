@@ -1,6 +1,6 @@
 use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerKind, ControllerState};
 use crate::dualsense::Transport;
-use crate::protocol::GamepadFeedback;
+use crate::protocol::{GamepadFeedback, GamepadHapticsFrame};
 use std::time::Instant;
 
 const GAMEPAD_ARRIVAL_KIND: u8 = 15;
@@ -134,6 +134,15 @@ impl SessionGamepads {
             self.hub.send(ControllerCommand::HostFeedback {
                 id: id.clone(),
                 feedback,
+            });
+        }
+    }
+
+    pub fn haptics(&self, frame: GamepadHapticsFrame) {
+        if let Some(Some(id)) = self.slots.get(usize::from(frame.slot)) {
+            self.hub.send(ControllerCommand::HostHaptics {
+                id: id.clone(),
+                frame,
             });
         }
     }
