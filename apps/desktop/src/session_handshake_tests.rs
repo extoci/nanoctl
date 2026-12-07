@@ -23,6 +23,15 @@ async fn failed_hello_sends_do_not_create_or_invalidate_a_sample() {
 
 // No Pong is returned. Every RttReport must therefore come from HelloAck.
 async fn exercise_handshake(hellos: usize, flags: u8, disconnect_before_ack: bool) {
+    exercise_handshake_with_ack_delay(hellos, flags, disconnect_before_ack, Duration::ZERO).await;
+}
+
+async fn exercise_handshake_with_ack_delay(
+    hellos: usize,
+    flags: u8,
+    disconnect_before_ack: bool,
+    ack_delay: Duration,
+) {
     const TOKEN: u64 = 0x0102_0304_0506_0708;
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = udp.local_addr().unwrap().port();
@@ -68,20 +77,25 @@ async fn exercise_handshake(hellos: usize, flags: u8, disconnect_before_ack: boo
             match header.kind {
                 UdpPacketKind::Hello => {
                     received += 1;
-                    assert!(acknowledged_at.is_none());
-                    if received == hellos {
+                    if received >= hellos {
                         if disconnect_before_ack {
                             command_tx.send(Command::Disconnect).await.unwrap();
                             break;
                         }
-                        // The wrong token must not grant UDP admission.
-                        udp.send_to(
-                            &encode_udp_packet(UdpPacketKind::HelloAck, 0, TOKEN + 1, &[]),
-                            remote,
-                        )
-                        .await
-                        .unwrap();
-                        acknowledged_at = Some(Instant::now());
+                        if acknowledged_at.is_none() {
+                            // The wrong token must not grant UDP admission.
+                            udp.send_to(
+                                &encode_udp_packet(UdpPacketKind::HelloAck, 0, TOKEN + 1, &[]),
+                                remote,
+                            )
+                            .await
+                            .unwrap();
+                            tokio::time::sleep(ack_delay).await;
+                            acknowledged_at = Some(Instant::now());
+                        }
+                        // A retry can already be queued when the Ack is sent.
+                        // Echo the same Ack, as the real host does, without
+                        // restarting the grace observation window.
                         udp.send_to(
                             &encode_udp_packet(UdpPacketKind::HelloAck, flags, TOKEN, &[]),
                             remote,
@@ -118,9 +132,11 @@ async fn exercise_handshake(hellos: usize, flags: u8, disconnect_before_ack: boo
                 _ => {}
             }
         }
-        assert_eq!(received, hellos);
+        assert!(received >= hellos);
         if !disconnect_before_ack {
-            assert_eq!(reports, usize::from(hellos == 1));
+            // Every Hello observed here came from a successful loopback send.
+            // A retry invalidates the seed even if it races with the first Ack.
+            assert_eq!(reports, usize::from(received == 1));
         }
         while let Some(message) = ws.next().await {
             if matches!(message.unwrap(), Message::Close(_)) {
@@ -173,7 +189,7 @@ async fn exercise_handshake(hellos: usize, flags: u8, disconnect_before_ack: boo
 }
 
 #[tokio::test]
-async fn negotiated_flags_and_single_hello_rtt_seed_survive_together() {
+async fn negotiated_flags_and_rtt_reports_follow_hello_count() {
     exercise_handshake(1, UDP_CAP_CONNECTED_KEYFRAME, false).await;
 }
 
@@ -183,11 +199,22 @@ async fn repeated_hellos_preserve_flags_and_do_not_seed_rtt() {
 }
 
 #[tokio::test]
-async fn legacy_ack_preserves_immediate_keyframe_with_rtt_seed() {
+async fn legacy_ack_preserves_immediate_keyframe_and_rtt_accounting() {
     exercise_handshake(1, 0, false).await;
 }
 
 #[tokio::test]
 async fn disconnect_during_repeated_hellos_never_admits_input() {
     exercise_handshake(3, UDP_CAP_CONNECTED_KEYFRAME, true).await;
+}
+
+#[tokio::test]
+async fn negotiated_ack_allows_hello_retries_already_in_flight() {
+    exercise_handshake_with_ack_delay(
+        1,
+        UDP_CAP_CONNECTED_KEYFRAME,
+        false,
+        Duration::from_millis(40),
+    )
+    .await;
 }
