@@ -320,9 +320,9 @@ fn stream_configuration(width: u32, height: u32) -> Retained<SCStreamConfigurati
     }
 }
 
-/// Starts one finite shareable-content lookup so ScreenCaptureKit's service
-/// discovery is warm before a viewer connects. This does not create a capture
-/// stream or read screen pixels. Skip it until screen capture access is granted.
+/// Starts at most one shareable-content warmup after capture access is granted.
+/// This requests display metadata without creating a stream or reading pixels.
+/// Completion can overlap a viewer connection or outlast the callback timeout.
 pub(super) fn prewarm_shareable_content_lookup() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // Preflight only checks access. Permission requests belong to session startup.
