@@ -263,6 +263,9 @@ pub const UDP_PROTO_VERSION: u8 = 1;
 pub const UDP_HEADER_LEN: usize = 10;
 pub const UDP_REPAIR_MAX_PARTS: usize = 256;
 pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
+/// Host startup media guarantees a connected keyframe without the legacy
+/// post-handshake keyframe request.
+pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
