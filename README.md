@@ -37,10 +37,16 @@ viewer and releases its held input. The host owner has access by default;
 allowed users, tags, and Tailscale grants can extend access or allow viewing only.
 See [security](docs/SECURITY.md) for policy and network rules.
 
-Windows gamepad forwarding requires [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases).
-Pair the controller with the client device. The host supports up to four virtual
-Xbox 360 or DualShock 4 controllers. Input permission and host driver readiness
-are separate from the client detecting a paired controller.
+Windows gamepad forwarding supports native PlayStation 5 DualSense controllers
+(adaptive triggers, 2-finger touchpad, gyro/accel, RGB lightbar, speaker, and
+4-channel HD haptics) via the Microsoft WHLK-signed
+[usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) driver
+(`packaging/windows/install-dualsense-driver.ps1`), with automatic fallback to
+[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) for Xbox 360 and
+DualShock 4 controllers. Pair the controller with the client device. The host
+supports up to four virtual controllers. Run `nanoctl doctor` to inspect driver
+readiness; input permission and host driver readiness are separate from the
+client detecting a paired controller.
 
 ## Develop
 

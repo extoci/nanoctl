@@ -942,6 +942,7 @@ try {
   Write-Host "Run ``nanoctl update`` at any time to update."
   Write-Host "Manage the background service: nanoctl service on/off. For status: nanoctl service."
   Write-Host "To run from this terminal: nanoctl run. To find the link again: nanoctl url."
+  Write-Host "For native PS5 DualSense + HD haptics, run 'nanoctl doctor' (requires signed usbip-win2)."
   Show-TailnetUrl -BinaryPath $binaryPath -ConfigPath $configPath
 }
 catch {

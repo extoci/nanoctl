@@ -292,6 +292,7 @@ pub async fn doctor(config: &AgentConfig) -> DoctorReport {
     checks.push(encoder_check(config.quality.encoder));
     checks.push(input_check());
     checks.push(audio_check(config.features.system_audio));
+    checks.push(gamepad_check());
     DoctorReport {
         ready: checks.iter().all(|check| check.ok),
         checks,
@@ -369,6 +370,42 @@ fn audio_check(enabled: bool) -> DoctorCheck {
     };
     DoctorCheck {
         name: "audio",
+        ok: true,
+        detail,
+    }
+}
+
+/// Informational: missing gamepad drivers never make the agent unready.
+fn gamepad_check() -> DoctorCheck {
+    #[cfg(all(feature = "media", target_os = "windows"))]
+    let detail = {
+        let dualsense = crate::usbip_dualsense::find_usbip_exe();
+        let vigem = crate::gamepad::available();
+        match (dualsense, vigem) {
+            (Some(path), true) => format!(
+                "native DualSense ready (usbip-win2 at {}); ViGEmBus available for Xbox 360/DS4 fallback",
+                path.display()
+            ),
+            (Some(path), false) => format!(
+                "native DualSense ready (usbip-win2 at {}); install ViGEmBus for Xbox 360/DS4 fallback",
+                path.display()
+            ),
+            (None, true) => {
+                "ViGEmBus ready (Xbox 360/DS4); install signed usbip-win2 (https://github.com/vadimgrn/usbip-win2/releases) for native DualSense + HD haptics"
+                    .to_string()
+            }
+            (None, false) => {
+                "no virtual gamepad driver detected; install signed usbip-win2 (native DualSense + HD haptics) or ViGEmBus (Xbox 360/DS4)"
+                    .to_string()
+            }
+        }
+    };
+    #[cfg(all(feature = "media", not(target_os = "windows")))]
+    let detail = "virtual gamepad injection is supported on Windows hosts only".to_string();
+    #[cfg(not(feature = "media"))]
+    let detail = "media/gamepad backend not compiled; build with --features media".to_string();
+    DoctorCheck {
+        name: "gamepad",
         ok: true,
         detail,
     }
@@ -558,5 +595,13 @@ mod audio_tests {
             super::system_audio_available(true),
             crate::audio::available()
         );
+    }
+
+    #[test]
+    fn gamepad_doctor_check_is_informational_and_non_empty() {
+        let check = super::gamepad_check();
+        assert_eq!(check.name, "gamepad");
+        assert!(check.ok);
+        assert!(!check.detail.is_empty());
     }
 }
