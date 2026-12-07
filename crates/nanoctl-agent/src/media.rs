@@ -1357,6 +1357,13 @@ const HARDWARE_BACKENDS: &[HardwareBackend] = &[
     ),
     #[cfg(target_os = "windows")]
     hardware_backend!(
+        "nvenc",
+        "NVIDIA NVENC (D3D11)",
+        crate::windows_nvenc::WindowsNvencEncoder,
+        codecs: [H264, Hevc, Av1]
+    ),
+    #[cfg(target_os = "windows")]
+    hardware_backend!(
         "media-foundation",
         "Media Foundation hardware MFT",
         crate::windows_encoder::WindowsEncoder,

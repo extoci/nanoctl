@@ -16,6 +16,16 @@ fn main() {
             .std("c11")
             .compile("nanoctl_nvenc");
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var_os("CARGO_FEATURE_MEDIA").is_some()
+    {
+        println!("cargo:rerun-if-changed=src/windows_nvenc.c");
+        println!("cargo:rerun-if-changed=vendor/nvenc/nvEncodeAPI.h");
+        cc::Build::new()
+            .file("src/windows_nvenc.c")
+            .include("vendor/nvenc")
+            .compile("nanoctl_win_nvenc");
+    }
 }
 
 #[cfg(feature = "x264")]
