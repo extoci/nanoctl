@@ -464,10 +464,9 @@ describe("one-command Windows installer", () => {
 
   test("accepts a legacy Administrators-owned config only for an administrator token", async () => {
     const scripts = await Promise.all(
-      [
-        "packaging/windows/install-service.ps1",
-        "packaging/windows/update-agent.ps1",
-      ].map((path) => Bun.file(join(repository, path)).text()),
+      ["packaging/windows/install-service.ps1", "packaging/windows/update-agent.ps1"].map((path) =>
+        Bun.file(join(repository, path)).text(),
+      ),
     );
 
     for (const script of scripts) {
