@@ -343,8 +343,26 @@ impl PooledUdpPacket<'_> {
         self.bytes.as_deref().unwrap_or_default()
     }
 
+    fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        self.bytes.as_mut().unwrap()
+    }
+
     fn len(&self) -> usize {
         self.bytes.as_ref().map_or(0, Vec::len)
+    }
+}
+
+async fn send_datagram_fast(
+    socket: &UdpSocket,
+    buf: &[u8],
+    peer: SocketAddr,
+) -> std::io::Result<usize> {
+    match socket.try_send_to(buf, peer) {
+        Ok(n) => Ok(n),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            socket.send_to(buf, peer).await
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1295,6 +1313,15 @@ impl UdpVideoSink {
     }
 
     async fn pace_video(&self, bytes: usize, is_repair: bool) {
+        self.pace_video_with_hook(bytes, is_repair, || {}).await;
+    }
+
+    async fn pace_video_with_hook(
+        &self,
+        bytes: usize,
+        is_repair: bool,
+        mut before_sleep: impl FnMut(),
+    ) {
         loop {
             let (delay, rate_bps) = {
                 let mut pacing = self.pacing.lock().unwrap();
@@ -1306,6 +1333,7 @@ impl UdpVideoSink {
             if delay.is_zero() {
                 return;
             }
+            before_sleep();
             crate::flight_recorder::record_udp_pacing(crate::flight_recorder::UdpPacingMeta {
                 bytes: bytes as u32,
                 delay_us: delay.as_micros().min(u64::MAX as u128) as u64,
@@ -1314,6 +1342,141 @@ impl UdpVideoSink {
             });
             tokio::time::sleep(delay).await;
         }
+    }
+
+    /// Send all fragments of one encoded video frame while amortizing peer
+    /// lookup, packet-pool checkout, repair-cache locking, and FEC policy/encoding
+    /// across the frame instead of repeating them per fragment.
+    pub async fn send_video_frame(
+        &self,
+        messages: &[Bytes],
+        is_keyframe: bool,
+    ) -> std::io::Result<Option<u64>> {
+        let Some(peer) = *self.peer_addr.read().await else {
+            return Ok(None);
+        };
+        if messages.is_empty() {
+            return Ok(Some(0));
+        }
+        let flags = u8::from(is_keyframe);
+        let mut datagram = checkout_pooled_packet(&self.packet_pool);
+        let mut bytes_sent = 0_u64;
+        let mut repair_flushed = 0_usize;
+
+        for (index, video_msg) in messages.iter().enumerate() {
+            encode_packet_into(
+                PacketKind::Video,
+                flags,
+                self.token,
+                video_msg,
+                datagram.as_mut_vec(),
+            );
+            let datagram_len = datagram.len();
+            self.pace_video_with_hook(datagram_len, false, || {
+                if repair_flushed < index {
+                    let now = Instant::now();
+                    let mut repair = self.repair.lock().unwrap();
+                    for msg in &messages[repair_flushed..index] {
+                        repair.remember(msg, now);
+                    }
+                    repair_flushed = index;
+                }
+            })
+            .await;
+            if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
+                if repair_flushed < index {
+                    let now = Instant::now();
+                    let mut repair = self.repair.lock().unwrap();
+                    for msg in &messages[repair_flushed..index] {
+                        repair.remember(msg, now);
+                    }
+                }
+                crate::flight_recorder::record_udp_socket_error(
+                    crate::flight_recorder::UdpSocketErrorMeta {
+                        op: "send_video",
+                        kind: io_error_kind_label(error.kind()),
+                        raw_os_error: error.raw_os_error(),
+                        bytes: datagram_len as u32,
+                    },
+                );
+                return Err(error);
+            }
+            bytes_sent = bytes_sent.saturating_add(datagram_len as u64);
+        }
+
+        let now = Instant::now();
+        if repair_flushed < messages.len() {
+            let mut repair = self.repair.lock().unwrap();
+            for msg in &messages[repair_flushed..] {
+                repair.remember(msg, now);
+            }
+        }
+
+        if self.peer_supports_video_fec()
+            && let Some((_, frag_key, _, parts, _)) = parse_video_fragment_header(&messages[0])
+        {
+            let parity_count =
+                self.fec_policy
+                    .lock()
+                    .unwrap()
+                    .parity_count(usize::from(parts), frag_key, now);
+            if parity_count > 0 {
+                let parity_packets = {
+                    let mut acc = self.fec_accumulator.lock().unwrap();
+                    let mut out = None;
+                    for video_msg in messages {
+                        if let Some((seq, frag_key, part, parts, chunk)) =
+                            parse_video_fragment_header(video_msg)
+                        {
+                            out = acc.push_and_maybe_encode(
+                                seq,
+                                frag_key,
+                                part,
+                                parts,
+                                chunk,
+                                parity_count,
+                            );
+                        }
+                    }
+                    out
+                };
+                if let Some(batch) = parity_packets {
+                    let mut send_result = Ok(());
+                    for payload in batch.iter() {
+                        encode_packet_into(
+                            PacketKind::VideoFec,
+                            flags,
+                            self.token,
+                            payload,
+                            datagram.as_mut_vec(),
+                        );
+                        let fec_len = datagram.len();
+                        self.pace_video(fec_len, false).await;
+                        if let Err(error) =
+                            send_datagram_fast(&self.socket, datagram.as_slice(), peer).await
+                        {
+                            crate::flight_recorder::record_udp_socket_error(
+                                crate::flight_recorder::UdpSocketErrorMeta {
+                                    op: "send_video_fec",
+                                    kind: io_error_kind_label(error.kind()),
+                                    raw_os_error: error.raw_os_error(),
+                                    bytes: fec_len as u32,
+                                },
+                            );
+                            send_result = Err(error);
+                            break;
+                        }
+                        self.fec_bytes.fetch_add(fec_len as u64, Ordering::Relaxed);
+                    }
+                    self.fec_accumulator
+                        .lock()
+                        .unwrap()
+                        .recycle_parity_storage(batch.into_storage());
+                    send_result?;
+                }
+            }
+        }
+        Ok(Some(bytes_sent))
     }
 
     pub async fn send_video(&self, video_msg: &Bytes, is_keyframe: bool) -> std::io::Result<bool> {
@@ -1329,7 +1492,7 @@ impl UdpVideoSink {
             video_msg,
         );
         self.pace_video(datagram.len(), false).await;
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_video",
@@ -1370,7 +1533,9 @@ impl UdpVideoSink {
                         payload,
                     );
                     self.pace_video(fec_datagram.len(), false).await;
-                    if let Err(error) = self.socket.send_to(fec_datagram.as_slice(), peer).await {
+                    if let Err(error) =
+                        send_datagram_fast(&self.socket, fec_datagram.as_slice(), peer).await
+                    {
                         crate::flight_recorder::record_udp_socket_error(
                             crate::flight_recorder::UdpSocketErrorMeta {
                                 op: "send_video_fec",
@@ -1453,26 +1618,29 @@ impl UdpVideoSink {
         let mut parts_sent = 0_u16;
         let mut bytes_sent = 0_u32;
         let _ = tokio::time::timeout_at(deadline.into(), async {
+            let mut packet = checkout_pooled_packet(&self.packet_pool);
             for (part, message) in messages.iter() {
                 let flags = u8::from(message[4] & 1 != 0);
-                let packet = encode_pooled_packet(
-                    &self.packet_pool,
+                encode_packet_into(
                     PacketKind::Video,
                     flags,
                     self.token,
                     message,
+                    packet.as_mut_vec(),
                 );
-                self.pace_video(packet.len(), true).await;
+                let packet_len = packet.len();
+                self.pace_video(packet_len, true).await;
                 if Instant::now() >= deadline {
                     break;
                 }
-                if let Err(error) = self.socket.send_to(packet.as_slice(), peer).await {
+                if let Err(error) = send_datagram_fast(&self.socket, packet.as_slice(), peer).await
+                {
                     crate::flight_recorder::record_udp_socket_error(
                         crate::flight_recorder::UdpSocketErrorMeta {
                             op: "resend_video",
                             kind: io_error_kind_label(error.kind()),
                             raw_os_error: error.raw_os_error(),
-                            bytes: packet.len() as u32,
+                            bytes: packet_len as u32,
                         },
                     );
                     return Err(error);
@@ -1482,9 +1650,9 @@ impl UdpVideoSink {
                     .unwrap()
                     .mark_repair_sent(sequence, part, Instant::now());
                 self.repair_bytes
-                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                    .fetch_add(packet_len as u64, Ordering::Relaxed);
                 parts_sent = parts_sent.saturating_add(1);
-                bytes_sent = bytes_sent.saturating_add(packet.len() as u32);
+                bytes_sent = bytes_sent.saturating_add(packet_len as u32);
             }
             Ok::<_, std::io::Error>(())
         })
@@ -1514,7 +1682,7 @@ impl UdpVideoSink {
         };
         let datagram =
             encode_audio_pooled_packet(&self.packet_pool, self.token, seq, timestamp, opus);
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_audio",
@@ -1546,7 +1714,7 @@ impl UdpVideoSink {
         let datagram =
             encode_feedback_pooled_packet(&self.packet_pool, self.token, sequence, feedback)
                 .map_err(std::io::Error::other)?;
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_gamepad_feedback",
@@ -4568,6 +4736,163 @@ mod tests {
             parity_wire_bytes + repair_bytes as u64
         );
         assert_eq!(sink.take_video_overhead_bytes(), 0);
+    }
+
+    fn test_video_fragment(
+        seq: u32,
+        key: bool,
+        part: u16,
+        parts: u16,
+        payload_len: usize,
+    ) -> Bytes {
+        let mut msg = Vec::with_capacity(9 + payload_len);
+        msg.extend_from_slice(&seq.to_le_bytes());
+        msg.push(2 | u8::from(key));
+        msg.extend_from_slice(&part.to_le_bytes());
+        msg.extend_from_slice(&parts.to_le_bytes());
+        for i in 0..payload_len {
+            msg.push(((seq as usize + usize::from(part) * 31 + i) & 0xff) as u8);
+        }
+        Bytes::from(msg)
+    }
+
+    #[tokio::test]
+    async fn send_video_frame_matches_send_video_wire_repair_and_fec() {
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(None));
+        let sink = UdpVideoSink::new(host, peer_addr.clone(), 99);
+
+        let frags: Vec<Bytes> = (0..6_u16)
+            .map(|part| test_video_fragment(20, true, part, 6, 1160))
+            .collect();
+        // No peer yet -> Ok(None)
+        assert_eq!(sink.send_video_frame(&frags, true).await.unwrap(), None);
+
+        *peer_addr.write().await = Some(client.local_addr().unwrap());
+        sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+
+        // Collect packets sent via per-fragment send_video for seq 20
+        let mut expected = Vec::new();
+        let mut buf = [0_u8; 2048];
+        for frag in &frags {
+            assert!(sink.send_video(frag, true).await.unwrap());
+        }
+        for _ in 0..8 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            expected.push(buf[..n].to_vec());
+        }
+        let expected_fec_bytes = sink.take_fec_bytes();
+
+        // Now send identical frame via send_video_frame for seq 20
+        let frags2: Vec<Bytes> = (0..6_u16)
+            .map(|part| test_video_fragment(20, true, part, 6, 1160))
+            .collect();
+        let expected_wire: u64 = frags2
+            .iter()
+            .map(|f| (f.len() + UDP_HEADER_LEN) as u64)
+            .sum();
+        let sent_wire = sink.send_video_frame(&frags2, true).await.unwrap().unwrap();
+        assert_eq!(sent_wire, expected_wire);
+
+        let mut actual = Vec::new();
+        for _ in 0..8 {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            actual.push(buf[..n].to_vec());
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(sink.take_fec_bytes(), expected_fec_bytes);
+
+        // Repair cache must serve every part remembered by send_video_frame.
+        let mut request = 20_u32.to_le_bytes().to_vec();
+        request.extend_from_slice(&3_u16.to_le_bytes());
+        sink.resend_video(&request, Instant::now()).await;
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr, payload) = decode_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, PacketKind::Video);
+        assert_eq!(payload, frags2[3].as_ref());
+    }
+
+    #[tokio::test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    async fn benchmark_send_video_frame_gaming_loopback() {
+        let host = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let sink = UdpVideoSink::new(host, peer_addr, 77);
+        sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+
+        // Background drain task so loopback receive buffer never drops/blocks.
+        let drain_client = client.clone();
+        let drain = tokio::spawn(async move {
+            let mut buf = [0_u8; 2048];
+            while drain_client.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        // Realistic gaming frames on 1 Gbps LAN (unthrottled pacing):
+        // 1080p60 delta (35 parts), 1080p60 keyframe (180 parts),
+        // 4K60 delta (80 parts), 4K60 keyframe (220 parts, within FEC shard cap).
+        for &(label, parts, is_key, frames) in &[
+            ("1080p60-delta-35p", 35_u16, false, 200_u32),
+            ("1080p60-keyframe-180p", 180_u16, true, 60_u32),
+            ("4K60-delta-80p", 80_u16, false, 100_u32),
+            ("4K60-keyframe-220p", 220_u16, true, 40_u32),
+        ] {
+            let frame_sets: Vec<Vec<Bytes>> = (0..frames)
+                .map(|seq| {
+                    (0..parts)
+                        .map(|part| test_video_fragment(seq, is_key, part, parts, UDP_VIDEO_CHUNK))
+                        .collect()
+                })
+                .collect();
+            let wire_bytes: usize = frame_sets[0].iter().map(|m| m.len() + UDP_HEADER_LEN).sum();
+
+            // Warmup
+            sink.start_video_frame(wire_bytes, 10_000_000, is_key);
+            for msg in &frame_sets[0] {
+                sink.send_video(msg, is_key).await.unwrap();
+            }
+            sink.finish_video_frame();
+            sink.start_video_frame(wire_bytes, 10_000_000, is_key);
+            sink.send_video_frame(&frame_sets[0], is_key).await.unwrap();
+            sink.finish_video_frame();
+
+            let t0 = Instant::now();
+            for frags in &frame_sets {
+                sink.start_video_frame(wire_bytes, 10_000_000, is_key);
+                for msg in frags {
+                    sink.send_video(msg, is_key).await.unwrap();
+                }
+                sink.finish_video_frame();
+            }
+            let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            for frags in &frame_sets {
+                sink.start_video_frame(wire_bytes, 10_000_000, is_key);
+                sink.send_video_frame(frags, is_key).await.unwrap();
+                sink.finish_video_frame();
+            }
+            let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "[udp-send-frame] {label} ({frames} frames): per_frag={old_ms:.2}ms ({:.3}ms/f) batched_frame={new_ms:.2}ms ({:.3}ms/f) speedup={:.2}x",
+                old_ms / f64::from(frames),
+                new_ms / f64::from(frames),
+                old_ms / new_ms,
+            );
+        }
+
+        drain.abort();
     }
 }
 

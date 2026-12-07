@@ -5751,13 +5751,11 @@ fn spawn_video_inner(
                         .sum();
                     sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
-                        for message in &messages {
-                            let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
-                            if !sink.send_video(message, is_idr).await? {
-                                bail!("UDP peer is unavailable");
-                            }
-                            sent += datagram_len as u64;
-                        }
+                        let Some(bytes_sent) = sink.send_video_frame(&messages, is_idr).await?
+                        else {
+                            bail!("UDP peer is unavailable");
+                        };
+                        sent = bytes_sent;
                         let now = Instant::now();
                         let mut delivery = writer_stats.video_delivery.lock().unwrap();
                         let (first, _) = delivery.unwrap_or((now, now));
