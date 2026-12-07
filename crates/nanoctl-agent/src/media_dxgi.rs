@@ -485,12 +485,24 @@ impl Duplication {
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
             let width = self.width as usize;
-            let row_bytes = width * 4;
-            for y in 0..self.height as usize {
-                let src_row = std::slice::from_raw_parts(src.add(y * row_pitch), row_bytes);
-                let start = y * row_bytes;
-                emit[start..start + row_bytes].copy_from_slice(src_row);
-            }
+            let height = self.height as usize;
+            let src_len = row_pitch
+                .saturating_mul(height.saturating_sub(1))
+                .saturating_add(width * 4);
+            let src_slice = std::slice::from_raw_parts(src, src_len);
+            copy_bgra_region(
+                src_slice,
+                row_pitch,
+                width,
+                CopyBounds {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+                emit,
+                None,
+            );
             context.Unmap(&self.staging, 0);
         }
         Ok(())
@@ -558,32 +570,97 @@ impl Duplication {
             context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
-            let mut logged = log_patches.then(Vec::new);
+            let width = self.width as usize;
+            let height = self.height as usize;
+            let src_len = row_pitch
+                .saturating_mul(height.saturating_sub(1))
+                .saturating_add(width * 4);
+            let src_slice = std::slice::from_raw_parts(src, src_len);
+            let mut logged = log_patches.then(|| Vec::with_capacity(rects.len()));
             for rect in rects {
-                let left = (rect.left.max(0) as usize).min(self.width as usize);
-                let right = (rect.right as usize).min(self.width as usize);
-                let top = (rect.top.max(0) as usize).min(self.height as usize);
-                let bottom = (rect.bottom as usize).min(self.height as usize);
-                for y in top..bottom {
-                    let row_bytes = (right - left) * 4;
-                    let src_row =
-                        std::slice::from_raw_parts(src.add(y * row_pitch + left * 4), row_bytes);
-                    let dst_start = (y * self.width as usize + left) * 4;
-                    let dst_end = dst_start + row_bytes;
-                    emit[dst_start..dst_end].copy_from_slice(src_row);
+                let left = (rect.left.max(0) as usize).min(width);
+                let right = (rect.right.max(0) as usize).min(width);
+                let top = (rect.top.max(0) as usize).min(height);
+                let bottom = (rect.bottom.max(0) as usize).min(height);
+                if left >= right || top >= bottom {
+                    continue;
                 }
+                let bounds = CopyBounds {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
                 if let Some(log) = &mut logged {
-                    let cols = (right - left) * 4;
-                    let mut bytes = Vec::with_capacity(cols * (bottom - top));
-                    for y in top..bottom {
-                        let start = (y * self.width as usize + left) * 4;
-                        bytes.extend_from_slice(&emit[start..start + cols]);
-                    }
+                    let mut bytes = Vec::with_capacity((right - left) * 4 * (bottom - top));
+                    copy_bgra_region(
+                        src_slice,
+                        row_pitch,
+                        width,
+                        bounds,
+                        emit,
+                        Some(&mut bytes),
+                    );
                     log.push((*rect, bytes));
+                } else {
+                    copy_bgra_region(src_slice, row_pitch, width, bounds, emit, None);
                 }
             }
             context.Unmap(&self.staging, 0);
             Ok(logged)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CopyBounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+/// Copies a BGRA rectangle from a mapped D3D11 staging buffer into `emit` and
+/// optionally appends the exact same bytes into `patch_out` in a single pass
+/// while each row is still hot in L1 cache. Uses a single contiguous `memcpy`
+/// when a full-width region has matching pitch.
+#[inline]
+fn copy_bgra_region(
+    src: &[u8],
+    src_pitch: usize,
+    width: usize,
+    bounds: CopyBounds,
+    emit: &mut [u8],
+    mut patch_out: Option<&mut Vec<u8>>,
+) {
+    let CopyBounds {
+        left,
+        top,
+        right,
+        bottom,
+    } = bounds;
+    if left >= right || top >= bottom {
+        return;
+    }
+    let row_bytes = (right - left) * 4;
+    let frame_row_bytes = width * 4;
+    if left == 0 && right == width && src_pitch == frame_row_bytes {
+        let start = top * frame_row_bytes;
+        let len = (bottom - top) * frame_row_bytes;
+        let band = &src[start..start + len];
+        emit[start..start + len].copy_from_slice(band);
+        if let Some(out) = patch_out {
+            out.extend_from_slice(band);
+        }
+        return;
+    }
+    for y in top..bottom {
+        let src_start = y * src_pitch + left * 4;
+        let src_row = &src[src_start..src_start + row_bytes];
+        let dst_start = (y * width + left) * 4;
+        emit[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+        if let Some(out) = patch_out.as_deref_mut() {
+            out.extend_from_slice(src_row);
         }
     }
 }
@@ -957,5 +1034,123 @@ mod tests {
         }
         assert!(!is_recoverable_dxgi_error(DXGI_ERROR_WAIT_TIMEOUT));
         assert!(!is_recoverable_dxgi_error(HRESULT(0x80070057_u32 as i32)));
+    }
+
+    #[test]
+    fn copy_bgra_region_matches_two_pass_reference_for_contiguous_and_pitched_buffers() {
+        for (width, height, pitch_pad, left, top, right, bottom) in [
+            (16usize, 8usize, 0usize, 0, 0, 16, 8),
+            (16, 8, 12, 0, 0, 16, 8),
+            (16, 8, 0, 2, 1, 14, 7),
+            (16, 8, 20, 3, 2, 15, 6),
+        ] {
+            let pitch = width * 4 + pitch_pad;
+            let src: Vec<u8> = (0..pitch * height)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 2)) & 0xFF) as u8)
+                .collect();
+            let mut emit_ref = vec![0xAAu8; width * height * 4];
+            let mut emit_new = emit_ref.clone();
+            let row_bytes = (right - left) * 4;
+            for y in top..bottom {
+                let s = y * pitch + left * 4;
+                let d = (y * width + left) * 4;
+                emit_ref[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+            }
+            let mut patch_ref = Vec::with_capacity(row_bytes * (bottom - top));
+            for y in top..bottom {
+                let d = (y * width + left) * 4;
+                patch_ref.extend_from_slice(&emit_ref[d..d + row_bytes]);
+            }
+            let mut patch_new = Vec::with_capacity(row_bytes * (bottom - top));
+            copy_bgra_region(
+                &src,
+                pitch,
+                width,
+                CopyBounds {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                &mut emit_new,
+                Some(&mut patch_new),
+            );
+            assert_eq!(emit_new, emit_ref);
+            assert_eq!(patch_new, patch_ref);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for DXGI single-pass dirty-region copy"]
+    fn benchmark_dxgi_single_pass_dirty_copy() {
+        let cases = [
+            ("1080p_full_band_with_patch", 1920usize, 1080usize, 0, 0, 1920, 540),
+            ("1080p_scroll_window_with_patch", 1920, 1080, 160, 100, 1760, 980),
+            ("1440p_game_hud_with_patch", 2560, 1440, 0, 900, 2560, 1440),
+            ("4k_full_frame_no_patch", 3840, 2160, 0, 0, 3840, 2160),
+        ];
+        for (name, width, height, left, top, right, bottom) in cases {
+            let pitch = width * 4;
+            let src: Vec<u8> = (0..pitch * height)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 4)) & 0xFF) as u8)
+                .collect();
+            let mut emit_old = vec![0u8; width * height * 4];
+            let mut emit_new = vec![0u8; width * height * 4];
+            let with_patch = !name.contains("no_patch");
+            let row_bytes = (right - left) * 4;
+            let iters = 120usize;
+
+            let mut old_ns = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let start = Instant::now();
+                for y in top..bottom {
+                    let s = y * pitch + left * 4;
+                    let d = (y * width + left) * 4;
+                    emit_old[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                }
+                if with_patch {
+                    let mut bytes = Vec::with_capacity(row_bytes * (bottom - top));
+                    for y in top..bottom {
+                        let d = (y * width + left) * 4;
+                        bytes.extend_from_slice(&emit_old[d..d + row_bytes]);
+                    }
+                    std::hint::black_box(&bytes);
+                }
+                std::hint::black_box(&emit_old);
+                old_ns.push(start.elapsed().as_nanos() as u64);
+            }
+
+            let mut new_ns = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let start = Instant::now();
+                let bounds = CopyBounds {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                if with_patch {
+                    let mut bytes = Vec::with_capacity(row_bytes * (bottom - top));
+                    copy_bgra_region(&src, pitch, width, bounds, &mut emit_new, Some(&mut bytes));
+                    std::hint::black_box(&bytes);
+                } else {
+                    copy_bgra_region(&src, pitch, width, bounds, &mut emit_new, None);
+                }
+                std::hint::black_box(&emit_new);
+                new_ns.push(start.elapsed().as_nanos() as u64);
+            }
+            assert_eq!(emit_old, emit_new);
+
+            old_ns.sort_unstable();
+            new_ns.sort_unstable();
+            let o_p50 = old_ns[iters / 2] as f64 / 1000.0;
+            let o_p95 = old_ns[(iters * 95) / 100] as f64 / 1000.0;
+            let n_p50 = new_ns[iters / 2] as f64 / 1000.0;
+            let n_p95 = new_ns[(iters * 95) / 100] as f64 / 1000.0;
+            eprintln!(
+                "DXGI_COPY {name}: old p50={o_p50:.1}us p95={o_p95:.1}us | new p50={n_p50:.1}us p95={n_p95:.1}us | speedup={:.2}x",
+                o_p50 / n_p50.max(0.001),
+            );
+        }
     }
 }
