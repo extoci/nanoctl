@@ -101,7 +101,10 @@ struct Duplication {
     factory: IDXGIFactory1,
     device: Arc<GpuDevice>,
     duplication: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
+    /// Allocated lazily on the first CPU readback so GPU-direct capture never
+    /// pins a full-monitor staging texture (33 MB at 4K) in RAM/VRAM, and
+    /// automatically recreated if monitor dimensions change.
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
@@ -109,6 +112,11 @@ struct Duplication {
     /// failure paid a full-frame readback on every frame forever.
     gpu_retry: crate::windows_gpu::GpuRetry,
     gpu_frames: Vec<Arc<GpuTexture>>,
+    /// Reusable scratch buffers for `GetFrameDirtyRects` / `GetFrameMoveRects`
+    /// so steady-state 60/120 fps capture performs zero per-frame rect heap
+    /// allocations.
+    dirty_rect_scratch: Vec<RECT>,
+    move_rect_scratch: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     _permit: OutputPermit,
     width: u32,
     height: u32,
@@ -195,34 +203,16 @@ impl Duplication {
                         (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32;
                     let height =
                         (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
-                    let staging_desc = D3D11_TEXTURE2D_DESC {
-                        Width: width,
-                        Height: height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut staging = None;
-                    device
-                        .device()
-                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-                    let staging = staging.context("staging texture creation failed")?;
                     return Ok(Self {
                         factory,
                         device,
                         duplication,
-                        staging,
+                        staging: None,
                         gpu_requested,
                         gpu_retry: crate::windows_gpu::GpuRetry::default(),
                         gpu_frames: Vec::new(),
+                        dirty_rect_scratch: vec![RECT::default(); 256],
+                        move_rect_scratch: vec![DXGI_OUTDUPL_MOVE_RECT::default(); 256],
                         _permit: permit,
                         width,
                         height,
@@ -266,9 +256,8 @@ impl Duplication {
             if info.LastPresentTime == 0 {
                 return Ok(None);
             }
-            let mut rects = self.frame_rects()?;
-            rects.extend(self.frame_move_rects()?);
-            if rects.is_empty() {
+            let dirty_count = self.collect_frame_rects()?;
+            if dirty_count == 0 {
                 return Ok(None);
             }
             let texture = resource
@@ -277,19 +266,30 @@ impl Duplication {
                 .context("acquired resource is not a texture")?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut desc) };
-            if desc.Width != self.width || desc.Height != self.height {
+            let rect_count = if desc.Width != self.width || desc.Height != self.height {
                 self.width = desc.Width;
                 self.height = desc.Height;
                 self.gpu_frames.clear();
+                self.staging = None;
                 // Mode change: treat the whole frame as dirty.
-                rects = vec![RECT {
+                if self.dirty_rect_scratch.is_empty() {
+                    self.dirty_rect_scratch.push(RECT::default());
+                }
+                self.dirty_rect_scratch[0] = RECT {
                     left: 0,
                     top: 0,
                     right: desc.Width as i32,
                     bottom: desc.Height as i32,
-                }];
-            }
-            let dirty = clip_dirty_rects(self.width, self.height, &rects);
+                };
+                1
+            } else {
+                dirty_count
+            };
+            let dirty = clip_dirty_rects(
+                self.width,
+                self.height,
+                &self.dirty_rect_scratch[..rect_count],
+            );
             if self.gpu_requested
                 && self.gpu_retry.cooled(Instant::now())
                 && !latest.gpu_capture_disabled.load(Ordering::Acquire)
@@ -329,7 +329,7 @@ impl Duplication {
                 .filter(|(_, buf)| buf.len() == frame_len)
                 .filter(|(eg, _)| *eg + 1 >= self.log_base && *eg <= self.emit_gen)
                 .max_by_key(|(eg, _)| *eg);
-            let dirty_pixels: u64 = rects
+            let dirty_pixels: u64 = self.dirty_rect_scratch[..rect_count]
                 .iter()
                 .map(|r| {
                     (r.right.max(0) - r.left.max(0)).max(0) as u64
@@ -340,7 +340,7 @@ impl Duplication {
             let (emit, logged, copy_elapsed) = if let Some((buf_gen, mut buf)) = recycled {
                 self.replay_patches(buf_gen, &mut buf);
                 let copy_started = Instant::now();
-                let logged = self.copy_dirty(&texture, &rects, &mut buf, log_patches)?;
+                let logged = self.copy_dirty(&texture, rect_count, &mut buf, log_patches)?;
                 (buf, logged, copy_started.elapsed())
             } else {
                 // Without a recyclable previous emission, read the complete
@@ -350,7 +350,8 @@ impl Duplication {
                 let mut buf = vec![0; frame_len];
                 let copy_started = Instant::now();
                 self.copy_full(&texture, &mut buf)?;
-                let logged = log_patches.then(|| self.frame_patches(&rects, &buf));
+                let logged = log_patches
+                    .then(|| self.frame_patches(&self.dirty_rect_scratch[..rect_count], &buf));
                 (buf, logged, copy_started.elapsed())
             };
             latest
@@ -389,64 +390,108 @@ impl Duplication {
         result
     }
 
-    fn frame_rects(&self) -> Result<Vec<RECT>> {
-        unsafe {
-            let mut rects = vec![RECT::default(); 256];
-            loop {
-                let size = (rects.len() * size_of::<RECT>()) as u32;
-                let mut needed = 0u32;
-                match self
-                    .duplication
-                    .GetFrameDirtyRects(size, rects.as_mut_ptr(), &mut needed)
-                {
-                    Ok(()) => {
-                        rects.truncate(needed as usize / size_of::<RECT>());
-                        return Ok(rects);
-                    }
-                    Err(error) if needed as usize / size_of::<RECT>() > rects.len() => {
-                        rects.resize(needed as usize / size_of::<RECT>(), RECT::default());
-                        if rects.len() > 8192 {
-                            return Err(error.into());
-                        }
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+    fn ensure_staging(&mut self) -> Result<ID3D11Texture2D> {
+        if let Some((w, h, tex)) = &self.staging
+            && *w == self.width
+            && *h == self.height
+        {
+            return Ok(tex.clone());
         }
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width,
+            Height: self.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            self.device
+                .device()
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+        }
+        let staging = staging.context("staging texture creation failed")?;
+        self.staging = Some((self.width, self.height, staging.clone()));
+        Ok(staging)
     }
 
-    fn frame_move_rects(&self) -> Result<Vec<RECT>> {
-        unsafe {
-            let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); 256];
+    /// Populates `self.dirty_rect_scratch[..count]` with both dirty rects and
+    /// move-rect destinations using the persistent scratch buffers.
+    fn collect_frame_rects(&mut self) -> Result<usize> {
+        if self.dirty_rect_scratch.len() < 256 {
+            self.dirty_rect_scratch.resize(256, RECT::default());
+        }
+        let dirty_count = unsafe {
             loop {
-                let size = (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                let size = (self.dirty_rect_scratch.len() * size_of::<RECT>()) as u32;
                 let mut needed = 0u32;
-                match self
-                    .duplication
-                    .GetFrameMoveRects(size, moves.as_mut_ptr(), &mut needed)
-                {
-                    Ok(()) => {
-                        return Ok(moves
-                            .iter()
-                            .take(needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-                            .map(|m| m.DestinationRect)
-                            .collect());
-                    }
+                match self.duplication.GetFrameDirtyRects(
+                    size,
+                    self.dirty_rect_scratch.as_mut_ptr(),
+                    &mut needed,
+                ) {
+                    Ok(()) => break needed as usize / size_of::<RECT>(),
                     Err(error)
-                        if needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>() > moves.len() =>
+                        if needed as usize / size_of::<RECT>() > self.dirty_rect_scratch.len() =>
                     {
-                        moves.resize(
-                            needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>(),
-                            DXGI_OUTDUPL_MOVE_RECT::default(),
-                        );
-                        if moves.len() > 8192 {
+                        let want = needed as usize / size_of::<RECT>();
+                        if want > 8192 {
                             return Err(error.into());
                         }
+                        self.dirty_rect_scratch.resize(want, RECT::default());
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
+        };
+
+        if self.move_rect_scratch.len() < 256 {
+            self.move_rect_scratch
+                .resize(256, DXGI_OUTDUPL_MOVE_RECT::default());
         }
+        let move_count = unsafe {
+            loop {
+                let size =
+                    (self.move_rect_scratch.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+                let mut needed = 0u32;
+                match self.duplication.GetFrameMoveRects(
+                    size,
+                    self.move_rect_scratch.as_mut_ptr(),
+                    &mut needed,
+                ) {
+                    Ok(()) => break needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>(),
+                    Err(error)
+                        if needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()
+                            > self.move_rect_scratch.len() =>
+                    {
+                        let want = needed as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                        if want > 8192 {
+                            return Err(error.into());
+                        }
+                        self.move_rect_scratch
+                            .resize(want, DXGI_OUTDUPL_MOVE_RECT::default());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+
+        let total = dirty_count + move_count;
+        if self.dirty_rect_scratch.len() < total {
+            self.dirty_rect_scratch.resize(total, RECT::default());
+        }
+        for i in 0..move_count {
+            self.dirty_rect_scratch[dirty_count + i] = self.move_rect_scratch[i].DestinationRect;
+        }
+        Ok(total)
     }
 
     fn copy_gpu_frame(&mut self, texture: &ID3D11Texture2D) -> Result<Arc<GpuTexture>> {
@@ -476,12 +521,13 @@ impl Duplication {
     /// Copies the complete current texture into a newly allocated emit buffer.
     /// This is the cold path used when no recyclable previous emission exists.
     fn copy_full(&mut self, texture: &ID3D11Texture2D, emit: &mut [u8]) -> Result<()> {
+        let staging = self.ensure_staging()?;
         unsafe {
             let _guard = self.device.lock_context();
             let context = self.device.context();
-            context.CopySubresourceRegion(&self.staging, 0, 0, 0, 0, texture, 0, None);
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, 0, None);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
             let width = self.width as usize;
@@ -503,7 +549,7 @@ impl Duplication {
                 emit,
                 None,
             );
-            context.Unmap(&self.staging, 0);
+            context.Unmap(&staging, 0);
         }
         Ok(())
     }
@@ -536,10 +582,12 @@ impl Duplication {
     fn copy_dirty(
         &mut self,
         texture: &ID3D11Texture2D,
-        rects: &[RECT],
+        rect_count: usize,
         emit: &mut [u8],
         log_patches: bool,
     ) -> Result<Option<Vec<Patch>>> {
+        let staging = self.ensure_staging()?;
+        let rects = &self.dirty_rect_scratch[..rect_count];
         unsafe {
             let _guard = self.device.lock_context();
             let context = self.device.context();
@@ -556,7 +604,7 @@ impl Duplication {
                     back: 1,
                 };
                 context.CopySubresourceRegion(
-                    &self.staging,
+                    &staging,
                     0,
                     rect.left as u32,
                     rect.top as u32,
@@ -567,7 +615,7 @@ impl Duplication {
                 );
             }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let src = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
             let width = self.width as usize;
@@ -606,7 +654,7 @@ impl Duplication {
                     copy_bgra_region(src_slice, row_pitch, width, bounds, emit, None);
                 }
             }
-            context.Unmap(&self.staging, 0);
+            context.Unmap(&staging, 0);
             Ok(logged)
         }
     }
