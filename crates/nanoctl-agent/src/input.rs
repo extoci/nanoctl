@@ -598,7 +598,7 @@ pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
         };
         // Match dispatch_sequenced's critical whitelist, then validate the
         // complete inner packet with the same parser as unwrapped input.
-        if !matches!(inner.first(), Some(3 | 4 | 5 | 7 | 13)) {
+        if !matches!(inner.first(), Some(3 | 4 | 5 | 6 | 7 | 13)) {
             return false;
         }
         inner
