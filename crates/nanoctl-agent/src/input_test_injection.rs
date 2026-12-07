@@ -102,6 +102,10 @@ impl InputController {
         }
     }
 
+    pub(crate) fn select_mock_display(&mut self) {
+        self.set_display_geometry(1920, 0, 2560, 1440);
+    }
+
     pub(crate) fn mock_injection(&self) -> Option<Mock> {
         self.enigo.mock()
     }
