@@ -61,4 +61,18 @@ describe("extended gamepad golden vectors", () => {
     expect(decodeGamepadFeedback([19, 5, 0, 0])).toBeNull();
     expect(decodeGamepadFeedback([19, 99, 0, 65, ...Array(65).fill(0)])).toBeNull();
   });
+
+  test("round-trips dualSense emulation mode and HD haptics/speaker capabilities", () => {
+    const arrival: GamepadExtendedInput = {
+      type: "gamepad-arrival",
+      slot: 0,
+      controllerKind: "dualSense",
+      emulation: "dualSense",
+      capabilities: 0x03fd,
+    };
+    const encoded = encodeGamepadExtendedInput(arrival);
+    expect(encoded).not.toBeNull();
+    expect([...new Uint8Array(encoded!)]).toEqual([15, 0, 3, 3, 0xfd, 0x03]);
+    expect(decodeGamepadExtendedInput(new Uint8Array(encoded!))).toEqual(arrival);
+  });
 });

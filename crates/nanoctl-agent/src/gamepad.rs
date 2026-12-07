@@ -29,6 +29,7 @@ struct Ds4Buttons {
 enum PadKind {
     Xbox360,
     DualShock4,
+    DualSense,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ impl PadReport {
     fn neutral(kind: PadKind) -> Self {
         Self {
             state: Report::default(),
-            ds4: (kind == PadKind::DualShock4).then(Ds4Buttons::default),
+            ds4: matches!(kind, PadKind::DualShock4 | PadKind::DualSense).then(Ds4Buttons::default),
         }
     }
 }
@@ -284,14 +285,27 @@ impl ExtendedPadState {
     }
 
     fn effective_kind(&self, fallback: PadKind) -> PadKind {
+        self.effective_kind_with_dualsense(fallback, dualsense_available())
+    }
+
+    fn effective_kind_with_dualsense(&self, fallback: PadKind, dualsense: bool) -> PadKind {
         let Some((controller, emulation, _)) = self.arrival else {
             return fallback;
+        };
+        let playstation_target = |native_dualsense: bool| {
+            if native_dualsense && dualsense {
+                PadKind::DualSense
+            } else {
+                PadKind::DualShock4
+            }
         };
         match emulation {
             EmulationMode::Xbox360 => PadKind::Xbox360,
             EmulationMode::DualShock4 => PadKind::DualShock4,
+            EmulationMode::DualSense => playstation_target(true),
             EmulationMode::Auto => match controller {
-                ControllerKind::DualShock4 | ControllerKind::DualSense => PadKind::DualShock4,
+                ControllerKind::DualSense => playstation_target(true),
+                ControllerKind::DualShock4 => PadKind::DualShock4,
                 ControllerKind::Xbox360 => PadKind::Xbox360,
                 ControllerKind::Generic | ControllerKind::Nintendo => fallback,
             },
@@ -422,12 +436,14 @@ impl Gamepads {
             } => {
                 let arrival = (controller_kind, emulation, capabilities);
                 state.arrival = Some(arrival);
-                let ds4_motion_target = emulation == EmulationMode::DualShock4
-                    || (emulation == EmulationMode::Auto
-                        && matches!(
-                            controller_kind,
-                            ControllerKind::DualShock4 | ControllerKind::DualSense
-                        ));
+                let ds4_motion_target = matches!(
+                    emulation,
+                    EmulationMode::DualShock4 | EmulationMode::DualSense
+                ) || (emulation == EmulationMode::Auto
+                    && matches!(
+                        controller_kind,
+                        ControllerKind::DualShock4 | ControllerKind::DualSense
+                    ));
                 for (sensor, capability) in [
                     (crate::gamepad_wire::SensorKind::Gyro, CAPABILITY_GYRO),
                     (crate::gamepad_wire::SensorKind::Accel, CAPABILITY_ACCEL),
@@ -649,6 +665,11 @@ fn apply(
 }
 
 #[cfg(feature = "media")]
+pub fn dualsense_available() -> bool {
+    false
+}
+
+#[cfg(feature = "media")]
 pub fn available() -> bool {
     #[cfg(any(debug_assertions, test))]
     if mock_path().is_some() {
@@ -689,6 +710,7 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
         let kind = match _kind {
             PadKind::Xbox360 => "xbox360",
             PadKind::DualShock4 => "dualShock4",
+            PadKind::DualSense => "dualSense",
         };
         writeln!(out, "{_slot} attached {kind}")?;
         return Ok(Box::new(MockPad {
@@ -729,7 +751,7 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                 }
                 Ok(Box::new(Xbox360Backend { target, feedback }))
             }
-            PadKind::DualShock4 => {
+            PadKind::DualShock4 | PadKind::DualSense => {
                 let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
                 target.plugin().context("ViGEmBus DualShock 4 plugin")?;
                 target
@@ -1779,6 +1801,60 @@ mod tests {
             gamepads.last_snapshot = Some(Instant::now() - Duration::from_secs(5));
             gamepads.neutralize_if_idle(Duration::from_secs(1));
             assert!(gamepads.pads[0].is_none());
+        }
+
+        #[test]
+        fn dualsense_emulation_selects_native_when_available_and_falls_back_to_ds4() {
+            let state = ExtendedPadState {
+                arrival: Some((
+                    ControllerKind::DualSense,
+                    EmulationMode::Auto,
+                    CAPABILITY_GYRO | CAPABILITY_ACCEL,
+                )),
+                ..Default::default()
+            };
+            assert_eq!(
+                state.effective_kind_with_dualsense(PadKind::Xbox360, true),
+                PadKind::DualSense
+            );
+            assert_eq!(
+                state.effective_kind_with_dualsense(PadKind::Xbox360, false),
+                PadKind::DualShock4
+            );
+
+            let explicit = ExtendedPadState {
+                arrival: Some((ControllerKind::Generic, EmulationMode::DualSense, 0)),
+                ..Default::default()
+            };
+            assert_eq!(
+                explicit.effective_kind_with_dualsense(PadKind::Xbox360, true),
+                PadKind::DualSense
+            );
+            assert_eq!(
+                explicit.effective_kind_with_dualsense(PadKind::Xbox360, false),
+                PadKind::DualShock4
+            );
+
+            let mut gamepads = Gamepads::default();
+            gamepads
+                .update_extended(InputMessage::Arrival {
+                    slot: 0,
+                    controller_kind: ControllerKind::DualSense,
+                    emulation: EmulationMode::DualSense,
+                    capabilities: CAPABILITY_GYRO | CAPABILITY_ACCEL,
+                })
+                .unwrap();
+            let feedback = gamepads.take_feedback();
+            assert!(feedback.contains(&FeedbackMessage::SensorRate {
+                slot: 0,
+                sensor: crate::gamepad_wire::SensorKind::Gyro,
+                rate_hz: MOTION_RATE_HZ,
+            }));
+            assert!(feedback.contains(&FeedbackMessage::SensorRate {
+                slot: 0,
+                sensor: crate::gamepad_wire::SensorKind::Accel,
+                rate_hz: MOTION_RATE_HZ,
+            }));
         }
     }
 

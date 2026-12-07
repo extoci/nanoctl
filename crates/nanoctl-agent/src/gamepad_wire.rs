@@ -13,6 +13,14 @@ pub const CAPABILITY_ACCEL: u16 = 0x0010;
 pub const CAPABILITY_RGB_LED: u16 = 0x0020;
 pub const CAPABILITY_BATTERY: u16 = 0x0040;
 pub const CAPABILITY_ADAPTIVE_TRIGGERS: u16 = 0x0080;
+pub const CAPABILITY_HD_HAPTICS: u16 = 0x0100;
+pub const CAPABILITY_SPEAKER: u16 = 0x0200;
+
+pub const GAMEPAD_HAPTICS_HEADER_LEN: usize = 8;
+pub const GAMEPAD_HAPTICS_MAX_SAMPLES_BYTES: usize = 1024;
+pub const HAPTICS_FLAG_PCM16_LE: u8 = 0x01;
+pub const HAPTICS_FLAG_SPEAKER_AUDIO: u8 = 0x02;
+pub const HAPTICS_FLAGS_MASK: u8 = HAPTICS_FLAG_PCM16_LE | HAPTICS_FLAG_SPEAKER_AUDIO;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum ControllerKind {
@@ -51,6 +59,7 @@ pub enum EmulationMode {
     Auto,
     Xbox360,
     DualShock4,
+    DualSense,
 }
 
 impl EmulationMode {
@@ -59,6 +68,7 @@ impl EmulationMode {
             Self::Auto => 0,
             Self::Xbox360 => 1,
             Self::DualShock4 => 2,
+            Self::DualSense => 3,
         }
     }
 
@@ -67,6 +77,7 @@ impl EmulationMode {
             0 => Self::Auto,
             1 => Self::Xbox360,
             2 => Self::DualShock4,
+            3 => Self::DualSense,
             _ => return None,
         })
     }
@@ -216,6 +227,81 @@ pub enum FeedbackMessage {
         slot: u8,
         payload: Vec<u8>,
     },
+}
+
+/// Stereo PCM audio-haptics or controller-speaker frame carried in UDP
+/// `PacketKind::GamepadHaptics` (`0x26`) datagrams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadHapticsFrame {
+    pub slot: u8,
+    pub sequence: u32,
+    pub sample_rate_hz: u16,
+    pub flags: u8,
+    pub samples: Vec<u8>,
+}
+
+pub fn encode_haptics_frame_into(
+    frame: &GamepadHapticsFrame,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    let bytes_per_stereo_frame = if frame.flags & HAPTICS_FLAG_PCM16_LE != 0 {
+        4
+    } else {
+        2
+    };
+    if !valid_slot(frame.slot)
+        || frame.sample_rate_hz == 0
+        || frame.flags & !HAPTICS_FLAGS_MASK != 0
+        || frame.samples.is_empty()
+        || frame.samples.len() > GAMEPAD_HAPTICS_MAX_SAMPLES_BYTES
+        || !frame.samples.len().is_multiple_of(bytes_per_stereo_frame)
+    {
+        return Err("invalid gamepad haptics frame");
+    }
+    out.reserve(GAMEPAD_HAPTICS_HEADER_LEN + frame.samples.len());
+    out.push(frame.slot);
+    out.extend_from_slice(&frame.sequence.to_le_bytes());
+    out.extend_from_slice(&frame.sample_rate_hz.to_le_bytes());
+    out.push(frame.flags);
+    out.extend_from_slice(&frame.samples);
+    Ok(())
+}
+
+pub fn encode_haptics_frame(frame: &GamepadHapticsFrame) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    encode_haptics_frame_into(frame, &mut out)?;
+    Ok(out)
+}
+
+pub fn parse_haptics_frame(data: &[u8]) -> Result<GamepadHapticsFrame, &'static str> {
+    if data.len() <= GAMEPAD_HAPTICS_HEADER_LEN {
+        return Err("truncated gamepad haptics frame");
+    }
+    let slot = data[0];
+    let sequence = u32_at(data, 1);
+    let sample_rate_hz = u16_at(data, 5);
+    let flags = data[7];
+    let samples = &data[GAMEPAD_HAPTICS_HEADER_LEN..];
+    let bytes_per_stereo_frame = if flags & HAPTICS_FLAG_PCM16_LE != 0 {
+        4
+    } else {
+        2
+    };
+    if !valid_slot(slot)
+        || sample_rate_hz == 0
+        || flags & !HAPTICS_FLAGS_MASK != 0
+        || samples.len() > GAMEPAD_HAPTICS_MAX_SAMPLES_BYTES
+        || !samples.len().is_multiple_of(bytes_per_stereo_frame)
+    {
+        return Err("invalid gamepad haptics frame");
+    }
+    Ok(GamepadHapticsFrame {
+        slot,
+        sequence,
+        sample_rate_hz,
+        flags,
+        samples: samples.to_vec(),
+    })
 }
 
 fn valid_slot(slot: u8) -> bool {
@@ -570,6 +656,7 @@ mod tests {
                     "auto" => EmulationMode::Auto,
                     "xbox360" => EmulationMode::Xbox360,
                     "dualShock4" => EmulationMode::DualShock4,
+                    "dualSense" => EmulationMode::DualSense,
                     _ => unreachable!(),
                 },
                 capabilities: value["capabilities"].as_u64().unwrap() as u16,
@@ -749,6 +836,79 @@ mod tests {
             encode_feedback(&FeedbackMessage::AdaptiveTriggers {
                 slot: 0,
                 payload: Vec::new(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dualsense_emulation_and_haptics_frame_round_trip() {
+        let arrival = InputMessage::Arrival {
+            slot: 0,
+            controller_kind: ControllerKind::DualSense,
+            emulation: EmulationMode::DualSense,
+            capabilities: CAPABILITY_RUMBLE
+                | CAPABILITY_TOUCHPAD
+                | CAPABILITY_GYRO
+                | CAPABILITY_ACCEL
+                | CAPABILITY_RGB_LED
+                | CAPABILITY_BATTERY
+                | CAPABILITY_ADAPTIVE_TRIGGERS
+                | CAPABILITY_HD_HAPTICS
+                | CAPABILITY_SPEAKER,
+        };
+        let encoded = encode_input(&arrival).unwrap();
+        assert_eq!(encoded, vec![15, 0, 3, 3, 0xfd, 0x03]);
+        assert_eq!(parse_input(&encoded).unwrap(), arrival);
+
+        let frame = GamepadHapticsFrame {
+            slot: 1,
+            sequence: 42,
+            sample_rate_hz: 3000,
+            flags: 0,
+            samples: vec![0x10, 0xf0, 0x20, 0xe0, 0x30, 0xd0],
+        };
+        let wire = encode_haptics_frame(&frame).unwrap();
+        assert_eq!(wire.len(), GAMEPAD_HAPTICS_HEADER_LEN + 6);
+        assert_eq!(parse_haptics_frame(&wire).unwrap(), frame);
+
+        let speaker_pcm16 = GamepadHapticsFrame {
+            slot: 0,
+            sequence: 7,
+            sample_rate_hz: 24000,
+            flags: HAPTICS_FLAG_PCM16_LE | HAPTICS_FLAG_SPEAKER_AUDIO,
+            samples: vec![0x01, 0x02, 0x03, 0x04],
+        };
+        let wire = encode_haptics_frame(&speaker_pcm16).unwrap();
+        assert_eq!(parse_haptics_frame(&wire).unwrap(), speaker_pcm16);
+
+        assert!(
+            encode_haptics_frame(&GamepadHapticsFrame {
+                slot: 4,
+                sequence: 0,
+                sample_rate_hz: 3000,
+                flags: 0,
+                samples: vec![0, 0],
+            })
+            .is_err()
+        );
+        assert!(
+            encode_haptics_frame(&GamepadHapticsFrame {
+                slot: 0,
+                sequence: 0,
+                sample_rate_hz: 3000,
+                flags: 0,
+                samples: vec![1, 2, 3],
+            })
+            .is_err()
+        );
+        assert!(
+            encode_haptics_frame(&GamepadHapticsFrame {
+                slot: 0,
+                sequence: 0,
+                sample_rate_hz: 3000,
+                flags: 0x04,
+                samples: vec![0, 0],
             })
             .is_err()
         );
