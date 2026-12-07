@@ -1478,13 +1478,10 @@ const H264_WARMUP_AU: &[u8] = include_bytes!("../assets/decoder-warmup.h264");
 const DECODER_PREWARM_TIMEOUT: Duration = Duration::from_millis(250);
 static DECODER_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Starts the one bounded decoder initialization warm-up for a process.
-///
-/// Most of VideoToolbox's first-decoder cost is process-wide hardware and
-/// codec-service initialization, so one tiny universally supported H.264
-/// keyframe also warms later HEVC decoding. Replaying it while signaling and
-/// media startup are already in flight removes that work from the first
-/// presented frame without keeping any decoder resource alive afterward.
+/// Starts at most one decoder warmup worker per process.
+/// The callback wait has a timeout. Native initialization, decode submission,
+/// and destruction may take longer. Connection setup does not wait for this
+/// worker, and any benefit depends on when warmup completes.
 pub(crate) fn spawn_decoder_prewarm() -> bool {
     if DECODER_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
         return false;
