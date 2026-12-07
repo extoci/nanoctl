@@ -414,35 +414,83 @@ impl PipelineStats {
     }
 }
 
-struct EncodeScale(u32);
+#[derive(Clone, Copy)]
+struct EncodeScaleThresholds {
+    down_to_quarter: u32,
+    down_to_half: u32,
+    up_to_half: u32,
+    up_to_full: u32,
+}
 
-impl EncodeScale {
-    fn new(kbps: u32) -> Self {
-        Self(if kbps < 600 {
+impl EncodeScaleThresholds {
+    const fn for_codec(codec: VideoCodec) -> Self {
+        match codec {
+            // AV1 retains 1080p sharpness well below H.264's 1.5 Mbps downscale cliff:
+            // real-time 1080p60 AV1 outperforms 540p upscaled starting around 600 kbps,
+            // so hold full resolution down to 900 kbps (with hysteresis to 1100 kbps)
+            // and reserve quarter-res for links below 350 kbps.
+            VideoCodec::Av1 => Self {
+                down_to_quarter: 350,
+                down_to_half: 900,
+                up_to_half: 500,
+                up_to_full: 1100,
+            },
+            VideoCodec::H264 | VideoCodec::Hevc => Self {
+                down_to_quarter: 600,
+                down_to_half: 1500,
+                up_to_half: 800,
+                up_to_full: 1800,
+            },
+        }
+    }
+
+    const fn initial_divisor(self, kbps: u32) -> u32 {
+        if kbps < self.down_to_quarter {
             4
-        } else if kbps < 1500 {
+        } else if kbps < self.down_to_half {
             2
         } else {
             1
-        })
+        }
+    }
+}
+
+struct EncodeScale {
+    divisor: u32,
+    thresholds: EncodeScaleThresholds,
+}
+
+impl EncodeScale {
+    #[cfg(test)]
+    fn new(kbps: u32) -> Self {
+        Self::for_codec(kbps, VideoCodec::H264)
+    }
+
+    fn for_codec(kbps: u32, codec: VideoCodec) -> Self {
+        let thresholds = EncodeScaleThresholds::for_codec(codec);
+        Self {
+            divisor: thresholds.initial_divisor(kbps),
+            thresholds,
+        }
     }
 
     fn update(&mut self, kbps: u32) -> bool {
-        let previous = self.0;
-        self.0 = match self.0 {
-            1 if kbps < 1500 => Self::new(kbps).0,
-            2 if kbps < 600 => 4,
-            4 if kbps >= 800 => {
-                if kbps >= 1800 {
+        let previous = self.divisor;
+        let t = self.thresholds;
+        self.divisor = match self.divisor {
+            1 if kbps < t.down_to_half => t.initial_divisor(kbps),
+            2 if kbps < t.down_to_quarter => 4,
+            4 if kbps >= t.up_to_half => {
+                if kbps >= t.up_to_full {
                     1
                 } else {
                     2
                 }
             }
-            2 if kbps >= 1800 => 1,
-            _ => self.0,
+            2 if kbps >= t.up_to_full => 1,
+            _ => self.divisor,
         };
-        self.0 != previous
+        self.divisor != previous
     }
 
     /// Update the divisor and report whether the clamped encode size
@@ -459,7 +507,7 @@ impl EncodeScale {
         // the source resolution there turns motion into macroblock loss and
         // reference-chain churn. The divisor is already bitrate-gated with
         // hysteresis, so use it directly and never upscale tiny sources.
-        let divisor = self.0.max(1);
+        let divisor = self.divisor.max(1);
         ((width / divisor).max(2), (height / divisor).max(2))
     }
 }
@@ -5122,7 +5170,7 @@ fn spawn_video_inner(
                 let display_selection_feedback = display_selection_feedback;
                 let mut fps = startup.fps;
                 let mut pacer = DamagePacer::new(fps);
-                let mut scale = EncodeScale::new(startup.bitrate_kbps);
+                let mut scale = EncodeScale::for_codec(startup.bitrate_kbps, quality.codec);
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
                 let mut pending_drain_frames: usize = 0;
@@ -6243,6 +6291,30 @@ mod tests {
         assert!(scale.update(1_900));
         assert_eq!(scale.limits(1920, 1080), (1920, 1080));
         assert_eq!(super::EncodeScale::new(0).limits(0, 1), (2, 2));
+    }
+
+    #[test]
+    fn encode_scale_holds_full_resolution_longer_for_av1_with_hysteresis() {
+        let mut av1 = super::EncodeScale::for_codec(1_200, super::VideoCodec::Av1);
+        // AV1 stays full-res in the 900-1500 kbps band where H.264 drops to half-res.
+        assert_eq!(av1.limits(1920, 1080), (1920, 1080));
+        assert!(!av1.update(900));
+        assert_eq!(av1.limits(1920, 1080), (1920, 1080));
+
+        // Drops to half-res below 900 kbps and requires 1100 kbps hysteresis to recover.
+        assert!(av1.update(850));
+        assert_eq!(av1.limits(1920, 1080), (960, 540));
+        assert!(!av1.update(1_050));
+        assert_eq!(av1.limits(1920, 1080), (960, 540));
+
+        // Drops to quarter-res below 350 kbps and requires 500 kbps to recover to half-res.
+        assert!(av1.update(300));
+        assert_eq!(av1.limits(1920, 1080), (480, 270));
+        assert!(!av1.update(450));
+        assert!(av1.update(550));
+        assert_eq!(av1.limits(1920, 1080), (960, 540));
+        assert!(av1.update(1_150));
+        assert_eq!(av1.limits(1920, 1080), (1920, 1080));
     }
 
     #[test]
