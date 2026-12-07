@@ -784,6 +784,101 @@ mod tests {
     }
 
     #[test]
+    fn cached_probe_invalidation_during_native_drop_releases_admission_waiters() {
+        use super::super::EncoderProbeCache;
+        use crate::config::EncoderPreference;
+
+        struct NativeSession {
+            owner: ThreadId,
+            cache: Arc<EncoderProbeCache>,
+            dropping: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            _local: Rc<()>,
+        }
+        impl Drop for NativeSession {
+            fn drop(&mut self) {
+                assert_eq!(self.owner, thread::current().id());
+                self.cache.invalidate();
+                self.dropping.send(()).unwrap();
+                self.release.recv_timeout(WAIT).unwrap();
+            }
+        }
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let changed = cache.clone();
+        let admission = Admission::new(move || changed.invalidate());
+        let (dropping, dropping_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let worker_cache = cache.clone();
+        let worker_admission = admission.clone();
+        let worker = thread::spawn(move || {
+            worker_cache.probe(EncoderPreference::Auto, || {
+                let session_cache = worker_cache.clone();
+                probe_with(worker_admission, "native", WAIT, move || {
+                    let _session = NativeSession {
+                        owner: thread::current().id(),
+                        cache: session_cache,
+                        dropping,
+                        release: stalled,
+                        _local: Rc::new(()),
+                    };
+                    Ok(("native", "native"))
+                })
+            })
+        });
+        dropping_rx.recv_timeout(WAIT).unwrap();
+        assert!(cache.entries().probes.is_empty());
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Software, || {
+                    Ok(("software-openh264", "OpenH264"))
+                })
+                .unwrap()
+                .0,
+            "software-openh264"
+        );
+        assert!(
+            admission
+                .reserve("other-api", true, Duration::ZERO)
+                .is_err()
+        );
+        let (waiting, waiting_rx) = mpsc::channel();
+        let (acquired, acquired_rx) = mpsc::channel();
+        let waiter_admission = admission.clone();
+        let waiter = thread::spawn(move || {
+            waiting.send(()).unwrap();
+            probe_with(waiter_admission, "other-api", WAIT, move || {
+                acquired.send(()).unwrap();
+                Ok(())
+            })
+        });
+        waiting_rx.recv_timeout(WAIT).unwrap();
+        assert!(acquired_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        acquired_rx.recv_timeout(WAIT).unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(
+            !cache
+                .entries()
+                .probes
+                .contains_key(&EncoderPreference::Auto)
+        );
+        assert_eq!(
+            cache
+                .probe(EncoderPreference::Auto, || {
+                    probe_with(admission.clone(), "native", WAIT, || {
+                        Ok(("recovered", "native"))
+                    })
+                })
+                .unwrap()
+                .0,
+            "recovered"
+        );
+        wait_empty(&admission);
+    }
+
+    #[test]
     fn recoverable_native_open_error_does_not_disable_future_attempts() {
         let admission = Admission::new(|| {});
         assert!(
