@@ -25,13 +25,127 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows::core::{Interface, Ref};
+use windows::core::{IUnknown, Interface, Ref};
 
 const MFT_STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
 const MAX_BUFFERED_MFT_INPUTS: u8 = 4;
 const DEFAULT_H264_REF_FRAMES: u32 = 4;
 const MAX_NV12_SURFACES: usize = 8;
+const MAX_POOLED_INPUT_SAMPLES: usize = 4;
+
+fn com_refcount<T: Interface>(interface: &T) -> u32 {
+    let raw = Interface::as_raw(interface);
+    // SAFETY: `interface` is a valid non-null COM interface whose vtable begins with IUnknown.
+    // Pairing AddRef and Release is a read-only refcount probe that leaves the count unchanged.
+    unsafe {
+        let unknown = IUnknown::from_raw_borrowed(&raw).expect("valid COM interface pointer");
+        let _ = (Interface::vtable(unknown).AddRef)(raw);
+        (Interface::vtable(unknown).Release)(raw)
+    }
+}
+
+struct PooledInputSample {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    capacity: u32,
+}
+
+impl PooledInputSample {
+    fn allocate(capacity: u32) -> Result<Self> {
+        // SAFETY: Media Foundation COM factories return owned interface pointers.
+        unsafe {
+            let buffer =
+                MFCreateMemoryBuffer(capacity).context("cannot allocate an NV12 media buffer")?;
+            let sample = MFCreateSample().context("cannot allocate an input media sample")?;
+            sample.AddBuffer(&buffer)?;
+            Ok(Self {
+                sample,
+                buffer,
+                capacity,
+            })
+        }
+    }
+
+    /// True only when neither the async MFT nor any other caller still holds a COM reference
+    /// to the sample or its backing memory buffer.
+    fn is_exclusively_owned(&self) -> bool {
+        // `self.sample` holds 1 ref (the pool) and `self.buffer` holds 2 refs (the pool + `self.sample`).
+        com_refcount(&self.sample) == 1
+            && com_refcount(&self.buffer) == 2
+            && unsafe {
+                self.sample.GetBufferCount().ok() == Some(1)
+                    && self
+                        .sample
+                        .GetBufferByIndex(0)
+                        .ok()
+                        .is_some_and(|buf| Interface::as_raw(&buf) == Interface::as_raw(&self.buffer))
+            }
+    }
+
+    fn fill(
+        &self,
+        byte_len: usize,
+        length: u32,
+        timestamp: i64,
+        duration: i64,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<IMFSample> {
+        // SAFETY: the locked buffer has capacity >= byte_len and is always unlocked before return.
+        unsafe {
+            self.sample
+                .DeleteAllItems()
+                .context("cannot clear input sample attributes")?;
+            let mut destination = ptr::null_mut();
+            self.buffer
+                .Lock(&mut destination, None, None)
+                .context("cannot lock an NV12 media buffer")?;
+            let output = slice::from_raw_parts_mut(destination, byte_len);
+            let fill_result = fill(output);
+            let unlock_result = self.buffer.Unlock();
+            fill_result?;
+            unlock_result.context("cannot unlock an NV12 media buffer")?;
+            self.buffer
+                .SetCurrentLength(length)
+                .context("cannot set NV12 media buffer length")?;
+            self.sample.SetSampleTime(timestamp)?;
+            self.sample.SetSampleDuration(duration)?;
+        }
+        Ok(self.sample.clone())
+    }
+}
+
+#[derive(Default)]
+struct InputSamplePool {
+    slots: Vec<PooledInputSample>,
+}
+
+impl InputSamplePool {
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn acquire(
+        &mut self,
+        byte_len: usize,
+        timestamp: i64,
+        duration: i64,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<IMFSample> {
+        let length = u32::try_from(byte_len).context("NV12 frame is too large")?;
+        // Resolution changes invalidate old-size buffers immediately.
+        self.slots.retain(|slot| slot.capacity == length);
+        if let Some(slot) = self.slots.iter().find(|slot| slot.is_exclusively_owned()) {
+            return slot.fill(byte_len, length, timestamp, duration, fill);
+        }
+        let slot = PooledInputSample::allocate(length)?;
+        let sample = slot.fill(byte_len, length, timestamp, duration, fill)?;
+        if self.slots.len() < MAX_POOLED_INPUT_SAMPLES {
+            self.slots.push(slot);
+        }
+        Ok(sample)
+    }
+}
 
 fn parse_h264_ref_frames(value: Option<&str>) -> u32 {
     value
@@ -385,6 +499,7 @@ pub struct WindowsEncoder {
     timestamp: i64,
     nv12_scratch: Vec<u8>,
     nv12_scratch_valid: bool,
+    input_pool: InputSamplePool,
     gpu: Option<GpuEncoderState>,
     /// Bounded retry state for GPU-direct input failures. Conversion/sharing
     /// errors are often transient (video-memory pressure, a copy-engine or
@@ -403,6 +518,7 @@ impl Drop for WindowsEncoder {
         if let Some(mut active) = self.active.take() {
             let _ = active.shutdown();
         }
+        self.input_pool.clear();
         self.gpu = None;
     }
 }
@@ -430,6 +546,7 @@ impl WindowsEncoder {
             timestamp: 0,
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
+            input_pool: InputSamplePool::default(),
             gpu: None,
             gpu_retry: crate::windows_gpu::GpuRetry::default(),
         };
@@ -450,6 +567,7 @@ impl FrameEncoder for WindowsEncoder {
         if let Some(mut active) = self.active.take() {
             let _ = active.shutdown();
         }
+        self.input_pool.clear();
         self.gpu = None;
         self.reconfigure = true;
         self.force_keyframe = true;
@@ -576,9 +694,10 @@ impl WindowsEncoder {
             self.nv12_scratch_valid = false;
         }
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
-        let sample = create_input_sample(nv12_len, self.timestamp, duration, |output| {
+        let nv12_scratch = &self.nv12_scratch;
+        let sample = self.input_pool.acquire(nv12_len, self.timestamp, duration, |output| {
             if use_scratch {
-                output.copy_from_slice(&self.nv12_scratch);
+                output.copy_from_slice(nv12_scratch);
                 Ok(())
             } else {
                 crate::nv12::pixels_to_nv12_slice(image.as_raw(), width, height, format, output)
@@ -1358,6 +1477,7 @@ fn receive_encoded_output(
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn create_input_sample(
     byte_len: usize,
     timestamp: i64,
@@ -1600,6 +1720,7 @@ mod tests {
             timestamp: 0,
             nv12_scratch: Vec::new(),
             nv12_scratch_valid: false,
+            input_pool: super::InputSamplePool::default(),
             gpu: None,
             gpu_retry: crate::windows_gpu::GpuRetry::default(),
         };
@@ -1903,5 +2024,126 @@ mod tests {
         retry.reset();
         assert_eq!(retry.failures(), 0);
         assert!(retry.cooled(probe));
+    }
+
+    #[test]
+    fn input_sample_pool_reuses_released_buffers_and_never_clobbers_in_flight_samples() {
+        use super::{InputSamplePool, Interface, MediaFoundationRuntime};
+        let _runtime = MediaFoundationRuntime::start().expect("start Media Foundation");
+        let mut pool = InputSamplePool::default();
+
+        // First acquire allocates slot 0; holding `first` simulates an async MFT still encoding it.
+        let first = pool
+            .acquire(4096, 100, 166_666, |buf| {
+                buf.fill(0x11);
+                Ok(())
+            })
+            .expect("acquire first sample");
+        let first_ptr = Interface::as_raw(&first);
+
+        // Second acquire while `first` is still held MUST allocate a distinct sample.
+        let second = pool
+            .acquire(4096, 200, 166_666, |buf| {
+                buf.fill(0x22);
+                Ok(())
+            })
+            .expect("acquire second sample");
+        let second_ptr = Interface::as_raw(&second);
+        assert_ne!(first_ptr, second_ptr);
+
+        // Dropping `first` returns refcount to 1 so the pool safely reuses slot 0.
+        drop(first);
+        let third = pool
+            .acquire(4096, 300, 166_666, |buf| {
+                buf.fill(0x33);
+                Ok(())
+            })
+            .expect("acquire third sample");
+        assert_eq!(Interface::as_raw(&third), first_ptr);
+
+        // Resolution change evicts old-size slots and allocates a fresh 8192-byte buffer.
+        drop(second);
+        drop(third);
+        let resized = pool
+            .acquire(8192, 400, 166_666, |buf| {
+                buf.fill(0x44);
+                Ok(())
+            })
+            .expect("acquire resized sample");
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.slots[0].capacity, 8192);
+        unsafe {
+            assert_eq!(resized.GetTotalLength().unwrap(), 8192);
+        }
+        drop(resized);
+        pool.clear();
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media windows_encoder::tests::benchmark_mft_input_sample_pool -- --ignored --nocapture"]
+    fn benchmark_mft_input_sample_pool() {
+        use super::{InputSamplePool, Instant, MediaFoundationRuntime, create_input_sample};
+        let _runtime = MediaFoundationRuntime::start().expect("start Media Foundation");
+
+        let workloads = [
+            ("1080p60 NV12 (3.1 MB)", 1920usize * 1080 * 3 / 2),
+            ("1440p60 NV12 (5.5 MB)", 2560usize * 1440 * 3 / 2),
+            ("4K60    NV12 (12.4 MB)", 3840usize * 2160 * 3 / 2),
+        ];
+
+        for (label, nv12_len) in workloads {
+            let mut source = vec![0u8; nv12_len];
+            for (i, b) in source.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8;
+            }
+            let iters = 60usize;
+
+            let mut old_us = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let start = Instant::now();
+                let sample = create_input_sample(nv12_len, i as i64 * 166_666, 166_666, |out| {
+                    out.copy_from_slice(&source);
+                    Ok(())
+                })
+                .unwrap();
+                std::hint::black_box(&sample);
+                drop(sample);
+                old_us.push(start.elapsed().as_nanos() as f64 / 1000.0);
+            }
+            old_us.sort_by(|a, b| a.total_cmp(b));
+
+            let mut pool = InputSamplePool::default();
+            // Warm up 1 frame
+            let _ = pool
+                .acquire(nv12_len, 0, 166_666, |out| {
+                    out.copy_from_slice(&source);
+                    Ok(())
+                })
+                .unwrap();
+            let mut new_us = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let start = Instant::now();
+                let sample = pool
+                    .acquire(nv12_len, i as i64 * 166_666, 166_666, |out| {
+                        out.copy_from_slice(&source);
+                        Ok(())
+                    })
+                    .unwrap();
+                std::hint::black_box(&sample);
+                drop(sample);
+                new_us.push(start.elapsed().as_nanos() as f64 / 1000.0);
+            }
+            pool.clear();
+            new_us.sort_by(|a, b| a.total_cmp(b));
+
+            let old_p50 = old_us[iters / 2];
+            let old_p95 = old_us[(iters * 95) / 100];
+            let new_p50 = new_us[iters / 2];
+            let new_p95 = new_us[(iters * 95) / 100];
+            println!(
+                "{label} | old P50={old_p50:.1}us P95={old_p95:.1}us | new P50={new_p50:.1}us P95={new_p95:.1}us ({:.2}x)",
+                old_p50 / new_p50.max(0.01)
+            );
+        }
     }
 }
