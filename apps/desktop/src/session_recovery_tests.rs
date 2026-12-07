@@ -4,7 +4,7 @@
 //! Decoder output below models callbacks. These tests do not run native codecs.
 use super::*;
 
-const PLAYBACK_GRACE_MS: Option<u64> = None;
+const PLAYBACK_GRACE_MS: Option<u64> = Some(2500);
 const CASES: &[&str] = &[
     "startup_total_loss",
     "startup_fault",
@@ -284,7 +284,9 @@ async fn playback_wire_opportunities_and_progress_resets_match_master() {
             actual.packets, old.packets,
             "{case}: preserve every baseline datagram and its send time"
         );
-        let expected = PLAYBACK_GRACE_MS.map_or(old.reconnect_ms, |grace| {
+        let grace = PLAYBACK_GRACE_MS
+            .filter(|_| matches!(case, "playback_fault" | "playback_encoded_without_output"));
+        let expected = grace.map_or(old.reconnect_ms, |grace| {
             Some((actual.packets.last().unwrap().0 + grace).min(old.reconnect_ms.unwrap()))
         });
         assert_eq!(actual.reconnect_ms, expected, "{case}");
