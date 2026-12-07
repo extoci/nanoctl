@@ -1775,9 +1775,13 @@ pub struct UdpHostSession {
     input: Option<Arc<std::sync::Mutex<crate::input::InputController>>>,
     #[cfg(feature = "media")]
     controls: UdpControls,
+    #[cfg(all(test, feature = "media"))]
+    input_maintenance_contended: Arc<AtomicBool>,
     #[cfg(test)]
     test_sink: Arc<UdpVideoSink>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "media")]
+    input_thread: Option<crate::input_thread::InputReceiverThread>,
 }
 
 #[cfg(feature = "udp")]
@@ -1838,6 +1842,8 @@ impl UdpHostSession {
         };
 
         let mut tasks = Vec::new();
+        #[cfg(all(test, feature = "media"))]
+        let input_maintenance_contended = Arc::new(AtomicBool::new(false));
         #[cfg(not(feature = "media"))]
         let _ = (outgoing, allow_remote_input, allow_clipboard);
         #[cfg(feature = "media")]
@@ -1901,6 +1907,11 @@ impl UdpHostSession {
             cfg!(feature = "media") && client_wants_audio && audio_output.is_some();
 
         #[cfg(feature = "media")]
+        let input_thread = controls.input.as_ref().and_then(|input| {
+            crate::input_thread::spawn(bind_ip, token, input.udp_sender(), shutdown_rx.clone())
+        });
+
+        #[cfg(feature = "media")]
         if let Some(output) = audio_output
             && client_wants_audio
         {
@@ -1921,6 +1932,8 @@ impl UdpHostSession {
             let mut stop = shutdown_rx.clone();
             let outgoing = outgoing.clone();
             let feedback_sink = udp_sink.clone();
+            #[cfg(test)]
+            let input_maintenance_contended = input_maintenance_contended.clone();
             tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 loop {
@@ -1928,7 +1941,17 @@ impl UdpHostSession {
                         _ = stop.changed() => break,
                         _ = tick.tick() => {
                             let feedbacks = {
-                                let mut guard = input_ctrl.lock().unwrap();
+                                let mut guard = match input_ctrl.try_lock() {
+                                    Ok(guard) => guard,
+                                    Err(std::sync::TryLockError::WouldBlock) => {
+                                        #[cfg(test)]
+                                        input_maintenance_contended.store(true, Ordering::Release);
+                                        // The controller may be in an OS input call.
+                                        // Retry next tick without blocking socket progress.
+                                        continue;
+                                    }
+                                    Err(error) => panic!("input controller lock poisoned: {error}"),
+                                };
                                 if revoked.load(Ordering::Acquire) { break; }
                                 guard.pump_key_repeats(Instant::now());
                                 guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
@@ -2234,9 +2257,13 @@ impl UdpHostSession {
             input,
             #[cfg(feature = "media")]
             controls,
+            #[cfg(all(test, feature = "media"))]
+            input_maintenance_contended,
             #[cfg(test)]
             test_sink: udp_sink,
             tasks,
+            #[cfg(feature = "media")]
+            input_thread,
         })
     }
 
@@ -2375,6 +2402,8 @@ impl UdpHostSession {
     pub async fn close(mut self) {
         let _ = self.shutdown.send(true);
         #[cfg(feature = "media")]
+        drop(self.input_thread.take());
+        #[cfg(feature = "media")]
         {
             self.connection_state.send_replace(ConnectionState::Closed);
             self.revoke_input();
@@ -2390,6 +2419,8 @@ impl UdpHostSession {
 impl Drop for UdpHostSession {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
+        #[cfg(feature = "media")]
+        drop(self.input_thread.take());
         #[cfg(feature = "media")]
         self.revoke_input();
         for task in &self.tasks {
@@ -2438,7 +2469,11 @@ impl UdpControls {
             if reliable && input.try_fast_reliable_input(bytes) {
                 return;
             }
-            input.send(Bytes::copy_from_slice(bytes), reliable).await;
+            if reliable {
+                input.send(Bytes::copy_from_slice(bytes), true).await;
+            } else {
+                input.udp_sender().send(bytes).await;
+            }
         } else if reliable && bytes.first() == Some(&10) {
             // Display selection also belongs to view-only sessions.
             if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())
@@ -2454,6 +2489,219 @@ impl UdpControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn both_input_sockets_preserve_wheel_backfill_and_recovery_during_worker_contention() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            true,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let input = session
+            .input
+            .as_ref()
+            .expect("input controller unavailable")
+            .clone();
+        let next = input.lock().unwrap().sequenced_next_shared();
+        let dedicated_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dedicated_address = dedicated_socket.local_addr().unwrap();
+        let dedicated = crate::input_thread::spawn_on_socket(
+            dedicated_socket,
+            session.token,
+            Duration::ZERO,
+            session.controls.input.as_ref().unwrap().udp_sender(),
+            session.shutdown.subscribe(),
+        )
+        .unwrap();
+        let main_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), session.port());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Confirm both receivers and the client's I/O registration before
+        // forcing contention. These packets do not admit or dispatch input.
+        let mut buf = [0; 2048];
+        for (address, kind, expected) in [
+            (main_address, PacketKind::Hello, PacketKind::HelloAck),
+            (dedicated_address, PacketKind::Ping, PacketKind::Pong),
+        ] {
+            client
+                .send_to(&encode_packet(kind, 0, session.token, &[]), address)
+                .await
+                .unwrap();
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                    .await
+                    .expect("input socket did not become ready")
+                    .unwrap();
+            let (header, payload) = decode_packet(&buf[..len]).unwrap();
+            assert_eq!(from, address);
+            assert_eq!(header.kind, expected);
+            assert!(payload.is_empty());
+        }
+        session
+            .input_maintenance_contended
+            .store(false, Ordering::Release);
+        let (locked, acquired) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = input.lock().unwrap();
+            let _ = locked.send(());
+            blocked.recv_timeout(Duration::from_secs(5))
+        });
+        acquired.await.unwrap();
+        // Exercise maintenance while the real controller is held. One session
+        // runtime worker makes a blocking maintenance lock stop the main socket.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !session.input_maintenance_contended.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("maintenance did not observe controller contention");
+        let packet = |sequence: u32| {
+            let mut bytes = vec![crate::session_input::BINARY_SEQUENCED_INPUT];
+            bytes.extend_from_slice(&sequence.to_le_bytes());
+            // A zero-delta wheel exercises the current kind-4 wrapper without
+            // injecting a key, button, scroll, or pointer movement.
+            bytes.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0x40]);
+            bytes
+        };
+        for (address, sequence) in [
+            (main_address, 3),
+            (dedicated_address, 2),
+            (main_address, 3),
+            (dedicated_address, 1),
+        ] {
+            client
+                .send_to(
+                    &encode_packet(PacketKind::Input, 0, session.token, &packet(sequence)),
+                    address,
+                )
+                .await
+                .unwrap();
+            // A Pong from the same socket proves its earlier admission returned
+            // while the actual input worker still waits for the controller.
+            client
+                .send_to(
+                    &encode_packet(PacketKind::Ping, 0, session.token, b"admitted"),
+                    address,
+                )
+                .await
+                .unwrap();
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("no Pong for input sequence {sequence} on {address}: {error}")
+                    })
+                    .unwrap();
+            let (header, payload) = decode_packet(&buf[..len]).unwrap();
+            assert_eq!(from, address);
+            assert_eq!(header.kind, PacketKind::Pong);
+            assert_eq!(payload, b"admitted");
+        }
+        assert_eq!(next.load(Ordering::Acquire), 0);
+        // The missing first event arrives through the real reliable fallback.
+        // Its kind 20 wrapper must survive queue admission to close the gap.
+        session.handle_reliable_control(&packet(0)).await;
+        release.send(()).unwrap();
+        blocker
+            .await
+            .unwrap()
+            .expect("controller contention ended before reliable backfill");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while next.load(Ordering::Acquire) != 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sequenced UDP input was lost before reliable backfill");
+        // Every completed sequence must be filtered on both socket senders.
+        let sender = session.controls.input.as_ref().unwrap().udp_sender();
+        assert!(!sender.send(&packet(1)).await);
+        assert!(!sender.clone().send(&packet(2)).await);
+        assert_eq!(next.load(Ordering::Acquire), 4);
+        let mut recovery = vec![crate::session_input::BINARY_INPUT_RECOVERY];
+        recovery.extend_from_slice(&6_u32.to_le_bytes());
+        // Both socket routes must keep recovery on the reliable transport.
+        // Sequence 4 is lost. Sequence 5 precedes recovery; 7 must wait for it.
+        for (address, sequence) in [(main_address, 5), (dedicated_address, 7)] {
+            for payload in [&packet(sequence)[..], &recovery] {
+                client
+                    .send_to(
+                        &encode_packet(PacketKind::Input, 0, session.token, payload),
+                        address,
+                    )
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_to(
+                    &encode_packet(PacketKind::Ping, 0, session.token, b"recovery pending"),
+                    address,
+                )
+                .await
+                .unwrap();
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (header, payload) = decode_packet(&buf[..len]).unwrap();
+            assert_eq!(from, address);
+            assert_eq!(header.kind, PacketKind::Pong);
+            assert_eq!(payload, b"recovery pending");
+        }
+        assert!(!sender.send(&recovery).await);
+        assert_eq!(next.load(Ordering::Acquire), 4);
+        session.handle_reliable_control(&recovery).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while next.load(Ordering::Acquire) != 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reliable recovery did not release buffered wheel input");
+        // Stale copies cannot re-open the skipped range on either socket.
+        for address in [main_address, dedicated_address] {
+            for sequence in [0, 4, 5, 6, 7] {
+                assert!(!sender.send(&packet(sequence)).await);
+                client
+                    .send_to(
+                        &encode_packet(PacketKind::Input, 0, session.token, &packet(sequence)),
+                        address,
+                    )
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_to(
+                    &encode_packet(PacketKind::Ping, 0, session.token, b"late copies"),
+                    address,
+                )
+                .await
+                .unwrap();
+            let (len, from) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let (header, payload) = decode_packet(&buf[..len]).unwrap();
+            assert_eq!(from, address);
+            assert_eq!(header.kind, PacketKind::Pong);
+            assert_eq!(payload, b"late copies");
+        }
+        session.handle_reliable_control(&packet(5)).await;
+        assert_eq!(next.load(Ordering::Acquire), 8);
+        drop(dedicated);
+        let _reused = std::net::UdpSocket::bind(dedicated_address)
+            .expect("dedicated receiver leaked its socket");
+    }
 
     #[cfg(feature = "udp")]
     #[tokio::test]
