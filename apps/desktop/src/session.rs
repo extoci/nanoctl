@@ -169,6 +169,8 @@ struct ResumeState {
     critical_input_sequence: u32,
 }
 
+const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 // Cold capability discovery can try AV1, HEVC, then H.264. Each codec can
 // enumerate several hardware MFTs with a two-second startup budget per candidate,
 // in addition to activation/destruction and waiting for the shared probe worker.
@@ -214,6 +216,7 @@ async fn connect_loop(
                 &mut resume,
                 generation,
                 SIGNALING_STAGE_TIMEOUT,
+                UDP_HANDSHAKE_TIMEOUT,
             );
             tokio::pin!(connection);
             loop {
@@ -843,6 +846,7 @@ async fn connect_once(
     resume: &mut ResumeState,
     generation: u64,
     signaling_timeout: Duration,
+    udp_handshake_timeout: Duration,
 ) -> Result<String> {
     let trace = Arc::new(ConnectTrace::new(events.session_id));
     trace.mark("connect_start");
@@ -1115,7 +1119,7 @@ async fn connect_once(
             .context("Failed to recover input after control resume")?;
     }
 
-    // Repeat UDP Hello until HelloAck arrives (8 s timeout). The first few
+    // Repeat UDP Hello until HelloAck arrives or its startup wait expires. The first few
     // retries are closer together because losing the initial exchange otherwise
     // adds a whole 50 ms cadence before media startup can even begin.
     let hello_pkt = encode_udp_packet(
@@ -1132,7 +1136,7 @@ async fn connect_once(
     let (hello_ack_flags, handshake_rtt) = loop {
         tokio::select! {
             _ = hello_tick.tick() => {
-                if handshake_start.elapsed() > Duration::from_secs(8) {
+                if handshake_start.elapsed() > udp_handshake_timeout {
                     return Err(anyhow!("UDP handshake timed out"));
                 }
                 if udp_hello_tick_due(hello_tick_index) {
@@ -3353,6 +3357,7 @@ mod tests {
                 &mut ResumeState::default(),
                 1,
                 SIGNALING_STAGE_TIMEOUT,
+                UDP_HANDSHAKE_TIMEOUT,
             ),
         )
         .await
@@ -3505,6 +3510,7 @@ mod tests {
                 &mut resume,
                 1,
                 SIGNALING_STAGE_TIMEOUT,
+                UDP_HANDSHAKE_TIMEOUT,
             ),
         )
         .await
@@ -3879,6 +3885,7 @@ mod tests {
                     &mut resume,
                     attempt + 1,
                     SIGNALING_STAGE_TIMEOUT,
+                    UDP_HANDSHAKE_TIMEOUT,
                 ),
             )
             .await;
@@ -3994,6 +4001,7 @@ mod tests {
                 &mut resume,
                 2,
                 SIGNALING_STAGE_TIMEOUT,
+                UDP_HANDSHAKE_TIMEOUT,
             );
             tokio::pin!(connection);
             tokio::select! {
@@ -4064,6 +4072,7 @@ mod tests {
             &mut ResumeState::default(),
             1,
             SIGNALING_STAGE_TIMEOUT,
+            UDP_HANDSHAKE_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -4663,6 +4672,7 @@ mod tests {
             &mut ResumeState::default(),
             1,
             Duration::from_millis(20),
+            UDP_HANDSHAKE_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -4731,6 +4741,7 @@ mod tests {
             &mut ResumeState::default(),
             1,
             SIGNALING_STAGE_TIMEOUT,
+            UDP_HANDSHAKE_TIMEOUT,
         )
         .await;
         if result.is_err() {
@@ -4824,6 +4835,7 @@ mod tests {
             &mut ResumeState::default(),
             1,
             Duration::from_millis(20),
+            UDP_HANDSHAKE_TIMEOUT,
         )
         .await
         .unwrap_err();
@@ -4832,6 +4844,87 @@ mod tests {
                 .to_string()
                 .contains("Timed out waiting for UDP session readiness")
         );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_handshake_timeout_cancels_an_unreachable_candidate() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dead_udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_udp_port = dead_udp.local_addr().unwrap().port();
+        drop(dead_udp);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = serde_json::json!({
+                "type":"hello",
+                "sessionId":"test",
+                "host":{
+                    "hostName":"test",
+                    "remoteInput":true,
+                    "udpTransport":true,
+                    "viewer":{"mayControl":true},
+                    "capabilities":{
+                        "protocolVersion":2,
+                        "codecs":["h264"]
+                    }
+                }
+            });
+            ws.send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let _udp_start = ws.next().await;
+            let ready = serde_json::json!({
+                "type":"udp-ready",
+                "address":"127.0.0.1",
+                "port":dead_udp_port,
+                "token":format!("{dead_udp_port:016x}"),
+                "codec":"h264",
+                "audio":false,
+                "mtu":1160,
+                "videoRepair":true
+            });
+            ws.send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(ws);
+        });
+        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}"), true).unwrap();
+        let (events_tx, _events_rx) = async_channel::unbounded();
+        let events = SessionEvents {
+            session_id: 1,
+            sender: events_tx,
+        };
+        let settings = HostSettings {
+            codec: None,
+            max_fps: None,
+            max_bitrate_kbps: None,
+            clipboard: None,
+        };
+        let (_commands_tx, commands_rx) = async_channel::bounded(1);
+        let mut gamepad_task = SessionTask(None);
+        let mut failed_codecs = FailedCodecs::default();
+        let started = Instant::now();
+        let error = connect_once(
+            &endpoint,
+            &events,
+            &settings,
+            &commands_rx,
+            &mut gamepad_task,
+            &mut failed_codecs,
+            &mut ResumeState::default(),
+            1,
+            SIGNALING_STAGE_TIMEOUT,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("UDP handshake timed out"));
         assert!(started.elapsed() < Duration::from_millis(500));
         server.abort();
     }
