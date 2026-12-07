@@ -475,18 +475,21 @@ mod raw_input_probe {
                     buttons: 0,
                     wheel_delta: raw_delta,
                     delta: (0, 0),
+                    wheel: (0, 0),
                 },
                 Packet::Mouse {
                     relative: true,
                     buttons: 0x0800,
                     wheel_delta: raw_delta,
                     delta: (0, 0),
+                    wheel: (0, 0),
                 },
                 Packet::Mouse {
                     relative: true,
                     buttons: 0x0400,
                     wheel_delta: raw_delta + 1,
                     delta: (0, 0),
+                    wheel: (0, 0),
                 },
             ] {
                 probe.observe(packet, received);
@@ -498,6 +501,7 @@ mod raw_input_probe {
                     buttons: 0x0400,
                     wheel_delta: raw_delta,
                     delta: (0, 0),
+                    wheel: (0, 0),
                 },
                 received,
             );
