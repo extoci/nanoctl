@@ -1513,73 +1513,95 @@ async fn connect_once(
         let _ = socket.send(&pkt).await;
     }
 
+    const UDP_RECV_BATCH_LIMIT: usize = 64;
+
     let result: Result<String> = loop {
         tokio::select! {
             recv = socket.recv(&mut recv_buf) => {
-                let len = match recv {
-                    Ok(n) => n,
+                let mut next_len = match recv {
+                    Ok(n) => Some(n),
                     Err(e) => break Err(e.into()),
                 };
-                udp_bytes_since_stats = udp_bytes_since_stats.saturating_add(len as u64);
-                let now = Instant::now();
-                let Some((header, payload)) = decode_udp_packet(&recv_buf[..len]) else {
-                    continue;
-                };
-                if header.token != token {
-                    continue;
-                }
-                last_received = now;
-                match header.kind {
-                    UdpPacketKind::Pong => {
-                        if payload.len() >= 8 {
-                            let sent_ms = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-                            if let Some(sample_ms) = rtt.record_pong(sent_ms, now) {
-                                video.update_rtt_ms(Some(sample_ms as f64), now);
-                                if let Some(wire_rtt) = rtt.wire_rtt_ms(now) {
-                                    let pkt = encode_udp_packet(
-                                        UdpPacketKind::RttReport,
-                                        0,
-                                        token,
-                                        &encode_rtt_report(wire_rtt),
-                                    );
-                                    let _ = socket.send(&pkt).await;
+                let mut processed = 0usize;
+                let mut fatal_err: Option<std::io::Error> = None;
+                while let Some(len) = next_len {
+                    // Decode/apply can await, so later datagrams in the batch need
+                    // their own timestamp for RTT, jitter and repair timing.
+                    let now = Instant::now();
+                    udp_bytes_since_stats = udp_bytes_since_stats.saturating_add(len as u64);
+                    if let Some((header, payload)) = decode_udp_packet(&recv_buf[..len])
+                        && header.token == token
+                    {
+                        last_received = now;
+                        match header.kind {
+                            UdpPacketKind::Pong => {
+                                if payload.len() >= 8 {
+                                    let sent_ms =
+                                        u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                                    if let Some(sample_ms) = rtt.record_pong(sent_ms, now) {
+                                        video.update_rtt_ms(Some(sample_ms as f64), now);
+                                        if let Some(wire_rtt) = rtt.wire_rtt_ms(now) {
+                                            let pkt = encode_udp_packet(
+                                                UdpPacketKind::RttReport,
+                                                0,
+                                                token,
+                                                &encode_rtt_report(wire_rtt),
+                                            );
+                                            let _ = socket.send(&pkt).await;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    UdpPacketKind::Video => {
-                        let actions = video.receive(payload, now);
-                        for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
-                        }
-                    }
-                    UdpPacketKind::VideoFec => {
-                        let actions = video.receive_fec(payload, now);
-                        for action in actions {
-                            apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
-                        }
-                    }
-                    UdpPacketKind::Audio => {
-                        if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
-                            if let Some(player) = &mut audio_player {
-                                player.push_packet(seq, ts, opus, now);
-                            } else if audio_startup.is_some() {
-                                buffer_startup_audio_packet(
-                                    &mut pending_audio_startup,
-                                    seq,
-                                    ts,
-                                    opus,
-                                    now,
-                                );
+                            UdpPacketKind::Video => {
+                                let actions = video.receive(payload, now);
+                                for action in actions {
+                                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
+                                }
                             }
+                            UdpPacketKind::VideoFec => {
+                                let actions = video.receive_fec(payload, now);
+                                for action in actions {
+                                    apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
+                                }
+                            }
+                            UdpPacketKind::Audio => {
+                                if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
+                                    if let Some(player) = &mut audio_player {
+                                        player.push_packet(seq, ts, opus, now);
+                                    } else if audio_startup.is_some() {
+                                        buffer_startup_audio_packet(
+                                            &mut pending_audio_startup,
+                                            seq,
+                                            ts,
+                                            opus,
+                                            now,
+                                        );
+                                    }
+                                }
+                            }
+                            UdpPacketKind::GamepadFeedback => {
+                                if let Some(feedback) = feedback_validator.accept(payload) {
+                                    let _ = feedback_tx.try_send(feedback);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    UdpPacketKind::GamepadFeedback => {
-                        if let Some(feedback) = feedback_validator.accept(payload) {
-                            let _ = feedback_tx.try_send(feedback);
+                    processed += 1;
+                    if processed >= UDP_RECV_BATCH_LIMIT {
+                        break;
+                    }
+                    match socket.try_recv(&mut recv_buf) {
+                        Ok(n) => next_len = Some(n),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            fatal_err = Some(e);
+                            break;
                         }
                     }
-                    _ => {}
+                }
+                if let Some(e) = fatal_err {
+                    break Err(e.into());
                 }
             }
             ws_msg = read.next() => {
@@ -7842,6 +7864,108 @@ mod tests {
                 format!("{text}\n"),
             )
             .unwrap();
+        }
+
+        #[tokio::test]
+        #[ignore = "UDP batch drain loopback benchmark"]
+        async fn bench_udp_recv_batch_drain() {
+            let rx_sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )
+            .unwrap();
+            rx_sock.set_nonblocking(true).unwrap();
+            rx_sock.set_recv_buffer_size(4 * 1024 * 1024).unwrap();
+            rx_sock
+                .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            let rx_std: std::net::UdpSocket = rx_sock.into();
+            let rx_addr = rx_std.local_addr().unwrap();
+            let tx_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            tx_std.connect(rx_addr).unwrap();
+            rx_std.connect(tx_std.local_addr().unwrap()).unwrap();
+            let rx = tokio::net::UdpSocket::from_std(rx_std).unwrap();
+
+            let pkt = [0xabu8; 1200];
+            let mut buf = [0u8; 2048];
+            let mut tick1 = tokio::time::interval(Duration::from_millis(250));
+            let mut tick2 = tokio::time::interval(Duration::from_millis(10));
+            let mut tick3 = tokio::time::interval(Duration::from_secs(1));
+
+            for (label, burst) in [
+                ("1080p60 delta (45 pkts)", 45usize),
+                ("4K60 IDR (250 pkts)", 250usize),
+            ] {
+                let iters = 100usize;
+                let mut single_us = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    for _ in 0..burst {
+                        tx_std.send(&pkt).unwrap();
+                    }
+                    let t0 = Instant::now();
+                    let mut count = 0;
+                    while count < burst {
+                        tokio::select! {
+                            res = rx.recv(&mut buf) => {
+                                std::hint::black_box(res.unwrap());
+                                let _ = Instant::now();
+                                count += 1;
+                            }
+                            _ = tick1.tick() => {}
+                            _ = tick2.tick() => {}
+                            _ = tick3.tick() => {}
+                        }
+                    }
+                    single_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                }
+
+                let mut batch_us = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    for _ in 0..burst {
+                        tx_std.send(&pkt).unwrap();
+                    }
+                    let t0 = Instant::now();
+                    let mut count = 0;
+                    while count < burst {
+                        tokio::select! {
+                            res = rx.recv(&mut buf) => {
+                                let mut next = Some(res.unwrap());
+                                let _now = Instant::now();
+                                let mut n = 0;
+                                while let Some(len) = next {
+                                    std::hint::black_box(len);
+                                    count += 1;
+                                    n += 1;
+                                    if n >= 64 || count >= burst {
+                                        break;
+                                    }
+                                    match rx.try_recv(&mut buf) {
+                                        Ok(l) => next = Some(l),
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                        Err(e) => panic!("{e}"),
+                                    }
+                                }
+                            }
+                            _ = tick1.tick() => {}
+                            _ = tick2.tick() => {}
+                            _ = tick3.tick() => {}
+                        }
+                    }
+                    batch_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+                }
+
+                single_us.sort_by(|a, b| a.total_cmp(b));
+                batch_us.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "{label:24} | 1-pkt select P50={:.1}us P95={:.1}us | 64-pkt batch P50={:.1}us P95={:.1}us ({:.2}x)",
+                    single_us[iters / 2],
+                    single_us[(iters * 95) / 100],
+                    batch_us[iters / 2],
+                    batch_us[(iters * 95) / 100],
+                    single_us[iters / 2] / batch_us[iters / 2],
+                );
+            }
         }
     }
 }
