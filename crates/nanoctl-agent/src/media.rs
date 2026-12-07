@@ -1200,6 +1200,9 @@ pub(crate) trait FrameEncoder {
     fn color_convert_ns(&self) -> u64 {
         0
     }
+    /// Returns a spent encoded-frame buffer from the writer so the encoder can
+    /// reuse its warm allocation instead of calling the OS heap on every frame.
+    fn recycle_output_buffer(&mut self, _buf: Vec<u8>) {}
     fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame>;
     /// Encodes a frame whose packed channel order is `format`. Encoders without
     /// native support pay a correctness-preserving swizzle here; hot Windows
@@ -2861,6 +2864,12 @@ impl EncoderBackend {
         }
     }
 
+    fn recycle_output_buffer(&mut self, buf: Vec<u8>) {
+        if let Some(active) = &mut self.active {
+            active.encoder.recycle_output_buffer(buf);
+        }
+    }
+
     fn software_encoder(
         force_openh264: bool,
         settings: EncoderSettings,
@@ -4157,12 +4166,16 @@ struct QueuedEncodedFrame {
     is_keyframe: bool,
 }
 
+const MAX_RECYCLED_ENCODED_BUFFERS: usize = 2;
+const MAX_RECYCLED_ENCODED_CAPACITY: usize = 4 * 1024 * 1024;
+
 /// A bounded handoff that always retains the newest encoded frame. A full FIFO is the wrong
 /// shape for remote desktop video: keeping an obsolete frame adds latency and can discard the
 /// IDR requested for recovery.
 struct EncodedFrameSlot {
     codec: VideoCodec,
     frame: Mutex<Option<QueuedEncodedFrame>>,
+    recycled: Mutex<Vec<Vec<u8>>>,
     occupied: AtomicBool,
     ready: tokio::sync::Notify,
     closed: AtomicBool,
@@ -4179,11 +4192,28 @@ impl EncodedFrameSlot {
         Self {
             codec,
             frame: Mutex::new(None),
+            recycled: Mutex::new(Vec::with_capacity(MAX_RECYCLED_ENCODED_BUFFERS)),
             occupied: AtomicBool::new(false),
             ready: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             dropped: AtomicU16::new(0),
         }
+    }
+
+    fn recycle_buffer(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_ENCODED_CAPACITY {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut pool) = self.recycled.lock()
+            && pool.len() < MAX_RECYCLED_ENCODED_BUFFERS
+        {
+            pool.push(buf);
+        }
+    }
+
+    fn take_recycled_buffer(&self) -> Option<Vec<u8>> {
+        self.recycled.lock().ok()?.pop()
     }
 
     fn is_occupied(&self) -> bool {
@@ -4223,18 +4253,22 @@ impl EncodedFrameSlot {
         {
             self.record_drop();
             record_handoff_drop(&frame, frame_id, "handoff_recovery_keyframe");
+            drop(slot);
+            self.recycle_buffer(frame.bytes);
             return true;
         }
-        if let Some(previous) = slot.as_ref() {
-            self.record_drop();
-            record_handoff_drop(&previous.frame, previous.frame_id, "handoff_overwritten");
-        }
-        *slot = Some(QueuedEncodedFrame {
+        let overwritten = slot.replace(QueuedEncodedFrame {
             frame,
             frame_id,
             is_keyframe: incoming_is_keyframe,
         });
         self.occupied.store(true, Ordering::Release);
+        drop(slot);
+        if let Some(previous) = overwritten {
+            self.record_drop();
+            record_handoff_drop(&previous.frame, previous.frame_id, "handoff_overwritten");
+            self.recycle_buffer(previous.frame.bytes);
+        }
         self.ready.notify_one();
         true
     }
@@ -5531,6 +5565,9 @@ fn spawn_video_inner(
                     } else {
                         0
                     };
+                    while let Some(buf) = producer_slot.0.take_recycled_buffer() {
+                        encoder.encoder.recycle_output_buffer(buf);
+                    }
                     let (frame, timing) = encoder.encode_captured_frame_with_damage(
                         captured,
                         max_width,
@@ -5720,6 +5757,7 @@ fn spawn_video_inner(
                     } = queued;
                     if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
                         record_handoff_drop(&frame, frame_id, "disconnected");
+                        encoded_slot.recycle_buffer(frame.bytes);
                         delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
                         continue;
                     }
@@ -5735,6 +5773,7 @@ fn spawn_video_inner(
                                 },
                             );
                         }
+                        encoded_slot.recycle_buffer(frame.bytes);
                         continue;
                     }
                     if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr {
@@ -5749,6 +5788,7 @@ fn spawn_video_inner(
                                 },
                             );
                         }
+                        encoded_slot.recycle_buffer(frame.bytes);
                         continue;
                     }
                     let sink = &video_stream.udp_sink;
@@ -5786,6 +5826,7 @@ fn spawn_video_inner(
                         result = await_video_delivery(delivery, VIDEO_SAMPLE_WRITE_TIMEOUT) => Some(result),
                     };
                     sink.finish_video_frame();
+                    encoded_slot.recycle_buffer(frame.bytes);
                     let Some(result) = result else { break 'writer; };
                     let failed = result.is_err();
                     if crate::flight_recorder::enabled() && let Some(frame_id) = frame_id {
@@ -7603,6 +7644,110 @@ mod tests {
         assert!(!slot.is_occupied());
         slot.close();
         assert!(slot.take().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_slot_recycles_buffers_within_bounds() {
+        let slot = EncodedFrameSlot::with_codec(VideoCodec::Av1);
+        let mut first = Vec::with_capacity(64 * 1024);
+        first.extend_from_slice(&[0x12, 0x00, 0x32, 0x00]);
+        let first_ptr = first.as_ptr();
+
+        // Overwriting a queued frame recycles its buffer automatically.
+        assert!(slot.replace(EncodedFrame {
+            bytes: first,
+            width: 1920,
+            height: 1080,
+        }));
+        assert!(slot.replace(EncodedFrame {
+            bytes: vec![0x32, 0x01, 0x00],
+            width: 1920,
+            height: 1080,
+        }));
+        let recycled = slot
+            .take_recycled_buffer()
+            .expect("overwritten frame buffer should be recycled");
+        assert!(recycled.is_empty());
+        assert_eq!(recycled.as_ptr(), first_ptr);
+        assert!(recycled.capacity() >= 64 * 1024);
+
+        // Writer-side recycling returns the same allocation and enforces the pool & capacity caps.
+        let (frame, _) = slot.take().await.expect("queued frame");
+        let second_ptr = frame.bytes.as_ptr();
+        slot.recycle_buffer(frame.bytes);
+        slot.recycle_buffer(recycled);
+        slot.recycle_buffer(Vec::with_capacity(128 * 1024));
+        slot.recycle_buffer(Vec::with_capacity(
+            super::MAX_RECYCLED_ENCODED_CAPACITY + 4096,
+        ));
+
+        let mut popped = Vec::new();
+        while let Some(buf) = slot.take_recycled_buffer() {
+            popped.push(buf);
+        }
+        assert_eq!(popped.len(), super::MAX_RECYCLED_ENCODED_BUFFERS);
+        assert!(popped.iter().any(|b| b.as_ptr() == second_ptr));
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for EncodedFrameSlot output-buffer recycling"]
+    fn benchmark_encoded_frame_buffer_recycling() {
+        let workloads = [
+            ("1080p60_av1_delta_36KB", 36 * 1024usize),
+            ("1080p60_av1_keyframe_180KB", 180 * 1024usize),
+            ("4k60_av1_delta_96KB", 96 * 1024usize),
+            ("4k60_av1_keyframe_450KB", 450 * 1024usize),
+            ("4k60_av1_heavy_keyframe_900KB", 900 * 1024usize),
+        ];
+        let iters = 1500usize;
+        for (name, len) in workloads {
+            let source: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8)
+                .collect();
+
+            // Fresh allocation every frame (`slice.to_vec()` + writer drop).
+            let mut fresh_ns = Vec::with_capacity(iters);
+            let mut checksum_fresh = 0u64;
+            for _ in 0..iters {
+                let start = Instant::now();
+                let owned = std::hint::black_box(source.as_slice()).to_vec();
+                checksum_fresh =
+                    checksum_fresh.wrapping_add(owned[0] as u64 + owned[len - 1] as u64);
+                drop(std::hint::black_box(owned));
+                fresh_ns.push(start.elapsed().as_nanos() as u64);
+            }
+
+            // Recycled `EncodedFrameSlot` buffer (warm `Vec<u8>` returned from writer).
+            let slot = EncodedFrameSlot::with_codec(VideoCodec::Av1);
+            let mut warm = Vec::with_capacity(len);
+            warm.extend_from_slice(&source);
+            slot.recycle_buffer(warm);
+            let mut recycled_ns = Vec::with_capacity(iters);
+            let mut checksum_recycled = 0u64;
+            for _ in 0..iters {
+                let start = Instant::now();
+                let mut owned = slot.take_recycled_buffer().unwrap_or_default();
+                owned.clear();
+                owned.extend_from_slice(std::hint::black_box(source.as_slice()));
+                checksum_recycled =
+                    checksum_recycled.wrapping_add(owned[0] as u64 + owned[len - 1] as u64);
+                slot.recycle_buffer(std::hint::black_box(owned));
+                recycled_ns.push(start.elapsed().as_nanos() as u64);
+            }
+            assert_eq!(checksum_fresh, checksum_recycled);
+
+            fresh_ns.sort_unstable();
+            recycled_ns.sort_unstable();
+            let f_p50 = fresh_ns[iters / 2] as f64 / 1000.0;
+            let f_p95 = fresh_ns[(iters * 95) / 100] as f64 / 1000.0;
+            let r_p50 = recycled_ns[iters / 2] as f64 / 1000.0;
+            let r_p95 = recycled_ns[(iters * 95) / 100] as f64 / 1000.0;
+            eprintln!(
+                "ENCODED_RECYCLE {name}: fresh p50={f_p50:.2}us p95={f_p95:.2}us | recycled p50={r_p50:.2}us p95={r_p95:.2}us | speedup={:.2}x (p95 {:.2}x)",
+                f_p50 / r_p50.max(0.001),
+                f_p95 / r_p95.max(0.001),
+            );
+        }
     }
 
     #[tokio::test]

@@ -32,6 +32,8 @@ const MFT_FRAME_BUDGET: Duration = Duration::from_millis(500);
 const MAX_BUFFERED_MFT_INPUTS: u8 = 4;
 const DEFAULT_H264_REF_FRAMES: u32 = 4;
 const MAX_NV12_SURFACES: usize = 8;
+const MAX_RECYCLED_OUTPUT_BUFFERS: usize = 2;
+const MAX_RECYCLED_OUTPUT_CAPACITY: usize = 4 * 1024 * 1024;
 
 fn parse_h264_ref_frames(value: Option<&str>) -> u32 {
     value
@@ -294,6 +296,7 @@ struct ActiveEncoder {
     pending_outputs: VecDeque<Vec<u8>>,
     input_samples: Vec<PooledMfSample>,
     output_sample: Option<PooledMfSample>,
+    recycled_outputs: Vec<Vec<u8>>,
     peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
@@ -511,6 +514,18 @@ impl FrameEncoder for WindowsEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_keyframe = true;
+    }
+
+    fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_OUTPUT_CAPACITY {
+            return;
+        }
+        buf.clear();
+        if let Some(active) = self.active.as_mut()
+            && active.recycled_outputs.len() < MAX_RECYCLED_OUTPUT_BUFFERS
+        {
+            active.recycled_outputs.push(buf);
+        }
     }
 
     fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
@@ -1125,6 +1140,7 @@ impl WindowsEncoder {
             pending_outputs: VecDeque::new(),
             input_samples: Vec::with_capacity(MAX_POOLED_INPUT_SAMPLES),
             output_sample: None,
+            recycled_outputs: Vec::new(),
             peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
@@ -1611,7 +1627,9 @@ fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
     unsafe {
         contiguous.Lock(&mut source, None, None)?;
     }
-    let bytes = unsafe { slice::from_raw_parts(source, length) }.to_vec();
+    let mut bytes = active.recycled_outputs.pop().unwrap_or_default();
+    bytes.clear();
+    bytes.extend_from_slice(unsafe { slice::from_raw_parts(source, length) });
     unsafe {
         contiguous.Unlock()?;
     }
