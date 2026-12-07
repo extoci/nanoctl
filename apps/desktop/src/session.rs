@@ -453,14 +453,21 @@ struct VideoRecovery {
     // A suppressed attempt never consumes a request from that gate.
     last_attempt: Option<Instant>,
     fault: bool,
+    decoded_frame: bool,
 }
 
 impl VideoRecovery {
+    // A playback failure policy, not a bound on RTT or native startup work.
+    // Require a decoder fault after proven output. Ordinary media silence and
+    // first-frame startup retain their existing eight-second allowance.
+    const EXHAUSTED_GRACE: Duration = Duration::from_millis(2_500);
+
     fn new(now: Instant) -> Self {
         Self {
             last_frame: now,
             last_attempt: None,
             fault: false,
+            decoded_frame: false,
         }
     }
 
@@ -470,6 +477,7 @@ impl VideoRecovery {
                 self.last_frame = at;
                 self.last_attempt = None;
                 self.fault = false;
+                self.decoded_frame = true;
             }
         }
         self.fault |= std::mem::take(&mut output.fault);
@@ -517,7 +525,13 @@ impl VideoRecovery {
 
     fn poll(&mut self, now: Instant, video: &VideoReassembler) -> RecoveryAction {
         let silent = now.saturating_duration_since(self.last_frame);
-        if silent >= Duration::from_secs(8) {
+        let exhausted = self.decoded_frame
+            && self.fault
+            && video.recovery_requests >= VideoReassembler::MAX_RECOVERY_REQUESTS
+            && video
+                .last_recovery_request
+                .is_some_and(|at| now.saturating_duration_since(at) >= Self::EXHAUSTED_GRACE);
+        if silent >= Duration::from_secs(8) || exhausted {
             return RecoveryAction::Reconnect;
         }
         if (self.fault || silent >= Duration::from_secs(2))
@@ -2949,18 +2963,6 @@ mod recovery_wire_tests;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn standalone_reassembler_has_a_bounded_default_request_budget() {
-        let t0 = Instant::now();
-        let mut video = VideoReassembler::new(false);
-        let mut requests = video.begin(t0).len();
-        for ms in (10..8_000).step_by(10) {
-            requests += video.on_decoder_fault(t0 + Duration::from_millis(ms)).len();
-            requests += video.poll(t0 + Duration::from_millis(ms)).len();
-        }
-        assert_eq!(requests, 8);
-    }
-
-    #[test]
     fn repeated_submission_faults_keep_one_log_and_the_error() {
         let t0 = Instant::now();
         let output = std::sync::Mutex::new(DecoderOutput::default());
@@ -2987,6 +2989,18 @@ mod tests {
             matches!(receiver.try_recv().unwrap(), AppEvent::Session { event: Event::Log(error), .. } if error == message)
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn standalone_reassembler_has_a_bounded_default_request_budget() {
+        let t0 = Instant::now();
+        let mut video = VideoReassembler::new(false);
+        let mut requests = video.begin(t0).len();
+        for ms in (10..8_000).step_by(10) {
+            requests += video.on_decoder_fault(t0 + Duration::from_millis(ms)).len();
+            requests += video.poll(t0 + Duration::from_millis(ms)).len();
+        }
+        assert_eq!(requests, 8);
     }
 
     use super::*;
