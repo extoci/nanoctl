@@ -370,9 +370,7 @@ describe("one-command Windows installer", () => {
   );
 
   test("uses nonfatal tailnet discovery and legacy-only credential cleanup without enrollment", async () => {
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
     const helper = await Bun.file(join(repository, "packaging/tailnet.ps1")).text();
-    expect(installer).toContain(helper.trim());
     expect(helper).toContain("https://tailscale.com/download");
     expect(helper).toContain('if ($LASTEXITCODE -ne 0 -or -not $url) { throw "URL unavailable." }');
     expect(helper).toContain('"/delete:$($Matches[1]).dev.nanoctl.agent"');
@@ -390,51 +388,28 @@ describe("one-command Windows installer", () => {
       );
     }
   });
-  test("uses a headless, restartable task with a stability check", async () => {
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer).toContain("-RestartInterval (New-TimeSpan -Minutes 1)");
-    expect(installer).not.toContain("-RestartInterval (New-TimeSpan -Seconds");
-    expect(installer).toContain("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    expect(installer).toContain("run-agent.ps1");
-    expect(installer).toContain("agent.ready");
-    expect(installer).toContain("[IO.FileShare]::None");
-    expect(installer).toContain("-Hidden");
-    expect(installer).toContain("startup stability window");
-    expect(installer).toContain("nanoctl.{0}.previous.exe");
-    expect(installer).toContain("Preserving the existing configuration");
-    expect(installer).toContain("Interactive|InteractiveToken");
-    expect(installer).not.toContain('New-ScheduledTaskAction -Execute $binaryPath -Argument "run"');
-  });
 
-  test("defaults fresh sign-in startup off while preserving existing service preferences", async () => {
+  test("delegates Windows installation to the verified binary's native install command", async () => {
     const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer).toContain("$trigger.Enabled = $SignInEnabled");
-    expect(installer).toContain("$previousSignInEnabled = $false");
-    expect(installer).toContain('Get-NanoctlEnvPreference -Name "NANOCTL_SERVICE"');
-    expect(installer).toContain(
-      "Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled",
-    );
-    expect(installer).toContain('"service", "onboard"');
-    expect(installer).toContain("MSFT_TaskLogonTrigger");
-    expect(installer).toContain("-TaskName $taskName -TaskPath '\\'");
-    const registerIndex = installer.indexOf(
-      "Register-AgentTask -ConfigPath $configPath -SignInEnabled $signInEnabled",
-    );
-    const onboardIndex = installer.indexOf('"service", "onboard"');
-    const waitIndex = installer.indexOf("Wait-AgentTask `");
-    expect(registerIndex).toBeGreaterThanOrEqual(0);
-    expect(onboardIndex).toBeGreaterThan(registerIndex);
-    expect(waitIndex).toBeGreaterThan(onboardIndex);
-    expect(installer).toContain("NANOCTL_AUTO_UPDATE");
-    expect(installer).toContain("NANOCTL_UPDATE");
-    expect(installer).toContain("nanoctl service on/off");
+    expect(installer).toContain("Invoke-RestMethod");
+    expect(installer).toContain("tag_name");
+    expect(installer).toContain("$resolvedVersion");
+    expect(installer).toContain("Downloading nanoctl $displayVersion for $target...");
+    expect(installer).toContain("Get-FileHash -LiteralPath $download -Algorithm SHA256");
+    expect(installer).toContain("$downloadVersion");
+    expect(installer).toContain("does not match the requested release");
+    expect(installer).toContain("& $download install --yes");
+    expect(installer).toContain("function Set-CurrentProcessNanoctlPath");
+    expect(installer).toContain("StringComparison]::OrdinalIgnoreCase");
     expect(installer).not.toContain("Read-Host");
   });
 
   test("owns the hidden agent with a kill-on-close job from process creation", async () => {
     const runner = await Bun.file(join(repository, "packaging/windows/run-agent.ps1")).text();
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer.replaceAll("\r\n", "\n")).toContain(runner.trim().replaceAll("\r\n", "\n"));
+    const nativeInstaller = await Bun.file(
+      join(repository, "crates/nanoctl-agent/src/windows_install.rs"),
+    ).text();
+    expect(nativeInstaller).toContain('include_str!("../../../packaging/windows/run-agent.ps1")');
     expect(runner).toContain("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE");
     expect(runner).toContain("UpdateProcThreadAttribute");
     expect(runner).toContain("new IntPtr(0x2000D)");
@@ -446,7 +421,6 @@ describe("one-command Windows installer", () => {
     expect(runner).toContain("headless runner started");
     expect(runner).toContain("child exited with code");
     for (const path of [
-      "install.ps1",
       "packaging/windows/install-service.ps1",
       "packaging/windows/update-agent.ps1",
     ]) {
@@ -461,8 +435,6 @@ describe("one-command Windows installer", () => {
 
   test("stops only matching executable paths and waits before replacing or deleting", async () => {
     const helper = await Bun.file(join(repository, "packaging/windows/lifecycle.ps1")).text();
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer.replaceAll("\r\n", "\n")).toContain(helper.trim().replaceAll("\r\n", "\n"));
     expect(helper).toContain("$normalizedPaths -contains [IO.Path]::GetFullPath($_.Path)");
     expect(helper).toContain('-ArgumentList "stop"');
     expect(helper).toContain("$unrelated.Count -eq 0");
@@ -490,32 +462,9 @@ describe("one-command Windows installer", () => {
     );
   });
 
-  test("migrates a legacy task's implicit config path and allows slow startup", async () => {
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer).toContain("function Get-BinaryConfigPath");
-    expect(installer).toContain("function Test-ConfigFile");
-    expect(installer).toContain("Get-BinaryConfigPath -Path $legacyBinaryPath");
-    expect(installer).toContain("-log-file $probeLogPath --version");
-    expect(installer).toContain("AddSeconds(90)");
-    expect(installer).toContain("function Get-ReadyAgentProcess");
-    expect(installer).toContain("-ReadyPath $ReadyPath");
-    expect(installer).toContain("-BinaryPath $BinaryPath");
-    expect(installer).toContain("-ReadyToken $ReadyToken");
-    expect(installer).toContain("-ReadyVersion $ReadyVersion");
-    expect(installer).toContain("$transactionId");
-    expect(installer).toContain("$logPath");
-    expect(installer).toContain("LastTaskResult");
-    expect(installer).toContain("Task.Principal.LogonType");
-    expect(installer).toContain("Interactive|InteractiveToken");
-    expect(installer).toContain("Set-OwnerProtectedAcl");
-    expect(installer).toContain("icacls.exe");
-    expect(installer).toContain("failed its health check");
-  });
-
   test("accepts a legacy Administrators-owned config only for an administrator token", async () => {
     const scripts = await Promise.all(
       [
-        "install.ps1",
         "packaging/windows/install-service.ps1",
         "packaging/windows/update-agent.ps1",
       ].map((path) => Bun.file(join(repository, path)).text()),
@@ -525,22 +474,6 @@ describe("one-command Windows installer", () => {
       expect(script).toContain("S-1-5-32-544");
       expect(script).toContain("WindowsBuiltInRole]::Administrator");
     }
-  });
-
-  test("self-elevates the same administrator account for a legacy config repair", async () => {
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer).toContain("function Test-CurrentProcessElevated");
-    expect(installer).toContain("function Test-CurrentAccountAdministrator");
-    expect(installer).toContain("function Invoke-ElevatedInstaller");
-    expect(installer).toContain("-Verb RunAs");
-    expect(installer).toContain("NANOCTL_ELEVATION_ATTEMPTED");
-    expect(installer).toContain('$scriptUri = "$baseUrl/install.ps1"');
-    expect(installer).toContain("Repairing the legacy administrator-owned configuration");
-    expect(installer).toContain("function Set-CurrentProcessNanoctlPath");
-    expect(installer).toContain("The elevated nanoctl repair completed");
-    expect(installer).toMatch(
-      /Invoke-ElevatedInstaller\s+\$repairedVersion[\s\S]+Set-CurrentProcessNanoctlPath/,
-    );
   });
 
   test("does not pass unsupported quiet switches to icacls", async () => {
@@ -555,22 +488,6 @@ describe("one-command Windows installer", () => {
     for (const script of scripts) {
       expect(script).not.toContain("/quiet");
     }
-  });
-
-  test("pins latest downloads to the resolved release and makes the installed binary win PATH", async () => {
-    const installer = await Bun.file(join(repository, "install.ps1")).text();
-    expect(installer).toContain("Invoke-RestMethod");
-    expect(installer).toContain("tag_name");
-    expect(installer).toContain("$resolvedVersion");
-    expect(installer).toContain("Downloading nanoctl $displayVersion for $target...");
-    expect(installer).toContain("$downloadVersion");
-    expect(installer).toContain("does not match the requested release");
-    expect(installer).toContain("StringComparison]::OrdinalIgnoreCase");
-    expect(installer).toContain('SetEnvironmentVariable("Path", $newPath, "User")');
-    expect(installer).toContain("Get-Command nanoctl -All");
-    expect(installer).toContain("resolvedCommandMatchesInstall");
-    expect(installer).toContain("resolvedCommandVersion");
-    expect(installer).toContain("Run ``nanoctl update`` at any time to update.");
   });
 
   test("keeps the low-level Windows installer headless too", async () => {

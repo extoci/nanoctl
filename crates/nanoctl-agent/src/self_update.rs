@@ -88,11 +88,11 @@ pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
             tracing::warn!(%tag, "Skipping repeated nanoctl background auto-update attempt; use `nanoctl update` to retry it manually");
             return Ok(());
         }
-        let installer = download_installer(&client, &repository, &tag).await?;
+        let binary = download_windows_release_binary(&client, &repository, &tag).await?;
         tracing::info!(%latest, %tag, "Starting nanoctl background auto-update");
-        let result = spawn_windows_background_installer(&installer, &tag, &repository, log_file);
+        let result = spawn_windows_background_installer(&binary, &tag, log_file);
         if result.is_err()
-            && let Some(directory) = installer.parent()
+            && let Some(directory) = binary.parent()
         {
             let _ = fs::remove_dir_all(directory);
         }
@@ -192,16 +192,16 @@ pub async fn run_update(check_only: bool, requested_version: Option<String>) -> 
 
 async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) -> Result<()> {
     println!(
-        "Installing nanoctl {} with the verified release installer...",
+        "Installing nanoctl {} with the verified release binary...",
         tag.trim_start_matches('v')
     );
-    let installer = download_installer(client, repository, tag).await?;
 
     #[cfg(windows)]
     {
-        match spawn_windows_installer(&installer, tag, repository) {
+        let binary = download_windows_release_binary(client, repository, tag).await?;
+        match spawn_windows_installer(&binary, tag) {
             Err(error) => {
-                if let Some(directory) = installer.parent() {
+                if let Some(directory) = binary.parent() {
                     let _ = fs::remove_dir_all(directory);
                 }
                 Err(error)
@@ -212,6 +212,7 @@ async fn install_release(client: &reqwest::Client, repository: &str, tag: &str) 
 
     #[cfg(not(windows))]
     {
+        let installer = download_installer(client, repository, tag).await?;
         let installer_directory = installer.parent().map(Path::to_path_buf);
         let result = run_installer(&installer, tag, repository).await;
         if let Some(directory) = installer_directory {
@@ -354,13 +355,128 @@ impl Drop for TempDirectory {
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_release_asset_name() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("nanoctl-windows-x64.exe"),
+        "aarch64" => Ok("nanoctl-windows-arm64.exe"),
+        arch => bail!("unsupported Windows architecture: {arch}"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_sha256_checksum(contents: &str) -> Result<String> {
+    let token = contents
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the release checksum is empty"))?;
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("the release checksum is invalid");
+    }
+    Ok(token.to_ascii_lowercase())
+}
+
+#[cfg(any(windows, test))]
+fn verify_sha256_bytes(bytes: &[u8], checksum_contents: &str) -> Result<()> {
+    use sha2::Digest;
+
+    let expected = parse_sha256_checksum(checksum_contents)?;
+    let actual: String = sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != expected {
+        bail!("the release checksum did not match");
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn matches_release_version_output(output: &str, display_version: &str) -> bool {
+    output.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some("nanoctl"), Some(version), None) if version == display_version
+        )
+    })
+}
+
+#[cfg(windows)]
+async fn download_windows_release_binary(
+    client: &reqwest::Client,
+    repository: &str,
+    tag: &str,
+) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    validate_tag(tag)?;
+    let display_version = tag.trim_start_matches('v');
+    let asset = windows_release_asset_name()?;
+    let base_url = format!("https://github.com/{repository}/releases/download/{tag}");
+
+    let binary_bytes = client
+        .get(format!("{base_url}/{asset}"))
+        .send()
+        .await
+        .context("could not download the nanoctl release binary")?
+        .error_for_status()
+        .context("the selected release does not include this Windows binary")?
+        .bytes()
+        .await
+        .context("could not read the nanoctl release binary")?;
+    let checksum_text = client
+        .get(format!("{base_url}/{asset}.sha256"))
+        .send()
+        .await
+        .context("could not download the nanoctl release checksum")?
+        .error_for_status()
+        .context("the selected release does not include a SHA-256 checksum")?
+        .text()
+        .await
+        .context("could not read the nanoctl release checksum")?;
+    verify_sha256_bytes(&binary_bytes, &checksum_text)?;
+
+    let directory =
+        std::env::temp_dir().join(format!("nanoctl-update-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("cannot create {}", directory.display()))?;
+    let cleanup = TempDirectory::new(directory.clone());
+    let path = directory.join("nanoctl.exe");
+    fs::write(&path, &binary_bytes).with_context(|| format!("cannot write {}", path.display()))?;
+
+    let output = std::process::Command::new(&path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("the downloaded nanoctl executable did not start")?;
+    if !output.status.success() {
+        bail!("the downloaded nanoctl executable did not start");
+    }
+    let version_output = String::from_utf8_lossy(&output.stdout);
+    if !matches_release_version_output(&version_output, display_version) {
+        bail!(
+            "the downloaded nanoctl version '{}' does not match the requested release {display_version}",
+            version_output.trim()
+        );
+    }
+
+    cleanup.keep();
+    Ok(path)
+}
+
+#[cfg(unix)]
 async fn download_installer(
     client: &reqwest::Client,
     repository: &str,
     tag: &str,
 ) -> Result<PathBuf> {
     validate_tag(tag)?;
-    let file_name = installer_file_name();
+    let file_name = "install.sh";
     let url = format!("https://github.com/{repository}/releases/download/{tag}/{file_name}");
     let bytes = client
         .get(url)
@@ -387,14 +503,6 @@ async fn download_installer(
     secure_file(&path)?;
     cleanup.keep();
     Ok(path)
-}
-
-fn installer_file_name() -> &'static str {
-    if cfg!(windows) {
-        "install.ps1"
-    } else {
-        "install.sh"
-    }
 }
 
 #[cfg(unix)]
@@ -449,8 +557,8 @@ fn powershell_literal(path: &Path) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn render_windows_update_wrapper(script: &Path, wrapper: &Path, parent_pid: u32) -> String {
-    let directory = script.parent().unwrap_or_else(|| Path::new(""));
+fn render_windows_update_wrapper(binary: &Path, wrapper: &Path, parent_pid: u32) -> String {
+    let directory = binary.parent().unwrap_or_else(|| Path::new(""));
     format!(
         r#"$exitCode = 1
 try {{
@@ -458,19 +566,20 @@ try {{
     if (-not (Get-Process -Id {parent_pid} -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 100
   }}
-  & {installer}
+  & {binary} install --yes
+  if ($LASTEXITCODE -ne 0) {{ throw "nanoctl install failed with exit code $LASTEXITCODE" }}
   $exitCode = 0
 }} catch {{
   Write-Error $_
 }} finally {{
-  Remove-Item -LiteralPath {installer} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {binary} -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath {wrapper} -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath {directory} -Recurse -Force -ErrorAction SilentlyContinue
 }}
 exit $exitCode
 "#,
         parent_pid = parent_pid,
-        installer = powershell_literal(script),
+        binary = powershell_literal(binary),
         wrapper = powershell_literal(wrapper),
         directory = powershell_literal(directory),
     )
@@ -486,13 +595,13 @@ fn write_windows_powershell_script(path: &Path, content: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result<()> {
+fn spawn_windows_installer(binary: &Path, tag: &str) -> Result<()> {
     validate_tag(tag)?;
-    let directory = script
+    let directory = binary
         .parent()
-        .context("downloaded installer has no parent directory")?;
+        .context("downloaded binary has no parent directory")?;
     let wrapper = directory.join("update-nanoctl.ps1");
-    let content = render_windows_update_wrapper(script, &wrapper, std::process::id());
+    let content = render_windows_update_wrapper(binary, &wrapper, std::process::id());
     write_windows_powershell_script(&wrapper, &content)?;
     let child = std::process::Command::new(windows_powershell())
         .arg("-NoProfile")
@@ -501,8 +610,6 @@ fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result
         .arg("Bypass")
         .arg("-File")
         .arg(&wrapper)
-        .env("NANOCTL_VERSION", tag)
-        .env("NANOCTL_REPOSITORY", repository)
         .env("NANOCTL_UPDATE", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -518,24 +625,20 @@ fn spawn_windows_installer(script: &Path, tag: &str, repository: &str) -> Result
 
 #[cfg(any(windows, test))]
 fn render_windows_background_update_wrapper(
-    script: &Path,
+    binary: &Path,
     wrapper: &Path,
     log_file: &Path,
     marker_file: &Path,
     task_name: &str,
     tag: &str,
-    repository: &str,
 ) -> String {
-    let directory = script.parent().unwrap_or_else(|| Path::new(""));
+    let directory = binary.parent().unwrap_or_else(|| Path::new(""));
     format!(
         r#"$exitCode = 1
-$env:NANOCTL_VERSION = {tag}
-$env:NANOCTL_REPOSITORY = {repository}
 $env:NANOCTL_UPDATE = '1'
 try {{
-  $powershell = Join-Path $PSHOME 'powershell.exe'
-  & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {installer} *>&1 | Add-Content -LiteralPath {log_file} -Encoding utf8
-  if ($LASTEXITCODE -ne 0) {{ throw "nanoctl installer failed with exit code $LASTEXITCODE" }}
+  & {binary} install --yes *>&1 | Add-Content -LiteralPath {log_file} -Encoding utf8
+  if ($LASTEXITCODE -ne 0) {{ throw "nanoctl install failed with exit code $LASTEXITCODE" }}
   $exitCode = 0
 }} catch {{
   $_ | Add-Content -LiteralPath {log_file} -Encoding utf8
@@ -546,20 +649,19 @@ try {{
     Set-Content -LiteralPath {marker_file} -Value {tag} -Encoding ascii -ErrorAction SilentlyContinue
   }}
   Unregister-ScheduledTask -TaskName {task_name} -Confirm:$false -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath {installer} -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath {binary} -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath {wrapper} -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath {directory} -Recurse -Force -ErrorAction SilentlyContinue
 }}
 exit $exitCode
 "#,
-        installer = powershell_literal(script),
+        binary = powershell_literal(binary),
         wrapper = powershell_literal(wrapper),
         directory = powershell_literal(directory),
         log_file = powershell_literal(log_file),
         marker_file = powershell_literal(marker_file),
         task_name = powershell_string_literal(task_name),
         tag = powershell_string_literal(tag),
-        repository = powershell_string_literal(repository),
     )
 }
 
@@ -590,29 +692,27 @@ Start-ScheduledTask -TaskName {task_name} -ErrorAction Stop
 
 #[cfg(windows)]
 fn spawn_windows_background_installer(
-    script: &Path,
+    binary: &Path,
     tag: &str,
-    repository: &str,
     log_file: Option<PathBuf>,
 ) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     validate_tag(tag)?;
-    let directory = script
+    let directory = binary
         .parent()
-        .context("downloaded installer has no parent directory")?;
+        .context("downloaded binary has no parent directory")?;
     let wrapper = directory.join("update-nanoctl-background.ps1");
     let log_file = log_file.unwrap_or_else(|| nanoctl_install_root().join("agent.log"));
     let task_name = format!("nanoctl Update {}", uuid::Uuid::new_v4().simple());
     let content = render_windows_background_update_wrapper(
-        script,
+        binary,
         &wrapper,
         &log_file,
         &background_update_marker_path(),
         &task_name,
         tag,
-        repository,
     );
     write_windows_powershell_script(&wrapper, &content)?;
 
@@ -655,21 +755,11 @@ fn secure_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("cannot secure {}", path.display()))
 }
 
-#[cfg(windows)]
-fn secure_directory(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(unix)]
 fn secure_file(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("cannot secure {}", path.display()))
-}
-
-#[cfg(windows)]
-fn secure_file(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -740,19 +830,42 @@ mod tests {
     }
 
     #[test]
+    fn verifies_windows_release_checksum_and_version_output() {
+        use sha2::Digest;
+
+        let bytes = b"nanoctl-release-binary";
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let checksum_file = format!("{digest}  nanoctl-windows-x64.exe\n");
+        assert!(verify_sha256_bytes(bytes, &checksum_file).is_ok());
+        assert!(verify_sha256_bytes(b"tampered", &checksum_file).is_err());
+        assert!(verify_sha256_bytes(bytes, "not-a-sha256").is_err());
+
+        assert!(matches_release_version_output(
+            "nanoctl 3.0.0-alpha.47\n",
+            "3.0.0-alpha.47"
+        ));
+        assert!(!matches_release_version_output(
+            "nanoctl 3.0.0-alpha.46\n",
+            "3.0.0-alpha.47"
+        ));
+    }
+
+    #[test]
     fn windows_background_wrapper_uses_hidden_one_off_task_and_logs() {
-        let script = Path::new("/tmp/nanoctl-update/install.ps1");
+        let binary = Path::new("/tmp/nanoctl-update/nanoctl.exe");
         let wrapper = Path::new("/tmp/nanoctl-update/update-nanoctl-background.ps1");
         let log = Path::new("/tmp/nanoctl/agent.log");
         let marker = Path::new("/tmp/nanoctl/background-update-attempt");
         let rendered = render_windows_background_update_wrapper(
-            script,
+            binary,
             wrapper,
             log,
             marker,
             "nanoctl Update test",
             "v3.0.0-alpha.44",
-            "extoci/nanoctl",
         );
         assert!(!rendered.contains("Get-Process -Id"));
         assert!(
@@ -761,7 +874,7 @@ mod tests {
         assert!(
             rendered.contains("Remove-Item -LiteralPath '/tmp/nanoctl/background-update-attempt'")
         );
-        assert!(rendered.contains("Join-Path $PSHOME 'powershell.exe'"));
+        assert!(rendered.contains("& '/tmp/nanoctl-update/nanoctl.exe' install --yes"));
         assert!(rendered.contains("Add-Content -LiteralPath"));
         assert!(rendered.contains("$env:NANOCTL_UPDATE = '1'"));
         assert!(rendered.contains("Unregister-ScheduledTask"));
@@ -780,18 +893,17 @@ mod tests {
     #[test]
     fn windows_background_wrapper_parses_as_powershell() {
         let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("install.ps1");
+        let binary = directory.path().join("nanoctl.exe");
         let wrapper = directory.path().join("update-nanoctl-background.ps1");
         let log = directory.path().join("agent.log");
         let marker = directory.path().join("background-update-attempt");
         let rendered = render_windows_background_update_wrapper(
-            &script,
+            &binary,
             &wrapper,
             &log,
             &marker,
             "nanoctl Update test",
             "v3.0.0-alpha.44",
-            "extoci/nanoctl",
         );
         write_windows_powershell_script(&wrapper, &rendered).unwrap();
         assert!(fs::read(&wrapper).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
@@ -809,11 +921,11 @@ mod tests {
 
     #[test]
     fn windows_wrapper_waits_for_parent_and_cleans_temp_files() {
-        let script = Path::new("/tmp/nano'ctl-update/install.ps1");
+        let binary = Path::new("/tmp/nano'ctl-update/nanoctl.exe");
         let wrapper = Path::new("/tmp/nano'ctl-update/update-nanoctl.ps1");
-        let content = render_windows_update_wrapper(script, wrapper, 4242);
+        let content = render_windows_update_wrapper(binary, wrapper, 4242);
         assert!(content.contains("Get-Process -Id 4242"));
-        assert!(content.contains("& '/tmp/nano''ctl-update/install.ps1'"));
+        assert!(content.contains("& '/tmp/nano''ctl-update/nanoctl.exe' install --yes"));
         assert!(content.contains("Remove-Item -LiteralPath '/tmp/nano''ctl-update'"));
         assert!(content.contains("exit $exitCode"));
     }
