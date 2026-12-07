@@ -58,6 +58,10 @@ mod resize;
 #[path = "native_encoder_owner.rs"]
 mod native_encoder_owner;
 
+#[cfg(test)]
+#[path = "encoder_probe_tests.rs"]
+mod encoder_probe_tests;
+
 const VIDEO_DELIVERY_FAILURE_GRACE: Duration = Duration::from_secs(15);
 const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
@@ -3849,10 +3853,39 @@ fn probe_native_encoder(
     settings: EncoderSettings,
 ) -> Result<EncoderProbe> {
     native_encoder_owner::probe(hardware.id, move || {
-        let encoder = (hardware.open)(settings, (1_280, 720))?;
+        let mut encoder = (hardware.open)(settings, (1_280, 720))?;
+        if settings.codec != VideoCodec::H264 {
+            warm_encoder_probe(encoder.as_mut(), settings.codec)?;
+        }
         drop(encoder);
         Ok((hardware.id, hardware.name))
     })
+}
+
+const ENCODER_PROBE_MAX_SUBMISSIONS: usize = 8;
+const ENCODER_PROBE_BUDGET: Duration = Duration::from_secs(2);
+
+fn warm_encoder_probe(encoder: &mut dyn FrameEncoder, codec: VideoCodec) -> Result<()> {
+    let pixels = vec![0_u8; 1_280 * 720 * 4];
+    let frame = RgbaFrame::from_raw(1_280, 720, pixels.as_slice())
+        .context("invalid encoder probe frame dimensions")?;
+    let started = Instant::now();
+    encoder.force_keyframe();
+    for _ in 0..ENCODER_PROBE_MAX_SUBMISSIONS {
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        // Use the native encoder directly. A nested owner would wait on this
+        // probe's admission. The outer owner deadline also bounds a stuck encode.
+        let encoded = encoder.encode(&frame)?;
+        if started.elapsed() >= ENCODER_PROBE_BUDGET {
+            break;
+        }
+        if !encoded.bytes.is_empty() {
+            return crate::codec::validate_initial_access_unit(codec, &encoded.bytes);
+        }
+    }
+    bail!("encoder probe produced no validated access unit within its budget")
 }
 
 pub fn probe_encoder(preference: EncoderPreference) -> Result<EncoderProbe> {
@@ -4011,8 +4044,8 @@ pub fn ensure_codecs_probed(preference: EncoderPreference) {
     });
 }
 
-/// Opens a short-lived native encoder for each advanced codec and records which ones this
-/// host can produce. H.264 is always included because a software fallback backs it.
+/// Warms each advanced codec with a validated initial access unit on its native owner.
+/// H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     let mut codecs = Vec::new();
     if std::env::var_os("NANOCTL_TEST_AV1_IVF").is_some() {
@@ -6075,6 +6108,12 @@ mod tests {
         native.join().unwrap().unwrap();
         software.join().unwrap();
         assert_eq!(result.unwrap().unwrap().0, "software-openh264");
+    }
+
+    #[test]
+    fn encoder_probe_warmup_encodes_a_real_software_access_unit() {
+        let mut encoder = SoftwareEncoder::new(1_000, 30, LatencyMode::Balanced, false).unwrap();
+        super::warm_encoder_probe(&mut encoder, VideoCodec::H264).unwrap();
     }
 
     #[test]
