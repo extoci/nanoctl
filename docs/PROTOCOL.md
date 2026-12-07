@@ -53,7 +53,11 @@ of byte zero, packet kind in its lower six bits, a flags byte, and a little-endi
 u64 session token. Kinds are `0x01` Hello, `0x02` HelloAck, `0x03` Ping, `0x04`
 Pong, `0x10` Video, `0x11` Audio, `0x20` Input, `0x21` KeyframeReq, `0x22`
 LinkStats, and `0x23` GamepadFeedback. Kind `0x24` is VideoRepair when advertised.
-Kind `0x25` is RttReport.
+Kind `0x25` is RttReport. Kind `0x26` is GamepadHaptics (host-to-viewer stereo
+PCM haptics/speaker frames: `u8 slot`, little-endian `u32 sequence`, `u16 sample_rate_hz`,
+`u8 flags` where bit 0 selects 16-bit little-endian stereo instead of signed 8-bit stereo
+and bit 1 marks controller-speaker audio channels 1–2 instead of haptic channels 3–4,
+followed by interleaved L/R PCM samples).
 A valid token is required. Production peers must use a Tailscale
 address. The token is sent over the authenticated WebSocket. Tailscale supplies
 the encryption and network access rules for these datagrams.
@@ -188,9 +192,9 @@ teardown unplugs all pads.
 Extended gamepad wire v3 messages use kinds `15`–`18` viewer-to-host. All integer fields are little-endian.
 Kind `15` is arrival/capabilities (6 bytes): kind, slot u8 (0–3), controller kind u8 (`0` generic,
 `1` Xbox 360, `2` DualShock 4, `3` DualSense, `4` Nintendo), requested emulation u8 (`0` auto,
-`1` Xbox 360, `2` DualShock 4), then capability bitmask u16. Capability bits are `0x0001` rumble,
+`1` Xbox 360, `2` DualShock 4, `3` DualSense), then capability bitmask u16. Capability bits are `0x0001` rumble,
 `0x0002` trigger rumble, `0x0004` touchpad, `0x0008` gyro, `0x0010` accelerometer, `0x0020` RGB LED,
-`0x0040` battery, and `0x0080` adaptive triggers; unknown bits are reserved and ignored by receivers.
+`0x0040` battery, `0x0080` adaptive triggers, `0x0100` HD haptics, and `0x0200` controller speaker; unknown bits are reserved and ignored by receivers.
 Kind `16` is touch (8 bytes): kind, slot, pointer u8 (0–1), event u8 (`0` down, `1` move, `2` up),
 then normalized unsigned u16 `x` and `y`. Kind `17` is motion (19 bytes): kind, slot, sensor u8
 (`0` gyro radians/s, `1` accelerometer g), timestamp microseconds u32, then IEEE-754 f32 `x`, `y`,

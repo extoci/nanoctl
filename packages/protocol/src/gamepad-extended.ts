@@ -14,10 +14,12 @@ export const GAMEPAD_CAPABILITY = {
   rgbLed: 0x0020,
   battery: 0x0040,
   adaptiveTriggers: 0x0080,
+  hdHaptics: 0x0100,
+  speaker: 0x0200,
 } as const;
 
 export type GamepadControllerKind = "generic" | "xbox360" | "dualShock4" | "dualSense" | "nintendo";
-export type GamepadEmulation = "auto" | "xbox360" | "dualShock4";
+export type GamepadEmulation = "auto" | "xbox360" | "dualShock4" | "dualSense";
 export type GamepadTouchEvent = "down" | "move" | "up";
 export type GamepadSensor = "gyro" | "accel";
 export type GamepadBatteryState = "unknown" | "discharging" | "charging" | "full" | "wired";
@@ -79,6 +81,7 @@ const emulationModes = new Map<GamepadEmulation, number>([
   ["auto", 0],
   ["xbox360", 1],
   ["dualShock4", 2],
+  ["dualSense", 3],
 ]);
 const touchEvents = new Map<GamepadTouchEvent, number>([
   ["down", 0],

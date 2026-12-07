@@ -371,6 +371,7 @@ pub enum PacketKind {
     GamepadFeedback = 0x23,
     VideoRepair = 0x24,
     RttReport = 0x25,
+    GamepadHaptics = 0x26,
 }
 
 impl PacketKind {
@@ -389,6 +390,7 @@ impl PacketKind {
             0x23 => Some(Self::GamepadFeedback),
             0x24 => Some(Self::VideoRepair),
             0x25 => Some(Self::RttReport),
+            0x26 => Some(Self::GamepadHaptics),
             _ => None,
         }
     }
