@@ -234,6 +234,52 @@ impl Drop for MftEventWaiter {
     }
 }
 
+const MAX_POOLED_INPUT_SAMPLES: usize = 6;
+
+struct PooledMfSample {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    capacity: u32,
+}
+
+impl PooledMfSample {
+    fn new(capacity: u32) -> Result<Self> {
+        // SAFETY: MFCreateMemoryBuffer and MFCreateSample return owned COM objects.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(capacity)
+                .context("cannot allocate a Media Foundation memory buffer")?;
+            let sample = MFCreateSample().context("cannot allocate a Media Foundation sample")?;
+            sample.AddBuffer(&buffer)?;
+            Ok(Self {
+                sample,
+                buffer,
+                capacity,
+            })
+        }
+    }
+
+    /// True only when neither the MFT nor any other caller retains either the
+    /// sample or its underlying buffer.
+    fn is_exclusively_owned(&self) -> bool {
+        // SAFETY: balance each temporary AddRef/Release without releasing the pool's owner.
+        // IMFSample inherits IMFAttributes -> IUnknown (expected refcount 1 + 1 temporary = 2).
+        // IMFMediaBuffer inherits IUnknown directly, and is referenced by both `self.sample`
+        // and `self.buffer` (expected refcount 2 + 1 temporary = 3).
+        unsafe {
+            let sample_unknown = &self.sample.vtable().base__.base__;
+            let sample_refs = (sample_unknown.AddRef)(self.sample.as_raw());
+            (sample_unknown.Release)(self.sample.as_raw());
+            if sample_refs != 2 {
+                return false;
+            }
+            let buffer_unknown = &self.buffer.vtable().base__;
+            let buffer_refs = (buffer_unknown.AddRef)(self.buffer.as_raw());
+            (buffer_unknown.Release)(self.buffer.as_raw());
+            buffer_refs == 3
+        }
+    }
+}
+
 struct ActiveEncoder {
     activation: IMFActivate,
     transform: IMFTransform,
@@ -246,6 +292,8 @@ struct ActiveEncoder {
     needs_input: bool,
     buffered_inputs: u8,
     pending_outputs: VecDeque<Vec<u8>>,
+    input_samples: Vec<PooledMfSample>,
+    output_sample: Option<PooledMfSample>,
     peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
     shut_down: bool,
@@ -272,6 +320,8 @@ impl ActiveEncoder {
 
     fn shutdown(&mut self) -> Result<()> {
         self.event_waiter.close();
+        self.input_samples.clear();
+        self.output_sample = None;
         if self.shut_down {
             return Ok(());
         }
@@ -576,20 +626,28 @@ impl WindowsEncoder {
             self.nv12_scratch_valid = false;
         }
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
-        let sample = create_input_sample(nv12_len, self.timestamp, duration, |output| {
-            if use_scratch {
-                output.copy_from_slice(&self.nv12_scratch);
-                Ok(())
-            } else {
-                crate::nv12::pixels_to_nv12_slice(image.as_raw(), width, height, format, output)
-            }
-        })?;
-        self.timestamp = self.timestamp.saturating_add(duration);
+        let timestamp = self.timestamp;
+        let nv12_scratch = &self.nv12_scratch;
         let active = self
             .active
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
+        let sample = acquire_input_sample(
+            &mut active.input_samples,
+            nv12_len,
+            timestamp,
+            duration,
+            |output| {
+                if use_scratch {
+                    output.copy_from_slice(nv12_scratch);
+                    Ok(())
+                } else {
+                    crate::nv12::pixels_to_nv12_slice(image.as_raw(), width, height, format, output)
+                }
+            },
+        )?;
         let bytes = submit_and_receive(active, &sample, self.codec)?;
+        self.timestamp = self.timestamp.saturating_add(duration);
         Ok(EncodedFrame {
             bytes,
             width,
@@ -1065,6 +1123,8 @@ impl WindowsEncoder {
             needs_input: false,
             buffered_inputs: 0,
             pending_outputs: VecDeque::new(),
+            input_samples: Vec::with_capacity(MAX_POOLED_INPUT_SAMPLES),
+            output_sample: None,
             peak_bitrate_configured,
             sequence_header: None,
             shut_down: false,
@@ -1372,6 +1432,78 @@ fn receive_encoded_output(
     Ok(bytes)
 }
 
+fn fill_pooled_input_sample(
+    slot: &PooledMfSample,
+    byte_len: usize,
+    length: u32,
+    timestamp: i64,
+    duration: i64,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<IMFSample> {
+    // SAFETY: the locked buffer has capacity >= `length` bytes and is always unlocked before return.
+    unsafe {
+        let mut destination = ptr::null_mut();
+        slot.buffer
+            .Lock(&mut destination, None, None)
+            .context("cannot lock an NV12 media buffer")?;
+        let output = slice::from_raw_parts_mut(destination, byte_len);
+        let fill_result = fill(output);
+        let unlock_result = slot.buffer.Unlock();
+        fill_result?;
+        unlock_result.context("cannot unlock an NV12 media buffer")?;
+        slot.buffer
+            .SetCurrentLength(length)
+            .context("cannot set NV12 media buffer length")?;
+        slot.sample.SetSampleTime(timestamp)?;
+        slot.sample.SetSampleDuration(duration)?;
+        Ok(slot.sample.clone())
+    }
+}
+
+fn acquire_input_sample(
+    pool: &mut Vec<PooledMfSample>,
+    byte_len: usize,
+    timestamp: i64,
+    duration: i64,
+    fill: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<IMFSample> {
+    let length = u32::try_from(byte_len).context("NV12 frame is too large")?;
+    if let Some(slot) = pool
+        .iter()
+        .find(|slot| slot.capacity == length && slot.is_exclusively_owned())
+    {
+        return fill_pooled_input_sample(slot, byte_len, length, timestamp, duration, fill);
+    }
+    let slot = PooledMfSample::new(length)?;
+    let sample = fill_pooled_input_sample(&slot, byte_len, length, timestamp, duration, fill)?;
+    if pool.len() < MAX_POOLED_INPUT_SAMPLES {
+        pool.push(slot);
+    }
+    Ok(sample)
+}
+
+fn acquire_output_sample(
+    cached: &mut Option<PooledMfSample>,
+    output_buffer_size: u32,
+) -> Result<IMFSample> {
+    if let Some(slot) = cached.as_ref()
+        && slot.capacity >= output_buffer_size
+        && slot.is_exclusively_owned()
+    {
+        unsafe {
+            slot.buffer
+                .SetCurrentLength(0)
+                .context("cannot reset cached output media buffer length")?;
+        }
+        return Ok(slot.sample.clone());
+    }
+    let slot = PooledMfSample::new(output_buffer_size)?;
+    let sample = slot.sample.clone();
+    *cached = Some(slot);
+    Ok(sample)
+}
+
+#[cfg(test)]
 fn create_input_sample(
     byte_len: usize,
     timestamp: i64,
@@ -1379,28 +1511,8 @@ fn create_input_sample(
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<IMFSample> {
     let length = u32::try_from(byte_len).context("NV12 frame is too large")?;
-    // SAFETY: the locked buffer is valid for `length` bytes and is always unlocked before return.
-    unsafe {
-        let buffer =
-            MFCreateMemoryBuffer(length).context("cannot allocate an NV12 media buffer")?;
-        let mut destination = ptr::null_mut();
-        buffer
-            .Lock(&mut destination, None, None)
-            .context("cannot lock an NV12 media buffer")?;
-        let output = slice::from_raw_parts_mut(destination, byte_len);
-        let fill_result = fill(output);
-        let unlock_result = buffer.Unlock();
-        fill_result?;
-        unlock_result.context("cannot unlock an NV12 media buffer")?;
-        buffer
-            .SetCurrentLength(length)
-            .context("cannot set NV12 media buffer length")?;
-        let sample = MFCreateSample().context("cannot allocate an input media sample")?;
-        sample.AddBuffer(&buffer)?;
-        sample.SetSampleTime(timestamp)?;
-        sample.SetSampleDuration(duration)?;
-        Ok(sample)
-    }
+    let slot = PooledMfSample::new(length)?;
+    fill_pooled_input_sample(&slot, byte_len, length, timestamp, duration, fill)
 }
 
 fn wait_until_input_needed(active: &mut ActiveEncoder, deadline: Instant) -> Result<()> {
@@ -1459,16 +1571,12 @@ fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
         None
     } else {
         // A conservative buffer bound prevents a driver-reported zero size from creating an empty
-        // output buffer.
-        let sample = unsafe { MFCreateSample().context("cannot allocate an output media sample")? };
-        let buffer = unsafe {
-            MFCreateMemoryBuffer(active.output_buffer_size)
-                .context("cannot allocate an H.264 output buffer")?
-        };
-        unsafe {
-            sample.AddBuffer(&buffer)?;
-        }
-        Some(sample)
+        // output buffer. Reuse the exclusively-owned sample/buffer across frames to avoid
+        // multi-megabyte OS allocations and page faults on every frame.
+        Some(acquire_output_sample(
+            &mut active.output_sample,
+            active.output_buffer_size,
+        )?)
     };
     let mut output = [MFT_OUTPUT_DATA_BUFFER {
         dwStreamID: 0,
@@ -1917,5 +2025,153 @@ mod tests {
         retry.reset();
         assert_eq!(retry.failures(), 0);
         assert!(retry.cooled(probe));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn pooled_mf_sample_reuses_when_unshared_and_allocates_when_retained() {
+        use super::{MediaFoundationRuntime, acquire_input_sample, acquire_output_sample};
+        use windows::core::Interface;
+
+        let _mf = MediaFoundationRuntime::start().expect("MFStartup");
+        let mut pool = Vec::new();
+        let len = 1920 * 1080 * 3 / 2;
+
+        let first = acquire_input_sample(&mut pool, len, 0, 166_666, |buf| {
+            buf[0] = 0xAA;
+            Ok(())
+        })
+        .unwrap();
+        let first_ptr = first.as_raw();
+        assert_eq!(pool.len(), 1);
+
+        // Dropping `first` makes the pooled sample exclusively owned again.
+        drop(first);
+        let reused = acquire_input_sample(&mut pool, len, 166_666, 166_666, |buf| {
+            buf[0] = 0xBB;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            reused.as_raw(),
+            first_ptr,
+            "unshared sample should be reused"
+        );
+        assert_eq!(pool.len(), 1);
+
+        // Retaining `reused` (simulating an in-flight MFT input) forces a second slot.
+        let second = acquire_input_sample(&mut pool, len, 333_332, 166_666, |buf| {
+            buf[0] = 0xCC;
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(
+            second.as_raw(),
+            first_ptr,
+            "retained sample must not be overwritten"
+        );
+        assert_eq!(pool.len(), 2);
+
+        // Retaining only the underlying IMFMediaBuffer must also prevent reuse.
+        let retained_buffer = unsafe { second.GetBufferByIndex(0).unwrap() };
+        let second_ptr = second.as_raw();
+        drop(reused);
+        drop(second);
+        let third = acquire_input_sample(&mut pool, len, 499_998, 166_666, |buf| {
+            buf[0] = 0xDD;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(third.as_raw(), first_ptr, "first slot is free and reused");
+        let fourth = acquire_input_sample(&mut pool, len, 666_664, 166_666, |buf| {
+            buf[0] = 0xEE;
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(
+            fourth.as_raw(),
+            second_ptr,
+            "slot with retained IMFMediaBuffer must not be reused"
+        );
+        drop(retained_buffer);
+        drop(third);
+        drop(fourth);
+
+        // Output sample caching reuses the exact same IMFSample when unshared.
+        let mut cached_out = None;
+        let out1 = acquire_output_sample(&mut cached_out, 1024 * 1024).unwrap();
+        let out1_ptr = out1.as_raw();
+        drop(out1);
+        let out2 = acquire_output_sample(&mut cached_out, 1024 * 1024).unwrap();
+        assert_eq!(out2.as_raw(), out1_ptr);
+        drop(out2);
+        drop(cached_out);
+        drop(pool);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_mf_input_sample_pooling() {
+        use super::{
+            MAX_POOLED_INPUT_SAMPLES, MediaFoundationRuntime, acquire_input_sample,
+            create_input_sample,
+        };
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let _mf = MediaFoundationRuntime::start().expect("MFStartup");
+        for (label, width, height) in [("1080p60", 1920usize, 1080usize), ("4K60", 3840, 2160)] {
+            let nv12_len = width * height * 3 / 2;
+            let src = vec![0x7Au8; nv12_len];
+            let frames = 120usize;
+
+            // Old path: fresh MFCreateMemoryBuffer + MFCreateSample per frame
+            let t0 = Instant::now();
+            for i in 0..frames {
+                let sample = create_input_sample(nv12_len, (i as i64) * 166_666, 166_666, |out| {
+                    out.copy_from_slice(&src);
+                    Ok(())
+                })
+                .unwrap();
+                black_box(sample);
+            }
+            let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // New path: pooled warm IMFSample + IMFMediaBuffer
+            let mut pool = Vec::with_capacity(MAX_POOLED_INPUT_SAMPLES);
+            // Warm up 1 frame
+            let _ = acquire_input_sample(&mut pool, nv12_len, 0, 166_666, |out| {
+                out.copy_from_slice(&src);
+                Ok(())
+            })
+            .unwrap();
+            let t1 = Instant::now();
+            for i in 0..frames {
+                let sample = acquire_input_sample(
+                    &mut pool,
+                    nv12_len,
+                    (i as i64) * 166_666,
+                    166_666,
+                    |out| {
+                        out.copy_from_slice(&src);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                black_box(sample);
+            }
+            let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            drop(pool);
+
+            println!(
+                "[mf-sample-pool] {label} ({:.2} MB NV12 x {frames} frames): old={old_ms:.2}ms ({:.2}ms/frame) new={new_ms:.2}ms ({:.2}ms/frame) speedup={:.2}x saved={:.2}ms/frame",
+                nv12_len as f64 / (1024.0 * 1024.0),
+                old_ms / frames as f64,
+                new_ms / frames as f64,
+                old_ms / new_ms,
+                (old_ms - new_ms) / frames as f64,
+            );
+        }
     }
 }
