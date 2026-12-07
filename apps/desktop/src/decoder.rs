@@ -14,6 +14,7 @@ use core_video::pixel_buffer::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use smallvec::SmallVec;
+use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 use std::{
@@ -1473,6 +1474,37 @@ impl Drop for Decoder {
     }
 }
 
+const H264_WARMUP_AU: &[u8] = include_bytes!("../assets/decoder-warmup.h264");
+const DECODER_PREWARM_TIMEOUT: Duration = Duration::from_millis(250);
+static DECODER_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts at most one decoder warmup worker per process.
+/// The callback wait has a timeout. Native initialization, decode submission,
+/// and destruction may take longer. Connection setup does not wait for this
+/// worker, and any benefit depends on when warmup completes.
+pub(crate) fn spawn_decoder_prewarm() -> bool {
+    if DECODER_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("decoder-prewarm-h264".to_owned())
+        .spawn(move || {
+            let _ = prewarm_h264_decoder();
+        })
+        .is_ok()
+}
+
+fn prewarm_h264_decoder() -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let mut decoder = Decoder::new(Codec::H264, tx);
+    decoder.decode(H264_WARMUP_AU, true, 1)?;
+    match rx.recv_timeout(DECODER_PREWARM_TIMEOUT) {
+        Ok(Ok(_frame)) => Ok(()),
+        Ok(Err(error)) => bail!("decoder prewarm decode failed: {error}"),
+        Err(error) => bail!("decoder prewarm timed out: {error}"),
+    }
+}
+
 fn for_each_annexb_nal<'a>(au: &'a [u8], mut visit: impl FnMut(&'a [u8])) {
     let finder = memchr::memmem::Finder::new(&[0, 0, 1]);
     let mut search_from = 0usize;
@@ -1629,6 +1661,16 @@ pub(crate) fn avcc_into(
         out.extend_from_slice(nal);
     }
     scan.changed
+}
+
+#[cfg(test)]
+mod prewarm_tests {
+    use super::*;
+
+    #[test]
+    fn warmup_fixtures_are_decodable_keyframes() {
+        prewarm_h264_decoder().expect("H.264 warmup fixture should decode");
+    }
 }
 
 #[cfg(test)]
