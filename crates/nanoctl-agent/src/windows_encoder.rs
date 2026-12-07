@@ -234,6 +234,53 @@ impl Drop for MftEventWaiter {
     }
 }
 
+struct ReusableOutputSample {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+}
+
+impl ReusableOutputSample {
+    fn allocate(capacity: u32) -> Result<Self> {
+        // SAFETY: allocates a standalone Media Foundation sample and system-memory buffer
+        // for caller-supplied MFT ProcessOutput calls.
+        unsafe {
+            let sample = MFCreateSample().context("cannot allocate an output media sample")?;
+            let buffer = MFCreateMemoryBuffer(capacity)
+                .context("cannot allocate an encoder output buffer")?;
+            sample.AddBuffer(&buffer)?;
+            Ok(Self { sample, buffer })
+        }
+    }
+
+    fn prepare_for_reuse(&self) -> Result<()> {
+        // Clear stale per-frame attributes (e.g. CleanPoint, timestamps) and reset
+        // valid length before handing the buffer back to ProcessOutput.
+        unsafe {
+            self.sample
+                .DeleteAllItems()
+                .context("cannot clear output sample attributes")?;
+            self.buffer
+                .SetCurrentLength(0)
+                .context("cannot reset output buffer length")?;
+        }
+        Ok(())
+    }
+
+    fn matches_returned(&self, returned: &IMFSample) -> bool {
+        if Interface::as_raw(&self.sample) != Interface::as_raw(returned) {
+            return false;
+        }
+        // Only recycle if the MFT kept the exact single buffer we attached.
+        unsafe {
+            returned.GetBufferCount().ok() == Some(1)
+                && returned
+                    .GetBufferByIndex(0)
+                    .ok()
+                    .is_some_and(|buf| Interface::as_raw(&buf) == Interface::as_raw(&self.buffer))
+        }
+    }
+}
+
 struct ActiveEncoder {
     activation: IMFActivate,
     transform: IMFTransform,
@@ -243,6 +290,7 @@ struct ActiveEncoder {
     height: u32,
     output_buffer_size: u32,
     provides_output_samples: bool,
+    reusable_output: Option<ReusableOutputSample>,
     needs_input: bool,
     buffered_inputs: u8,
     pending_outputs: VecDeque<Vec<u8>>,
@@ -272,6 +320,7 @@ impl ActiveEncoder {
 
     fn shutdown(&mut self) -> Result<()> {
         self.event_waiter.close();
+        self.reusable_output = None;
         if self.shut_down {
             return Ok(());
         }
@@ -1062,6 +1111,7 @@ impl WindowsEncoder {
             height,
             output_buffer_size,
             provides_output_samples,
+            reusable_output: None,
             needs_input: false,
             buffered_inputs: 0,
             pending_outputs: VecDeque::new(),
@@ -1441,19 +1491,18 @@ fn next_transform_event(active: &mut ActiveEncoder, deadline: Instant) -> Result
 }
 
 fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
+    let mut cached_output = None;
     let supplied_sample = if active.provides_output_samples {
         None
     } else {
-        // A conservative buffer bound prevents a driver-reported zero size from creating an empty
-        // output buffer.
-        let sample = unsafe { MFCreateSample().context("cannot allocate an output media sample")? };
-        let buffer = unsafe {
-            MFCreateMemoryBuffer(active.output_buffer_size)
-                .context("cannot allocate an H.264 output buffer")?
+        // Reuse a single pre-allocated output sample + buffer instead of allocating
+        // 4-16 MB via MFCreateMemoryBuffer on every frame (1080p/4K).
+        let reusable = match active.reusable_output.take() {
+            Some(existing) if existing.prepare_for_reuse().is_ok() => existing,
+            _ => ReusableOutputSample::allocate(active.output_buffer_size)?,
         };
-        unsafe {
-            sample.AddBuffer(&buffer)?;
-        }
+        let sample = reusable.sample.clone();
+        cached_output = Some(reusable);
         Some(sample)
     };
     let mut output = [MFT_OUTPUT_DATA_BUFFER {
@@ -1473,17 +1522,17 @@ fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
     }
     // SAFETY: the slot was initialized above and remains owned by this function.
     let sample = unsafe { ManuallyDrop::take(&mut output[0].pSample) }
-        .context("hardware MFT returned no H.264 sample")?;
+        .context("hardware MFT returned no output sample")?;
     // SAFETY: discard any events returned by the transform while retaining correct COM release.
     let _events = unsafe { ManuallyDrop::take(&mut output[0].pEvents) };
     let contiguous = unsafe {
         sample
             .ConvertToContiguousBuffer()
-            .context("cannot flatten H.264 output buffers")?
+            .context("cannot flatten encoder output buffers")?
     };
     let length = unsafe { contiguous.GetCurrentLength()? } as usize;
     if length == 0 || length > active.output_buffer_size as usize {
-        bail!("hardware MFT returned an invalid H.264 output length");
+        bail!("hardware MFT returned an invalid encoder output length");
     }
     let mut source = ptr::null_mut();
     unsafe {
@@ -1492,6 +1541,12 @@ fn pull_output(active: &mut ActiveEncoder) -> Result<Vec<u8>> {
     let bytes = unsafe { slice::from_raw_parts(source, length) }.to_vec();
     unsafe {
         contiguous.Unlock()?;
+    }
+    drop(contiguous);
+    if let Some(reusable) = cached_output
+        && reusable.matches_returned(&sample)
+    {
+        active.reusable_output = Some(reusable);
     }
     active.buffered_inputs = active.buffered_inputs.saturating_sub(1);
     Ok(bytes)
@@ -1903,5 +1958,131 @@ mod tests {
         retry.reset();
         assert_eq!(retry.failures(), 0);
         assert!(retry.cooled(probe));
+    }
+
+    #[test]
+    fn reusable_output_sample_resets_attributes_and_detects_replacement() {
+        use super::{
+            MFCreateMemoryBuffer, MFCreateSample, MFSampleExtension_CleanPoint,
+            MediaFoundationRuntime, ReusableOutputSample,
+        };
+        let _runtime = MediaFoundationRuntime::start().expect("start Media Foundation");
+        let reusable = ReusableOutputSample::allocate(64 * 1024).expect("allocate output sample");
+        unsafe {
+            reusable
+                .sample
+                .SetUINT32(&MFSampleExtension_CleanPoint, 1)
+                .expect("set clean point attribute");
+            reusable
+                .buffer
+                .SetCurrentLength(1024)
+                .expect("set buffer length");
+        }
+        assert!(reusable.matches_returned(&reusable.sample));
+
+        reusable
+            .prepare_for_reuse()
+            .expect("prepare sample for reuse");
+        unsafe {
+            assert_eq!(reusable.buffer.GetCurrentLength().unwrap(), 0);
+            assert!(reusable.sample.GetUINT32(&MFSampleExtension_CleanPoint).is_err());
+        }
+
+        // A different IMFSample returned by an MFT must not be recycled as ours.
+        let other = unsafe { MFCreateSample().expect("allocate other sample") };
+        assert!(!reusable.matches_returned(&other));
+
+        // If an MFT replaces or appends buffers on our sample, refuse to recycle it.
+        let extra = unsafe { MFCreateMemoryBuffer(1024).expect("allocate extra buffer") };
+        unsafe {
+            reusable.sample.AddBuffer(&extra).expect("append buffer");
+        }
+        assert!(!reusable.matches_returned(&reusable.sample));
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media windows_encoder::tests::benchmark_mft_output_sample_reuse -- --ignored --nocapture"]
+    fn benchmark_mft_output_sample_reuse() {
+        use super::{
+            IMFSample, Instant, MFCreateMemoryBuffer, MFCreateSample, MediaFoundationRuntime,
+            ReusableOutputSample, ptr, slice,
+        };
+        let _runtime = MediaFoundationRuntime::start().expect("start Media Foundation");
+        // Matches `pull_output` buffer sizing (`width * height * 2`) and realistic
+        // 1080p60 / 4K60 AV1 gaming frame output payloads (delta + keyframe).
+        for (label, width, height, payload_bytes) in [
+            ("1080p60 delta    (4.1 MB buf,  36 KB out)", 1920_u32, 1080_u32, 36 * 1024),
+            ("1080p60 keyframe (4.1 MB buf, 180 KB out)", 1920_u32, 1080_u32, 180 * 1024),
+            ("4K60    delta    (16.6 MB buf, 96 KB out)", 3840_u32, 2160_u32, 96 * 1024),
+            ("4K60    keyframe (16.6 MB buf,450 KB out)", 3840_u32, 2160_u32, 450 * 1024),
+        ] {
+            let output_buffer_size = width * height * 2;
+            let payload: Vec<u8> = (0..payload_bytes).map(|i| (i * 31) as u8).collect();
+            let iters = 300;
+
+            let simulate_mft_write_and_read = |sample: &IMFSample| -> Vec<u8> {
+                unsafe {
+                    let buf = sample.GetBufferByIndex(0).unwrap();
+                    let mut dst = ptr::null_mut();
+                    buf.Lock(&mut dst, None, None).unwrap();
+                    ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
+                    buf.Unlock().unwrap();
+                    buf.SetCurrentLength(payload.len() as u32).unwrap();
+
+                    let contiguous = sample.ConvertToContiguousBuffer().unwrap();
+                    let len = contiguous.GetCurrentLength().unwrap() as usize;
+                    let mut src = ptr::null_mut();
+                    contiguous.Lock(&mut src, None, None).unwrap();
+                    let out = slice::from_raw_parts(src, len).to_vec();
+                    contiguous.Unlock().unwrap();
+                    out
+                }
+            };
+
+            let mut old_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = Instant::now();
+                let sample = unsafe {
+                    let s = MFCreateSample().unwrap();
+                    let b = MFCreateMemoryBuffer(output_buffer_size).unwrap();
+                    s.AddBuffer(&b).unwrap();
+                    s
+                };
+                let out = simulate_mft_write_and_read(&sample);
+                std::hint::black_box(out);
+                drop(sample);
+                old_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+
+            let mut cached = Some(ReusableOutputSample::allocate(output_buffer_size).unwrap());
+            // Warm the pages once like a live stream.
+            let warm_sample = cached.as_ref().unwrap().sample.clone();
+            std::hint::black_box(simulate_mft_write_and_read(&warm_sample));
+
+            let mut new_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = Instant::now();
+                let reusable = cached.take().unwrap();
+                reusable.prepare_for_reuse().unwrap();
+                let sample = reusable.sample.clone();
+                let out = simulate_mft_write_and_read(&sample);
+                std::hint::black_box(out);
+                if reusable.matches_returned(&sample) {
+                    cached = Some(reusable);
+                }
+                new_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+
+            old_us.sort_by(|a, b| a.total_cmp(b));
+            new_us.sort_by(|a, b| a.total_cmp(b));
+            let old_p50 = old_us[iters / 2];
+            let new_p50 = new_us[iters / 2];
+            let old_p95 = old_us[(iters * 95) / 100];
+            let new_p95 = new_us[(iters * 95) / 100];
+            println!(
+                "{label} | old P50={old_p50:.1}us P95={old_p95:.1}us | new P50={new_p50:.1}us P95={new_p95:.1}us ({:.2}x)",
+                old_p50 / new_p50.max(0.1),
+            );
+        }
     }
 }
