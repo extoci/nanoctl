@@ -360,6 +360,45 @@ struct PooledNv12Surface {
     // view per pooled texture keeps retention detection exact.
     output_view: Arc<crate::windows_gpu::CachedOutputView>,
     texture: ID3D11Texture2D,
+    // Pre-wrapped DXGI surface sample for this texture, eliminating per-frame
+    // MFCreateDXGISurfaceBuffer + MFCreateSample + IMF2DBuffer::GetContiguousLength
+    // COM allocations on the GPU-direct encode hot path.
+    sample: IMFSample,
+    idle_sample_refs: u32,
+    idle_texture_refs: u32,
+}
+
+impl PooledNv12Surface {
+    fn new(texture: ID3D11Texture2D) -> Result<Self> {
+        let sample = create_dxgi_input_sample(&texture, 0, 0)?;
+        let idle_sample_refs = com_refcount(sample.as_raw());
+        let idle_texture_refs = com_refcount(texture.as_raw());
+        Ok(Self {
+            output_view: Arc::new(Mutex::new(None)),
+            texture,
+            sample,
+            idle_sample_refs,
+            idle_texture_refs,
+        })
+    }
+
+    fn is_unshared(&self) -> bool {
+        com_refcount(self.sample.as_raw()) == self.idle_sample_refs
+            && com_refcount(self.texture.as_raw()) == self.idle_texture_refs
+    }
+}
+
+fn com_refcount(raw: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: `raw` is a live COM interface pointer whose vtable starts with IUnknown.
+    // AddRef immediately followed by Release returns the current refcount without altering it.
+    unsafe {
+        let unknown =
+            windows::core::IUnknown::from_raw_borrowed(&raw).expect("COM pointer must be non-null");
+        let vtable = unknown.vtable();
+        let after_add = (vtable.AddRef)(raw);
+        (vtable.Release)(raw);
+        after_add - 1
+    }
 }
 
 struct GpuEncoderState {
@@ -729,7 +768,7 @@ impl WindowsEncoder {
             .context("GPU encoder state is unavailable")?;
         let encode_device = state.encode_device.clone();
         let surface = state.nv12_pool.acquire(
-            |entry| crate::windows_gpu::texture_is_unshared(&entry.texture),
+            PooledNv12Surface::is_unshared,
             || -> Result<PooledNv12Surface> {
                 let texture = encode_device.create_texture(
                     width,
@@ -737,10 +776,7 @@ impl WindowsEncoder {
                     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
                     D3D11_BIND_RENDER_TARGET.0 as u32,
                 )?;
-                Ok(PooledNv12Surface {
-                    output_view: Arc::new(Mutex::new(None)),
-                    texture,
-                })
+                PooledNv12Surface::new(texture)
             },
         )?;
         let Some(surface) = surface else {
@@ -767,13 +803,22 @@ impl WindowsEncoder {
         )?;
 
         let duration = 10_000_000_i64 / i64::from(self.max_fps);
-        let sample = create_dxgi_input_sample(&surface.texture, self.timestamp, duration)?;
+        unsafe {
+            surface
+                .sample
+                .SetSampleTime(self.timestamp)
+                .context("cannot set pooled DXGI input sample timestamp")?;
+            surface
+                .sample
+                .SetSampleDuration(duration)
+                .context("cannot set pooled DXGI input sample duration")?;
+        }
         self.timestamp = self.timestamp.saturating_add(duration);
         let active = self
             .active
             .as_mut()
             .context("Media Foundation encoder was not initialized")?;
-        let bytes = submit_and_receive(active, &sample, self.codec)?;
+        let bytes = submit_and_receive(active, &surface.sample, self.codec)?;
         Ok(Some(EncodedFrame {
             bytes,
             width,
@@ -1903,5 +1948,84 @@ mod tests {
         retry.reset();
         assert_eq!(retry.failures(), 0);
         assert!(retry.cooled(probe));
+    }
+
+    #[test]
+    fn pooled_nv12_surface_detects_sample_and_texture_retention() {
+        let _rt = super::MediaFoundationRuntime::start().expect("MF runtime");
+        let Ok(dev) = crate::windows_gpu::GpuDevice::create() else {
+            return;
+        };
+        let tex = dev
+            .create_texture(
+                256,
+                256,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+                super::D3D11_BIND_RENDER_TARGET.0 as u32,
+            )
+            .expect("NV12 texture");
+        let pooled = super::PooledNv12Surface::new(tex).expect("pooled surface");
+        assert!(pooled.is_unshared());
+
+        let held_sample = pooled.sample.clone();
+        assert!(!pooled.is_unshared());
+        drop(held_sample);
+        assert!(pooled.is_unshared());
+
+        let held_tex = pooled.texture.clone();
+        assert!(!pooled.is_unshared());
+        drop(held_tex);
+        assert!(pooled.is_unshared());
+    }
+
+    #[test]
+    #[ignore = "real GPU DXGI input sample pooling benchmark"]
+    fn bench_pooled_dxgi_input_sample_t4() {
+        let _rt = super::MediaFoundationRuntime::start().expect("MF runtime");
+        let dev = crate::windows_gpu::GpuDevice::create().expect("hardware D3D11 GPU");
+        let pct = |v: &mut [u128], p: usize| -> f64 {
+            v.sort_unstable();
+            v[(v.len() - 1) * p / 100] as f64 / 1000.0
+        };
+        for (label, w, h) in [("1080p NV12", 1920u32, 1080u32), ("4K NV12", 3840, 2160)] {
+            let tex = dev
+                .create_texture(
+                    w,
+                    h,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12,
+                    super::D3D11_BIND_RENDER_TARGET.0 as u32,
+                )
+                .expect("NV12 texture");
+            let pooled = super::PooledNv12Surface::new(tex.clone()).expect("pooled");
+            let iters = 2000usize;
+            let mut old_ns = Vec::with_capacity(iters);
+            let mut new_ns = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let ts = i as i64 * 166_667;
+                let t0 = std::time::Instant::now();
+                let s = super::create_dxgi_input_sample(&tex, ts, 166_667).expect("fresh sample");
+                std::hint::black_box(&s);
+                drop(s);
+                old_ns.push(t0.elapsed().as_nanos());
+
+                let t1 = std::time::Instant::now();
+                assert!(pooled.is_unshared());
+                unsafe {
+                    pooled.sample.SetSampleTime(ts).unwrap();
+                    pooled.sample.SetSampleDuration(166_667).unwrap();
+                }
+                std::hint::black_box(&pooled.sample);
+                new_ns.push(t1.elapsed().as_nanos());
+            }
+            let o50 = pct(&mut old_ns, 50);
+            let o95 = pct(&mut old_ns, 95);
+            let n50 = pct(&mut new_ns, 50);
+            let n95 = pct(&mut new_ns, 95);
+            println!(
+                "{label:<10} | fresh create_dxgi_input_sample P50={o50:.2}us P95={o95:.2}us | pooled P50={n50:.2}us P95={n95:.2}us ({:.1}x P50, {:.1}x P95)",
+                o50 / n50.max(0.001),
+                o95 / n95.max(0.001),
+            );
+        }
     }
 }

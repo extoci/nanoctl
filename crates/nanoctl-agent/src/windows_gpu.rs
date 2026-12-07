@@ -695,6 +695,7 @@ pub fn is_device_lost(error: &anyhow::Error, device: Option<&GpuDevice>) -> bool
 /// The pool holds the only application reference when this returns true.
 /// DXGI media buffers retain the texture, so samples, separately retained buffers,
 /// and textures obtained by the MFT all prevent reuse. Check before cloning.
+#[cfg(test)]
 pub fn texture_is_unshared(texture: &ID3D11Texture2D) -> bool {
     // SAFETY: balance this temporary reference without releasing the pool's owner.
     // With no external owner there is no other thread that can acquire a reference.
