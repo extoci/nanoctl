@@ -688,29 +688,24 @@ pub fn dualsense_available() -> bool {
     crate::usbip_dualsense::usbip_win2_available()
 }
 
-#[cfg(feature = "media")]
+#[cfg(all(feature = "media", target_os = "windows"))]
 pub fn vigem_available() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        // A failed probe can precede driver startup or installation. Keep a
-        // successful probe, but allow a later capability refresh to retry failure.
-        static AVAILABLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        if AVAILABLE.get().is_some() {
-            return true;
+    // A failed probe can precede driver startup or installation. Keep a
+    // successful probe, but allow a later capability refresh to retry failure.
+    static AVAILABLE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if AVAILABLE.get().is_some() {
+        return true;
+    }
+    match vigem_client::Client::connect() {
+        Ok(_) => {
+            let _ = AVAILABLE.set(());
+            true
         }
-        match vigem_client::Client::connect() {
-            Ok(_) => {
-                let _ = AVAILABLE.set(());
-                true
-            }
-            Err(error) => {
-                tracing::warn!(%error, "ViGEmBus unavailable; Xbox 360/DS4 fallback disabled");
-                false
-            }
+        Err(error) => {
+            tracing::warn!(%error, "ViGEmBus unavailable; Xbox 360/DS4 fallback disabled");
+            false
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    false
 }
 
 #[cfg(feature = "media")]
