@@ -1389,6 +1389,16 @@ async fn connect_once(
                 }
                 {
                     let now = Instant::now();
+                    for extended in gamepads.drain_extended_reliable() {
+                        let message = encode_websocket_control(extended, binary_ws_input_gp);
+                        if write_gp.lock().await.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    for motion in gamepads.drain_extended_motion(now) {
+                        let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &motion);
+                        let _ = socket_gp.send(&pkt).await;
+                    }
                     let next_seq = sequence.wrapping_add(1);
                     if let Some(report) = gamepads.full_snapshot(next_seq) {
                         let changed = last_snapshot

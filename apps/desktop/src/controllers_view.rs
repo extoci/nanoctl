@@ -1751,6 +1751,7 @@ fn trigger_preset_active(current: TriggerEffect, preset: TriggerEffect) -> bool 
         TriggerEffect::SlopeFeedback { .. } => {
             matches!(current, TriggerEffect::SlopeFeedback { .. })
         }
+        TriggerEffect::Raw(_) => matches!(current, TriggerEffect::Raw(_)),
     }
 }
 
@@ -2678,7 +2679,7 @@ fn render_trigger_params(
     muted: gpui::Rgba,
 ) -> Option<gpui::Div> {
     match effect {
-        TriggerEffect::Off => None,
+        TriggerEffect::Off | TriggerEffect::Raw(_) => None,
         TriggerEffect::Feedback { position, strength } => Some(
             div()
                 .flex()
