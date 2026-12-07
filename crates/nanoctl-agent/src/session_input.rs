@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use std::sync::Arc;
-#[cfg(feature = "media")]
-use std::sync::atomic::AtomicBool;
+#[cfg(any(feature = "media", test))]
+use std::sync::atomic::{AtomicBool, AtomicU32};
 #[cfg(any(feature = "media", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -575,11 +575,7 @@ impl SessionInput {
     }
 
     pub(crate) fn is_duplicate_sequenced_input(&self, bytes: &[u8]) -> bool {
-        if bytes.len() < 6 || bytes[0] != BINARY_SEQUENCED_INPUT {
-            return false;
-        }
-        let sequence = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        sequence < self.sequenced_next.load(Ordering::Acquire)
+        is_duplicate_sequenced_input(bytes, &self.sequenced_next)
     }
 
     /// Dispatch self-contained critical input in the already-awake network task
@@ -664,6 +660,103 @@ impl SessionInput {
         };
         let _ = admit_input_message(sender, bytes).await;
     }
+
+    pub(crate) fn udp_sender(&self) -> UdpInputSender {
+        UdpInputSender {
+            reliable: self.reliable.clone(),
+            motion: self.motion.clone(),
+            sequenced_next: self.sequenced_next.clone(),
+            revoked: self.revoked.clone(),
+        }
+    }
+}
+
+/// Both UDP sockets admit through these same bounded production queues.
+/// Admission never waits for the OS controller lock or dispatches around a worker.
+#[cfg(any(feature = "media", test))]
+#[derive(Clone)]
+pub(crate) struct UdpInputSender {
+    reliable: InputSender,
+    motion: InputSender,
+    sequenced_next: Arc<AtomicU32>,
+    revoked: Arc<AtomicBool>,
+}
+
+#[cfg(any(feature = "media", test))]
+fn is_duplicate_sequenced_input(bytes: &[u8], next: &AtomicU32) -> bool {
+    if bytes.len() < 6 || bytes[0] != BINARY_SEQUENCED_INPUT {
+        return false;
+    }
+    let sequence = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    sequence < next.load(Ordering::Acquire)
+}
+
+#[cfg(any(feature = "media", test))]
+impl UdpInputSender {
+    #[cfg(feature = "media")]
+    pub(crate) async fn send(&self, bytes: &[u8]) -> bool {
+        if !crate::input::valid_udp_input(bytes) {
+            return false;
+        }
+        self.admit(bytes).await
+    }
+
+    pub(crate) async fn admit(&self, bytes: &[u8]) -> bool {
+        if self.revoked.load(Ordering::Acquire)
+            || is_duplicate_sequenced_input(bytes, &self.sequenced_next)
+        {
+            return false;
+        }
+        // Only replaceable motion and bounded gamepad reports use this lane.
+        // Keys, clicks, releases, wheel steps and touch transitions are events.
+        let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
+            || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
+        let sender = if motion { &self.motion } else { &self.reliable };
+        admit_input_message(sender, Bytes::copy_from_slice(bytes)).await == InputAdmission::Accepted
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestUdpQueues {
+    pub(crate) sender: UdpInputSender,
+    reliable: InputReceiver,
+    motion: InputReceiver,
+}
+
+#[cfg(test)]
+impl TestUdpQueues {
+    pub(crate) fn new() -> Self {
+        let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion, motion_receiver) = motion_channel();
+        Self {
+            sender: UdpInputSender {
+                reliable: InputSender::Reliable(ReliableInputSender::new(reliable)),
+                motion: InputSender::Motion(Box::new(motion)),
+                sequenced_next: Arc::new(AtomicU32::new(0)),
+                revoked: Arc::new(AtomicBool::new(false)),
+            },
+            reliable: InputReceiver::Reliable(receiver),
+            motion: InputReceiver::Motion(Box::new(motion_receiver)),
+        }
+    }
+
+    pub(crate) async fn reliable(&mut self) -> Bytes {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.reliable.recv())
+            .await
+            .expect("reliable input was lost")
+            .expect("reliable lane closed")
+    }
+
+    pub(crate) async fn motion(&mut self) -> Bytes {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.motion.recv())
+            .await
+            .expect("motion input was lost")
+            .expect("motion lane closed")
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.sender.revoked.store(true, Ordering::Release);
+    }
 }
 
 #[cfg(any(feature = "media", test))]
@@ -713,7 +806,7 @@ fn is_low_latency_input(bytes: &[u8]) -> bool {
 }
 
 #[cfg(feature = "media")]
-fn dispatch_locked(
+pub(crate) fn dispatch_locked(
     input: &mut crate::input::InputController,
     bytes: &[u8],
     lane: crate::input::InputLane,

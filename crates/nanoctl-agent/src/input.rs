@@ -520,6 +520,24 @@ pub(crate) fn is_binary_input_message(bytes: &[u8]) -> bool {
         .is_some_and(|kind| (BINARY_POINTER_MOVE..=BINARY_GAMEPAD_EXTENDED_MAX).contains(kind))
 }
 
+/// Validate with the same parser as OS dispatch before granting receiver spin.
+pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
+    let payload = if bytes.first() == Some(&crate::session_input::BINARY_SEQUENCED_INPUT) {
+        let Some(inner) = bytes.get(5..) else {
+            return false;
+        };
+        // Match dispatch_sequenced's critical whitelist, then validate the
+        // complete inner packet with the same parser as unwrapped input.
+        if !matches!(inner.first(), Some(3 | 4 | 5 | 7 | 13)) {
+            return false;
+        }
+        inner
+    } else {
+        bytes
+    };
+    matches!(parse_binary_control(payload), Ok(message) if !matches!(message, ControlMessage::Unsupported))
+}
+
 fn binary_named_key(id: u8) -> Option<&'static str> {
     match id {
         1 => Some("Backspace"),
@@ -1483,6 +1501,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn udp_validation_rejects_malformed_input_before_receiver_spin() {
+        for bytes in [
+            &[][..],
+            &[5],
+            &[5, 0xff, b'w'],
+            &[3, 0x7f, 0, 0, 0, 0],
+            &[7, 0],
+            &[14, 0, 0, 0, 0],
+            &[4, 0, 0, 0, 0, 0xff],
+            &[9, 1],
+        ] {
+            assert!(!valid_udp_input(bytes), "accepted {bytes:?}");
+        }
+        for bytes in [
+            &[5, 0, b'w'][..],
+            &[5, 1, b'w'],
+            &[3, 0xc0, 0, 0, 0, 0],
+            &[7],
+            &[14, 1, 0, 2, 0],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+        ] {
+            assert!(valid_udp_input(bytes), "rejected {bytes:?}");
+        }
+    }
+
+    #[test]
     fn key_repeat_schedule_and_repeatable_key_classification() {
         let start = Instant::now();
         let mut due = start + KEY_REPEAT_DELAY;
@@ -1857,6 +1901,37 @@ mod tests {
         packet.extend_from_slice(&sequence.to_le_bytes());
         packet.extend_from_slice(inner);
         packet
+    }
+
+    #[test]
+    fn udp_validation_accepts_only_valid_critical_sequence_wrappers() {
+        for inner in [
+            &[5, 0, b'w'][..],
+            &[5, 1, b'w'],
+            &[3, 0xc0, 0, 0, 0, 0],
+            &[4, 0, 0, 0, 0, 0, 0x40],
+            &[13, 0, 1, 1, b'w', b'w'],
+            &[7],
+        ] {
+            assert!(valid_udp_input(&sequenced_packet(3, inner)));
+        }
+        for inner in [
+            &[][..],
+            &[20, 0, 0, 0, 0, 7],
+            &[21, 0, 0, 0, 0],
+            &[4, 0, 0, 0, 0, 0x90, 0x40],
+            &[1, 0, 0, 0, 0],
+            &[14, 1, 0, 1, 0],
+            &[5],
+            &[5, 0xff, b'w'],
+            &[3, 0x7f, 0, 0, 0, 0],
+            &[7, 0],
+            &[9, 1],
+        ] {
+            assert!(!valid_udp_input(&sequenced_packet(3, inner)));
+        }
+        assert!(!valid_udp_input(&[20, 0, 0, 0, 0]));
+        assert!(!valid_udp_input(&[21, 0, 0, 0, 0]));
     }
 
     #[test]
