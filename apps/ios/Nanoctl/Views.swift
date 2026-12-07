@@ -497,19 +497,17 @@ struct SessionView: View {
                         .glassID("airplay", in: glass)
                         .accessibilityLabel("AirPlay")
 
-                    ChromeButton(model.touchMode == .trackpad ? "Trackpad" : "Direct touch",
-                                 systemImage: model.touchMode == .trackpad ? "rectangle.and.hand.point.up.left"
-                                                                           : "hand.point.up.left") {
+                    ChromeButton(model.touchMode.label,
+                                 systemImage: model.touchMode.systemImage,
+                                 active: model.touchMode == .pinch) {
                         if viewOnly {
                             showViewOnlyNotice()
                         } else if model.external {
                             desktop.show("Trackpad input is required on an external display")
                         } else {
-                            let next: TouchMode = model.touchMode == .trackpad ? .direct : .trackpad
+                            let next = model.touchMode.next
                             desktop.setTouchMode(next)
-                            desktop.show(next == .trackpad
-                                         ? "Trackpad: drag to move, tap to click"
-                                         : "Direct touch: tap where you want to click")
+                            desktop.show(next.hint)
                         }
                         poke()
                     }
@@ -660,8 +658,9 @@ struct SessionView: View {
                 }
                 .pickerStyle(.menu)
                 Picker("Touch", selection: Binding(get: { model.touchMode }, set: { desktop.setTouchMode($0) })) {
-                    Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
-                    Label("Direct touch", systemImage: "hand.point.up.left").tag(TouchMode.direct)
+                    ForEach(TouchMode.allCases, id: \.self) { mode in
+                        Label(mode.label, systemImage: mode.systemImage).tag(mode)
+                    }
                 }
                 .pickerStyle(.menu)
                 .disabled(model.external)

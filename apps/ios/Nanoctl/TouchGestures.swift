@@ -3,14 +3,44 @@ import Foundation
 
 /// Trackpad: slide moves the cursor relatively, tap clicks, tap twice and hold
 /// drags. Direct: tap where you want to click, touch and hold to right-click.
-/// Both: two fingers scroll or pinch-zoom, two/three-finger taps right/middle
-/// click, a double two-finger tap resets zoom. Mirrors the web viewer's
-/// `touch-input.ts` so every nanoctl viewer feels the same.
+/// Pinch: dedicated zoom/pan mode (two fingers pinch/pan, one finger pans while
+/// zoomed, double-tap resets zoom) without sending remote pointer input.
 enum TouchMode: String, CaseIterable {
     case trackpad
     case direct
+    case pinch
 
-    var label: String { self == .trackpad ? "Trackpad" : "Direct touch" }
+    var label: String {
+        switch self {
+        case .trackpad: "Trackpad"
+        case .direct: "Direct touch"
+        case .pinch: "Pinch & pan"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .trackpad: "rectangle.and.hand.point.up.left"
+        case .direct: "hand.point.up.left"
+        case .pinch: "plus.magnifyingglass"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .trackpad: "Trackpad: drag to move, tap to click"
+        case .direct: "Direct touch: tap where you want to click"
+        case .pinch: "Pinch & pan: pinch to zoom, drag to pan, double-tap to reset"
+        }
+    }
+
+    var next: TouchMode {
+        switch self {
+        case .trackpad: .direct
+        case .direct: .pinch
+        case .pinch: .trackpad
+        }
+    }
 }
 
 struct TouchSample {
@@ -44,6 +74,7 @@ final class TouchGestures {
     var pointerSensitivity: Double
     var scrollSpeed: Double
     var geometry: () -> CGRect?
+    var viewport: () -> CGRect?
     var send: (PointerEvent) -> Void
     var onCursor: ((CGPoint) -> Void)?
     var onZoom: ((Zoom) -> Void)?
@@ -70,13 +101,16 @@ final class TouchGestures {
     private var pair: Pair?
     private var scroll = CGPoint.zero
 
-    init(mode: TouchMode, geometry: @escaping () -> CGRect?, send: @escaping (PointerEvent) -> Void,
+    init(mode: TouchMode, geometry: @escaping () -> CGRect?,
+         viewport: (() -> CGRect?)? = nil,
+         send: @escaping (PointerEvent) -> Void,
          pointerSensitivity: Double = 1, scrollSpeed: Double = 1,
          schedule: @escaping Schedule = TouchGestures.dispatchSchedule) {
         self.mode = mode
         self.pointerSensitivity = pointerSensitivity
         self.scrollSpeed = scrollSpeed
         self.geometry = geometry
+        self.viewport = viewport ?? geometry
         self.send = send
         self.schedule = schedule
     }
@@ -120,7 +154,7 @@ final class TouchGestures {
             release()
             if fingers.count == 2 {
                 let position = pairPosition()
-                pair = Pair(center: position.center, distance: position.distance, zoom: zoom)
+                pair = Pair(center: position.center, distance: max(1, position.distance), zoom: zoom)
             }
         }
     }
@@ -133,6 +167,18 @@ final class TouchGestures {
         if distance(finger.start, sample) >= 10 {
             moved = true
             clearTimer()
+        }
+        if mode == .pinch, fingers.count == 1 {
+            guard zoom.scale > 1 else { return }
+            let dx = sample.x - previous.x
+            let dy = sample.y - previous.y
+            guard dx != 0 || dy != 0 else { return }
+            moved = true
+            consumed = true
+            applyZoom(clampedZoom(scale: zoom.scale,
+                                  offsetX: zoom.offsetX + dx,
+                                  offsetY: zoom.offsetY + dy))
+            return
         }
         if count == 1 {
             if consumed && !held { return }
@@ -160,18 +206,39 @@ final class TouchGestures {
         let ratio = current.distance / max(1, pair.distance)
         let dx = current.center.x - pair.center.x
         let dy = current.center.y - pair.center.y
+        let distanceDelta = abs(current.distance - pair.distance)
+        let moveDelta = hypot(dx, dy)
         if decision == .pending {
-            if abs(ratio - 1) > 0.15 && hypot(dx, dy) < 15 { decision = .pinch }
-            else if hypot(dx, dy) >= 15 { decision = .scroll }
-            else { return }
+            if mode == .pinch {
+                guard distanceDelta >= 2 || moveDelta >= 2 else { return }
+                decision = .pinch
+            } else if (distanceDelta >= 12 || abs(ratio - 1) > 0.1) && distanceDelta >= moveDelta * 0.6 {
+                decision = .pinch
+            } else if moveDelta >= 15 {
+                decision = .scroll
+            } else {
+                return
+            }
             moved = true
             consumed = true
         }
         if decision == .pinch {
-            let scale = clamp(pair.zoom.scale * ratio, 1, 4)
-            zoom = scale < 1.05 ? Zoom()
-                : Zoom(scale: scale, offsetX: pair.zoom.offsetX + dx, offsetY: pair.zoom.offsetY + dy)
-            onZoom?(zoom)
+            let newScale = clamp(pair.zoom.scale * ratio, 1, 4)
+            let nextZoom: Zoom
+            if newScale < 1.02 {
+                nextZoom = Zoom()
+            } else {
+                let scaleFactor = newScale / max(1, pair.zoom.scale)
+                let center = viewportCenter()
+                let startRelX = pair.center.x - center.x
+                let startRelY = pair.center.y - center.y
+                let currentRelX = current.center.x - center.x
+                let currentRelY = current.center.y - center.y
+                let rawX = currentRelX - scaleFactor * (startRelX - pair.zoom.offsetX)
+                let rawY = currentRelY - scaleFactor * (startRelY - pair.zoom.offsetY)
+                nextZoom = clampedZoom(scale: newScale, offsetX: rawX, offsetY: rawY)
+            }
+            applyZoom(nextZoom)
         } else {
             let speed = CGFloat(scrollSpeed)
             scroll.x -= dx * 5 * speed
@@ -195,21 +262,41 @@ final class TouchGestures {
         release()
         fingers[sample.id] = nil
         order.removeAll { $0 == sample.id }
+        if fingers.count < 2 { pair = nil }
         if fingers.isEmpty { onContact?(false) }
         guard fingers.isEmpty else { return }
         if !moved && !consumed && sample.t - started < 250 {
-            if mode == .direct { locate(CGPoint(x: sample.x, y: sample.y)) }
-            if count == 2 && sample.t - lastTwoTap < 300 {
-                zoom = Zoom()
-                onZoom?(zoom)
-                lastTwoTap = -.infinity
+            if mode == .pinch {
+                if count == 1 && sample.t - lastTap < 300 {
+                    applyZoom(Zoom())
+                    lastTap = -.infinity
+                } else if count == 2 && sample.t - lastTwoTap < 300 {
+                    applyZoom(Zoom())
+                    lastTwoTap = -.infinity
+                } else {
+                    if count == 1 { lastTap = sample.t }
+                    if count == 2 { lastTwoTap = sample.t }
+                }
             } else {
-                click(count == 3 ? 1 : count == 2 ? 2 : 0)
-                if count == 1 { lastTap = sample.t }
-                if count == 2 { lastTwoTap = sample.t }
+                if mode == .direct { locate(CGPoint(x: sample.x, y: sample.y)) }
+                if count == 2 && sample.t - lastTwoTap < 300 {
+                    applyZoom(Zoom())
+                    lastTwoTap = -.infinity
+                } else {
+                    click(count == 3 ? 1 : count == 2 ? 2 : 0)
+                    if count == 1 { lastTap = sample.t }
+                    if count == 2 { lastTwoTap = sample.t }
+                }
             }
         }
         pair = nil
+    }
+
+    func clampZoom() {
+        let clamped = clampedZoom(scale: zoom.scale, offsetX: zoom.offsetX, offsetY: zoom.offsetY)
+        if clamped != zoom {
+            applyZoom(clamped)
+        }
     }
 
     func cancel() { reset() }
@@ -261,6 +348,29 @@ final class TouchGestures {
     private func click(_ button: Int) {
         emit("down", button)
         emit("up", button)
+    }
+
+    private func viewportCenter() -> CGPoint {
+        guard let rect = viewport(), rect.width > 0, rect.height > 0 else { return .zero }
+        return CGPoint(x: rect.midX, y: rect.midY)
+    }
+
+    private func clampedZoom(scale: CGFloat, offsetX: CGFloat, offsetY: CGFloat) -> Zoom {
+        let clampedScale = clamp(scale, 1, 4)
+        guard clampedScale >= 1.02 else { return Zoom() }
+        guard let rect = viewport(), rect.width > 0, rect.height > 0 else {
+            return Zoom(scale: clampedScale, offsetX: offsetX, offsetY: offsetY)
+        }
+        let maxOffsetX = max(0, rect.width * (clampedScale - 1) / 2)
+        let maxOffsetY = max(0, rect.height * (clampedScale - 1) / 2)
+        return Zoom(scale: clampedScale,
+                    offsetX: clamp(offsetX, -maxOffsetX, maxOffsetX),
+                    offsetY: clamp(offsetY, -maxOffsetY, maxOffsetY))
+    }
+
+    private func applyZoom(_ next: Zoom) {
+        zoom = next
+        onZoom?(zoom)
     }
 
     private func distance(_ a: TouchSample, _ b: TouchSample) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }

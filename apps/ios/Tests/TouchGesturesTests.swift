@@ -29,7 +29,7 @@ final class TouchGesturesTests: XCTestCase {
     private var buttons: [PointerEvent] { events.filter { $0.action != "move" } }
 
     func testTrackpadTapClicksAtCursorAndDirectTapMovesToFinger() {
-        for mode in TouchMode.allCases {
+        for mode in [TouchMode.trackpad, .direct] {
             let g = setup(mode)
             g.down(sample(1))
             g.up(sample(1, 100, 100, 100))
@@ -39,7 +39,7 @@ final class TouchGesturesTests: XCTestCase {
     }
 
     func testTrackpadDragMovesRelativelyWithoutPressingAndDirectDragReleases() {
-        for mode in TouchMode.allCases {
+        for mode in [TouchMode.trackpad, .direct] {
             let g = setup(mode)
             g.down(sample(1))
             g.move(sample(1, 200, 100, 100))
@@ -131,18 +131,80 @@ final class TouchGesturesTests: XCTestCase {
 
     func testPinchZoomsAndPansLocallyAndPinchingBackResets() {
         let g = setup()
-        g.down(sample(1))
-        g.down(sample(2, 200))
-        g.move(sample(1, 80, 100, 100))
+        // Center around (500, 250) on a 1000x500 viewport so focal-point anchoring keeps offsets exact.
+        g.down(sample(1, 450, 250))
+        g.down(sample(2, 550, 250))
+        g.move(sample(1, 430, 250, 100))
         XCTAssertEqual(g.zoom.scale, 1.2, accuracy: 0.001)
-        g.move(sample(2, 230, 110, 110))
-        XCTAssertEqual(g.zoom.offsetY, 5)
-        g.move(sample(1, 130, 110, 120))
+        g.move(sample(2, 580, 260, 110))
+        XCTAssertEqual(g.zoom.offsetY, 5, accuracy: 0.001)
+        g.move(sample(1, 480, 260, 120))
         XCTAssertEqual(g.zoom.scale, 1)
-        g.up(sample(1, 130, 110, 130))
-        g.up(sample(2, 230, 110, 130))
+        g.up(sample(1, 480, 260, 130))
+        g.up(sample(2, 580, 260, 130))
         XCTAssertFalse(zooms.isEmpty)
         XCTAssertTrue(events.isEmpty)
+    }
+
+    func testPinchAnchorsFocalPointAndClampsPan() {
+        let g = setup(.pinch)
+        // Viewport is 1000x500 (center 500, 250). Pinch at (700, 250) -> 2x scale.
+        // Anchoring (700, 250) at 2x requires offsetX = (700 - 500) * (1 - 2) = -200.
+        g.down(sample(1, 650, 250))
+        g.down(sample(2, 750, 250))
+        g.move(sample(1, 600, 250, 50))
+        g.move(sample(2, 800, 250, 50))
+        XCTAssertEqual(g.zoom.scale, 2.0, accuracy: 0.001)
+        XCTAssertEqual(g.zoom.offsetX, -200, accuracy: 0.001)
+        XCTAssertEqual(g.zoom.offsetY, 0, accuracy: 0.001)
+
+        // Panning far past the edge clamps to maxOffset = viewport * (scale - 1) / 2 = (500, 250).
+        g.up(sample(2, 800, 250, 80))
+        g.move(sample(1, 2000, 2000, 120))
+        XCTAssertEqual(g.zoom.offsetX, 500, accuracy: 0.001)
+        XCTAssertEqual(g.zoom.offsetY, 250, accuracy: 0.001)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testPinchModeZoomsPansWithOneFingerAndResetsOnDoubleTapWithoutRemoteEvents() {
+        let g = setup(.pinch)
+        // Single tap does not send remote click.
+        g.down(sample(1, 200, 200, 0))
+        g.up(sample(1, 200, 200, 50))
+        XCTAssertTrue(events.isEmpty)
+
+        // Two-finger pinch with slight drift still zooms (never misfires as scroll).
+        g.down(sample(1, 450, 250, 500))
+        g.down(sample(2, 550, 250, 500))
+        g.move(sample(1, 400, 270, 550))
+        g.move(sample(2, 600, 270, 550))
+        g.up(sample(1, 400, 270, 600))
+        g.up(sample(2, 600, 270, 600))
+        XCTAssertEqual(g.zoom.scale, 2.0, accuracy: 0.001)
+        XCTAssertEqual(g.zoom.offsetY, 20, accuracy: 0.001)
+        XCTAssertTrue(events.isEmpty)
+
+        // One-finger drag pans while zoomed without sending remote pointer events.
+        g.down(sample(3, 500, 250, 700))
+        g.move(sample(3, 560, 220, 750))
+        g.up(sample(3, 560, 220, 800))
+        XCTAssertEqual(g.zoom.offsetX, 60, accuracy: 0.001)
+        XCTAssertEqual(g.zoom.offsetY, -10, accuracy: 0.001)
+        XCTAssertTrue(events.isEmpty)
+
+        // Double-tap resets zoom to 1x.
+        g.down(sample(4, 300, 300, 1000))
+        g.up(sample(4, 300, 300, 1050))
+        g.down(sample(5, 300, 300, 1150))
+        g.up(sample(5, 300, 300, 1200))
+        XCTAssertEqual(g.zoom, Zoom())
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testTouchModeCyclesThroughTrackpadDirectAndPinch() {
+        XCTAssertEqual(TouchMode.trackpad.next, .direct)
+        XCTAssertEqual(TouchMode.direct.next, .pinch)
+        XCTAssertEqual(TouchMode.pinch.next, .trackpad)
     }
 
     func testDoubleTwoFingerTapResetsZoom() {

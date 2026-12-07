@@ -34,6 +34,7 @@ final class Stage: UIView {
     private(set) lazy var gestures = TouchGestures(
         mode: TouchMode(rawValue: UserDefaults.standard.string(forKey: "touchMode") ?? "") ?? .trackpad,
         geometry: { [weak self] in self?.inputGeometry() },
+        viewport: { [weak self] in self?.surface.bounds },
         send: { [weak self] event in
             self?.desktop?.session.sendPointer(x: event.x, y: event.y, action: event.action, button: event.button,
                                                deltaX: event.deltaX, deltaY: event.deltaY)
@@ -172,7 +173,7 @@ final class Stage: UIView {
         get { gestures.mode }
         set {
             let effective = external ? .trackpad : newValue
-            touchModeBeforeExternal = external && newValue == .direct ? .direct : nil
+            touchModeBeforeExternal = external && newValue != .trackpad ? newValue : nil
             gestures.reset()
             gestures.mode = effective
             UserDefaults.standard.set(newValue.rawValue, forKey: "touchMode")
@@ -310,8 +311,8 @@ final class Stage: UIView {
     func update(external: Bool) {
         guard let desktop else { return }
         self.external = external
-        if external, gestures.mode == .direct {
-            touchModeBeforeExternal = .direct
+        if external, gestures.mode != .trackpad {
+            touchModeBeforeExternal = gestures.mode
             gestures.reset()
             gestures.mode = .trackpad
         } else if !external, let restore = touchModeBeforeExternal {
@@ -429,6 +430,7 @@ final class Stage: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        gestures.clampZoom()
         placeCursor()
         publishViewportSize()
     }
