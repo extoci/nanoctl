@@ -430,6 +430,10 @@ fn send_critical_input_retry_wave(
     }
 }
 
+fn should_request_startup_keyframe(hello_ack_flags: u8, resumed: bool) -> bool {
+    resumed || hello_ack_flags & UDP_CAP_CONNECTED_KEYFRAME == 0
+}
+
 // Decoder submission can succeed without producing a frame. Only output callbacks
 // advance this clock. Packet activity, including Pong, cannot extend the deadline.
 #[derive(Default)]
@@ -1043,11 +1047,16 @@ async fn connect_once(
     }
 
     // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
-    let hello_pkt = encode_udp_packet(UdpPacketKind::Hello, UDP_CAP_VIDEO_FEC, token, &[]);
+    let hello_pkt = encode_udp_packet(
+        UdpPacketKind::Hello,
+        UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME,
+        token,
+        &[],
+    );
     let handshake_start = Instant::now();
     let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
     let mut recv_buf = vec![0u8; 65_536];
-    loop {
+    let hello_ack_flags = loop {
         tokio::select! {
             _ = hello_tick.tick() => {
                 if handshake_start.elapsed() > Duration::from_secs(8) {
@@ -1059,7 +1068,7 @@ async fn connect_once(
                 if let Ok(len) = recv {
                     if let Some((header, _)) = decode_udp_packet(&recv_buf[..len]) {
                         if header.token == token && header.kind == UdpPacketKind::HelloAck {
-                            break;
+                            break header.flags;
                         }
                     }
                 }
@@ -1094,7 +1103,7 @@ async fn connect_once(
                 }
             }
         }
-    }
+    };
 
     trace.mark("udp_hello_ack");
     resume.token = Some(token_hex.clone());
@@ -1256,18 +1265,23 @@ async fn connect_once(
     maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
-    // Request an initial keyframe immediately after handshake.
-    for action in video.begin(Instant::now()) {
-        apply_video_action(
-            action,
-            &mut decoder,
-            &socket,
-            token,
-            &mut video,
-            &decoder_output,
-            events,
-        )
-        .await;
+    // Fresh sessions can use the negotiated connected keyframe. A resumed
+    // viewer has a fresh decoder and must request an IDR immediately.
+    if should_request_startup_keyframe(hello_ack_flags, resumed) {
+        for action in video.begin(Instant::now()) {
+            apply_video_action(
+                action,
+                &mut decoder,
+                &socket,
+                token,
+                &mut video,
+                &decoder_output,
+                events,
+            )
+            .await;
+        }
+    } else {
+        video.defer_startup_keyframe(Instant::now());
     }
 
     let result: Result<String> = loop {
@@ -1901,6 +1915,7 @@ pub struct VideoReassembler {
     newest: Option<u32>,
     waiting_key: bool,
     last_kf: Option<Instant>,
+    startup_keyframe_grace_started: Option<Instant>,
     recovery_requests: u8,
     last_recovery_request: Option<Instant>,
     received: u32,
@@ -1918,6 +1933,7 @@ impl VideoReassembler {
     const REPAIR_INITIAL_DELAY: Duration = Duration::from_millis(8);
     const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(400);
     const MAX_RECOVERY_REQUESTS: u8 = 8;
+    const STARTUP_KEYFRAME_GRACE: Duration = Duration::from_millis(750);
 
     pub fn new(repair_enabled: bool) -> Self {
         Self {
@@ -1943,6 +1959,7 @@ impl VideoReassembler {
             newest: None,
             waiting_key: true,
             last_kf: None,
+            startup_keyframe_grace_started: None,
             recovery_requests: 0,
             last_recovery_request: None,
             received: 0,
@@ -1987,6 +2004,10 @@ impl VideoReassembler {
         let mut actions = VideoActions::new();
         self.request_keyframe_throttled(now, false, &mut actions);
         actions
+    }
+
+    pub fn defer_startup_keyframe(&mut self, now: Instant) {
+        self.startup_keyframe_grace_started = Some(now);
     }
 
     pub fn update_rtt_ms(&mut self, value: Option<f64>, _now: Instant) {
@@ -2118,6 +2139,13 @@ impl VideoReassembler {
         if respect_in_flight && self.is_keyframe_in_flight(now) {
             return;
         }
+        if respect_in_flight
+            && self.startup_keyframe_grace_started.is_some_and(|started| {
+                now.saturating_duration_since(started) < Self::STARTUP_KEYFRAME_GRACE
+            })
+        {
+            return;
+        }
         if self
             .last_kf
             .is_some_and(|last| now.saturating_duration_since(last) < Self::KEYFRAME_COOLDOWN)
@@ -2127,6 +2155,7 @@ impl VideoReassembler {
         if self.recovery_requests >= Self::MAX_RECOVERY_REQUESTS {
             return;
         }
+        self.startup_keyframe_grace_started = None;
         self.recovery_requests += 1;
         self.last_kf = Some(now);
         self.last_recovery_request = Some(now);
@@ -3425,6 +3454,7 @@ mod tests {
         recovery: bool,
         prestarted: bool,
         reject_resume: bool,
+        connected_keyframe: bool,
     ) {
         const TOKEN: u64 = 0x0102_0304_0506_0708;
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3438,7 +3468,16 @@ mod tests {
                 };
                 if header.kind == UdpPacketKind::Hello {
                     udp.send_to(
-                        &encode_udp_packet(UdpPacketKind::HelloAck, 0, header.token, &[]),
+                        &encode_udp_packet(
+                            UdpPacketKind::HelloAck,
+                            if connected_keyframe {
+                                header.flags & UDP_CAP_CONNECTED_KEYFRAME
+                            } else {
+                                0
+                            },
+                            header.token,
+                            &[],
+                        ),
                         peer,
                     )
                     .await
@@ -3592,7 +3631,13 @@ mod tests {
                     let mut idr = false;
                     let mut udp_input = None;
                     while !idr || (sequenced && udp_input.is_none()) {
-                        let (kind, packet_token, bytes) = packets.recv().await.unwrap();
+                        let received = if connected_keyframe {
+                            tokio::time::timeout(Duration::from_millis(500), packets.recv()).await
+                                .expect("resumed decoder must request an IDR before startup grace expires")
+                        } else {
+                            packets.recv().await
+                        };
+                        let (kind, packet_token, bytes) = received.unwrap();
                         if packet_token != token {
                             continue;
                         }
@@ -3714,33 +3759,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn negotiated_keyframe_resume_preserves_immediate_idr_and_input_boundary() {
+        exercise_critical_input_resume(true, true, true, false, true).await;
+    }
+
+    #[tokio::test]
     async fn critical_input_resume_recovers_lost_event_and_rejects_late_udp() {
-        exercise_critical_input_resume(true, true, false, false).await;
+        exercise_critical_input_resume(true, true, false, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_uses_fresh_session_without_host_recovery() {
-        exercise_critical_input_resume(true, false, false, false).await;
+        exercise_critical_input_resume(true, false, false, false, false).await;
     }
 
     #[tokio::test]
     async fn critical_input_resume_keeps_older_unsequenced_hosts_working() {
-        exercise_critical_input_resume(false, false, false, false).await;
+        exercise_critical_input_resume(false, false, false, false, false).await;
     }
 
     #[tokio::test]
     async fn prestart_critical_input_resume_preserves_recovery_boundary_and_counter() {
-        exercise_critical_input_resume(true, true, true, false).await;
+        exercise_critical_input_resume(true, true, true, false, false).await;
     }
 
     #[tokio::test]
     async fn prestart_critical_input_without_recovery_uses_new_token_and_sequence_zero() {
-        exercise_critical_input_resume(true, false, true, false).await;
+        exercise_critical_input_resume(true, false, true, false, false).await;
     }
 
     #[tokio::test]
     async fn prestart_rejected_resume_uses_embedded_ready_without_a_fallback_start() {
-        exercise_critical_input_resume(true, true, true, true).await;
+        exercise_critical_input_resume(true, true, true, true, false).await;
     }
 
     #[tokio::test]
@@ -4471,6 +4521,61 @@ mod tests {
             assert_eq!(is_sequenced_critical_input(&wheel, supported), supported);
             assert!(!is_sequenced_critical_input(&positioned, supported));
         }
+    }
+
+    #[test]
+    fn startup_keyframe_request_depends_on_host_capability() {
+        assert!(should_request_startup_keyframe(0, false));
+        assert!(should_request_startup_keyframe(UDP_CAP_VIDEO_FEC, false));
+        assert!(!should_request_startup_keyframe(
+            UDP_CAP_CONNECTED_KEYFRAME,
+            false
+        ));
+        assert!(!should_request_startup_keyframe(
+            UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
+            false
+        ));
+        assert!(should_request_startup_keyframe(
+            UDP_CAP_CONNECTED_KEYFRAME,
+            true
+        ));
+        assert!(should_request_startup_keyframe(
+            UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
+            true
+        ));
+    }
+
+    #[test]
+    fn guaranteed_startup_keyframe_is_deferred_but_still_recoverable() {
+        let start = Instant::now();
+        let mut video = VideoReassembler::new(true);
+        video.defer_startup_keyframe(start);
+        assert!(video.poll(start).is_empty());
+        assert!(
+            video
+                .poll(start + VideoReassembler::STARTUP_KEYFRAME_GRACE)
+                .contains(&VideoAction::RequestKeyframe)
+        );
+    }
+
+    #[test]
+    fn decoder_fault_request_ends_startup_grace_and_preserves_cooldown() {
+        let t0 = Instant::now();
+        let mut video = VideoReassembler::new(true);
+        video.defer_startup_keyframe(t0);
+        for ms in (0..10).step_by(1) {
+            assert!(video.poll(t0 + Duration::from_millis(ms)).is_empty());
+            assert_eq!(video.recovery_requests, 0);
+        }
+        assert_eq!(
+            video.on_decoder_fault(t0 + Duration::from_millis(10)).len(),
+            1
+        );
+        assert_eq!(video.recovery_requests, 1);
+        assert!(video.poll(t0 + Duration::from_millis(409)).is_empty());
+        assert_eq!(video.recovery_requests, 1);
+        assert_eq!(video.poll(t0 + Duration::from_millis(410)).len(), 1);
+        assert_eq!(video.recovery_requests, 2);
     }
 
     #[tokio::test]

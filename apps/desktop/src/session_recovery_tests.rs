@@ -314,3 +314,133 @@ async fn cooldown_and_initial_requests_share_one_counter() {
     assert_eq!(actions.len(), 1);
     assert_eq!(video.recovery_requests, 2);
 }
+
+#[tokio::test]
+async fn negotiated_startup_and_resume_preserve_wire_budget_and_cold_output() {
+    for resumed in [false, true] {
+        for decoded_at in [None, Some(7600)] {
+            let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            sender
+                .connect(receiver.local_addr().unwrap())
+                .await
+                .unwrap();
+            let t0 = Instant::now();
+            let mut video = VideoReassembler::new(true);
+            let mut recovery = VideoRecovery::new(t0);
+            let mut output = DecoderOutput::default();
+            let mut trace = Trace {
+                packets: Vec::new(),
+                reconnect_ms: None,
+            };
+            if should_request_startup_keyframe(UDP_CAP_CONNECTED_KEYFRAME, resumed) {
+                capture(video.begin(t0), 0, &sender, &receiver, &mut trace).await;
+            } else {
+                video.defer_startup_keyframe(t0);
+                assert_eq!(video.recovery_requests, 0);
+                assert_eq!(video.last_recovery_request, None);
+            }
+            for ms in (10..=8000).step_by(10) {
+                let now = t0 + Duration::from_millis(ms);
+                if decoded_at == Some(ms) {
+                    capture(
+                        video.receive(&encoded_keyframe(1), now),
+                        ms,
+                        &sender,
+                        &receiver,
+                        &mut trace,
+                    )
+                    .await;
+                    output.last_frame = Some(now);
+                    output.frames += 1;
+                }
+                let (decision, actions) = recovery.maintain(&mut video, &mut output, now);
+                capture(actions, ms, &sender, &receiver, &mut trace).await;
+                if decoded_at.is_none_or(|at| ms < at) {
+                    assert_eq!(usize::from(video.recovery_requests), trace.packets.len());
+                } else {
+                    assert_eq!(video.recovery_requests, 0);
+                }
+                if decision == RecoveryAction::Reconnect {
+                    trace.reconnect_ms = Some(ms);
+                    break;
+                }
+            }
+            let first = if resumed { 0 } else { 750 };
+            let expected: Vec<_> = (0..8).map(|i| first + i * 400).collect();
+            assert_eq!(
+                trace.packets.iter().map(|p| p.0).collect::<Vec<_>>(),
+                expected
+            );
+            let expected_bytes = &baseline()["startup_total_loss"].packets[0].1;
+            assert!(trace.packets.iter().all(|p| &p.1 == expected_bytes));
+            assert_eq!(trace.reconnect_ms, decoded_at.is_none().then_some(8000));
+        }
+    }
+}
+
+#[tokio::test]
+async fn negotiated_fault_recovery_counts_emissions_and_only_decoded_progress() {
+    for playback in [false, true] {
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        sender
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        let mut video = VideoReassembler::new(true);
+        video.defer_startup_keyframe(t0);
+        let mut recovery = VideoRecovery::new(t0);
+        let mut output = DecoderOutput::default();
+        let mut trace = Trace {
+            packets: Vec::new(),
+            reconnect_ms: None,
+        };
+        let first = if playback { 110 } else { 10 };
+        for ms in (10..=8000).step_by(10) {
+            let now = t0 + Duration::from_millis(ms);
+            if playback && ms == 100 {
+                capture(
+                    video.receive(&encoded_keyframe(1), now),
+                    ms,
+                    &sender,
+                    &receiver,
+                    &mut trace,
+                )
+                .await;
+                output.last_frame = Some(now);
+                output.frames += 1;
+            }
+            if ms >= first {
+                output.fault = true;
+            }
+            if ms == 4000 {
+                // Encoded receipt alone must neither clear the fault nor reset the budget.
+                capture(
+                    video.receive(&encoded_keyframe(2), now),
+                    ms,
+                    &sender,
+                    &receiver,
+                    &mut trace,
+                )
+                .await;
+            }
+            let (decision, actions) = recovery.maintain(&mut video, &mut output, now);
+            capture(actions, ms, &sender, &receiver, &mut trace).await;
+            assert_eq!(usize::from(video.recovery_requests), trace.packets.len());
+            if decision == RecoveryAction::Reconnect {
+                trace.reconnect_ms = Some(ms);
+                break;
+            }
+        }
+        let expected: Vec<_> = (0..8).map(|i| first + i * 400).collect();
+        assert_eq!(
+            trace.packets.iter().map(|p| p.0).collect::<Vec<_>>(),
+            expected
+        );
+        let expected_bytes = &baseline()["startup_total_loss"].packets[0].1;
+        assert!(trace.packets.iter().all(|p| &p.1 == expected_bytes));
+        assert_eq!(trace.reconnect_ms, Some(if playback { 5410 } else { 8000 }));
+    }
+}
