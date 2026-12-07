@@ -116,6 +116,13 @@ struct CachedVideoProcessor {
     processor: ID3D11VideoProcessor,
 }
 
+struct CachedStagingTexture {
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    texture: ID3D11Texture2D,
+}
+
 pub struct GpuDevice {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -123,6 +130,7 @@ pub struct GpuDevice {
     video_context: ID3D11VideoContext,
     context_lock: Mutex<()>,
     video_processor: Mutex<Option<CachedVideoProcessor>>,
+    readback_staging: Mutex<Option<CachedStagingTexture>>,
 }
 
 impl GpuDevice {
@@ -152,6 +160,7 @@ impl GpuDevice {
                 video_context,
                 context_lock: Mutex::new(()),
                 video_processor: Mutex::new(None),
+                readback_staging: Mutex::new(None),
             }))
         }
     }
@@ -634,21 +643,43 @@ impl GpuDevice {
             ),
             format => bail!("unsupported GPU readback format {format:?}"),
         };
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-            ..desc
-        };
-        let mut staging = None;
-        unsafe {
-            self.device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .context("cannot allocate a GPU readback texture")?;
-        }
-        let staging = staging.context("GPU readback texture creation returned no texture")?;
+        let total_bytes = row_bytes
+            .checked_mul(rows)
+            .context("GPU readback dimensions overflow")?;
         let _guard = self.lock_context();
+        let mut staging_cache = self
+            .readback_staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let staging = if let Some(cached) = staging_cache.as_ref()
+            && cached.width == desc.Width
+            && cached.height == desc.Height
+            && cached.format == desc.Format
+        {
+            cached.texture.clone()
+        } else {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut created = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                    .context("cannot allocate a GPU readback texture")?;
+            }
+            let created = created.context("GPU readback texture creation returned no texture")?;
+            *staging_cache = Some(CachedStagingTexture {
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+                texture: created.clone(),
+            });
+            created
+        };
         unsafe {
             self.context.CopyResource(&staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -656,18 +687,25 @@ impl GpuDevice {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .context("cannot map GPU readback texture")?;
             let source = mapped.pData as *const u8;
-            if source.is_null() || (mapped.RowPitch as usize) < row_bytes {
+            let pitch = mapped.RowPitch as usize;
+            if source.is_null() || pitch < row_bytes {
                 self.context.Unmap(&staging, 0);
                 bail!("GPU readback texture has an invalid row pitch");
             }
-            let mut output = vec![0; row_bytes * rows];
-            for row in 0..rows {
-                let source_row = std::slice::from_raw_parts(
-                    source.add(row * mapped.RowPitch as usize),
-                    row_bytes,
-                );
-                output[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source_row);
+            let mut output = Vec::<u8>::with_capacity(total_bytes);
+            let dst = output.as_mut_ptr();
+            if pitch == row_bytes {
+                std::ptr::copy_nonoverlapping(source, dst, total_bytes);
+            } else {
+                for row in 0..rows {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(row * pitch),
+                        dst.add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
             }
+            output.set_len(total_bytes);
             self.context.Unmap(&staging, 0);
             self.check_health()?;
             Ok(output)
@@ -1004,5 +1042,79 @@ mod tests {
                 "byte {index}: gpu {gpu} != cpu {cpu}"
             );
         }
+    }
+
+    #[test]
+    fn read_texture_reuses_staging_and_handles_dimension_changes() {
+        let Ok(device) = GpuDevice::create() else {
+            return;
+        };
+        let fill_and_read = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+            let tex = device
+                .create_texture(
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    D3D11_BIND_RENDER_TARGET.0 as u32,
+                )
+                .unwrap();
+            let mut expected = vec![0u8; (w * h * 4) as usize];
+            for (i, byte) in expected.iter_mut().enumerate() {
+                *byte = ((i as u8).wrapping_mul(7)).wrapping_add(seed);
+            }
+            {
+                let _guard = device.lock_context();
+                unsafe {
+                    device.context().UpdateSubresource(
+                        &tex,
+                        0,
+                        None,
+                        expected.as_ptr().cast(),
+                        w * 4,
+                        0,
+                    );
+                }
+            }
+            let actual = device.read_texture(&tex).unwrap();
+            assert_eq!(actual, expected);
+            actual
+        };
+
+        let _ = fill_and_read(64, 32, 1);
+        let first_ptr = device
+            .readback_staging
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .texture
+            .as_raw();
+        let _ = fill_and_read(64, 32, 2);
+        let second_ptr = device
+            .readback_staging
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .texture
+            .as_raw();
+        assert_eq!(
+            first_ptr, second_ptr,
+            "matching dimensions/format should reuse staging texture"
+        );
+
+        let _ = fill_and_read(96, 48, 3);
+        let third_ptr = device
+            .readback_staging
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .texture
+            .as_raw();
+        assert_ne!(
+            second_ptr, third_ptr,
+            "changed dimensions must replace cached staging texture"
+        );
     }
 }
