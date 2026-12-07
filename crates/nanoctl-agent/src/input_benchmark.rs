@@ -628,6 +628,7 @@ async fn read_ws_frame<R: tokio::io::AsyncRead + Unpin>(
 mod windows {
     use super::super::*;
     use super::raw_input_probe::{Packet as RawPacket, RawInputProbe, WheelInputProbe};
+    use super::wheel_input_probe::WheelInputProbe as QueuedWheelInputProbe;
     use super::*;
     use ::windows::Win32::Foundation::{
         HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
@@ -663,6 +664,8 @@ mod windows {
     const SM_CYSCREEN: i32 = 1;
     static RAW_INPUT_PROBE: Mutex<RawInputProbe> = Mutex::new(RawInputProbe::new());
     static WHEEL_INPUT_PROBE: Mutex<WheelInputProbe> = Mutex::new(WheelInputProbe::new());
+    static QUEUED_WHEEL_INPUT_PROBE: Mutex<QueuedWheelInputProbe> =
+        Mutex::new(QueuedWheelInputProbe::new());
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -730,24 +733,6 @@ mod windows {
         let mut out = vec![12, sequence, 1, 8 | 16];
         out.extend_from_slice(&lx.to_le_bytes());
         out.extend_from_slice(&ly.to_le_bytes());
-        out
-    }
-
-    fn compact_f64(value: f64) -> Vec<u8> {
-        let mut bytes = value.to_be_bytes().to_vec();
-        while bytes.last() == Some(&0) {
-            bytes.pop();
-        }
-        bytes
-    }
-
-    fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
-        let xb = compact_f64(dx);
-        let yb = compact_f64(dy);
-        let mut out = vec![4, 0, 0, 0, 0, (xb.len() | (yb.len() << 4)) as u8];
-        out.extend(xb);
-        out.extend(yb);
-        out.push(0x40);
         out
     }
 
@@ -862,6 +847,12 @@ mod windows {
             let received = Instant::now();
             RAW_INPUT_PROBE.lock().unwrap().observe(packet, received);
             WHEEL_INPUT_PROBE.lock().unwrap().observe(packet, received);
+            if let RawPacket::Mouse { buttons, wheel, .. } = packet {
+                QUEUED_WHEEL_INPUT_PROBE
+                    .lock()
+                    .unwrap()
+                    .observe(wheel, buttons, received);
+            }
         }
         if message == WM_CLOSE || message == WM_DESTROY {
             // The owner destroys the window after its message loop exits.
@@ -1166,6 +1157,7 @@ mod windows {
         Key { vk: i32, down: bool },
         RawMouse,
         Wheel,
+        RawWheel,
     }
 
     impl Probe {
@@ -1178,6 +1170,7 @@ mod windows {
                 Self::Key { vk, down } => key_down(vk) == down,
                 Self::RawMouse => RAW_INPUT_PROBE.lock().unwrap().ready(),
                 Self::Wheel => WHEEL_INPUT_PROBE.lock().unwrap().ready(),
+                Self::RawWheel => QUEUED_WHEEL_INPUT_PROBE.lock().unwrap().ready(),
             }
         }
     }
@@ -1438,6 +1431,39 @@ mod windows {
             }
         }
         Ok((direct, sequenced))
+    }
+
+    async fn measure_wheel(
+        observer: &InputObserver,
+        client: &tokio::net::UdpSocket,
+        host: SocketAddr,
+        token: u64,
+        index: usize,
+    ) -> anyhow::Result<Duration> {
+        // Distinct small smooth-scroll deltas produce distinct raw wheel units.
+        // Windows vertical raw input is up-positive, opposite the viewer's
+        // down-positive pixel delta, so the expected raw sign is negative.
+        let pixels = 25.0 + f64::from((index % 16) as u32) * 5.0;
+        let viewer_units = (pixels * 1.2).round() as i32;
+        let expected_raw_units = -viewer_units;
+        let payload = encode_wheel_relative(0.0, pixels);
+        let started = Instant::now();
+        let timeout = Duration::from_millis(100);
+        anyhow::ensure!(
+            QUEUED_WHEEL_INPUT_PROBE
+                .lock()
+                .unwrap()
+                .begin(started, timeout, expected_raw_units),
+            "wheel raw-input probe aborted"
+        );
+        let packet = encode_packet(PacketKind::Input, 0, token, &payload);
+        client.send_to(&packet, host).await?;
+        let _ = observer.measure(Probe::RawWheel, started, timeout).await;
+        QUEUED_WHEEL_INPUT_PROBE
+            .lock()
+            .unwrap()
+            .finish()
+            .ok_or_else(|| anyhow::anyhow!("wheel raw-input probe timed out; benchmark aborted"))
     }
 
     async fn measure_key(
