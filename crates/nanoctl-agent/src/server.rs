@@ -66,6 +66,34 @@ fn record_ws_input_timing(
     }
 }
 
+fn udp_start_viewer_limits(message: &Value) -> crate::adaptive::ViewerLimits {
+    crate::adaptive::ViewerLimits {
+        max_fps: message
+            .get("maxFps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok()),
+        max_bitrate_kbps: message
+            .get("maxBitrateKbps")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok()),
+        ..Default::default()
+    }
+}
+
+fn udp_query_viewer_limits(query: Option<&str>) -> crate::adaptive::ViewerLimits {
+    let mut message = json!({});
+    for (key, value) in query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+    {
+        if matches!(key, "maxFps" | "maxBitrateKbps") {
+            message[key] = value.parse::<u64>().ok().map_or(Value::Null, Value::from);
+        }
+    }
+    udp_start_viewer_limits(&message)
+}
+
 fn parse_resume_token(query: Option<&str>) -> Option<String> {
     query?
         .split('&')
@@ -169,9 +197,10 @@ async fn start_udp_session(
     state
         .udp_starts
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(all(test, feature = "media"))]
+    #[cfg(test)]
     {
         *state.udp_observation.lock().unwrap() = Some(UdpStartupObservation {
+            #[cfg(feature = "media")]
             keyframes: session.keyframe_requests(),
             limits: session.viewer_limits(),
         });
@@ -179,8 +208,9 @@ async fn start_udp_session(
     Ok(session)
 }
 
-#[cfg(all(test, feature = "media"))]
+#[cfg(all(test, feature = "udp"))]
 struct UdpStartupObservation {
+    #[cfg(feature = "media")]
     keyframes: watch::Receiver<u64>,
     limits: watch::Receiver<crate::adaptive::ViewerLimits>,
 }
@@ -194,6 +224,12 @@ fn spawn_session_media(
     state
         .media_starts
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    state
+        .media_start_limits
+        .lock()
+        .unwrap()
+        .push(*session.viewer_limits().borrow());
     crate::service::spawn_media_udp(session, &state.config)
 }
 
@@ -272,8 +308,10 @@ pub struct ServerState {
     udp_starts: std::sync::atomic::AtomicU64,
     #[cfg(all(test, feature = "media"))]
     media_starts: std::sync::atomic::AtomicU64,
-    #[cfg(all(test, feature = "media"))]
+    #[cfg(all(test, feature = "udp"))]
     udp_observation: std::sync::Mutex<Option<UdpStartupObservation>>,
+    #[cfg(all(test, feature = "media"))]
+    media_start_limits: std::sync::Mutex<Vec<crate::adaptive::ViewerLimits>>,
 }
 
 impl ServerState {
@@ -304,8 +342,10 @@ impl ServerState {
             udp_starts: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "media"))]
             media_starts: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(all(test, feature = "media"))]
+            #[cfg(all(test, feature = "udp"))]
             udp_observation: std::sync::Mutex::new(None),
+            #[cfg(all(test, feature = "media"))]
+            media_start_limits: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -742,6 +782,7 @@ async fn connect(
     };
     let resume_token = parse_resume_token(uri.query());
     let udp_offer = parse_udp_offer(uri.query());
+    let startup_limits = udp_query_viewer_limits(uri.query());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
         .on_upgrade(move |mut socket| async move {
@@ -813,6 +854,7 @@ async fn connect(
                         receiver,
                         resume_rx,
                         udp_offer,
+                        startup_limits,
                     )
                     .await;
                 }),
@@ -860,6 +902,7 @@ impl DisplaySelectionResult {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     socket: WebSocket,
     state: Arc<ServerState>,
@@ -868,6 +911,8 @@ async fn session(
     mut stop: watch::Receiver<String>,
     mut resume_rx: mpsc::Receiver<ResumeRequest>,
     #[cfg_attr(not(feature = "udp"), allow(unused_variables))] udp_offer: Option<UdpOffer>,
+    #[cfg_attr(not(feature = "udp"), allow(unused_variables))]
+    startup_limits: crate::adaptive::ViewerLimits,
 ) {
     let mut socket = Some(socket);
     let id = uuid::Uuid::new_v4().to_string();
@@ -920,6 +965,7 @@ async fn session(
         .await
         {
             Ok(session) => {
+                session.seed_viewer_limits(startup_limits);
                 udp_session = Some(session);
                 #[cfg(all(feature = "media", feature = "udp"))]
                 {
@@ -1223,6 +1269,10 @@ async fn session(
                     .await
                     {
                         Ok(session) => {
+                            let mut limits = udp_start_viewer_limits(&message);
+                            limits.max_fps = limits.max_fps.or(startup_limits.max_fps);
+                            limits.max_bitrate_kbps = limits.max_bitrate_kbps.or(startup_limits.max_bitrate_kbps);
+                            session.seed_viewer_limits(limits);
                             let ready = session.ready_payload("udp-ready");
                             if socket.as_mut().is_none_or(|_| false)
                                 || send(socket.as_mut().unwrap(), ready).await.is_err()
@@ -1614,6 +1664,44 @@ fn parse_audio_output_id(message: &Value) -> Option<Option<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_start_viewer_limits_reads_optional_caps() {
+        let limits = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 60,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(limits.max_fps, Some(60));
+        assert_eq!(limits.max_bitrate_kbps, Some(10_000));
+
+        let absent = udp_start_viewer_limits(&json!({"type": "udp-start"}));
+        assert_eq!(absent, crate::adaptive::ViewerLimits::default());
+
+        let invalid = udp_start_viewer_limits(&json!({
+            "type": "udp-start",
+            "maxFps": 70_000,
+            "maxBitrateKbps": 10_000,
+        }));
+        assert_eq!(invalid.max_fps, None);
+        assert_eq!(invalid.max_bitrate_kbps, Some(10_000));
+    }
+
+    #[test]
+    fn query_quality_caps_are_available_without_an_explicit_start() {
+        let limits =
+            udp_query_viewer_limits(Some("udp=1&codecs=h264&maxFps=30&maxBitrateKbps=500"));
+        assert_eq!(limits.max_fps, Some(30));
+        assert_eq!(limits.max_bitrate_kbps, Some(500));
+        assert_eq!(
+            udp_query_viewer_limits(None),
+            crate::adaptive::ViewerLimits::default()
+        );
+        assert_eq!(
+            udp_query_viewer_limits(Some("maxFps=70000&maxBitrateKbps=-2")),
+            crate::adaptive::ViewerLimits::default()
+        );
+    }
 
     #[test]
     fn display_confirmation_reports_capture_target_and_requires_viewer_opt_in() {
@@ -2298,7 +2386,7 @@ mod tests {
         // 1. Initial connection + udp-start. Native desktop clients pipeline
         // udp-start behind the WebSocket handshake so host capability work does not
         // serialize another signaling RTT; the ordered stream must still yield hello first.
-        let mut ws1 = ws_connect(addr, "/v1/connect").await;
+        let mut ws1 = ws_connect(addr, "/v1/connect?maxFps=30&maxBitrateKbps=500").await;
         ws_send_text(
             &mut ws1,
             r#"{"type":"udp-start","codecs":["h264"],"audio":true}"#,
@@ -2312,6 +2400,19 @@ mod tests {
             ready["audio"], false,
             "host capability gates pipelined audio"
         );
+        #[cfg(feature = "media")]
+        {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while state.media_start_limits.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("media spawned with initial limits");
+            let initial = state.media_start_limits.lock().unwrap()[0];
+            assert_eq!(initial.max_fps, Some(30));
+            assert_eq!(initial.max_bitrate_kbps, Some(500));
+        }
         let port = ready["port"].as_u64().unwrap() as u16;
         let token_hex = ready["token"].as_str().unwrap().to_owned();
         let token = u64::from_str_radix(&token_hex, 16).unwrap();
@@ -2404,11 +2505,15 @@ mod tests {
         // 7. A prestart offer is embedded in hello after authentication, and a
         // client that disconnects before UDP Hello cancels without capture startup.
         let starts_before = state.udp_starts.load(std::sync::atomic::Ordering::Relaxed);
-        let mut ws4 = ws_connect(addr, "/v1/connect?udp=1&codecs=h264&audio=1").await;
+        let mut ws4 = ws_connect(
+            addr,
+            "/v1/connect?udp=1&codecs=h264&audio=1&maxFps=30&maxBitrateKbps=500",
+        )
+        .await;
         // Match the desktop's eager compatibility start while hello is pending.
         ws_send_text(
             &mut ws4,
-            r#"{"type":"udp-start","codecs":["h264"],"audio":true}"#,
+            r#"{"type":"udp-start","codecs":["h264"],"audio":true,"maxFps":30,"maxBitrateKbps":500}"#,
         )
         .await;
         let offered = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws4))
@@ -2418,6 +2523,12 @@ mod tests {
         assert_eq!(offered["udp"]["type"], "udp-ready");
         assert_eq!(offered["udp"]["codec"], "h264");
         assert_eq!(offered["udp"]["audio"], false);
+        {
+            let observed = state.udp_observation.lock().unwrap();
+            let limits = *observed.as_ref().unwrap().limits.borrow();
+            assert_eq!(limits.max_fps, Some(30), "query caps seed before UDP Hello");
+            assert_eq!(limits.max_bitrate_kbps, Some(500));
+        }
         let duplicate = ws_recv_json(&mut ws4).await;
         assert_eq!(
             duplicate, offered["udp"],
@@ -2437,7 +2548,6 @@ mod tests {
             assert_eq!(*observed.as_ref().unwrap().keyframes.borrow(), 0);
         }
         // Later duplicate offers cannot reset quality or renegotiate codecs.
-        ws_send_text(&mut ws4, r#"{"type":"udp-control","text":"{\"type\":\"quality\",\"maxFps\":30,\"maxBitrateKbps\":500}"}"#).await;
         #[cfg(feature = "media")]
         let (connected_media_starts, connected_keyframes) = {
             let udp_target = SocketAddr::new(
@@ -2480,9 +2590,20 @@ mod tests {
             let observed = state.udp_observation.lock().unwrap();
             (starts, *observed.as_ref().unwrap().keyframes.borrow())
         };
+        #[cfg(feature = "media")]
+        {
+            let starts = state.media_start_limits.lock().unwrap();
+            assert_eq!(
+                starts.last().unwrap().max_fps,
+                Some(30),
+                "media sees the first query caps"
+            );
+            assert_eq!(starts.last().unwrap().max_bitrate_kbps, Some(500));
+        }
+        ws_send_text(&mut ws4, r#"{"type":"udp-control","text":"{\"type\":\"quality\",\"maxFps\":20,\"maxBitrateKbps\":600}"}"#).await;
         ws_send_text(
             &mut ws4,
-            r#"{"type":"udp-start","codecs":["unknown-codec"],"audio":false}"#,
+            r#"{"type":"udp-start","codecs":["unknown-codec"],"audio":false,"maxFps":60,"maxBitrateKbps":2000}"#,
         )
         .await;
         assert_eq!(ws_recv_json(&mut ws4).await, offered["udp"]);
@@ -2495,8 +2616,8 @@ mod tests {
                 connected_keyframes,
                 "duplicates must not request IDR"
             );
-            assert_eq!(observed.limits.borrow().max_fps, Some(30));
-            assert_eq!(observed.limits.borrow().max_bitrate_kbps, Some(500));
+            assert_eq!(observed.limits.borrow().max_fps, Some(20));
+            assert_eq!(observed.limits.borrow().max_bitrate_kbps, Some(600));
             assert_eq!(
                 state
                     .media_starts
@@ -2505,6 +2626,61 @@ mod tests {
                 "duplicate start must not spawn a second media pipeline"
             );
         }
+        // A successful authenticated resume ignores a new query offer too.
+        // Its old configured caps can differ from live post-connect quality.
+        let limits_before_resume = *state
+            .udp_observation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .limits
+            .borrow();
+        let mut resumed_ws = ws_connect(addr, &format!(
+            "/v1/connect?resume={}&udp=1&codecs=unknown-codec&audio=0&maxFps=120&maxBitrateKbps=2000",
+            offered["udp"]["token"].as_str().unwrap(),
+        )).await;
+        let resumed_prestart = ws_recv_json(&mut resumed_ws).await;
+        let mut expected_resume = offered["udp"].clone();
+        expected_resume["type"] = json!("udp-resumed");
+        assert_eq!(resumed_prestart, expected_resume);
+        assert_eq!(
+            *state
+                .udp_observation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .limits
+                .borrow(),
+            limits_before_resume,
+            "resume query must not seed or reset an existing session"
+        );
+        assert_eq!(
+            state.udp_starts.load(std::sync::atomic::Ordering::Relaxed),
+            starts_before + 1
+        );
+        #[cfg(feature = "media")]
+        {
+            assert_eq!(
+                state
+                    .media_starts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                connected_media_starts
+            );
+            assert_eq!(
+                *state
+                    .udp_observation
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .keyframes
+                    .borrow(),
+                connected_keyframes
+            );
+        }
+        ws4 = resumed_ws;
         // Explicit cancellation tears down the owned prestarted session.
         ws_send_text(&mut ws4, r#"{"type":"end"}"#).await;
         let ended = ws_recv_json(&mut ws4).await;

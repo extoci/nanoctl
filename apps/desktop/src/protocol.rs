@@ -209,13 +209,24 @@ pub enum ServerMessage {
     },
 }
 
-pub fn encode_udp_start_json(codecs: &[&str], audio: bool) -> String {
-    serde_json::json!({
+pub fn encode_udp_start_json(
+    codecs: &[&str],
+    audio: bool,
+    max_fps: Option<u32>,
+    max_bitrate_kbps: Option<u32>,
+) -> String {
+    let mut message = serde_json::json!({
         "type": "udp-start",
         "codecs": codecs,
         "audio": audio,
-    })
-    .to_string()
+    });
+    if let Some(max_fps) = max_fps {
+        message["maxFps"] = max_fps.into();
+    }
+    if let Some(max_bitrate_kbps) = max_bitrate_kbps {
+        message["maxBitrateKbps"] = max_bitrate_kbps.into();
+    }
+    message.to_string()
 }
 
 pub fn encode_udp_control_json(bytes: &[u8]) -> String {
@@ -893,11 +904,18 @@ mod tests {
             _ => panic!("expected UdpReady"),
         }
 
-        let start: serde_json::Value =
-            serde_json::from_str(&encode_udp_start_json(&["hevc", "h264"], true)).unwrap();
+        let start: serde_json::Value = serde_json::from_str(&encode_udp_start_json(
+            &["hevc", "h264"],
+            true,
+            Some(60),
+            Some(10_000),
+        ))
+        .unwrap();
         assert_eq!(start["type"], "udp-start");
         assert_eq!(start["codecs"], serde_json::json!(["hevc", "h264"]));
         assert_eq!(start["audio"], true);
+        assert_eq!(start["maxFps"], 60);
+        assert_eq!(start["maxBitrateKbps"], 10_000);
 
         let ctrl: serde_json::Value = serde_json::from_str(&encode_udp_control_json(&[7])).unwrap();
         assert_eq!(ctrl["type"], "udp-control");

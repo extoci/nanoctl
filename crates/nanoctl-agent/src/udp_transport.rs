@@ -1759,7 +1759,6 @@ pub struct UdpHostSession {
     keyframe_requests: watch::Sender<u64>,
     link_feedback: watch::Sender<LinkFeedback>,
     video_network: watch::Sender<Option<crate::adaptive::VideoNetworkSample>>,
-    #[cfg(feature = "media")]
     viewer_limits: watch::Sender<crate::adaptive::ViewerLimits>,
     #[cfg(feature = "media")]
     display_selection: watch::Sender<String>,
@@ -1804,7 +1803,6 @@ impl UdpHostSession {
 
         #[cfg(feature = "media")]
         let (keyframe_requests, _) = watch::channel(0_u64);
-        #[cfg(feature = "media")]
         let (viewer_limits, _) = watch::channel(crate::adaptive::ViewerLimits::default());
         #[cfg(feature = "media")]
         let (display_selection, _) = watch::channel(String::new());
@@ -2214,7 +2212,6 @@ impl UdpHostSession {
             keyframe_requests,
             link_feedback,
             video_network,
-            #[cfg(feature = "media")]
             viewer_limits,
             #[cfg(feature = "media")]
             display_selection,
@@ -2318,9 +2315,12 @@ impl UdpHostSession {
         self.video_network.clone()
     }
 
-    #[cfg(feature = "media")]
     pub fn viewer_limits(&self) -> watch::Receiver<crate::adaptive::ViewerLimits> {
         self.viewer_limits.subscribe()
+    }
+
+    pub fn seed_viewer_limits(&self, limits: crate::adaptive::ViewerLimits) {
+        self.viewer_limits.send_replace(limits);
     }
 
     #[cfg(feature = "media")]
@@ -2443,6 +2443,30 @@ impl UdpControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "udp")]
+    #[tokio::test]
+    async fn seeded_viewer_limits_are_visible_before_media_subscribes() {
+        let session = UdpHostSession::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &["h264".into()],
+            false,
+            false,
+            false,
+            None,
+            tokio::sync::mpsc::channel(8).0,
+        )
+        .await
+        .unwrap();
+        let limits = crate::adaptive::ViewerLimits {
+            max_fps: Some(60),
+            max_bitrate_kbps: Some(10_000),
+            ..Default::default()
+        };
+        session.seed_viewer_limits(limits);
+        assert_eq!(*session.viewer_limits().borrow(), limits);
+        session.close().await;
+    }
 
     #[cfg(feature = "udp")]
     #[tokio::test]
