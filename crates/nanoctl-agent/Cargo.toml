@@ -76,7 +76,7 @@ roxmltree = "0.20"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.49", features = [
