@@ -167,6 +167,7 @@ async fn exercise_handshake_with_ack_delay(
             &mut resume,
             1,
             SIGNALING_STAGE_TIMEOUT,
+            UDP_HANDSHAKE_TIMEOUT,
         ),
     )
     .await
