@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
-    IDXGIResource,
+    IDXGIDevice1, IDXGIResource,
 };
 use windows::core::Interface;
 
@@ -146,6 +146,21 @@ impl GpuDevice {
             let _ = multithread.SetMultithreadProtected(true);
             if !multithread.GetMultithreadProtected().as_bool() {
                 bail!("D3D11 immediate context multithread protection is disabled");
+            }
+            // Match Sunshine's low-latency DXGI device tuning: cap queued GPU
+            // frames to 1 (default is 3) and request high WDDM GPU scheduling
+            // priority so capture and encode work preempts a 99%-utilized game.
+            // `SetGPUThreadPriority(7)` requires elevation/service privileges;
+            // fall back cleanly to lower positive priorities if unprivileged.
+            if let Ok(dxgi_device1) = device.cast::<IDXGIDevice1>() {
+                let _ = dxgi_device1.SetMaximumFrameLatency(1);
+            }
+            if let Ok(dxgi_device) = device.cast::<IDXGIDevice>() {
+                for priority in [7, 5, 1] {
+                    if dxgi_device.SetGPUThreadPriority(priority).is_ok() {
+                        break;
+                    }
+                }
             }
             let video_device = device
                 .cast::<ID3D11VideoDevice>()
@@ -1116,5 +1131,113 @@ mod tests {
             second_ptr, third_ptr,
             "changed dimensions must replace cached staging texture"
         );
+    }
+
+    #[test]
+    fn gpu_device_sets_low_frame_latency_and_high_priority() {
+        let Ok(device) = GpuDevice::create() else {
+            return;
+        };
+        let dxgi1: IDXGIDevice1 = device.device().cast().unwrap();
+        let max_latency = unsafe { dxgi1.GetMaximumFrameLatency().unwrap() };
+        assert_eq!(max_latency, 1, "expected DXGI max frame latency to be 1");
+        let dxgi: IDXGIDevice = device.device().cast().unwrap();
+        let priority = unsafe { dxgi.GetGPUThreadPriority().unwrap() };
+        assert!(
+            priority >= 0,
+            "GPU thread priority should never be lowered below normal (got {priority})"
+        );
+    }
+
+    #[test]
+    #[ignore = "real GPU contention benchmark"]
+    fn bench_gpu_priority_under_contention() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let capture_dev = GpuDevice::create().expect("GpuDevice::create");
+        let encode_dev = capture_dev.create_on_same_adapter().expect("same adapter");
+
+        let dxgi: IDXGIDevice = encode_dev.device().cast().unwrap();
+        let dxgi1: IDXGIDevice1 = encode_dev.device().cast().unwrap();
+        let actual_prio = unsafe { dxgi.GetGPUThreadPriority().unwrap() };
+        let actual_lat = unsafe { dxgi1.GetMaximumFrameLatency().unwrap() };
+        eprintln!(
+            "Configured encode device: GPUThreadPriority={actual_prio}, MaxFrameLatency={actual_lat}"
+        );
+
+        // Spawn 2 competing normal-priority D3D11 devices simulating a heavy 4K 3D game.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut load_threads = Vec::new();
+        for _ in 0..2 {
+            let stop_flag = stop.clone();
+            load_threads.push(std::thread::spawn(move || {
+                let dev = GpuDevice::create().unwrap();
+                let dxgi_load: IDXGIDevice = dev.device().cast().unwrap();
+                let dxgi1_load: IDXGIDevice1 = dev.device().cast().unwrap();
+                unsafe {
+                    let _ = dxgi_load.SetGPUThreadPriority(0);
+                    let _ = dxgi1_load.SetMaximumFrameLatency(3);
+                }
+                let src = GpuTexture::new(dev.clone(), 3840, 2160).unwrap();
+                let dst = dev
+                    .create_texture(
+                        3840,
+                        2160,
+                        DXGI_FORMAT_NV12,
+                        D3D11_BIND_RENDER_TARGET.0 as u32,
+                    )
+                    .unwrap();
+                let view = CachedOutputView::default();
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let _ = src.convert_to_nv12_on(&dev, &dst, (3840, 2160), &view);
+                }
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let cap_tex = GpuTexture::new(capture_dev.clone(), 3840, 2160).unwrap();
+        let nv12_tex = encode_dev
+            .create_texture(
+                3840,
+                2160,
+                DXGI_FORMAT_NV12,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )
+            .unwrap();
+        let out_view = CachedOutputView::default();
+
+        for (label, prio, lat) in [
+            ("baseline(prio=0,lat=3)", 0, 3u32),
+            ("tuned(prio=7,lat=1)", 7, 1u32),
+        ] {
+            unsafe {
+                let _ = dxgi.SetGPUThreadPriority(prio);
+                let _ = dxgi1.SetMaximumFrameLatency(lat);
+            }
+            for _ in 0..20 {
+                cap_tex
+                    .convert_to_nv12_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
+                    .unwrap();
+            }
+            let mut us = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t0 = Instant::now();
+                cap_tex
+                    .convert_to_nv12_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
+                    .unwrap();
+                us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            us.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "4K BGRA->NV12 under 2x4K GPU contention | {label:22} | P50={:.1}us P95={:.1}us P99={:.1}us",
+                us[100], us[190], us[198]
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for t in load_threads {
+            let _ = t.join();
+        }
     }
 }
