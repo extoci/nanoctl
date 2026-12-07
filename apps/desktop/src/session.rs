@@ -585,6 +585,40 @@ impl Drop for SessionTask {
     }
 }
 
+// HelloAck carries no echoed timestamp. After any retransmission its origin
+// is ambiguous, so Karn's rule applies to this startup sample as well.
+#[derive(Default)]
+struct HelloRttSample {
+    first_sent: Option<Instant>,
+    retransmitted: bool,
+}
+
+impl HelloRttSample {
+    fn sent(&mut self, now: Instant) {
+        if self.first_sent.is_some() {
+            self.retransmitted = true;
+        } else {
+            self.first_sent = Some(now);
+        }
+    }
+
+    fn ack(&self, now: Instant) -> Option<Duration> {
+        if self.retransmitted {
+            None
+        } else {
+            self.first_sent
+                .map(|sent| now.saturating_duration_since(sent))
+        }
+    }
+}
+
+async fn send_udp_hello(socket: &UdpSocket, packet: &[u8], sample: &mut HelloRttSample) {
+    let sent_at = Instant::now();
+    if socket.send(packet).await.is_ok() {
+        sample.sent(sent_at);
+    }
+}
+
 struct RttTracker {
     origin: Instant,
     latest_sent_ms: Option<u64>,
@@ -600,6 +634,11 @@ impl RttTracker {
             latest_received_at: None,
             rtt_ms: None,
         }
+    }
+
+    fn seed(&mut self, sample: Duration, now: Instant) {
+        self.latest_received_at = Some(now);
+        self.rtt_ms = Some(sample.as_millis().max(1) as u64);
     }
 
     fn timestamp_ms(&self, now: Instant) -> u64 {
@@ -1056,19 +1095,20 @@ async fn connect_once(
     let handshake_start = Instant::now();
     let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
     let mut recv_buf = vec![0u8; 65_536];
-    let hello_ack_flags = loop {
+    let mut hello_rtt = HelloRttSample::default();
+    let (hello_ack_flags, handshake_rtt) = loop {
         tokio::select! {
             _ = hello_tick.tick() => {
                 if handshake_start.elapsed() > Duration::from_secs(8) {
                     return Err(anyhow!("UDP handshake timed out"));
                 }
-                let _ = socket.send(&hello_pkt).await;
+                send_udp_hello(&socket, &hello_pkt, &mut hello_rtt).await;
             }
             recv = socket.recv(&mut recv_buf) => {
                 if let Ok(len) = recv {
                     if let Some((header, _)) = decode_udp_packet(&recv_buf[..len]) {
                         if header.token == token && header.kind == UdpPacketKind::HelloAck {
-                            break header.flags;
+                            break (header.flags, hello_rtt.ack(Instant::now()));
                         }
                     }
                 }
@@ -1249,9 +1289,14 @@ async fn connect_once(
         })))
     };
 
-    let mut recovery = VideoRecovery::new(Instant::now());
+    let now = Instant::now();
+    let mut recovery = VideoRecovery::new(now);
     let mut video = VideoReassembler::new(video_repair);
-    let mut rtt = RttTracker::new(Instant::now());
+    let mut rtt = RttTracker::new(now);
+    if let Some(sample) = handshake_rtt {
+        rtt.seed(sample, now);
+        video.update_rtt_ms(Some(sample.as_secs_f64() * 1000.0), now);
+    }
     let mut feedback_validator = UdpGamepadFeedbackSequenceValidator::default();
     let mut last_received = Instant::now();
     let mut last_fed = 0usize;
@@ -1283,6 +1328,15 @@ async fn connect_once(
         }
     } else {
         video.defer_startup_keyframe(Instant::now());
+    }
+    if let Some(wire_rtt) = rtt.wire_rtt_ms(Instant::now()) {
+        let pkt = encode_udp_packet(
+            UdpPacketKind::RttReport,
+            0,
+            token,
+            &encode_rtt_report(wire_rtt),
+        );
+        let _ = socket.send(&pkt).await;
     }
 
     let result: Result<String> = loop {
@@ -2051,14 +2105,14 @@ impl VideoReassembler {
         self.startup_keyframe_grace_started = Some(now);
     }
 
-    pub fn update_rtt_ms(&mut self, value: Option<f64>, _now: Instant) {
+    pub fn update_rtt_ms(&mut self, value: Option<f64>, now: Instant) {
         self.rtt_ms = value.filter(|v| v.is_finite() && *v >= 0.0);
         let interval = self.repair_retry_interval();
         for req in self.repair_requests.values_mut() {
             let candidate = req.sent_at + interval * Self::repair_backoff(req.attempts);
-            if candidate > req.retry_at {
-                req.retry_at = candidate;
-            }
+            // A fresh Pong can replace the provisional handshake sample.
+            // Apply lower RTTs to pending repairs before their retention expires.
+            req.retry_at = candidate.max(now);
         }
     }
 
@@ -3029,6 +3083,10 @@ fn try_fec_recover_entry(entry: &mut FragmentedFrame, workspace: &mut FecWorkspa
 fn seq_distance(newer: u32, older: u32) -> i32 {
     newer.wrapping_sub(older) as i32
 }
+
+#[cfg(test)]
+#[path = "session_handshake_tests.rs"]
+mod handshake_wire_tests;
 
 #[cfg(test)]
 #[path = "session_recovery_tests.rs"]
@@ -5046,6 +5104,70 @@ mod tests {
         );
         // Stale after 2 seconds
         assert_eq!(tracker.current_ms(origin + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn hello_retransmissions_do_not_seed_media_rtt() {
+        let t0 = Instant::now();
+        let mut sample = HelloRttSample::default();
+        assert_eq!(sample.ack(t0), None);
+        sample.sent(t0);
+        assert_eq!(
+            sample.ack(t0 + Duration::from_millis(20)),
+            Some(Duration::from_millis(20))
+        );
+        for ms in (50..2_000).step_by(50) {
+            sample.sent(t0 + Duration::from_millis(ms));
+        }
+        assert_eq!(sample.ack(t0 + Duration::from_secs(2)), None);
+        let rx = VideoReassembler::new(true);
+        assert!(rx.repair_retry_interval() < VideoReassembler::KEYFRAME_INFLIGHT_RETRY_AGE);
+    }
+
+    #[test]
+    fn fresh_rtt_advances_pending_repairs_before_keyframe_retention() {
+        let t0 = Instant::now();
+        let mut rx = VideoReassembler::new(true);
+        rx.update_rtt_ms(Some(2_000.0), t0);
+        rx.receive(&video_fragment(42, true, 0, 2, b"K0"), t0);
+        assert!(
+            rx.poll(t0 + Duration::from_millis(10))
+                .iter()
+                .any(|a| matches!(a, VideoAction::RequestRepair { .. }))
+        );
+        assert!(rx.repair_requests[&42].retry_at > t0 + Duration::from_millis(1_200));
+        let fresh = t0 + Duration::from_millis(100);
+        rx.update_rtt_ms(Some(20.0), fresh);
+        assert_eq!(rx.repair_requests[&42].retry_at, fresh);
+        assert!(
+            rx.poll(fresh)
+                .iter()
+                .any(|a| matches!(a, VideoAction::RequestRepair { seq: 42, .. }))
+        );
+        assert!(
+            rx.receive(
+                &video_fragment(42, true, 1, 2, b"K1"),
+                fresh + Duration::from_millis(20)
+            )
+            .iter()
+            .any(|a| matches!(a, VideoAction::Decode { seq: 42, .. }))
+        );
+    }
+
+    #[test]
+    fn udp_handshake_rtt_seed_remains_usable_until_first_pong() {
+        let origin = Instant::now();
+        let mut tracker = RttTracker::new(origin);
+        tracker.seed(Duration::from_millis(300), origin);
+        assert_eq!(tracker.wire_rtt_ms(origin), Some(300));
+        assert_eq!(
+            tracker.record_pong(0, origin + Duration::from_millis(20)),
+            Some(20)
+        );
+        assert_eq!(
+            tracker.wire_rtt_ms(origin + Duration::from_millis(21)),
+            Some(20)
+        );
     }
 
     #[test]
