@@ -710,6 +710,13 @@ fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(config)
 }
 
+fn udp_hello_tick_due(tick: u32) -> bool {
+    // Three attempts in the first 20 ms bound the cost of losing the initial
+    // Hello/HelloAck exchange to two extra datagrams, then fall back to the
+    // ordinary 50 ms cadence while ticking at 10 ms.
+    tick < 3 || (tick - 3) % 5 == 4
+}
+
 async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     let local: SocketAddr = match target.ip() {
         IpAddr::V4(ip) if ip.is_loopback() => (Ipv4Addr::LOCALHOST, 0).into(),
@@ -1085,7 +1092,9 @@ async fn connect_once(
             .context("Failed to recover input after control resume")?;
     }
 
-    // Repeat UDP Hello every 50 ms until HelloAck arrives (8 s timeout).
+    // Repeat UDP Hello until HelloAck arrives (8 s timeout). The first few
+    // retries are closer together because losing the initial exchange otherwise
+    // adds a whole 50 ms cadence before media startup can even begin.
     let hello_pkt = encode_udp_packet(
         UdpPacketKind::Hello,
         UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME,
@@ -1093,7 +1102,8 @@ async fn connect_once(
         &[],
     );
     let handshake_start = Instant::now();
-    let mut hello_tick = tokio::time::interval(Duration::from_millis(50));
+    let mut hello_tick = tokio::time::interval(Duration::from_millis(10));
+    let mut hello_tick_index = 0_u32;
     let mut recv_buf = vec![0u8; 65_536];
     let mut hello_rtt = HelloRttSample::default();
     let (hello_ack_flags, handshake_rtt) = loop {
@@ -1102,7 +1112,10 @@ async fn connect_once(
                 if handshake_start.elapsed() > Duration::from_secs(8) {
                     return Err(anyhow!("UDP handshake timed out"));
                 }
-                send_udp_hello(&socket, &hello_pkt, &mut hello_rtt).await;
+                if udp_hello_tick_due(hello_tick_index) {
+                    send_udp_hello(&socket, &hello_pkt, &mut hello_rtt).await;
+                }
+                hello_tick_index = hello_tick_index.wrapping_add(1);
             }
             recv = socket.recv(&mut recv_buf) => {
                 if let Ok(len) = recv {
@@ -4490,6 +4503,12 @@ mod tests {
         }
         assert_eq!(waves, vec![vec![1, 2], vec![1, 2], vec![1], vec![1]]);
         assert!(retries.is_empty());
+    }
+
+    #[test]
+    fn udp_hello_retry_burst_is_bounded_then_returns_to_normal_cadence() {
+        let due: Vec<u32> = (0..20).filter(|tick| udp_hello_tick_due(*tick)).collect();
+        assert_eq!(due, [0, 1, 2, 7, 12, 17]);
     }
 
     #[test]
