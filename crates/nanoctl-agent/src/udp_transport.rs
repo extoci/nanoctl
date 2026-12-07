@@ -2017,9 +2017,12 @@ impl UdpHostSession {
             let controls = controls.clone();
 
             tasks.push(tokio::spawn(async move {
+                const MAX_UDP_RECV_BATCH: usize = 32;
                 let mut buf = vec![0_u8; 64 * 1024];
+                let mut reply_buf = Vec::with_capacity(64);
+                let mut cached_peer: Option<SocketAddr> = None;
                 loop {
-                    let (len, from) = tokio::select! {
+                    let (mut len, mut from) = tokio::select! {
                         _ = stop.changed() => break,
                         res = socket.recv_from(&mut buf) => match res {
                             Ok(pair) => pair,
@@ -2037,188 +2040,238 @@ impl UdpHostSession {
                             }
                         }
                     };
-                    let Some((hdr, payload)) = decode_packet(&buf[..len]) else {
-                        continue;
-                    };
-                    if hdr.token != token
-                        || !(crate::tailnet::is_tailnet_ip(from.ip())
-                            || (bind_ip.is_loopback() && from.ip().is_loopback()))
-                    {
-                        continue;
-                    }
-                    let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                    last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
-
-                    // Update peer address seamlessly on initial HELLO or client roam.
-                    // Fast path avoids taking a write lock on every incoming packet.
-                    let mut roamed = false;
-                    if *peer_addr.read().await != Some(from) {
-                        let mut guard = peer_addr.write().await;
-                        if *guard != Some(from) {
-                            let peer_class = if from.ip().is_loopback() {
-                                "loopback"
-                            } else {
-                                "tailnet"
-                            };
-                            roamed = guard.is_some();
-                            if roamed {
-                                roam_count.fetch_add(1, Ordering::Relaxed);
-                            }
-                            crate::flight_recorder::record_json(
-                                "udp",
-                                "udp.peer_changed",
-                                serde_json::json!({
-                                    "peer_class": peer_class,
-                                    "port": from.port(),
-                                    "initial": !roamed,
-                                    "roamed": roamed,
-                                }),
-                            );
-                            tracing::info!(peer_class, roamed, "UDP peer endpoint locked");
-                            if roamed {
-                                udp_sink.pacing.lock().unwrap().reset_path(Instant::now());
-                            }
-                            *guard = Some(from);
-                        }
-                    }
-                    if roamed && udp_sink.is_connected() {
-                        #[cfg(feature = "media")]
+                    let mut batch_count = 0usize;
+                    loop {
+                        if let Some((hdr, payload)) = decode_packet(&buf[..len])
+                            && hdr.token == token
+                            && (crate::tailnet::is_tailnet_ip(from.ip())
+                                || (bind_ip.is_loopback() && from.ip().is_loopback()))
                         {
-                            video_stream.needs_keyframe.store(true, Ordering::Release);
-                            video_stream
-                                .roam_keyframe_requests
-                                .fetch_add(1, Ordering::AcqRel);
-                            keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
-                        }
-                        tracing::info!("UDP peer roamed; requesting immediate keyframe");
-                    }
+                            let elapsed_ms =
+                                started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
 
-                    match hdr.kind {
-                        PacketKind::Hello => {
-                            let negotiated_caps = hdr.flags & UDP_CAP_SUPPORTED;
-                            udp_sink.set_peer_caps(negotiated_caps);
-                            let ack =
-                                encode_packet(PacketKind::HelloAck, negotiated_caps, token, &[]);
-                            let _ = socket.send_to(&ack, from).await;
-                            if !udp_sink.is_connected() {
-                                udp_sink.mark_connected();
+                            // Update peer address seamlessly on initial HELLO or client roam.
+                            // Fast path compares against the task-local cached peer to avoid
+                            // taking an async RwLock on every incoming input/control packet.
+                            let mut roamed = false;
+                            if cached_peer != Some(from) {
+                                let mut guard = peer_addr.write().await;
+                                if *guard != Some(from) {
+                                    let peer_class = if from.ip().is_loopback() {
+                                        "loopback"
+                                    } else {
+                                        "tailnet"
+                                    };
+                                    roamed = guard.is_some();
+                                    if roamed {
+                                        roam_count.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    crate::flight_recorder::record_json(
+                                        "udp",
+                                        "udp.peer_changed",
+                                        serde_json::json!({
+                                            "peer_class": peer_class,
+                                            "port": from.port(),
+                                            "initial": !roamed,
+                                            "roamed": roamed,
+                                        }),
+                                    );
+                                    tracing::info!(peer_class, roamed, "UDP peer endpoint locked");
+                                    if roamed {
+                                        udp_sink.pacing.lock().unwrap().reset_path(Instant::now());
+                                    }
+                                    *guard = Some(from);
+                                }
+                                cached_peer = Some(from);
+                            }
+                            if roamed && udp_sink.is_connected() {
                                 #[cfg(feature = "media")]
                                 {
-                                    connection_state.send_replace(ConnectionState::Connected);
-                                    if hdr.flags & UDP_CAP_CONNECTED_KEYFRAME == 0 {
-                                        // Legacy viewers expect an explicit connect IDR. Viewers
-                                        // offering the capability know the startup pipeline already
-                                        // either sends its initial IDR after connect or recovers one
-                                        // when that IDR was dropped while disconnected.
+                                    video_stream.needs_keyframe.store(true, Ordering::Release);
+                                    video_stream
+                                        .roam_keyframe_requests
+                                        .fetch_add(1, Ordering::AcqRel);
+                                    keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                }
+                                tracing::info!("UDP peer roamed; requesting immediate keyframe");
+                            }
+
+                            match hdr.kind {
+                                PacketKind::Hello => {
+                                    let negotiated_caps = hdr.flags & UDP_CAP_SUPPORTED;
+                                    udp_sink.set_peer_caps(negotiated_caps);
+                                    encode_packet_into(
+                                        PacketKind::HelloAck,
+                                        negotiated_caps,
+                                        token,
+                                        &[],
+                                        &mut reply_buf,
+                                    );
+                                    let _ = socket.send_to(&reply_buf, from).await;
+                                    if !udp_sink.is_connected() {
+                                        udp_sink.mark_connected();
+                                        #[cfg(feature = "media")]
+                                        {
+                                            connection_state
+                                                .send_replace(ConnectionState::Connected);
+                                            if hdr.flags & UDP_CAP_CONNECTED_KEYFRAME == 0 {
+                                                // Legacy viewers expect an explicit connect IDR. Viewers
+                                                // offering the capability know the startup pipeline already
+                                                // either sends its initial IDR after connect or recovers one
+                                                // when that IDR was dropped while disconnected.
+                                                video_stream
+                                                    .needs_keyframe
+                                                    .store(true, Ordering::Release);
+                                                keyframe_requests
+                                                    .send_modify(|n| *n = n.wrapping_add(1));
+                                            }
+                                        }
+                                        tracing::info!("UDP transport connected");
+                                    }
+                                }
+                                PacketKind::Ping => {
+                                    encode_packet_into(
+                                        PacketKind::Pong,
+                                        0,
+                                        token,
+                                        payload,
+                                        &mut reply_buf,
+                                    );
+                                    let _ = socket.send_to(&reply_buf, from).await;
+                                }
+                                PacketKind::KeyframeReq => {
+                                    crate::flight_recorder::record_json(
+                                        "udp",
+                                        "udp.keyframe_req",
+                                        serde_json::json!({}),
+                                    );
+                                    #[cfg(feature = "media")]
+                                    {
                                         video_stream.needs_keyframe.store(true, Ordering::Release);
                                         keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                                     }
                                 }
-                                tracing::info!("UDP transport connected");
-                            }
-                        }
-                        PacketKind::Ping => {
-                            let pong = encode_packet(PacketKind::Pong, 0, token, payload);
-                            let _ = socket.send_to(&pong, from).await;
-                        }
-                        PacketKind::KeyframeReq => {
-                            crate::flight_recorder::record_json(
-                                "udp",
-                                "udp.keyframe_req",
-                                serde_json::json!({}),
-                            );
-                            #[cfg(feature = "media")]
-                            {
-                                video_stream.needs_keyframe.store(true, Ordering::Release);
-                                keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
-                            }
-                        }
-                        PacketKind::VideoRepair => {
-                            let now = Instant::now();
-                            udp_sink.note_repair_request(now);
-                            if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
-                                let seq = payload
-                                    .get(..4)
-                                    .and_then(|b| b.try_into().ok())
-                                    .map(u32::from_le_bytes)
-                                    .unwrap_or(0);
-                                let parts = payload.len().saturating_sub(4) / 2;
-                                let dropped =
-                                    repair_requests.try_send((now, payload.to_vec())).is_err();
-                                crate::flight_recorder::record_udp_repair(
-                                    crate::flight_recorder::UdpRepairMeta {
-                                        kind: if dropped { "queue_full" } else { "nack_rx" },
-                                        frame_seq: seq,
-                                        part: 0,
-                                        parts_requested: parts as u16,
-                                        parts_sent: 0,
-                                        bytes: payload.len() as u32,
-                                    },
-                                );
-                            }
-                        }
-                        PacketKind::LinkStats | PacketKind::RttReport => {
-                            let report = if hdr.kind == PacketKind::RttReport {
-                                payload
-                                    .try_into()
-                                    .ok()
-                                    .map(u16::from_le_bytes)
-                                    .filter(|rtt| *rtt != 0)
-                                    .map(|rtt| (0, 0, rtt))
-                            } else {
-                                parse_link_stats(payload)
-                            };
-                            if let Some((received, lost, rtt_ms)) = report {
-                                crate::flight_recorder::record_udp_link_stats(
-                                    crate::flight_recorder::UdpLinkStatsMeta {
-                                        received,
-                                        lost,
-                                        rtt_ms,
-                                        repair_bytes: udp_sink.repair_bytes.load(Ordering::Relaxed),
-                                    },
-                                );
-                                let total = received.saturating_add(lost);
-                                let fraction_lost = if total > 0 {
-                                    f64::from(lost) / f64::from(total)
-                                } else {
-                                    0.0
-                                };
-                                let rtt =
-                                    (rtt_ms > 0).then(|| Duration::from_millis(u64::from(rtt_ms)));
-                                let at = Instant::now();
-                                if hdr.kind == PacketKind::LinkStats {
-                                    udp_sink.note_link_stats(received, lost, rtt_ms, at);
-                                } else {
-                                    // RTT-only feedback can revoke clean proof
-                                    // on inflation, but cannot prove delivery.
-                                    udp_sink.note_link_stats(0, 0, rtt_ms, at);
-                                }
-                                let sample = crate::adaptive::LinkSample {
-                                    fraction_lost,
-                                    rtt,
-                                    at,
-                                    loss_evidence: u64::from(total),
-                                };
-                                link_feedback.send_modify(|feedback| {
-                                    if hdr.kind == PacketKind::RttReport {
-                                        feedback.rtt = Some(sample);
-                                    } else {
-                                        feedback.frames = Some(sample);
+                                PacketKind::VideoRepair => {
+                                    let now = Instant::now();
+                                    udp_sink.note_repair_request(now);
+                                    if payload.len() <= 4 + REPAIR_MAX_PARTS * 2 {
+                                        let seq = payload
+                                            .get(..4)
+                                            .and_then(|b| b.try_into().ok())
+                                            .map(u32::from_le_bytes)
+                                            .unwrap_or(0);
+                                        let parts = payload.len().saturating_sub(4) / 2;
+                                        let dropped = repair_requests
+                                            .try_send((now, payload.to_vec()))
+                                            .is_err();
+                                        crate::flight_recorder::record_udp_repair(
+                                            crate::flight_recorder::UdpRepairMeta {
+                                                kind: if dropped {
+                                                    "queue_full"
+                                                } else {
+                                                    "nack_rx"
+                                                },
+                                                frame_seq: seq,
+                                                part: 0,
+                                                parts_requested: parts as u16,
+                                                parts_sent: 0,
+                                                bytes: payload.len() as u32,
+                                            },
+                                        );
                                     }
-                                });
+                                }
+                                PacketKind::LinkStats | PacketKind::RttReport => {
+                                    let report = if hdr.kind == PacketKind::RttReport {
+                                        payload
+                                            .try_into()
+                                            .ok()
+                                            .map(u16::from_le_bytes)
+                                            .filter(|rtt| *rtt != 0)
+                                            .map(|rtt| (0, 0, rtt))
+                                    } else {
+                                        parse_link_stats(payload)
+                                    };
+                                    if let Some((received, lost, rtt_ms)) = report {
+                                        crate::flight_recorder::record_udp_link_stats(
+                                            crate::flight_recorder::UdpLinkStatsMeta {
+                                                received,
+                                                lost,
+                                                rtt_ms,
+                                                repair_bytes: udp_sink
+                                                    .repair_bytes
+                                                    .load(Ordering::Relaxed),
+                                            },
+                                        );
+                                        let total = received.saturating_add(lost);
+                                        let fraction_lost = if total > 0 {
+                                            f64::from(lost) / f64::from(total)
+                                        } else {
+                                            0.0
+                                        };
+                                        let rtt = (rtt_ms > 0)
+                                            .then(|| Duration::from_millis(u64::from(rtt_ms)));
+                                        let at = Instant::now();
+                                        if hdr.kind == PacketKind::LinkStats {
+                                            udp_sink.note_link_stats(received, lost, rtt_ms, at);
+                                        } else {
+                                            // RTT-only feedback can revoke clean proof
+                                            // on inflation, but cannot prove delivery.
+                                            udp_sink.note_link_stats(0, 0, rtt_ms, at);
+                                        }
+                                        let sample = crate::adaptive::LinkSample {
+                                            fraction_lost,
+                                            rtt,
+                                            at,
+                                            loss_evidence: u64::from(total),
+                                        };
+                                        link_feedback.send_modify(|feedback| {
+                                            if hdr.kind == PacketKind::RttReport {
+                                                feedback.rtt = Some(sample);
+                                            } else {
+                                                feedback.frames = Some(sample);
+                                            }
+                                        });
+                                    }
+                                }
+                                PacketKind::Input => {
+                                    #[cfg(feature = "media")]
+                                    controls
+                                        .handle(
+                                            payload,
+                                            payload.first().copied()
+                                                == Some(
+                                                    crate::session_input::BINARY_SEQUENCED_INPUT,
+                                                ),
+                                        )
+                                        .await;
+                                }
+                                _ => {}
                             }
                         }
-                        PacketKind::Input => {
-                            #[cfg(feature = "media")]
-                            controls
-                                .handle(
-                                    payload,
-                                    payload.first().copied()
-                                        == Some(crate::session_input::BINARY_SEQUENCED_INPUT),
-                                )
-                                .await;
+                        batch_count += 1;
+                        if batch_count >= MAX_UDP_RECV_BATCH {
+                            break;
                         }
-                        _ => {}
+                        match socket.try_recv_from(&mut buf) {
+                            Ok(pair) => {
+                                len = pair.0;
+                                from = pair.1;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => {
+                                crate::flight_recorder::record_udp_socket_error(
+                                    crate::flight_recorder::UdpSocketErrorMeta {
+                                        op: "try_recv_from",
+                                        kind: io_error_kind_label(error.kind()),
+                                        raw_os_error: error.raw_os_error(),
+                                        bytes: 0,
+                                    },
+                                );
+                                tracing::debug!(%error, "UDP recv error");
+                                break;
+                            }
+                        }
                     }
                 }
             }));
@@ -4568,6 +4621,121 @@ mod tests {
             parity_wire_bytes + repair_bytes as u64
         );
         assert_eq!(sink.take_video_overhead_bytes(), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_agent_udp_recv_batch_and_peer_cache -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_agent_udp_recv_batch_and_peer_cache() {
+        let token = 0xfeed_face_cafe_babeu64;
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx_addr = tx.local_addr().unwrap();
+        let input_pkt = encode_packet(PacketKind::Input, 0, token, &[1, 0, 5, 0, 253, 255, 0, 0]);
+        let burst_len = 32usize;
+        let bursts = 300usize;
+        let mut buf = vec![0u8; 2048];
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let peer_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(Some(tx_addr)));
+
+        // Baseline: 1 packet per select + peer_addr.read().await on every packet
+        let t_base = Instant::now();
+        let mut base_count = 0usize;
+        for _ in 0..bursts {
+            for _ in 0..burst_len {
+                tx.send_to(&input_pkt, rx_addr).await.unwrap();
+            }
+            let mut got = 0usize;
+            while got < burst_len {
+                let (len, from) = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    res = rx.recv_from(&mut buf) => res.unwrap(),
+                };
+                if let Some((hdr, _)) = decode_packet(&buf[..len])
+                    && hdr.token == token
+                {
+                    if *peer_addr.read().await != Some(from) {
+                        *peer_addr.write().await = Some(from);
+                    }
+                    got += 1;
+                    base_count += 1;
+                }
+            }
+        }
+        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+
+        // Candidate: 32-packet try_recv_from batch + task-local cached_peer
+        let t_opt = Instant::now();
+        let mut opt_count = 0usize;
+        let mut cached_peer: Option<SocketAddr> = Some(tx_addr);
+        for _ in 0..bursts {
+            for _ in 0..burst_len {
+                tx.send_to(&input_pkt, rx_addr).await.unwrap();
+            }
+            let mut got = 0usize;
+            while got < burst_len {
+                let (mut len, mut from) = tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    res = rx.recv_from(&mut buf) => res.unwrap(),
+                };
+                let mut in_batch = 0usize;
+                loop {
+                    if let Some((hdr, _)) = decode_packet(&buf[..len])
+                        && hdr.token == token
+                    {
+                        if cached_peer != Some(from) {
+                            *peer_addr.write().await = Some(from);
+                            cached_peer = Some(from);
+                        }
+                        got += 1;
+                        opt_count += 1;
+                    }
+                    in_batch += 1;
+                    if in_batch >= 32 || got >= burst_len {
+                        break;
+                    }
+                    match rx.try_recv_from(&mut buf) {
+                        Ok(pair) => {
+                            len = pair.0;
+                            from = pair.1;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        }
+        let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(base_count, opt_count);
+
+        // Pong encode: heap Vec vs reusable reply_buf
+        let ping_payload = 123_456u64.to_le_bytes();
+        let t_heap = Instant::now();
+        let mut heap_sum = 0usize;
+        for _ in 0..100_000 {
+            let pong = encode_packet(PacketKind::Pong, 0, token, &ping_payload);
+            heap_sum += std::hint::black_box(pong).len();
+        }
+        let heap_ms = t_heap.elapsed().as_secs_f64() * 1000.0;
+
+        let t_reuse = Instant::now();
+        let mut reuse_sum = 0usize;
+        let mut reply_buf = Vec::with_capacity(64);
+        for _ in 0..100_000 {
+            encode_packet_into(PacketKind::Pong, 0, token, &ping_payload, &mut reply_buf);
+            reuse_sum += std::hint::black_box(reply_buf.as_slice()).len();
+        }
+        let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(heap_sum, reuse_sum);
+
+        eprintln!(
+            "[agent-udp-recv] 300x32 1000Hz input burst (9,600 pkts): single+rwlock={base_ms:.3}ms batch32+cache={opt_ms:.3}ms speedup={:.2}x",
+            base_ms / opt_ms.max(1e-6)
+        );
+        eprintln!(
+            "[agent-udp-recv] 100k Pong encode: heap={heap_ms:.3}ms reuse={reuse_ms:.3}ms speedup={:.2}x",
+            heap_ms / reuse_ms.max(1e-6)
+        );
     }
 }
 
