@@ -64,6 +64,7 @@ struct PointerEvent: Equatable {
     var button = 0
     var deltaX: Double = 0
     var deltaY: Double = 0
+    var relative = false
 }
 
 @MainActor
@@ -71,6 +72,7 @@ final class TouchGestures {
     typealias Schedule = (_ milliseconds: Double, _ fire: @escaping @MainActor () -> Void) -> () -> Void
 
     var mode: TouchMode
+    var relativeMode = false
     var pointerSensitivity: Double
     var scrollSpeed: Double
     var geometry: () -> CGRect?
@@ -100,6 +102,8 @@ final class TouchGestures {
     private var decision = Decision.pending
     private var pair: Pair?
     private var scroll = CGPoint.zero
+    private var relativeAccumulator = RelativeMouseAccumulator()
+    private static let relativePointsToPixels: Double = 2
 
     init(mode: TouchMode, geometry: @escaping () -> CGRect?,
          viewport: (() -> CGRect?)? = nil,
@@ -131,6 +135,7 @@ final class TouchGestures {
             consumed = false
             decision = .pending
             scroll = .zero
+            relativeAccumulator.reset()
         }
         fingers[sample.id] = Finger(start: sample, last: sample)
         if firstContact { onContact?(true) }
@@ -138,11 +143,11 @@ final class TouchGestures {
         count = max(count, fingers.count)
         clearTimer()
         if count == 1 {
-            if mode == .trackpad, sample.t - lastTap < 300 {
+            if mode != .pinch, mode == .trackpad || relativeMode, sample.t - lastTap < 300 {
                 press()
                 consumed = true
                 lastTap = -.infinity
-            } else if mode == .direct {
+            } else if mode == .direct, !relativeMode {
                 cancelTimer = schedule(500) { [weak self] in
                     guard let self, self.fingers.count == 1, !self.moved else { return }
                     self.locate(CGPoint(x: sample.x, y: sample.y))
@@ -182,7 +187,21 @@ final class TouchGestures {
         }
         if count == 1 {
             if consumed && !held { return }
-            if mode == .direct {
+            if relativeMode {
+                let speed = distance(previous, sample) / max(1, sample.t - previous.t)
+                let gain = 1 + min(0.5, speed / 4)
+                let scale = Self.relativePointsToPixels * Double(gain)
+                if let delta = relativeAccumulator.add(
+                    rawDeltaX: Double(sample.x - previous.x) * scale,
+                    rawDeltaY: Double(sample.y - previous.y) * scale,
+                    invertY: false,
+                    sensitivity: pointerSensitivity
+                ) {
+                    send(PointerEvent(action: "move", x: 0, y: 0,
+                                      deltaX: Double(delta.dx), deltaY: Double(delta.dy),
+                                      relative: true))
+                }
+            } else if mode == .direct {
                 guard moved else { return }
                 if !held {
                     locate(CGPoint(x: finger.start.x, y: finger.start.y))
@@ -246,7 +265,8 @@ final class TouchGestures {
             let deltaX = (scroll.x / 100).rounded(.towardZero) * 100
             let deltaY = (scroll.y / 100).rounded(.towardZero) * 100
             if deltaX != 0 || deltaY != 0 {
-                send(PointerEvent(action: "wheel", x: cursor.x, y: cursor.y, deltaX: deltaX, deltaY: deltaY))
+                send(PointerEvent(action: "wheel", x: relativeMode ? 0 : cursor.x, y: relativeMode ? 0 : cursor.y,
+                                  deltaX: deltaX, deltaY: deltaY, relative: relativeMode))
             }
             scroll.x -= deltaX
             scroll.y -= deltaY
@@ -278,7 +298,7 @@ final class TouchGestures {
                     if count == 2 { lastTwoTap = sample.t }
                 }
             } else {
-                if mode == .direct { locate(CGPoint(x: sample.x, y: sample.y)) }
+                if mode == .direct, !relativeMode { locate(CGPoint(x: sample.x, y: sample.y)) }
                 if count == 2 && sample.t - lastTwoTap < 300 {
                     applyZoom(Zoom())
                     lastTwoTap = -.infinity
@@ -308,6 +328,7 @@ final class TouchGestures {
         fingers.removeAll()
         order.removeAll()
         pair = nil
+        relativeAccumulator.reset()
         lastTap = -.infinity
         lastTwoTap = -.infinity
     }
@@ -332,7 +353,8 @@ final class TouchGestures {
     }
 
     private func emit(_ action: String, _ button: Int = 0) {
-        send(PointerEvent(action: action, x: cursor.x, y: cursor.y, button: button))
+        send(PointerEvent(action: action, x: relativeMode ? 0 : cursor.x, y: relativeMode ? 0 : cursor.y,
+                          button: button, relative: relativeMode))
     }
 
     private func press() {

@@ -238,4 +238,75 @@ final class TouchGesturesTests: XCTestCase {
         g.reset()
         XCTAssertTrue(events.isEmpty)
     }
+
+    func testRelativeModeEmitsUnboundedRelativeDeltasForBothTouchModes() {
+        for mode in TouchMode.allCases {
+            let g = setup(mode, area: nil, pointerSensitivity: 1)
+            g.relativeMode = true
+            let startCursor = g.cursor
+
+            g.down(sample(1, 0, 0, 0))
+            g.move(sample(1, 400, 100, 1000))
+            g.move(sample(1, 800, 150, 2000))
+            g.up(sample(1, 800, 150, 2500))
+
+            XCTAssertEqual(g.cursor, startCursor)
+            XCTAssertTrue(buttons.isEmpty)
+            let moves = events.filter { $0.action == "move" }
+            XCTAssertEqual(moves.count, 2)
+            XCTAssertTrue(moves.allSatisfy { $0.relative && $0.x == 0 && $0.y == 0 })
+            XCTAssertGreaterThan(moves[0].deltaX, 700)
+            XCTAssertGreaterThan(moves[0].deltaY, 150)
+            XCTAssertGreaterThan(moves[1].deltaX, 700)
+            XCTAssertGreaterThan(moves[1].deltaY, 75)
+        }
+    }
+
+    func testRelativeModeRetainsSubPixelMotionAndResetsOnNewContact() {
+        let g = setup(.trackpad, pointerSensitivity: 0.5)
+        g.relativeMode = true
+
+        g.down(sample(1, 10, 10, 0))
+        g.move(sample(1, 10.4, 10, 100))
+        XCTAssertTrue(events.isEmpty)
+        g.move(sample(1, 10.8, 10, 200))
+        XCTAssertTrue(events.isEmpty)
+        g.move(sample(1, 11.2, 10, 300))
+        XCTAssertEqual(events, [PointerEvent(action: "move", x: 0, y: 0, deltaX: 1, deltaY: 0, relative: true)])
+        g.up(sample(1, 11.2, 10, 400))
+
+        events.removeAll()
+        g.down(sample(2, 10, 10, 500))
+        g.move(sample(2, 10.4, 10, 600))
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testRelativeModeTapsDragAndScrollEmitRelativeEvents() {
+        let g = setup(.direct)
+        g.relativeMode = true
+
+        g.down(sample(1, 100, 100, 0))
+        g.up(sample(1, 100, 100, 80))
+        XCTAssertEqual(events, [
+            PointerEvent(action: "down", x: 0, y: 0, button: 0, relative: true),
+            PointerEvent(action: "up", x: 0, y: 0, button: 0, relative: true),
+        ])
+
+        events.removeAll()
+        g.down(sample(1, 100, 100, 180))
+        g.move(sample(1, 150, 120, 280))
+        g.cancel()
+        XCTAssertEqual(events.first, PointerEvent(action: "down", x: 0, y: 0, button: 0, relative: true))
+        XCTAssertEqual(events.last, PointerEvent(action: "up", x: 0, y: 0, button: 0, relative: true))
+        XCTAssertTrue(events.contains { $0.action == "move" && $0.relative && $0.deltaX > 0 && $0.deltaY > 0 })
+
+        events.removeAll()
+        g.down(sample(1, 100, 100, 400))
+        g.down(sample(2, 200, 100, 400))
+        g.move(sample(1, 100, 140, 500))
+        g.move(sample(2, 200, 140, 500))
+        g.up(sample(1, 100, 140, 600))
+        g.up(sample(2, 200, 140, 600))
+        XCTAssertTrue(events.contains { $0.action == "wheel" && $0.relative && $0.x == 0 && $0.y == 0 && $0.deltaY == -100 })
+    }
 }

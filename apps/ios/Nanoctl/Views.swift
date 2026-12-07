@@ -521,7 +521,7 @@ struct SessionView: View {
                         let next: MouseMode = model.mouseMode == .game ? .desktop : .game
                         desktop.setMouseMode(next)
                         desktop.show(desktop.model.mouseMode == .game
-                                     ? "Game mouse: relative pointer locked"
+                                     ? "Game mouse: relative input"
                                      : "Desktop mouse: absolute pointer")
                         poke()
                     }

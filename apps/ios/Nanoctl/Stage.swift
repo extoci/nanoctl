@@ -36,8 +36,13 @@ final class Stage: UIView {
         geometry: { [weak self] in self?.inputGeometry() },
         viewport: { [weak self] in self?.surface.bounds },
         send: { [weak self] event in
-            self?.desktop?.session.sendPointer(x: event.x, y: event.y, action: event.action, button: event.button,
-                                               deltaX: event.deltaX, deltaY: event.deltaY)
+            guard let session = self?.desktop?.session else { return }
+            if event.relative && event.action == "move" {
+                session.sendRelativePointerMove(dx: Int(event.deltaX), dy: Int(event.deltaY))
+            } else {
+                session.sendPointer(x: event.x, y: event.y, action: event.action, button: event.button,
+                                    deltaX: event.deltaX, deltaY: event.deltaY, relative: event.relative)
+            }
         },
         pointerSensitivity: Self.inputScale(forKey: "inputPointerSensitivity"),
         scrollSpeed: Self.inputScale(forKey: "inputScrollSpeed"))
@@ -67,13 +72,14 @@ final class Stage: UIView {
         let effective: MouseMode = (mode == .game && desktop?.session.inputReady == true) ? .game : .desktop
         guard effective != mouseMode else { return }
         mouseMode = effective
+        gestures.reset()
+        gestures.relativeMode = (effective == .game)
         surface.pointerLocked = (effective == .game)
         if effective == .game {
-            gestures.reset()
             surface.resetMouseInput()
             relativeAccumulator.reset()
             attachGCMouse()
-            onPointerLockChange?(mouseMode == .game)
+            onPointerLockChange?(true)
         } else {
             detachGCMouse()
             onPointerLockChange?(false)
@@ -84,6 +90,8 @@ final class Stage: UIView {
     func releasePointerLock() {
         guard mouseMode == .game || !heldRelativeButtons.isEmpty || attachedMouse != nil else { return }
         mouseMode = .desktop
+        gestures.reset()
+        gestures.relativeMode = false
         surface.pointerLocked = false
         detachGCMouse()
         onPointerLockChange?(false)
@@ -96,7 +104,6 @@ final class Stage: UIView {
         let mouse = mice.first(where: { $0 === GCMouse.current }) ?? mice.first
         guard mouseMode == .game, let mouse,
               let input = mouse.mouseInput else {
-            releasePointerLock()
             return
         }
         attachedMouse = mouse
@@ -241,7 +248,6 @@ final class Stage: UIView {
         surface.gestures = gestures
         surface.onTouchInput = { [weak self] in
             guard let self else { return }
-            self.desktop?.releasePointerLock()
             guard self.mouseActive else { return }
             self.mouseActive = false
             self.placeCursor()
@@ -494,7 +500,7 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
         onTouchInput?()
         let touchSamples = samples(touches)
         touchSamples.forEach { gestures?.down($0) }
-        if gestures?.mode == .direct {
+        if gestures?.mode == .direct, gestures?.relativeMode != true {
             touchSamples.forEach { ripple(at: CGPoint(x: $0.x, y: $0.y)) }
         }
     }
