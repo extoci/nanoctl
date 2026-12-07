@@ -5020,7 +5020,8 @@ fn spawn_video_inner(
     let stopped = Arc::new(AtomicBool::new(false));
     let injected_source: Option<(u32, u32, Arc<LatestFrame>)> = None;
     let stats = Arc::new(PipelineStats::default());
-    let controller = RateController::new(quality.max_bitrate_kbps, quality.max_fps);
+    let controller =
+        RateController::for_codec(quality.max_bitrate_kbps, quality.max_fps, quality.codec);
     let initial = controller.decision();
     stats
         .target_kbps
