@@ -55,6 +55,9 @@ use crate::config::{EncoderPreference, LatencyMode};
 #[path = "media_resize.rs"]
 mod resize;
 
+#[path = "native_encoder_owner.rs"]
+mod native_encoder_owner;
+
 const VIDEO_DELIVERY_FAILURE_GRACE: Duration = Duration::from_secs(15);
 const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
@@ -1271,6 +1274,15 @@ pub(crate) trait FrameEncoder {
         _target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
         Ok(None)
+    }
+    #[cfg(target_os = "windows")]
+    fn encode_shared_d3d11(
+        &mut self,
+        gpu: &GpuFrameRef,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<EncodedFrame>> {
+        self.encode_d3d11(gpu, width, height)
     }
     #[cfg(target_os = "windows")]
     fn device_lost(&mut self) {
@@ -2529,7 +2541,7 @@ impl CaptureEncoder {
                 .latest_frame
                 .gpu_capture_disabled
                 .load(Ordering::Acquire)
-            && let Some(gpu) = captured.gpu.as_deref()
+            && let Some(gpu) = captured.gpu.as_ref()
         {
             let encode_started = Instant::now();
             self.latest_frame.stats.preprocess_ns.fetch_add(
@@ -2802,12 +2814,16 @@ impl EncoderBackend {
             if !hardware.codecs.contains(&self.settings.codec) {
                 continue;
             }
-            match (hardware.open)(self.settings, self.dimensions) {
+            let settings = self.settings;
+            let dimensions = self.dimensions;
+            match native_encoder_owner::NativeOwner::open(hardware.id, move || {
+                (hardware.open)(settings, dimensions)
+            }) {
                 Ok(mut encoder) => {
                     encoder.set_network_constrained(self.network_constrained);
                     self.active = Some(ActiveEncoder {
                         hardware: Some(hardware),
-                        encoder,
+                        encoder: Box::new(encoder),
                         needs_initial_idr: true,
                     });
                     return Ok(());
@@ -3096,14 +3112,14 @@ impl EncoderBackend {
     #[cfg(target_os = "windows")]
     fn encode_d3d11(
         &mut self,
-        gpu: &crate::windows_gpu::GpuTexture,
+        gpu: &GpuFrameRef,
         target_width: u32,
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
         let active = self.active.as_mut().context("no active video encoder")?;
         let encoded = active
             .encoder
-            .encode_d3d11(gpu, target_width, target_height)
+            .encode_shared_d3d11(gpu, target_width, target_height)
             .and_then(|frame| {
                 if let Some(frame) = frame {
                     if active.needs_initial_idr && !frame.bytes.is_empty() {
@@ -3825,8 +3841,66 @@ fn create_encoder(bitrate_kbps: u32, max_fps: u16, latency_mode: LatencyMode) ->
         .context("H.264 encoder is unavailable")
 }
 
-pub fn probe_encoder(preference: EncoderPreference) -> Result<(&'static str, &'static str)> {
-    let encoder = EncoderBackend::new(preference, 1_000, 30, LatencyMode::Balanced, (1_280, 720))?;
+// A probe's native object is constructed, used and dropped inside this worker.
+// Return metadata only, after drop has completed. Any probe warm-up must run in
+// this closure too, before drop and under the same deadline and admission.
+fn probe_native_encoder(
+    hardware: &'static HardwareBackend,
+    settings: EncoderSettings,
+) -> Result<EncoderProbe> {
+    native_encoder_owner::probe(hardware.id, move || {
+        let encoder = (hardware.open)(settings, (1_280, 720))?;
+        drop(encoder);
+        Ok((hardware.id, hardware.name))
+    })
+}
+
+pub fn probe_encoder(preference: EncoderPreference) -> Result<EncoderProbe> {
+    probe_encoder_with(preference, HARDWARE_BACKENDS, probe_native_encoder)
+}
+
+fn probe_encoder_with(
+    preference: EncoderPreference,
+    hardware_backends: &'static [HardwareBackend],
+    mut probe_native: impl FnMut(&'static HardwareBackend, EncoderSettings) -> Result<EncoderProbe>,
+) -> Result<EncoderProbe> {
+    let settings = EncoderSettings {
+        codec: VideoCodec::H264,
+        h264_high: false,
+        h264_cabac: false,
+        bitrate_kbps: 1_000,
+        max_fps: 30,
+        latency_mode: LatencyMode::Balanced,
+    };
+    if !matches!(preference, EncoderPreference::Software) {
+        let mut last_error = None;
+        for hardware in hardware_backends {
+            if !hardware.codecs.contains(&settings.codec) {
+                continue;
+            }
+            match probe_native(hardware, settings) {
+                Ok(probe) => return Ok(probe),
+                Err(error) => {
+                    invalidate_encoder_probe_cache();
+                    last_error = Some(error.context(hardware.name));
+                }
+            }
+        }
+        if matches!(preference, EncoderPreference::Hardware) {
+            return Err(
+                last_error.unwrap_or_else(|| anyhow!("no native hardware encoder was compiled"))
+            );
+        }
+    }
+    // Auto must still validate software after native timeout or failed admission.
+    // Software never takes a native reservation or waits for native drop.
+    let encoder = EncoderBackend::new(
+        EncoderPreference::Software,
+        1_000,
+        30,
+        LatencyMode::Balanced,
+        (1_280, 720),
+    )?;
     Ok((encoder.id(), encoder.name()))
 }
 
@@ -3863,10 +3937,15 @@ impl EncoderProbeCache {
         if let Some(probed) = self.entries().probes.get(&preference).copied() {
             return Ok(probed);
         }
-        let _probe_guard = self
-            .probe_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _probe_guard = if matches!(preference, EncoderPreference::Software) {
+            None
+        } else {
+            Some(
+                self.probe_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
+        };
         let generation = {
             let entries = self.entries();
             if let Some(probed) = entries.probes.get(&preference).copied() {
@@ -3941,24 +4020,28 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
     }
     if !matches!(preference, EncoderPreference::Software) {
         for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
-            match EncoderBackend::new_for_codec(
-                EncoderSettings {
-                    codec,
-                    h264_high: false,
-                    h264_cabac: false,
-                    bitrate_kbps: 1_000,
-                    max_fps: 30,
-                    latency_mode: LatencyMode::Balanced,
-                },
-                EncoderPreference::Hardware,
-                (1_280, 720),
-            ) {
-                Ok(encoder) => {
-                    tracing::info!(
-                        codec = codec.id(),
-                        backend = encoder.id(),
-                        "hardware encoder available"
-                    );
+            let settings = EncoderSettings {
+                codec,
+                h264_high: false,
+                h264_cabac: false,
+                bitrate_kbps: 1_000,
+                max_fps: 30,
+                latency_mode: LatencyMode::Balanced,
+            };
+            let probed = HARDWARE_BACKENDS.iter()
+                .filter(|hardware| hardware.codecs.contains(&codec))
+                .find_map(|hardware| match probe_native_encoder(hardware, settings) {
+                    Ok(probe) => Some(Ok(probe)),
+                    Err(error) => {
+                        invalidate_encoder_probe_cache();
+                        tracing::debug!(backend = hardware.id, codec = codec.id(), %error, "hardware encoder unavailable");
+                        None
+                    }
+                })
+                .unwrap_or_else(|| Err(anyhow!("no usable native encoder for {}", codec.id())));
+            match probed {
+                Ok((backend, _name)) => {
+                    tracing::info!(codec = codec.id(), backend, "hardware encoder available");
                     if !codecs.contains(&codec) {
                         codecs.push(codec);
                     }
@@ -5918,6 +6001,80 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn encoder_probe_auto_validates_software_after_native_timeout_without_waiting_for_drop() {
+        use super::native_encoder_owner::{Admission, probe_with};
+        use std::sync::{Arc, mpsc};
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let invalidated = cache.clone();
+        let admission = Admission::new(move || invalidated.invalidate());
+        let (release, stalled) = mpsc::channel();
+        let mut stalled = Some(stalled);
+        let probed = cache
+            .probe(EncoderPreference::Auto, || {
+                super::probe_encoder_with(
+                    EncoderPreference::Auto,
+                    &[FAILING_HARDWARE],
+                    |hardware, _| {
+                        let stalled = stalled.take().unwrap();
+                        probe_with(
+                            admission.clone(),
+                            hardware.id,
+                            Duration::from_millis(50),
+                            move || {
+                                stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                                Ok((hardware.id, hardware.name))
+                            },
+                        )
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(probed.0, preferred_software_id());
+        assert!(cache.entries().probes.is_empty());
+        // A direct software probe does not enter admission, even while the old
+        // worker still owns the native backend.
+        let software =
+            super::probe_encoder_with(EncoderPreference::Software, &[FAILING_HARDWARE], |_, _| {
+                panic!("software entered native admission")
+            })
+            .unwrap();
+        assert_eq!(software, probed);
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn encoder_probe_explicit_software_does_not_wait_for_native_cache_miss() {
+        use std::sync::{Arc, mpsc};
+
+        let cache = Arc::new(EncoderProbeCache::new());
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let native_cache = cache.clone();
+        let native = std::thread::spawn(move || {
+            native_cache.probe(EncoderPreference::Auto, || {
+                entered.send(()).unwrap();
+                stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(("native", "native"))
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, done_rx) = mpsc::channel();
+        let software_cache = cache.clone();
+        let software = std::thread::spawn(move || {
+            done.send(software_cache.probe(EncoderPreference::Software, || {
+                Ok(("software-openh264", "OpenH264"))
+            }))
+            .unwrap();
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        native.join().unwrap().unwrap();
+        software.join().unwrap();
+        assert_eq!(result.unwrap().unwrap().0, "software-openh264");
     }
 
     #[test]
@@ -8148,6 +8305,114 @@ mod tests {
         assert_eq!(encoder.id(), preferred_software_id());
         encoder.encode(&image).unwrap();
         assert_eq!(encoder.id(), preferred_software_id());
+    }
+
+    #[test]
+    fn live_native_timeout_reencodes_same_frame_after_a_successful_probe() {
+        use super::native_encoder_owner::{Admission, NativeOwner, probe_with};
+        use std::sync::mpsc;
+
+        struct StalledEncoder(mpsc::Receiver<()>);
+        impl FrameEncoder for StalledEncoder {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+                anyhow::bail!("late native failure")
+            }
+        }
+
+        let admission = Admission::new(|| {});
+        probe_with(admission.clone(), "native", Duration::from_secs(5), || {
+            Ok(("native", "native"))
+        })
+        .unwrap();
+        let (release, stalled) = mpsc::channel();
+        // Thread startup is setup. Only the deliberately stalled operation uses
+        // the short deadline; setup retains the production construction budget.
+        let owner = NativeOwner::open_with(
+            admission,
+            "native",
+            super::native_encoder_owner::NATIVE_TIMEOUT,
+            move || Ok(Box::new(StalledEncoder(stalled))),
+        )
+        .unwrap()
+        .with_test_operation_timeout(Duration::from_millis(50));
+        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
+        let mut encoder = EncoderBackend {
+            active: Some(super::ActiveEncoder {
+                hardware: Some(&FAILING_HARDWARE),
+                encoder: Box::new(owner),
+                needs_initial_idr: true,
+            }),
+            remaining_hardware: &[],
+            preference: EncoderPreference::Auto,
+            settings: TEST_SETTINGS,
+            dimensions: image.dimensions(),
+            network_constrained: true,
+        };
+        // The native call still owns the original input when software re-encodes
+        // the same frame. Fallback must preserve the session settings.
+        let encoded = encoder.encode(&image).unwrap();
+        assert_decodable_idr(&encoded);
+        assert_eq!((encoded.width, encoded.height), image.dimensions());
+        assert_eq!(encoder.id(), preferred_software_id());
+        assert!(encoder.network_constrained);
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn live_native_drop_timeout_allows_software_at_current_bitrate() {
+        use super::native_encoder_owner::{Admission, NativeOwner};
+        use std::sync::mpsc;
+
+        struct StalledDrop(mpsc::Receiver<()>);
+        impl FrameEncoder for StalledDrop {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                anyhow::bail!("native reconfiguration failed")
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                unreachable!()
+            }
+        }
+        impl Drop for StalledDrop {
+            fn drop(&mut self) {
+                self.0.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let (release, stalled) = mpsc::channel();
+        // Thread startup is setup. Only the deliberately stalled operation uses
+        // the short deadline; setup retains the production construction budget.
+        let owner = NativeOwner::open_with(
+            Admission::new(|| {}),
+            "native",
+            super::native_encoder_owner::NATIVE_TIMEOUT,
+            move || Ok(Box::new(StalledDrop(stalled))),
+        )
+        .unwrap()
+        .with_test_operation_timeout(Duration::from_millis(50));
+        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
+        let mut encoder = EncoderBackend {
+            active: Some(super::ActiveEncoder {
+                hardware: Some(&FAILING_HARDWARE),
+                encoder: Box::new(owner),
+                needs_initial_idr: true,
+            }),
+            remaining_hardware: &[],
+            preference: EncoderPreference::Auto,
+            settings: TEST_SETTINGS,
+            dimensions: image.dimensions(),
+            network_constrained: false,
+        };
+        assert!(encoder.apply_bitrate_estimate(2_000, 4_000).unwrap());
+        assert_eq!(encoder.settings.bitrate_kbps, 2_000);
+        assert_eq!(encoder.id(), preferred_software_id());
+        assert_decodable_idr(&encoder.encode(&image).unwrap());
+        release.send(()).unwrap();
     }
 
     #[test]
