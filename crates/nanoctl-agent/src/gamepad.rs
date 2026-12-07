@@ -689,11 +689,7 @@ pub fn dualsense_available() -> bool {
 }
 
 #[cfg(feature = "media")]
-pub fn available() -> bool {
-    #[cfg(any(debug_assertions, test))]
-    if mock_path().is_some() {
-        return true;
-    }
+pub fn vigem_available() -> bool {
     #[cfg(target_os = "windows")]
     {
         // A failed probe can precede driver startup or installation. Keep a
@@ -708,10 +704,24 @@ pub fn available() -> bool {
                 true
             }
             Err(error) => {
-                tracing::warn!(%error, "gamepad forwarding unavailable; check that ViGEmBus is installed");
+                tracing::warn!(%error, "ViGEmBus unavailable; Xbox 360/DS4 fallback disabled");
                 false
             }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
+#[cfg(feature = "media")]
+pub fn available() -> bool {
+    #[cfg(any(debug_assertions, test))]
+    if mock_path().is_some() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        vigem_available() || dualsense_available()
     }
     #[cfg(not(target_os = "windows"))]
     false
@@ -742,6 +752,19 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
     {
         use anyhow::Context;
 
+        if matches!(_kind, PadKind::DualSense) {
+            match UsbIpDualSenseBackend::attach(_slot as u8) {
+                Ok(backend) => return Ok(Box::new(backend)),
+                Err(err) => {
+                    tracing::warn!(
+                        slot = _slot,
+                        error = %err,
+                        "USB/IP DualSense attach failed; falling back to ViGEmBus DualShock 4"
+                    );
+                }
+            }
+        }
+
         let client = vigem_client::Client::connect().context("ViGEmBus connect")?;
         match _kind {
             PadKind::Xbox360 => {
@@ -770,25 +793,7 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                 }
                 Ok(Box::new(Xbox360Backend { target, feedback }))
             }
-            PadKind::DualSense => {
-                match UsbIpDualSenseBackend::attach(_slot as u8) {
-                    Ok(backend) => return Ok(Box::new(backend)),
-                    Err(err) => {
-                        tracing::warn!(
-                            slot = _slot,
-                            error = %err,
-                            "USB/IP DualSense attach failed; falling back to ViGEmBus DualShock 4"
-                        );
-                    }
-                }
-                let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
-                target.plugin().context("ViGEmBus DualShock 4 plugin")?;
-                target
-                    .wait_ready()
-                    .context("ViGEmBus DualShock 4 wait_ready")?;
-                Ok(Box::new(target))
-            }
-            PadKind::DualShock4 => {
+            PadKind::DualSense | PadKind::DualShock4 => {
                 let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
                 target.plugin().context("ViGEmBus DualShock 4 plugin")?;
                 target
@@ -1785,11 +1790,15 @@ mod tests {
             let mut slots = [None, None, None, None];
             slots[0] = Some(report);
 
-            gamepads.update(Snapshot(slots, true, 5)).unwrap();
+            gamepads
+                .update_with_availability(Snapshot(slots, true, 5), || false)
+                .unwrap();
             assert_eq!(gamepads.sequence, None);
             assert!(gamepads.waiting_for_full);
 
-            gamepads.update(Snapshot(slots, false, 4)).unwrap();
+            gamepads
+                .update_with_availability(Snapshot(slots, false, 4), || false)
+                .unwrap();
             assert_eq!(gamepads.sequence, Some(4));
             assert!(!gamepads.waiting_for_full);
         }

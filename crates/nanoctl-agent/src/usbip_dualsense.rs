@@ -21,7 +21,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SONY_VID: u16 = 0x054c;
 pub const DUALSENSE_PID: u16 = 0x0ce6;
@@ -66,14 +66,16 @@ pub const DEVICE_DESCRIPTOR: [u8; 18] = [
     1,    // bNumConfigurations
 ];
 
-/// Compact Sony DualSense USB HID report descriptor (supports Input 0x01 64B,
-/// Output 0x02 48B, and Feature reports 0x05/0x09/0x20).
+/// Sony DualSense USB HID report descriptor (supports Input 0x01 64B with
+/// 6 axes, 4-bit D-pad hat, 14 buttons, and vendor telemetry; Output 0x02 48B;
+/// and Feature reports 0x05/0x09/0x20).
 pub const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x05, // Usage (Game Pad)
     0xa1, 0x01, // Collection (Application)
     // Input Report 0x01 (63 payload bytes + 1 report ID = 64 bytes)
     0x85, 0x01, //   Report ID (1)
+    // Bytes 1..6: LX, LY, RX, RY, L2, R2
     0x09, 0x30, //   Usage (X)
     0x09, 0x31, //   Usage (Y)
     0x09, 0x32, //   Usage (Z)
@@ -85,28 +87,63 @@ pub const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x75, 0x08, //   Report Size (8)
     0x95, 0x06, //   Report Count (6)
     0x81, 0x02, //   Input (Data,Var,Abs)
+    // Byte 7: Report counter (vendor defined)
     0x06, 0x00, 0xff, // Usage Page (Vendor Defined 0xFF00)
     0x09, 0x20, //   Usage (0x20)
-    0x95, 0x39, //   Report Count (57) -> total 63 bytes
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    // Byte 8 low nibble: D-pad Hat Switch (0..7, 8 = null)
+    0x05, 0x01, //   Usage Page (Generic Desktop)
+    0x09, 0x39, //   Usage (Hat switch)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x07, //   Logical Maximum (7)
+    0x35, 0x00, //   Physical Minimum (0)
+    0x46, 0x3b, 0x01, // Physical Maximum (315)
+    0x65, 0x14, //   Unit (Eng Rot: Angular Pos)
+    0x75, 0x04, //   Report Size (4)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x42, //   Input (Data,Var,Abs,Null)
+    // Byte 8 high nibble + Byte 9 + Byte 10 low 2 bits: 14 Buttons
+    0x65, 0x00, //   Unit (None)
+    0x05, 0x09, //   Usage Page (Button)
+    0x19, 0x01, //   Usage Minimum (1)
+    0x29, 0x0e, //   Usage Maximum (14)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x0e, //   Report Count (14)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    // Byte 10 high 6 bits: Vendor Defined padding
+    0x06, 0x00, 0xff, // Usage Page (Vendor Defined 0xFF00)
+    0x09, 0x21, //   Usage (0x21)
+    0x75, 0x06, //   Report Size (6)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    // Bytes 11..63: Vendor Defined (IMU, timestamp, 2-finger touchpad, battery)
+    0x09, 0x22, //   Usage (0x22)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x26, 0xff, 0x00, // Logical Maximum (255)
+    0x75, 0x08, //   Report Size (8)
+    0x95, 0x35, //   Report Count (53) -> total 63 bytes + 1 ID = 64 bytes
     0x81, 0x02, //   Input (Data,Var,Abs)
     // Output Report 0x02 (47 payload bytes + 1 report ID = 48 bytes)
     0x85, 0x02, //   Report ID (2)
-    0x09, 0x21, //   Usage (0x21)
+    0x09, 0x23, //   Usage (0x23)
     0x95, 0x2f, //   Report Count (47)
     0x91, 0x02, //   Output (Data,Var,Abs)
     // Feature Report 0x05 (IMU calibration, 40 payload bytes)
     0x85, 0x05, //   Report ID (5)
-    0x09, 0x22, //   Usage (0x22)
+    0x09, 0x24, //   Usage (0x24)
     0x95, 0x28, //   Report Count (40)
     0xb1, 0x02, //   Feature (Data,Var,Abs)
     // Feature Report 0x09 (MAC / pairing info, 19 payload bytes)
     0x85, 0x09, //   Report ID (9)
-    0x09, 0x23, //   Usage (0x23)
+    0x09, 0x25, //   Usage (0x25)
     0x95, 0x13, //   Report Count (19)
     0xb1, 0x02, //   Feature (Data,Var,Abs)
     // Feature Report 0x20 (Firmware info, 63 payload bytes)
     0x85, 0x20, //   Report ID (32)
-    0x09, 0x24, //   Usage (0x24)
+    0x09, 0x26, //   Usage (0x26)
     0x95, 0x3f, //   Report Count (63)
     0xb1, 0x02, //   Feature (Data,Var,Abs)
     0xc0, // End Collection
@@ -133,19 +170,6 @@ pub fn build_config_descriptor() -> Vec<u8> {
 
     // Interface 0: Audio Control
     cfg.extend_from_slice(&[9, 0x04, 0, 0, 0, 0x01, 0x01, 0x00, 0]);
-    // Class-specific AC Interface Header (links interfaces 1 & 2)
-    let ac_body: [u8; 42] = [
-        // AC Header (10 bytes)
-        10, 0x24, 0x01, 0x00, 0x01, 42, 0x00, 2, 1, 2,
-        // Input Terminal 1: USB Streaming OUT (4 channels: FL, FR, RL, RR)
-        12, 0x24, 0x02, 1, 0x01, 0x01, 0, 4, 0x33, 0x00, 0, 0,
-        // Output Terminal 2: Speaker (fed by IT 1)
-        9, 0x24, 0x03, 2, 0x01, 0x03, 0, 1, 0,
-        // Input Terminal 3: Microphone (2 channels) -> Output Terminal 4: USB Streaming IN
-        // Compact: just IT 3 (12 bytes would exceed 42; patch length accurately below)
-        11, 0x24, 0x02, 3, 0x01, 0x02, 0, 2, 0x03, 0x00, 0,
-    ];
-    let _ = ac_body;
     // Build class-specific AC descriptors cleanly with exact lengths.
     let mut ac = Vec::new();
     // AC Header (10 bytes, wTotalLength patched)
@@ -505,6 +529,7 @@ impl DualSenseAudioCapture {
 struct SharedDeviceState {
     report: PadReport,
     extended: ExtendedPadState,
+    state_version: u64,
     feedback: VecDeque<FeedbackMessage>,
     haptics: VecDeque<GamepadHapticsFrame>,
     audio_capture: DualSenseAudioCapture,
@@ -517,6 +542,7 @@ impl SharedDeviceState {
         Self {
             report: PadReport::neutral(crate::gamepad::PadKind::DualSense),
             extended: ExtendedPadState::default(),
+            state_version: 0,
             feedback: VecDeque::new(),
             haptics: VecDeque::new(),
             audio_capture: DualSenseAudioCapture::new(slot),
@@ -600,12 +626,14 @@ impl UsbIpDualSenseServer {
     pub fn update_report(&self, report: PadReport) {
         if let Ok(mut guard) = self.state.lock() {
             guard.report = report;
+            guard.state_version = guard.state_version.wrapping_add(1);
         }
     }
 
     pub fn update_extended(&self, extended: &ExtendedPadState) {
         if let Ok(mut guard) = self.state.lock() {
             guard.extended = extended.clone();
+            guard.state_version = guard.state_version.wrapping_add(1);
         }
     }
 
@@ -638,6 +666,8 @@ impl UsbIpDualSenseServer {
                 "127.0.0.1",
                 "-b",
                 &self.bus_id,
+                "--once",
+                "--terse",
             ])
             .output()
             .with_context(|| format!("Failed to invoke {} attach", exe.display()))?;
@@ -645,18 +675,22 @@ impl UsbIpDualSenseServer {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("usbip attach failed: {}", stderr.trim());
         }
-        self.attached_port = Some(self.slot.to_string());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let attached_port = stdout
+            .trim()
+            .lines()
+            .last()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| (usize::from(self.slot) + 1).to_string());
+        self.attached_port = Some(attached_port);
         Ok(())
     }
 }
 
 impl Drop for UsbIpDualSenseServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
         #[cfg(target_os = "windows")]
         if let Some(port) = self.attached_port.take()
             && let Some(exe) = find_usbip_exe()
@@ -664,6 +698,11 @@ impl Drop for UsbIpDualSenseServer {
             let _ = std::process::Command::new(exe)
                 .args(["detach", "-p", &port])
                 .output();
+        }
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -688,12 +727,10 @@ pub fn usbip_win2_available() -> bool {
 pub fn find_usbip_exe() -> Option<std::path::PathBuf> {
     if let Some(custom) = std::env::var_os("NANOCTL_USBIP_EXE") {
         let p = std::path::PathBuf::from(custom);
-        if p.is_file() {
-            return Some(p);
-        }
+        return p.is_file().then_some(p);
     }
     let candidates = [
-        std::path::PathBuf::from(r"C:\Program Files\USBIP\usbip.exe"),
+        std::path::PathBuf::from(r"C:\Program Files\USBip\usbip.exe"),
         std::path::PathBuf::from(r"C:\Program Files\usbip-win2\usbip.exe"),
     ];
     for candidate in candidates {
@@ -802,6 +839,96 @@ fn read_exact_or_stop(
     Ok(())
 }
 
+fn send_hid_in_reply(
+    stream: &mut TcpStream,
+    seqnum: u32,
+    transfer_len: usize,
+    state: &Arc<Mutex<SharedDeviceState>>,
+) -> std::io::Result<u64> {
+    let (report_bytes, version) = if let Ok(mut guard) = state.lock() {
+        guard.report_counter = guard.report_counter.wrapping_add(1);
+        guard.timestamp_ticks = guard.timestamp_ticks.wrapping_add(12_000);
+        let bytes = build_dualsense_usb_input_report(
+            guard.report,
+            &guard.extended,
+            guard.report_counter,
+            guard.timestamp_ticks,
+        );
+        (bytes, guard.state_version)
+    } else {
+        ([0u8; 64], 0)
+    };
+    let len = transfer_len.min(64);
+    let mut ret = Vec::with_capacity(48 + len);
+    ret.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
+    ret.extend_from_slice(&seqnum.to_be_bytes());
+    ret.extend_from_slice(&0u32.to_be_bytes());
+    ret.extend_from_slice(&0u32.to_be_bytes());
+    ret.extend_from_slice(&0u32.to_be_bytes());
+    ret.extend_from_slice(&0i32.to_be_bytes()); // status
+    ret.extend_from_slice(&(len as u32).to_be_bytes()); // actual_length
+    ret.extend_from_slice(&0u32.to_be_bytes()); // start_frame
+    ret.extend_from_slice(&0u32.to_be_bytes()); // number_of_packets
+    ret.extend_from_slice(&0u32.to_be_bytes()); // error_count
+    ret.extend_from_slice(&[0u8; 8]); // padding
+    ret.extend_from_slice(&report_bytes[..len]);
+    stream.write_all(&ret)?;
+    Ok(version)
+}
+
+fn read_urb_header_nonblocking_tick(
+    stream: &mut TcpStream,
+    buf: &mut [u8; 48],
+    stop: &AtomicBool,
+    pending_hid_in: &mut VecDeque<(u32, usize)>,
+    last_hid_send: &mut Instant,
+    last_state_version: &mut u64,
+    state: &Arc<Mutex<SharedDeviceState>>,
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "stopped",
+            ));
+        }
+        // Flush a pending HID IN URB immediately on state change or every 4 ms (250 Hz).
+        if filled == 0 && !pending_hid_in.is_empty() {
+            let cur_version = state
+                .lock()
+                .map(|g| g.state_version)
+                .unwrap_or(*last_state_version);
+            if (cur_version != *last_state_version
+                || last_hid_send.elapsed() >= Duration::from_millis(4))
+                && let Some((seqnum, transfer_len)) = pending_hid_in.pop_front()
+            {
+                *last_state_version = send_hid_in_reply(stream, seqnum, transfer_len, state)?;
+                *last_hid_send = Instant::now();
+            }
+        }
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn handle_usbip_client(
     mut stream: TcpStream,
     slot: u8,
@@ -849,24 +976,49 @@ fn handle_usbip_client(
         _ => return Ok(()),
     }
 
+    // Use a short read timeout in the URB loop so pending HID IN reports flush
+    // promptly without spinning the CPU or starving audio/control URBs.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
+
     // Imported URB loop
     let config_desc = build_config_descriptor();
+    let mut pending_hid_in: VecDeque<(u32, usize)> = VecDeque::new();
+    let mut last_hid_send = Instant::now() - Duration::from_millis(10);
+    let mut last_state_version = state.lock().map(|g| g.state_version).unwrap_or(0);
+    let mut iso_frame_counter: u32 = 0;
+
     while !stop.load(Ordering::Acquire) {
         let mut urb_hdr = [0u8; 48];
-        if read_exact_or_stop(&mut stream, &mut urb_hdr, stop).is_err() {
+        if read_urb_header_nonblocking_tick(
+            &mut stream,
+            &mut urb_hdr,
+            stop,
+            &mut pending_hid_in,
+            &mut last_hid_send,
+            &mut last_state_version,
+            state,
+        )
+        .is_err()
+        {
             break;
         }
         let command = u32::from_be_bytes(urb_hdr[0..4].try_into().unwrap());
         let seqnum = u32::from_be_bytes(urb_hdr[4..8].try_into().unwrap());
-        let devid = u32::from_be_bytes(urb_hdr[8..12].try_into().unwrap());
         let direction = u32::from_be_bytes(urb_hdr[12..16].try_into().unwrap());
         let ep = u32::from_be_bytes(urb_hdr[16..20].try_into().unwrap());
 
         if command == USBIP_CMD_UNLINK {
+            let unlink_seqnum = u32::from_be_bytes(urb_hdr[20..24].try_into().unwrap());
+            let mut unlinked = false;
+            if let Some(pos) = pending_hid_in.iter().position(|&(s, _)| s == unlink_seqnum) {
+                pending_hid_in.remove(pos);
+                unlinked = true;
+            }
+            let unlink_status: i32 = if unlinked { -104 } else { 0 }; // -ECONNRESET if cancelled
             let mut ret = [0u8; 48];
             ret[0..4].copy_from_slice(&USBIP_RET_UNLINK.to_be_bytes());
             ret[4..8].copy_from_slice(&seqnum.to_be_bytes());
-            ret[8..12].copy_from_slice(&devid.to_be_bytes());
+            ret[20..24].copy_from_slice(&unlink_status.to_be_bytes());
             stream.write_all(&ret)?;
             continue;
         }
@@ -875,7 +1027,12 @@ fn handle_usbip_client(
         }
 
         let transfer_len = u32::from_be_bytes(urb_hdr[24..28].try_into().unwrap()) as usize;
-        let num_iso_packets = u32::from_be_bytes(urb_hdr[32..36].try_into().unwrap()) as usize;
+        let raw_num_iso = i32::from_be_bytes(urb_hdr[32..36].try_into().unwrap());
+        let num_iso_packets = if raw_num_iso > 0 {
+            raw_num_iso as usize
+        } else {
+            0
+        };
         let setup = &urb_hdr[40..48];
 
         // Read OUT payload (if direction == 0) + any ISO packet descriptors
@@ -888,6 +1045,25 @@ fn handle_usbip_client(
         if num_iso_packets > 0 {
             iso_descs.resize((num_iso_packets * 16).min(65_536), 0);
             read_exact_or_stop(&mut stream, &mut iso_descs, stop)?;
+        }
+
+        // Queue Interrupt IN (EP_HID_IN) so we respond immediately on input change
+        // or at 4 ms intervals without spinning or stalling other endpoints.
+        if ep == EP_HID_IN && direction == 1 {
+            let cur_version = state
+                .lock()
+                .map(|g| g.state_version)
+                .unwrap_or(last_state_version);
+            if pending_hid_in.is_empty()
+                && (cur_version != last_state_version
+                    || last_hid_send.elapsed() >= Duration::from_millis(4))
+            {
+                last_state_version = send_hid_in_reply(&mut stream, seqnum, transfer_len, state)?;
+                last_hid_send = Instant::now();
+            } else {
+                pending_hid_in.push_back((seqnum, transfer_len));
+            }
+            continue;
         }
 
         let mut in_data: Vec<u8> = Vec::new();
@@ -954,20 +1130,6 @@ fn handle_usbip_client(
                     // SET_CONFIGURATION / SET_INTERFACE / HID SET_IDLE -> ACK
                 }
             }
-        } else if ep == EP_HID_IN && direction == 1 {
-            let report_bytes = if let Ok(mut guard) = state.lock() {
-                guard.report_counter = guard.report_counter.wrapping_add(1);
-                guard.timestamp_ticks = guard.timestamp_ticks.wrapping_add(12_000);
-                build_dualsense_usb_input_report(
-                    guard.report,
-                    &guard.extended,
-                    guard.report_counter,
-                    guard.timestamp_ticks,
-                )
-            } else {
-                [0u8; 64]
-            };
-            in_data.extend_from_slice(&report_bytes[..transfer_len.min(64)]);
         } else if ep == EP_HID_OUT && direction == 0 {
             if let Ok(mut guard) = state.lock() {
                 let msgs = parse_dualsense_usb_output_report(slot, &out_data);
@@ -975,13 +1137,42 @@ fn handle_usbip_client(
             }
         } else if ep == EP_AUDIO_OUT && direction == 0 {
             if let Ok(mut guard) = state.lock() {
-                let frames = guard.audio_capture.push_4ch_48khz_pcm16(&out_data);
-                guard.push_haptics(frames);
+                if num_iso_packets > 0 {
+                    for pkt in iso_descs.chunks_exact_mut(16) {
+                        let offset = u32::from_be_bytes(pkt[0..4].try_into().unwrap()) as usize;
+                        let length = u32::from_be_bytes(pkt[4..8].try_into().unwrap()) as usize;
+                        let end = offset.saturating_add(length).min(out_data.len());
+                        if offset < end {
+                            let frames = guard
+                                .audio_capture
+                                .push_4ch_48khz_pcm16(&out_data[offset..end]);
+                            guard.push_haptics(frames);
+                        }
+                        let actual = (end.saturating_sub(offset)) as u32;
+                        pkt[8..12].copy_from_slice(&actual.to_be_bytes());
+                        pkt[12..16].copy_from_slice(&0i32.to_be_bytes());
+                    }
+                } else {
+                    let frames = guard.audio_capture.push_4ch_48khz_pcm16(&out_data);
+                    guard.push_haptics(frames);
+                }
             }
         } else if ep == EP_AUDIO_IN && direction == 1 {
-            in_data.resize(transfer_len.min(1024), 0);
+            in_data.resize(transfer_len.min(65_536), 0);
+            for pkt in iso_descs.chunks_exact_mut(16) {
+                let length = u32::from_be_bytes(pkt[4..8].try_into().unwrap());
+                pkt[8..12].copy_from_slice(&length.to_be_bytes());
+                pkt[12..16].copy_from_slice(&0i32.to_be_bytes());
+            }
         }
 
+        let ret_start_frame = if num_iso_packets > 0 {
+            let sf = iso_frame_counter;
+            iso_frame_counter = iso_frame_counter.wrapping_add(num_iso_packets as u32);
+            sf
+        } else {
+            0
+        };
         let actual_len = if direction == 1 {
             in_data.len() as u32
         } else {
@@ -990,12 +1181,12 @@ fn handle_usbip_client(
         let mut ret = Vec::with_capacity(48 + in_data.len() + iso_descs.len());
         ret.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
         ret.extend_from_slice(&seqnum.to_be_bytes());
-        ret.extend_from_slice(&devid.to_be_bytes());
-        ret.extend_from_slice(&direction.to_be_bytes());
-        ret.extend_from_slice(&ep.to_be_bytes());
+        ret.extend_from_slice(&0u32.to_be_bytes()); // devid = 0 in RET_SUBMIT
+        ret.extend_from_slice(&0u32.to_be_bytes()); // direction = 0 in RET_SUBMIT
+        ret.extend_from_slice(&0u32.to_be_bytes()); // ep = 0 in RET_SUBMIT
         ret.extend_from_slice(&status.to_be_bytes());
         ret.extend_from_slice(&actual_len.to_be_bytes());
-        ret.extend_from_slice(&0u32.to_be_bytes()); // start_frame
+        ret.extend_from_slice(&ret_start_frame.to_be_bytes()); // start_frame
         ret.extend_from_slice(&(num_iso_packets as u32).to_be_bytes());
         ret.extend_from_slice(&0u32.to_be_bytes()); // error_count
         ret.extend_from_slice(&[0u8; 8]); // padding
@@ -1180,5 +1371,425 @@ mod tests {
                 && f.flags == (HAPTICS_FLAG_PCM16_LE | HAPTICS_FLAG_SPEAKER_AUDIO)
         }));
         let _ = PadKind::DualSense;
+    }
+
+    #[test]
+    fn usbip_handles_negative_one_iso_count_iso_descriptors_and_hid_unlink() {
+        let server = UsbIpDualSenseServer::start(0, "127.0.0.1:0").expect("start server");
+        let addr = server.local_addr();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        // Import bus 1-1
+        let mut import_req = Vec::new();
+        import_req.extend_from_slice(&USBIP_VERSION.to_be_bytes());
+        import_req.extend_from_slice(&OP_REQ_IMPORT.to_be_bytes());
+        import_req.extend_from_slice(&0u32.to_be_bytes());
+        let mut busid = [0u8; 32];
+        busid[..3].copy_from_slice(b"1-1");
+        import_req.extend_from_slice(&busid);
+        client.write_all(&import_req).unwrap();
+        let mut import_rep = [0u8; 320];
+        client.read_exact(&mut import_rep).unwrap();
+
+        // 1. Control GET_DESCRIPTOR(Device) with number_of_packets = -1 (0xFFFFFFFF) as usbip-win2 sends
+        let mut ctrl = [0u8; 48];
+        ctrl[0..4].copy_from_slice(&USBIP_CMD_SUBMIT.to_be_bytes());
+        ctrl[4..8].copy_from_slice(&10u32.to_be_bytes());
+        ctrl[12..16].copy_from_slice(&1u32.to_be_bytes()); // IN
+        ctrl[16..20].copy_from_slice(&0u32.to_be_bytes()); // EP 0
+        ctrl[24..28].copy_from_slice(&18u32.to_be_bytes());
+        ctrl[32..36].copy_from_slice(&(-1i32).to_be_bytes());
+        ctrl[40..48].copy_from_slice(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]);
+        client.write_all(&ctrl).unwrap();
+        let mut ret_hdr = [0u8; 48];
+        client.read_exact(&mut ret_hdr).unwrap();
+        assert_eq!(u32::from_be_bytes(ret_hdr[4..8].try_into().unwrap()), 10);
+        assert_eq!(u32::from_be_bytes(ret_hdr[24..28].try_into().unwrap()), 18);
+        let mut dev_desc = [0u8; 18];
+        client.read_exact(&mut dev_desc).unwrap();
+        assert_eq!(dev_desc, DEVICE_DESCRIPTOR);
+
+        // 2. ISO OUT audio submit with 10 ISO packet descriptors (384 bytes each = 3840 bytes)
+        let mut pcm = Vec::with_capacity(480 * 8);
+        for _ in 0..480 {
+            pcm.extend_from_slice(&6000i16.to_le_bytes());
+            pcm.extend_from_slice(&(-6000i16).to_le_bytes());
+            pcm.extend_from_slice(&12000i16.to_le_bytes());
+            pcm.extend_from_slice(&(-12000i16).to_le_bytes());
+        }
+        let mut iso_submit = [0u8; 48];
+        iso_submit[0..4].copy_from_slice(&USBIP_CMD_SUBMIT.to_be_bytes());
+        iso_submit[4..8].copy_from_slice(&11u32.to_be_bytes());
+        iso_submit[12..16].copy_from_slice(&0u32.to_be_bytes()); // OUT
+        iso_submit[16..20].copy_from_slice(&EP_AUDIO_OUT.to_be_bytes());
+        iso_submit[24..28].copy_from_slice(&(pcm.len() as u32).to_be_bytes());
+        iso_submit[32..36].copy_from_slice(&10i32.to_be_bytes());
+        let mut iso_descs = Vec::with_capacity(10 * 16);
+        for i in 0..10u32 {
+            iso_descs.extend_from_slice(&(i * 384).to_be_bytes()); // offset
+            iso_descs.extend_from_slice(&384u32.to_be_bytes()); // length
+            iso_descs.extend_from_slice(&0u32.to_be_bytes()); // actual_length
+            iso_descs.extend_from_slice(&0u32.to_be_bytes()); // status
+        }
+        client.write_all(&iso_submit).unwrap();
+        client.write_all(&pcm).unwrap();
+        client.write_all(&iso_descs).unwrap();
+
+        client.read_exact(&mut ret_hdr).unwrap();
+        assert_eq!(u32::from_be_bytes(ret_hdr[4..8].try_into().unwrap()), 11);
+        assert_eq!(u32::from_be_bytes(ret_hdr[32..36].try_into().unwrap()), 10);
+        let mut ret_iso = vec![0u8; 10 * 16];
+        client.read_exact(&mut ret_iso).unwrap();
+        for pkt in ret_iso.chunks_exact(16) {
+            assert_eq!(u32::from_be_bytes(pkt[8..12].try_into().unwrap()), 384);
+            assert_eq!(i32::from_be_bytes(pkt[12..16].try_into().unwrap()), 0);
+        }
+        let haptics = server.poll_haptics();
+        assert_eq!(haptics.len(), 2);
+
+        // 3. Submit two HID IN URBs back-to-back: first completes immediately, second queues and can be unlinked
+        let mut hid1 = [0u8; 48];
+        hid1[0..4].copy_from_slice(&USBIP_CMD_SUBMIT.to_be_bytes());
+        hid1[4..8].copy_from_slice(&12u32.to_be_bytes());
+        hid1[12..16].copy_from_slice(&1u32.to_be_bytes());
+        hid1[16..20].copy_from_slice(&EP_HID_IN.to_be_bytes());
+        hid1[24..28].copy_from_slice(&64u32.to_be_bytes());
+        hid1[32..36].copy_from_slice(&(-1i32).to_be_bytes());
+        client.write_all(&hid1).unwrap();
+        client.read_exact(&mut ret_hdr).unwrap();
+        let mut hid_buf = [0u8; 64];
+        client.read_exact(&mut hid_buf).unwrap();
+        assert_eq!(hid_buf[0], 0x01);
+
+        let mut hid2 = hid1;
+        hid2[4..8].copy_from_slice(&13u32.to_be_bytes());
+        client.write_all(&hid2).unwrap();
+        let mut unlink = [0u8; 48];
+        unlink[0..4].copy_from_slice(&USBIP_CMD_UNLINK.to_be_bytes());
+        unlink[4..8].copy_from_slice(&14u32.to_be_bytes());
+        unlink[20..24].copy_from_slice(&13u32.to_be_bytes()); // unlink_seqnum
+        client.write_all(&unlink).unwrap();
+        client.read_exact(&mut ret_hdr).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(ret_hdr[0..4].try_into().unwrap()),
+            USBIP_RET_UNLINK
+        );
+        assert_eq!(u32::from_be_bytes(ret_hdr[4..8].try_into().unwrap()), 14);
+        assert_eq!(
+            i32::from_be_bytes(ret_hdr[20..24].try_into().unwrap()),
+            -104
+        );
+    }
+
+    #[test]
+    fn hid_report_descriptor_declares_hat_and_14_buttons() {
+        assert!(HID_REPORT_DESCRIPTOR.windows(2).any(|w| w == [0x09, 0x39])); // Hat switch
+        assert!(
+            HID_REPORT_DESCRIPTOR
+                .windows(6)
+                .any(|w| w == [0x05, 0x09, 0x19, 0x01, 0x29, 0x0e])
+        ); // 14 buttons
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn live_windows_usbip_probe() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        let mut server = UsbIpDualSenseServer::start(0, "127.0.0.1:0").expect("start server");
+        let exe = find_usbip_exe().expect("usbip.exe not found");
+        println!(
+            "Server listening on {} (bus_id={})",
+            server.local_addr(),
+            server.bus_id()
+        );
+
+        server.attach_windows().expect("attach_windows");
+        println!("Attached on port {:?}", server.attached_port);
+        std::thread::sleep(Duration::from_secs(3));
+
+        // 1. Check PnP devices + ContainerId + AudioEndpoint
+        let pnp = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                r#"
+                $devs = Get-PnpDevice | Where-Object { $_.InstanceId -match '054C&PID_0CE6' -or $_.FriendlyName -match 'Wireless Controller' }
+                foreach ($d in $devs) {
+                    $cid = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue).Data
+                    $drv = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
+                    Write-Output ("{0} | {1} | {2} | svc={3} | cid={4} | {5} | {6}" -f $d.Status, $d.Problem, $d.Class, $drv, $cid, $d.FriendlyName, $d.InstanceId)
+                }
+                "#,
+            ])
+            .output()
+            .expect("pnp");
+        println!("PNP:\n{}", String::from_utf8_lossy(&pnp.stdout));
+
+        // 2. Live HID input (0x01), WinMM joyGetPosEx (joy.cpl API), and HID output (0x02)
+        let test_report = PadReport {
+            state: Report(0x1000 | 0x0001, 200, 128, 32767, -32768, 0, 0),
+            ds4: Some(Ds4Buttons {
+                left_trigger_pressed: true,
+                right_trigger_pressed: false,
+                touchpad_pressed: true,
+            }),
+        };
+        let mut test_ext = ExtendedPadState::default();
+        test_ext.touches[0] = Some((32768, 32768));
+        test_ext.touches[1] = Some((65535, 0));
+        test_ext.gyro = Some((1000, 1.0, -0.5, 0.25));
+        test_ext.accel = Some((1000, 0.0, 1.0, 0.0));
+        test_ext.battery = Some((BatteryState::Charging, 80));
+        server.update_report(test_report);
+        server.update_extended(&test_ext);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let hid_ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                r#"
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class HidProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOYINFOEX {
+        public uint dwSize;
+        public uint dwFlags;
+        public uint dwXpos;
+        public uint dwYpos;
+        public uint dwZpos;
+        public uint dwRpos;
+        public uint dwUpos;
+        public uint dwVpos;
+        public uint dwButtons;
+        public uint dwButtonNumber;
+        public uint dwPOV;
+        public uint dwReserved1;
+        public uint dwReserved2;
+    }
+
+    [DllImport("winmm.dll")]
+    public static extern uint joyGetPosEx(uint uJoyID, ref JOYINFOEX pji);
+
+    [DllImport("hid.dll")]
+    public static extern void HidD_GetHidGuid(out Guid hidGuid);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SP_DEVICE_INTERFACE_DATA {
+        public uint cbSize;
+        public Guid InterfaceClassGuid;
+        public uint Flags;
+        public IntPtr Reserved;
+    }
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SetupDiGetClassDevs(ref Guid ClassGuid, IntPtr Enumerator, IntPtr hwndParent, uint Flags);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiEnumDeviceInterfaces(IntPtr DeviceInfoSet, IntPtr DeviceInfoData, ref Guid InterfaceClassGuid, uint MemberIndex, ref SP_DEVICE_INTERFACE_DATA DeviceInterfaceData);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr DeviceInfoSet, ref SP_DEVICE_INTERFACE_DATA DeviceInterfaceData, IntPtr DeviceInterfaceDetailData, uint DeviceInterfaceDetailDataSize, out uint RequiredSize, IntPtr DeviceInfoData);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public static void Run() {
+        // 1. Check WinMM joyGetPosEx (joy.cpl API)
+        var joy = new JOYINFOEX();
+        joy.dwSize = (uint)Marshal.SizeOf(typeof(JOYINFOEX));
+        joy.dwFlags = 0xFF; // JOY_RETURNALL
+        uint jr = joyGetPosEx(0, ref joy);
+        Console.WriteLine("JOY: res={0} X={1} Y={2} Buttons=0x{3:X} POV={4}", jr, joy.dwXpos, joy.dwYpos, joy.dwButtons, joy.dwPOV);
+
+        // 2. Find HID\VID_054C&PID_0CE6 device path
+        Guid hidGuid;
+        HidD_GetHidGuid(out hidGuid);
+        IntPtr info = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12); // DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+        string foundPath = null;
+        var iface = new SP_DEVICE_INTERFACE_DATA();
+        iface.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+        for (uint i = 0; SetupDiEnumDeviceInterfaces(info, IntPtr.Zero, ref hidGuid, i, ref iface); i++) {
+            uint reqSize;
+            SetupDiGetDeviceInterfaceDetail(info, ref iface, IntPtr.Zero, 0, out reqSize, IntPtr.Zero);
+            IntPtr buf = Marshal.AllocHGlobal((int)reqSize);
+            try {
+                Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                if (SetupDiGetDeviceInterfaceDetail(info, ref iface, buf, reqSize, out reqSize, IntPtr.Zero)) {
+                    string path = Marshal.PtrToStringUni(IntPtr.Add(buf, 4));
+                    if (path != null && path.ToLowerInvariant().Contains("vid_054c&pid_0ce6")) {
+                        foundPath = path;
+                        break;
+                    }
+                }
+            } finally {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        SetupDiDestroyDeviceInfoList(info);
+        if (foundPath == null) throw new Exception("DualSense HID device path not found");
+        Console.WriteLine("HID_PATH: " + foundPath);
+
+        IntPtr h = CreateFile(foundPath, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+        if (h == new IntPtr(-1)) throw new Exception("CreateFile failed: " + Marshal.GetLastWin32Error());
+        try {
+            byte[] inBuf = new byte[64];
+            uint nRead = 0;
+            if (!ReadFile(h, inBuf, 64, out nRead, IntPtr.Zero)) {
+                throw new Exception("ReadFile failed: " + Marshal.GetLastWin32Error());
+            }
+            Console.WriteLine("HID_IN len={0} hex={1}", nRead, BitConverter.ToString(inBuf, 0, (int)nRead));
+
+            byte[] outBuf = new byte[48];
+            outBuf[0] = 0x02;
+            outBuf[1] = 0x03 | 0x04 | 0x08; // rumble + right/left triggers
+            outBuf[2] = 0x04; // lightbar
+            outBuf[3] = 0x40; // right motor
+            outBuf[4] = 0x80; // left motor
+            outBuf[11] = 0x02; // right trigger weapon
+            outBuf[22] = 0x01; // left trigger feedback
+            outBuf[45] = 0x10;
+            outBuf[46] = 0x20;
+            outBuf[47] = 0x30;
+            uint nWritten = 0;
+            if (!WriteFile(h, outBuf, 48, out nWritten, IntPtr.Zero)) {
+                throw new Exception("WriteFile failed: " + Marshal.GetLastWin32Error());
+            }
+            Console.WriteLine("HID_OUT written={0}", nWritten);
+        } finally {
+            CloseHandle(h);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $code
+[HidProbe]::Run()
+                "#,
+            ])
+            .output()
+            .expect("hid probe");
+        let hid_stdout = String::from_utf8_lossy(&hid_ps.stdout);
+        let hid_stderr = String::from_utf8_lossy(&hid_ps.stderr);
+        println!(
+            "HID PROBE status={}:\n{}\nERR:\n{}",
+            hid_ps.status, hid_stdout, hid_stderr
+        );
+        assert!(hid_ps.status.success(), "HID probe failed: {hid_stderr}");
+        std::thread::sleep(Duration::from_millis(50));
+        let fb = server.poll_feedback();
+        println!("RECEIVED FEEDBACK FROM WINDOWS HID OUT: {fb:?}");
+        assert_eq!(
+            fb.len(),
+            3,
+            "expected Rumble, AdaptiveTriggers, and Led feedback"
+        );
+
+        // 3. Check cpal audio output devices & play 4-ch 48 kHz audio
+        let host = cpal::default_host();
+        let mut found_ds_audio = None;
+        if let Ok(outputs) = host.output_devices() {
+            for dev in outputs {
+                let name = dev
+                    .description()
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_default();
+                println!("AUDIO OUTPUT: {name}");
+                if name.contains("Wireless Controller") {
+                    if let Ok(cfgs) = dev.supported_output_configs() {
+                        for c in cfgs {
+                            println!(
+                                "  cfg: ch={} rate={}..{} fmt={:?}",
+                                c.channels(),
+                                c.min_sample_rate(),
+                                c.max_sample_rate(),
+                                c.sample_format()
+                            );
+                        }
+                    }
+                    found_ds_audio = Some(dev);
+                }
+            }
+        }
+        if let Some(dev) = found_ds_audio {
+            let cfg = cpal::StreamConfig {
+                channels: 4,
+                sample_rate: 48_000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let mut phase = 0u64;
+            let stream = dev
+                .build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], _| {
+                        for frame in data.chunks_exact_mut(4) {
+                            let t = phase as f32 / 48_000.0;
+                            let spk = (2.0 * std::f32::consts::PI * 200.0 * t).sin() * 0.5;
+                            let hap = (2.0 * std::f32::consts::PI * 80.0 * t).sin() * 0.7;
+                            frame[0] = spk;
+                            frame[1] = -spk;
+                            frame[2] = hap;
+                            frame[3] = -hap;
+                            phase = phase.wrapping_add(1);
+                        }
+                    },
+                    |err| eprintln!("audio stream err: {err}"),
+                    None,
+                )
+                .expect("build 4-ch 48kHz output stream");
+            stream.play().expect("play audio");
+            std::thread::sleep(Duration::from_millis(400));
+            drop(stream);
+            let haptics = server.poll_haptics();
+            let hap_count = haptics.iter().filter(|f| f.flags == 0).count();
+            let spk_count = haptics
+                .iter()
+                .filter(|f| f.flags == (HAPTICS_FLAG_PCM16_LE | HAPTICS_FLAG_SPEAKER_AUDIO))
+                .count();
+            println!(
+                "CAPTURED AUDIO FRAMES: total={} hd_haptics={} speaker={}",
+                haptics.len(),
+                hap_count,
+                spk_count
+            );
+            assert!(hap_count > 0, "expected HD haptics frames from ch 3-4");
+            assert!(spk_count > 0, "expected speaker frames from ch 1-2");
+        } else {
+            panic!("Wireless Controller audio output endpoint not found!");
+        }
+
+        // 3. Test Drop detaches cleanly
+        drop(server);
+        std::thread::sleep(Duration::from_secs(2));
+        let port_out = std::process::Command::new(&exe)
+            .args(["port"])
+            .output()
+            .expect("usbip port");
+        let port_str = String::from_utf8_lossy(&port_out.stdout);
+        println!("PORT AFTER DROP:\n{port_str}");
+        assert!(
+            !port_str.contains("054c:0ce6"),
+            "leaked usbip port after drop!"
+        );
     }
 }
