@@ -66,47 +66,90 @@ $archToken = switch ($architecture.ToUpperInvariant()) {
 }
 
 $headers = @{
-  Accept = "application/vnd.github+json"
   "User-Agent" = "nanoctl-dualsense-installer"
 }
-$releaseUri = if ($Version -eq "latest") {
-  "https://api.github.com/repos/vadimgrn/usbip-win2/releases/latest"
-} else {
-  "https://api.github.com/repos/vadimgrn/usbip-win2/releases/tags/$Version"
+
+function Resolve-UsbipReleaseTag {
+  param([string]$RequestedVersion)
+  if ($RequestedVersion -ne "latest") {
+    return $RequestedVersion
+  }
+  # Follow the public GitHub web redirect first so unauthenticated installs do
+  # not fail on api.github.com per-IP rate limits.
+  $request = [System.Net.HttpWebRequest]::Create("https://github.com/vadimgrn/usbip-win2/releases/latest")
+  $request.AllowAutoRedirect = $false
+  $request.UserAgent = "nanoctl-dualsense-installer"
+  try {
+    $response = $request.GetResponse()
+    try {
+      $location = $response.Headers["Location"]
+    } finally {
+      $response.Close()
+    }
+  } catch [System.Net.WebException] {
+    $location = $_.Exception.Response.Headers["Location"]
+  }
+  if ($location -and $location -match "/releases/tag/([^/?#]+)") {
+    return $Matches[1]
+  }
+  $apiHeaders = @{
+    Accept = "application/vnd.github+json"
+    "User-Agent" = "nanoctl-dualsense-installer"
+  }
+  $release = Invoke-RestMethod -UseBasicParsing -Headers $apiHeaders -Uri "https://api.github.com/repos/vadimgrn/usbip-win2/releases/latest"
+  return $release.tag_name
 }
 
-Write-Host "Querying usbip-win2 release metadata ($Version)..."
-$release = Invoke-RestMethod -UseBasicParsing -Headers $headers -Uri $releaseUri
-$msiAsset = $release.assets |
-  Where-Object { $_.name -match "\.msi$" -and $_.name -match $archToken } |
-  Select-Object -First 1
-if (-not $msiAsset) {
-  $msiAsset = $release.assets |
-    Where-Object { $_.name -match "\.msi$" } |
-    Select-Object -First 1
+function Resolve-UsbipInstallerAsset {
+  param(
+    [string]$Tag,
+    [string]$ArchToken
+  )
+  $assetsUrl = "https://github.com/vadimgrn/usbip-win2/releases/expanded_assets/$Tag"
+  $html = (Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $assetsUrl).Content
+  $hrefs = [regex]::Matches($html, 'href="(/vadimgrn/usbip-win2/releases/download/[^"]+\.(?:exe|msi))"') |
+    ForEach-Object { $_.Groups[1].Value } |
+    Select-Object -Unique
+  $match = $hrefs | Where-Object { $_ -match "(?i)$ArchToken.*\.(exe|msi)$" } | Select-Object -First 1
+  if (-not $match) {
+    $match = $hrefs | Where-Object { $_ -match "(?i)\.(exe|msi)$" } | Select-Object -First 1
+  }
+  if (-not $match) {
+    throw "Could not find a signed installer (.exe or .msi) asset in usbip-win2 release '$Tag'."
+  }
+  return @{
+    Name = [IO.Path]::GetFileName($match)
+    Url = "https://github.com$match"
+  }
 }
-if (-not $msiAsset) {
-  throw "Could not find a signed .msi asset in usbip-win2 release '$($release.tag_name)'."
-}
+
+Write-Host "Resolving usbip-win2 release ($Version)..."
+$resolvedTag = Resolve-UsbipReleaseTag -RequestedVersion $Version
+$installerAsset = Resolve-UsbipInstallerAsset -Tag $resolvedTag -ArchToken $archToken
 
 $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("nanoctl-usbip-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 try {
-  $msiPath = Join-Path $tempDir $msiAsset.name
-  Write-Host "Downloading $($msiAsset.name) ($($release.tag_name))..."
-  Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $msiAsset.browser_download_url -OutFile $msiPath
+  $installerPath = Join-Path $tempDir $installerAsset.Name
+  Write-Host "Downloading $($installerAsset.Name) ($resolvedTag)..."
+  Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $installerAsset.Url -OutFile $installerPath
 
   Write-Host "Installing signed usbip-win2 driver (Secure Boot remains enabled)..."
-  $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/qn", "/norestart") -Wait -PassThru
+  if ($installerPath -match "\.msi$") {
+    $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$installerPath`"", "/qn", "/norestart") -Wait -PassThru
+  } else {
+    # usbip-win2 ships a signed Inno Setup installer (USBip-<ver>-<arch>.exe).
+    $proc = Start-Process -FilePath $installerPath -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-") -Wait -PassThru
+  }
   if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
-    throw "msiexec failed with exit code $($proc.ExitCode)."
+    throw "usbip-win2 installer failed with exit code $($proc.ExitCode)."
   }
 
   $installed = Find-UsbipExecutable
   if ($installed) {
     Write-Host "usbip-win2 installed at $installed."
   } else {
-    Write-Warning "usbip-win2 MSI completed, but usbip.exe was not found in the standard install paths yet."
+    Write-Warning "usbip-win2 installer completed, but usbip.exe was not found in the standard install paths yet."
   }
   if ($proc.ExitCode -eq 3010) {
     Write-Warning "Windows requested a restart to finish activating the usbip-win2 driver."

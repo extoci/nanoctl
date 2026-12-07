@@ -380,7 +380,7 @@ fn gamepad_check() -> DoctorCheck {
     #[cfg(all(feature = "media", target_os = "windows"))]
     let detail = {
         let dualsense = crate::usbip_dualsense::find_usbip_exe();
-        let vigem = crate::gamepad::available();
+        let vigem = crate::gamepad::vigem_available();
         match (dualsense, vigem) {
             (Some(path), true) => format!(
                 "native DualSense ready (usbip-win2 at {}); ViGEmBus available for Xbox 360/DS4 fallback",
