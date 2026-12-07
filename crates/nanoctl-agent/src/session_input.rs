@@ -1332,6 +1332,7 @@ mod tests {
             })),
         ));
         let fence = input.lock().unwrap().stateless_input_injection();
+        let fence_owners = Arc::strong_count(&fence);
         let blocked = fence.lock().unwrap();
         let revoked = Arc::new(AtomicBool::new(false));
         let moving = input.clone();
@@ -1349,10 +1350,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
         });
-        // The controller becomes unavailable only once the admitted dispatch
-        // holds it while waiting for the injection fence.
+        // Wait for dispatch to clone the fence while it owns the controller.
+        // Polling the controller itself can force dispatch onto its fallback.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while input.try_lock().is_ok() {
+        while Arc::strong_count(&fence) == fence_owners {
             assert!(
                 Instant::now() < deadline,
                 "motion never reached the injection fence"
