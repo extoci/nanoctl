@@ -60,7 +60,7 @@ struct GamepadStatusRow: View {
             .accessibilityLabel("\(status.recognition), player \(status.slot), maps to \(status.hostDevice), \(status.batteryLabel)")
             Spacer(minLength: 8)
             Menu {
-                ForEach([GamepadEmulation.auto, .dualShock4, .xbox360], id: \.self) { emulation in
+                ForEach([GamepadEmulation.auto, .dualSense, .dualShock4, .xbox360], id: \.self) { emulation in
                     Button(emulationLabel(emulation)) { onEmulation(emulation) }
                 }
             } label: {
@@ -88,6 +88,7 @@ struct GamepadStatusRow: View {
     private func emulationLabel(_ emulation: GamepadEmulation) -> String {
         switch emulation {
         case .auto: return "Auto"
+        case .dualSense: return "DualSense"
         case .dualShock4: return "DualShock 4"
         case .xbox360: return "Xbox 360"
         }

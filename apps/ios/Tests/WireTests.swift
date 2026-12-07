@@ -403,4 +403,46 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(GamepadExtendedWire.decodeFeedback(data("13630102aabb")), unknown)
     }
 
+    func testDualSenseEmulationHapticsAndAdaptiveTriggers() {
+        XCTAssertEqual(GamepadEmulation.dualSense.wireValue, 3)
+        XCTAssertEqual(GamepadEmulation.wire(3), .dualSense)
+
+        var payload = Data([0, 7, 0, 0, 0, 0xb8, 0x0b, 0x00, 64, 0x00, 64, 0x00])
+        let frame = GamepadHapticsFrame.decode(payload)
+        XCTAssertNotNil(frame)
+        XCTAssertEqual(frame?.slot, 0)
+        XCTAssertEqual(frame?.sequence, 7)
+        XCTAssertEqual(frame?.sampleRateHz, 3000)
+        XCTAssertEqual(frame?.isPcm16Le, false)
+        XCTAssertEqual(frame?.isSpeakerAudio, false)
+
+        if let frame, let env = GamepadHapticsStereoEnvelope.analyze(frame) {
+            XCTAssertGreaterThan(env.leftIntensity, 0.4)
+            XCTAssertEqual(env.rightIntensity, 0, accuracy: 0.001)
+        } else {
+            XCTFail("Expected non-nil haptics envelope")
+        }
+
+        // Speaker audio frames are skipped by handle CoreHaptics DSP.
+        payload[7] = GamepadHapticsFrame.flagSpeakerAudio
+        if let speakerFrame = GamepadHapticsFrame.decode(payload) {
+            XCTAssertNil(GamepadHapticsStereoEnvelope.analyze(speakerFrame))
+        } else {
+            XCTFail("Expected valid speaker frame")
+        }
+
+        XCTAssertEqual(
+            DualSenseAdaptiveTriggerCommand.parse(block: [0x01, 0x40, 0x80]),
+            .feedback(startPosition: Float(0x40) / 255, resistiveStrength: Float(0x80) / 255)
+        )
+        XCTAssertEqual(
+            DualSenseAdaptiveTriggerCommand.parse(block: [0x02, 0x20, 0x60, 0xff]),
+            .weapon(startPosition: Float(0x20) / 255, endPosition: Float(0x60) / 255, resistiveStrength: 1.0)
+        )
+        XCTAssertEqual(
+            DualSenseAdaptiveTriggerCommand.parse(block: [0x05]),
+            .off
+        )
+    }
+
 }

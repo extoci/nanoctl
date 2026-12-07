@@ -171,6 +171,7 @@ final class Session {
     var onClipboard: ((String) -> Void)?
     var onWarning: ((String) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
+    var onGamepadHaptics: ((GamepadHapticsFrame) -> Void)?
     var onControlClosed: (() -> Void)?
     var onInputReset: (() -> Void)?
 
@@ -1181,6 +1182,10 @@ final class Session {
         udp.onGamepadFeedback = { [weak self, weak current] feedback in
             guard let self, let current, self.connection === current else { return }
             self.onGamepadFeedback?(feedback)
+        }
+        udp.onGamepadHaptics = { [weak self, weak current] frame in
+            guard let self, let current, self.connection === current else { return }
+            self.onGamepadHaptics?(frame)
         }
         udp.onConnected = { [weak self, weak current] in
             guard let self, let current, self.connection === current else { return }

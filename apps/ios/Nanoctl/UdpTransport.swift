@@ -25,6 +25,7 @@ enum UdpWire {
         case gamepadFeedback = 0x23
         case videoRepair = 0x24
         case rttReport = 0x25
+        case gamepadHaptics = 0x26
     }
 
     struct Header: Equatable {
@@ -315,6 +316,7 @@ final class UdpTransport {
     var onRttUpdate: ((Double) -> Void)?
     var onAudio: ((Data) -> Void)?
     var onGamepadFeedback: ((GamepadFeedbackMessage) -> Void)?
+    var onGamepadHaptics: ((GamepadHapticsFrame) -> Void)?
 
     init?(host: String, port: Int, tokenHex: String) {
         guard (1...65535).contains(port),
@@ -425,6 +427,7 @@ final class UdpTransport {
             self.onRebound = nil
             self.onDisconnected = nil
             self.onGamepadFeedback = nil
+            self.onGamepadHaptics = nil
         }
     }
 
@@ -651,6 +654,11 @@ final class UdpTransport {
                     "reason": "stale_or_invalid",
                     "bytes": payload.count,
                 ])
+            }
+        case .gamepadHaptics:
+            if let frame = GamepadHapticsFrame.decode(payload) {
+                let cb = onGamepadHaptics
+                DispatchQueue.main.async { cb?(frame) }
             }
         default:
             break

@@ -28,10 +28,12 @@ enum GamepadCapabilities {
     static let rgbLed: UInt16 = 0x0020
     static let battery: UInt16 = 0x0040
     static let adaptiveTriggers: UInt16 = 0x0080
+    static let hdHaptics: UInt16 = 0x0100
 
     static func make(rumble: Bool = false, triggerRumble: Bool = false, touchpad: Bool = false,
                      gyro: Bool = false, accel: Bool = false, rgbLed: Bool = false,
-                     battery: Bool = false, adaptiveTriggers: Bool = false) -> UInt16 {
+                     battery: Bool = false, adaptiveTriggers: Bool = false,
+                     hdHaptics: Bool = false) -> UInt16 {
         var bits: UInt16 = 0
         if rumble { bits |= Self.rumble }
         if triggerRumble { bits |= Self.triggerRumble }
@@ -41,6 +43,7 @@ enum GamepadCapabilities {
         if rgbLed { bits |= Self.rgbLed }
         if battery { bits |= Self.battery }
         if adaptiveTriggers { bits |= Self.adaptiveTriggers }
+        if hdHaptics { bits |= Self.hdHaptics }
         return bits
     }
 
@@ -49,7 +52,116 @@ enum GamepadCapabilities {
             (Self.rumble, "Rumble"), (Self.triggerRumble, "Trigger rumble"),
             (Self.touchpad, "Touchpad"), (Self.gyro, "Gyro"), (Self.accel, "Accelerometer"),
             (Self.rgbLed, "LED"), (Self.battery, "Battery"), (Self.adaptiveTriggers, "Adaptive triggers"),
+            (Self.hdHaptics, "HD haptics"),
         ].compactMap { bits & $0.0 != 0 ? $0.1 : nil }
+    }
+}
+
+enum DualSenseAdaptiveTriggerCommand: Equatable {
+    case off
+    case feedback(startPosition: Float, resistiveStrength: Float)
+    case weapon(startPosition: Float, endPosition: Float, resistiveStrength: Float)
+    case vibration(startPosition: Float, amplitude: Float, frequency: Float)
+
+    static func parse(block: [UInt8]) -> DualSenseAdaptiveTriggerCommand {
+        guard !block.isEmpty else { return .off }
+        let mode = block[0]
+        func b(_ index: Int) -> UInt8 { index < block.count ? block[index] : 0 }
+        func pos(_ raw: UInt8) -> Float { min(1, max(0, Float(raw) / 255)) }
+        func strength(_ raw: UInt8) -> Float { min(1, max(0, Float(raw) / 255)) }
+        switch mode {
+        case 0x00, 0x05:
+            return .off
+        case 0x01:
+            return .feedback(startPosition: pos(b(1)), resistiveStrength: strength(b(2)))
+        case 0x02:
+            let start = pos(b(1))
+            let end = max(start, pos(b(2)))
+            return .weapon(startPosition: start, endPosition: end, resistiveStrength: strength(b(3)))
+        case 0x06:
+            let freq = min(1, max(0, Float(b(1)) / 255))
+            return .vibration(startPosition: pos(b(3)), amplitude: strength(b(2)), frequency: freq)
+        case 0x21:
+            // Extended 10-zone feedback: derive start zone + peak strength.
+            let zones = UInt16(b(1)) | (UInt16(b(2)) << 8)
+            var firstZone = 0
+            for z in 0..<10 {
+                if (zones & (1 << z)) != 0 { firstZone = z; break }
+            }
+            let peak = max(b(3), b(4), b(5), b(6))
+            return .feedback(startPosition: Float(firstZone) / 9.0, resistiveStrength: min(1, Float(peak & 0x07) / 7.0))
+        case 0x26:
+            let freq = min(1, max(0, Float(b(9)) / 255))
+            let peak = max(b(3), b(4), b(5), b(6))
+            return .vibration(startPosition: 0.0, amplitude: min(1, Float(peak & 0x07) / 7.0), frequency: freq)
+        default:
+            return .off
+        }
+    }
+}
+
+struct GamepadHapticsStereoEnvelope: Equatable {
+    let leftIntensity: Float
+    let rightIntensity: Float
+    let leftSharpness: Float
+    let rightSharpness: Float
+
+    /// Synthesizes per-handle CoreHaptics intensity (RMS) and sharpness
+    /// (normalized first-difference energy) from a `GamepadHapticsFrame`.
+    static func analyze(_ frame: GamepadHapticsFrame) -> GamepadHapticsStereoEnvelope? {
+        guard !frame.isSpeakerAudio else { return nil }
+        let bytes = [UInt8](frame.samples)
+        var leftSq: Float = 0
+        var rightSq: Float = 0
+        var leftDiff: Float = 0
+        var rightDiff: Float = 0
+        var prevL: Float = 0
+        var prevR: Float = 0
+        var count = 0
+
+        if frame.isPcm16Le {
+            var i = 0
+            while i + 3 < bytes.count {
+                let lRaw = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8))
+                let rRaw = Int16(bitPattern: UInt16(bytes[i + 2]) | (UInt16(bytes[i + 3]) << 8))
+                let l = Float(lRaw) / 32768.0
+                let r = Float(rRaw) / 32768.0
+                leftSq += l * l
+                rightSq += r * r
+                if count > 0 {
+                    leftDiff += abs(l - prevL)
+                    rightDiff += abs(r - prevR)
+                }
+                prevL = l; prevR = r; count += 1; i += 4
+            }
+        } else {
+            var i = 0
+            while i + 1 < bytes.count {
+                let l = Float(Int8(bitPattern: bytes[i])) / 128.0
+                let r = Float(Int8(bitPattern: bytes[i + 1])) / 128.0
+                leftSq += l * l
+                rightSq += r * r
+                if count > 0 {
+                    leftDiff += abs(l - prevL)
+                    rightDiff += abs(r - prevR)
+                }
+                prevL = l; prevR = r; count += 1; i += 2
+            }
+        }
+        guard count > 0 else { return nil }
+        let n = Float(count)
+        let leftRms = sqrt(leftSq / n)
+        let rightRms = sqrt(rightSq / n)
+        let leftInt = min(1, leftRms * 1.414)
+        let rightInt = min(1, rightRms * 1.414)
+        let leftSharp = leftRms > 0.01 ? min(1, (leftDiff / n) / (leftRms * 2.0)) : 0
+        let rightSharp = rightRms > 0.01 ? min(1, (rightDiff / n) / (rightRms * 2.0)) : 0
+        return GamepadHapticsStereoEnvelope(
+            leftIntensity: leftInt,
+            rightIntensity: rightInt,
+            leftSharpness: leftSharp,
+            rightSharpness: rightSharp
+        )
     }
 }
 
@@ -329,6 +441,9 @@ final class Gamepad {
         session.onGamepadFeedback = { [weak self] feedback in
             MainActor.assumeIsolated { self?.handleFeedback(feedback) }
         }
+        session.onGamepadHaptics = { [weak self] frame in
+            MainActor.assumeIsolated { self?.handleHaptics(frame) }
+        }
         session.onControlClosed = { [weak self] in
             MainActor.assumeIsolated { self?.controlTransportClosed() }
         }
@@ -452,6 +567,7 @@ final class Gamepad {
         let handleRumble = !localities.isDisjoint(with: [.handles, .leftHandle, .rightHandle, .default])
         let triggerRumble = !localities.isDisjoint(with: [.triggers, .leftTrigger, .rightTrigger])
         let sony = pad is GCDualSenseGamepad || pad is GCDualShockGamepad
+        let isDualSense = pad is GCDualSenseGamepad
         return GamepadCapabilities.make(
             rumble: handleRumble,
             triggerRumble: triggerRumble,
@@ -459,18 +575,28 @@ final class Gamepad {
             gyro: controller.motion?.hasRotationRate == true,
             accel: controller.motion?.hasGravityAndUserAcceleration == true,
             rgbLed: controller.light != nil,
-            battery: controller.battery != nil
+            battery: controller.battery != nil,
+            adaptiveTriggers: isDualSense,
+            hdHaptics: handleRumble && isDualSense
         )
     }
 
     private func effectiveEmulation(kind: GamepadControllerKind, slot: Int) -> GamepadEmulation {
         let selected = emulationOverrides[slot]
         if selected != .auto { return selected }
-        return kind == .dualSense || kind == .dualShock4 ? .dualShock4 : .xbox360
+        switch kind {
+        case .dualSense: return .dualSense
+        case .dualShock4: return .dualShock4
+        default: return .xbox360
+        }
     }
 
     private func hostDevice(emulation: GamepadEmulation) -> String {
-        emulation == .dualShock4 ? "DualShock 4" : "Xbox 360"
+        switch emulation {
+        case .dualSense: return "DualSense"
+        case .dualShock4: return "DualShock 4"
+        default: return "Xbox 360"
+        }
     }
 
     private func publishStatuses() {
@@ -818,9 +944,65 @@ final class Gamepad {
             if let motion = controllers[slot]?.motion, motion.sensorsRequireManualActivation {
                 motion.sensorsActive = runtime.gyroRate > 0 || runtime.accelRate > 0
             }
-        case .adaptiveTriggers, .unknown:
+        case let .adaptiveTriggers(_, payload):
+            applyAdaptiveTriggers(slot: slot, payload: payload)
+        case .unknown:
             break
         }
+    }
+
+    private func applyAdaptiveTriggers(slot: Int, payload: Data) {
+        guard let dualSense = controllers[slot]?.extendedGamepad as? GCDualSenseGamepad,
+              !payload.isEmpty else { return }
+        let bytes = [UInt8](payload)
+        let rightBlock = Array(bytes.prefix(11))
+        applyTriggerCommand(DualSenseAdaptiveTriggerCommand.parse(block: rightBlock), to: dualSense.rightTrigger)
+        if bytes.count > 11 {
+            let leftBlock = Array(bytes.dropFirst(11).prefix(11))
+            applyTriggerCommand(DualSenseAdaptiveTriggerCommand.parse(block: leftBlock), to: dualSense.leftTrigger)
+        }
+    }
+
+    private func applyTriggerCommand(_ command: DualSenseAdaptiveTriggerCommand, to trigger: GCDualSenseAdaptiveTrigger) {
+        switch command {
+        case .off:
+            trigger.setModeOff()
+        case let .feedback(startPosition, resistiveStrength):
+            trigger.setModeFeedbackWithStartPosition(startPosition, resistiveStrength: resistiveStrength)
+        case let .weapon(startPosition, endPosition, resistiveStrength):
+            trigger.setModeWeaponWithStartPosition(startPosition, endPosition: endPosition, resistiveStrength: resistiveStrength)
+        case let .vibration(startPosition, amplitude, frequency):
+            trigger.setModeVibrationWithStartPosition(startPosition, amplitude: amplitude, frequency: frequency)
+        }
+    }
+
+    private func handleHaptics(_ frame: GamepadHapticsFrame) {
+        guard active else { return }
+        let slot = Int(frame.slot)
+        guard (0..<4).contains(slot), let controller = controllers[slot],
+              let envelope = GamepadHapticsStereoEnvelope.analyze(frame) else { return }
+        for locality in handleLocalities(controller) {
+            let intensity: Float
+            let sharpness: Float
+            switch locality {
+            case .leftHandle:
+                intensity = envelope.leftIntensity
+                sharpness = envelope.leftSharpness
+            case .rightHandle:
+                intensity = envelope.rightIntensity
+                sharpness = envelope.rightSharpness
+            default:
+                intensity = max(envelope.leftIntensity, envelope.rightIntensity)
+                sharpness = max(envelope.leftSharpness, envelope.rightSharpness)
+            }
+            hapticLane(slot: slot, controller: controller, locality: locality)?
+                .update(intensity: intensity, sharpness: sharpness)
+        }
+        var runtime = runtimes[slot] ?? SlotRuntime()
+        runtime.rumbleDeadline = (envelope.leftIntensity > 0.01 || envelope.rightIntensity > 0.01)
+            ? Date.timeIntervalSinceReferenceDate + 0.15
+            : nil
+        runtimes[slot] = runtime
     }
 
     private func feedbackSlot(_ feedback: GamepadFeedbackMessage) -> UInt8 {

@@ -264,13 +264,14 @@ enum GamepadControllerKind: String, Equatable {
 }
 
 enum GamepadEmulation: String, Hashable {
-    case auto, xbox360, dualShock4
+    case auto, xbox360, dualShock4, dualSense
 
     var wireValue: UInt8 {
         switch self {
         case .auto: return 0
         case .xbox360: return 1
         case .dualShock4: return 2
+        case .dualSense: return 3
         }
     }
 
@@ -279,6 +280,7 @@ enum GamepadEmulation: String, Hashable {
         case 0: return .auto
         case 1: return .xbox360
         case 2: return .dualShock4
+        case 3: return .dualSense
         default: return nil
         }
     }
@@ -353,6 +355,47 @@ enum GamepadFeedbackMessage: Equatable {
     case sensorRate(slot: UInt8, sensor: GamepadSensor, rateHz: UInt16)
     case adaptiveTriggers(slot: UInt8, payload: Data)
     case unknown(tag: UInt8, slot: UInt8, payload: Data)
+}
+
+struct GamepadHapticsFrame: Equatable {
+    static let headerLength = 8
+    static let maxSamplesBytes = 1024
+    static let flagPcm16Le: UInt8 = 0x01
+    static let flagSpeakerAudio: UInt8 = 0x02
+    static let flagsMask: UInt8 = flagPcm16Le | flagSpeakerAudio
+
+    let slot: UInt8
+    let sequence: UInt32
+    let sampleRateHz: UInt16
+    let flags: UInt8
+    let samples: Data
+
+    var isPcm16Le: Bool { (flags & Self.flagPcm16Le) != 0 }
+    var isSpeakerAudio: Bool { (flags & Self.flagSpeakerAudio) != 0 }
+
+    static func decode(_ data: Data) -> GamepadHapticsFrame? {
+        guard data.count >= headerLength else { return nil }
+        let bytes = [UInt8](data)
+        let slot = bytes[0]
+        guard slot <= 3 else { return nil }
+        let sequence = UInt32(bytes[1]) | (UInt32(bytes[2]) << 8)
+            | (UInt32(bytes[3]) << 16) | (UInt32(bytes[4]) << 24)
+        let sampleRateHz = UInt16(bytes[5]) | (UInt16(bytes[6]) << 8)
+        let flags = bytes[7]
+        guard sampleRateHz > 0, (flags & ~flagsMask) == 0 else { return nil }
+        let samples = Data(bytes[headerLength...])
+        let frameAlign = (flags & flagPcm16Le) != 0 ? 4 : 2
+        guard !samples.isEmpty, samples.count <= maxSamplesBytes, samples.count % frameAlign == 0 else {
+            return nil
+        }
+        return GamepadHapticsFrame(
+            slot: slot,
+            sequence: sequence,
+            sampleRateHz: sampleRateHz,
+            flags: flags,
+            samples: samples
+        )
+    }
 }
 
 enum GamepadExtendedWire {
