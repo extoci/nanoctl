@@ -14,6 +14,7 @@ use fast_image_resize::{
 #[derive(Default)]
 pub(super) struct RgbaResizer {
     resizer: Resizer,
+    half_scratch: Vec<u8>,
     workers: Vec<ResizeWorker>,
     thread_limit: Option<usize>,
     output: Vec<u8>,
@@ -29,6 +30,8 @@ struct BandJob<'a> {
     width: u32,
     height: u32,
     target_width: u32,
+    target_height: u32,
+    band_y0: u32,
     band_height: u32,
     crop_top: f64,
     crop_height: f64,
@@ -36,10 +39,302 @@ struct BandJob<'a> {
     panic: bool,
 }
 
+#[inline]
+fn is_exact_half_downscale(width: u32, height: u32, target_width: u32, target_height: u32) -> bool {
+    target_width >= 4
+        && target_height >= 4
+        && width == target_width.saturating_mul(2)
+        && height == target_height.saturating_mul(2)
+}
+
+#[inline]
+fn downscale_2x_vertical_row_scalar(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    out: &mut [u8],
+) {
+    for i in 0..out.len() {
+        let sum = u16::from(r0[i])
+            + 3 * (u16::from(r1[i]) + u16::from(r2[i]))
+            + u16::from(r3[i])
+            + 4;
+        out[i] = (sum >> 3) as u8;
+    }
+}
+
+#[inline]
+fn downscale_2x_vertical_edge_row(r0: &[u8], r1: &[u8], r2: &[u8], first_heavy: bool, out: &mut [u8]) {
+    if first_heavy {
+        for i in 0..out.len() {
+            let sum = 3 * (u16::from(r0[i]) + u16::from(r1[i])) + u16::from(r2[i]) + 3;
+            out[i] = (sum / 7) as u8;
+        }
+    } else {
+        for i in 0..out.len() {
+            let sum = u16::from(r0[i]) + 3 * (u16::from(r1[i]) + u16::from(r2[i])) + 3;
+            out[i] = (sum / 7) as u8;
+        }
+    }
+}
+
+#[inline]
+fn downscale_2x_horizontal_row_scalar(vrow: &[u8], dst: &mut [u8], target_width: usize) {
+    // Left edge (x = 0): weights [3, 3, 1] / 7.
+    for c in 0..4 {
+        let sum = 3 * (u16::from(vrow[c]) + u16::from(vrow[4 + c])) + u16::from(vrow[8 + c]) + 3;
+        dst[c] = (sum / 7) as u8;
+    }
+    // Interior (1..target_width - 1): weights [1, 3, 3, 1] / 8.
+    for x in 1..target_width - 1 {
+        let s = (2 * x - 1) * 4;
+        let d = x * 4;
+        for c in 0..4 {
+            let sum = u16::from(vrow[s + c])
+                + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+                + u16::from(vrow[s + 12 + c])
+                + 4;
+            dst[d + c] = (sum >> 3) as u8;
+        }
+    }
+    // Right edge (x = target_width - 1): weights [1, 3, 3] / 7.
+    let s = (2 * target_width - 3) * 4;
+    let d = (target_width - 1) * 4;
+    for c in 0..4 {
+        let sum =
+            u16::from(vrow[s + c]) + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c])) + 3;
+        dst[d + c] = (sum / 7) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downscale_2x_vertical_row_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    out: &mut [u8],
+) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_packus_epi16, _mm_storeu_si128, _mm256_add_epi16,
+        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16,
+        _mm256_slli_epi16, _mm256_srli_epi16,
+    };
+
+    let len = out.len();
+    let mut offset = 0usize;
+    let four = _mm256_set1_epi16(4);
+
+    while offset + 16 <= len {
+        unsafe {
+            let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(offset).cast()));
+            let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1.as_ptr().add(offset).cast()));
+            let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(offset).cast()));
+            let d = _mm256_cvtepu8_epi16(_mm_loadu_si128(r3.as_ptr().add(offset).cast()));
+            let bc = _mm256_add_epi16(b, c);
+            let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
+            let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
+            let res = _mm256_srli_epi16(sum, 3);
+            let packed =
+                _mm_packus_epi16(_mm256_castsi256_si128(res), _mm256_extracti128_si256(res, 1));
+            _mm_storeu_si128(out.as_mut_ptr().add(offset).cast(), packed);
+        }
+        offset += 16;
+    }
+
+    if offset < len {
+        downscale_2x_vertical_row_scalar(
+            &r0[offset..len],
+            &r1[offset..len],
+            &r2[offset..len],
+            &r3[offset..len],
+            &mut out[offset..len],
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_width: usize) {
+    use std::arch::x86_64::{
+        _mm_alignr_epi8, _mm_castps_si128, _mm_castsi128_ps, _mm_loadu_si128, _mm_packus_epi16,
+        _mm_shuffle_ps, _mm_srli_si128, _mm_storeu_si128, _mm256_add_epi16,
+        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16,
+        _mm256_slli_epi16, _mm256_srli_epi16,
+    };
+
+    // Left edge (x = 0): weights [3, 3, 1] / 7.
+    for c in 0..4 {
+        let sum = 3 * (u16::from(vrow[c]) + u16::from(vrow[4 + c])) + u16::from(vrow[8 + c]) + 3;
+        dst[c] = (sum / 7) as u8;
+    }
+
+    let four = _mm256_set1_epi16(4);
+    let mut x = 1usize;
+    // Each SIMD step outputs 4 pixels [x..x+4) and reads up to source pixel 2x + 10.
+    while x + 5 < target_width {
+        unsafe {
+            let base = (2 * x - 1) * 4;
+            let v0 = _mm_loadu_si128(vrow.as_ptr().add(base).cast());
+            let v1 = _mm_loadu_si128(vrow.as_ptr().add(base + 16).cast());
+            let v2 = _mm_loadu_si128(vrow.as_ptr().add(base + 32).cast());
+
+            let a8 = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(v0),
+                _mm_castsi128_ps(v1),
+                0x88,
+            ));
+            let b8 = _mm_castps_si128(_mm_shuffle_ps(
+                _mm_castsi128_ps(v0),
+                _mm_castsi128_ps(v1),
+                0xDD,
+            ));
+            let c8 = _mm_alignr_epi8::<4>(v2, a8);
+            let d8 = _mm_alignr_epi8::<4>(_mm_srli_si128::<4>(v2), b8);
+
+            let a = _mm256_cvtepu8_epi16(a8);
+            let b = _mm256_cvtepu8_epi16(b8);
+            let c = _mm256_cvtepu8_epi16(c8);
+            let d = _mm256_cvtepu8_epi16(d8);
+
+            let bc = _mm256_add_epi16(b, c);
+            let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
+            let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
+            let res = _mm256_srli_epi16(sum, 3);
+            let packed =
+                _mm_packus_epi16(_mm256_castsi256_si128(res), _mm256_extracti128_si256(res, 1));
+            _mm_storeu_si128(dst.as_mut_ptr().add(x * 4).cast(), packed);
+        }
+        x += 4;
+    }
+
+    while x + 1 < target_width {
+        let s = (2 * x - 1) * 4;
+        let d = x * 4;
+        for c in 0..4 {
+            let sum = u16::from(vrow[s + c])
+                + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+                + u16::from(vrow[s + 12 + c])
+                + 4;
+            dst[d + c] = (sum >> 3) as u8;
+        }
+        x += 1;
+    }
+
+    // Right edge (x = target_width - 1): weights [1, 3, 3] / 7.
+    let s = (2 * target_width - 3) * 4;
+    let d = (target_width - 1) * 4;
+    for c in 0..4 {
+        let sum =
+            u16::from(vrow[s + c]) + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c])) + 3;
+        dst[d + c] = (sum / 7) as u8;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HalfBandGeometry {
+    src_width: usize,
+    src_height: usize,
+    target_width: usize,
+    target_height: usize,
+    band_y0: usize,
+    band_height: usize,
+}
+
+fn downscale_2x_band(
+    source: &[u8],
+    output: &mut [u8],
+    geom: HalfBandGeometry,
+    scratch: &mut Vec<u8>,
+) {
+    let HalfBandGeometry {
+        src_width,
+        src_height,
+        target_width,
+        target_height,
+        band_y0,
+        band_height,
+    } = geom;
+    let src_stride = src_width * 4;
+    let dst_stride = target_width * 4;
+    if scratch.len() != src_stride {
+        scratch.resize(src_stride, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    for dy in 0..band_height {
+        let y = band_y0 + dy;
+        if y == 0 {
+            downscale_2x_vertical_edge_row(
+                &source[0..src_stride],
+                &source[src_stride..2 * src_stride],
+                &source[2 * src_stride..3 * src_stride],
+                true,
+                scratch,
+            );
+        } else if y + 1 == target_height {
+            let base = (src_height - 3) * src_stride;
+            downscale_2x_vertical_edge_row(
+                &source[base..base + src_stride],
+                &source[base + src_stride..base + 2 * src_stride],
+                &source[base + 2 * src_stride..base + 3 * src_stride],
+                false,
+                scratch,
+            );
+        } else {
+            let base = (2 * y - 1) * src_stride;
+            let r0 = &source[base..base + src_stride];
+            let r1 = &source[base + src_stride..base + 2 * src_stride];
+            let r2 = &source[base + 2 * src_stride..base + 3 * src_stride];
+            let r3 = &source[base + 3 * src_stride..base + 4 * src_stride];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe { downscale_2x_vertical_row_avx2(r0, r1, r2, r3, scratch) };
+            } else {
+                downscale_2x_vertical_row_scalar(r0, r1, r2, r3, scratch);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            downscale_2x_vertical_row_scalar(r0, r1, r2, r3, scratch);
+        }
+
+        let dst_row = &mut output[dy * dst_stride..(dy + 1) * dst_stride];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe { downscale_2x_horizontal_row_avx2(scratch, dst_row, target_width) };
+        } else {
+            downscale_2x_horizontal_row_scalar(scratch, dst_row, target_width);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        downscale_2x_horizontal_row_scalar(scratch, dst_row, target_width);
+    }
+}
+
 impl BandJob<'_> {
-    fn resize(self, resizer: &mut Resizer) -> Result<()> {
+    fn resize(self, resizer: &mut Resizer, half_scratch: &mut Vec<u8>) -> Result<()> {
         #[cfg(test)]
         assert!(!self.panic, "injected resize worker panic");
+        if is_exact_half_downscale(self.width, self.height, self.target_width, self.target_height) {
+            downscale_2x_band(
+                self.source,
+                self.output,
+                HalfBandGeometry {
+                    src_width: self.width as usize,
+                    src_height: self.height as usize,
+                    target_width: self.target_width as usize,
+                    target_height: self.target_height as usize,
+                    band_y0: self.band_y0 as usize,
+                    band_height: self.band_height as usize,
+                },
+                half_scratch,
+            );
+            return Ok(());
+        }
         let source = ImageRef::new(self.width, self.height, self.source, PixelType::U8x4)?;
         let mut output = Image::from_slice_u8(
             self.target_width,
@@ -69,6 +364,8 @@ struct RawBandJob {
     width: u32,
     height: u32,
     target_width: u32,
+    target_height: u32,
+    band_y0: u32,
     band_height: u32,
     crop_top: f64,
     crop_height: f64,
@@ -81,7 +378,7 @@ struct RawBandJob {
 unsafe impl Send for RawBandJob {}
 
 impl RawBandJob {
-    unsafe fn resize(self, resizer: &mut Resizer) -> Result<()> {
+    unsafe fn resize(self, resizer: &mut Resizer, half_scratch: &mut Vec<u8>) -> Result<()> {
         // SAFETY: submit's caller keeps these slices alive and prevents other
         // access to this output band until the completion message is received.
         let source = unsafe { std::slice::from_raw_parts(self.source, self.source_len) };
@@ -92,13 +389,15 @@ impl RawBandJob {
             width: self.width,
             height: self.height,
             target_width: self.target_width,
+            target_height: self.target_height,
+            band_y0: self.band_y0,
             band_height: self.band_height,
             crop_top: self.crop_top,
             crop_height: self.crop_height,
             #[cfg(test)]
             panic: self.panic,
         }
-        .resize(resizer)
+        .resize(resizer, half_scratch)
     }
 }
 
@@ -116,11 +415,12 @@ impl ResizeWorker {
             .name("resize-band".into())
             .spawn(move || {
                 let mut resizer = Resizer::new();
+                let mut half_scratch = Vec::new();
                 while let Ok(Some(job)) = incoming.recv() {
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         // SAFETY: PendingBand waits before the buffers can be
                         // released. The worker completes all access before send.
-                        unsafe { job.resize(&mut resizer) }
+                        unsafe { job.resize(&mut resizer, &mut half_scratch) }
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("resize worker panicked")));
                     if finished.send(result).is_err() {
@@ -148,6 +448,8 @@ impl ResizeWorker {
                 width: job.width,
                 height: job.height,
                 target_width: job.target_width,
+                target_height: job.target_height,
+                band_y0: job.band_y0,
                 band_height: job.band_height,
                 crop_top: job.crop_top,
                 crop_height: job.crop_height,
@@ -255,6 +557,22 @@ impl RgbaResizer {
             1
         };
         if threads <= 1 {
+            if is_exact_half_downscale(width, height, target_width, target_height) {
+                downscale_2x_band(
+                    pixels,
+                    &mut self.output,
+                    HalfBandGeometry {
+                        src_width: width as usize,
+                        src_height: height as usize,
+                        target_width: target_width as usize,
+                        target_height: target_height as usize,
+                        band_y0: 0,
+                        band_height: target_height as usize,
+                    },
+                    &mut self.half_scratch,
+                );
+                return Ok(&self.output);
+            }
             let mut output = Image::from_slice_u8(
                 target_width,
                 target_height,
@@ -305,6 +623,8 @@ impl RgbaResizer {
                 width,
                 height,
                 target_width,
+                target_height,
+                band_y0: y0 as u32,
                 band_height: (y1 - y0) as u32,
                 crop_top,
                 crop_height,
@@ -322,7 +642,9 @@ impl RgbaResizer {
         }
         // Do not return an error until every worker has finished. The guards
         // also wait if band zero panics or a later submission fails.
-        let result = first.unwrap().resize(&mut self.resizer);
+        let result = first
+            .unwrap()
+            .resize(&mut self.resizer, &mut self.half_scratch);
         for band in pending.into_iter().flatten() {
             band.join()?;
         }
@@ -585,6 +907,8 @@ mod tests {
                     width: 127,
                     height: 97,
                     target_width: 83,
+                    target_height: 67,
+                    band_y0: 0,
                     band_height: 67,
                     crop_top: 0.0,
                     crop_height,
@@ -603,6 +927,8 @@ mod tests {
                     width: 127,
                     height: 97,
                     target_width: 83,
+                    target_height: 67,
+                    band_y0: 0,
                     band_height: 67,
                     crop_top: 0.0,
                     crop_height: 97.0,
@@ -791,6 +1117,166 @@ mod tests {
                 simd_reuse.1,
                 scalar.0 / simd_reuse.0,
                 simd_alloc.0 / simd_reuse.0,
+            );
+        }
+    }
+
+    #[test]
+    fn exact_half_downscale_matches_fast_image_resize_and_reference() {
+        for (sw, sh) in [
+            (16u32, 16u32),
+            (22, 18),
+            (80, 60),
+            (1280, 720),
+            (1920, 1080),
+        ] {
+            let tw = sw / 2;
+            let th = sh / 2;
+            let mut src = vec![0u8; sw as usize * sh as usize * 4];
+            let mut state = 0x51a7_9e31_u32;
+            for b in &mut src {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *b = state as u8;
+            }
+            let mut single = Resizer::new();
+            let s = ImageRef::new(sw, sh, &src, PixelType::U8x4).unwrap();
+            let mut fir_out = Image::new(tw, th, PixelType::U8x4);
+            single
+                .resize(
+                    &s,
+                    &mut fir_out,
+                    &ResizeOptions::new()
+                        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                        .use_alpha(false),
+                )
+                .unwrap();
+
+            for threads in [1usize, 4] {
+                let mut resizer = RgbaResizer {
+                    thread_limit: Some(threads),
+                    ..RgbaResizer::default()
+                };
+                let actual = resizer
+                    .resize_into_with_threshold(&src, sw, sh, tw, th, 0)
+                    .unwrap();
+                let max_diff_fir = actual
+                    .iter()
+                    .zip(fir_out.buffer())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    max_diff_fir <= 1,
+                    "{sw}x{sh}->{tw}x{th} ({threads}t): drifted by {max_diff_fir} vs fast_image_resize"
+                );
+                if sw <= 80 {
+                    let img = RgbaImage::from_raw(sw, sh, src.clone()).unwrap();
+                    let expected = reference_triangle_resize(&img, tw, th);
+                    let max_diff_ref = actual
+                        .iter()
+                        .zip(expected.as_raw())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap();
+                    assert!(
+                        max_diff_ref <= 1,
+                        "{sw}x{sh}->{tw}x{th} ({threads}t): drifted by {max_diff_ref} vs reference"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::resize::tests::benchmark_half_downscale_realistic -- --ignored --nocapture"]
+    fn benchmark_half_downscale_realistic() {
+        fn gaming_frame(width: usize, height: usize, frame: usize) -> Vec<u8> {
+            let mut pixels = vec![0u8; width * height * 4];
+            let shift = (frame * 11) % width;
+            for y in 0..height {
+                let row = y * width * 4;
+                for x in 0..width {
+                    let off = row + x * 4;
+                    let sx = (x + shift) % width;
+                    pixels[off] = ((sx * 255) / width) as u8;
+                    pixels[off + 1] = ((y * 255) / height) as u8;
+                    pixels[off + 2] = ((sx ^ y).wrapping_add(frame * 17)) as u8;
+                    pixels[off + 3] = 255;
+                }
+            }
+            pixels
+        }
+
+        for (label, sw, sh, tw, th) in [
+            ("4K->1080p", 3840u32, 2160u32, 1920u32, 1080u32),
+            ("1440p->720p", 2560, 1440, 1280, 720),
+            ("1080p->540p", 1920, 1080, 960, 540),
+        ] {
+            let frames: Vec<_> = (0..8)
+                .map(|i| gaming_frame(sw as usize, sh as usize, i))
+                .collect();
+
+            // Baseline: fast_image_resize with 4-thread parallel bands (prior path).
+            let mut fir = Resizer::new();
+            let mut fir_out = Image::new(tw, th, PixelType::U8x4);
+            for i in 0..3 {
+                let s = ImageRef::new(sw, sh, &frames[i % frames.len()], PixelType::U8x4).unwrap();
+                fir.resize(
+                    &s,
+                    &mut fir_out,
+                    &ResizeOptions::new()
+                        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                        .use_alpha(false),
+                )
+                .unwrap();
+            }
+            let iters = 60usize;
+            let mut fir_1t = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let t0 = std::time::Instant::now();
+                let s = ImageRef::new(sw, sh, &frames[i % frames.len()], PixelType::U8x4).unwrap();
+                fir.resize(
+                    &s,
+                    &mut fir_out,
+                    &ResizeOptions::new()
+                        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                        .use_alpha(false),
+                )
+                .unwrap();
+                std::hint::black_box(fir_out.buffer());
+                fir_1t.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            fir_1t.sort_by(|a, b| a.total_cmp(b));
+
+            // New: RgbaResizer with exact 2:1 AVX2 fast path (same thread pool).
+            let mut resizer = RgbaResizer::default();
+            for i in 0..3 {
+                std::hint::black_box(
+                    resizer
+                        .resize_into(&frames[i % frames.len()], sw, sh, tw, th)
+                        .unwrap(),
+                );
+            }
+            let mut new_ms = Vec::with_capacity(iters);
+            for i in 0..iters {
+                let t0 = std::time::Instant::now();
+                let out = resizer
+                    .resize_into(&frames[i % frames.len()], sw, sh, tw, th)
+                    .unwrap();
+                std::hint::black_box(out);
+                new_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            new_ms.sort_by(|a, b| a.total_cmp(b));
+
+            println!(
+                "HALF_RESIZE {label:<12} | fir-1t P50={:.3}ms P95={:.3}ms | avx2-2x P50={:.3}ms P95={:.3}ms | speedup={:.2}x",
+                fir_1t[iters / 2],
+                fir_1t[iters * 95 / 100],
+                new_ms[iters / 2],
+                new_ms[iters * 95 / 100],
+                fir_1t[iters / 2] / new_ms[iters / 2],
             );
         }
     }
