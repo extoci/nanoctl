@@ -622,6 +622,21 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
     if matches!(critical.first().copied(), Some(5 | 13)) {
         return true;
     }
+    // Pointer-lock game wheel input also scrolls at the current cursor position.
+    // Its compact delta lengths must mirror parse_binary_control exactly; legacy
+    // absolute-position wheel input is not self-contained and stays queued.
+    if critical.first().copied() == Some(4) {
+        if critical.len() < 7 {
+            return false;
+        }
+        let x_len = usize::from(critical[5] & 0x0f);
+        let y_len = usize::from(critical[5] >> 4);
+        if x_len > 8 || y_len > 8 {
+            return false;
+        }
+        let payload_len = 6 + x_len + y_len;
+        return critical.len() == payload_len + 1 && critical[payload_len] == 0x40;
+    }
     // Pointer-lock game clicks carry no coordinates and only mutate button
     // state, so they can use the same ordered fast path as keys. These flag
     // checks mirror parse_binary_control's validation for input wire kind 3.
@@ -805,7 +820,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fast_reliable_input_includes_only_self_contained_pointer_lock_clicks() {
+    fn fast_reliable_input_includes_only_self_contained_game_input() {
         for packet in [
             &[5, 0][..],
             &[13, 1][..],
@@ -813,6 +828,10 @@ mod tests {
             &[3, 0x40, 0, 0, 0, 0][..],
             &[3, 0xc1, 0, 0, 0, 0][..],
             &[3, 0x42, 0, 0, 0, 0][..],
+            // Pointer-lock wheel input carries only deltas and scrolls at the
+            // current cursor position.
+            &[4, 0, 0, 0, 0, 0, 0x40][..],
+            &[20, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0x40][..],
         ] {
             assert!(is_fast_reliable_input(packet), "packet {packet:x?}");
         }
@@ -826,6 +845,12 @@ mod tests {
             &[3, 0x40, 0, 0, 0][..],
             &[1, 0, 0, 0, 0][..],
             &[14, 1, 0, 0, 0][..],
+            // Legacy positioned wheel input, missing/extra wheel bytes, and
+            // malformed compact delta lengths are not self-contained.
+            &[4, 0, 0, 0, 0, 0][..],
+            &[4, 0, 0, 0, 0, 0, 0][..],
+            &[4, 0, 0, 0, 0, 1, 0x40][..],
+            &[4, 0, 0, 0, 0, 0x90, 0, 0x40][..],
         ] {
             assert!(!is_fast_reliable_input(packet), "packet {packet:x?}");
         }

@@ -389,6 +389,21 @@ fn is_udp_input_kind(kind: u8) -> bool {
     matches!(kind, 1 | 4 | 11 | 12 | 14 | 17)
 }
 
+fn uses_direct_udp_input(bytes: &[u8], sequenced_wheel_input: bool) -> bool {
+    bytes.first().is_some_and(|&kind| is_udp_input_kind(kind))
+        && !(sequenced_wheel_input && is_at_current_wheel(bytes))
+}
+
+fn is_at_current_wheel(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 || bytes[0] != 4 {
+        return false;
+    }
+    let x_len = usize::from(bytes[5] & 0x0f);
+    let y_len = usize::from(bytes[5] >> 4);
+    let payload_len = 6 + x_len + y_len;
+    bytes.len() == payload_len + 1 && bytes[payload_len] == 0x40
+}
+
 // Decoder submission can succeed without producing a frame. Only output callbacks
 // advance this clock. Packet activity, including Pong, cannot extend the deadline.
 #[derive(Default)]
@@ -851,6 +866,8 @@ async fn connect_once(
     }
     let binary_ws_input = host.capabilities.binaryWebSocketInput;
     let sequenced_input = host.capabilities.sequencedInput.unwrap_or(false);
+    let sequenced_wheel_input =
+        sequenced_input && host.capabilities.sequencedWheelInput.unwrap_or(false);
 
     // Retain the host intersection as a validation gate. The already-pipelined
     // offer is intentionally broader: the host is the authority on its encode
@@ -1295,11 +1312,13 @@ async fn connect_once(
                                     player.set_enabled(b[1] != 0);
                                 }
                             }
-                            if is_udp_input_kind(kind) {
+                            let at_current_wheel = sequenced_wheel_input && is_at_current_wheel(&b);
+                            if uses_direct_udp_input(&b, sequenced_wheel_input) {
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
                             } else {
-                                let (payload, udp_copy) = if sequenced_input && matches!(kind, 3 | 5 | 7 | 13) {
+                                let critical = matches!(kind, 3 | 5 | 7 | 13) || at_current_wheel;
+                                let (payload, udp_copy) = if sequenced_input && critical {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
                                     sequenced.push(20);
                                     sequenced.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
@@ -4331,6 +4350,27 @@ mod tests {
             ));
         }
         assert!(!is_udp_input_kind(encode_release()[0]));
+    }
+
+    #[test]
+    fn only_at_current_wheel_is_critical() {
+        assert!(is_at_current_wheel(
+            &crate::protocol::encode_wheel_relative(0.0, -100.0)
+        ));
+        assert!(!is_at_current_wheel(&crate::protocol::encode_wheel(
+            0.5, 0.5, 0.0, -100.0
+        )));
+        assert!(!is_at_current_wheel(&encode_pointer_move(0.5, 0.5)));
+        assert!(!is_at_current_wheel(&[4, 0, 0, 0, 0, 0x11, 0, 0x40]));
+    }
+
+    #[test]
+    fn game_wheel_keeps_legacy_udp_path_without_sequence_support() {
+        let wheel = crate::protocol::encode_wheel_relative(0.0, -100.0);
+        assert!(uses_direct_udp_input(&wheel, false));
+        assert!(!uses_direct_udp_input(&wheel, true));
+        let absolute = crate::protocol::encode_wheel(0.5, 0.5, 0.0, -100.0);
+        assert!(uses_direct_udp_input(&absolute, true));
     }
 
     #[test]
