@@ -2118,23 +2118,54 @@ struct RepairRequestState {
     attempts: u32,
 }
 
+#[derive(Default)]
+struct SeqHasher(u64);
+
+impl std::hash::Hasher for SeqHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type SeqBuildHasher = std::hash::BuildHasherDefault<SeqHasher>;
+type SeqMap<V> = HashMap<u32, V, SeqBuildHasher>;
+type SeqSet = HashSet<u32, SeqBuildHasher>;
+
 pub struct VideoReassembler {
     repair_enabled: bool,
     rtt_ms: Option<f64>,
-    fragments: HashMap<u32, Box<FragmentedFrame>>,
+    fragments: SeqMap<Box<FragmentedFrame>>,
     #[allow(clippy::vec_box)]
     spare_fragment_frames: Vec<Box<FragmentedFrame>>,
     frame_buffers: Vec<Vec<u8>>,
     fec_workspace: FecWorkspace,
-    reordered: HashMap<u32, ReorderedFrame>,
-    repair_requests: HashMap<u32, RepairRequestState>,
+    repair_scratch: Vec<(u32, SmallVec<[u16; 16]>)>,
+    drop_stale_scratch: Vec<(u32, bool)>,
+    drop_expired_scratch: Vec<(u32, bool)>,
+    drop_reordered_stale_scratch: Vec<u32>,
+    drop_reordered_expired_scratch: Vec<u32>,
+    reordered: SeqMap<ReorderedFrame>,
+    repair_requests: SeqMap<RepairRequestState>,
     repair_gap: Option<(u32, Instant)>,
-    completed_sequences: HashSet<u32>,
+    completed_sequences: SeqSet,
     completed_order: VecDeque<u32>,
-    missing_sequences: HashSet<u32>,
+    missing_sequences: SeqSet,
     missing_order: VecDeque<u32>,
     loss_scan_seq: Option<u32>,
-    keyframe_seqs_in_flight: HashSet<u32>,
+    keyframe_seqs_in_flight: SeqSet,
     keyframe_in_flight_at: Option<Instant>,
     peer_sends_fec: bool,
     expected: Option<u32>,
@@ -2166,19 +2197,24 @@ impl VideoReassembler {
         Self {
             repair_enabled,
             rtt_ms: None,
-            fragments: HashMap::new(),
+            fragments: SeqMap::default(),
             spare_fragment_frames: Vec::new(),
             frame_buffers: Vec::new(),
             fec_workspace: FecWorkspace::default(),
-            reordered: HashMap::new(),
-            repair_requests: HashMap::new(),
+            repair_scratch: Vec::new(),
+            drop_stale_scratch: Vec::new(),
+            drop_expired_scratch: Vec::new(),
+            drop_reordered_stale_scratch: Vec::new(),
+            drop_reordered_expired_scratch: Vec::new(),
+            reordered: SeqMap::default(),
+            repair_requests: SeqMap::default(),
             repair_gap: None,
-            completed_sequences: HashSet::new(),
+            completed_sequences: SeqSet::default(),
             completed_order: VecDeque::new(),
-            missing_sequences: HashSet::new(),
+            missing_sequences: SeqSet::default(),
             missing_order: VecDeque::new(),
             loss_scan_seq: None,
-            keyframe_seqs_in_flight: HashSet::new(),
+            keyframe_seqs_in_flight: SeqSet::default(),
             keyframe_in_flight_at: None,
             peer_sends_fec: false,
             expected: None,
@@ -2480,12 +2516,27 @@ impl VideoReassembler {
         );
     }
 
+    #[inline]
+    fn can_skip_expire_reorder_state(&self) -> bool {
+        self.fragments.is_empty()
+            && self.reordered.is_empty()
+            && self.repair_gap.is_none()
+            && self.repair_requests.is_empty()
+            && self
+                .expected
+                .is_none_or(|exp| self.newest.is_none_or(|n| seq_distance(n, exp) <= 0))
+    }
+
     fn request_missing_parts(&mut self, now: Instant, actions: &mut VideoActions) {
         if !self.repair_enabled {
             return;
         }
         self.refresh_repair_state(now);
-        let mut to_request: Vec<(u32, SmallVec<[u16; 16]>)> = Vec::new();
+        if self.fragments.is_empty() && self.repair_gap.is_none() {
+            return;
+        }
+        let mut to_request = std::mem::take(&mut self.repair_scratch);
+        to_request.clear();
         for (&seq, entry) in &self.fragments {
             if let Some(expected) = self.expected {
                 if seq_distance(seq, expected) < 0 && !(entry.key && self.waiting_key) {
@@ -2518,10 +2569,11 @@ impl VideoReassembler {
             }
         }
         to_request.sort_by_key(|(seq, _)| *seq);
-        for (seq, missing_parts) in to_request {
+        for (seq, missing_parts) in to_request.drain(..) {
             self.record_repair(seq, now);
             actions.push(VideoAction::RequestRepair { seq, missing_parts });
         }
+        self.repair_scratch = to_request;
 
         if let Some((expected, since)) = self.repair_gap {
             if !self.fragments.contains_key(&expected) {
@@ -2544,6 +2596,9 @@ impl VideoReassembler {
 
     fn expire_reorder_state(&mut self, now: Instant, actions: &mut VideoActions) {
         self.request_missing_parts(now, actions);
+        if self.fragments.is_empty() && self.reordered.is_empty() {
+            return;
+        }
         let mut expired = false;
         let expected = self.expected;
         let newest = self.newest;
@@ -2552,78 +2607,91 @@ impl VideoReassembler {
         let partial_window = self.partial_window();
         let repair_enabled = self.repair_enabled;
 
-        let mut drop_stale = Vec::new();
-        let mut drop_expired = Vec::new();
-        for (&seq, entry) in &self.fragments {
-            if entry.key
-                && waiting_key
-                && now.saturating_duration_since(entry.first_seen) < keyframe_age
-            {
-                continue;
+        if !self.fragments.is_empty() {
+            let mut drop_stale = std::mem::take(&mut self.drop_stale_scratch);
+            drop_stale.clear();
+            let mut drop_expired = std::mem::take(&mut self.drop_expired_scratch);
+            drop_expired.clear();
+            for (&seq, entry) in &self.fragments {
+                if entry.key
+                    && waiting_key
+                    && now.saturating_duration_since(entry.first_seen) < keyframe_age
+                {
+                    continue;
+                }
+                if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
+                    drop_stale.push((seq, entry.key));
+                    continue;
+                }
+                if entry.key && now.saturating_duration_since(entry.first_seen) < keyframe_age {
+                    continue;
+                }
+                let distance = newest.map_or(0, |n| seq_distance(n, seq));
+                if (!repair_enabled && distance > partial_window)
+                    || now.saturating_duration_since(entry.first_seen) >= Self::REORDER_AGE
+                {
+                    drop_expired.push((seq, entry.key));
+                }
             }
-            if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
-                drop_stale.push((seq, entry.key));
-                continue;
+            for (seq, is_key) in drop_stale.drain(..) {
+                if let Some(entry) = self.fragments.remove(&seq) {
+                    self.recycle_fragment_entry(entry);
+                }
+                if is_key {
+                    self.keyframe_seqs_in_flight.remove(&seq);
+                }
             }
-            if entry.key && now.saturating_duration_since(entry.first_seen) < keyframe_age {
-                continue;
+            for (seq, is_key) in drop_expired.drain(..) {
+                if let Some(entry) = self.fragments.remove(&seq) {
+                    self.recycle_fragment_entry(entry);
+                }
+                if is_key {
+                    self.keyframe_seqs_in_flight.remove(&seq);
+                }
+                self.count_missing_video_frame(seq);
+                self.count_missing_video_frames(seq);
+                expired = true;
             }
-            let distance = newest.map_or(0, |n| seq_distance(n, seq));
-            if (!repair_enabled && distance > partial_window)
-                || now.saturating_duration_since(entry.first_seen) >= Self::REORDER_AGE
-            {
-                drop_expired.push((seq, entry.key));
-            }
-        }
-        for (seq, is_key) in drop_stale {
-            if let Some(entry) = self.fragments.remove(&seq) {
-                self.recycle_fragment_entry(entry);
-            }
-            if is_key {
-                self.keyframe_seqs_in_flight.remove(&seq);
-            }
-        }
-        for (seq, is_key) in drop_expired {
-            if let Some(entry) = self.fragments.remove(&seq) {
-                self.recycle_fragment_entry(entry);
-            }
-            if is_key {
-                self.keyframe_seqs_in_flight.remove(&seq);
-            }
-            self.count_missing_video_frame(seq);
-            self.count_missing_video_frames(seq);
-            expired = true;
+            self.drop_stale_scratch = drop_stale;
+            self.drop_expired_scratch = drop_expired;
         }
 
-        let hold_for_key_repair =
-            self.repair_enabled && self.waiting_key && self.is_keyframe_in_flight(now);
-        let retention = if hold_for_key_repair {
-            keyframe_age
-        } else {
-            Self::REORDER_AGE
-        };
-        let mut drop_reordered_stale = Vec::new();
-        let mut drop_reordered_expired = Vec::new();
-        for (&seq, entry) in &self.reordered {
-            if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
-                drop_reordered_stale.push(seq);
-                continue;
+        if !self.reordered.is_empty() {
+            let hold_for_key_repair =
+                self.repair_enabled && self.waiting_key && self.is_keyframe_in_flight(now);
+            let retention = if hold_for_key_repair {
+                keyframe_age
+            } else {
+                Self::REORDER_AGE
+            };
+            let mut drop_reordered_stale = std::mem::take(&mut self.drop_reordered_stale_scratch);
+            drop_reordered_stale.clear();
+            let mut drop_reordered_expired =
+                std::mem::take(&mut self.drop_reordered_expired_scratch);
+            drop_reordered_expired.clear();
+            for (&seq, entry) in &self.reordered {
+                if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
+                    drop_reordered_stale.push(seq);
+                    continue;
+                }
+                if now.saturating_duration_since(entry.first_seen) >= retention {
+                    drop_reordered_expired.push(seq);
+                }
             }
-            if now.saturating_duration_since(entry.first_seen) >= retention {
-                drop_reordered_expired.push(seq);
+            for seq in drop_reordered_stale.drain(..) {
+                if let Some(entry) = self.reordered.remove(&seq) {
+                    self.recycle_reordered(entry);
+                }
             }
-        }
-        for seq in drop_reordered_stale {
-            if let Some(entry) = self.reordered.remove(&seq) {
-                self.recycle_reordered(entry);
+            for seq in drop_reordered_expired.drain(..) {
+                if let Some(entry) = self.reordered.remove(&seq) {
+                    self.recycle_reordered(entry);
+                }
+                self.count_missing_video_frames(seq);
+                expired = true;
             }
-        }
-        for seq in drop_reordered_expired {
-            if let Some(entry) = self.reordered.remove(&seq) {
-                self.recycle_reordered(entry);
-            }
-            self.count_missing_video_frames(seq);
-            expired = true;
+            self.drop_reordered_stale_scratch = drop_reordered_stale;
+            self.drop_reordered_expired_scratch = drop_reordered_expired;
         }
         if expired && !self.waiting_key {
             self.note_reference_chain_loss(now, actions);
@@ -2686,7 +2754,9 @@ impl VideoReassembler {
         {
             self.newest = Some(seq);
         }
-        self.expire_reorder_state(now, &mut actions);
+        if !self.can_skip_expire_reorder_state() {
+            self.expire_reorder_state(now, &mut actions);
+        }
         if self.completed_sequences.contains(&seq) {
             let allow_retry = self.repair_enabled
                 && self.expected.is_some_and(|exp| seq_distance(seq, exp) >= 0)
@@ -2707,13 +2777,15 @@ impl VideoReassembler {
             self.request_keyframe_throttled(now, true, &mut actions);
         }
 
-        if !self.fragments.contains_key(&seq) {
-            let Some(entry) = self.checkout_fragment(key, parts as u16, now) else {
-                return actions;
-            };
-            self.fragments.insert(seq, entry);
-        }
-        let entry = self.fragments.get_mut(&seq).unwrap();
+        let entry = match self.fragments.get_mut(&seq) {
+            Some(entry) => entry,
+            None => {
+                let Some(entry) = self.checkout_fragment(key, parts as u16, now) else {
+                    return actions;
+                };
+                self.fragments.entry(seq).or_insert(entry)
+            }
+        };
         if entry.parts as usize != parts
             || entry.key != key
             || (entry.fec_parity_count != 0 && entry.fec_parity_count as usize != parity_count)
@@ -2922,7 +2994,9 @@ impl VideoReassembler {
         if bytes.len() <= offset {
             return actions;
         }
-        self.expire_reorder_state(now, &mut actions);
+        if !self.can_skip_expire_reorder_state() {
+            self.expire_reorder_state(now, &mut actions);
+        }
 
         if self.completed_sequences.contains(&seq) {
             let allow_retry = self.repair_enabled
@@ -2958,13 +3032,15 @@ impl VideoReassembler {
             if payload.len() > VIDEO_FRAGMENT_STRIDE {
                 return actions;
             }
-            if !self.fragments.contains_key(&seq) {
-                let Some(entry) = self.checkout_fragment(key, parts, now) else {
-                    return actions;
-                };
-                self.fragments.insert(seq, entry);
-            }
-            let entry = self.fragments.get_mut(&seq).unwrap();
+            let entry = match self.fragments.get_mut(&seq) {
+                Some(entry) => entry,
+                None => {
+                    let Some(entry) = self.checkout_fragment(key, parts, now) else {
+                        return actions;
+                    };
+                    self.fragments.entry(seq).or_insert(entry)
+                }
+            };
             if entry.parts != parts || entry.key != key {
                 return actions;
             }
