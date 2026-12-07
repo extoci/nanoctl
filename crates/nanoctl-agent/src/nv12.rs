@@ -36,7 +36,9 @@ pub fn pixels_to_nv12(
     pixels_to_nv12_slice(rgba, width as u32, height as u32, format, output)
 }
 
-const PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+// Below 1600x900 (e.g. 720p), single-threaded AVX2/SIMD finishes in <0.2ms,
+// faster than waking Condvar band workers (~0.12ms OS dispatch overhead).
+const PARALLEL_PIXEL_THRESHOLD: usize = 1_600 * 900;
 const MAX_CONVERT_THREADS: usize = 4;
 static BAND_POOL: OnceLock<BandPool> = OnceLock::new();
 

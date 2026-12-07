@@ -1527,7 +1527,9 @@ struct I420Frame {
     bytes: Vec<u8>,
 }
 
-const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+// Below 1600x900 (e.g. 720p), single-threaded SIMD finishes in <0.2ms,
+// faster than waking persistent Condvar band workers (~0.12ms OS dispatch overhead).
+const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_600 * 900;
 const I420_MAX_CONVERT_THREADS: usize = 4;
 static I420_BAND_POOL: OnceLock<I420BandPool> = OnceLock::new();
 
