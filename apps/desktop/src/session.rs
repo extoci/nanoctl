@@ -1,4 +1,5 @@
 use crate::audio::AudioPlayer;
+use crate::audio_startup::AudioStartup;
 #[cfg(all(test, target_os = "macos"))]
 use crate::decoder::ParameterSets;
 use crate::decoder::{Codec, Decoder, SendFrame};
@@ -285,6 +286,46 @@ fn reconnect_delay(attempt: u32) -> Duration {
         Duration::from_millis(100)
     } else {
         Duration::from_secs((attempt * 3).min(30).into())
+    }
+}
+
+const AUDIO_STARTUP_BUFFER_PACKETS: usize = 8;
+type StartupAudioPacket = (u32, u32, Vec<u8>, Instant);
+
+fn buffer_startup_audio_packet(
+    pending: &mut VecDeque<StartupAudioPacket>,
+    sequence: u32,
+    timestamp: u32,
+    opus: &[u8],
+    arrived: Instant,
+) {
+    pending.push_back((sequence, timestamp, opus.to_vec(), arrived));
+    while pending.len() > AUDIO_STARTUP_BUFFER_PACKETS {
+        pending.pop_front();
+    }
+}
+
+fn poll_audio_startup(
+    startup: &mut Option<AudioStartup<AudioPlayer>>,
+    player: &mut Option<AudioPlayer>,
+    pending: &mut VecDeque<StartupAudioPacket>,
+    enabled: bool,
+) {
+    if player.is_some() {
+        return;
+    }
+    let Some(started) = startup.as_mut().and_then(AudioStartup::poll) else {
+        return;
+    };
+    *startup = None;
+    if let Some(mut started_player) = started {
+        started_player.set_enabled(enabled);
+        for (sequence, timestamp, opus, arrived) in pending.drain(..) {
+            started_player.push_packet(sequence, timestamp, &opus, arrived);
+        }
+        *player = Some(started_player);
+    } else {
+        pending.clear();
     }
 }
 
@@ -1253,11 +1294,16 @@ async fn connect_once(
         }
     });
 
-    let mut audio_player = if audio_enabled {
-        AudioPlayer::start().ok()
-    } else {
-        None
-    };
+    let mut audio_player: Option<AudioPlayer> = None;
+    let mut audio_output_enabled = true;
+    let mut audio_startup = audio_enabled.then(|| AudioStartup::new(|| AudioPlayer::start().ok()));
+    let mut pending_audio_startup = VecDeque::new();
+    poll_audio_startup(
+        &mut audio_startup,
+        &mut audio_player,
+        &mut pending_audio_startup,
+        audio_output_enabled,
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (feedback_tx, feedback_rx) = async_channel::unbounded();
@@ -1458,6 +1504,14 @@ async fn connect_once(
                         if let Some((seq, ts, opus)) = decode_audio_payload(payload) {
                             if let Some(player) = &mut audio_player {
                                 player.push_packet(seq, ts, opus, now);
+                            } else if audio_startup.is_some() {
+                                buffer_startup_audio_packet(
+                                    &mut pending_audio_startup,
+                                    seq,
+                                    ts,
+                                    opus,
+                                    now,
+                                );
                             }
                         }
                     }
@@ -1508,8 +1562,9 @@ async fn connect_once(
                     Ok(Command::Input(b)) => {
                         if let Some(&kind) = b.first() {
                             if kind == 9 && b.len() >= 2 {
+                                audio_output_enabled = b[1] != 0;
                                 if let Some(player) = &mut audio_player {
-                                    player.set_enabled(b[1] != 0);
+                                    player.set_enabled(audio_output_enabled);
                                 }
                             }
                             if uses_direct_udp_input(&b, sequenced_wheel_input) {
@@ -1619,6 +1674,12 @@ async fn connect_once(
                 for action in actions {
                     apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
                 }
+                poll_audio_startup(
+                    &mut audio_startup,
+                    &mut audio_player,
+                    &mut pending_audio_startup,
+                    audio_output_enabled,
+                );
                 if let Some(player) = &mut audio_player {
                     player.poll(now);
                 }
@@ -4596,6 +4657,26 @@ mod tests {
             }));
         }
         println!("{}", serde_json::to_string_pretty(&results).unwrap());
+    }
+
+    #[test]
+    fn audio_startup_buffer_is_bounded_and_keeps_newest_packets() {
+        let now = Instant::now();
+        let mut pending = VecDeque::new();
+        for sequence in 0..10 {
+            buffer_startup_audio_packet(
+                &mut pending,
+                sequence,
+                48000 + sequence,
+                &[sequence as u8],
+                now,
+            );
+        }
+        assert_eq!(pending.len(), AUDIO_STARTUP_BUFFER_PACKETS);
+        assert_eq!(pending.front().unwrap().0, 2);
+        assert_eq!(pending.back().unwrap().0, 9);
+        assert_eq!(pending.front().unwrap().1, 48002);
+        assert_eq!(pending.back().unwrap().2, vec![9]);
     }
 
     #[test]
