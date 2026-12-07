@@ -428,10 +428,23 @@ fn apply_host_feedback(output: &mut DualSenseOutput, feedback: &GamepadFeedback)
         GamepadFeedback::Led {
             red, green, blue, ..
         } => output.lightbar_rgb = [*red, *green, *blue],
-        // Legacy snapshots do not advertise sensor streaming or adaptive trigger commands.
-        GamepadFeedback::SensorRate { .. }
-        | GamepadFeedback::AdaptiveTriggers { .. }
-        | GamepadFeedback::Unknown { .. } => return false,
+        GamepadFeedback::AdaptiveTriggers { payload, .. } => {
+            if payload.is_empty() {
+                return false;
+            }
+            // Standard 22-byte DualSense output payload: right trigger [0..11], left trigger [11..22].
+            let mut right = [0u8; 11];
+            let right_len = payload.len().min(11);
+            right[..right_len].copy_from_slice(&payload[..right_len]);
+            output.right_trigger = TriggerEffect::Raw(right);
+            if payload.len() > 11 {
+                let mut left = [0u8; 11];
+                let left_len = (payload.len() - 11).min(11);
+                left[..left_len].copy_from_slice(&payload[11..11 + left_len]);
+                output.left_trigger = TriggerEffect::Raw(left);
+            }
+        }
+        GamepadFeedback::SensorRate { .. } | GamepadFeedback::Unknown { .. } => return false,
     }
     true
 }
@@ -1245,6 +1258,31 @@ mod feedback_tests {
             },
         );
         assert_eq!(output.lightbar_rgb, [1, 2, 3]);
+        assert!(apply_host_feedback(
+            &mut output,
+            &GamepadFeedback::AdaptiveTriggers {
+                slot: 0,
+                payload: vec![
+                    0x02, 0x20, 0x50, 0x06, 0, 0, 0, 0, 0, 0, 0, // right
+                    0x01, 0x30, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, // left
+                ],
+            },
+        ));
+        assert_eq!(
+            output.right_trigger.encode(),
+            [0x02, 0x20, 0x50, 0x06, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            output.left_trigger.encode(),
+            [0x01, 0x30, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(!apply_host_feedback(
+            &mut output,
+            &GamepadFeedback::AdaptiveTriggers {
+                slot: 0,
+                payload: Vec::new(),
+            },
+        ));
         assert_eq!(feedback_duration(u16::MAX), Duration::from_secs(2));
     }
 }

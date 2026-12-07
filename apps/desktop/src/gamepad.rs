@@ -1,5 +1,40 @@
-use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerState};
+use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerKind, ControllerState};
+use crate::dualsense::Transport;
 use crate::protocol::GamepadFeedback;
+use std::time::Instant;
+
+const GAMEPAD_ARRIVAL_KIND: u8 = 15;
+const GAMEPAD_TOUCH_KIND: u8 = 16;
+const GAMEPAD_MOTION_KIND: u8 = 17;
+const GAMEPAD_BATTERY_KIND: u8 = 18;
+
+const CAPABILITY_RUMBLE: u16 = 0x0001;
+const CAPABILITY_TOUCHPAD: u16 = 0x0004;
+const CAPABILITY_GYRO: u16 = 0x0008;
+const CAPABILITY_ACCEL: u16 = 0x0010;
+const CAPABILITY_RGB_LED: u16 = 0x0020;
+const CAPABILITY_BATTERY: u16 = 0x0040;
+const CAPABILITY_ADAPTIVE_TRIGGERS: u16 = 0x0080;
+const CAPABILITY_HD_HAPTICS: u16 = 0x0100;
+const CAPABILITY_SPEAKER: u16 = 0x0200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArrivalSignature {
+    controller_kind: u8,
+    emulation: u8,
+    capabilities: u16,
+}
+
+#[derive(Default)]
+struct SlotRuntime {
+    arrival: Option<ArrivalSignature>,
+    touches: [Option<(u16, u16)>; 2],
+    battery: Option<(u8, u8)>,
+    gyro_rate_hz: u16,
+    accel_rate_hz: u16,
+    last_gyro_sent: Option<Instant>,
+    last_accel_sent: Option<Instant>,
+}
 
 fn axis(v: f32) -> i16 {
     let v = v.clamp(-1.0, 1.0);
@@ -11,6 +46,8 @@ fn axis(v: f32) -> i16 {
 pub struct SessionGamepads {
     hub: ControllerHub,
     slots: [Option<String>; 4],
+    runtimes: [SlotRuntime; 4],
+    started_at: Instant,
 }
 
 impl SessionGamepads {
@@ -18,20 +55,73 @@ impl SessionGamepads {
         Self {
             hub: ControllerHub::start(),
             slots: Default::default(),
+            runtimes: Default::default(),
+            started_at: Instant::now(),
         }
     }
 
     pub fn full_snapshot(&mut self, sequence: u8) -> Option<Vec<u8>> {
         let slots = &mut self.slots;
-        self.hub
-            .with_controllers(|controllers| encode_full_snapshot(slots, controllers, sequence))
+        let runtimes = &mut self.runtimes;
+        self.hub.with_controllers(|controllers| {
+            sync_slots(slots, runtimes, controllers);
+            encode_full_snapshot(slots, controllers, sequence)
+        })
+    }
+
+    /// Emits reliable extended gamepad messages (arrival, touch, battery) for
+    /// any slot whose metadata or touch contacts changed since the last drain.
+    pub fn drain_extended_reliable(&mut self) -> Vec<Vec<u8>> {
+        let slots = &mut self.slots;
+        let runtimes = &mut self.runtimes;
+        self.hub.with_controllers(|controllers| {
+            sync_slots(slots, runtimes, controllers);
+            drain_extended_reliable_for_slots(slots, runtimes, controllers)
+        })
+    }
+
+    /// Emits high-rate gyro/accelerometer samples for slots whose host-requested
+    /// sensor rate is non-zero and due at `now`.
+    pub fn drain_extended_motion(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let timestamp_us = now.duration_since(self.started_at).as_micros() as u32;
+        let slots = &mut self.slots;
+        let runtimes = &mut self.runtimes;
+        self.hub.with_controllers(|controllers| {
+            sync_slots(slots, runtimes, controllers);
+            drain_extended_motion_for_slots(slots, runtimes, controllers, now, timestamp_us)
+        })
     }
 
     pub fn input_events(&self) -> async_channel::Receiver<()> {
         self.hub.input_events()
     }
 
-    pub fn feedback(&self, feedback: GamepadFeedback) {
+    pub fn feedback(&mut self, feedback: GamepadFeedback) {
+        if let GamepadFeedback::SensorRate {
+            slot,
+            sensor,
+            rate_hz,
+        } = &feedback
+        {
+            if let Some(runtime) = self.runtimes.get_mut(usize::from(*slot)) {
+                match *sensor {
+                    0 => {
+                        runtime.gyro_rate_hz = *rate_hz;
+                        if *rate_hz == 0 {
+                            runtime.last_gyro_sent = None;
+                        }
+                    }
+                    1 => {
+                        runtime.accel_rate_hz = *rate_hz;
+                        if *rate_hz == 0 {
+                            runtime.last_accel_sent = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let slot = match &feedback {
             GamepadFeedback::Rumble { slot, .. }
             | GamepadFeedback::TriggerRumble { slot, .. }
@@ -67,23 +157,210 @@ fn encode_full_snapshot(
     (out[2] != 0).then_some(out)
 }
 
-fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]) {
-    for id in slots.iter_mut() {
+fn arrival_signature(pad: &ControllerState) -> ArrivalSignature {
+    let controller_kind = match pad.kind {
+        ControllerKind::DualSense | ControllerKind::DualSenseEdge => 3,
+        ControllerKind::DualShock4 => 2,
+        ControllerKind::Generic => 0,
+    };
+    let mut capabilities = CAPABILITY_RUMBLE;
+    if pad.has_touchpad {
+        capabilities |= CAPABILITY_TOUCHPAD;
+    }
+    if pad.has_imu {
+        capabilities |= CAPABILITY_GYRO | CAPABILITY_ACCEL;
+    }
+    if pad.has_hid_output && pad.kind.is_playstation() {
+        capabilities |= CAPABILITY_RGB_LED;
+    }
+    if pad.battery_percent.is_some() {
+        capabilities |= CAPABILITY_BATTERY;
+    }
+    if pad.has_adaptive_triggers {
+        capabilities |= CAPABILITY_ADAPTIVE_TRIGGERS;
+    }
+    if pad.kind.is_dualsense() {
+        capabilities |= CAPABILITY_HD_HAPTICS | CAPABILITY_SPEAKER;
+    }
+    ArrivalSignature {
+        controller_kind,
+        // Request Auto so DualSense-capable hosts spawn native DualSense while
+        // older ViGEm hosts fall back cleanly to DualShock 4.
+        emulation: 0,
+        capabilities,
+    }
+}
+
+fn battery_wire(pad: &ControllerState) -> Option<(u8, u8)> {
+    let percent = pad.battery_percent?.min(100);
+    let state = if pad.transport == Some(Transport::Usb) && !pad.charging && percent == 100 {
+        4 // Wired
+    } else if pad.charging {
+        2 // Charging
+    } else if percent == 100 {
+        3 // Full
+    } else {
+        1 // Discharging
+    };
+    Some((state, percent))
+}
+
+fn drain_extended_reliable_for_slots(
+    slots: &[Option<String>; 4],
+    runtimes: &mut [SlotRuntime; 4],
+    controllers: &[ControllerState],
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (slot, id) in slots.iter().enumerate() {
+        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+            continue;
+        };
+        let slot_u8 = slot as u8;
+        let runtime = &mut runtimes[slot];
+        let arrival = arrival_signature(pad);
+        if runtime.arrival != Some(arrival) {
+            runtime.arrival = Some(arrival);
+            runtime.battery = None;
+            let caps = arrival.capabilities.to_le_bytes();
+            out.push(vec![
+                GAMEPAD_ARRIVAL_KIND,
+                slot_u8,
+                arrival.controller_kind,
+                arrival.emulation,
+                caps[0],
+                caps[1],
+            ]);
+        }
+        if pad.has_touchpad {
+            for (pointer, touch) in pad.touches.iter().enumerate() {
+                let next = touch.active.then(|| {
+                    (
+                        (touch.norm_x() * 65535.0).round() as u16,
+                        (touch.norm_y() * 65535.0).round() as u16,
+                    )
+                });
+                let previous = runtime.touches[pointer];
+                if next == previous {
+                    continue;
+                }
+                let (event, (x, y)) = match (previous, next) {
+                    (None, Some(pos)) => (0u8, pos),
+                    (Some(_), Some(pos)) => (1u8, pos),
+                    (Some(pos), None) => (2u8, pos),
+                    (None, None) => continue,
+                };
+                runtime.touches[pointer] = next;
+                let xb = x.to_le_bytes();
+                let yb = y.to_le_bytes();
+                out.push(vec![
+                    GAMEPAD_TOUCH_KIND,
+                    slot_u8,
+                    pointer as u8,
+                    event,
+                    xb[0],
+                    xb[1],
+                    yb[0],
+                    yb[1],
+                ]);
+            }
+        }
+        if let Some(battery) = battery_wire(pad)
+            && runtime.battery != Some(battery)
+        {
+            runtime.battery = Some(battery);
+            out.push(vec![GAMEPAD_BATTERY_KIND, slot_u8, battery.0, battery.1]);
+        }
+    }
+    out
+}
+
+fn drain_extended_motion_for_slots(
+    slots: &[Option<String>; 4],
+    runtimes: &mut [SlotRuntime; 4],
+    controllers: &[ControllerState],
+    now: Instant,
+    timestamp_us: u32,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (slot, id) in slots.iter().enumerate() {
+        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+            continue;
+        };
+        if !pad.has_imu {
+            continue;
+        }
+        let slot_u8 = slot as u8;
+        let runtime = &mut runtimes[slot];
+        let due = |rate_hz: u16, last: Option<Instant>| -> bool {
+            rate_hz > 0
+                && last.is_none_or(|prev| {
+                    now.duration_since(prev).as_secs_f64() >= 1.0 / f64::from(rate_hz)
+                })
+        };
+        if due(runtime.gyro_rate_hz, runtime.last_gyro_sent)
+            && pad.imu.gyro.iter().all(|v| v.is_finite())
+        {
+            runtime.last_gyro_sent = Some(now);
+            let mut msg = Vec::with_capacity(19);
+            msg.extend_from_slice(&[GAMEPAD_MOTION_KIND, slot_u8, 0]);
+            msg.extend_from_slice(&timestamp_us.to_le_bytes());
+            for v in pad.imu.gyro {
+                msg.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(msg);
+        }
+        if due(runtime.accel_rate_hz, runtime.last_accel_sent)
+            && pad.imu.accel.iter().all(|v| v.is_finite())
+        {
+            runtime.last_accel_sent = Some(now);
+            let mut msg = Vec::with_capacity(19);
+            msg.extend_from_slice(&[GAMEPAD_MOTION_KIND, slot_u8, 1]);
+            msg.extend_from_slice(&timestamp_us.to_le_bytes());
+            for v in pad.imu.accel {
+                msg.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(msg);
+        }
+    }
+    out
+}
+
+/// Clears per-slot extended state whenever a slot's controller changes.
+fn sync_slots(
+    slots: &mut [Option<String>; 4],
+    runtimes: &mut [SlotRuntime; 4],
+    controllers: &[ControllerState],
+) {
+    let changed = update_slots(slots, controllers);
+    for (slot, runtime) in runtimes.iter_mut().enumerate() {
+        if changed & (1 << slot) != 0 {
+            *runtime = SlotRuntime::default();
+        }
+    }
+}
+
+/// Returns a bitmask of slots whose controller changed.
+fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]) -> u8 {
+    let mut changed = 0;
+    for (slot, id) in slots.iter_mut().enumerate() {
         if id
             .as_ref()
             .is_some_and(|id| !controllers.iter().any(|pad| &pad.id == id))
         {
             *id = None;
+            changed |= 1 << slot;
         }
     }
     for pad in controllers {
         if slots.iter().any(|id| id.as_ref() == Some(&pad.id)) {
             continue;
         }
-        if let Some(slot) = slots.iter_mut().find(|id| id.is_none()) {
-            *slot = Some(pad.id.clone());
+        if let Some((slot, id)) = slots.iter_mut().enumerate().find(|(_, id)| id.is_none()) {
+            *id = Some(pad.id.clone());
+            changed |= 1 << slot;
         }
     }
+    changed
 }
 
 // A sparse report cannot remove an omitted slot. Send membership changes on
@@ -231,7 +508,22 @@ fn append_record(out: &mut Vec<u8>, pad: &ControllerState) {
     ] {
         out.extend_from_slice(&axis(v).to_le_bytes());
     }
-    out.push(0);
+    let ds4_flags = if pad.kind.is_playstation() {
+        let mut flags = 0x01u8;
+        if b.l2 || pad.l2_analog > 0 {
+            flags |= 0x02;
+        }
+        if b.r2 || pad.r2_analog > 0 {
+            flags |= 0x04;
+        }
+        if b.touchpad {
+            flags |= 0x08;
+        }
+        flags
+    } else {
+        0
+    };
+    out.push(ds4_flags);
 }
 
 #[cfg(test)]
@@ -512,5 +804,87 @@ mod tests {
             "[gamepad-250hz-udp] {ticks} 250Hz ticks (2 DualSense): old_3alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (300k -> 0 heap allocs)",
             old_ms / new_ms,
         );
+    }
+
+    #[test]
+    fn dualsense_sets_playstation_flags_and_emits_extended_arrival_touch_battery_and_motion() {
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.id = "sony-0".into();
+        pad.buttons.l2 = true;
+        pad.buttons.r2 = false;
+        pad.r2_analog = 0;
+        pad.buttons.touchpad = true;
+        pad.touches[0] = crate::dualsense::TouchPoint {
+            id: 1,
+            active: true,
+            x: 960,
+            y: 540,
+            max_x: 1920,
+            max_y: 1080,
+        };
+        pad.touches[1].active = false;
+        pad.battery_percent = Some(80);
+        pad.charging = true;
+        pad.imu.gyro = [0.5, -0.25, 1.0];
+        pad.imu.accel = [0.0, 1.0, 0.0];
+
+        let mut record = Vec::new();
+        append_record(&mut record, &pad);
+        assert_eq!(record.len(), 13);
+        assert_eq!(record[12], 0x01 | 0x02 | 0x08);
+
+        let slots = [Some("sony-0".into()), None, None, None];
+        let mut runtimes: [SlotRuntime; 4] = Default::default();
+        let reliable =
+            drain_extended_reliable_for_slots(&slots, &mut runtimes, std::slice::from_ref(&pad));
+        assert_eq!(reliable.len(), 3);
+        assert_eq!(reliable[0][0], GAMEPAD_ARRIVAL_KIND);
+        assert_eq!(reliable[0][2], 3); // DualSense
+        assert_eq!(reliable[0][3], 0); // Auto
+        let caps = u16::from_le_bytes([reliable[0][4], reliable[0][5]]);
+        assert_ne!(caps & CAPABILITY_ADAPTIVE_TRIGGERS, 0);
+        assert_ne!(caps & CAPABILITY_HD_HAPTICS, 0);
+        assert_ne!(caps & CAPABILITY_SPEAKER, 0);
+        assert_eq!(reliable[1][0], GAMEPAD_TOUCH_KIND);
+        assert_eq!(reliable[1][3], 0); // Down
+        assert_eq!(reliable[2], vec![GAMEPAD_BATTERY_KIND, 0, 2, 80]);
+
+        // Unchanged state does not re-emit reliable packets.
+        assert!(
+            drain_extended_reliable_for_slots(&slots, &mut runtimes, std::slice::from_ref(&pad))
+                .is_empty()
+        );
+
+        // Motion is gated on host sensor-rate feedback.
+        let now = Instant::now();
+        assert!(
+            drain_extended_motion_for_slots(
+                &slots,
+                &mut runtimes,
+                std::slice::from_ref(&pad),
+                now,
+                1000
+            )
+            .is_empty()
+        );
+        runtimes[0].gyro_rate_hz = 100;
+        runtimes[0].accel_rate_hz = 100;
+        let motion = drain_extended_motion_for_slots(
+            &slots,
+            &mut runtimes,
+            std::slice::from_ref(&pad),
+            now,
+            1000,
+        );
+        assert_eq!(motion.len(), 2);
+        assert_eq!(motion[0][0], GAMEPAD_MOTION_KIND);
+        assert_eq!(motion[0][2], 0);
+        assert_eq!(motion[1][0], GAMEPAD_MOTION_KIND);
+        assert_eq!(motion[1][2], 1);
     }
 }

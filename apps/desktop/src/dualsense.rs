@@ -213,6 +213,8 @@ pub enum TriggerEffect {
         start_strength: u8,
         end_strength: u8,
     },
+    /// Raw 11-byte DualSense firmware trigger effect block from a remote host.
+    Raw([u8; 11]),
 }
 
 impl TriggerEffect {
@@ -224,6 +226,7 @@ impl TriggerEffect {
             Self::Vibration { .. } => "Vibration",
             Self::Bow { .. } => "Bow",
             Self::SlopeFeedback { .. } => "Slope",
+            Self::Raw(_) => "Host",
         }
     }
 
@@ -330,6 +333,9 @@ impl TriggerEffect {
                 out[4] = ((force_packed >> 8) & 0xff) as u8;
                 out[5] = ((force_packed >> 16) & 0xff) as u8;
                 out[6] = ((force_packed >> 24) & 0xff) as u8;
+            }
+            Self::Raw(raw) => {
+                out = raw;
             }
         }
         out
