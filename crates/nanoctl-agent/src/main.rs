@@ -231,6 +231,7 @@ mod windows_encode_state;
 mod windows_encoder;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_gpu;
+mod windows_install;
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -327,6 +328,33 @@ enum Command {
     },
     /// Stop the running agent gracefully.
     Stop,
+    /// Install nanoctl as a PATH-registered background service (Windows).
+    Install {
+        /// Install without enabling automatic start at Windows sign-in.
+        #[arg(long)]
+        no_service: bool,
+        /// Enable auto-update in the background service.
+        #[arg(long, conflicts_with = "no_auto_update")]
+        auto_update: bool,
+        /// Disable auto-update in the background service.
+        #[arg(long)]
+        no_auto_update: bool,
+        /// Delete the source executable after installation completes.
+        #[arg(long)]
+        cleanup_source: bool,
+        /// Skip interactive confirmation prompts.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Uninstall nanoctl, its background service, PATH entry, and Windows app registration (Windows).
+    Uninstall {
+        /// Also remove configuration files and logs.
+        #[arg(long)]
+        purge: bool,
+        /// Skip interactive confirmation prompts.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Manage the background service that starts when you sign in.
     Service {
         #[command(subcommand)]
@@ -516,7 +544,10 @@ fn init_logging(log_file: Option<&Path>, command: &Command) -> Result<()> {
     Ok(())
 }
 
-async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<()> {
+pub(crate) async fn resolve_viewer_url(
+    config: &config::TailnetConfig,
+    wait: bool,
+) -> Result<String> {
     let node = tailnet::real(config)
         .status()
         .await
@@ -550,8 +581,12 @@ async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<
     if tls.config.is_none() && config.tls == config::TlsMode::Auto {
         eprintln!("{}", tls.detail);
     }
-    let url = tls::viewer_url(&node, config.port, tls.config.is_some())
-        .context("Tailscale has no viewer address")?;
+    tls::viewer_url(&node, config.port, tls.config.is_some())
+        .context("Tailscale has no viewer address")
+}
+
+async fn print_viewer_url(config: &config::TailnetConfig, wait: bool) -> Result<()> {
+    let url = resolve_viewer_url(config, wait).await?;
     println!("{url}");
     Ok(())
 }
@@ -632,7 +667,10 @@ async fn run(cli: Cli) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("cannot install TLS provider"))?;
-    let config_path = cli.config.unwrap_or(AgentConfig::default_path()?);
+    let explicit_config = cli.config;
+    let config_path = explicit_config
+        .clone()
+        .unwrap_or(AgentConfig::default_path()?);
 
     match cli.command {
         Command::Run { .. } => {
@@ -694,6 +732,31 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("nanoctl background agent is already stopped.")
             }
         },
+        Command::Install {
+            no_service,
+            auto_update,
+            no_auto_update,
+            cleanup_source,
+            yes,
+        } => {
+            let options = windows_install::InstallOptions {
+                no_service,
+                auto_update: if auto_update {
+                    Some(true)
+                } else if no_auto_update {
+                    Some(false)
+                } else {
+                    None
+                },
+                cleanup_source,
+                yes,
+            };
+            windows_install::run_install(options, explicit_config.as_deref(), &config_path).await?;
+        }
+        Command::Uninstall { purge, yes } => {
+            let options = windows_install::UninstallOptions { purge, yes };
+            windows_install::run_uninstall(options, &config_path).await?;
+        }
         Command::Service { command } => {
             let action = match command.unwrap_or(ServiceCommand::Status) {
                 ServiceCommand::On {
@@ -971,6 +1034,8 @@ mod tests {
 
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("update"));
+        assert!(help.contains("install"));
+        assert!(help.contains("uninstall"));
         assert!(!help.contains("ready-file"));
         assert!(!help.contains("ready-token"));
         for internal in [
