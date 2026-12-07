@@ -777,7 +777,8 @@ async fn run(cli: Cli) -> Result<()> {
                     service_manager::ServiceAction::Onboard { fresh_install }
                 }
             };
-            service_manager::run_service_action(action, &config_path).await?;
+            service_manager::run_service_action(action, explicit_config.as_deref(), &config_path)
+                .await?;
         }
         Command::Update { check, version } => {
             self_update::run_update(check, version).await?;
@@ -955,7 +956,35 @@ fn main() -> Result<()> {
     runtime.block_on(async_main())
 }
 
+#[cfg(any(windows, test))]
+fn should_offer_double_click_install(
+    arg_count: usize,
+    outside_install_root: bool,
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> bool {
+    arg_count <= 1 && outside_install_root && stdin_is_terminal && stdout_is_terminal
+}
+
 async fn async_main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+
+        let arg_count = std::env::args_os().count();
+        if should_offer_double_click_install(
+            arg_count,
+            windows_install::is_running_outside_install_root(),
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ) {
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .map_err(|_| anyhow::anyhow!("cannot install TLS provider"))?;
+            let config_path = AgentConfig::default_path()?;
+            return windows_install::run_double_click_install(&config_path).await;
+        }
+    }
     let cli = Cli::parse();
     let log_file = cli.log_file.clone();
     if let Some(path) = log_file.clone() {
@@ -1070,6 +1099,15 @@ mod tests {
             .to_string();
         assert!(!run_help.contains("dangerously-log-everything"));
         assert!(!run_help.contains("flight-recorder"));
+    }
+
+    #[test]
+    fn double_click_install_only_triggers_for_interactive_no_arg_uninstalled_launch() {
+        assert!(should_offer_double_click_install(1, true, true, true));
+        assert!(!should_offer_double_click_install(2, true, true, true));
+        assert!(!should_offer_double_click_install(1, false, true, true));
+        assert!(!should_offer_double_click_install(1, true, false, true));
+        assert!(!should_offer_double_click_install(1, true, true, false));
     }
 
     #[test]

@@ -63,16 +63,96 @@ pub(crate) fn normalize_windows_path(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_outside_install_root(current_exe: &Path, install_root: &Path) -> bool {
+    let current = normalize_windows_path(current_exe);
+    let root = normalize_windows_path(install_root);
+    current != root && !current.starts_with(&format!("{root}\\"))
+}
+
 #[cfg(windows)]
-#[allow(dead_code)]
-pub(crate) fn is_running_from_installed_path() -> bool {
+pub(crate) fn is_running_outside_install_root() -> bool {
     let Ok(current) = std::env::current_exe() else {
         return false;
     };
-    let Ok(installed) = installed_binary_path() else {
+    let Ok(root) = install_root() else {
         return false;
     };
-    normalize_windows_path(&current) == normalize_windows_path(&installed)
+    is_outside_install_root(&current, &root)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub(crate) fn is_running_outside_install_root() -> bool {
+    false
+}
+
+pub(crate) fn uninstalled_current_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let current = std::env::current_exe().ok()?;
+        let installed = installed_binary_path().ok()?;
+        if normalize_windows_path(&current) != normalize_windows_path(&installed) {
+            Some(current)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub(crate) fn format_install_command(exe: &Path) -> String {
+    format!("\"{}\" install", exe.display())
+}
+
+#[cfg(windows)]
+fn wait_for_enter() {
+    use std::io::Write;
+
+    print!("\nPress Enter to exit...");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+#[cfg(windows)]
+pub(crate) async fn run_double_click_install(config_path: &Path) -> Result<()> {
+    let proceed = crate::service_manager::prompt_yes_no(
+        "Install nanoctl as an auto-updating background service?",
+        true,
+    )?;
+    if !proceed {
+        if let Ok(exe) = std::env::current_exe() {
+            println!(
+                "Installation cancelled. You can run {} at any time.",
+                format_install_command(&exe)
+            );
+        } else {
+            println!("Installation cancelled.");
+        }
+        wait_for_enter();
+        return Ok(());
+    }
+
+    let result = run_install(
+        InstallOptions {
+            no_service: false,
+            auto_update: Some(true),
+            cleanup_source: false,
+            yes: false,
+        },
+        None,
+        config_path,
+    )
+    .await;
+    if let Err(error) = &result {
+        eprintln!("\nInstallation failed: {error:#}");
+    }
+    wait_for_enter();
+    result
 }
 
 #[cfg(any(windows, test))]
@@ -1538,6 +1618,31 @@ mod tests {
         assert_eq!(resolve_auto_update(None, None, Some(true), true), None);
         assert_eq!(resolve_auto_update(None, None, None, true), Some(true));
         assert_eq!(resolve_auto_update(None, None, None, false), None);
+    }
+
+    #[test]
+    fn outside_install_root_detects_loose_and_installed_binaries() {
+        let root = Path::new(r"C:\Users\Alice\AppData\Local\nanoctl");
+        assert!(!is_outside_install_root(
+            Path::new(r"C:\Users\Alice\AppData\Local\nanoctl\nanoctl.exe"),
+            root
+        ));
+        assert!(!is_outside_install_root(
+            Path::new(r"c:\users\alice\appdata\local\nanoctl\NANOCTL.EXE"),
+            root
+        ));
+        assert!(is_outside_install_root(
+            Path::new(r"C:\Users\Alice\Downloads\nanoctl-windows-x64 (1).exe"),
+            root
+        ));
+        assert!(is_outside_install_root(
+            Path::new(r"C:\Users\Alice\AppData\Local\nanoctl-other\nanoctl.exe"),
+            root
+        ));
+        assert_eq!(
+            format_install_command(Path::new(r"C:\Users\Alice\Downloads\nanoctl (1).exe")),
+            r#""C:\Users\Alice\Downloads\nanoctl (1).exe" install"#
+        );
     }
 
     #[test]

@@ -235,7 +235,11 @@ pub(crate) enum ServiceAction {
     Onboard { fresh_install: bool },
 }
 
-pub(crate) async fn run_service_action(action: ServiceAction, config_path: &Path) -> Result<()> {
+pub(crate) async fn run_service_action(
+    action: ServiceAction,
+    explicit_config: Option<&Path>,
+    config_path: &Path,
+) -> Result<()> {
     if !cfg!(windows) {
         if matches!(action, ServiceAction::Status) {
             println!("background service control is not implemented on this platform yet.");
@@ -245,13 +249,25 @@ pub(crate) async fn run_service_action(action: ServiceAction, config_path: &Path
     }
     match action {
         ServiceAction::Status => print_status(config_path).await,
-        ServiceAction::On { auto_update } => service_on(config_path, auto_update).await,
+        ServiceAction::On { auto_update } => {
+            service_on(explicit_config, config_path, auto_update).await
+        }
         ServiceAction::Off => service_off().await,
         ServiceAction::Onboard { fresh_install } => onboard(config_path, fresh_install),
     }
 }
 
 async fn print_status(config_path: &Path) -> Result<()> {
+    if let Some(exe) = crate::windows_install::uninstalled_current_exe() {
+        println!(
+            "Notice: you are running an uninstalled nanoctl binary ({}).",
+            exe.display()
+        );
+        println!(
+            "Install it first by running: {}",
+            crate::windows_install::format_install_command(&exe)
+        );
+    }
     let config = crate::config::AgentConfig::load_or_default(config_path)?;
     let running = running()?;
     let task = task_status()?;
@@ -277,9 +293,51 @@ async fn print_status(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn service_on(config_path: &Path, flag_auto_update: Option<bool>) -> Result<()> {
-    if task_status()?.is_none() {
-        bail!("the nanoctl sign-in task is not installed; reinstall nanoctl");
+async fn service_on(
+    explicit_config: Option<&Path>,
+    config_path: &Path,
+    flag_auto_update: Option<bool>,
+) -> Result<()> {
+    let uninstalled_exe = crate::windows_install::uninstalled_current_exe();
+    let task_missing = task_status()?.is_none();
+    if uninstalled_exe.is_some() || task_missing {
+        let install_command = uninstalled_exe
+            .as_deref()
+            .map(crate::windows_install::format_install_command)
+            .unwrap_or_else(|| "nanoctl install".to_owned());
+        if interactive_terminal() {
+            if let Some(exe) = &uninstalled_exe {
+                println!(
+                    "You are running an uninstalled nanoctl binary ({}).",
+                    exe.display()
+                );
+            } else {
+                println!("The nanoctl background service is not installed yet.");
+            }
+            if prompt_yes_no("Install nanoctl as a background service now?", true)? {
+                return crate::windows_install::run_install(
+                    crate::windows_install::InstallOptions {
+                        no_service: false,
+                        auto_update: flag_auto_update,
+                        cleanup_source: false,
+                        yes: false,
+                    },
+                    explicit_config,
+                    config_path,
+                )
+                .await;
+            }
+            bail!("run {install_command} to install and start the nanoctl background service");
+        }
+        if let Some(exe) = &uninstalled_exe {
+            bail!(
+                "you are running an uninstalled nanoctl binary ({}); run {install_command} to install and start the background service",
+                exe.display()
+            );
+        }
+        bail!(
+            "the nanoctl background service is not installed; run {install_command} to install and start it"
+        );
     }
     let config = crate::config::AgentConfig::load_or_default(config_path)?;
     let env_auto_update = env_preference("NANOCTL_AUTO_UPDATE")?;
