@@ -5767,15 +5767,13 @@ fn spawn_video_inner(
                     let wire_bytes = fragmenter.wire_bytes();
                     sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
-                        for part in 0..parts {
-                            fragmenter.write_part_into(part, &mut fragment_buf);
-                            let datagram_len =
-                                fragment_buf.len() + crate::udp_transport::UDP_HEADER_LEN;
-                            if !sink.send_video(&fragment_buf, is_idr).await? {
-                                bail!("UDP peer is unavailable");
-                            }
-                            sent += datagram_len as u64;
-                        }
+                        let Some(frame_sent) = sink
+                            .send_video_fragmenter(&fragmenter, &mut fragment_buf, is_idr)
+                            .await?
+                        else {
+                            bail!("UDP peer is unavailable");
+                        };
+                        sent = frame_sent;
                         let now = Instant::now();
                         let mut delivery = writer_stats.video_delivery.lock().unwrap();
                         let (first, _) = delivery.unwrap_or((now, now));

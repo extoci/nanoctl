@@ -1935,6 +1935,110 @@ impl UdpVideoSink {
         Ok(true)
     }
 
+    /// Sends all fragments from a zero-allocation `VideoFragmenter` while amortizing
+    /// peer lookup, packet-buffer checkout, and FEC policy evaluation once per frame.
+    pub async fn send_video_fragmenter(
+        &self,
+        fragmenter: &VideoFragmenter<'_>,
+        fragment_buf: &mut Vec<u8>,
+        is_keyframe: bool,
+    ) -> std::io::Result<Option<u64>> {
+        let Some(peer) = self.current_peer() else {
+            return Ok(None);
+        };
+        let flags = u8::from(is_keyframe);
+        let mut datagram = checkout_pooled_packet(&self.packet_pool);
+        let mut sent = 0_u64;
+
+        let fec_parts = fragmenter.parts();
+        let fec_parts_usize = usize::from(fec_parts);
+        let parity_count = if self.peer_supports_video_fec()
+            && (2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&fec_parts_usize)
+        {
+            self.fec_policy.lock().unwrap().parity_count(
+                fec_parts_usize,
+                is_keyframe,
+                Instant::now(),
+            )
+        } else {
+            0
+        };
+
+        for part in 0..fec_parts {
+            fragmenter.write_part_into(part, fragment_buf);
+            let video_msg = fragment_buf.as_slice();
+            encode_packet_into(
+                PacketKind::Video,
+                flags,
+                self.token,
+                video_msg,
+                datagram.bytes.as_mut().unwrap(),
+            );
+            let datagram_len = datagram.len();
+            self.pace_video(datagram_len, false).await;
+            if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+                crate::flight_recorder::record_udp_socket_error(
+                    crate::flight_recorder::UdpSocketErrorMeta {
+                        op: "send_video",
+                        kind: io_error_kind_label(error.kind()),
+                        raw_os_error: error.raw_os_error(),
+                        bytes: datagram_len as u32,
+                    },
+                );
+                return Err(error);
+            }
+            sent += datagram_len as u64;
+            let now = Instant::now();
+            self.repair.lock().unwrap().remember(video_msg, now);
+            if parity_count > 0
+                && let Some((seq, frag_key, part_idx, parts, chunk)) =
+                    parse_video_fragment_header(video_msg)
+            {
+                let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
+                    seq,
+                    frag_key,
+                    part_idx,
+                    parts,
+                    chunk,
+                    parity_count,
+                );
+                if let Some(batch) = parity_packets {
+                    let mut send_result = Ok(());
+                    for payload in batch.iter() {
+                        encode_packet_into(
+                            PacketKind::VideoFec,
+                            flags,
+                            self.token,
+                            payload,
+                            datagram.bytes.as_mut().unwrap(),
+                        );
+                        let fec_len = datagram.len();
+                        self.pace_video(fec_len, false).await;
+                        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+                            crate::flight_recorder::record_udp_socket_error(
+                                crate::flight_recorder::UdpSocketErrorMeta {
+                                    op: "send_video_fec",
+                                    kind: io_error_kind_label(error.kind()),
+                                    raw_os_error: error.raw_os_error(),
+                                    bytes: fec_len as u32,
+                                },
+                            );
+                            send_result = Err(error);
+                            break;
+                        }
+                        self.fec_bytes.fetch_add(fec_len as u64, Ordering::Relaxed);
+                    }
+                    self.fec_accumulator
+                        .lock()
+                        .unwrap()
+                        .recycle_parity_storage(batch.into_storage());
+                    send_result?;
+                }
+            }
+        }
+        Ok(Some(sent))
+    }
+
     async fn resend_video(&self, request: &[u8], arrival: Instant) {
         let Some(peer) = self.current_peer() else {
             return;
@@ -5448,6 +5552,170 @@ mod tests {
                 s50 / b50.max(0.001)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn send_video_fragmenter_matches_per_packet_wire_output_and_fec() {
+        async fn drain(client: &UdpSocket) -> Vec<Vec<u8>> {
+            let mut buf = [0_u8; 2048];
+            let mut packets = Vec::new();
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await
+            {
+                packets.push(buf[..n].to_vec());
+            }
+            packets
+        }
+
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let batched = UdpVideoSink::new(host.clone(), peer_addr.clone(), 77);
+        let per_packet = UdpVideoSink::new(host, peer_addr, 77);
+        batched.set_peer_caps(UDP_CAP_VIDEO_FEC);
+        per_packet.set_peer_caps(UDP_CAP_VIDEO_FEC);
+
+        let data: Vec<u8> = (0..4 * 64 + 17).map(|i| i as u8).collect();
+        let fragmenter = VideoFragmenter::new_with_sent_ms_for_test(21, true, &data, 64, 1234);
+        let mut fragment_buf = Vec::new();
+        let sent = batched
+            .send_video_fragmenter(&fragmenter, &mut fragment_buf, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent, fragmenter.wire_bytes() as u64);
+        let batched_wire = drain(&client).await;
+
+        for part in 0..fragmenter.parts() {
+            fragmenter.write_part_into(part, &mut fragment_buf);
+            assert!(per_packet.send_video(&fragment_buf, true).await.unwrap());
+        }
+        let per_packet_wire = drain(&client).await;
+
+        assert_eq!(batched_wire, per_packet_wire);
+        let fec_count = batched_wire
+            .iter()
+            .filter(|packet| decode_packet(packet).unwrap().0.kind == PacketKind::VideoFec)
+            .count();
+        assert_eq!(
+            batched_wire.len() - fec_count,
+            usize::from(fragmenter.parts())
+        );
+        assert!(fec_count > 0);
+        assert_eq!(
+            batched.fec_bytes.load(Ordering::Relaxed),
+            per_packet.fec_bytes.load(Ordering::Relaxed)
+        );
+
+        // Every fragment must be in the repair cache as soon as the frame is sent.
+        let mut request = 21_u32.to_le_bytes().to_vec();
+        request.extend_from_slice(&2_u16.to_le_bytes());
+        batched.resend_video(&request, Instant::now()).await;
+        let repaired = drain(&client).await;
+        assert_eq!(repaired.len(), 1);
+        let (hdr, payload) = decode_packet(&repaired[0]).unwrap();
+        assert_eq!(hdr.kind, PacketKind::Video);
+        fragmenter.write_part_into(2, &mut fragment_buf);
+        assert_eq!(payload, fragment_buf.as_slice());
+
+        peer_addr_none_returns_unavailable(&fragmenter).await;
+    }
+
+    async fn peer_addr_none_returns_unavailable(fragmenter: &VideoFragmenter<'_>) {
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let sink = UdpVideoSink::new(host, Arc::new(RwLock::new(None)), 77);
+        let mut fragment_buf = Vec::new();
+        assert_eq!(
+            sink.send_video_fragmenter(fragmenter, &mut fragment_buf, true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --features media udp_transport::tests::benchmark_send_video_frame_loopback -- --ignored --nocapture"]
+    async fn benchmark_send_video_frame_loopback() {
+        let host = Arc::new(
+            bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap(),
+        );
+        let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer_addr = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let sink = UdpVideoSink::new(host, peer_addr, 99);
+        sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+
+        // Drain loopback socket on a background task so OS receive buffers never stall sends.
+        let drain_client = Arc::clone(&client);
+        let drain = tokio::spawn(async move {
+            let mut buf = [0_u8; 2048];
+            while drain_client.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        let workloads = [
+            ("1080p60 delta    ( 30 frags)", 30_usize, false),
+            ("1080p60 keyframe (150 frags)", 150_usize, true),
+            ("4K60    delta    ( 80 frags)", 80_usize, false),
+            ("4K60    keyframe (375 frags)", 375_usize, true),
+        ];
+
+        let mut seq = 1_u32;
+        let mut fragment_buf = Vec::new();
+        for (label, parts, is_key) in workloads {
+            let data: Vec<u8> = (0..parts * UDP_VIDEO_CHUNK)
+                .map(|i| (i * 31) as u8)
+                .collect();
+            let iters = 80usize;
+            let mut old_us = Vec::with_capacity(iters);
+            let mut new_us = Vec::with_capacity(iters);
+
+            for _ in 0..iters {
+                let fragmenter = VideoFragmenter::new(seq, is_key, &data, UDP_VIDEO_CHUNK);
+                seq = seq.wrapping_add(1);
+                sink.start_video_frame(fragmenter.wire_bytes(), 1_000_000, is_key);
+                let start = Instant::now();
+                for part in 0..fragmenter.parts() {
+                    fragmenter.write_part_into(part, &mut fragment_buf);
+                    sink.send_video(&fragment_buf, is_key).await.unwrap();
+                }
+                old_us.push(start.elapsed().as_nanos() as f64 / 1000.0);
+                sink.finish_video_frame();
+            }
+
+            for _ in 0..iters {
+                let fragmenter = VideoFragmenter::new(seq, is_key, &data, UDP_VIDEO_CHUNK);
+                seq = seq.wrapping_add(1);
+                sink.start_video_frame(fragmenter.wire_bytes(), 1_000_000, is_key);
+                let start = Instant::now();
+                sink.send_video_fragmenter(&fragmenter, &mut fragment_buf, is_key)
+                    .await
+                    .unwrap();
+                new_us.push(start.elapsed().as_nanos() as f64 / 1000.0);
+                sink.finish_video_frame();
+            }
+
+            old_us.sort_by(|a, b| a.total_cmp(b));
+            new_us.sort_by(|a, b| a.total_cmp(b));
+            let old_p50 = old_us[iters / 2];
+            let new_p50 = new_us[iters / 2];
+            let old_p95 = old_us[(iters * 95) / 100];
+            let new_p95 = new_us[(iters * 95) / 100];
+            println!(
+                "{label} | old P50={old_p50:.1}us P95={old_p95:.1}us | new P50={new_p50:.1}us P95={new_p95:.1}us ({:.2}x)",
+                old_p50 / new_p50.max(0.01)
+            );
+        }
+
+        drain.abort();
     }
 }
 
