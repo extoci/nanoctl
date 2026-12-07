@@ -404,6 +404,17 @@ fn is_at_current_wheel(bytes: &[u8]) -> bool {
     bytes.len() == payload_len + 1 && bytes[payload_len] == 0x40
 }
 
+fn is_repeat_key_input(bytes: &[u8]) -> bool {
+    matches!(bytes.first().copied(), Some(5 | 13))
+        && bytes.get(1).is_some_and(|flags| flags & 2 != 0)
+}
+
+fn is_sequenced_critical_input(bytes: &[u8], sequenced_wheel_input: bool) -> bool {
+    (matches!(bytes.first().copied(), Some(3 | 5 | 7 | 13))
+        || (sequenced_wheel_input && is_at_current_wheel(bytes)))
+        && !is_repeat_key_input(bytes)
+}
+
 fn send_critical_input_retry_wave(
     retries: &mut VecDeque<(Vec<u8>, u8)>,
     mut send: impl FnMut(&[u8]),
@@ -1329,13 +1340,11 @@ async fn connect_once(
                                     player.set_enabled(b[1] != 0);
                                 }
                             }
-                            let at_current_wheel = sequenced_wheel_input && is_at_current_wheel(&b);
                             if uses_direct_udp_input(&b, sequenced_wheel_input) {
                                 let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
                                 let _ = socket.send(&pkt).await;
                             } else {
-                                let critical = matches!(kind, 3 | 5 | 7 | 13) || at_current_wheel;
-                                let (payload, udp_copy) = if sequenced_input && critical {
+                                let (payload, udp_copy) = if sequenced_input && is_sequenced_critical_input(&b, sequenced_wheel_input) {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
                                     sequenced.push(20);
                                     sequenced.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
@@ -4404,6 +4413,22 @@ mod tests {
         assert!(!uses_direct_udp_input(&wheel, true));
         let absolute = crate::protocol::encode_wheel(0.5, 0.5, 0.0, -100.0);
         assert!(uses_direct_udp_input(&absolute, true));
+    }
+
+    #[test]
+    fn repeated_keys_stay_off_the_sequenced_critical_path() {
+        let fresh = crate::protocol::encode_key(true, false, "KeyW", "w").unwrap();
+        let repeat = crate::protocol::encode_key(true, true, "KeyW", "w").unwrap();
+        let release = crate::protocol::encode_key(false, false, "KeyW", "w").unwrap();
+        let wheel = crate::protocol::encode_wheel_relative(0.0, -100.0);
+        let positioned = crate::protocol::encode_wheel(0.5, 0.5, 0.0, -100.0);
+        for supported in [false, true] {
+            assert!(is_sequenced_critical_input(&fresh, supported));
+            assert!(!is_sequenced_critical_input(&repeat, supported));
+            assert!(is_sequenced_critical_input(&release, supported));
+            assert_eq!(is_sequenced_critical_input(&wheel, supported), supported);
+            assert!(!is_sequenced_critical_input(&positioned, supported));
+        }
     }
 
     #[test]
