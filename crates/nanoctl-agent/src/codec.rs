@@ -91,6 +91,16 @@ fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<
     if bytes.len() > 32 * 1024 * 1024 {
         bail!("access unit exceeds the size limit");
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if bytes.len() >= 64 && is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` verified AVX2 support.
+        return unsafe { visit_annex_b_nal_headers_avx2(bytes, visit) };
+    }
+    visit_annex_b_nal_headers_scalar(bytes, &mut visit)
+}
+
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+fn visit_annex_b_nal_headers_scalar(bytes: &[u8], visit: &mut impl FnMut(u8)) -> Result<()> {
     let mut found = false;
     let mut offset = 0_usize;
     let len = bytes.len();
@@ -115,6 +125,75 @@ fn visit_annex_b_nal_headers(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<
             offset += 1;
         }
     }
+    if !found {
+        bail!("access unit contains no Annex-B NAL units");
+    }
+    Ok(())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+#[target_feature(enable = "avx2")]
+unsafe fn visit_annex_b_nal_headers_avx2(bytes: &[u8], mut visit: impl FnMut(u8)) -> Result<()> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let ones = _mm256_set1_epi8(1);
+    let mut found = false;
+    // Earliest index where the trailing `0x01` of a `[0, 0, 1]` start code may appear.
+    let mut min_one = 2_usize;
+    let mut chunk_start = 2_usize;
+
+    while chunk_start + 32 <= len {
+        // SAFETY: `chunk_start + 32 <= len`, so 32 bytes from `ptr.add(chunk_start)` are in bounds.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(chunk_start).cast()) };
+        let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, ones)) as u32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let pos = chunk_start + bit;
+            if pos < min_one {
+                continue;
+            }
+            // SAFETY: `pos >= 2` and `pos < len`.
+            if unsafe { *ptr.add(pos - 2) == 0 && *ptr.add(pos - 1) == 0 } {
+                let header = pos + 1;
+                if header >= len {
+                    bail!("access unit ends after a start code");
+                }
+                found = true;
+                // SAFETY: `header < len`.
+                visit(unsafe { *ptr.add(header) });
+                min_one = header + 3;
+            }
+        }
+        chunk_start += 32;
+    }
+
+    let mut offset = chunk_start.max(min_one).saturating_sub(2);
+    while offset + 2 < len {
+        let b2 = bytes[offset + 2];
+        if b2 > 1 {
+            offset += 3;
+            continue;
+        }
+        if b2 == 1 && bytes[offset] == 0 && bytes[offset + 1] == 0 {
+            let header = offset + 3;
+            let Some(&byte) = bytes.get(header) else {
+                bail!("access unit ends after a start code");
+            };
+            found = true;
+            visit(byte);
+            offset = header + 1;
+        } else {
+            offset += 1;
+        }
+    }
+
     if !found {
         bail!("access unit contains no Annex-B NAL units");
     }
@@ -626,6 +705,102 @@ mod tests {
                 fast_us[(iters * 95) / 100],
                 ref_us[iters / 2] / fast_us[iters / 2],
             );
+            let mut scalar_us = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                let mut key = false;
+                let ok = visit_annex_b_nal_headers_scalar(&au, &mut |h| {
+                    if h & 0x1f == 5 {
+                        key = true;
+                    }
+                })
+                .is_ok()
+                    && key;
+                std::hint::black_box(ok);
+                scalar_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            scalar_us.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "{label} | scalar-BM3 P50={:.2}us P95={:.2}us | avx2 P50={:.2}us P95={:.2}us ({:.2}x)",
+                scalar_us[iters / 2],
+                scalar_us[(iters * 95) / 100],
+                fast_us[iters / 2],
+                fast_us[(iters * 95) / 100],
+                scalar_us[iters / 2] / fast_us[iters / 2],
+            );
+        }
+    }
+
+    #[test]
+    fn avx2_annex_b_matches_scalar_across_edge_cases() {
+        let mut cases: Vec<Vec<u8>> = vec![
+            // Start code right at every offset mod 32 around chunk boundaries.
+            (0..96)
+                .map(|boundary| {
+                    let mut v = vec![0xaa; 160];
+                    v[boundary] = 0;
+                    v[boundary + 1] = 0;
+                    v[boundary + 2] = 1;
+                    v[boundary + 3] = 0x65;
+                    v
+                })
+                .collect::<Vec<_>>(),
+            // Back-to-back start codes and zero-byte NAL headers (must not overlap).
+            vec![
+                {
+                    let mut v = vec![0x55; 128];
+                    v[30..38].copy_from_slice(&[0, 0, 1, 0, 0, 1, 0x65, 0x11]);
+                    v[62..70].copy_from_slice(&[0, 0, 0, 1, 0x67, 0, 0, 1]);
+                    v[70] = 0x68;
+                    v
+                },
+                // Trailing start code with no header byte (must error in both).
+                {
+                    let mut v = vec![0x77; 96];
+                    v[0..4].copy_from_slice(&[0, 0, 1, 0x67]);
+                    let n = v.len();
+                    v[n - 3..].copy_from_slice(&[0, 0, 1]);
+                    v
+                },
+                // No start codes at all (must error in both).
+                vec![0x01; 128],
+                // Dense 0x01 bytes with occasional true start codes.
+                {
+                    let mut v = vec![0x01; 256];
+                    v[0..4].copy_from_slice(&[0, 0, 1, 0x41]);
+                    v[63..67].copy_from_slice(&[0, 0, 1, 0x67]);
+                    v[252..256].copy_from_slice(&[0, 0, 1, 0x65]);
+                    v
+                },
+            ],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        // Pseudo-random fuzz with injected start codes at varied alignments.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..64 {
+            let len = 64 + ((state >> 16) as usize % 512);
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                v.push(((state >> 56) as u8) % 5);
+            }
+            cases.push(v);
+        }
+
+        for case in &cases {
+            let mut scalar = Vec::new();
+            let scalar_res = visit_annex_b_nal_headers_scalar(case, &mut |b| scalar.push(b));
+            let mut dispatch = Vec::new();
+            let dispatch_res = visit_annex_b_nal_headers(case, |b| dispatch.push(b));
+            assert_eq!(scalar_res.is_ok(), dispatch_res.is_ok());
+            if scalar_res.is_ok() {
+                assert_eq!(scalar, dispatch);
+            }
         }
     }
 }
