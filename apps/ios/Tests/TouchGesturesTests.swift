@@ -240,7 +240,7 @@ final class TouchGesturesTests: XCTestCase {
     }
 
     func testRelativeModeEmitsUnboundedRelativeDeltasForBothTouchModes() {
-        for mode in TouchMode.allCases {
+        for mode in [TouchMode.trackpad, .direct] {
             let g = setup(mode, area: nil, pointerSensitivity: 1)
             g.relativeMode = true
             let startCursor = g.cursor
@@ -260,6 +260,20 @@ final class TouchGesturesTests: XCTestCase {
             XCTAssertGreaterThan(moves[1].deltaX, 700)
             XCTAssertGreaterThan(moves[1].deltaY, 75)
         }
+    }
+
+    func testRelativeModeLeavesPinchModeAsViewOnlyControl() {
+        let g = setup(.pinch, area: nil, pointerSensitivity: 1)
+        g.relativeMode = true
+
+        g.down(sample(1, 0, 0, 0))
+        g.move(sample(1, 400, 100, 1000))
+        g.up(sample(1, 400, 100, 1500))
+        g.down(sample(1, 50, 50, 1600))
+        g.up(sample(1, 50, 50, 1650))
+
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertTrue(buttons.isEmpty)
     }
 
     func testRelativeModeRetainsSubPixelMotionAndResetsOnNewContact() {
