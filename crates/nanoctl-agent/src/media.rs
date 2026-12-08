@@ -2623,10 +2623,14 @@ impl CaptureEncoder {
         }
         #[cfg(target_os = "windows")]
         {
+            static DUMP_PATH: OnceLock<Option<String>> = OnceLock::new();
             static DUMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if let Ok(path) = std::env::var("NANOCTL_DUMP_FRAME")
-                && !path.is_empty()
-            {
+            let dump_path = DUMP_PATH.get_or_init(|| {
+                std::env::var("NANOCTL_DUMP_FRAME")
+                    .ok()
+                    .filter(|path| !path.is_empty())
+            });
+            if let Some(path) = dump_path.as_deref() {
                 let n = DUMPED.fetch_add(1, Ordering::Relaxed);
                 if n < 3 {
                     let p = path.replace(".png", &format!("{n}.png"));
