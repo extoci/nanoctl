@@ -941,11 +941,13 @@ impl InputController {
             return true;
         }
         let sequence = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
-        self.sequenced.ready_batch_all(
-            sequence,
-            &bytes[5..],
-            crate::session_input::is_low_latency_input,
-        )
+        self.sequenced
+            .ready_batch_all(sequence, &bytes[5..], |payload: &[u8]| {
+                payload
+                    .first()
+                    .copied()
+                    .is_some_and(crate::session_input::is_bounded_sequenced_kind)
+            })
     }
 
     fn dispatch_sequenced(&mut self, bytes: &[u8]) -> Result<Option<String>> {

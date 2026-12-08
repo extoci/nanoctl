@@ -897,6 +897,13 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && (critical[1] & 0x03) <= 2
 }
 
+/// Sequenced kinds that are a few SendInput calls at most: button, wheel,
+/// key, release-all and extended key. Text stays on the blocking pool.
+#[cfg(any(feature = "media", test))]
+pub(crate) fn is_bounded_sequenced_kind(kind: u8) -> bool {
+    matches!(kind, 3 | 4 | 5 | 7 | 13)
+}
+
 #[cfg(any(feature = "media", test))]
 pub(crate) fn is_low_latency_input(bytes: &[u8]) -> bool {
     // Input wire v3 pointer/key packets are a few SendInput calls at most.
@@ -905,7 +912,7 @@ pub(crate) fn is_low_latency_input(bytes: &[u8]) -> bool {
     if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
         // Sequenced text can inject an unbounded string; keep it on the
         // blocking input pool while bounded keys/clicks stay low-latency.
-        return matches!(bytes.get(5).copied(), Some(3 | 5 | 7 | 13));
+        return bytes.get(5).copied().is_some_and(is_bounded_sequenced_kind);
     }
     matches!(bytes.first().copied(), Some(1 | 3 | 4 | 5 | 13 | 14))
 }
@@ -1511,6 +1518,17 @@ mod tests {
             5,
             0
         ]));
+        for kind in [3, 4, 7, 13] {
+            assert!(is_low_latency_input(&[
+                BINARY_SEQUENCED_INPUT,
+                0,
+                0,
+                0,
+                0,
+                kind,
+                0
+            ]));
+        }
         assert!(!is_low_latency_input(&[
             BINARY_SEQUENCED_INPUT,
             0,
