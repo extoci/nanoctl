@@ -90,15 +90,18 @@ pub(crate) struct DeltaAccumulator {
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl DeltaAccumulator {
     pub(crate) fn add(&self, dx: f64, dy: f64) {
-        if !dx.is_finite() || !dy.is_finite() {
+        if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        {
+        let should_wake = {
             let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
             delta.0 += dx;
             delta.1 += dy;
+            (delta.0 as i32) != 0 || (delta.1 as i32) != 0
+        };
+        if should_wake {
+            self.wake.notify_one();
         }
-        self.wake.notify_one();
     }
 
     fn take(&self, delta: &mut (f64, f64)) -> (i32, i32) {
@@ -517,5 +520,83 @@ mod tests {
         deltas.add(0.25, -0.25);
         assert_eq!(deltas.drain(), (1, -1));
         assert_eq!(deltas.drain(), (0, 0));
+    }
+
+    #[test]
+    fn zero_and_subpixel_deltas_do_not_spurious_wake_waiter() {
+        let deltas = std::sync::Arc::new(DeltaAccumulator::default());
+        let producer = deltas.clone();
+        let handle = std::thread::spawn(move || {
+            // Zero-delta WM_INPUT packets (clicks/wheels) and subpixel motion below 1px
+            // must not wake the waiter until a full integer pixel accumulates.
+            for _ in 0..10 {
+                producer.add(0.0, 0.0);
+            }
+            producer.add(0.25, -0.25);
+            producer.add(0.25, -0.25);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            producer.add(0.5, -0.5);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            deltas.wait_and_drain(std::time::Duration::from_secs(2), || false),
+            (1, -1)
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(15));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_pointer_lock_zero_delta_and_subpixel_fast_path() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let deltas = DeltaAccumulator::default();
+        let iterations = 200_000usize;
+
+        // Baseline: lock + notify_one on every event (including 0,0 WM_INPUT button/wheel events)
+        let t0 = Instant::now();
+        for i in 0..iterations {
+            let (dx, dy) = if i % 4 == 0 {
+                (0.0, 0.0)
+            } else if i % 4 == 1 {
+                (0.25, -0.25)
+            } else {
+                (1.0, -1.0)
+            };
+            {
+                let mut d = deltas.delta.lock().unwrap();
+                d.0 += dx;
+                d.1 += dy;
+            }
+            deltas.wake.notify_one();
+            if i % 4 == 3 {
+                black_box(deltas.drain());
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = deltas.drain();
+
+        // New path: early-return on (0.0, 0.0) and only notify_one when integer pixel ready
+        let t1 = Instant::now();
+        for i in 0..iterations {
+            let (dx, dy) = if i % 4 == 0 {
+                (0.0, 0.0)
+            } else if i % 4 == 1 {
+                (0.25, -0.25)
+            } else {
+                (1.0, -1.0)
+            };
+            deltas.add(dx, dy);
+            if i % 4 == 3 {
+                black_box(deltas.drain());
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[pointer-lock-add] {iterations} mixed WM_INPUT events: old={old_ms:.2}ms new={new_ms:.2}ms speedup={:.2}x",
+            old_ms / new_ms
+        );
     }
 }
