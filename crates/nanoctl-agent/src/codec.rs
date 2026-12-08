@@ -414,18 +414,24 @@ pub fn prepend_av1_sequence_header(sequence_header: &[u8], access_unit: &mut Vec
 
 /// Inserts a cached AV1 `OBU_SEQUENCE_HEADER` at a precomputed offset (immediately
 /// after any leading `OBU_TEMPORAL_DELIMITER`) without re-parsing the leading OBU.
+/// Shifts bytes in place so recycled output buffers with spare capacity avoid a
+/// fresh heap allocation and OS page faults on large keyframes.
 #[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
 pub fn prepend_av1_sequence_header_at(
     sequence_header: &[u8],
     insert_at: usize,
     access_unit: &mut Vec<u8>,
 ) {
-    let insert_at = insert_at.min(access_unit.len());
-    let mut rebuilt = Vec::with_capacity(access_unit.len() + sequence_header.len());
-    rebuilt.extend_from_slice(&access_unit[..insert_at]);
-    rebuilt.extend_from_slice(sequence_header);
-    rebuilt.extend_from_slice(&access_unit[insert_at..]);
-    *access_unit = rebuilt;
+    if sequence_header.is_empty() {
+        return;
+    }
+    let old_len = access_unit.len();
+    let insert_at = insert_at.min(old_len);
+    let seq_len = sequence_header.len();
+    access_unit.reserve(seq_len);
+    access_unit.resize(old_len + seq_len, 0);
+    access_unit.copy_within(insert_at..old_len, insert_at + seq_len);
+    access_unit[insert_at..insert_at + seq_len].copy_from_slice(sequence_header);
 }
 
 /// Whether an encoded access unit starts with a coded keyframe, even if the
@@ -1013,6 +1019,126 @@ mod tests {
             buf.extend_from_slice(&[0, 0, 1]);
             assert!(annex_b_nal_headers(&buf).is_err());
             assert!(scalar_headers(&buf).is_none());
+        }
+    }
+
+    #[test]
+    fn prepend_av1_sequence_header_at_inserts_in_place_without_reallocating() {
+        let seq = [
+            0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+        ];
+        // Pre-warmed recycled buffer with spare capacity: pointer must not move.
+        let mut au = Vec::with_capacity(256 * 1024);
+        au.extend_from_slice(&[0x12, 0x00]); // OBU_TEMPORAL_DELIMITER
+        au.extend_from_slice(&[0x32, 0x04, 0x00, 0x11, 0x22, 0x33]); // OBU_FRAME
+        let ptr_before = au.as_ptr();
+
+        prepend_av1_sequence_header_at(&seq, 2, &mut au);
+        assert_eq!(au.as_ptr(), ptr_before);
+        assert_eq!(&au[..2], &[0x12, 0x00]);
+        assert_eq!(&au[2..2 + seq.len()], &seq);
+        assert_eq!(&au[2 + seq.len()..], &[0x32, 0x04, 0x00, 0x11, 0x22, 0x33]);
+
+        // Empty sequence header is a no-op.
+        let snapshot = au.clone();
+        prepend_av1_sequence_header_at(&[], 2, &mut au);
+        assert_eq!(au, snapshot);
+
+        // insert_at == 0 prepends at start; insert_at past len appends at end.
+        let mut no_td = vec![0x32, 0x02, 0x00, 0xaa];
+        prepend_av1_sequence_header_at(&seq, 0, &mut no_td);
+        assert_eq!(&no_td[..seq.len()], &seq);
+        assert_eq!(&no_td[seq.len()..], &[0x32, 0x02, 0x00, 0xaa]);
+
+        let mut clamped = vec![0x12, 0x00];
+        prepend_av1_sequence_header_at(&seq, 999, &mut clamped);
+        assert_eq!(&clamped[..2], &[0x12, 0x00]);
+        assert_eq!(&clamped[2..], &seq);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media codec::tests::benchmark_prepend_av1_sequence_header_inplace -- --ignored --nocapture"]
+    fn benchmark_prepend_av1_sequence_header_inplace() {
+        use std::time::Instant;
+
+        let seq = [
+            0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+        ];
+        // Realistic gaming AV1 forced-IDR sizes (1080p60 through 4K60 heavy IDR)
+        // stored in warm recycled encoder output buffers.
+        let workloads = [
+            ("1080p60 AV1 forced IDR (180 KB)", 180 * 1024usize),
+            ("1440p120 AV1 forced IDR (300 KB)", 300 * 1024usize),
+            ("4K60 AV1 forced IDR     (450 KB)", 450 * 1024usize),
+            ("4K60 AV1 heavy IDR      (900 KB)", 900 * 1024usize),
+        ];
+        let iters_per_block = 300usize;
+        let blocks = 4usize;
+
+        for (label, len) in workloads {
+            let mut rng = 0x7f4a_7c15_u32;
+            let mut template = Vec::with_capacity(len);
+            template.extend_from_slice(&[0x12, 0x00]);
+            for _ in 2..len {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                template.push(rng as u8);
+            }
+
+            let mut alloc_ns = Vec::with_capacity(iters_per_block * blocks);
+            let mut inplace_ns = Vec::with_capacity(iters_per_block * blocks);
+            // Warm recycled buffer with spare capacity for sequence header.
+            let mut warm = Vec::with_capacity(len + 64);
+
+            let run_alloc = |out: &mut Vec<u64>| {
+                for _ in 0..iters_per_block {
+                    let mut au = Vec::with_capacity(len + 64);
+                    au.extend_from_slice(&template);
+                    let start = Instant::now();
+                    let insert_at = 2usize.min(au.len());
+                    let mut rebuilt = Vec::with_capacity(au.len() + seq.len());
+                    rebuilt.extend_from_slice(&au[..insert_at]);
+                    rebuilt.extend_from_slice(&seq);
+                    rebuilt.extend_from_slice(&au[insert_at..]);
+                    au = rebuilt;
+                    std::hint::black_box(&au);
+                    out.push(start.elapsed().as_nanos() as u64);
+                }
+            };
+            let run_inplace = |warm: &mut Vec<u8>, out: &mut Vec<u64>| {
+                for _ in 0..iters_per_block {
+                    warm.clear();
+                    warm.extend_from_slice(&template);
+                    let start = Instant::now();
+                    prepend_av1_sequence_header_at(&seq, 2, warm);
+                    std::hint::black_box(&*warm);
+                    out.push(start.elapsed().as_nanos() as u64);
+                }
+            };
+
+            for b in 0..blocks {
+                if b % 2 == 0 {
+                    run_alloc(&mut alloc_ns);
+                    run_inplace(&mut warm, &mut inplace_ns);
+                } else {
+                    run_inplace(&mut warm, &mut inplace_ns);
+                    run_alloc(&mut alloc_ns);
+                }
+            }
+
+            alloc_ns.sort_unstable();
+            inplace_ns.sort_unstable();
+            let n = alloc_ns.len();
+            let a_p50 = alloc_ns[n / 2] as f64 / 1_000.0;
+            let a_p95 = alloc_ns[(n * 95) / 100] as f64 / 1_000.0;
+            let i_p50 = inplace_ns[n / 2] as f64 / 1_000.0;
+            let i_p95 = inplace_ns[(n * 95) / 100] as f64 / 1_000.0;
+            println!(
+                "AV1_PREPEND {label} | alloc P50={a_p50:6.2}us P95={a_p95:6.2}us | inplace P50={i_p50:6.2}us P95={i_p95:6.2}us | speedup={:.2}x (P95 {:.2}x)",
+                a_p50 / i_p50.max(0.01),
+                a_p95 / i_p95.max(0.01),
+            );
         }
     }
 }
