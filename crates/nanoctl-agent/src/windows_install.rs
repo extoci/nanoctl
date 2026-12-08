@@ -1,10 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::fs;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct InstallOptions {
     pub no_service: bool,
@@ -13,6 +16,7 @@ pub(crate) struct InstallOptions {
     pub yes: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UninstallOptions {
     pub purge: bool,
@@ -42,7 +46,7 @@ pub(crate) fn installed_binary_path() -> Result<PathBuf> {
     Ok(install_root()?.join("nanoctl.exe"))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn normalize_windows_path(path: &Path) -> String {
     let resolved = fs::canonicalize(path)
         .or_else(|_| std::path::absolute(path))
