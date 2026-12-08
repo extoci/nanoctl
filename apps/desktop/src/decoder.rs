@@ -337,6 +337,7 @@ unsafe extern "C" {
     static kCVImageBufferYCbCrMatrix_ITU_R_601_4: CFStringRef;
     static kCVImageBufferYCbCrMatrix_SMPTE_240M_1995: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_2020: CFStringRef;
+    fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -449,6 +450,28 @@ impl OutputOrder {
         true
     }
 }
+fn validate_gpui_pixel_buffer(pixel: &CVPixelBuffer) -> Result<(), &'static str> {
+    if pixel.get_pixel_format() != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+        return Err("unexpected pixel format");
+    }
+    if !pixel.is_planar() || pixel.get_plane_count() < 2 {
+        return Err("missing bi-planar layout");
+    }
+    if pixel.get_width() == 0
+        || pixel.get_height() == 0
+        || pixel.get_width_of_plane(0) == 0
+        || pixel.get_height_of_plane(0) == 0
+        || pixel.get_width_of_plane(1) == 0
+        || pixel.get_height_of_plane(1) == 0
+    {
+        return Err("empty plane dimensions");
+    }
+    if unsafe { CVPixelBufferGetIOSurface(pixel.as_concrete_TypeRef()) }.is_null() {
+        return Err("missing IOSurface backing");
+    }
+    Ok(())
+}
+
 extern "C" fn decoded(
     refcon: *mut c_void,
     source: *mut c_void,
@@ -486,11 +509,18 @@ extern "C" fn decoded(
     if !output_order.accept(generation, seq) {
         return;
     }
-    unsafe {
+    let pixel = unsafe {
         CVPixelBufferRetain(image);
-        let pixel = CVPixelBuffer::wrap_under_create_rule(image);
-        let _ = state.sender.send(Ok(SendFrame(pixel)));
+        CVPixelBuffer::wrap_under_create_rule(image)
+    };
+    if let Err(reason) = validate_gpui_pixel_buffer(&pixel) {
+        state.record_fault(generation, -12909);
+        let _ = state.sender.send(Err(format!(
+            "VideoToolbox output incompatible with Metal surface ({reason})"
+        )));
+        return;
     }
+    let _ = state.sender.send(Ok(SendFrame(pixel)));
 }
 
 const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
@@ -1695,6 +1725,29 @@ mod tests {
         names.iter().map(|name| (*name).to_string()).collect()
     }
 
+    fn iosurface_buffer_attributes() -> CFDictionary<CFString, CFType> {
+        let empty_iosurface: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[]);
+        unsafe {
+            let iosurface_key = CFString::wrap_under_get_rule(kCVPixelBufferIOSurfacePropertiesKey);
+            let metal_key = CFString::wrap_under_get_rule(kCVPixelBufferMetalCompatibilityKey);
+            CFDictionary::from_CFType_pairs(&[
+                (iosurface_key, empty_iosurface.as_CFType()),
+                (metal_key, CFBoolean::true_value().as_CFType()),
+            ])
+        }
+    }
+
+    fn iosurface_nv12_pixel(width: usize, height: usize) -> CVPixelBuffer {
+        let attributes = iosurface_buffer_attributes();
+        CVPixelBuffer::new(
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            width,
+            height,
+            Some(&attributes),
+        )
+        .expect("create IOSurface-backed NV12 full-range buffer")
+    }
+
     #[test]
     fn av1_leb128_accepts_padding_through_eight_bytes_and_rejects_overflow() {
         for length in 6..=8 {
@@ -1927,13 +1980,7 @@ mod tests {
         assert!(receiver.recv().unwrap().err().unwrap().contains("-12909"));
         assert!(!decoder.state.accepts_generation(generation));
         callback_fault(&decoder, generation, -1);
-        let pixel = CVPixelBuffer::new(
-            core_video::pixel_buffer::kCVPixelFormatType_32BGRA,
-            2,
-            2,
-            None,
-        )
-        .unwrap();
+        let pixel = iosurface_nv12_pixel(64, 64);
         callback_frame(&decoder, generation, 2, &pixel);
         assert!(receiver.try_recv().is_err());
         // Callback never invalidates the session or changes recovery state.
@@ -1953,6 +2000,31 @@ mod tests {
         assert!(decoder.poll_error().is_ok());
         callback_frame(&decoder, generation + 1, 1, &pixel);
         assert!(receiver.recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn incompatible_callback_frame_records_fault_for_owner_without_invalidate() {
+        let (sender, receiver) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::H264, sender);
+        decoder.awaiting_keyframe = false;
+        let generation = decoder.state.generation.load(Ordering::Acquire);
+        let invalid =
+            CVPixelBuffer::new(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 64, 64, None)
+                .expect("create non-IOSurface NV12 buffer");
+
+        callback_frame(&decoder, generation, 1, &invalid);
+        let error = receiver.recv().unwrap().err().unwrap();
+        assert!(error.contains("missing IOSurface backing"));
+        assert!(!decoder.state.accepts_generation(generation));
+        assert_eq!(decoder.state.generation.load(Ordering::Acquire), generation);
+        assert!(!decoder.awaiting_keyframe);
+        assert!(decoder.session.is_null());
+        assert!(decoder.format.is_null());
+
+        let owner_error = decoder.poll_error().unwrap_err();
+        assert!(owner_error.to_string().contains("-12909"));
+        assert!(decoder.awaiting_keyframe);
+        assert!(decoder.state.accepts_generation(generation + 1));
     }
 
     #[test]
@@ -2279,5 +2351,28 @@ mod tests {
         assert!(avcc_into(&res_change, Codec::Hevc, &mut params, &mut out));
         assert!(params.is_complete(Codec::Hevc));
         assert_eq!(params.sps.as_deref(), Some(&[0x42, 1, 21][..]));
+    }
+
+    #[test]
+    fn validate_gpui_pixel_buffer_rejects_incompatible_buffers() {
+        let valid = iosurface_nv12_pixel(64, 64);
+        assert_eq!(validate_gpui_pixel_buffer(&valid), Ok(()));
+
+        let no_iosurface =
+            CVPixelBuffer::new(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 64, 64, None)
+                .expect("create non-IOSurface NV12 buffer");
+        assert_eq!(
+            validate_gpui_pixel_buffer(&no_iosurface),
+            Err("missing IOSurface backing")
+        );
+
+        let iosurface_attrs = iosurface_buffer_attributes();
+        let video_range =
+            CVPixelBuffer::new(u32::from_be_bytes(*b"420v"), 64, 64, Some(&iosurface_attrs))
+                .expect("create video-range NV12 buffer");
+        assert_eq!(
+            validate_gpui_pixel_buffer(&video_range),
+            Err("unexpected pixel format")
+        );
     }
 }
