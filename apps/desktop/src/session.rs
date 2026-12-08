@@ -96,13 +96,31 @@ impl SessionEvents {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug)]
+pub struct RelativeInputReceipt(Arc<tokio::sync::Notify>);
+
+#[cfg(any(target_os = "windows", test))]
+impl RelativeInputReceipt {
+    pub(crate) fn new(notify: Arc<tokio::sync::Notify>) -> Self {
+        Self(notify)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for RelativeInputReceipt {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     Input(Vec<u8>),
     #[cfg(any(target_os = "windows", test))]
     RelativeInput {
-        bytes: Vec<u8>,
-        processed: Sender<()>,
+        bytes: [u8; 5],
+        processed: RelativeInputReceipt,
     },
     ControlJson(String),
     ClipboardText(String),

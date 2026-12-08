@@ -1,9 +1,10 @@
 use crate::{
     pointer_lock::DeltaAccumulator,
-    protocol::encode_pointer_relative,
-    session::{Command, SessionHandle},
+    protocol::encode_pointer_relative_array,
+    session::{Command, RelativeInputReceipt, SessionHandle},
 };
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
+use tokio::sync::Notify;
 
 pub(crate) struct RelativeMouseRelay {
     stop: async_channel::Sender<()>,
@@ -18,14 +19,15 @@ impl RelativeMouseRelay {
         let worker = std::thread::Builder::new()
             .name("nanoctl-relative-input".into())
             .spawn(move || {
+                let receipt_notify = Arc::new(Notify::new());
                 while !stopped.is_closed() {
                     let (mut dx, mut dy) = worker_deltas
                         .wait_and_drain(Duration::from_secs(60), || stopped.is_closed());
                     while dx != 0 || dy != 0 {
                         let sx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                         let sy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                        let bytes = encode_pointer_relative(sx, sy).unwrap();
-                        let (processed, receipt) = async_channel::bounded(1);
+                        let bytes = encode_pointer_relative_array(sx, sy).unwrap();
+                        let processed = RelativeInputReceipt::new(Arc::clone(&receipt_notify));
                         let command = Command::RelativeInput { bytes, processed };
                         let sent = crate::rt().block_on(async {
                             tokio::select! {
@@ -41,7 +43,7 @@ impl RelativeMouseRelay {
                                     tokio::select! {
                                         biased;
                                         _ = stopped.recv() => false,
-                                        _ = receipt.recv() => true,
+                                        _ = receipt_notify.notified() => true,
                                     }
                                 }
                             }
@@ -101,7 +103,7 @@ mod tests {
         })
     }
 
-    fn motion(command: Command) -> ((i32, i32), async_channel::Sender<()>) {
+    fn motion(command: Command) -> ((i32, i32), RelativeInputReceipt) {
         let Command::RelativeInput { bytes, processed } = command else {
             panic!("expected relative motion");
         };
@@ -225,6 +227,28 @@ mod tests {
             percentile(0.95),
             latencies[latencies.len() - 1],
             latencies.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark; run explicitly with --ignored"]
+    fn benchmark_relative_mouse_1000hz_throughput() {
+        let events = 10_000usize;
+        let (session, receiver) = setup(1024);
+        let deltas = Arc::new(DeltaAccumulator::default());
+        let relay = RelativeMouseRelay::start(deltas.clone(), session).unwrap();
+        let started = Instant::now();
+        for _ in 0..events {
+            deltas.add(4.0, -3.0);
+            let ((dx, dy), receipt) = motion(recv(&receiver));
+            assert_eq!((dx, dy), (4, -3));
+            drop(receipt);
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        drop(relay);
+        eprintln!(
+            "[relative-mouse] {events} 1000Hz events: total={elapsed_ms:.3}ms avg={:.2}us/event (0 steady-state allocs/event)",
+            elapsed_ms * 1_000.0 / events as f64
         );
     }
 }

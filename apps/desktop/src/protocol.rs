@@ -631,6 +631,15 @@ pub fn encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
     put_pos(&mut out, x, y);
     out
 }
+#[cfg(any(target_os = "windows", test))]
+pub fn encode_pointer_relative_array(dx: i16, dy: i16) -> Option<[u8; 5]> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let x = dx.to_le_bytes();
+    let y = dy.to_le_bytes();
+    Some([14, x[0], x[1], y[0], y[1]])
+}
 pub fn encode_pointer_relative(dx: i16, dy: i16) -> Option<Vec<u8>> {
     if dx == 0 && dy == 0 {
         return None;
