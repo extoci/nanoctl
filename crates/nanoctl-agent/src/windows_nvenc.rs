@@ -25,6 +25,8 @@ use crate::media::{EncodedFrame, FrameEncoder, PixelFormat, RgbaFrame};
 use crate::windows_gpu::{CachedOutputView, GpuDevice, GpuTexture};
 
 const ERROR_BUFFER_LEN: usize = 256;
+const MAX_RECYCLED_OUTPUT_BUFFERS: usize = 2;
+const MAX_RECYCLED_OUTPUT_CAPACITY: usize = 4 * 1024 * 1024;
 
 unsafe extern "C" {
     fn nanoctl_win_nvenc_probe() -> c_int;
@@ -117,6 +119,7 @@ pub struct WindowsNvencEncoder {
     timestamp: u64,
     force_keyframe: bool,
     nv12_scratch: Vec<u8>,
+    recycled_outputs: Vec<Vec<u8>>,
 }
 
 impl WindowsNvencEncoder {
@@ -141,6 +144,7 @@ impl WindowsNvencEncoder {
             timestamp: 0,
             force_keyframe: false,
             nv12_scratch: Vec::new(),
+            recycled_outputs: Vec::with_capacity(MAX_RECYCLED_OUTPUT_BUFFERS),
         };
         let probe_device = GpuDevice::create().context("cannot create D3D11 device for NVENC")?;
         encoder.open_session(probe_device, None, probe_width, probe_height)?;
@@ -197,16 +201,31 @@ impl WindowsNvencEncoder {
         Ok(())
     }
 
+    fn store_recycled_output(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_OUTPUT_CAPACITY {
+            return;
+        }
+        buf.clear();
+        if self.recycled_outputs.len() < MAX_RECYCLED_OUTPUT_BUFFERS {
+            self.recycled_outputs.push(buf);
+        }
+    }
+
+    fn take_output_buffer(&mut self) -> Vec<u8> {
+        self.recycled_outputs.pop().unwrap_or_default()
+    }
+
     fn encode_registered_surface(&mut self, width: u32, height: u32) -> Result<EncodedFrame> {
-        let session = self
+        let handle = self
             .session
             .as_ref()
-            .context("Windows NVENC session is not initialized")?;
-        let mut bytes = Vec::new();
+            .context("Windows NVENC session is not initialized")?
+            .handle;
+        let mut bytes = self.take_output_buffer();
         let mut error = [0 as c_char; ERROR_BUFFER_LEN];
         let status = unsafe {
             nanoctl_win_nvenc_encode(
-                session.handle.as_ptr(),
+                handle.as_ptr(),
                 self.timestamp,
                 c_int::from(self.force_keyframe),
                 copy_encoded_output,
@@ -216,6 +235,7 @@ impl WindowsNvencEncoder {
             )
         };
         if status != 0 {
+            self.store_recycled_output(bytes);
             bail!("{}", c_error(&error));
         }
         self.timestamp = self.timestamp.wrapping_add(1);
@@ -310,6 +330,10 @@ impl FrameEncoder for WindowsNvencEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_keyframe = true;
+    }
+
+    fn recycle_output_buffer(&mut self, buf: Vec<u8>) {
+        self.store_recycled_output(buf);
     }
 
     fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
@@ -435,6 +459,155 @@ impl FrameEncoder for WindowsNvencEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_encoder_shell() -> WindowsNvencEncoder {
+        WindowsNvencEncoder {
+            codec: VideoCodec::Av1,
+            h264_high: false,
+            session: None,
+            bitrate_kbps: 20_000,
+            max_fps: 120,
+            latency_mode: LatencyMode::Balanced,
+            timestamp: 0,
+            force_keyframe: false,
+            nv12_scratch: Vec::new(),
+            recycled_outputs: Vec::with_capacity(MAX_RECYCLED_OUTPUT_BUFFERS),
+        }
+    }
+
+    #[test]
+    fn nvenc_output_buffer_recycling_reuses_warm_allocation_and_enforces_bounds() {
+        let mut enc = test_encoder_shell();
+        // Zero-capacity and oversized buffers are rejected.
+        enc.recycle_output_buffer(Vec::new());
+        enc.recycle_output_buffer(Vec::with_capacity(MAX_RECYCLED_OUTPUT_CAPACITY + 1));
+        assert!(enc.recycled_outputs.is_empty());
+
+        let mut warm = Vec::with_capacity(256 * 1024);
+        warm.extend_from_slice(&[0x12, 0x00, 0x32, 0x01, 0x20]);
+        let warm_ptr = warm.as_ptr();
+        enc.recycle_output_buffer(warm);
+        assert_eq!(enc.recycled_outputs.len(), 1);
+
+        // Pool capacity is bounded to MAX_RECYCLED_OUTPUT_BUFFERS.
+        enc.recycle_output_buffer(Vec::with_capacity(64 * 1024));
+        enc.recycle_output_buffer(Vec::with_capacity(64 * 1024));
+        assert_eq!(enc.recycled_outputs.len(), MAX_RECYCLED_OUTPUT_BUFFERS);
+
+        // Popping returns the cached warm allocations and copy_encoded_output
+        // writes into the existing allocation without reallocating.
+        let second = enc.take_output_buffer();
+        assert!(second.is_empty());
+        assert!(second.capacity() >= 64 * 1024);
+
+        let mut first = enc.take_output_buffer();
+        assert_eq!(first.as_ptr(), warm_ptr);
+        assert!(first.is_empty());
+        let payload: Vec<u8> = (0..180 * 1024).map(|i| (i * 31) as u8).collect();
+        copy_encoded_output(
+            (&mut first as *mut Vec<u8>).cast(),
+            payload.as_ptr(),
+            payload.len(),
+        );
+        assert_eq!(first.as_ptr(), warm_ptr);
+        assert_eq!(first, payload);
+
+        // Return both buffers and verify take_output_buffer falls back to empty once drained.
+        enc.recycle_output_buffer(first);
+        enc.recycle_output_buffer(second);
+        let _ = enc.take_output_buffer();
+        let _ = enc.take_output_buffer();
+        assert_eq!(enc.take_output_buffer().capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media windows_nvenc::tests::benchmark_nvenc_output_buffer_recycling -- --ignored --nocapture"]
+    fn benchmark_nvenc_output_buffer_recycling() {
+        use std::time::Instant;
+
+        // Realistic gaming AV1 temporal-unit sizes (high-motion 1080p60, 1440p120, 4K60
+        // deltas and recovery keyframes) measured with ABBA interleaved blocks.
+        let workloads = [
+            ("1080p60 AV1 delta    ( 36 KB)", 36 * 1024usize),
+            ("1440p120 AV1 delta   ( 72 KB)", 72 * 1024usize),
+            ("1080p60 AV1 keyframe (180 KB)", 180 * 1024usize),
+            ("4K60 AV1 delta       (128 KB)", 128 * 1024usize),
+            ("4K60 AV1 keyframe    (450 KB)", 450 * 1024usize),
+            ("4K60 AV1 heavy IDR   (900 KB)", 900 * 1024usize),
+        ];
+        let iters_per_block = 400usize;
+        let blocks = 4usize;
+
+        for (label, len) in workloads {
+            let mut rng = 0x51a7_3c19_u32;
+            let source: Vec<u8> = (0..len)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    rng as u8
+                })
+                .collect();
+
+            let mut fresh_ns = Vec::with_capacity(iters_per_block * blocks);
+            let mut recycled_ns = Vec::with_capacity(iters_per_block * blocks);
+            let mut enc = test_encoder_shell();
+            enc.recycle_output_buffer(Vec::with_capacity(len));
+
+            let run_fresh = |out: &mut Vec<u64>| {
+                for _ in 0..iters_per_block {
+                    let start = Instant::now();
+                    let mut bytes = Vec::new();
+                    copy_encoded_output(
+                        (&mut bytes as *mut Vec<u8>).cast(),
+                        source.as_ptr(),
+                        source.len(),
+                    );
+                    std::hint::black_box(&bytes);
+                    drop(bytes);
+                    out.push(start.elapsed().as_nanos() as u64);
+                }
+            };
+            let run_recycled = |enc: &mut WindowsNvencEncoder, out: &mut Vec<u64>| {
+                for _ in 0..iters_per_block {
+                    let start = Instant::now();
+                    let mut bytes = enc.take_output_buffer();
+                    copy_encoded_output(
+                        (&mut bytes as *mut Vec<u8>).cast(),
+                        source.as_ptr(),
+                        source.len(),
+                    );
+                    std::hint::black_box(&bytes);
+                    enc.recycle_output_buffer(bytes);
+                    out.push(start.elapsed().as_nanos() as u64);
+                }
+            };
+
+            // ABBA interleaving cancels thermal/scheduler drift.
+            for b in 0..blocks {
+                if b % 2 == 0 {
+                    run_fresh(&mut fresh_ns);
+                    run_recycled(&mut enc, &mut recycled_ns);
+                } else {
+                    run_recycled(&mut enc, &mut recycled_ns);
+                    run_fresh(&mut fresh_ns);
+                }
+            }
+
+            fresh_ns.sort_unstable();
+            recycled_ns.sort_unstable();
+            let n = fresh_ns.len();
+            let f_p50 = fresh_ns[n / 2] as f64 / 1_000.0;
+            let f_p95 = fresh_ns[(n * 95) / 100] as f64 / 1_000.0;
+            let r_p50 = recycled_ns[n / 2] as f64 / 1_000.0;
+            let r_p95 = recycled_ns[(n * 95) / 100] as f64 / 1_000.0;
+            println!(
+                "NVENC_RECYCLE {label} | fresh P50={f_p50:6.2}us P95={f_p95:6.2}us | recycled P50={r_p50:6.2}us P95={r_p95:6.2}us | speedup={:.2}x (P95 {:.2}x)",
+                f_p50 / r_p50.max(0.01),
+                f_p95 / r_p95.max(0.01),
+            );
+        }
+    }
 
     #[test]
     fn nvenc_h264_and_hevc_encode_d3d11_cpu_and_reconfigure_bitrate() {
