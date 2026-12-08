@@ -355,7 +355,7 @@ impl Drop for TempDirectory {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn windows_release_asset_name() -> Result<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("nanoctl-windows-x64.exe"),
