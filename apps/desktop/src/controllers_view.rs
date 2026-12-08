@@ -3138,7 +3138,7 @@ fn rumble_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dualsense::{DualSenseColorway, Transport};
+    use crate::dualsense::DualSenseColorway;
 
     fn sample_controller(id: &str) -> ControllerState {
         let mut c = preview_dualsense_state(

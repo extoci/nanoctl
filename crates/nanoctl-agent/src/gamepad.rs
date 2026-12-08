@@ -898,6 +898,7 @@ struct MockPad {
 #[cfg(all(feature = "media", any(debug_assertions, test)))]
 impl MockPad {
     #[cfg(test)]
+    #[allow(dead_code)]
     fn queue_feedback(&mut self, feedback: FeedbackMessage) {
         self.feedback.push(feedback);
     }
