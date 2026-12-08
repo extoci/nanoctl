@@ -1506,6 +1506,124 @@ unsafe fn gf256_xor_mul_4_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn gf256_xor_mul_avx512bw(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_loadu_si512,
+        _mm512_set1_epi8, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_storeu_si512,
+        _mm512_xor_si512,
+    };
+
+    let len = dst.len().min(src.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm512_set1_epi8(0x0f);
+        let lo_tbl = _mm512_broadcast_i32x4(_mm_loadu_si128(tables.lo.as_ptr().cast()));
+        let hi_tbl = _mm512_broadcast_i32x4(_mm_loadu_si128(tables.hi.as_ptr().cast()));
+        while offset + 64 <= len {
+            let input = _mm512_loadu_si512(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm512_and_si512(input, low_mask);
+            let hi_idx = _mm512_and_si512(_mm512_srli_epi16(input, 4), low_mask);
+            let prod = _mm512_xor_si512(
+                _mm512_shuffle_epi8(lo_tbl, lo_idx),
+                _mm512_shuffle_epi8(hi_tbl, hi_idx),
+            );
+            let cur = _mm512_loadu_si512(dst.as_ptr().add(offset).cast());
+            _mm512_storeu_si512(
+                dst.as_mut_ptr().add(offset).cast(),
+                _mm512_xor_si512(cur, prod),
+            );
+            offset += 64;
+        }
+        if offset < len {
+            gf256_xor_mul_avx2(&mut dst[offset..len], &src[offset..len], tables);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn gf256_xor_mul_4_avx512bw(
+    d0: &mut [u8],
+    d1: &mut [u8],
+    d2: &mut [u8],
+    d3: &mut [u8],
+    src: &[u8],
+    tables: [&Gf256NibbleTables; 4],
+) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_loadu_si512,
+        _mm512_set1_epi8, _mm512_shuffle_epi8, _mm512_srli_epi16, _mm512_storeu_si512,
+        _mm512_xor_si512,
+    };
+
+    let len = src
+        .len()
+        .min(d0.len())
+        .min(d1.len())
+        .min(d2.len())
+        .min(d3.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm512_set1_epi8(0x0f);
+        let lo0 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[0].lo.as_ptr().cast()));
+        let hi0 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[0].hi.as_ptr().cast()));
+        let lo1 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[1].lo.as_ptr().cast()));
+        let hi1 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[1].hi.as_ptr().cast()));
+        let lo2 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[2].lo.as_ptr().cast()));
+        let hi2 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[2].hi.as_ptr().cast()));
+        let lo3 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[3].lo.as_ptr().cast()));
+        let hi3 = _mm512_broadcast_i32x4(_mm_loadu_si128(tables[3].hi.as_ptr().cast()));
+
+        while offset + 64 <= len {
+            let input = _mm512_loadu_si512(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm512_and_si512(input, low_mask);
+            let hi_idx = _mm512_and_si512(_mm512_srli_epi16(input, 4), low_mask);
+
+            let p0 = _mm512_xor_si512(
+                _mm512_shuffle_epi8(lo0, lo_idx),
+                _mm512_shuffle_epi8(hi0, hi_idx),
+            );
+            let c0 = _mm512_loadu_si512(d0.as_ptr().add(offset).cast());
+            _mm512_storeu_si512(d0.as_mut_ptr().add(offset).cast(), _mm512_xor_si512(c0, p0));
+
+            let p1 = _mm512_xor_si512(
+                _mm512_shuffle_epi8(lo1, lo_idx),
+                _mm512_shuffle_epi8(hi1, hi_idx),
+            );
+            let c1 = _mm512_loadu_si512(d1.as_ptr().add(offset).cast());
+            _mm512_storeu_si512(d1.as_mut_ptr().add(offset).cast(), _mm512_xor_si512(c1, p1));
+
+            let p2 = _mm512_xor_si512(
+                _mm512_shuffle_epi8(lo2, lo_idx),
+                _mm512_shuffle_epi8(hi2, hi_idx),
+            );
+            let c2 = _mm512_loadu_si512(d2.as_ptr().add(offset).cast());
+            _mm512_storeu_si512(d2.as_mut_ptr().add(offset).cast(), _mm512_xor_si512(c2, p2));
+
+            let p3 = _mm512_xor_si512(
+                _mm512_shuffle_epi8(lo3, lo_idx),
+                _mm512_shuffle_epi8(hi3, hi_idx),
+            );
+            let c3 = _mm512_loadu_si512(d3.as_ptr().add(offset).cast());
+            _mm512_storeu_si512(d3.as_mut_ptr().add(offset).cast(), _mm512_xor_si512(c3, p3));
+
+            offset += 64;
+        }
+        if offset < len {
+            gf256_xor_mul_4_avx2(
+                &mut d0[offset..len],
+                &mut d1[offset..len],
+                &mut d2[offset..len],
+                &mut d3[offset..len],
+                &src[offset..len],
+                tables,
+            );
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 unsafe fn gf256_xor_mul_neon(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
     use std::arch::aarch64::{
@@ -1616,9 +1734,11 @@ fn accumulate_fec_parity_rows(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx512bw = std::arch::is_x86_feature_detected!("avx512bw");
     #[cfg(target_arch = "x86_64")]
-    let use_ssse3 = !use_avx2 && std::arch::is_x86_feature_detected!("ssse3");
+    let use_avx2 = !use_avx512bw && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "x86_64")]
+    let use_ssse3 = !use_avx512bw && !use_avx2 && std::arch::is_x86_feature_detected!("ssse3");
 
     let mut p = 0;
     while p + 4 <= parity_count {
@@ -1640,6 +1760,11 @@ fn accumulate_fec_parity_rows(
 
         #[cfg(target_arch = "x86_64")]
         {
+            if use_avx512bw {
+                unsafe { gf256_xor_mul_4_avx512bw(d0, d1, d2, d3, chunk, tables) };
+                p += 4;
+                continue;
+            }
             if use_avx2 {
                 unsafe { gf256_xor_mul_4_avx2(d0, d1, d2, d3, chunk, tables) };
                 p += 4;
@@ -1680,6 +1805,11 @@ fn accumulate_fec_parity_rows(
                 let table = &nibble_tables[usize::from(coef)];
                 #[cfg(target_arch = "x86_64")]
                 {
+                    if use_avx512bw {
+                        unsafe { gf256_xor_mul_avx512bw(dst, chunk, table) };
+                        p += 1;
+                        continue;
+                    }
                     if use_avx2 {
                         unsafe { gf256_xor_mul_avx2(dst, chunk, table) };
                         p += 1;
@@ -5903,3 +6033,177 @@ mod perf_benchmark;
 #[cfg(test)]
 #[path = "input_benchmark.rs"]
 mod input_benchmark;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod fec_avx512bw_tests {
+    use super::*;
+
+    #[test]
+    fn fec_avx512bw_matches_scalar_across_lengths_and_parity_counts() {
+        if !std::arch::is_x86_feature_detected!("avx512bw") {
+            return;
+        }
+        let tables = gf256_nibble_tables();
+        for chunk_len in [
+            1usize,
+            15,
+            16,
+            31,
+            32,
+            63,
+            64,
+            65,
+            127,
+            128,
+            700,
+            UDP_VIDEO_CHUNK,
+        ] {
+            let chunk: Vec<u8> = (0..chunk_len)
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let mut d_ref = vec![0x5a_u8; chunk_len];
+            let mut d_512 = d_ref.clone();
+            let t0 = &tables[usize::from(cauchy_coef(0, 3, 4))];
+            gf256_xor_mul_scalar(&mut d_ref, &chunk, t0);
+            unsafe { gf256_xor_mul_avx512bw(&mut d_512, &chunk, t0) };
+            assert_eq!(d_512, d_ref, "1-way mismatch at len={chunk_len}");
+
+            let mut r_ref = [
+                vec![0x11_u8; chunk_len],
+                vec![0x22_u8; chunk_len],
+                vec![0x33_u8; chunk_len],
+                vec![0x44_u8; chunk_len],
+            ];
+            let mut r_512 = r_ref.clone();
+            let ts = [
+                &tables[usize::from(cauchy_coef(0, 5, 8))],
+                &tables[usize::from(cauchy_coef(1, 5, 8))],
+                &tables[usize::from(cauchy_coef(2, 5, 8))],
+                &tables[usize::from(cauchy_coef(3, 5, 8))],
+            ];
+            for i in 0..4 {
+                gf256_xor_mul_scalar(&mut r_ref[i], &chunk, ts[i]);
+            }
+            let (s0, rest) = r_512.split_at_mut(1);
+            let (s1, rest) = rest.split_at_mut(1);
+            let (s2, s3) = rest.split_at_mut(1);
+            unsafe {
+                gf256_xor_mul_4_avx512bw(
+                    &mut s0[0], &mut s1[0], &mut s2[0], &mut s3[0], &chunk, ts,
+                );
+            }
+            assert_eq!(r_512, r_ref, "4-way mismatch at len={chunk_len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media udp_transport::fec_avx512bw_tests::benchmark_fec_avx512bw -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_fec_avx512bw() {
+        if !std::arch::is_x86_feature_detected!("avx512bw")
+            || !std::arch::is_x86_feature_detected!("avx2")
+        {
+            println!("CPU lacks avx512bw or avx2; skipping");
+            return;
+        }
+        let tables = gf256_nibble_tables();
+        let workloads = [
+            ("1080p60 delta (30 parts, 4 parity)", 30usize, 4usize),
+            ("1080p60 keyframe (180 parts, 16 parity)", 180usize, 16usize),
+            ("1440p120 delta (60 parts, 4 parity)", 60usize, 4usize),
+            ("4K60 keyframe (239 parts, 16 parity)", 239usize, 16usize),
+        ];
+        let blocks = 6usize;
+        let iters_per_block = 30usize;
+
+        for (label, parts, parity_count) in workloads {
+            let chunks: Vec<Vec<u8>> = (0..parts)
+                .map(|part| {
+                    let len = if part + 1 == parts {
+                        700
+                    } else {
+                        UDP_VIDEO_CHUNK
+                    };
+                    (0..len)
+                        .map(|i| ((i.wrapping_mul(31) ^ part.wrapping_mul(97)) & 0xff) as u8)
+                        .collect()
+                })
+                .collect();
+            let mut avx2_us = Vec::with_capacity(blocks * iters_per_block);
+            let mut avx512_us = Vec::with_capacity(blocks * iters_per_block);
+            let mut buf2 = vec![0u8; VIDEO_FEC_PACKET_STRIDE * parity_count];
+            let mut buf512 = vec![0u8; VIDEO_FEC_PACKET_STRIDE * parity_count];
+
+            let run = |buf: &mut [u8], use_512: bool, out: &mut Vec<f64>| {
+                for _ in 0..iters_per_block {
+                    buf.fill(0);
+                    let t = Instant::now();
+                    for (part, chunk) in chunks.iter().enumerate() {
+                        let payload_start = VIDEO_FEC_HEADER_LEN + 2;
+                        let payload_end = payload_start + chunk.len();
+                        let mut p = 0;
+                        while p + 4 <= parity_count {
+                            let base = p * VIDEO_FEC_PACKET_STRIDE;
+                            let group = &mut buf[base..base + 4 * VIDEO_FEC_PACKET_STRIDE];
+                            let (r0, rest) = group.split_at_mut(VIDEO_FEC_PACKET_STRIDE);
+                            let (r1, rest) = rest.split_at_mut(VIDEO_FEC_PACKET_STRIDE);
+                            let (r2, r3) = rest.split_at_mut(VIDEO_FEC_PACKET_STRIDE);
+                            let ts = [
+                                &tables[usize::from(cauchy_coef(p, part, parity_count))],
+                                &tables[usize::from(cauchy_coef(p + 1, part, parity_count))],
+                                &tables[usize::from(cauchy_coef(p + 2, part, parity_count))],
+                                &tables[usize::from(cauchy_coef(p + 3, part, parity_count))],
+                            ];
+                            unsafe {
+                                if use_512 {
+                                    gf256_xor_mul_4_avx512bw(
+                                        &mut r0[payload_start..payload_end],
+                                        &mut r1[payload_start..payload_end],
+                                        &mut r2[payload_start..payload_end],
+                                        &mut r3[payload_start..payload_end],
+                                        chunk,
+                                        ts,
+                                    );
+                                } else {
+                                    gf256_xor_mul_4_avx2(
+                                        &mut r0[payload_start..payload_end],
+                                        &mut r1[payload_start..payload_end],
+                                        &mut r2[payload_start..payload_end],
+                                        &mut r3[payload_start..payload_end],
+                                        chunk,
+                                        ts,
+                                    );
+                                }
+                            }
+                            p += 4;
+                        }
+                    }
+                    std::hint::black_box(&*buf);
+                    out.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+                }
+            };
+
+            for b in 0..blocks {
+                if b % 2 == 0 {
+                    run(&mut buf2, false, &mut avx2_us);
+                    run(&mut buf512, true, &mut avx512_us);
+                } else {
+                    run(&mut buf512, true, &mut avx512_us);
+                    run(&mut buf2, false, &mut avx2_us);
+                }
+            }
+            assert_eq!(buf2, buf512);
+            avx2_us.sort_by(|a, b| a.total_cmp(b));
+            avx512_us.sort_by(|a, b| a.total_cmp(b));
+            let n = avx2_us.len();
+            let o50 = avx2_us[n / 2];
+            let o95 = avx2_us[(n * 95) / 100];
+            let n50 = avx512_us[n / 2];
+            let n95 = avx512_us[(n * 95) / 100];
+            println!(
+                "FEC_AVX512 {label:40} | avx2 P50={o50:6.2}us P95={o95:6.2}us | avx512bw P50={n50:6.2}us P95={n95:6.2}us | speedup={:.2}x (P95 {:.2}x)",
+                o50 / n50.max(0.01),
+                o95 / n95.max(0.01),
+            );
+        }
+    }
+}
