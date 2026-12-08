@@ -310,13 +310,29 @@ fn next_av1_obu(bytes: &[u8], offset: usize) -> Result<(u8, usize, usize)> {
     Ok((obu_type, cursor, end))
 }
 
-fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
+/// Single-pass inspection of an AV1 temporal unit's OBUs.
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Av1AccessUnit {
+    /// Byte range of the first non-empty `OBU_SEQUENCE_HEADER` (including OBU header/size), if any.
+    pub sequence_header: Option<std::ops::Range<usize>>,
+    /// Byte offset immediately after a leading `OBU_TEMPORAL_DELIMITER`, or `0`.
+    pub temporal_delimiter_end: usize,
+    /// Whether any `OBU_FRAME_HEADER` or `OBU_FRAME` in the temporal unit is a coded keyframe.
+    pub coded_keyframe: bool,
+    /// Number of `OBU_FRAME_HEADER` / `OBU_FRAME` OBUs in the temporal unit.
+    pub frames: usize,
+}
+
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+pub fn inspect_av1_access_unit(bytes: &[u8]) -> Result<Av1AccessUnit> {
     if bytes.len() > 32 * 1024 * 1024 {
         bail!("AV1 temporal unit exceeds the size limit");
     }
-    let mut summary = Av1Summary {
-        sequence_header: false,
-        key_frame: false,
+    let mut info = Av1AccessUnit {
+        sequence_header: None,
+        temporal_delimiter_end: 0,
+        coded_keyframe: false,
         frames: 0,
     };
     let mut offset = 0_usize;
@@ -324,19 +340,33 @@ fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
         let (obu_type, payload_start, end) = next_av1_obu(bytes, offset)?;
         let payload_len = end - payload_start;
         match obu_type {
-            AV1_OBU_SEQUENCE_HEADER if payload_len > 0 => summary.sequence_header = true,
+            AV1_OBU_TEMPORAL_DELIMITER if offset == 0 => {
+                info.temporal_delimiter_end = end;
+            }
+            AV1_OBU_SEQUENCE_HEADER if payload_len > 0 && info.sequence_header.is_none() => {
+                info.sequence_header = Some(offset..end);
+            }
             AV1_OBU_FRAME_HEADER | AV1_OBU_FRAME if payload_len > 0 => {
-                summary.frames += 1;
+                info.frames += 1;
                 // show_existing_frame = 0 followed by frame_type = KEY_FRAME (0).
                 if bytes[payload_start] & 0xe0 == 0 {
-                    summary.key_frame = true;
+                    info.coded_keyframe = true;
                 }
             }
             _ => {}
         }
         offset = end;
     }
-    Ok(summary)
+    Ok(info)
+}
+
+fn av1_summary(bytes: &[u8]) -> Result<Av1Summary> {
+    let info = inspect_av1_access_unit(bytes)?;
+    Ok(Av1Summary {
+        sequence_header: info.sequence_header.is_some(),
+        key_frame: info.coded_keyframe,
+        frames: info.frames,
+    })
 }
 
 /// Extracts the first non-empty `OBU_SEQUENCE_HEADER` from an AV1 OBU stream or an
@@ -370,7 +400,7 @@ pub fn extract_av1_sequence_header(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Inserts a cached AV1 `OBU_SEQUENCE_HEADER` into a coded keyframe temporal unit,
 /// placing it immediately after any leading `OBU_TEMPORAL_DELIMITER` so the temporal
 /// unit stays spec-compliant (AV1 §5.6 / §7.5).
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[cfg(test)]
 pub fn prepend_av1_sequence_header(sequence_header: &[u8], access_unit: &mut Vec<u8>) {
     let insert_at = if !access_unit.is_empty()
         && let Ok((AV1_OBU_TEMPORAL_DELIMITER, _, end)) = next_av1_obu(access_unit, 0)
@@ -379,6 +409,18 @@ pub fn prepend_av1_sequence_header(sequence_header: &[u8], access_unit: &mut Vec
     } else {
         0
     };
+    prepend_av1_sequence_header_at(sequence_header, insert_at, access_unit);
+}
+
+/// Inserts a cached AV1 `OBU_SEQUENCE_HEADER` at a precomputed offset (immediately
+/// after any leading `OBU_TEMPORAL_DELIMITER`) without re-parsing the leading OBU.
+#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+pub fn prepend_av1_sequence_header_at(
+    sequence_header: &[u8],
+    insert_at: usize,
+    access_unit: &mut Vec<u8>,
+) {
+    let insert_at = insert_at.min(access_unit.len());
     let mut rebuilt = Vec::with_capacity(access_unit.len() + sequence_header.len());
     rebuilt.extend_from_slice(&access_unit[..insert_at]);
     rebuilt.extend_from_slice(sequence_header);
@@ -623,6 +665,177 @@ mod tests {
         prepend_av1_sequence_header(&seq_obu, &mut no_td_idr);
         assert_eq!(&no_td_idr[0..5], &seq_obu);
         assert!(validate_initial_access_unit(VideoCodec::Av1, &no_td_idr).is_ok());
+    }
+
+    #[test]
+    fn inspect_av1_access_unit_extracts_header_range_and_delimiter_in_one_pass() {
+        let seq = vec![0x0a, 0x04, 0x00, 0x00, 0x00, 0x42];
+        let mut with_td = vec![0x12, 0x00];
+        with_td.extend_from_slice(&seq);
+        with_td.extend_from_slice(&[0x32, 0x02, 0x00, 0xaa]);
+        let info = inspect_av1_access_unit(&with_td).unwrap();
+        assert_eq!(info.temporal_delimiter_end, 2);
+        assert_eq!(info.sequence_header, Some(2..8));
+        assert_eq!(&with_td[info.sequence_header.unwrap()], seq.as_slice());
+        assert!(info.coded_keyframe);
+        assert_eq!(info.frames, 1);
+
+        let forced_idr = vec![0x12, 0x00, 0x32, 0x02, 0x00, 0xaa];
+        let forced_info = inspect_av1_access_unit(&forced_idr).unwrap();
+        assert_eq!(forced_info.temporal_delimiter_end, 2);
+        assert_eq!(forced_info.sequence_header, None);
+        assert!(forced_info.coded_keyframe);
+
+        let delta = vec![0x12, 0x00, 0x32, 0x02, 0x20, 0xaa];
+        let delta_info = inspect_av1_access_unit(&delta).unwrap();
+        assert_eq!(delta_info.temporal_delimiter_end, 2);
+        assert_eq!(delta_info.sequence_header, None);
+        assert!(!delta_info.coded_keyframe);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media codec::tests::benchmark_av1_access_unit_pipeline -- --ignored --nocapture"]
+    fn benchmark_av1_access_unit_pipeline() {
+        fn push_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) {
+            out.push((obu_type << 3) | 0x02);
+            let mut n = payload.len();
+            loop {
+                let mut byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+        }
+
+        // Realistic multi-OBU AV1 gaming temporal units: temporal delimiter,
+        // sequence header (on IDRs), metadata OBU, frame header, and multiple
+        // tile-group OBUs matching 1080p60 and 4K60 gaming bitstreams.
+        let seq_payload = [
+            0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+        ];
+        let meta_payload = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let mut rng = 0x9e37_79b9_u32;
+        let mut next_bytes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    rng as u8
+                })
+                .collect()
+        };
+
+        let mut make_av1_au = |payload_kb: usize, keyframe: bool, with_seq: bool, tiles: usize| {
+            let mut au = Vec::with_capacity(payload_kb * 1024 + 256);
+            push_obu(&mut au, AV1_OBU_TEMPORAL_DELIMITER, &[]);
+            if with_seq {
+                push_obu(&mut au, AV1_OBU_SEQUENCE_HEADER, &seq_payload);
+            }
+            push_obu(&mut au, 5, &meta_payload); // OBU_METADATA
+            let frame_hdr = if keyframe {
+                [0x00, 0x11, 0x22, 0x33]
+            } else {
+                [0x20, 0x11, 0x22, 0x33]
+            };
+            push_obu(&mut au, AV1_OBU_FRAME_HEADER, &frame_hdr);
+            let tile_bytes = (payload_kb * 1024) / tiles.max(1);
+            for _ in 0..tiles {
+                let tile = next_bytes(tile_bytes);
+                push_obu(&mut au, 4, &tile); // OBU_TILE_GROUP
+            }
+            au
+        };
+
+        for (label, payload_kb, keyframe, with_seq, tiles) in [
+            (
+                "1080p60 AV1 delta    (36 KB, 4 tiles) ",
+                36usize,
+                false,
+                false,
+                4usize,
+            ),
+            (
+                "1080p60 AV1 keyframe (180 KB, 8 tiles)",
+                180usize,
+                true,
+                true,
+                8usize,
+            ),
+            (
+                "4K60    AV1 delta    (96 KB, 8 tiles) ",
+                96usize,
+                false,
+                false,
+                8usize,
+            ),
+            (
+                "4K60    AV1 keyframe (450 KB, 16 tiles)",
+                450usize,
+                true,
+                true,
+                16usize,
+            ),
+        ] {
+            let au = make_av1_au(payload_kb, keyframe, with_seq, tiles);
+            let samples = 200;
+            let batch = 256;
+
+            // Old pipeline: repair_access_unit_headers (2 passes on keyframe) +
+            // producer is_keyframe + slot incoming + slot occupied + consumer is_keyframe.
+            let mut old_ns = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let t = std::time::Instant::now();
+                for _ in 0..batch {
+                    let coded = is_coded_keyframe(VideoCodec::Av1, &au);
+                    let has_ps = if coded {
+                        has_parameter_sets(VideoCodec::Av1, &au)
+                    } else {
+                        false
+                    };
+                    let prod_key = is_keyframe(VideoCodec::Av1, &au);
+                    let slot_in = is_keyframe(VideoCodec::Av1, &au);
+                    let slot_cur = is_keyframe(VideoCodec::Av1, &au);
+                    let cons_key = is_keyframe(VideoCodec::Av1, &au);
+                    std::hint::black_box((coded, has_ps, prod_key, slot_in, slot_cur, cons_key));
+                }
+                old_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
+            }
+
+            // New pipeline: single-pass inspect_av1_access_unit + single producer is_keyframe
+            // (cached across EncodedFrameSlot, ReferenceRecovery, and UDP send).
+            let mut new_ns = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let t = std::time::Instant::now();
+                for _ in 0..batch {
+                    let info = inspect_av1_access_unit(&au).unwrap();
+                    let prod_key = is_keyframe(VideoCodec::Av1, &au);
+                    std::hint::black_box((
+                        info.coded_keyframe,
+                        info.sequence_header.is_some(),
+                        prod_key,
+                    ));
+                }
+                new_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
+            }
+
+            old_ns.sort_by(|a, b| a.total_cmp(b));
+            new_ns.sort_by(|a, b| a.total_cmp(b));
+            let old_p50 = old_ns[samples / 2];
+            let new_p50 = new_ns[samples / 2];
+            let old_p95 = old_ns[(samples * 95) / 100];
+            let new_p95 = new_ns[(samples * 95) / 100];
+            println!(
+                "{label} | old P50={old_p50:.1}ns P95={old_p95:.1}ns | new P50={new_p50:.1}ns P95={new_p95:.1}ns ({:.2}x)",
+                old_p50 / new_p50.max(0.1),
+            );
+        }
     }
 
     fn reference_annex_b_nal_headers(bytes: &[u8]) -> Result<Vec<u8>> {

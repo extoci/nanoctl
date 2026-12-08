@@ -4154,6 +4154,7 @@ struct QueuedEncodedFrame {
     frame: EncodedFrame,
     // Encode identity travels with the frame even when transport drops earlier frames.
     frame_id: Option<u32>,
+    is_keyframe: bool,
 }
 
 /// A bounded handoff that always retains the newest encoded frame. A full FIFO is the wrong
@@ -4194,6 +4195,16 @@ impl EncodedFrameSlot {
     }
 
     fn replace_with_id(&self, frame: EncodedFrame, frame_id: Option<u32>) -> bool {
+        let incoming_is_keyframe = is_keyframe(self.codec, &frame.bytes);
+        self.replace_with_keyframe(frame, frame_id, incoming_is_keyframe)
+    }
+
+    fn replace_with_keyframe(
+        &self,
+        frame: EncodedFrame,
+        frame_id: Option<u32>,
+        incoming_is_keyframe: bool,
+    ) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -4206,10 +4217,10 @@ impl EncodedFrameSlot {
         // Never overwrite a recovery keyframe with a delta frame. The consumer may be briefly
         // backpressured while Chromium requests an IDR; dropping that IDR would leave the peer
         // waiting for the next periodic keyframe and turn a transient loss into visible outage.
-        let incoming_is_keyframe = is_keyframe(self.codec, &frame.bytes);
-        if slot.as_ref().is_some_and(|current| {
-            is_keyframe(self.codec, &current.frame.bytes) && !incoming_is_keyframe
-        }) {
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.is_keyframe && !incoming_is_keyframe)
+        {
             self.record_drop();
             record_handoff_drop(&frame, frame_id, "handoff_recovery_keyframe");
             return true;
@@ -4218,7 +4229,11 @@ impl EncodedFrameSlot {
             self.record_drop();
             record_handoff_drop(&previous.frame, previous.frame_id, "handoff_overwritten");
         }
-        *slot = Some(QueuedEncodedFrame { frame, frame_id });
+        *slot = Some(QueuedEncodedFrame {
+            frame,
+            frame_id,
+            is_keyframe: incoming_is_keyframe,
+        });
         self.occupied.store(true, Ordering::Release);
         self.ready.notify_one();
         true
@@ -4403,14 +4418,25 @@ fn produce_av1_fixture(
 
 #[derive(Default)]
 struct ReferenceRecovery {
+    #[cfg_attr(not(test), allow(dead_code))]
     codec: VideoCodec,
     pending: bool,
 }
 
 impl ReferenceRecovery {
+    #[cfg(test)]
     fn admit(
         &mut self,
         bytes: &[u8],
+        dropped: u16,
+        requests: &tokio::sync::watch::Sender<u64>,
+    ) -> bool {
+        self.admit_known(is_keyframe(self.codec, bytes), dropped, requests)
+    }
+
+    fn admit_known(
+        &mut self,
+        is_idr: bool,
         dropped: u16,
         requests: &tokio::sync::watch::Sender<u64>,
     ) -> bool {
@@ -4422,7 +4448,7 @@ impl ReferenceRecovery {
         if !self.pending {
             return true;
         }
-        if !is_keyframe(self.codec, bytes) {
+        if !is_idr {
             return false;
         }
         // A drop beside an already queued IDR can affect frames encoded after that IDR.
@@ -5631,7 +5657,10 @@ fn spawn_video_inner(
                     if keepalive {
                         producer_stats.keepalives.fetch_add(1, Ordering::Relaxed);
                     }
-                    if !producer_slot.0.replace_with_id(frame, Some(frame_id)) {
+                    if !producer_slot
+                        .0
+                        .replace_with_keyframe(frame, Some(frame_id), frame_is_idr)
+                    {
                         break;
                     }
                 }
@@ -5684,13 +5713,17 @@ fn spawn_video_inner(
                 }
                 frame = encoded_slot.take_with_id() => {
                     let Some((queued, dropped)) = frame else { break; };
-                    let QueuedEncodedFrame { frame, frame_id } = queued;
+                    let QueuedEncodedFrame {
+                        frame,
+                        frame_id,
+                        is_keyframe: is_idr,
+                    } = queued;
                     if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
                         record_handoff_drop(&frame, frame_id, "disconnected");
                         delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
                         continue;
                     }
-                    if !reference_recovery.admit(&frame.bytes, dropped, &delivery_recovery) {
+                    if !reference_recovery.admit_known(is_idr, dropped, &delivery_recovery) {
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
                                 crate::flight_recorder::VideoDropMeta {
@@ -5704,7 +5737,6 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
-                    let is_idr = is_keyframe(quality.codec, &frame.bytes);
                     if video_stream.needs_keyframe.load(Ordering::Acquire) && !is_idr {
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(

@@ -1114,11 +1114,29 @@ fn repair_access_unit_headers(
     cached_header: &mut Option<Vec<u8>>,
     fetch_mft_header: impl FnOnce() -> Option<Vec<u8>>,
 ) {
-    if codec == VideoCodec::Av1
-        && cached_header.is_none()
-        && let Some(in_band) = crate::codec::extract_av1_sequence_header(bytes)
-    {
-        *cached_header = Some(in_band);
+    if codec == VideoCodec::Av1 {
+        let Ok(info) = crate::codec::inspect_av1_access_unit(bytes) else {
+            return;
+        };
+        if let Some(range) = info.sequence_header {
+            if cached_header.is_none() {
+                *cached_header = Some(bytes[range].to_vec());
+            }
+            return;
+        }
+        if info.coded_keyframe {
+            if cached_header.is_none() {
+                *cached_header = fetch_mft_header();
+            }
+            if let Some(headers) = cached_header.as_deref() {
+                crate::codec::prepend_av1_sequence_header_at(
+                    headers,
+                    info.temporal_delimiter_end,
+                    bytes,
+                );
+            }
+        }
+        return;
     }
     if crate::codec::is_coded_keyframe(codec, bytes)
         && !crate::codec::has_parameter_sets(codec, bytes)
@@ -1127,13 +1145,9 @@ fn repair_access_unit_headers(
             *cached_header = fetch_mft_header();
         }
         if let Some(headers) = cached_header.as_deref() {
-            if codec == VideoCodec::Av1 {
-                crate::codec::prepend_av1_sequence_header(headers, bytes);
-            } else {
-                let mut prefixed = headers.to_vec();
-                prefixed.append(bytes);
-                *bytes = prefixed;
-            }
+            let mut prefixed = headers.to_vec();
+            prefixed.append(bytes);
+            *bytes = prefixed;
         }
     }
 }
