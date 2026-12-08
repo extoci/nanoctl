@@ -15,9 +15,41 @@ use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Repla
 use gilrs::{Axis, Button, Gamepad, Gilrs};
 use hidapi::{HidApi, HidDevice};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+// hidapi's macOS backend enumerates through one process-global IOHIDManager
+// that it schedules on the run loop of whichever thread initializes it first.
+// Initialize it on a thread that never exits, so closing one hub (Controllers
+// window or session) cannot leave the manager on a freed run loop, and
+// serialize enumeration because hubs share that manager.
+static HID_DISCOVERY: Mutex<()> = Mutex::new(());
+
+fn hid_discovery_lock() -> std::sync::MutexGuard<'static, ()> {
+    HID_DISCOVERY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn new_hid_api() -> Option<HidApi> {
+    static RUN_LOOP_OWNER: OnceLock<()> = OnceLock::new();
+    RUN_LOOP_OWNER.get_or_init(|| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("nanoctl-hid-run-loop".into())
+            .spawn(move || {
+                drop(HidApi::new());
+                let _ = ready_tx.send(());
+                loop {
+                    thread::park();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = ready_rx.recv();
+        }
+    });
+    let _discovery = hid_discovery_lock();
+    HidApi::new().ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerKind {
@@ -397,7 +429,7 @@ fn run_worker(
     cmd_rx: async_channel::Receiver<ControllerCommand>,
     input_tx: async_channel::Sender<()>,
 ) {
-    let mut hid_api = HidApi::new().ok();
+    let mut hid_api = new_hid_api();
     let mut hid_error = if hid_api.is_none() {
         Some("HID API unavailable".to_string())
     } else {
@@ -560,10 +592,14 @@ fn run_worker(
         if last_scan.elapsed() >= Duration::from_secs(2) {
             last_scan = Instant::now();
             if hid_api.is_none() {
-                hid_api = HidApi::new().ok();
+                hid_api = new_hid_api();
             }
             if let Some(api) = hid_api.as_mut() {
-                if let Err(err) = api.refresh_devices() {
+                let refreshed = {
+                    let _discovery = hid_discovery_lock();
+                    api.refresh_devices()
+                };
+                if let Err(err) = refreshed {
                     hid_error = Some(err.to_string());
                 } else {
                     hid_error = None;
@@ -1157,6 +1193,18 @@ mod feedback_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_hubs_start_and_stop_without_racing_hid_discovery() {
+        for _ in 0..4 {
+            let hubs: Vec<_> = (0..6)
+                .map(|_| std::thread::spawn(super::ControllerHub::start))
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(hubs);
+        }
+    }
+
     use super::*;
 
     #[test]
