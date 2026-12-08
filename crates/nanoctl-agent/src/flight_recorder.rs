@@ -1019,6 +1019,7 @@ fn writer_loop<W: Write>(
     let mut pending_since_flush = 0_usize;
     let mut last_flush = Instant::now();
     let mut line_buf = Vec::<u8>::with_capacity(1024);
+    let mut cached_session: Option<(u64, Arc<str>)> = None;
 
     loop {
         let msg = match receive_message(&rx, pending_since_flush > 0, flush_interval) {
@@ -1058,7 +1059,15 @@ fn writer_loop<W: Write>(
         match msg {
             Some(WriterMessage::Record(record)) => {
                 line_buf.clear();
-                format_record(&mut line_buf, &record, anchor, sessions);
+                let session_id = match &cached_session {
+                    Some((slot, id)) if *slot == record.session_slot => id.as_ref(),
+                    _ => {
+                        let resolved = sessions.resolve(record.session_slot);
+                        cached_session = Some((record.session_slot, resolved));
+                        cached_session.as_ref().unwrap().1.as_ref()
+                    }
+                };
+                format_record_with_session(&mut line_buf, &record, anchor, session_id);
                 write_record(
                     writer,
                     &line_buf,
@@ -1131,131 +1140,141 @@ fn flush_writer<W: Write>(
     *pending = 0;
 }
 
-fn format_record(
+fn format_record_with_session(
     buf: &mut Vec<u8>,
     record: &Record,
     anchor: &ClockAnchor,
-    sessions: &SessionTable,
+    session_id: &str,
 ) {
-    let session_id = sessions.resolve(record.session_slot);
+    let start_len = buf.len();
+    if serialize_record_json(buf, record, anchor, session_id).is_err() {
+        buf.truncate(start_len);
+        buf.extend_from_slice(b"{\"event\":\"flight.serialization_error\"}");
+    }
+    buf.push(b'\n');
+}
+
+fn serialize_record_json(
+    buf: &mut Vec<u8>,
+    record: &Record,
+    anchor: &ClockAnchor,
+    session_id: &str,
+) -> serde_json::Result<()> {
+    use serde::ser::{SerializeMap, Serializer};
+
     let epoch_ms = anchor.epoch_ms_for(record.mono_us);
-    let mut obj = serde_json::Map::with_capacity(20);
-    obj.insert("schema_version".into(), serde_json::json!(SCHEMA_VERSION));
-    obj.insert("role".into(), serde_json::json!("host"));
-    obj.insert("session_id".into(), serde_json::json!(session_id.as_ref()));
-    obj.insert("seq".into(), serde_json::json!(record.seq));
-    obj.insert("mono_us".into(), serde_json::json!(record.mono_us));
-    obj.insert("epoch_ms".into(), serde_json::json!(epoch_ms));
-    obj.insert("cat".into(), serde_json::json!(record.cat));
-    obj.insert("event".into(), serde_json::json!(record.event.as_ref()));
-    if let Some(frame_id) = record.frame_id {
-        obj.insert("frame_id".into(), serde_json::json!(frame_id));
+    let mut ser = serde_json::Serializer::new(buf);
+    let mut map = ser.serialize_map(None)?;
+    map.serialize_entry("schema_version", &SCHEMA_VERSION)?;
+    map.serialize_entry("role", "host")?;
+    map.serialize_entry("session_id", session_id)?;
+    map.serialize_entry("seq", &record.seq)?;
+    map.serialize_entry("mono_us", &record.mono_us)?;
+    map.serialize_entry("epoch_ms", &epoch_ms)?;
+    map.serialize_entry("cat", record.cat)?;
+    map.serialize_entry("event", record.event.as_ref())?;
+    let json_overrides_frame_id = matches!(
+        &record.payload,
+        EventPayload::Json(serde_json::Value::Object(obj)) if obj.contains_key("frame_id")
+    );
+    if let Some(frame_id) = record.frame_id
+        && !json_overrides_frame_id
+    {
+        map.serialize_entry("frame_id", &frame_id)?;
     }
 
     match &record.payload {
         EventPayload::VideoFrame(m) => {
-            obj.insert(
-                "capture_mono_us".into(),
-                serde_json::json!(m.capture_mono_us),
-            );
-            obj.insert("dirty".into(), serde_json::json!(m.dirty));
-            obj.insert("resize_nv12_us".into(), serde_json::json!(m.resize_nv12_us));
-            obj.insert(
-                "encode_submit_mono_us".into(),
-                serde_json::json!(m.encode_submit_mono_us),
-            );
-            obj.insert(
-                "encode_complete_mono_us".into(),
-                serde_json::json!(m.encode_complete_mono_us),
-            );
-            obj.insert("encode_us".into(), serde_json::json!(m.encode_us));
-            obj.insert("codec".into(), serde_json::json!(m.codec));
-            obj.insert("profile".into(), serde_json::json!(m.profile));
-            obj.insert("is_keyframe".into(), serde_json::json!(m.is_keyframe));
-            obj.insert("encoded_bytes".into(), serde_json::json!(m.encoded_bytes));
-            obj.insert("target_kbps".into(), serde_json::json!(m.target_kbps));
-            obj.insert("target_fps".into(), serde_json::json!(m.target_fps));
-            obj.insert("width".into(), serde_json::json!(m.width));
-            obj.insert("height".into(), serde_json::json!(m.height));
-            obj.insert("queue_depth".into(), serde_json::json!(m.queue_depth));
+            map.serialize_entry("capture_mono_us", &m.capture_mono_us)?;
+            map.serialize_entry("dirty", &m.dirty)?;
+            map.serialize_entry("resize_nv12_us", &m.resize_nv12_us)?;
+            map.serialize_entry("encode_submit_mono_us", &m.encode_submit_mono_us)?;
+            map.serialize_entry("encode_complete_mono_us", &m.encode_complete_mono_us)?;
+            map.serialize_entry("encode_us", &m.encode_us)?;
+            map.serialize_entry("codec", m.codec)?;
+            map.serialize_entry("profile", m.profile)?;
+            map.serialize_entry("is_keyframe", &m.is_keyframe)?;
+            map.serialize_entry("encoded_bytes", &m.encoded_bytes)?;
+            map.serialize_entry("target_kbps", &m.target_kbps)?;
+            map.serialize_entry("target_fps", &m.target_fps)?;
+            map.serialize_entry("width", &m.width)?;
+            map.serialize_entry("height", &m.height)?;
+            map.serialize_entry("queue_depth", &m.queue_depth)?;
         }
         EventPayload::VideoDrop(m) => {
-            obj.insert("reason".into(), serde_json::json!(m.reason));
-            obj.insert("queue_depth".into(), serde_json::json!(m.queue_depth));
-            obj.insert("width".into(), serde_json::json!(m.width));
-            obj.insert("height".into(), serde_json::json!(m.height));
+            map.serialize_entry("reason", m.reason)?;
+            map.serialize_entry("queue_depth", &m.queue_depth)?;
+            map.serialize_entry("width", &m.width)?;
+            map.serialize_entry("height", &m.height)?;
         }
         EventPayload::UdpPacing(m) => {
-            obj.insert("bytes".into(), serde_json::json!(m.bytes));
-            obj.insert("delay_us".into(), serde_json::json!(m.delay_us));
-            obj.insert("rate_bps".into(), serde_json::json!(m.rate_bps));
-            obj.insert("is_repair".into(), serde_json::json!(m.is_repair));
+            map.serialize_entry("bytes", &m.bytes)?;
+            map.serialize_entry("delay_us", &m.delay_us)?;
+            map.serialize_entry("rate_bps", &m.rate_bps)?;
+            map.serialize_entry("is_repair", &m.is_repair)?;
         }
         EventPayload::UdpSocketError(m) => {
-            obj.insert("op".into(), serde_json::json!(m.op));
-            obj.insert("error_kind".into(), serde_json::json!(m.kind));
+            map.serialize_entry("op", m.op)?;
+            map.serialize_entry("error_kind", m.kind)?;
             if let Some(code) = m.raw_os_error {
-                obj.insert("raw_os_error".into(), serde_json::json!(code));
+                map.serialize_entry("raw_os_error", &code)?;
             }
-            obj.insert("bytes".into(), serde_json::json!(m.bytes));
+            map.serialize_entry("bytes", &m.bytes)?;
         }
         EventPayload::UdpRepair(m) => {
-            obj.insert("repair_kind".into(), serde_json::json!(m.kind));
-            obj.insert("frame_seq".into(), serde_json::json!(m.frame_seq));
-            obj.insert("part".into(), serde_json::json!(m.part));
-            obj.insert(
-                "parts_requested".into(),
-                serde_json::json!(m.parts_requested),
-            );
-            obj.insert("parts_sent".into(), serde_json::json!(m.parts_sent));
-            obj.insert("bytes".into(), serde_json::json!(m.bytes));
+            map.serialize_entry("repair_kind", m.kind)?;
+            map.serialize_entry("frame_seq", &m.frame_seq)?;
+            map.serialize_entry("part", &m.part)?;
+            map.serialize_entry("parts_requested", &m.parts_requested)?;
+            map.serialize_entry("parts_sent", &m.parts_sent)?;
+            map.serialize_entry("bytes", &m.bytes)?;
         }
         EventPayload::UdpLinkStats(m) => {
-            obj.insert("received".into(), serde_json::json!(m.received));
-            obj.insert("lost".into(), serde_json::json!(m.lost));
-            obj.insert("rtt_ms".into(), serde_json::json!(m.rtt_ms));
-            obj.insert("repair_bytes".into(), serde_json::json!(m.repair_bytes));
+            map.serialize_entry("received", &m.received)?;
+            map.serialize_entry("lost", &m.lost)?;
+            map.serialize_entry("rtt_ms", &m.rtt_ms)?;
+            map.serialize_entry("repair_bytes", &m.repair_bytes)?;
         }
         EventPayload::AudioPacket(m) => {
-            obj.insert("packet_seq".into(), serde_json::json!(m.seq));
-            obj.insert("rtp_timestamp".into(), serde_json::json!(m.timestamp));
-            obj.insert("encode_us".into(), serde_json::json!(m.encode_us));
-            obj.insert("encoded_bytes".into(), serde_json::json!(m.encoded_bytes));
-            obj.insert("bitrate_kbps".into(), serde_json::json!(m.bitrate_kbps));
-            obj.insert("queue_depth".into(), serde_json::json!(m.queue_depth));
-            obj.insert("dropped".into(), serde_json::json!(m.dropped));
+            map.serialize_entry("packet_seq", &m.seq)?;
+            map.serialize_entry("rtp_timestamp", &m.timestamp)?;
+            map.serialize_entry("encode_us", &m.encode_us)?;
+            map.serialize_entry("encoded_bytes", &m.encoded_bytes)?;
+            map.serialize_entry("bitrate_kbps", &m.bitrate_kbps)?;
+            map.serialize_entry("queue_depth", &m.queue_depth)?;
+            map.serialize_entry("dropped", &m.dropped)?;
             if let Some(reason) = m.drop_reason {
-                obj.insert("drop_reason".into(), serde_json::json!(reason));
+                map.serialize_entry("drop_reason", reason)?;
             }
         }
         EventPayload::InputEvent(m) => {
-            obj.insert("lane".into(), serde_json::json!(m.lane));
-            obj.insert("input_kind".into(), serde_json::json!(m.kind));
+            map.serialize_entry("lane", m.lane)?;
+            map.serialize_entry("input_kind", m.kind)?;
             if let Some(opcode) = m.opcode {
-                obj.insert("opcode".into(), serde_json::json!(opcode));
+                map.serialize_entry("opcode", &opcode)?;
             }
-            obj.insert("byte_len".into(), serde_json::json!(m.byte_len));
-            obj.insert("queue_depth".into(), serde_json::json!(m.queue_depth));
-            obj.insert("coalesced".into(), serde_json::json!(m.coalesced));
-            obj.insert("dropped".into(), serde_json::json!(m.dropped));
-            obj.insert("redacted".into(), serde_json::json!(m.redacted));
+            map.serialize_entry("byte_len", &m.byte_len)?;
+            map.serialize_entry("queue_depth", &m.queue_depth)?;
+            map.serialize_entry("coalesced", &m.coalesced)?;
+            map.serialize_entry("dropped", &m.dropped)?;
+            map.serialize_entry("redacted", &m.redacted)?;
         }
         EventPayload::GamepadFeedback(m) => {
-            obj.insert("slot".into(), serde_json::json!(m.slot));
-            obj.insert("feedback_seq".into(), serde_json::json!(m.seq));
-            obj.insert("lane".into(), serde_json::json!(m.lane));
-            obj.insert("dropped_stale".into(), serde_json::json!(m.dropped_stale));
-            obj.insert("left_motor".into(), serde_json::json!(m.left_motor));
-            obj.insert("right_motor".into(), serde_json::json!(m.right_motor));
+            map.serialize_entry("slot", &m.slot)?;
+            map.serialize_entry("feedback_seq", &m.seq)?;
+            map.serialize_entry("lane", m.lane)?;
+            map.serialize_entry("dropped_stale", &m.dropped_stale)?;
+            map.serialize_entry("left_motor", &m.left_motor)?;
+            map.serialize_entry("right_motor", &m.right_motor)?;
         }
         EventPayload::BenchTrace(m) => {
-            obj.insert("stage".into(), serde_json::json!(m.stage));
-            obj.insert("sequence".into(), serde_json::json!(m.sequence));
-            obj.insert("bench_mono_ms".into(), serde_json::json!(m.bench_mono_ms));
+            map.serialize_entry("stage", m.stage)?;
+            map.serialize_entry("sequence", &m.sequence)?;
+            map.serialize_entry("bench_mono_ms", &m.bench_mono_ms)?;
         }
         EventPayload::Json(value) => {
-            if let serde_json::Value::Object(map) = value {
-                for (k, v) in map {
+            if let serde_json::Value::Object(obj) = value {
+                for (k, v) in obj {
                     if !matches!(
                         k.as_str(),
                         "schema_version"
@@ -1267,17 +1286,14 @@ fn format_record(
                             | "cat"
                             | "event"
                     ) {
-                        obj.insert(k.clone(), v.clone());
+                        map.serialize_entry(k.as_str(), v)?;
                     }
                 }
             }
         }
     }
 
-    if serde_json::to_writer(&mut *buf, &serde_json::Value::Object(obj)).is_err() {
-        buf.extend_from_slice(b"{\"event\":\"flight.serialization_error\"}");
-    }
-    buf.push(b'\n');
+    map.end()
 }
 
 struct RotatingJsonlWriter {
@@ -1988,5 +2004,159 @@ mod tests {
         assert!(raw.contains("\"json.clipboard\""));
         assert!(raw.contains("\"wire.text\""));
         assert!(raw.contains("\"redacted\":true"));
+    }
+
+    #[test]
+    fn streaming_format_record_preserves_json_schema_and_buffer_reuse() {
+        let anchor = ClockAnchor::now();
+        let mut buf = Vec::with_capacity(1024);
+        let initial_ptr = buf.as_ptr();
+        let record = Record {
+            seq: 7,
+            mono_us: 123_456,
+            session_slot: 1,
+            cat: "video",
+            event: std::borrow::Cow::Borrowed("video.frame"),
+            frame_id: Some(99),
+            payload: EventPayload::VideoFrame(VideoFrameMeta {
+                frame_id: 99,
+                capture_mono_us: 120_000,
+                dirty: true,
+                resize_nv12_us: 850,
+                encode_submit_mono_us: 121_000,
+                encode_complete_mono_us: 123_400,
+                encode_us: 2_400,
+                codec: "h264",
+                profile: "nvenc",
+                is_keyframe: false,
+                encoded_bytes: 18_432,
+                target_kbps: 20_000,
+                target_fps: 60,
+                width: 2560,
+                height: 1440,
+                queue_depth: 1,
+            }),
+        };
+        format_record_with_session(&mut buf, &record, &anchor, "sess-1");
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        assert_eq!(buf.last(), Some(&b'\n'));
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(parsed["schema_version"], SCHEMA_VERSION);
+        assert_eq!(parsed["role"], "host");
+        assert_eq!(parsed["session_id"], "sess-1");
+        assert_eq!(parsed["frame_id"], 99);
+        assert_eq!(parsed["codec"], "h264");
+        assert_eq!(parsed["encoded_bytes"], 18_432);
+        assert_eq!(parsed["width"], 2560);
+        assert_eq!(parsed["height"], 1440);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_flight_recorder_streaming_json() {
+        use std::hint::black_box;
+
+        let anchor = ClockAnchor::now();
+        let sessions = SessionTable::new();
+        let slot = sessions.set("gaming-session-4k60");
+        let video_record = Record {
+            seq: 1,
+            mono_us: 500_000,
+            session_slot: slot,
+            cat: "video",
+            event: std::borrow::Cow::Borrowed("video.frame"),
+            frame_id: Some(100),
+            payload: EventPayload::VideoFrame(VideoFrameMeta {
+                frame_id: 100,
+                capture_mono_us: 495_000,
+                dirty: true,
+                resize_nv12_us: 900,
+                encode_submit_mono_us: 496_000,
+                encode_complete_mono_us: 499_800,
+                encode_us: 3_800,
+                codec: "h264",
+                profile: "nvenc",
+                is_keyframe: false,
+                encoded_bytes: 24_576,
+                target_kbps: 25_000,
+                target_fps: 60,
+                width: 3840,
+                height: 2160,
+                queue_depth: 1,
+            }),
+        };
+        let iters = 50_000usize;
+        let mut buf = Vec::with_capacity(1024);
+
+        // Baseline: RwLock resolve + serde_json::Map (24 heap allocations/event)
+        let t0 = Instant::now();
+        let mut old_bytes = 0usize;
+        for _ in 0..iters {
+            buf.clear();
+            let sid = sessions.resolve(video_record.session_slot);
+            let epoch_ms = anchor.epoch_ms_for(video_record.mono_us);
+            let mut obj = serde_json::Map::with_capacity(24);
+            obj.insert("schema_version".into(), serde_json::json!(SCHEMA_VERSION));
+            obj.insert("role".into(), serde_json::json!("host"));
+            obj.insert("session_id".into(), serde_json::json!(sid.as_ref()));
+            obj.insert("seq".into(), serde_json::json!(video_record.seq));
+            obj.insert("mono_us".into(), serde_json::json!(video_record.mono_us));
+            obj.insert("epoch_ms".into(), serde_json::json!(epoch_ms));
+            obj.insert("cat".into(), serde_json::json!(video_record.cat));
+            obj.insert(
+                "event".into(),
+                serde_json::json!(video_record.event.as_ref()),
+            );
+            if let Some(frame_id) = video_record.frame_id {
+                obj.insert("frame_id".into(), serde_json::json!(frame_id));
+            }
+            if let EventPayload::VideoFrame(m) = &video_record.payload {
+                obj.insert(
+                    "capture_mono_us".into(),
+                    serde_json::json!(m.capture_mono_us),
+                );
+                obj.insert("dirty".into(), serde_json::json!(m.dirty));
+                obj.insert("resize_nv12_us".into(), serde_json::json!(m.resize_nv12_us));
+                obj.insert(
+                    "encode_submit_mono_us".into(),
+                    serde_json::json!(m.encode_submit_mono_us),
+                );
+                obj.insert(
+                    "encode_complete_mono_us".into(),
+                    serde_json::json!(m.encode_complete_mono_us),
+                );
+                obj.insert("encode_us".into(), serde_json::json!(m.encode_us));
+                obj.insert("codec".into(), serde_json::json!(m.codec));
+                obj.insert("profile".into(), serde_json::json!(m.profile));
+                obj.insert("is_keyframe".into(), serde_json::json!(m.is_keyframe));
+                obj.insert("encoded_bytes".into(), serde_json::json!(m.encoded_bytes));
+                obj.insert("target_kbps".into(), serde_json::json!(m.target_kbps));
+                obj.insert("target_fps".into(), serde_json::json!(m.target_fps));
+                obj.insert("width".into(), serde_json::json!(m.width));
+                obj.insert("height".into(), serde_json::json!(m.height));
+                obj.insert("queue_depth".into(), serde_json::json!(m.queue_depth));
+            }
+            serde_json::to_writer(&mut buf, &serde_json::Value::Object(obj)).unwrap();
+            buf.push(b'\n');
+            old_bytes += black_box(buf.len());
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: cached session_id + streaming SerializeMap (0 heap allocations/event)
+        let t1 = Instant::now();
+        let mut new_bytes = 0usize;
+        let cached_id = sessions.resolve(video_record.session_slot);
+        for _ in 0..iters {
+            buf.clear();
+            format_record_with_session(&mut buf, &video_record, &anchor, cached_id.as_ref());
+            new_bytes += black_box(buf.len());
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(old_bytes, new_bytes);
+        println!(
+            "[flight-recorder-json] {iters} 4K60 VideoFrame records: old_map={old_ms:.2}ms new_stream={new_ms:.2}ms speedup={:.2}x (1.2M+ -> 0 heap allocs)",
+            old_ms / new_ms,
+        );
     }
 }
