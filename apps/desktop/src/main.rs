@@ -56,14 +56,15 @@ use relative_mouse_relay::RelativeMouseRelay;
 mod session;
 mod theme;
 mod updater;
-#[cfg(target_os = "macos")]
-use gpui::surface;
 use gpui::{
     App, Application, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     ScrollWheelEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
+#[cfg(target_os = "macos")]
+use gpui::{KeyBinding, Menu, MenuItem, SystemMenuType, surface};
+gpui::actions!(nanoctl_desktop, [Quit]);
 use protocol::*;
 use session::{AppEvent, Event, SessionHandle, StreamStats};
 use std::{sync::OnceLock, time::Instant};
@@ -2629,6 +2630,10 @@ impl AppView {
         }
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_app_quit_shortcut(e) {
+            cx.quit();
+            return;
+        }
         if self.more_open && e.keystroke.key == "escape" {
             self.more_open = false;
             cx.notify();
@@ -3352,6 +3357,25 @@ fn normalize_discovered_hosts(hosts: Vec<DiscoveredHost>) -> Vec<DiscoveredHost>
 fn main() {
     Application::new().run(|cx: &mut App| {
         rt();
+        #[cfg(target_os = "macos")]
+        {
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![Menu {
+                name: "nanoctl".into(),
+                items: vec![
+                    MenuItem::os_submenu("Services", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit nanoctl", Quit),
+                ],
+            }]);
+        }
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let store = DesktopStore::load();
         let addr = store.last_host.clone();
         let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
@@ -3439,6 +3463,28 @@ fn main() {
                         update_commands,
                     });
                     view.update(cx, |_, cx| {
+                        cx.on_app_quit(|this: &mut AppView, cx| {
+                            let session_commands =
+                                this.session.as_ref().map(|session| session.commands.clone());
+                            this.disconnect_session(cx);
+                            this.controllers.close(cx, None);
+                            if let Some(mut child) = this.agent_child.take() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            // The session task drops its command receiver after sending
+                            // `end` and closing the socket; GPUI bounds this wait to
+                            // SHUTDOWN_TIMEOUT so a hung host cannot block quit.
+                            let executor = cx.background_executor().clone();
+                            async move {
+                                if let Some(commands) = session_commands {
+                                    while !commands.is_closed() {
+                                        executor.timer(std::time::Duration::from_millis(5)).await;
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
                         cx.on_release(|this: &mut AppView, cx| {
                             this.controllers.close(cx, None);
                         })
@@ -3471,6 +3517,16 @@ enum SessionShortcut {
 enum SessionShortcutPress {
     Fresh(SessionShortcut),
     Held,
+}
+
+fn is_app_quit_shortcut(event: &KeyDownEvent) -> bool {
+    let mods = event.keystroke.modifiers;
+    cfg!(target_os = "macos")
+        && mods.platform
+        && !mods.control
+        && !mods.alt
+        && !mods.shift
+        && event.keystroke.key.eq_ignore_ascii_case("q")
 }
 
 fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> {
@@ -3935,6 +3991,46 @@ mod input_tests {
             session_shortcut_press(&fullscreen),
             Some(SessionShortcutPress::Held)
         );
+    }
+
+    #[test]
+    fn macos_cmd_q_matches_app_quit_shortcut() {
+        let cmd_q = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "q".into(),
+                modifiers: gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            is_held: false,
+        };
+        assert_eq!(is_app_quit_shortcut(&cmd_q), cfg!(target_os = "macos"));
+
+        let cmd_shift_q = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "q".into(),
+                modifiers: gpui::Modifiers {
+                    platform: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            is_held: false,
+        };
+        assert!(!is_app_quit_shortcut(&cmd_shift_q));
+
+        let plain_q = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: "q".into(),
+                modifiers: gpui::Modifiers::default(),
+                ..Default::default()
+            },
+            is_held: false,
+        };
+        assert!(!is_app_quit_shortcut(&plain_q));
     }
 
     #[test]
