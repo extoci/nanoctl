@@ -1726,6 +1726,21 @@ fn gf256_xor_mul(dst: &mut [u8], src: &[u8], coef: u8) {
     gf256_xor_mul_scalar(dst, src, tables);
 }
 
+/// Sends without a Tokio readiness round-trip when the socket has buffer room,
+/// falling back to the async path only when the kernel reports `WouldBlock`.
+async fn send_datagram_fast(
+    socket: &UdpSocket,
+    buf: &[u8],
+    peer: SocketAddr,
+) -> std::io::Result<usize> {
+    match socket.try_send_to(buf, peer) {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            socket.send_to(buf, peer).await
+        }
+        result => result,
+    }
+}
+
 /// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
 pub struct UdpVideoSink {
     socket: Arc<UdpSocket>,
@@ -1869,7 +1884,7 @@ impl UdpVideoSink {
             video_msg,
         );
         self.pace_video(datagram.len(), false).await;
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_video",
@@ -1910,7 +1925,9 @@ impl UdpVideoSink {
                         payload,
                     );
                     self.pace_video(fec_datagram.len(), false).await;
-                    if let Err(error) = self.socket.send_to(fec_datagram.as_slice(), peer).await {
+                    if let Err(error) =
+                        send_datagram_fast(&self.socket, fec_datagram.as_slice(), peer).await
+                    {
                         crate::flight_recorder::record_udp_socket_error(
                             crate::flight_recorder::UdpSocketErrorMeta {
                                 op: "send_video_fec",
@@ -1976,7 +1993,7 @@ impl UdpVideoSink {
             );
             let datagram_len = datagram.len();
             self.pace_video(datagram_len, false).await;
-            if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+            if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
                 crate::flight_recorder::record_udp_socket_error(
                     crate::flight_recorder::UdpSocketErrorMeta {
                         op: "send_video",
@@ -2014,7 +2031,9 @@ impl UdpVideoSink {
                         );
                         let fec_len = datagram.len();
                         self.pace_video(fec_len, false).await;
-                        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+                        if let Err(error) =
+                            send_datagram_fast(&self.socket, datagram.as_slice(), peer).await
+                        {
                             crate::flight_recorder::record_udp_socket_error(
                                 crate::flight_recorder::UdpSocketErrorMeta {
                                     op: "send_video_fec",
@@ -2110,7 +2129,8 @@ impl UdpVideoSink {
                 if Instant::now() >= deadline {
                     break;
                 }
-                if let Err(error) = self.socket.send_to(packet.as_slice(), peer).await {
+                if let Err(error) = send_datagram_fast(&self.socket, packet.as_slice(), peer).await
+                {
                     crate::flight_recorder::record_udp_socket_error(
                         crate::flight_recorder::UdpSocketErrorMeta {
                             op: "resend_video",
@@ -2158,7 +2178,7 @@ impl UdpVideoSink {
         };
         let datagram =
             encode_audio_pooled_packet(&self.packet_pool, self.token, seq, timestamp, opus);
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_audio",
@@ -2190,7 +2210,7 @@ impl UdpVideoSink {
         let datagram =
             encode_feedback_pooled_packet(&self.packet_pool, self.token, sequence, feedback)
                 .map_err(std::io::Error::other)?;
-        if let Err(error) = self.socket.send_to(datagram.as_slice(), peer).await {
+        if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
             crate::flight_recorder::record_udp_socket_error(
                 crate::flight_recorder::UdpSocketErrorMeta {
                     op: "send_gamepad_feedback",
