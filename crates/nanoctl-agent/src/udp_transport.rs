@@ -653,6 +653,15 @@ impl Default for VideoRepairCache {
     }
 }
 
+#[inline]
+fn find_chunk_index(chunks: &[RepairPart], part: u16) -> Option<usize> {
+    let direct = usize::from(part);
+    if chunks.get(direct).is_some_and(|entry| entry.part == part) {
+        return Some(direct);
+    }
+    chunks.binary_search_by_key(&part, |entry| entry.part).ok()
+}
+
 fn push_repair_if_eligible(
     out: &mut RepairBatch,
     slabs: &[RepairSlab],
@@ -732,16 +741,22 @@ impl VideoRepairCache {
         };
         let replaced = {
             let frame = self.frames.back_mut().unwrap();
-            let replaced = match frame.chunks.binary_search_by_key(&part, |entry| entry.part) {
-                Ok(index) => {
-                    let old = frame.chunks[index].chunk;
-                    frame.bytes -= old.len as usize;
-                    frame.chunks[index].chunk = chunk;
-                    Some(old)
-                }
-                Err(index) => {
-                    frame.chunks.insert(index, RepairPart { part, chunk });
-                    None
+            let replaced = if frame.chunks.last().is_none_or(|last| last.part < part) {
+                // Normal sequential packet send: append in O(1) without binary search.
+                frame.chunks.push(RepairPart { part, chunk });
+                None
+            } else {
+                match frame.chunks.binary_search_by_key(&part, |entry| entry.part) {
+                    Ok(index) => {
+                        let old = frame.chunks[index].chunk;
+                        frame.bytes -= old.len as usize;
+                        frame.chunks[index].chunk = chunk;
+                        Some(old)
+                    }
+                    Err(index) => {
+                        frame.chunks.insert(index, RepairPart { part, chunk });
+                        None
+                    }
                 }
             };
             frame.bytes += message.len();
@@ -832,7 +847,8 @@ impl VideoRepairCache {
             return RepairBatch::default();
         }
         let seq = u32::from_le_bytes(request[..4].try_into().unwrap());
-        let Some(frame_index) = self.frames.iter().position(|frame| frame.seq == seq) else {
+        // NACK repair requests almost always target the newest frames at the back of the queue.
+        let Some(frame_index) = self.frames.iter().rposition(|frame| frame.seq == seq) else {
             return RepairBatch::default();
         };
         if now.duration_since(self.frames[frame_index].stored) > REPAIR_AGE {
@@ -854,7 +870,7 @@ impl VideoRepairCache {
             .chunks_exact(2)
             .map(|part| u16::from_le_bytes(part.try_into().unwrap()))
         {
-            let Ok(index) = frame.chunks.binary_search_by_key(&part, |entry| entry.part) else {
+            let Some(index) = find_chunk_index(&frame.chunks, part) else {
                 continue;
             };
             let word = index / 64;
@@ -877,13 +893,9 @@ impl VideoRepairCache {
         if let Some(chunk) = self
             .frames
             .iter_mut()
-            .find(|frame| frame.seq == sequence)
+            .rfind(|frame| frame.seq == sequence)
             .and_then(|frame| {
-                frame
-                    .chunks
-                    .binary_search_by_key(&part, |entry| entry.part)
-                    .ok()
-                    .map(|index| &mut frame.chunks[index].chunk)
+                find_chunk_index(&frame.chunks, part).map(|index| &mut frame.chunks[index].chunk)
             })
         {
             // A queued request can already include parts sent during the
@@ -3858,6 +3870,51 @@ mod tests {
                 .requested(&[7, 0, 0, 0], now, now + Duration::from_secs(2))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn video_repair_cache_handles_dense_sparse_and_out_of_order_parts() {
+        let mut cache = VideoRepairCache::default();
+        let now = Instant::now();
+        let make_part = |seq: u32, part: u16, total: u16, tag: u8| {
+            let mut bytes = vec![tag; 16];
+            bytes[..4].copy_from_slice(&seq.to_le_bytes());
+            bytes[4] = 2;
+            bytes[5..7].copy_from_slice(&part.to_le_bytes());
+            bytes[7..9].copy_from_slice(&total.to_le_bytes());
+            Bytes::from(bytes)
+        };
+
+        // Dense sequential frame (O(1) append + O(1) direct index lookup).
+        for part in 0..8_u16 {
+            cache.remember(&make_part(10, part, 8, part as u8), now);
+        }
+        // Sparse out-of-order frame (binary-search fallback + duplicate overwrite).
+        cache.remember(&make_part(11, 5, 8, 50), now);
+        cache.remember(&make_part(11, 2, 8, 20), now);
+        cache.remember(&make_part(11, 5, 8, 55), now);
+
+        let mut req_dense = Vec::new();
+        req_dense.extend_from_slice(&10_u32.to_le_bytes());
+        req_dense.extend_from_slice(&3_u16.to_le_bytes());
+        req_dense.extend_from_slice(&7_u16.to_le_bytes());
+        let dense = cache.requested(&req_dense, now, now);
+        let dense_tags: Vec<(u16, u8)> = dense.iter().map(|(p, b)| (p, b[15])).collect();
+        assert_eq!(dense_tags, vec![(3, 3), (7, 7)]);
+
+        let mut req_sparse = Vec::new();
+        req_sparse.extend_from_slice(&11_u32.to_le_bytes());
+        req_sparse.extend_from_slice(&2_u16.to_le_bytes());
+        req_sparse.extend_from_slice(&5_u16.to_le_bytes());
+        req_sparse.extend_from_slice(&4_u16.to_le_bytes());
+        let sparse = cache.requested(&req_sparse, now, now);
+        let sparse_tags: Vec<(u16, u8)> = sparse.iter().map(|(p, b)| (p, b[15])).collect();
+        assert_eq!(sparse_tags, vec![(2, 20), (5, 55)]);
+
+        cache.mark_repair_sent(11, 5, now);
+        let after_mark = cache.requested(&req_sparse, now, now);
+        let after_tags: Vec<(u16, u8)> = after_mark.iter().map(|(p, b)| (p, b[15])).collect();
+        assert_eq!(after_tags, vec![(2, 20)]);
     }
 
     #[test]
