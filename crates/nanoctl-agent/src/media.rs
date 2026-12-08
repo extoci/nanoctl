@@ -68,10 +68,7 @@ const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
 const ROAM_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(20);
 
-// Video packets carry a compact sequence/flags header and optional fragment indices.
-const VIDEO_FLAG_KEYFRAME: u8 = 1;
-const VIDEO_FLAG_FRAGMENTED: u8 = 2;
-const VIDEO_FLAG_TIMESTAMP: u8 = 4;
+// Video heartbeats share the compact sequence/flags packet header.
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
 
 #[cfg(target_os = "macos")]
@@ -214,49 +211,22 @@ fn video_data_messages(seq: u32, is_keyframe: bool, data: &[u8]) -> Vec<Bytes> {
     video_data_messages_with_chunk(seq, is_keyframe, data, chunk)
 }
 
+#[cfg(test)]
 fn video_data_messages_with_chunk(
     seq: u32,
     is_keyframe: bool,
     data: &[u8],
     chunk: usize,
 ) -> Vec<Bytes> {
-    let parts = data.len().div_ceil(chunk).max(1) as u16;
-    let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let sent_ms = if timestamped {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default()
-    } else {
-        0
-    };
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
-    if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
-    }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
-    }
-    let mut messages = Vec::with_capacity(parts as usize);
+    let fragmenter = crate::udp_transport::VideoFragmenter::new(seq, is_keyframe, data, chunk);
+    let parts = fragmenter.parts();
+    let mut storage = bytes::BytesMut::with_capacity(fragmenter.total_message_bytes());
+    let mut messages = Vec::with_capacity(usize::from(parts));
+    let mut scratch = Vec::with_capacity(fragmenter.header_len() + chunk);
     for part in 0..parts {
-        let start = part as usize * chunk;
-        let end = (start + chunk).min(data.len());
-        let mut header = 5 + usize::from(timestamped) * 8;
-        if parts > 1 {
-            header += 4;
-        }
-        let mut msg = Vec::with_capacity(end - start + header);
-        msg.extend_from_slice(&seq.to_le_bytes());
-        msg.push(flags);
-        if parts > 1 {
-            msg.extend_from_slice(&part.to_le_bytes());
-            msg.extend_from_slice(&parts.to_le_bytes());
-        }
-        if timestamped {
-            msg.extend_from_slice(&sent_ms.to_le_bytes());
-        }
-        msg.extend_from_slice(&data[start..end]);
-        messages.push(Bytes::from(msg));
+        fragmenter.write_part_into(part, &mut scratch);
+        storage.extend_from_slice(&scratch);
+        messages.push(storage.split().freeze());
     }
     messages
 }
@@ -5685,6 +5655,10 @@ fn spawn_video_inner(
         let mut last_activity = Instant::now();
         let mut failed_since = None;
         let mut write_result = Ok(());
+        let mut fragment_buf = Vec::with_capacity(
+            crate::udp_transport::VIDEO_FRAGMENT_HEADER_MAX_LEN
+                + crate::udp_transport::UDP_VIDEO_CHUNK,
+        );
         'writer: loop {
             tokio::select! {
                 _ = stats_tick.tick() => writer_stats.log(),
@@ -5741,19 +5715,25 @@ fn spawn_video_inner(
                     }
                     let sink = &video_stream.udp_sink;
                     let udp_seq = seq;
-                    let messages = video_data_messages_with_chunk(seq, is_idr, &frame.bytes, crate::udp_transport::UDP_VIDEO_CHUNK);
+                    let fragmenter = crate::udp_transport::VideoFragmenter::new(
+                        seq,
+                        is_idr,
+                        &frame.bytes,
+                        crate::udp_transport::UDP_VIDEO_CHUNK,
+                    );
+                    let parts = fragmenter.parts();
                     seq = seq.wrapping_add(1);
                     let sent_at = Instant::now();
                     let mut sent = 0_u64;
                     let pacing_kbps = writer_stats.target_kbps.load(Ordering::Relaxed);
-                    let wire_bytes = messages.iter()
-                        .map(|message| message.len() + crate::udp_transport::UDP_HEADER_LEN)
-                        .sum();
+                    let wire_bytes = fragmenter.wire_bytes();
                     sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
-                        for message in &messages {
-                            let datagram_len = message.len() + crate::udp_transport::UDP_HEADER_LEN;
-                            if !sink.send_video(message, is_idr).await? {
+                        for part in 0..parts {
+                            fragmenter.write_part_into(part, &mut fragment_buf);
+                            let datagram_len =
+                                fragment_buf.len() + crate::udp_transport::UDP_HEADER_LEN;
+                            if !sink.send_video(&fragment_buf, is_idr).await? {
                                 bail!("UDP peer is unavailable");
                             }
                             sent += datagram_len as u64;
@@ -5775,7 +5755,7 @@ fn spawn_video_inner(
                     if crate::flight_recorder::enabled() && let Some(frame_id) = frame_id {
                         crate::flight_recorder::record_json_with_frame(
                             "video", "video.transport", frame_id,
-                            serde_json::json!({"udp_seq": udp_seq, "parts": messages.len(),
+                            serde_json::json!({"udp_seq": udp_seq, "parts": parts,
                                 "bytes_sent": sent, "failed": failed,
                                 "send_us": sent_at.elapsed().as_micros().min(u64::MAX as u128) as u64}),
                         );

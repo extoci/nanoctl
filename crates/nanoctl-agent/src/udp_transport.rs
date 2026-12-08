@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+#[cfg(any(feature = "media", test))]
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -37,6 +38,115 @@ pub const UDP_HEADER_LEN: usize = 10;
 pub const UDP_VIDEO_CHUNK: usize = 1160;
 const UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN: usize = 4;
 const UDP_GAMEPAD_FEEDBACK_LANES: usize = 8;
+
+// Video packets carry a compact sequence/flags header and optional fragment
+// indices. The fragmenter owns no payload storage: callers reuse one warmed
+// scratch buffer while repair/FEC copies live behind the UDP sink boundary.
+const VIDEO_FLAG_KEYFRAME: u8 = 1;
+const VIDEO_FLAG_FRAGMENTED: u8 = 2;
+const VIDEO_FLAG_TIMESTAMP: u8 = 4;
+
+pub(crate) const VIDEO_FRAGMENT_HEADER_MAX_LEN: usize = 5 + 4 + 8;
+
+pub(crate) struct VideoFragmenter<'a> {
+    seq: u32,
+    flags: u8,
+    parts: u16,
+    timestamped: bool,
+    sent_ms: u64,
+    data: &'a [u8],
+    chunk: usize,
+}
+
+impl<'a> VideoFragmenter<'a> {
+    pub(crate) fn new(seq: u32, is_keyframe: bool, data: &'a [u8], chunk: usize) -> Self {
+        let timestamped = Self::timestamped(seq, is_keyframe);
+        let sent_ms = if timestamped {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        Self::new_inner(seq, is_keyframe, data, chunk, sent_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_sent_ms_for_test(
+        seq: u32,
+        is_keyframe: bool,
+        data: &'a [u8],
+        chunk: usize,
+        sent_ms: u64,
+    ) -> Self {
+        Self::new_inner(seq, is_keyframe, data, chunk, sent_ms)
+    }
+
+    fn new_inner(seq: u32, is_keyframe: bool, data: &'a [u8], chunk: usize, sent_ms: u64) -> Self {
+        let parts = data.len().div_ceil(chunk).max(1) as u16;
+        let timestamped = Self::timestamped(seq, is_keyframe);
+        let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+        if parts > 1 {
+            flags |= VIDEO_FLAG_FRAGMENTED;
+        }
+        if timestamped {
+            flags |= VIDEO_FLAG_TIMESTAMP;
+        }
+        Self {
+            seq,
+            flags,
+            parts,
+            timestamped,
+            sent_ms,
+            data,
+            chunk,
+        }
+    }
+
+    #[inline]
+    fn timestamped(seq: u32, is_keyframe: bool) -> bool {
+        is_keyframe || seq.is_multiple_of(16)
+    }
+
+    #[inline]
+    pub(crate) fn parts(&self) -> u16 {
+        self.parts
+    }
+
+    #[inline]
+    pub(crate) fn header_len(&self) -> usize {
+        5 + usize::from(self.parts > 1) * 4 + usize::from(self.timestamped) * 8
+    }
+
+    #[inline]
+    pub(crate) fn total_message_bytes(&self) -> usize {
+        usize::from(self.parts) * self.header_len() + self.data.len()
+    }
+
+    #[inline]
+    pub(crate) fn wire_bytes(&self) -> usize {
+        self.total_message_bytes() + usize::from(self.parts) * UDP_HEADER_LEN
+    }
+
+    #[inline]
+    pub(crate) fn write_part_into(&self, part: u16, dst: &mut Vec<u8>) {
+        let start = usize::from(part) * self.chunk;
+        let end = (start + self.chunk).min(self.data.len());
+        dst.clear();
+        dst.extend_from_slice(&self.seq.to_le_bytes());
+        dst.push(self.flags);
+        if self.parts > 1 {
+            dst.extend_from_slice(&part.to_le_bytes());
+            dst.extend_from_slice(&self.parts.to_le_bytes());
+        }
+        if self.timestamped {
+            dst.extend_from_slice(&self.sent_ms.to_le_bytes());
+        }
+        dst.extend_from_slice(&self.data[start..end]);
+    }
+}
+
 /// Shares one byte budget across new video and repairs.
 struct UdpPacer {
     target_bytes_per_second: f64,
@@ -570,7 +680,7 @@ fn push_repair_if_eligible(
 }
 
 impl VideoRepairCache {
-    fn remember(&mut self, message: &Bytes, now: Instant) {
+    fn remember(&mut self, message: &[u8], now: Instant) {
         if message.len() < 5 || message[4] & 8 != 0 || message.len() > REPAIR_SLAB_LEN {
             return;
         }
@@ -1728,7 +1838,7 @@ impl UdpVideoSink {
         }
     }
 
-    pub async fn send_video(&self, video_msg: &Bytes, is_keyframe: bool) -> std::io::Result<bool> {
+    pub async fn send_video(&self, video_msg: &[u8], is_keyframe: bool) -> std::io::Result<bool> {
         let Some(peer) = *self.peer_addr.read().await else {
             return Ok(false);
         };
@@ -5155,6 +5265,10 @@ pub(crate) struct VideoStream {
     /// ordinary keyframe requests are still inside their congestion cooldown.
     pub roam_keyframe_requests: AtomicU64,
 }
+
+#[cfg(test)]
+#[path = "udp_video_fragment_tests.rs"]
+mod video_fragment_tests;
 
 #[cfg(test)]
 #[path = "udp_fec_benchmark.rs"]
