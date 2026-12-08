@@ -2516,20 +2516,50 @@ struct RepairRequestState {
     attempts: u32,
 }
 
+/// Fast non-cryptographic hasher for bounded internal `u32` sequence tables.
+/// Keyframe tracking retains randomized hashing because it has no size bound.
+#[derive(Default)]
+struct SeqHasher(u64);
+
+impl std::hash::Hasher for SeqHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type SeqBuildHasher = std::hash::BuildHasherDefault<SeqHasher>;
+type SeqMap<V> = HashMap<u32, V, SeqBuildHasher>;
+type SeqSet = HashSet<u32, SeqBuildHasher>;
+
 pub struct VideoReassembler {
     repair_enabled: bool,
     rtt_ms: Option<f64>,
-    fragments: HashMap<u32, Box<FragmentedFrame>>,
+    fragments: SeqMap<Box<FragmentedFrame>>,
     #[allow(clippy::vec_box)]
     spare_fragment_frames: Vec<Box<FragmentedFrame>>,
     frame_buffers: Vec<Vec<u8>>,
     fec_workspace: FecWorkspace,
-    reordered: HashMap<u32, ReorderedFrame>,
-    repair_requests: HashMap<u32, RepairRequestState>,
+    reordered: SeqMap<ReorderedFrame>,
+    repair_requests: SeqMap<RepairRequestState>,
     repair_gap: Option<(u32, Instant)>,
-    completed_sequences: HashSet<u32>,
+    completed_sequences: SeqSet,
     completed_order: VecDeque<u32>,
-    missing_sequences: HashSet<u32>,
+    missing_sequences: SeqSet,
     missing_order: VecDeque<u32>,
     loss_scan_seq: Option<u32>,
     keyframe_seqs_in_flight: HashSet<u32>,
@@ -2564,16 +2594,16 @@ impl VideoReassembler {
         Self {
             repair_enabled,
             rtt_ms: None,
-            fragments: HashMap::new(),
+            fragments: SeqMap::default(),
             spare_fragment_frames: Vec::new(),
             frame_buffers: Vec::new(),
             fec_workspace: FecWorkspace::default(),
-            reordered: HashMap::new(),
-            repair_requests: HashMap::new(),
+            reordered: SeqMap::default(),
+            repair_requests: SeqMap::default(),
             repair_gap: None,
-            completed_sequences: HashSet::new(),
+            completed_sequences: SeqSet::default(),
             completed_order: VecDeque::new(),
-            missing_sequences: HashSet::new(),
+            missing_sequences: SeqSet::default(),
             missing_order: VecDeque::new(),
             loss_scan_seq: None,
             keyframe_seqs_in_flight: HashSet::new(),
@@ -2658,7 +2688,22 @@ impl VideoReassembler {
     }
 
     fn checkout_frame_buffer(&mut self, required: usize) -> Vec<u8> {
-        let mut buffer = self.frame_buffers.pop().unwrap_or_default();
+        let mut best_fit: Option<(usize, usize)> = None;
+        let mut largest: Option<(usize, usize)> = None;
+        for (idx, buf) in self.frame_buffers.iter().enumerate() {
+            let cap = buf.capacity();
+            if cap >= required {
+                if best_fit.is_none_or(|(_, best_cap)| cap < best_cap) {
+                    best_fit = Some((idx, cap));
+                }
+            } else if largest.is_none_or(|(_, max_cap)| cap > max_cap) {
+                largest = Some((idx, cap));
+            }
+        }
+        let mut buffer = match best_fit.or(largest) {
+            Some((idx, _)) => self.frame_buffers.swap_remove(idx),
+            None => Vec::new(),
+        };
         if buffer.capacity() < required {
             buffer.reserve(required - buffer.len());
         }
@@ -2856,6 +2901,9 @@ impl VideoReassembler {
     }
 
     fn repair_deadline(&self, seq: u32, initial: Instant) -> Instant {
+        if self.repair_requests.is_empty() {
+            return initial;
+        }
         match self.repair_requests.get(&seq) {
             Some(req) => initial.max(req.retry_at),
             None => initial,
@@ -2883,42 +2931,46 @@ impl VideoReassembler {
             return;
         }
         self.refresh_repair_state(now);
-        let mut to_request: Vec<(u32, SmallVec<[u16; 16]>)> = Vec::new();
-        for (&seq, entry) in &self.fragments {
-            if let Some(expected) = self.expected {
-                if seq_distance(seq, expected) < 0 && !(entry.key && self.waiting_key) {
+        if !self.fragments.is_empty() {
+            let mut to_request: SmallVec<[(u32, SmallVec<[u16; 16]>); 4]> = SmallVec::new();
+            for (&seq, entry) in &self.fragments {
+                if let Some(expected) = self.expected {
+                    if seq_distance(seq, expected) < 0 && !(entry.key && self.waiting_key) {
+                        continue;
+                    }
+                }
+                let tail_due =
+                    now >= self.repair_deadline(seq, entry.last_seen + Self::REPAIR_INITIAL_DELAY);
+                let hole_due = entry.hole_exposed_at.is_some_and(|hole| {
+                    now >= self.repair_deadline(seq, hole + Self::REPAIR_INITIAL_DELAY)
+                });
+                if !tail_due && !hole_due {
                     continue;
                 }
+                // When an interior hole triggers while the tail is still arriving,
+                // NACK only holes below the highest observed fragment. Once the
+                // tail itself is due, include every missing fragment.
+                let limit = if tail_due {
+                    usize::from(entry.parts)
+                } else {
+                    usize::from(entry.highest_part).min(usize::from(entry.parts))
+                };
+                let missing: SmallVec<[u16; 16]> = (0..limit)
+                    .filter(|part| !entry.has_part(*part))
+                    .take(UDP_REPAIR_MAX_PARTS)
+                    .map(|part| part as u16)
+                    .collect();
+                if !missing.is_empty() {
+                    to_request.push((seq, missing));
+                }
             }
-            let tail_due =
-                now >= self.repair_deadline(seq, entry.last_seen + Self::REPAIR_INITIAL_DELAY);
-            let hole_due = entry.hole_exposed_at.is_some_and(|hole| {
-                now >= self.repair_deadline(seq, hole + Self::REPAIR_INITIAL_DELAY)
-            });
-            if !tail_due && !hole_due {
-                continue;
+            if to_request.len() > 1 {
+                to_request.sort_by_key(|(seq, _)| *seq);
             }
-            // When an interior hole triggers while the tail is still arriving,
-            // NACK only holes below the highest observed fragment. Once the
-            // tail itself is due, include every missing fragment.
-            let limit = if tail_due {
-                usize::from(entry.parts)
-            } else {
-                usize::from(entry.highest_part).min(usize::from(entry.parts))
-            };
-            let missing: SmallVec<[u16; 16]> = (0..limit)
-                .filter(|part| !entry.has_part(*part))
-                .take(UDP_REPAIR_MAX_PARTS)
-                .map(|part| part as u16)
-                .collect();
-            if !missing.is_empty() {
-                to_request.push((seq, missing));
+            for (seq, missing_parts) in to_request {
+                self.record_repair(seq, now);
+                actions.push(VideoAction::RequestRepair { seq, missing_parts });
             }
-        }
-        to_request.sort_by_key(|(seq, _)| *seq);
-        for (seq, missing_parts) in to_request {
-            self.record_repair(seq, now);
-            actions.push(VideoAction::RequestRepair { seq, missing_parts });
         }
 
         if let Some((expected, since)) = self.repair_gap {
@@ -2942,6 +2994,9 @@ impl VideoReassembler {
 
     fn expire_reorder_state(&mut self, now: Instant, actions: &mut VideoActions) {
         self.request_missing_parts(now, actions);
+        if self.fragments.is_empty() && self.reordered.is_empty() {
+            return;
+        }
         let mut expired = false;
         let expected = self.expected;
         let newest = self.newest;
@@ -2950,78 +3005,82 @@ impl VideoReassembler {
         let partial_window = self.partial_window();
         let repair_enabled = self.repair_enabled;
 
-        let mut drop_stale = Vec::new();
-        let mut drop_expired = Vec::new();
-        for (&seq, entry) in &self.fragments {
-            if entry.key
-                && waiting_key
-                && now.saturating_duration_since(entry.first_seen) < keyframe_age
-            {
-                continue;
+        if !self.fragments.is_empty() {
+            let mut drop_stale: SmallVec<[(u32, bool); 4]> = SmallVec::new();
+            let mut drop_expired: SmallVec<[(u32, bool); 4]> = SmallVec::new();
+            for (&seq, entry) in &self.fragments {
+                if entry.key
+                    && waiting_key
+                    && now.saturating_duration_since(entry.first_seen) < keyframe_age
+                {
+                    continue;
+                }
+                if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
+                    drop_stale.push((seq, entry.key));
+                    continue;
+                }
+                if entry.key && now.saturating_duration_since(entry.first_seen) < keyframe_age {
+                    continue;
+                }
+                let distance = newest.map_or(0, |n| seq_distance(n, seq));
+                if (!repair_enabled && distance > partial_window)
+                    || now.saturating_duration_since(entry.first_seen) >= Self::REORDER_AGE
+                {
+                    drop_expired.push((seq, entry.key));
+                }
             }
-            if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
-                drop_stale.push((seq, entry.key));
-                continue;
+            for (seq, is_key) in drop_stale {
+                if let Some(entry) = self.fragments.remove(&seq) {
+                    self.recycle_fragment_entry(entry);
+                }
+                if is_key {
+                    self.keyframe_seqs_in_flight.remove(&seq);
+                }
             }
-            if entry.key && now.saturating_duration_since(entry.first_seen) < keyframe_age {
-                continue;
+            for (seq, is_key) in drop_expired {
+                if let Some(entry) = self.fragments.remove(&seq) {
+                    self.recycle_fragment_entry(entry);
+                }
+                if is_key {
+                    self.keyframe_seqs_in_flight.remove(&seq);
+                }
+                self.count_missing_video_frame(seq);
+                self.count_missing_video_frames(seq);
+                expired = true;
             }
-            let distance = newest.map_or(0, |n| seq_distance(n, seq));
-            if (!repair_enabled && distance > partial_window)
-                || now.saturating_duration_since(entry.first_seen) >= Self::REORDER_AGE
-            {
-                drop_expired.push((seq, entry.key));
-            }
-        }
-        for (seq, is_key) in drop_stale {
-            if let Some(entry) = self.fragments.remove(&seq) {
-                self.recycle_fragment_entry(entry);
-            }
-            if is_key {
-                self.keyframe_seqs_in_flight.remove(&seq);
-            }
-        }
-        for (seq, is_key) in drop_expired {
-            if let Some(entry) = self.fragments.remove(&seq) {
-                self.recycle_fragment_entry(entry);
-            }
-            if is_key {
-                self.keyframe_seqs_in_flight.remove(&seq);
-            }
-            self.count_missing_video_frame(seq);
-            self.count_missing_video_frames(seq);
-            expired = true;
         }
 
-        let hold_for_key_repair =
-            self.repair_enabled && self.waiting_key && self.is_keyframe_in_flight(now);
-        let retention = if hold_for_key_repair {
-            keyframe_age
-        } else {
-            Self::REORDER_AGE
-        };
-        let mut drop_reordered_stale = Vec::new();
-        let mut drop_reordered_expired = Vec::new();
-        for (&seq, entry) in &self.reordered {
-            if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
-                drop_reordered_stale.push(seq);
-                continue;
+        if !self.reordered.is_empty() {
+            let hold_for_key_repair =
+                self.repair_enabled && self.waiting_key && self.is_keyframe_in_flight(now);
+            let retention = if hold_for_key_repair {
+                keyframe_age
+            } else {
+                Self::REORDER_AGE
+            };
+            let mut drop_reordered_stale: SmallVec<[u32; 4]> = SmallVec::new();
+            let mut drop_reordered_expired: SmallVec<[u32; 4]> = SmallVec::new();
+            for (&seq, entry) in &self.reordered {
+                if expected.is_some_and(|exp| seq_distance(seq, exp) < 0) {
+                    drop_reordered_stale.push(seq);
+                    continue;
+                }
+                if now.saturating_duration_since(entry.first_seen) >= retention {
+                    drop_reordered_expired.push(seq);
+                }
             }
-            if now.saturating_duration_since(entry.first_seen) >= retention {
-                drop_reordered_expired.push(seq);
+            for seq in drop_reordered_stale {
+                if let Some(entry) = self.reordered.remove(&seq) {
+                    self.recycle_reordered(entry);
+                }
             }
-        }
-        for seq in drop_reordered_stale {
-            if let Some(entry) = self.reordered.remove(&seq) {
-                self.recycle_reordered(entry);
+            for seq in drop_reordered_expired {
+                if let Some(entry) = self.reordered.remove(&seq) {
+                    self.recycle_reordered(entry);
+                }
+                self.count_missing_video_frames(seq);
+                expired = true;
             }
-        }
-        for seq in drop_reordered_expired {
-            if let Some(entry) = self.reordered.remove(&seq) {
-                self.recycle_reordered(entry);
-            }
-            self.count_missing_video_frames(seq);
-            expired = true;
         }
         if expired && !self.waiting_key {
             self.note_reference_chain_loss(now, actions);
@@ -3105,13 +3164,14 @@ impl VideoReassembler {
             self.request_keyframe_throttled(now, true, &mut actions);
         }
 
-        if !self.fragments.contains_key(&seq) {
+        let entry = if let Some(entry) = self.fragments.get_mut(&seq) {
+            entry
+        } else {
             let Some(entry) = self.checkout_fragment(key, parts as u16, now) else {
                 return actions;
             };
-            self.fragments.insert(seq, entry);
-        }
-        let entry = self.fragments.get_mut(&seq).unwrap();
+            self.fragments.entry(seq).or_insert(entry)
+        };
         if entry.parts as usize != parts
             || entry.key != key
             || (entry.fec_parity_count != 0 && entry.fec_parity_count as usize != parity_count)
@@ -3320,7 +3380,23 @@ impl VideoReassembler {
         if bytes.len() <= offset {
             return actions;
         }
-        self.expire_reorder_state(now, &mut actions);
+        // Fast path: when only this exact in-flight frame exists with no
+        // reordered frames, no repair gap, no exposed interior hole, and
+        // neither repair nor reorder deadlines have elapsed, expire_reorder_state
+        // is guaranteed to be a no-op.
+        let skip_expire = self.reordered.is_empty()
+            && self.repair_gap.is_none()
+            && self.fragments.len() == 1
+            && self.expected.is_none_or(|exp| exp == seq)
+            && self.newest == Some(seq)
+            && self.fragments.get(&seq).is_some_and(|entry| {
+                entry.hole_exposed_at.is_none()
+                    && now.saturating_duration_since(entry.last_seen) < Self::REPAIR_INITIAL_DELAY
+                    && now.saturating_duration_since(entry.first_seen) < Self::REORDER_AGE
+            });
+        if !skip_expire {
+            self.expire_reorder_state(now, &mut actions);
+        }
 
         if self.completed_sequences.contains(&seq) {
             let allow_retry = self.repair_enabled
@@ -3356,20 +3432,24 @@ impl VideoReassembler {
             if payload.len() > VIDEO_FRAGMENT_STRIDE {
                 return actions;
             }
-            if !self.fragments.contains_key(&seq) {
+            let entry = if let Some(entry) = self.fragments.get_mut(&seq) {
+                entry
+            } else {
                 let Some(entry) = self.checkout_fragment(key, parts, now) else {
                     return actions;
                 };
-                self.fragments.insert(seq, entry);
-            }
-            let entry = self.fragments.get_mut(&seq).unwrap();
+                self.fragments.entry(seq).or_insert(entry)
+            };
             if entry.parts != parts || entry.key != key {
                 return actions;
             }
             entry.last_seen = now;
             entry.write_data(usize::from(part), payload);
             update_hole_exposure(entry, now, self.peer_sends_fec);
-            if entry.count < entry.parts && !try_fec_recover_entry(entry, &mut self.fec_workspace) {
+            if entry.count < entry.parts
+                && (entry.fec_received == 0
+                    || !try_fec_recover_entry(entry, &mut self.fec_workspace))
+            {
                 if self.fragments.len() > 32 {
                     self.clear_fragmented_frames();
                     if !self.waiting_key {
