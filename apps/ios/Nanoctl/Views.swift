@@ -619,43 +619,39 @@ struct SessionView: View {
 
         Section {
             if model.displays.count > 1 {
-                Menu {
-                    Picker("Display", selection: Binding(
-                        get: { model.selectedDisplayId ?? "" },
-                        set: { displayId in
-                            guard !displayId.isEmpty else { return }
-                            if !desktop.session.selectDisplay(displayId) {
-                                desktop.show("Could not switch the host display", tone: .warning)
-                            }
-                        }
-                    )) {
-                        ForEach(model.displays) { display in
-                            Text("\(display.name)  \(display.width)×\(display.height)")
-                                .tag(display.id)
+                Picker(selection: Binding(
+                    get: { model.selectedDisplayId ?? "" },
+                    set: { displayId in
+                        guard !displayId.isEmpty else { return }
+                        if !desktop.session.selectDisplay(displayId) {
+                            desktop.show("Could not switch the host display", tone: .warning)
                         }
                     }
-                    .pickerStyle(.menu)
+                )) {
+                    ForEach(model.displays) { display in
+                        Text("\(display.name)  \(display.width)×\(display.height)")
+                            .tag(display.id)
+                    }
                 } label: {
                     Label("Display", systemImage: "rectangle.on.rectangle")
                 }
+                .pickerStyle(.menu)
             }
             if !model.audioOutputs.isEmpty {
-                Menu {
-                    Picker("Host output", selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
-                        if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
-                            desktop.show("Could not change the host audio output", tone: .warning)
-                        }
-                    })) {
-                        Text("System default").tag("")
-                        ForEach(model.audioOutputs) { output in
-                            Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
-                                .tag(output.id)
-                        }
+                Picker(selection: Binding(get: { model.selectedAudioOutput ?? "" }, set: { output in
+                    if !desktop.session.selectAudioOutput(output.isEmpty ? nil : output) {
+                        desktop.show("Could not change the host audio output", tone: .warning)
                     }
-                    .pickerStyle(.menu)
+                })) {
+                    Text("System default").tag("")
+                    ForEach(model.audioOutputs) { output in
+                        Text(output.isDefault == true ? "\(output.name) (default)" : output.name)
+                            .tag(output.id)
+                    }
                 } label: {
                     Label("Host output", systemImage: "hifispeaker")
                 }
+                .pickerStyle(.menu)
             }
             Menu {
                 Picker("Mouse", selection: Binding(get: { model.mouseMode }, set: { desktop.setMouseMode($0) })) {
