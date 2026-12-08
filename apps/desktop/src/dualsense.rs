@@ -364,17 +364,36 @@ impl Default for DualSenseOutput {
     }
 }
 
-pub fn crc32_bt_output(report_without_crc: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in std::iter::once(&0xa2u8).chain(report_without_crc.iter()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 != 0 {
                 (crc >> 1) ^ 0xedb8_8320
             } else {
                 crc >> 1
             };
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Pre-seeded CRC-32 state after feeding the Sony Bluetooth HID output header byte `0xa2`.
+const CRC32_BT_SEED: u32 = {
+    let crc = 0xffff_ffffu32;
+    (crc >> 8) ^ CRC32_TABLE[((crc ^ 0xa2) & 0xff) as usize]
+};
+
+pub fn crc32_bt_output(report_without_crc: &[u8]) -> u32 {
+    let mut crc = CRC32_BT_SEED;
+    for &b in report_without_crc {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize];
     }
     !crc
 }
@@ -748,15 +767,18 @@ fn decode_dualshock4(data: &[u8], cal: Option<&SonyCalibration>) -> Option<SonyI
     })
 }
 
-pub fn encode_dualsense_output(
+pub const MAX_SONY_OUTPUT_REPORT_LEN: usize = 78;
+
+pub fn encode_dualsense_output_into(
     transport: Transport,
     output: &DualSenseOutput,
     sequence: u8,
     clear_bt_fade: bool,
-) -> Vec<u8> {
+    out: &mut [u8; MAX_SONY_OUTPUT_REPORT_LEN],
+) -> usize {
     let usb = transport == Transport::Usb;
     let len = if usb { 48 } else { 78 };
-    let mut out = vec![0u8; len];
+    out[..len].fill(0);
     let o = if usb {
         out[0] = 0x02;
         1
@@ -795,13 +817,28 @@ pub fn encode_dualsense_output(
         let crc = crc32_bt_output(&out[..len - 4]);
         out[len - 4..len].copy_from_slice(&crc.to_le_bytes());
     }
-    out
+    len
 }
 
-pub fn encode_ds4_output(transport: Transport, output: &DualSenseOutput) -> Vec<u8> {
+pub fn encode_dualsense_output(
+    transport: Transport,
+    output: &DualSenseOutput,
+    sequence: u8,
+    clear_bt_fade: bool,
+) -> Vec<u8> {
+    let mut buf = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
+    let len = encode_dualsense_output_into(transport, output, sequence, clear_bt_fade, &mut buf);
+    buf[..len].to_vec()
+}
+
+pub fn encode_ds4_output_into(
+    transport: Transport,
+    output: &DualSenseOutput,
+    out: &mut [u8; MAX_SONY_OUTPUT_REPORT_LEN],
+) -> usize {
     let usb = transport == Transport::Usb;
     let len = if usb { 32 } else { 78 };
-    let mut out = vec![0u8; len];
+    out[..len].fill(0);
     if usb {
         out[0] = 0x05;
         out[1] = 0x03; // rumble + lightbar
@@ -823,7 +860,13 @@ pub fn encode_ds4_output(transport: Transport, output: &DualSenseOutput) -> Vec<
         let crc = crc32_bt_output(&out[..len - 4]);
         out[len - 4..len].copy_from_slice(&crc.to_le_bytes());
     }
-    out
+    len
+}
+
+pub fn encode_ds4_output(transport: Transport, output: &DualSenseOutput) -> Vec<u8> {
+    let mut buf = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
+    let len = encode_ds4_output_into(transport, output, &mut buf);
+    buf[..len].to_vec()
 }
 
 /// Visual palette for a Sony DualSense colorway, inferred from the controller's
@@ -1559,5 +1602,142 @@ mod tests {
         assert_eq!(bt_out.len(), 78);
         assert_eq!(bt_out[0], 0x11);
         assert_eq!(&bt_out[6..11], &[90, 200, 0x11, 0x22, 0x33]);
+    }
+
+    fn reference_crc32_bt_output(report_without_crc: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in std::iter::once(&0xa2u8).chain(report_without_crc.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_lut_matches_bitwise_reference_and_into_clears_dirty_buffer() {
+        assert_eq!(crc32_bt_output(&[]), reference_crc32_bt_output(&[]));
+        assert_eq!(crc32_bt_output(&[0x31]), reference_crc32_bt_output(&[0x31]));
+        let mut payload = [0u8; 74];
+        let mut state = 0x1234_5678u32;
+        for _ in 0..512 {
+            for b in &mut payload {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (state >> 24) as u8;
+            }
+            assert_eq!(
+                crc32_bt_output(&payload),
+                reference_crc32_bt_output(&payload)
+            );
+        }
+
+        let output = DualSenseOutput {
+            rumble_left: 180,
+            rumble_right: 95,
+            lightbar_rgb: [12, 34, 56],
+            left_trigger: TriggerEffect::Weapon {
+                start: 2,
+                end: 6,
+                strength: 7,
+            },
+            right_trigger: TriggerEffect::Vibration {
+                position: 3,
+                amplitude: 6,
+                frequency: 40,
+            },
+            ..Default::default()
+        };
+        for transport in [Transport::Usb, Transport::Bluetooth] {
+            let mut dirty = [0xffu8; MAX_SONY_OUTPUT_REPORT_LEN];
+            let len = encode_dualsense_output_into(transport, &output, 7, true, &mut dirty);
+            assert_eq!(
+                &dirty[..len],
+                encode_dualsense_output(transport, &output, 7, true).as_slice()
+            );
+
+            let mut dirty_ds4 = [0xffu8; MAX_SONY_OUTPUT_REPORT_LEN];
+            let len_ds4 = encode_ds4_output_into(transport, &output, &mut dirty_ds4);
+            assert_eq!(
+                &dirty_ds4[..len_ds4],
+                encode_ds4_output(transport, &output).as_slice()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_dualsense_bt_output_crc32_and_stack_encode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let output = DualSenseOutput {
+            rumble_left: 200,
+            rumble_right: 120,
+            lightbar_rgb: [0x20, 0x80, 0xff],
+            left_trigger: TriggerEffect::Weapon {
+                start: 2,
+                end: 6,
+                strength: 7,
+            },
+            right_trigger: TriggerEffect::Vibration {
+                position: 3,
+                amplitude: 6,
+                frequency: 40,
+            },
+            ..Default::default()
+        };
+        let iters = 200_000u32;
+
+        // Baseline: heap Vec + bit-by-bit CRC32
+        let t0 = Instant::now();
+        let mut old_acc = 0u64;
+        for i in 0..iters {
+            let mut out = std::hint::black_box(vec![0u8; 78]);
+            out[0] = 0x31;
+            out[1] = ((i as u8) & 0x0f) << 4;
+            out[2] = 0x10;
+            out[3] = 0x0f;
+            out[4] = 0x15;
+            out[5] = output.rumble_right;
+            out[6] = output.rumble_left;
+            out[11] = output.mute_led.wire_value();
+            out[13..24].copy_from_slice(&output.right_trigger.encode());
+            out[24..35].copy_from_slice(&output.left_trigger.encode());
+            out[41] = 0x01;
+            out[45] = output.lightbar_brightness.wire_value();
+            out[46] = (output.player_leds & 0x1f) | 0x20;
+            out[47..50].copy_from_slice(&output.lightbar_rgb);
+            let crc = reference_crc32_bt_output(&out[..74]);
+            out[74..78].copy_from_slice(&crc.to_le_bytes());
+            old_acc = old_acc.wrapping_add(black_box(out[74]) as u64);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: stack [u8; 78] + const LUT CRC32
+        let t1 = Instant::now();
+        let mut new_acc = 0u64;
+        let mut stack_buf = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
+        for i in 0..iters {
+            let len = encode_dualsense_output_into(
+                Transport::Bluetooth,
+                &output,
+                i as u8,
+                false,
+                &mut stack_buf,
+            );
+            new_acc = new_acc.wrapping_add(black_box(stack_buf[len - 4]) as u64);
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(old_acc, new_acc);
+        println!(
+            "[dualsense-bt-output] {iters} BT haptic reports: old_bitwise_vec={old_ms:.2}ms new_lut_stack={new_ms:.2}ms speedup={:.2}x (200k -> 0 heap allocs)",
+            old_ms / new_ms,
+        );
     }
 }

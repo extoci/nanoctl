@@ -5,10 +5,11 @@
 //! DualShock 4) with `gilrs` for all other connected gamepads.
 
 use crate::dualsense::{
-    ButtonState, DualSenseColorway, DualSenseOutput, ImuState, LightbarBrightness, MuteLedMode,
-    SONY_VID, SonyCalibration, SonyModel, TouchPoint, Transport, TriggerEffect,
-    build_serial_info_request, colorway_from_serial, decode_sony_input, encode_ds4_output,
-    encode_dualsense_output, parse_serial_from_system_info_report, parse_sony_calibration,
+    ButtonState, DualSenseColorway, DualSenseOutput, ImuState, LightbarBrightness,
+    MAX_SONY_OUTPUT_REPORT_LEN, MuteLedMode, SONY_VID, SonyCalibration, SonyModel, TouchPoint,
+    Transport, TriggerEffect, build_serial_info_request, colorway_from_serial, decode_sony_input,
+    encode_ds4_output_into, encode_dualsense_output_into, parse_serial_from_system_info_report,
+    parse_sony_calibration,
 };
 use crate::protocol::GamepadFeedback;
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
@@ -285,23 +286,25 @@ impl OutputPulses {
 
 impl OpenSonyHid {
     fn write_output(&mut self) {
-        let report = if self.model.is_dualsense() {
+        let mut report = [0u8; MAX_SONY_OUTPUT_REPORT_LEN];
+        let len = if self.model.is_dualsense() {
             let clear_fade = self.transport == Transport::Bluetooth && !self.bt_fade_cleared;
-            let bytes = encode_dualsense_output(
+            let len = encode_dualsense_output_into(
                 self.transport,
                 &self.state.output,
                 self.sequence,
                 clear_fade,
+                &mut report,
             );
             self.sequence = self.sequence.wrapping_add(1);
             if clear_fade {
                 self.bt_fade_cleared = true;
             }
-            bytes
+            len
         } else {
-            encode_ds4_output(self.transport, &self.state.output)
+            encode_ds4_output_into(self.transport, &self.state.output, &mut report)
         };
-        match self.device.write(&report) {
+        match self.device.write(&report[..len]) {
             Ok(_) => self.state.last_error = None,
             Err(err) => self.state.last_error = Some(err.to_string()),
         }
