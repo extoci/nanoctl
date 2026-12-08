@@ -976,6 +976,30 @@ fn encode_audio(
     Ok(packets)
 }
 
+#[cfg(any(target_os = "macos", test))]
+async fn wait_for_video_start(
+    mut video_started: watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<bool>,
+    fallback: Duration,
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    let started = async {
+        while !*video_started.borrow_and_update() {
+            if video_started.changed().await.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        result = tokio::time::timeout(fallback, started) => result.unwrap_or(true),
+    }
+}
+
 pub async fn run_udp(
     sink: Arc<crate::udp_transport::UdpVideoSink>,
     mut connection_state: watch::Receiver<crate::udp_transport::ConnectionState>,
@@ -996,6 +1020,23 @@ pub async fn run_udp(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = output;
+    // ScreenCaptureKit stream creation interferes with concurrent video capture
+    // startup on macOS. Video is the connection-latency critical path and startup
+    // audio is rarely audible content, so wait for the video pipeline to produce
+    // its first frame before creating the audio capture stream. The timeout keeps
+    // audio working when video encode fails entirely.
+    #[cfg(target_os = "macos")]
+    {
+        if !wait_for_video_start(
+            sink.video_started(),
+            &mut shutdown,
+            Duration::from_millis(2500),
+        )
+        .await
+        {
+            return;
+        }
+    }
     #[cfg(target_os = "macos")]
     let captured = tokio::select! {
         _ = shutdown.changed() => return,
@@ -1078,6 +1119,37 @@ async fn stream_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_start_gate_honors_progress_fallback_and_shutdown() {
+        let (video, rx) = watch::channel(false);
+        let (stop, mut shutdown) = watch::channel(false);
+        let gate = wait_for_video_start(rx.clone(), &mut shutdown, Duration::from_secs(30));
+        tokio::pin!(gate);
+        // No real video progress, including heartbeat-only startup, keeps waiting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut gate)
+                .await
+                .is_err()
+        );
+        video.send_replace(true);
+        assert!(gate.await);
+        video.send_replace(false);
+        assert!(wait_for_video_start(rx.clone(), &mut stop.subscribe(), Duration::ZERO).await);
+        stop.send_replace(true);
+        assert!(!wait_for_video_start(rx.clone(), &mut stop.subscribe(), Duration::ZERO).await);
+        stop.send_replace(false);
+        let mut shutdown = stop.subscribe();
+        let gate = wait_for_video_start(rx, &mut shutdown, Duration::from_secs(30));
+        tokio::pin!(gate);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut gate)
+                .await
+                .is_err()
+        );
+        stop.send_replace(true);
+        assert!(!gate.await);
+    }
 
     #[tokio::test]
     async fn udp_audio_clock_survives_capture_restart() {

@@ -5786,6 +5786,7 @@ fn spawn_video_inner(
                         frame_id,
                         is_keyframe: is_idr,
                     } = queued;
+                    video_stream.udp_sink.note_encoded_video_frame();
                     if !reference_recovery.admit_known(is_idr, dropped, &delivery_recovery) {
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
