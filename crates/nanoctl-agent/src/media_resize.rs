@@ -265,8 +265,6 @@ fn downscale_2x_band(
 
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
 
     for dy in 0..band_height {
         let y = band_y0 + dy;
