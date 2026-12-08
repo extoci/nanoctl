@@ -361,6 +361,15 @@ impl ControllerHub {
             .unwrap_or_default()
     }
 
+    /// Borrows the current controller list under the snapshot lock without
+    /// cloning `ControllerState` structs or their `String` IDs/names.
+    pub fn with_controllers<R>(&self, f: impl FnOnce(&[ControllerState]) -> R) -> R {
+        match self.snapshot.lock() {
+            Ok(guard) => f(&guard.controllers),
+            Err(_) => f(&[]),
+        }
+    }
+
     pub fn send(&self, cmd: ControllerCommand) {
         let _ = self.cmd_tx.try_send(cmd);
     }

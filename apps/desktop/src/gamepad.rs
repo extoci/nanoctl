@@ -22,17 +22,9 @@ impl SessionGamepads {
     }
 
     pub fn full_snapshot(&mut self, sequence: u8) -> Option<Vec<u8>> {
-        let controllers = self.hub.snapshot().controllers;
-        update_slots(&mut self.slots, &controllers);
-        let mut out = vec![2, sequence, 0];
-        for (slot, id) in self.slots.iter().enumerate() {
-            let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
-                continue;
-            };
-            out[2] |= 1 << slot;
-            append_record(&mut out, pad);
-        }
-        (out[2] != 0).then_some(out)
+        let slots = &mut self.slots;
+        self.hub
+            .with_controllers(|controllers| encode_full_snapshot(slots, controllers, sequence))
     }
 
     pub fn input_events(&self) -> async_channel::Receiver<()> {
@@ -55,6 +47,24 @@ impl SessionGamepads {
             });
         }
     }
+}
+
+fn encode_full_snapshot(
+    slots: &mut [Option<String>; 4],
+    controllers: &[ControllerState],
+    sequence: u8,
+) -> Option<Vec<u8>> {
+    update_slots(slots, controllers);
+    let mut out = Vec::with_capacity(3 + controllers.len().min(4) * 13);
+    out.extend_from_slice(&[2, sequence, 0]);
+    for (slot, id) in slots.iter().enumerate() {
+        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+            continue;
+        };
+        out[2] |= 1 << slot;
+        append_record(&mut out, pad);
+    }
+    (out[2] != 0).then_some(out)
 }
 
 fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]) {
@@ -105,7 +115,9 @@ pub(crate) fn sparse_snapshot_from_full(full: &[u8]) -> Option<Vec<u8>> {
     if full.len() != 3 + count * 13 {
         return None;
     }
-    let mut out = vec![12, sequence, mask];
+    // Worst-case sparse slot size is 1 (flags) + 3 (varint buttons) + 2 (triggers) + 8 (axes) + 1 (ds4) = 15 bytes.
+    let mut out = Vec::with_capacity(3 + count * 15);
+    out.extend_from_slice(&[12, sequence, mask]);
     for slot in 0..count {
         let record = &full[3 + slot * 13..3 + (slot + 1) * 13];
         let buttons = u16::from_le_bytes([record[0], record[1]]);
@@ -281,5 +293,94 @@ mod tests {
         update_slots(&mut slots, &[first, second.clone()]);
         update_slots(&mut slots, &[second]);
         assert_eq!(slots, [None, Some("second".into()), None, None]);
+    }
+
+    #[test]
+    fn encode_full_snapshot_matches_expected_wire_format_without_cloning_snapshot() {
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.id = "hid:dualsense-0".into();
+        pad.buttons.cross = true;
+        pad.left_stick = [0.5, -0.5];
+        pad.l2_analog = 128;
+        let mut slots = Default::default();
+        let bytes = encode_full_snapshot(&mut slots, std::slice::from_ref(&pad), 7).unwrap();
+        assert_eq!(bytes.len(), 3 + 13);
+        assert_eq!(&bytes[..3], &[2, 7, 1]);
+        assert_eq!(slots[0].as_deref(), Some("hid:dualsense-0"));
+        assert!(encode_full_snapshot(&mut slots, &[], 8).is_none());
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_gamepad_250hz_snapshot_zero_clone -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_gamepad_250hz_snapshot_zero_clone() {
+        use crate::controller_hub::ControllerSnapshot;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        const TICKS: usize = 50_000; // 200s of 250Hz 2-player DualSense gaming
+        let controllers: Vec<ControllerState> = (0..2)
+            .map(|idx| {
+                let mut pad = preview_dualsense_state(
+                    0.0,
+                    DualSenseOutput::default(),
+                    false,
+                    DualSenseColorway::MIDNIGHT_BLACK,
+                );
+                pad.id = format!("hid:dualsense-usb-{idx}");
+                pad.buttons.cross = idx == 0;
+                pad.left_stick = [0.42, -0.37];
+                pad.r2_analog = 200;
+                pad
+            })
+            .collect();
+        let snap = Mutex::new(ControllerSnapshot {
+            controllers,
+            hid_available: true,
+            hid_error: None,
+        });
+
+        // Baseline: clone entire ControllerSnapshot on every 250Hz tick + un-presized Vec
+        let mut slots_old = Default::default();
+        let t_old = Instant::now();
+        let mut old_bytes = 0usize;
+        for tick in 0..TICKS {
+            let cloned = snap.lock().unwrap().clone().controllers;
+            update_slots(&mut slots_old, &cloned);
+            let mut out = vec![2, tick as u8, 0];
+            for (slot, id) in slots_old.iter().enumerate() {
+                if let Some(pad) = cloned.iter().find(|pad| Some(&pad.id) == id.as_ref()) {
+                    out[2] |= 1 << slot;
+                    append_record(&mut out, pad);
+                }
+            }
+            let sparse = sparse_snapshot_from_full(&out).unwrap();
+            old_bytes += std::hint::black_box(sparse.len());
+        }
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        // Candidate: borrow controllers under snapshot lock + pre-sized buffers
+        let mut slots_new = Default::default();
+        let t_new = Instant::now();
+        let mut new_bytes = 0usize;
+        for tick in 0..TICKS {
+            let out = {
+                let guard = snap.lock().unwrap();
+                encode_full_snapshot(&mut slots_new, &guard.controllers, tick as u8).unwrap()
+            };
+            let sparse = sparse_snapshot_from_full(&out).unwrap();
+            new_bytes += std::hint::black_box(sparse.len());
+        }
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_bytes, new_bytes);
+
+        eprintln!(
+            "[gamepad-250hz-snapshot] {TICKS} 250Hz ticks (2 DualSense): clone_snapshot={old_ms:.3}ms borrow_zero_clone={new_ms:.3}ms speedup={:.2}x",
+            old_ms / new_ms.max(1e-6),
+        );
     }
 }
