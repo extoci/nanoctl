@@ -4319,6 +4319,37 @@ impl EncodedFrameSlot {
     }
 }
 
+async fn take_encoded_when_connected(
+    encoded_slot: &EncodedFrameSlot,
+    connection_state: &mut tokio::sync::watch::Receiver<crate::udp_transport::ConnectionState>,
+) -> Option<(QueuedEncodedFrame, u16)> {
+    use crate::udp_transport::ConnectionState;
+
+    loop {
+        // Register before checking closure so producer failure cannot be lost.
+        // While connecting, observe slot changes without taking the startup frame.
+        let producer_changed = encoded_slot.ready.notified();
+        let state = *connection_state.borrow();
+        let connected = state == ConnectionState::Connected;
+        if state == ConnectionState::Closed
+            || (!connected && encoded_slot.closed.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        tokio::select! {
+            changed = connection_state.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+            _ = producer_changed, if !connected => {}
+            frame = encoded_slot.take_with_id(), if connected => {
+                return frame;
+            }
+        }
+    }
+}
+
 fn record_handoff_drop(frame: &EncodedFrame, frame_id: Option<u32>, reason: &'static str) {
     if crate::flight_recorder::enabled() {
         crate::flight_recorder::record_video_drop(crate::flight_recorder::VideoDropMeta {
@@ -5748,19 +5779,13 @@ fn spawn_video_inner(
                     }
                     last_activity = Instant::now();
                 }
-                frame = encoded_slot.take_with_id() => {
+                frame = take_encoded_when_connected(&encoded_slot, &mut connection_state) => {
                     let Some((queued, dropped)) = frame else { break; };
                     let QueuedEncodedFrame {
                         frame,
                         frame_id,
                         is_keyframe: is_idr,
                     } = queued;
-                    if *connection_state.borrow_and_update() != crate::udp_transport::ConnectionState::Connected {
-                        record_handoff_drop(&frame, frame_id, "disconnected");
-                        encoded_slot.recycle_buffer(frame.bytes);
-                        delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
-                        continue;
-                    }
                     if !reference_recovery.admit_known(is_idr, dropped, &delivery_recovery) {
                         if crate::flight_recorder::enabled() {
                             crate::flight_recorder::record_video_drop(
@@ -7768,6 +7793,119 @@ mod tests {
             slot.take().await.expect("recovery frame").0.bytes,
             vec![0, 0, 0, 1, 0x65]
         );
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_waits_for_udp_connection_without_dropping() {
+        let slot = std::sync::Arc::new(EncodedFrameSlot::new());
+        let (state, receiver) =
+            tokio::sync::watch::channel(crate::udp_transport::ConnectionState::Connecting);
+        let consumer = {
+            let slot = slot.clone();
+            tokio::spawn(async move {
+                let mut receiver = receiver;
+                super::take_encoded_when_connected(&slot, &mut receiver).await
+            })
+        };
+        assert!(slot.replace_with_id(
+            EncodedFrame {
+                bytes: vec![0, 0, 0, 1, 0x65],
+                width: 2,
+                height: 2,
+            },
+            Some(7),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!consumer.is_finished());
+
+        state
+            .send(crate::udp_transport::ConnectionState::Connected)
+            .unwrap();
+        let (queued, dropped) = tokio::time::timeout(Duration::from_secs(1), consumer)
+            .await
+            .expect("connected consumer should finish")
+            .unwrap()
+            .expect("queued startup frame");
+        assert_eq!(queued.frame.bytes, vec![0, 0, 0, 1, 0x65]);
+        assert_eq!(queued.frame_id, Some(7));
+        assert_eq!(dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_gate_wakes_on_connection_close() {
+        let slot = EncodedFrameSlot::new();
+        let (state, receiver) =
+            tokio::sync::watch::channel(crate::udp_transport::ConnectionState::Connecting);
+        let consumer = tokio::spawn(async move {
+            let mut receiver = receiver;
+            super::take_encoded_when_connected(&slot, &mut receiver).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state
+            .send(crate::udp_transport::ConnectionState::Closed)
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), consumer)
+                .await
+                .expect("closed consumer should finish")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn encoded_frame_gate_wakes_on_producer_failure_while_connecting() {
+        use std::{future::Future, task::Poll};
+
+        for retain_frame in [false, true] {
+            for close_before_wait in [false, true] {
+                let slot = std::sync::Arc::new(EncodedFrameSlot::new());
+                let producer = super::EncodedFrameProducer(slot.clone());
+                let (state, mut receiver) =
+                    tokio::sync::watch::channel(crate::udp_transport::ConnectionState::Connecting);
+                if retain_frame {
+                    assert!(slot.replace_with_id(
+                        EncodedFrame {
+                            bytes: vec![0, 0, 0, 1, 0x65],
+                            width: 2,
+                            height: 2,
+                        },
+                        Some(7),
+                    ));
+                }
+                let mut producer = Some(producer);
+                if close_before_wait {
+                    drop(producer.take());
+                }
+                let mut waiting =
+                    Box::pin(super::take_encoded_when_connected(&slot, &mut receiver));
+                if !close_before_wait {
+                    // Poll once so producer failure happens after the gate starts waiting.
+                    assert!(
+                        std::future::poll_fn(|cx| {
+                            Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+                        })
+                        .await
+                    );
+                    drop(producer.take());
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), waiting)
+                        .await
+                        .expect(
+                            "producer failure must wake the writer before the handshake completes"
+                        )
+                        .is_none()
+                );
+                assert!(*state.borrow() == crate::udp_transport::ConnectionState::Connecting);
+                assert_eq!(slot.is_occupied(), retain_frame);
+                if retain_frame {
+                    let (queued, dropped) = slot.take_with_id().await.expect("retained frame");
+                    assert_eq!(queued.frame_id, Some(7));
+                    assert_eq!(dropped, 0);
+                }
+            }
+        }
     }
 
     #[tokio::test]
