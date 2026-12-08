@@ -176,6 +176,47 @@ fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u
     }
 }
 
+enum RecycledFrame {
+    /// Recycled buffer is within `patch_log` coverage (`buf_gen + 1 >= log_base`),
+    /// so we can replay logged patches and read back only dirty rects.
+    DirtyPatchable { buf_gen: u64, buf: Vec<u8> },
+    /// Recycled buffer has the right byte length (`frame_len`) but fell behind
+    /// `log_base` (e.g. during full-screen 3D gaming where high-dirty frames clear
+    /// `patch_log`). Reusing its backing memory for `copy_full` avoids 33 MB
+    /// `VirtualAlloc` + zero-fill page faults on every 4K60 frame.
+    FullReuse(Vec<u8>),
+}
+
+fn select_recycled_buffer(
+    recycled: Vec<(u64, Vec<u8>)>,
+    frame_len: usize,
+    log_base: u64,
+    emit_gen: u64,
+) -> Option<RecycledFrame> {
+    let mut best_patchable: Option<(u64, Vec<u8>)> = None;
+    let mut fallback_full: Option<Vec<u8>> = None;
+    for (eg, buf) in recycled {
+        if buf.len() != frame_len {
+            continue;
+        }
+        if eg + 1 >= log_base && eg <= emit_gen {
+            if best_patchable
+                .as_ref()
+                .is_none_or(|(best_eg, _)| eg > *best_eg)
+            {
+                best_patchable = Some((eg, buf));
+            }
+        } else if fallback_full.is_none() {
+            fallback_full = Some(buf);
+        }
+    }
+    if let Some((buf_gen, buf)) = best_patchable {
+        Some(RecycledFrame::DirtyPatchable { buf_gen, buf })
+    } else {
+        fallback_full.map(RecycledFrame::FullReuse)
+    }
+}
+
 impl Duplication {
     fn new(h_monitor: HMONITOR, gpu_requested: bool) -> Result<Self> {
         Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?, gpu_requested)
@@ -323,12 +364,12 @@ impl Duplication {
             // through emit g; it can be brought current iff every emit in
             // (g, emit_gen] was logged — i.e. g + 1 >= log_base.
             let frame_len = self.width as usize * self.height as usize * 4;
-            let recycled = latest
-                .take_recycled()
-                .into_iter()
-                .filter(|(_, buf)| buf.len() == frame_len)
-                .filter(|(eg, _)| *eg + 1 >= self.log_base && *eg <= self.emit_gen)
-                .max_by_key(|(eg, _)| *eg);
+            let recycled = select_recycled_buffer(
+                latest.take_recycled(),
+                frame_len,
+                self.log_base,
+                self.emit_gen,
+            );
             let dirty_pixels: u64 = self.dirty_rect_scratch[..rect_count]
                 .iter()
                 .map(|r| {
@@ -337,22 +378,30 @@ impl Duplication {
                 })
                 .sum();
             let log_patches = dirty_pixels * 4 < frame_len as u64;
-            let (emit, logged, copy_elapsed) = if let Some((buf_gen, mut buf)) = recycled {
-                self.replay_patches(buf_gen, &mut buf);
-                let copy_started = Instant::now();
-                let logged = self.copy_dirty(&texture, rect_count, &mut buf, log_patches)?;
-                (buf, logged, copy_started.elapsed())
-            } else {
-                // Without a recyclable previous emission, read the complete
-                // current texture once. This replaces both the old full-frame
-                // clone and the second dirty-rect copy into a persistent
-                // accumulation buffer.
-                let mut buf = vec![0; frame_len];
-                let copy_started = Instant::now();
-                self.copy_full(&texture, &mut buf)?;
-                let logged = log_patches
-                    .then(|| self.frame_patches(&self.dirty_rect_scratch[..rect_count], &buf));
-                (buf, logged, copy_started.elapsed())
+            let (emit, logged, copy_elapsed) = match recycled {
+                Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
+                    self.replay_patches(buf_gen, &mut buf);
+                    let copy_started = Instant::now();
+                    let logged = self.copy_dirty(&texture, rect_count, &mut buf, log_patches)?;
+                    (buf, logged, copy_started.elapsed())
+                }
+                recycled => {
+                    // Without a patchable previous emission, read the complete
+                    // current texture once. A same-size buffer that fell behind
+                    // `log_base` (common in full-screen games, where large dirty
+                    // frames clear the patch log) is still reused because
+                    // `copy_full` overwrites every byte; this avoids a fresh
+                    // multi-megabyte allocation and its page faults per frame.
+                    let mut buf = match recycled {
+                        Some(RecycledFrame::FullReuse(buf)) => buf,
+                        _ => vec![0; frame_len],
+                    };
+                    let copy_started = Instant::now();
+                    self.copy_full(&texture, &mut buf)?;
+                    let logged = log_patches
+                        .then(|| self.frame_patches(&self.dirty_rect_scratch[..rect_count], &buf));
+                    (buf, logged, copy_started.elapsed())
+                }
             };
             latest
                 .stats
@@ -641,14 +690,7 @@ impl Duplication {
                 };
                 if let Some(log) = &mut logged {
                     let mut bytes = Vec::with_capacity((right - left) * 4 * (bottom - top));
-                    copy_bgra_region(
-                        src_slice,
-                        row_pitch,
-                        width,
-                        bounds,
-                        emit,
-                        Some(&mut bytes),
-                    );
+                    copy_bgra_region(src_slice, row_pitch, width, bounds, emit, Some(&mut bytes));
                     log.push((*rect, bytes));
                 } else {
                     copy_bgra_region(src_slice, row_pitch, width, bounds, emit, None);
@@ -1132,8 +1174,24 @@ mod tests {
     #[ignore = "manual release benchmark for DXGI single-pass dirty-region copy"]
     fn benchmark_dxgi_single_pass_dirty_copy() {
         let cases = [
-            ("1080p_full_band_with_patch", 1920usize, 1080usize, 0, 0, 1920, 540),
-            ("1080p_scroll_window_with_patch", 1920, 1080, 160, 100, 1760, 980),
+            (
+                "1080p_full_band_with_patch",
+                1920usize,
+                1080usize,
+                0,
+                0,
+                1920,
+                540,
+            ),
+            (
+                "1080p_scroll_window_with_patch",
+                1920,
+                1080,
+                160,
+                100,
+                1760,
+                980,
+            ),
             ("1440p_game_hud_with_patch", 2560, 1440, 0, 900, 2560, 1440),
             ("4k_full_frame_no_patch", 3840, 2160, 0, 0, 3840, 2160),
         ];
@@ -1198,6 +1256,87 @@ mod tests {
             eprintln!(
                 "DXGI_COPY {name}: old p50={o_p50:.1}us p95={o_p95:.1}us | new p50={n_p50:.1}us p95={n_p95:.1}us | speedup={:.2}x",
                 o_p50 / n_p50.max(0.001),
+            );
+        }
+    }
+
+    #[test]
+    fn select_recycled_buffer_reuses_allocation_even_when_patch_log_cleared() {
+        let frame_len = 1920 * 1080 * 4;
+        // Full-screen gaming frame at emit_gen=10 cleared patch_log (log_base = 11).
+        // A recycled buffer from emit_gen=9 (9 + 1 < 11) cannot be patch-replayed,
+        // so it must still be reused as FullReuse instead of reallocating 8-33 MB.
+        let stale = vec![7u8; frame_len];
+        let stale_ptr = stale.as_ptr();
+        match select_recycled_buffer(vec![(9, stale)], frame_len, 11, 10) {
+            Some(RecycledFrame::FullReuse(buf)) => assert_eq!(buf.as_ptr(), stale_ptr),
+            _ => panic!("expected FullReuse for stale-gen same-size buffer"),
+        }
+
+        // When a patch-eligible buffer exists alongside a stale one, prefer DirtyPatchable.
+        let older = vec![1u8; frame_len];
+        let newer = vec![2u8; frame_len];
+        let newer_ptr = newer.as_ptr();
+        match select_recycled_buffer(vec![(5, older), (9, newer)], frame_len, 9, 10) {
+            Some(RecycledFrame::DirtyPatchable { buf_gen, buf }) => {
+                assert_eq!(buf_gen, 9);
+                assert_eq!(buf.as_ptr(), newer_ptr);
+            }
+            _ => panic!("expected DirtyPatchable for in-range buffer"),
+        }
+
+        // Wrong-size buffers after a mode change are never reused.
+        let wrong_size = vec![0u8; 1280 * 720 * 4];
+        assert!(select_recycled_buffer(vec![(10, wrong_size)], frame_len, 10, 10).is_none());
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_dxgi_fullscreen_buffer_reuse -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_dxgi_fullscreen_buffer_reuse() {
+        for (label, width, height, frames) in [
+            ("1080p60 full-screen gaming", 1920usize, 1080usize, 120usize),
+            ("4K60 full-screen gaming", 3840usize, 2160usize, 60usize),
+        ] {
+            let frame_len = width * height * 4;
+            let src = vec![0x5Au8; frame_len];
+
+            // Baseline: full-screen gaming cleared patch_log -> vec![0; frame_len] + copy every frame
+            let t_alloc = Instant::now();
+            let mut alloc_sum = 0u64;
+            for _ in 0..frames {
+                let mut buf = vec![0u8; frame_len];
+                buf.copy_from_slice(&src);
+                alloc_sum += u64::from(std::hint::black_box(buf[frame_len - 1]));
+            }
+            let alloc_ms = t_alloc.elapsed().as_secs_f64() * 1000.0;
+
+            // Candidate: FullReuse recycles the backing allocation (0 VirtualAlloc + 0 zero-fill)
+            let t_reuse = Instant::now();
+            let mut reuse_sum = 0u64;
+            let mut recycled = Some(vec![0u8; frame_len]);
+            for _ in 0..frames {
+                let mut buf = match select_recycled_buffer(
+                    recycled.take().map(|b| (9, b)).into_iter().collect(),
+                    frame_len,
+                    11,
+                    10,
+                ) {
+                    Some(RecycledFrame::FullReuse(b)) => b,
+                    _ => unreachable!(),
+                };
+                buf.copy_from_slice(&src);
+                reuse_sum += u64::from(std::hint::black_box(buf[frame_len - 1]));
+                recycled = Some(buf);
+            }
+            let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(alloc_sum, reuse_sum);
+
+            eprintln!(
+                "[dxgi-reuse] {label} ({frames} frames): alloc+copy={:.2}ms/frame reuse+copy={:.2}ms/frame speedup={:.2}x (saved {:.2}ms/frame)",
+                alloc_ms / frames as f64,
+                reuse_ms / frames as f64,
+                alloc_ms / reuse_ms.max(1e-6),
+                (alloc_ms - reuse_ms) / frames as f64,
             );
         }
     }
