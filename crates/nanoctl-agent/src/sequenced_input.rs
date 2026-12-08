@@ -15,9 +15,12 @@ pub(crate) struct SequencedInputState {
 }
 
 impl SequencedInputState {
-    pub(crate) fn admit(&mut self, sequence: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    /// Returns `true` when `sequence` is the exact next expected event so the
+    /// caller can dispatch `payload` directly without cloning it onto the heap.
+    /// Out-of-order future events are buffered in `pending`; duplicates are ignored.
+    pub(crate) fn admit_in_order(&mut self, sequence: u32, payload: &[u8]) -> bool {
         if sequence < self.next {
-            return None;
+            return false;
         }
         if sequence > self.next {
             if self.pending.len() < MAX_PENDING {
@@ -25,9 +28,15 @@ impl SequencedInputState {
                     .entry(sequence)
                     .or_insert_with(|| payload.to_vec());
             }
-            return None;
+            return false;
         }
-        Some(payload.to_vec())
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit(&mut self, sequence: u32, payload: &[u8]) -> Option<Vec<u8>> {
+        self.admit_in_order(sequence, payload)
+            .then(|| payload.to_vec())
     }
 
     pub(crate) fn complete(&mut self) {

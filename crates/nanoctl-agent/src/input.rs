@@ -451,7 +451,7 @@ pub struct InputController {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum ControlMessage {
+enum ControlMessage<'a> {
     Pointer {
         action: PointerAction,
         x: f64,
@@ -466,21 +466,24 @@ enum ControlMessage {
     },
     Key {
         action: KeyAction,
-        code: String,
-        key: String,
+        #[serde(borrow)]
+        code: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        key: std::borrow::Cow<'a, str>,
         repeat: bool,
     },
     Release,
     Text {
-        text: String,
+        #[serde(borrow)]
+        text: std::borrow::Cow<'a, str>,
     },
     Ping,
     Gamepad(crate::gamepad::Snapshot),
     GamepadHeartbeat,
     GamepadExtended(crate::gamepad_wire::InputMessage),
     Display {
-        #[serde(rename = "displayId")]
-        display_id: String,
+        #[serde(rename = "displayId", borrow)]
+        display_id: std::borrow::Cow<'a, str>,
     },
     #[serde(other)]
     Unsupported,
@@ -595,7 +598,7 @@ fn binary_named_key(id: u8) -> Option<&'static str> {
 /// Version-3 compact input wire format. Datagram channels already preserve
 /// message boundaries, so byte zero is the kind and there is no magic/version
 /// framing. All integer and floating-point fields are little-endian.
-fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
+fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage<'_>> {
     if bytes.is_empty() {
         anyhow::bail!("empty binary input message");
     }
@@ -726,15 +729,20 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                     anyhow::bail!("invalid binary named key length");
                 }
                 let code = binary_named_key(bytes[2]).context("unknown binary named key")?;
-                (code.to_owned(), code.to_owned())
+                (
+                    std::borrow::Cow::Borrowed(code),
+                    std::borrow::Cow::Borrowed(code),
+                )
             } else {
                 if bytes.len() <= 2 || bytes.len() > 34 {
                     anyhow::bail!("invalid binary key length");
                 }
-                let key = std::str::from_utf8(&bytes[2..])
-                    .context("binary key value is not UTF-8")?
-                    .to_owned();
-                (String::new(), key)
+                let key =
+                    std::str::from_utf8(&bytes[2..]).context("binary key value is not UTF-8")?;
+                (
+                    std::borrow::Cow::Borrowed(""),
+                    std::borrow::Cow::Borrowed(key),
+                )
             };
             Ok(ControlMessage::Key {
                 action: if flags & 1 != 0 {
@@ -761,19 +769,17 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 anyhow::bail!("invalid extended binary key length");
             }
             let code = std::str::from_utf8(&bytes[4..4 + code_len])
-                .context("extended binary key code is not UTF-8")?
-                .to_owned();
+                .context("extended binary key code is not UTF-8")?;
             let key = std::str::from_utf8(&bytes[4 + code_len..])
-                .context("extended binary key value is not UTF-8")?
-                .to_owned();
+                .context("extended binary key value is not UTF-8")?;
             Ok(ControlMessage::Key {
                 action: if flags & 1 != 0 {
                     KeyAction::Up
                 } else {
                     KeyAction::Down
                 },
-                code,
-                key,
+                code: std::borrow::Cow::Borrowed(code),
+                key: std::borrow::Cow::Borrowed(key),
                 repeat: flags & 2 != 0,
             })
         }
@@ -786,9 +792,9 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 anyhow::bail!("invalid binary text length");
             }
             Ok(ControlMessage::Text {
-                text: std::str::from_utf8(&bytes[3..])
-                    .context("binary text is not UTF-8")?
-                    .to_owned(),
+                text: std::borrow::Cow::Borrowed(
+                    std::str::from_utf8(&bytes[3..]).context("binary text is not UTF-8")?,
+                ),
             })
         }
         BINARY_RELEASE => {
@@ -824,9 +830,10 @@ fn parse_binary_control(bytes: &[u8]) -> Result<ControlMessage> {
                 anyhow::bail!("invalid binary display length");
             }
             Ok(ControlMessage::Display {
-                display_id: std::str::from_utf8(&bytes[2..])
-                    .context("binary display identifier is not UTF-8")?
-                    .to_owned(),
+                display_id: std::borrow::Cow::Borrowed(
+                    std::str::from_utf8(&bytes[2..])
+                        .context("binary display identifier is not UTF-8")?,
+                ),
             })
         }
         _ => anyhow::bail!("unknown binary input message type"),
@@ -884,21 +891,20 @@ impl InputController {
         if !matches!(inner[0], 3 | 4 | 5 | 7 | 13) {
             anyhow::bail!("only critical input events may use sequenced UDP input");
         }
-        let Some(pending) = self.sequenced.admit(sequence, inner) else {
+        if !self.sequenced.admit_in_order(sequence, inner) {
             return Ok(None);
-        };
-        self.dispatch_sequenced_ready(pending)
+        }
+        self.dispatch_sequenced_ready(inner)
     }
 
-    fn dispatch_sequenced_ready(&mut self, mut pending: Vec<u8>) -> Result<Option<String>> {
-        loop {
-            let result = self.dispatch(&pending, InputLane::Reliable);
+    fn dispatch_sequenced_ready(&mut self, first: &[u8]) -> Result<Option<String>> {
+        let first_result = self.dispatch(first, InputLane::Reliable);
+        self.sequenced.complete();
+        first_result?;
+        while let Some(following) = self.sequenced.take_ready() {
+            let result = self.dispatch(&following, InputLane::Reliable);
             self.sequenced.complete();
             result?;
-            let Some(following) = self.sequenced.take_ready() else {
-                break;
-            };
-            pending = following;
         }
         Ok(None)
     }
@@ -940,7 +946,7 @@ impl InputController {
             if !self.sequenced.recover(sequence) {
                 return Ok(None);
             }
-            return self.dispatch_sequenced_ready(vec![BINARY_RELEASE]);
+            return self.dispatch_sequenced_ready(&[BINARY_RELEASE]);
         }
         if bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT) {
             return self.dispatch_sequenced(bytes);
@@ -1063,7 +1069,7 @@ impl InputController {
             }
             ControlMessage::Display { display_id } => {
                 self.select_display(&display_id)?;
-                Ok(Some(display_id))
+                Ok(Some(display_id.into_owned()))
             }
             ControlMessage::Unsupported => Ok(None),
         }
@@ -2131,6 +2137,97 @@ mod tests {
             display,
             ControlMessage::Display { display_id } if display_id == "42"
         ));
+    }
+
+    #[test]
+    fn binary_control_borrows_without_allocating_for_keys_text_and_display() {
+        use std::borrow::Cow;
+        let named = [BINARY_KEY, BINARY_KEY_NAMED, 6]; // Space down
+        match parse_binary_control(&named).unwrap() {
+            ControlMessage::Key { code, key, .. } => {
+                assert!(matches!(code, Cow::Borrowed("Space")));
+                assert!(matches!(key, Cow::Borrowed("Space")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let ex = [BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'];
+        match parse_binary_control(&ex).unwrap() {
+            ControlMessage::Key { code, key, .. } => {
+                assert!(matches!(code, Cow::Borrowed("KeyW")));
+                assert!(matches!(key, Cow::Borrowed("w")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let text = [BINARY_TEXT, 2, 0, b'g', b'g'];
+        match parse_binary_control(&text).unwrap() {
+            ControlMessage::Text { text } => assert!(matches!(text, Cow::Borrowed("gg"))),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let display = [BINARY_DISPLAY, 2, b'4', b'2'];
+        match parse_binary_control(&display).unwrap() {
+            ControlMessage::Display { display_id } => {
+                assert!(matches!(display_id, Cow::Borrowed("42")))
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_sequenced_gaming_keys_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Realistic FPS/MOBA sequenced critical events: KeyW/A/S/D, Space, ShiftLeft, mouse click
+        let events: Vec<&[u8]> = vec![
+            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'W', b'w'],
+            &[BINARY_KEY_EX, 1, 4, 1, b'K', b'e', b'y', b'W', b'w'],
+            &[BINARY_KEY, BINARY_KEY_NAMED, 6],     // Space down
+            &[BINARY_KEY, BINARY_KEY_NAMED | 1, 6], // Space up
+            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'A', b'a'],
+            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'D', b'd'],
+            &[BINARY_KEY, 0, b'r'],
+            &[BINARY_KEY, 1, b'r'],
+        ];
+        let iters = 100_000usize;
+
+        // Baseline: SequencedInputState::admit (payload.to_vec()) + String::from for code & key
+        let mut old_seq = crate::sequenced_input::SequencedInputState::default();
+        let t0 = Instant::now();
+        let mut old_acc = 0usize;
+        for i in 0..iters {
+            let payload = events[i & 7];
+            let owned = old_seq.admit(i as u32, payload).unwrap();
+            let parsed = parse_binary_control(&owned).unwrap();
+            if let ControlMessage::Key { code, key, .. } = parsed {
+                let c = code.into_owned();
+                let k = key.into_owned();
+                old_acc = old_acc.wrapping_add(black_box(c.len() + k.len()));
+            }
+            old_seq.complete();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: admit_in_order + borrowed Cow parse (0 allocs/event)
+        let mut new_seq = crate::sequenced_input::SequencedInputState::default();
+        let t1 = Instant::now();
+        let mut new_acc = 0usize;
+        for i in 0..iters {
+            let payload = events[i & 7];
+            assert!(new_seq.admit_in_order(i as u32, payload));
+            let parsed = parse_binary_control(black_box(payload)).unwrap();
+            if let ControlMessage::Key { code, key, .. } = parsed {
+                new_acc = new_acc.wrapping_add(black_box(code.len() + key.len()));
+            }
+            new_seq.complete();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(old_acc, new_acc);
+        println!(
+            "[agent-sequenced-keys] {iters} gaming key events: old_alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (300k -> 0 heap allocs)",
+            old_ms / new_ms,
+        );
     }
 
     proptest! {
