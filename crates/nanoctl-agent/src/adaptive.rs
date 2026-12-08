@@ -603,6 +603,7 @@ impl RateController {
         } else if !empty_video_window && loss < 0.02 && !delay_congested {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
+                    let mut smooth_cap = None;
                     let gain = if delay
                         .rtt
                         .is_some_and(|rtt| rtt <= Duration::from_millis(10))
@@ -610,13 +611,22 @@ impl RateController {
                         2.0_f64
                     } else {
                         let gain = Self::probe_gain(delay.rtt);
-                        // Loss reports arrive once per second even on 40-70ms
-                        // cellular links. Once the measured queue is actually
-                        // near baseline, use a floor matched to that cadence.
-                        // Lower RTTs already probe faster; higher RTTs make the
-                        // feedback too stale for an aggressive step, and any
-                        // remaining excess keeps the draining queue protected.
-                        if delay.rtt.is_some_and(|rtt| {
+                        let well_below_congestion = self
+                            .congestion_rate
+                            .is_some_and(|rate| self.rate < rate * 0.75);
+                        if well_below_congestion
+                            && loss == 0.0
+                            && delay.excess < Duration::from_millis(15)
+                            && let Some(rtt) = delay.rtt
+                            && rtt < Duration::from_millis(70)
+                        {
+                            let smooth =
+                                (1.0 + 0.008 / rtt.as_secs_f64().max(0.01)).clamp(1.15, 1.8);
+                            // Accelerate only up to the 75% handoff point; above it the
+                            // normal gain resumes so a step cannot overshoot the old bottleneck.
+                            smooth_cap = self.congestion_rate.map(|rate| rate * 0.75);
+                            gain.max(smooth)
+                        } else if delay.rtt.is_some_and(|rtt| {
                             (Duration::from_millis(40)..Duration::from_millis(70)).contains(&rtt)
                         }) && delay.excess < Duration::from_millis(20)
                         {
@@ -626,6 +636,9 @@ impl RateController {
                         }
                     };
                     self.rate *= gain.powf(probe_elapsed.min(2.0));
+                    if let Some(cap) = smooth_cap {
+                        self.rate = self.rate.min(cap);
+                    }
                 } else if sample.at.duration_since(last) >= Duration::from_secs(3) {
                     let near_congestion = self
                         .congestion_rate
@@ -644,9 +657,14 @@ impl RateController {
                     probe_elapsed
                 };
                 self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
-                if clean_for >= Duration::from_secs(3)
-                    && let Some(report_elapsed) = report_elapsed
-                {
+                let fast_startup_ready = clean_for >= Duration::from_secs(3)
+                    || (clean_for >= Duration::from_secs(1)
+                        && loss == 0.0
+                        && delay.excess < Duration::from_millis(10)
+                        && delay
+                            .rtt
+                            .is_some_and(|rtt| rtt <= Duration::from_millis(25)));
+                if fast_startup_ready && let Some(report_elapsed) = report_elapsed {
                     let gain = Self::probe_gain(delay.rtt);
                     let clean_gain = SLOW_PROBE_GAIN + (gain - SLOW_PROBE_GAIN) * 1.5;
                     self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed.min(2.0));
@@ -1234,6 +1252,58 @@ mod tests {
             }
         }
         assert!(ceiling_at.is_some_and(|second| second <= 19));
+    }
+
+    #[test]
+    fn clean_lan_and_wifi_startup_ramps_quickly_without_hurting_high_rtt() {
+        let now = Instant::now();
+        let mut lan = RateController::new(50_000, 60);
+        let mut lan_ceiling_s = None;
+        let mut lan_at_5s = 0;
+        for second in 0..=15 {
+            let mut input = sample(now + Duration::from_secs(second), 0.0);
+            input.rtt = Some(Duration::from_millis(2));
+            lan.observe(input);
+            let kbps = lan.decision().bitrate_kbps;
+            if second == 5 {
+                lan_at_5s = kbps;
+            }
+            if kbps == 50_000 && lan_ceiling_s.is_none() {
+                lan_ceiling_s = Some(second);
+            }
+        }
+        assert!(lan_at_5s >= 10_000, "LAN at 5s too slow: {lan_at_5s} kbps");
+        assert!(
+            lan_ceiling_s.is_some_and(|s| s <= 8),
+            "LAN 50Mbps ceiling too slow: {lan_ceiling_s:?}s"
+        );
+
+        let mut wifi = RateController::new(20_000, 60);
+        let mut wifi_ceiling_s = None;
+        let mut wifi_at_5s = 0;
+        for second in 0..=15 {
+            let mut input = sample(now + Duration::from_secs(second), 0.0);
+            input.rtt = Some(Duration::from_millis(15));
+            wifi.observe(input);
+            let kbps = wifi.decision().bitrate_kbps;
+            if second == 5 {
+                wifi_at_5s = kbps;
+            }
+            if kbps == 20_000 && wifi_ceiling_s.is_none() {
+                wifi_ceiling_s = Some(second);
+            }
+        }
+        assert!(
+            wifi_at_5s >= 6_000,
+            "Wi-Fi at 5s too slow: {wifi_at_5s} kbps"
+        );
+        assert!(
+            wifi_ceiling_s.is_some_and(|s| s <= 9),
+            "Wi-Fi 20Mbps ceiling too slow: {wifi_ceiling_s:?}s"
+        );
+        println!(
+            "[adaptive-startup] LAN(2ms,50M): at5s={lan_at_5s}kbps ceiling={lan_ceiling_s:?}s | WiFi(15ms,20M): at5s={wifi_at_5s}kbps ceiling={wifi_ceiling_s:?}s"
+        );
     }
 
     #[test]
