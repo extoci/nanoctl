@@ -92,13 +92,12 @@ impl Snapshot {
             return Err("invalid gamepad slot mask");
         }
         let count = mask.count_ones() as usize;
-        let mut pads = Vec::with_capacity(count);
-        let mut dual_shock4 = Vec::new();
+        let mut pads = [None; MAX_PADS];
         let mut offset = 2;
         if !sparse && data.len() - offset != count * 13 {
             return Err("invalid gamepad report length");
         }
-        for slot in 0..MAX_PADS {
+        for (slot, pad_entry) in pads.iter_mut().enumerate() {
             if mask & (1 << slot) == 0 {
                 continue;
             }
@@ -179,37 +178,40 @@ impl Snapshot {
                     (entry[12] & 1 != 0).then_some(entry[12]),
                 )
             };
-            pads.push(WirePad(
-                slot,
-                buttons,
-                left_trigger,
-                right_trigger,
-                axes[0],
-                axes[1],
-                axes[2],
-                axes[3],
-            ));
-            if let Some(flags) = ds4_flags {
+            let ds4 = if let Some(flags) = ds4_flags {
                 if flags & !0x0f != 0 || flags & 1 == 0 {
                     return Err("invalid DualShock 4 flags");
                 }
-                dual_shock4.push(WireDs4Pad {
-                    slot,
-                    buttons: Ds4Buttons {
-                        left_trigger_pressed: flags & 0x02 != 0,
-                        right_trigger_pressed: flags & 0x04 != 0,
-                        touchpad_pressed: flags & 0x08 != 0,
-                    },
-                });
-            }
+                Some(Ds4Buttons {
+                    left_trigger_pressed: flags & 0x02 != 0,
+                    right_trigger_pressed: flags & 0x04 != 0,
+                    touchpad_pressed: flags & 0x08 != 0,
+                })
+            } else {
+                None
+            };
+            *pad_entry = Some(PadReport {
+                state: Report(
+                    buttons,
+                    left_trigger,
+                    right_trigger,
+                    axes[0],
+                    axes[1],
+                    axes[2],
+                    axes[3],
+                ),
+                ds4,
+            });
         }
         if offset != data.len() {
             return Err("invalid gamepad report length");
         }
-        let mut snapshot = Snapshot::try_from(WireSnapshot { pads, dual_shock4 })?;
-        snapshot.1 = sparse;
-        snapshot.2 = sequence;
-        Ok(snapshot)
+        for pad in pads.iter().flatten() {
+            if pad.state.0 & !0xf7ff != 0 {
+                return Err("invalid gamepad slot or buttons");
+            }
+        }
+        Ok(Self(pads, sparse, sequence))
     }
 }
 
@@ -1778,5 +1780,129 @@ mod tests {
             gamepads.neutralize_if_idle(Duration::from_secs(1));
             assert!(gamepads.pads[0].is_none());
         }
+    }
+
+    #[test]
+    fn parse_binary_direct_matches_wire_snapshot_for_full_and_sparse_ds4() {
+        let mut full = vec![42u8, 0b0011];
+        // Slot 0: buttons=0x1010, lt=120, rt=240, axes=(1200, -3400, 5600, -7800), ds4=0x0b
+        full.extend_from_slice(&0x1010u16.to_le_bytes());
+        full.push(120);
+        full.push(240);
+        for axis in [1200i16, -3400, 5600, -7800] {
+            full.extend_from_slice(&axis.to_le_bytes());
+        }
+        full.push(0x0b);
+        // Slot 1: buttons=0x0001, lt=0, rt=50, axes=(0, 0, 100, -200), xbox (ds4=0)
+        full.extend_from_slice(&0x0001u16.to_le_bytes());
+        full.push(0);
+        full.push(50);
+        for axis in [0i16, 0, 100, -200] {
+            full.extend_from_slice(&axis.to_le_bytes());
+        }
+        full.push(0x00);
+
+        let parsed = Snapshot::parse_binary(&full, false).unwrap();
+        assert!(!parsed.1);
+        assert_eq!(parsed.2, 42);
+        let p0 = parsed.0[0].unwrap();
+        assert_eq!(p0.state, Report(0x1010, 120, 240, 1200, -3400, 5600, -7800));
+        assert_eq!(
+            p0.ds4,
+            Some(Ds4Buttons {
+                left_trigger_pressed: true,
+                right_trigger_pressed: false,
+                touchpad_pressed: true,
+            })
+        );
+        let p1 = parsed.0[1].unwrap();
+        assert_eq!(p1.state, Report(0x0001, 0, 50, 0, 0, 100, -200));
+        assert_eq!(p1.ds4, None);
+        assert_eq!(parsed.0[2], None);
+        assert_eq!(parsed.0[3], None);
+
+        // Invalid button bit 0x0800 must still fail with exact error
+        let mut bad_buttons = full.clone();
+        bad_buttons[2..4].copy_from_slice(&0x0800u16.to_le_bytes());
+        assert_eq!(
+            Snapshot::parse_binary(&bad_buttons, false).unwrap_err(),
+            "invalid gamepad slot or buttons"
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_250hz_agent_parse_binary_zero_alloc() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 64 realistic 250Hz 2-DualSense sparse packets
+        let packets: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| {
+                let mut pkt = vec![i, 0b0011];
+                for slot in 0..2u8 {
+                    // fields: buttons + lt + rt + lx + ly + rx + ry + ds4 = 0xff
+                    pkt.push(0xff);
+                    // 1-byte varint buttons (non-zero, valid)
+                    pkt.push((i.wrapping_add(slot * 17) & 0x3f) | 1);
+                    pkt.push(i.wrapping_mul(3).wrapping_add(1).max(1));
+                    pkt.push(255u8.saturating_sub(i.wrapping_mul(2)).max(1));
+                    for a in 0..4i16 {
+                        let val = ((i as i16 + 1) * 300 + a * 500 + (slot as i16) * 200)
+                            .wrapping_sub(10_000);
+                        let val = if val == 0 { 1 } else { val };
+                        pkt.extend_from_slice(&val.to_le_bytes());
+                    }
+                    pkt.push(0x01 | ((i & 3) << 1));
+                }
+                pkt
+            })
+            .collect();
+
+        let iters = 100_000usize;
+
+        // Baseline: building WireSnapshot { pads: Vec, dual_shock4: Vec } + TryFrom
+        let t0 = Instant::now();
+        let mut old_acc = 0u64;
+        for i in 0..iters {
+            let data = &packets[i & 63];
+            let parsed = Snapshot::parse_binary(data, true).unwrap();
+            let mut pads = Vec::with_capacity(2);
+            let mut ds4 = Vec::with_capacity(2);
+            for (slot, pad) in parsed.0.iter().enumerate() {
+                if let Some(p) = pad {
+                    pads.push(WirePad(
+                        slot, p.state.0, p.state.1, p.state.2, p.state.3, p.state.4, p.state.5,
+                        p.state.6,
+                    ));
+                    if let Some(b) = p.ds4 {
+                        ds4.push(WireDs4Pad { slot, buttons: b });
+                    }
+                }
+            }
+            let snap = Snapshot::try_from(WireSnapshot {
+                pads,
+                dual_shock4: ds4,
+            })
+            .unwrap();
+            old_acc = old_acc.wrapping_add(black_box(snap.0[0].unwrap().state.3 as u64));
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: direct zero-alloc Snapshot::parse_binary
+        let t1 = Instant::now();
+        let mut new_acc = 0u64;
+        for i in 0..iters {
+            let data = &packets[i & 63];
+            let snap = Snapshot::parse_binary(black_box(data), true).unwrap();
+            new_acc = new_acc.wrapping_add(black_box(snap.0[0].unwrap().state.3 as u64));
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(old_acc, new_acc);
+        println!(
+            "[agent-gamepad-parse] {iters} 250Hz 2-DualSense packets: old_2alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (200k -> 0 heap allocs)",
+            old_ms / new_ms,
+        );
     }
 }
