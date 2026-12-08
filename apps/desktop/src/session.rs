@@ -27,6 +27,30 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+fn encode_udp_packet_into_slice(
+    kind: UdpPacketKind,
+    flags: u8,
+    token: u64,
+    payload: &[u8],
+    out: &mut [u8],
+) -> usize {
+    let total = UDP_HEADER_LEN + payload.len();
+    debug_assert!(total <= out.len());
+    out[0] = (UDP_PROTO_VERSION << 6) | (kind as u8 & 0x3F);
+    out[1] = flags;
+    out[2..10].copy_from_slice(&token.to_le_bytes());
+    out[10..total].copy_from_slice(payload);
+    total
+}
+
+async fn send_udp_fast(socket: &UdpSocket, buf: &[u8]) -> std::io::Result<usize> {
+    match socket.try_send(buf) {
+        Ok(n) => Ok(n),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => socket.send(buf).await,
+        Err(error) => Err(error),
+    }
+}
+
 // Keys, gamepad snapshots/detaches, and control JSON share negotiation and
 // fallback encoding so older hosts keep receiving the existing envelope.
 fn encode_websocket_control(payload: Vec<u8>, binary_capability: Option<bool>) -> Message {
@@ -1338,6 +1362,7 @@ async fn connect_once(
             let mut gamepads = crate::gamepad::SessionGamepads::new();
             let mut sequence = gamepad_sequence.load(Ordering::Relaxed);
             let mut last_snapshot: Option<Vec<u8>> = None;
+            let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
             let mut last_full_sent = Instant::now() - Duration::from_secs(3);
             let mut last_heartbeat = Instant::now() - Duration::from_secs(1);
             let mut repeat_sparse: Option<Instant> = None;
@@ -1368,26 +1393,32 @@ async fn connect_once(
                         if changed || full_due || repeat_due {
                             sequence = next_seq;
                             gamepad_sequence.store(sequence, Ordering::Relaxed);
-                            let sparse = crate::gamepad::sparse_snapshot_for_update(
+                            let use_sparse = crate::gamepad::sparse_snapshot_for_update_into(
                                 last_snapshot.as_deref(),
                                 &report,
                                 full_due,
+                                &mut sparse_buf,
                             );
-                            last_snapshot = Some(report.clone());
                             last_heartbeat = now;
-                            if let Some(sparse) = sparse {
-                                let pkt =
-                                    encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
-                                if socket_gp.send(&pkt).await.is_ok() {
+                            if use_sparse {
+                                let mut pkt = [0u8; 80];
+                                let len = encode_udp_packet_into_slice(
+                                    UdpPacketKind::Input,
+                                    0,
+                                    token,
+                                    &sparse_buf,
+                                    &mut pkt,
+                                );
+                                if send_udp_fast(&socket_gp, &pkt[..len]).await.is_ok() {
+                                    last_snapshot = Some(report);
                                     // Repeat changed state after 16 ms. Input notifications must not
                                     // consume the repeat early or reset its deadline.
                                     repeat_sparse =
                                         changed.then_some(now + Duration::from_millis(16));
                                 } else {
-                                    let message = encode_websocket_control(
-                                        report.clone(),
-                                        binary_ws_input_gp,
-                                    );
+                                    last_snapshot = Some(report.clone());
+                                    let message =
+                                        encode_websocket_control(report, binary_ws_input_gp);
                                     if write_gp.lock().await.send(message).await.is_err() {
                                         break;
                                     }
@@ -1395,6 +1426,7 @@ async fn connect_once(
                                     repeat_sparse = None;
                                 }
                             } else {
+                                last_snapshot = Some(report.clone());
                                 let message = encode_websocket_control(report, binary_ws_input_gp);
                                 if write_gp.lock().await.send(message).await.is_err() {
                                     break;
@@ -1404,8 +1436,15 @@ async fn connect_once(
                             }
                         } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
                             last_heartbeat = now;
-                            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &[11]);
-                            let _ = socket_gp.send(&pkt).await;
+                            let mut pkt = [0u8; 16];
+                            let len = encode_udp_packet_into_slice(
+                                UdpPacketKind::Input,
+                                0,
+                                token,
+                                &[11],
+                                &mut pkt,
+                            );
+                            let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
                         }
                     } else if last_snapshot.is_some() {
                         sequence = next_seq;

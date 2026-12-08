@@ -88,35 +88,52 @@ fn update_slots(slots: &mut [Option<String>; 4], controllers: &[ControllerState]
 
 // A sparse report cannot remove an omitted slot. Send membership changes on
 // the reliable lane, including attachment and partial controller detach.
+#[cfg(test)]
 pub(crate) fn sparse_snapshot_for_update(
     previous: Option<&[u8]>,
     full: &[u8],
     full_due: bool,
 ) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    sparse_snapshot_for_update_into(previous, full, full_due, &mut out).then_some(out)
+}
+
+pub(crate) fn sparse_snapshot_for_update_into(
+    previous: Option<&[u8]>,
+    full: &[u8],
+    full_due: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     if full_due || previous.and_then(|snapshot| snapshot.get(2)) != full.get(2) {
-        return None;
+        return false;
     }
-    sparse_snapshot_from_full(full)
+    sparse_snapshot_from_full_into(full, out)
 }
 
 /// Converts the fixed-width full gamepad snapshot into the compact sparse
 /// wire form. Sparse records are absolute replacement state for their slots;
 /// zero-valued fields are omitted, while omitted slots remain unchanged.
+#[cfg(test)]
 pub(crate) fn sparse_snapshot_from_full(full: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    sparse_snapshot_from_full_into(full, &mut out).then_some(out)
+}
+
+pub(crate) fn sparse_snapshot_from_full_into(full: &[u8], out: &mut Vec<u8>) -> bool {
     if full.len() < 3 || full[0] != 2 {
-        return None;
+        return false;
     }
     let sequence = full[1];
     let mask = full[2];
     if mask & !0x0f != 0 {
-        return None;
+        return false;
     }
     let count = mask.count_ones() as usize;
     if full.len() != 3 + count * 13 {
-        return None;
+        return false;
     }
-    // Worst-case sparse slot size is 1 (flags) + 3 (varint buttons) + 2 (triggers) + 8 (axes) + 1 (ds4) = 15 bytes.
-    let mut out = Vec::with_capacity(3 + count * 15);
+    out.clear();
+    out.reserve(3 + count * 15);
     out.extend_from_slice(&[12, sequence, mask]);
     for slot in 0..count {
         let record = &full[3 + slot * 13..3 + (slot + 1) * 13];
@@ -175,7 +192,7 @@ pub(crate) fn sparse_snapshot_from_full(full: &[u8]) -> Option<Vec<u8>> {
             out.push(ds4_flags);
         }
     }
-    Some(out)
+    true
 }
 
 fn append_record(out: &mut Vec<u8>, pad: &ControllerState) {
@@ -381,6 +398,119 @@ mod tests {
         eprintln!(
             "[gamepad-250hz-snapshot] {TICKS} 250Hz ticks (2 DualSense): clone_snapshot={old_ms:.3}ms borrow_zero_clone={new_ms:.3}ms speedup={:.2}x",
             old_ms / new_ms.max(1e-6),
+        );
+    }
+
+    #[test]
+    fn sparse_snapshot_into_reuses_buffer_and_matches_allocating_wire_bytes() {
+        let mut prev = vec![2, 1, 0b0011];
+        prev.resize(3 + 2 * 13, 0);
+        let mut full = prev.clone();
+        full[1] = 2;
+        full[3] = 0x10;
+        full[4] = 0x30;
+        full[5] = 200;
+        full[7..9].copy_from_slice(&12_345i16.to_le_bytes());
+        full[16] = 0x04;
+        full[19] = 180;
+        full[22..24].copy_from_slice(&(-9_000i16).to_le_bytes());
+
+        let expected = sparse_snapshot_for_update(Some(&prev), &full, false).unwrap();
+        let mut scratch = Vec::with_capacity(64);
+        let initial_ptr = scratch.as_ptr();
+        for seq in 2..20u8 {
+            full[1] = seq;
+            assert!(sparse_snapshot_for_update_into(
+                Some(&prev),
+                &full,
+                false,
+                &mut scratch
+            ));
+            if seq == 2 {
+                assert_eq!(scratch, expected);
+            }
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+        }
+        assert!(!sparse_snapshot_for_update_into(
+            Some(&prev),
+            &full,
+            true,
+            &mut scratch
+        ));
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+    fn benchmark_250hz_gamepad_sparse_udp_zero_alloc() {
+        use crate::protocol::{
+            UDP_HEADER_LEN, UDP_PROTO_VERSION, UdpPacketKind, encode_udp_packet,
+        };
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut prev = vec![2, 0, 0b0011];
+        prev.resize(3 + 2 * 13, 0);
+        let mut reports: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| {
+                let mut r = vec![2, i, 0b0011];
+                r.resize(3 + 2 * 13, 0);
+                r[3] = i & 0x7f;
+                r[4] = (i.wrapping_mul(3)) & 0x3f;
+                r[5] = i.wrapping_mul(4);
+                r[6] = 255 - i.wrapping_mul(3);
+                r[7..9].copy_from_slice(&((i as i16) * 400 - 12_000).to_le_bytes());
+                r[9..11].copy_from_slice(&((i as i16) * 300 - 8_000).to_le_bytes());
+                r[16] = (i.wrapping_mul(7)) & 0x7f;
+                r[19] = i.wrapping_mul(2);
+                r[20..22].copy_from_slice(&((i as i16) * 350 - 10_000).to_le_bytes());
+                r
+            })
+            .collect();
+        let token = 0x1122_3344_5566_7788u64;
+        let ticks = 100_000usize;
+
+        // Baseline: sparse_snapshot_for_update + report.clone() + encode_udp_packet (3 allocs/tick)
+        let t0 = Instant::now();
+        let mut old_acc = 0u64;
+        let mut last_old: Option<Vec<u8>> = Some(prev.clone());
+        for i in 0..ticks {
+            let report = &reports[i & 63];
+            let sparse = sparse_snapshot_for_update(last_old.as_deref(), report, false).unwrap();
+            last_old = Some(report.clone());
+            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &sparse);
+            old_acc = old_acc.wrapping_add(black_box(pkt[pkt.len() - 1]) as u64);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Optimized: sparse_snapshot_for_update_into + stack UDP encode (0 allocs/tick)
+        let t1 = Instant::now();
+        let mut new_acc = 0u64;
+        let mut sparse_buf = Vec::with_capacity(64);
+        let mut udp_buf = [0u8; 80];
+        let mut last_new = &prev[..];
+        for i in 0..ticks {
+            let report = &reports[i & 63];
+            assert!(sparse_snapshot_for_update_into(
+                Some(last_new),
+                report,
+                false,
+                &mut sparse_buf
+            ));
+            last_new = report.as_slice();
+            let total = UDP_HEADER_LEN + sparse_buf.len();
+            udp_buf[0] = (UDP_PROTO_VERSION << 6) | (UdpPacketKind::Input as u8 & 0x3F);
+            udp_buf[1] = 0;
+            udp_buf[2..10].copy_from_slice(&token.to_le_bytes());
+            udp_buf[10..total].copy_from_slice(&sparse_buf);
+            new_acc = new_acc.wrapping_add(black_box(udp_buf[total - 1]) as u64);
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let _ = &mut reports;
+
+        assert_eq!(old_acc, new_acc);
+        println!(
+            "[gamepad-250hz-udp] {ticks} 250Hz ticks (2 DualSense): old_3alloc={old_ms:.2}ms new_0alloc={new_ms:.2}ms speedup={:.2}x (300k -> 0 heap allocs)",
+            old_ms / new_ms,
         );
     }
 }
