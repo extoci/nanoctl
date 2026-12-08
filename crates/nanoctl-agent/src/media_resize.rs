@@ -48,24 +48,22 @@ fn is_exact_half_downscale(width: u32, height: u32, target_width: u32, target_he
 }
 
 #[inline]
-fn downscale_2x_vertical_row_scalar(
-    r0: &[u8],
-    r1: &[u8],
-    r2: &[u8],
-    r3: &[u8],
-    out: &mut [u8],
-) {
+fn downscale_2x_vertical_row_scalar(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], out: &mut [u8]) {
     for i in 0..out.len() {
-        let sum = u16::from(r0[i])
-            + 3 * (u16::from(r1[i]) + u16::from(r2[i]))
-            + u16::from(r3[i])
-            + 4;
+        let sum =
+            u16::from(r0[i]) + 3 * (u16::from(r1[i]) + u16::from(r2[i])) + u16::from(r3[i]) + 4;
         out[i] = (sum >> 3) as u8;
     }
 }
 
 #[inline]
-fn downscale_2x_vertical_edge_row(r0: &[u8], r1: &[u8], r2: &[u8], first_heavy: bool, out: &mut [u8]) {
+fn downscale_2x_vertical_edge_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    first_heavy: bool,
+    out: &mut [u8],
+) {
     if first_heavy {
         for i in 0..out.len() {
             let sum = 3 * (u16::from(r0[i]) + u16::from(r1[i])) + u16::from(r2[i]) + 3;
@@ -102,8 +100,9 @@ fn downscale_2x_horizontal_row_scalar(vrow: &[u8], dst: &mut [u8], target_width:
     let s = (2 * target_width - 3) * 4;
     let d = (target_width - 1) * 4;
     for c in 0..4 {
-        let sum =
-            u16::from(vrow[s + c]) + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c])) + 3;
+        let sum = u16::from(vrow[s + c])
+            + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+            + 3;
         dst[d + c] = (sum / 7) as u8;
     }
 }
@@ -137,8 +136,10 @@ unsafe fn downscale_2x_vertical_row_avx2(
             let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
             let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
             let res = _mm256_srli_epi16(sum, 3);
-            let packed =
-                _mm_packus_epi16(_mm256_castsi256_si128(res), _mm256_extracti128_si256(res, 1));
+            let packed = _mm_packus_epi16(
+                _mm256_castsi256_si128(res),
+                _mm256_extracti128_si256(res, 1),
+            );
             _mm_storeu_si128(out.as_mut_ptr().add(offset).cast(), packed);
         }
         offset += 16;
@@ -160,9 +161,9 @@ unsafe fn downscale_2x_vertical_row_avx2(
 unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_width: usize) {
     use std::arch::x86_64::{
         _mm_alignr_epi8, _mm_castps_si128, _mm_castsi128_ps, _mm_loadu_si128, _mm_packus_epi16,
-        _mm_shuffle_ps, _mm_srli_si128, _mm_storeu_si128, _mm256_add_epi16,
-        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16,
-        _mm256_slli_epi16, _mm256_srli_epi16,
+        _mm_shuffle_ps, _mm_srli_si128, _mm_storeu_si128, _mm256_add_epi16, _mm256_castsi256_si128,
+        _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16, _mm256_slli_epi16,
+        _mm256_srli_epi16,
     };
 
     // Left edge (x = 0): weights [3, 3, 1] / 7.
@@ -203,8 +204,10 @@ unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_w
             let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
             let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
             let res = _mm256_srli_epi16(sum, 3);
-            let packed =
-                _mm_packus_epi16(_mm256_castsi256_si128(res), _mm256_extracti128_si256(res, 1));
+            let packed = _mm_packus_epi16(
+                _mm256_castsi256_si128(res),
+                _mm256_extracti128_si256(res, 1),
+            );
             _mm_storeu_si128(dst.as_mut_ptr().add(x * 4).cast(), packed);
         }
         x += 4;
@@ -227,8 +230,9 @@ unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_w
     let s = (2 * target_width - 3) * 4;
     let d = (target_width - 1) * 4;
     for c in 0..4 {
-        let sum =
-            u16::from(vrow[s + c]) + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c])) + 3;
+        let sum = u16::from(vrow[s + c])
+            + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+            + 3;
         dst[d + c] = (sum / 7) as u8;
     }
 }
@@ -317,7 +321,12 @@ impl BandJob<'_> {
     fn resize(self, resizer: &mut Resizer, half_scratch: &mut Vec<u8>) -> Result<()> {
         #[cfg(test)]
         assert!(!self.panic, "injected resize worker panic");
-        if is_exact_half_downscale(self.width, self.height, self.target_width, self.target_height) {
+        if is_exact_half_downscale(
+            self.width,
+            self.height,
+            self.target_width,
+            self.target_height,
+        ) {
             downscale_2x_band(
                 self.source,
                 self.output,
