@@ -3347,7 +3347,10 @@ mod tests {
                         request.uri().query().unwrap_or_default().as_bytes(),
                     ).into_owned().collect();
                     assert_eq!(query.get("udp").map(String::as_str), Some("1"));
-                    assert_eq!(query.get("codecs").map(String::as_str), Some("h264"));
+                    // Macs with AV1 hardware decode (M3 and newer) append "av1" after the preferred codec.
+                    let codecs: Vec<_> = query["codecs"].split(',').collect();
+                    assert_eq!(codecs.first(), Some(&"h264"));
+                    assert!(!codecs.contains(&"hevc"), "a failed decoder must stay out of the query offer");
                     assert_eq!(query.get("audio").map(String::as_str), Some("1"));
                     assert_eq!(query.get("maxFps").map(String::as_str), Some("30"));
                     assert_eq!(query.get("maxBitrateKbps").map(String::as_str), Some("500"));
