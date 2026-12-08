@@ -1854,22 +1854,67 @@ fn cauchy_coef(parity_idx: usize, data_idx: usize, parity_count: usize) -> u8 {
     gf256_inv((parity_idx as u8) ^ ((parity_count + data_idx) as u8))
 }
 
+#[repr(align(16))]
 struct Gf256NibbleTables {
     lo: [u8; 16],
     hi: [u8; 16],
 }
 
 impl Gf256NibbleTables {
-    #[inline]
-    fn new(coef: u8) -> Self {
+    const fn new(coef: u8) -> Self {
         let mut lo = [0u8; 16];
         let mut hi = [0u8; 16];
-        for i in 0..16u8 {
-            lo[usize::from(i)] = gf256_mul(coef, i);
-            hi[usize::from(i)] = gf256_mul(coef, i << 4);
+        let mut i = 0u8;
+        while i < 16 {
+            lo[i as usize] = gf256_mul_const(coef, i);
+            hi[i as usize] = gf256_mul_const(coef, i << 4);
+            i += 1;
         }
         Self { lo, hi }
     }
+}
+
+const fn gf256_mul_const(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    let mut i = 0;
+    while i < 8 {
+        if (b & 1) != 0 {
+            product ^= a;
+        }
+        let carry = a & 0x80;
+        a <<= 1;
+        if carry != 0 {
+            a ^= 0x1d;
+        }
+        b >>= 1;
+        i += 1;
+    }
+    product
+}
+
+static GF256_NIBBLE_TABLES: [Gf256NibbleTables; 256] = {
+    let mut tables = [const {
+        Gf256NibbleTables {
+            lo: [0; 16],
+            hi: [0; 16],
+        }
+    }; 256];
+    let mut coef = 0usize;
+    while coef < 256 {
+        tables[coef] = Gf256NibbleTables::new(coef as u8);
+        coef += 1;
+    }
+    tables
+};
+
+#[inline]
+fn gf256_nibble_tables() -> &'static [Gf256NibbleTables; 256] {
+    &GF256_NIBBLE_TABLES
+}
+
+#[inline]
+fn gf256_mul_via_table(tables: &Gf256NibbleTables, byte: u8) -> u8 {
+    tables.lo[usize::from(byte & 0x0f)] ^ tables.hi[usize::from(byte >> 4)]
 }
 
 #[inline]
@@ -1877,6 +1922,13 @@ fn gf256_xor_mul_scalar(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) 
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.iter_mut().zip(src) {
         *d ^= tables.lo[usize::from(s & 0x0f)] ^ tables.hi[usize::from(s >> 4)];
+    }
+}
+
+#[inline]
+fn gf256_mul_in_place_scalar(bytes: &mut [u8], tables: &Gf256NibbleTables) {
+    for byte in bytes {
+        *byte = tables.lo[usize::from(*byte & 0x0f)] ^ tables.hi[usize::from(*byte >> 4)];
     }
 }
 
@@ -1909,6 +1961,241 @@ unsafe fn gf256_xor_mul_ssse3(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTa
     gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_xor_mul_4_ssse3(
+    d0: &mut [u8],
+    d1: &mut [u8],
+    d2: &mut [u8],
+    d3: &mut [u8],
+    src: &[u8],
+    tables: [&Gf256NibbleTables; 4],
+) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let len = src
+        .len()
+        .min(d0.len())
+        .min(d1.len())
+        .min(d2.len())
+        .min(d3.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm_set1_epi8(0x0f);
+        let lo0 = _mm_loadu_si128(tables[0].lo.as_ptr().cast());
+        let hi0 = _mm_loadu_si128(tables[0].hi.as_ptr().cast());
+        let lo1 = _mm_loadu_si128(tables[1].lo.as_ptr().cast());
+        let hi1 = _mm_loadu_si128(tables[1].hi.as_ptr().cast());
+        let lo2 = _mm_loadu_si128(tables[2].lo.as_ptr().cast());
+        let hi2 = _mm_loadu_si128(tables[2].hi.as_ptr().cast());
+        let lo3 = _mm_loadu_si128(tables[3].lo.as_ptr().cast());
+        let hi3 = _mm_loadu_si128(tables[3].hi.as_ptr().cast());
+        while offset + 16 <= len {
+            let input = _mm_loadu_si128(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm_and_si128(input, low_mask);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(input, 4), low_mask);
+
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo0, lo_idx), _mm_shuffle_epi8(hi0, hi_idx));
+            let c0 = _mm_loadu_si128(d0.as_ptr().add(offset).cast());
+            _mm_storeu_si128(d0.as_mut_ptr().add(offset).cast(), _mm_xor_si128(c0, p0));
+
+            let p1 = _mm_xor_si128(_mm_shuffle_epi8(lo1, lo_idx), _mm_shuffle_epi8(hi1, hi_idx));
+            let c1 = _mm_loadu_si128(d1.as_ptr().add(offset).cast());
+            _mm_storeu_si128(d1.as_mut_ptr().add(offset).cast(), _mm_xor_si128(c1, p1));
+
+            let p2 = _mm_xor_si128(_mm_shuffle_epi8(lo2, lo_idx), _mm_shuffle_epi8(hi2, hi_idx));
+            let c2 = _mm_loadu_si128(d2.as_ptr().add(offset).cast());
+            _mm_storeu_si128(d2.as_mut_ptr().add(offset).cast(), _mm_xor_si128(c2, p2));
+
+            let p3 = _mm_xor_si128(_mm_shuffle_epi8(lo3, lo_idx), _mm_shuffle_epi8(hi3, hi_idx));
+            let c3 = _mm_loadu_si128(d3.as_ptr().add(offset).cast());
+            _mm_storeu_si128(d3.as_mut_ptr().add(offset).cast(), _mm_xor_si128(c3, p3));
+
+            offset += 16;
+        }
+    }
+    if offset < len {
+        let src_tail = &src[offset..len];
+        gf256_xor_mul_scalar(&mut d0[offset..len], src_tail, tables[0]);
+        gf256_xor_mul_scalar(&mut d1[offset..len], src_tail, tables[1]);
+        gf256_xor_mul_scalar(&mut d2[offset..len], src_tail, tables[2]);
+        gf256_xor_mul_scalar(&mut d3[offset..len], src_tail, tables[3]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_xor_mul_avx2(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256,
+    };
+    let len = src.len().min(dst.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm256_set1_epi8(0x0f);
+        let lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables.lo.as_ptr().cast()));
+        let hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables.hi.as_ptr().cast()));
+        while offset + 32 <= len {
+            let input = _mm256_loadu_si256(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm256_and_si256(input, low_mask);
+            let hi_idx = _mm256_and_si256(_mm256_srli_epi16(input, 4), low_mask);
+            let product = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo, lo_idx),
+                _mm256_shuffle_epi8(hi, hi_idx),
+            );
+            let current = _mm256_loadu_si256(dst.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(offset).cast(),
+                _mm256_xor_si256(current, product),
+            );
+            offset += 32;
+        }
+        if offset < len {
+            gf256_xor_mul_ssse3(&mut dst[offset..len], &src[offset..len], tables);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_xor_mul_4_avx2(
+    d0: &mut [u8],
+    d1: &mut [u8],
+    d2: &mut [u8],
+    d3: &mut [u8],
+    src: &[u8],
+    tables: [&Gf256NibbleTables; 4],
+) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256,
+    };
+    let len = src
+        .len()
+        .min(d0.len())
+        .min(d1.len())
+        .min(d2.len())
+        .min(d3.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm256_set1_epi8(0x0f);
+        let lo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[0].lo.as_ptr().cast()));
+        let hi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[0].hi.as_ptr().cast()));
+        let lo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[1].lo.as_ptr().cast()));
+        let hi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[1].hi.as_ptr().cast()));
+        let lo2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[2].lo.as_ptr().cast()));
+        let hi2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[2].hi.as_ptr().cast()));
+        let lo3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[3].lo.as_ptr().cast()));
+        let hi3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables[3].hi.as_ptr().cast()));
+        while offset + 32 <= len {
+            let input = _mm256_loadu_si256(src.as_ptr().add(offset).cast());
+            let lo_idx = _mm256_and_si256(input, low_mask);
+            let hi_idx = _mm256_and_si256(_mm256_srli_epi16(input, 4), low_mask);
+
+            let p0 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo0, lo_idx),
+                _mm256_shuffle_epi8(hi0, hi_idx),
+            );
+            let c0 = _mm256_loadu_si256(d0.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(d0.as_mut_ptr().add(offset).cast(), _mm256_xor_si256(c0, p0));
+
+            let p1 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo1, lo_idx),
+                _mm256_shuffle_epi8(hi1, hi_idx),
+            );
+            let c1 = _mm256_loadu_si256(d1.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(d1.as_mut_ptr().add(offset).cast(), _mm256_xor_si256(c1, p1));
+
+            let p2 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo2, lo_idx),
+                _mm256_shuffle_epi8(hi2, hi_idx),
+            );
+            let c2 = _mm256_loadu_si256(d2.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(d2.as_mut_ptr().add(offset).cast(), _mm256_xor_si256(c2, p2));
+
+            let p3 = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo3, lo_idx),
+                _mm256_shuffle_epi8(hi3, hi_idx),
+            );
+            let c3 = _mm256_loadu_si256(d3.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(d3.as_mut_ptr().add(offset).cast(), _mm256_xor_si256(c3, p3));
+
+            offset += 32;
+        }
+        if offset < len {
+            gf256_xor_mul_4_ssse3(
+                &mut d0[offset..len],
+                &mut d1[offset..len],
+                &mut d2[offset..len],
+                &mut d3[offset..len],
+                &src[offset..len],
+                tables,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_mul_in_place_ssse3(bytes: &mut [u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+    let len = bytes.len();
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm_set1_epi8(0x0f);
+        let lo = _mm_loadu_si128(tables.lo.as_ptr().cast());
+        let hi = _mm_loadu_si128(tables.hi.as_ptr().cast());
+        while offset + 16 <= len {
+            let input = _mm_loadu_si128(bytes.as_ptr().add(offset).cast());
+            let lo_idx = _mm_and_si128(input, low_mask);
+            let hi_idx = _mm_and_si128(_mm_srli_epi16(input, 4), low_mask);
+            let product = _mm_xor_si128(_mm_shuffle_epi8(lo, lo_idx), _mm_shuffle_epi8(hi, hi_idx));
+            _mm_storeu_si128(bytes.as_mut_ptr().add(offset).cast(), product);
+            offset += 16;
+        }
+    }
+    gf256_mul_in_place_scalar(&mut bytes[offset..len], tables);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_mul_in_place_avx2(bytes: &mut [u8], tables: &Gf256NibbleTables) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256,
+    };
+    let len = bytes.len();
+    let mut offset = 0;
+    unsafe {
+        let low_mask = _mm256_set1_epi8(0x0f);
+        let lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables.lo.as_ptr().cast()));
+        let hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(tables.hi.as_ptr().cast()));
+        while offset + 32 <= len {
+            let input = _mm256_loadu_si256(bytes.as_ptr().add(offset).cast());
+            let lo_idx = _mm256_and_si256(input, low_mask);
+            let hi_idx = _mm256_and_si256(_mm256_srli_epi16(input, 4), low_mask);
+            let product = _mm256_xor_si256(
+                _mm256_shuffle_epi8(lo, lo_idx),
+                _mm256_shuffle_epi8(hi, hi_idx),
+            );
+            _mm256_storeu_si256(bytes.as_mut_ptr().add(offset).cast(), product);
+            offset += 32;
+        }
+        if offset < len {
+            gf256_mul_in_place_ssse3(&mut bytes[offset..len], tables);
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 unsafe fn gf256_xor_mul_neon(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTables) {
     use std::arch::aarch64::{
@@ -1933,40 +2220,151 @@ unsafe fn gf256_xor_mul_neon(dst: &mut [u8], src: &[u8], tables: &Gf256NibbleTab
     gf256_xor_mul_scalar(&mut dst[offset..len], &src[offset..len], tables);
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn gf256_xor_mul_4_neon(
+    d0: &mut [u8],
+    d1: &mut [u8],
+    d2: &mut [u8],
+    d3: &mut [u8],
+    src: &[u8],
+    tables: [&Gf256NibbleTables; 4],
+) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let len = src
+        .len()
+        .min(d0.len())
+        .min(d1.len())
+        .min(d2.len())
+        .min(d3.len());
+    let mut offset = 0;
+    unsafe {
+        let low_mask = vdupq_n_u8(0x0f);
+        let lo0 = vld1q_u8(tables[0].lo.as_ptr());
+        let hi0 = vld1q_u8(tables[0].hi.as_ptr());
+        let lo1 = vld1q_u8(tables[1].lo.as_ptr());
+        let hi1 = vld1q_u8(tables[1].hi.as_ptr());
+        let lo2 = vld1q_u8(tables[2].lo.as_ptr());
+        let hi2 = vld1q_u8(tables[2].hi.as_ptr());
+        let lo3 = vld1q_u8(tables[3].lo.as_ptr());
+        let hi3 = vld1q_u8(tables[3].hi.as_ptr());
+        while offset + 16 <= len {
+            let input = vld1q_u8(src.as_ptr().add(offset));
+            let lo_idx = vandq_u8(input, low_mask);
+            let hi_idx = vshrq_n_u8::<4>(input);
+
+            let p0 = veorq_u8(vqtbl1q_u8(lo0, lo_idx), vqtbl1q_u8(hi0, hi_idx));
+            let c0 = vld1q_u8(d0.as_ptr().add(offset));
+            vst1q_u8(d0.as_mut_ptr().add(offset), veorq_u8(c0, p0));
+
+            let p1 = veorq_u8(vqtbl1q_u8(lo1, lo_idx), vqtbl1q_u8(hi1, hi_idx));
+            let c1 = vld1q_u8(d1.as_ptr().add(offset));
+            vst1q_u8(d1.as_mut_ptr().add(offset), veorq_u8(c1, p1));
+
+            let p2 = veorq_u8(vqtbl1q_u8(lo2, lo_idx), vqtbl1q_u8(hi2, hi_idx));
+            let c2 = vld1q_u8(d2.as_ptr().add(offset));
+            vst1q_u8(d2.as_mut_ptr().add(offset), veorq_u8(c2, p2));
+
+            let p3 = veorq_u8(vqtbl1q_u8(lo3, lo_idx), vqtbl1q_u8(hi3, hi_idx));
+            let c3 = vld1q_u8(d3.as_ptr().add(offset));
+            vst1q_u8(d3.as_mut_ptr().add(offset), veorq_u8(c3, p3));
+
+            offset += 16;
+        }
+    }
+    if offset < len {
+        let src_tail = &src[offset..len];
+        gf256_xor_mul_scalar(&mut d0[offset..len], src_tail, tables[0]);
+        gf256_xor_mul_scalar(&mut d1[offset..len], src_tail, tables[1]);
+        gf256_xor_mul_scalar(&mut d2[offset..len], src_tail, tables[2]);
+        gf256_xor_mul_scalar(&mut d3[offset..len], src_tail, tables[3]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn gf256_mul_in_place_neon(bytes: &mut [u8], tables: &Gf256NibbleTables) {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+    let len = bytes.len();
+    let mut offset = 0;
+    unsafe {
+        let low_mask = vdupq_n_u8(0x0f);
+        let lo = vld1q_u8(tables.lo.as_ptr());
+        let hi = vld1q_u8(tables.hi.as_ptr());
+        while offset + 16 <= len {
+            let input = vld1q_u8(bytes.as_ptr().add(offset));
+            let lo_idx = vandq_u8(input, low_mask);
+            let hi_idx = vshrq_n_u8::<4>(input);
+            let product = veorq_u8(vqtbl1q_u8(lo, lo_idx), vqtbl1q_u8(hi, hi_idx));
+            vst1q_u8(bytes.as_mut_ptr().add(offset), product);
+            offset += 16;
+        }
+    }
+    gf256_mul_in_place_scalar(&mut bytes[offset..len], tables);
+}
+
 #[inline]
 fn gf256_xor_mul(dst: &mut [u8], src: &[u8], coef: u8) {
     debug_assert_eq!(dst.len(), src.len());
+    if coef == 0 {
+        return;
+    }
     if coef == 1 {
         for (d, s) in dst.iter_mut().zip(src) {
             *d ^= *s;
         }
         return;
     }
-    let tables = Gf256NibbleTables::new(coef);
+    let tables = &gf256_nibble_tables()[usize::from(coef)];
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { gf256_xor_mul_avx2(dst, src, tables) };
+            return;
+        }
         if std::arch::is_x86_feature_detected!("ssse3") {
-            unsafe { gf256_xor_mul_ssse3(dst, src, &tables) };
+            unsafe { gf256_xor_mul_ssse3(dst, src, tables) };
             return;
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { gf256_xor_mul_neon(dst, src, &tables) };
+        unsafe { gf256_xor_mul_neon(dst, src, tables) };
         return;
     }
     #[allow(unreachable_code)]
-    gf256_xor_mul_scalar(dst, src, &tables);
+    gf256_xor_mul_scalar(dst, src, tables);
 }
 
 fn xor_mul_in_place(bytes: &mut [u8], coef: u8) {
     if coef == 1 {
         return;
     }
-    let tables = Gf256NibbleTables::new(coef);
-    for byte in bytes {
-        *byte = tables.lo[usize::from(*byte & 0x0f)] ^ tables.hi[usize::from(*byte >> 4)];
+    if coef == 0 {
+        bytes.fill(0);
+        return;
     }
+    let tables = &gf256_nibble_tables()[usize::from(coef)];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { gf256_mul_in_place_avx2(bytes, tables) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            unsafe { gf256_mul_in_place_ssse3(bytes, tables) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { gf256_mul_in_place_neon(bytes, tables) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    gf256_mul_in_place_scalar(bytes, tables);
 }
 
 pub type VideoActions = SmallVec<[VideoAction; 2]>;
@@ -3115,27 +3513,120 @@ fn try_fec_recover_entry(entry: &mut FragmentedFrame, workspace: &mut FecWorkspa
 
     for row in 0..recovery_count {
         let (parity_idx, parity_start, parity_len) = workspace.parity_rows[row];
-        {
-            let row_bytes = &mut workspace.rhs[row * shard_len..(row + 1) * shard_len];
-            row_bytes.copy_from_slice(&entry.fec_storage[parity_start..parity_start + parity_len]);
-        }
-        for data_idx in 0..parts {
-            if !entry.has_part(data_idx) {
-                continue;
-            }
-            let len = usize::from(entry.part_lengths[data_idx]);
-            let coef = cauchy_coef(parity_idx, data_idx, parity_count);
-            let len_bytes = (len as u16).to_le_bytes();
-            let start = data_idx * VIDEO_FRAGMENT_STRIDE;
-            let chunk = &entry.storage[start..start + len];
-            let row_bytes = &mut workspace.rhs[row * shard_len..(row + 1) * shard_len];
-            row_bytes[0] ^= gf256_mul(coef, len_bytes[0]);
-            row_bytes[1] ^= gf256_mul(coef, len_bytes[1]);
-            gf256_xor_mul(&mut row_bytes[2..2 + len], chunk, coef);
-        }
+        let row_bytes = &mut workspace.rhs[row * shard_len..(row + 1) * shard_len];
+        row_bytes.copy_from_slice(&entry.fec_storage[parity_start..parity_start + parity_len]);
         for (column, missing_idx) in workspace.missing.iter().enumerate() {
             workspace.matrix[row * recovery_count + column] =
                 cauchy_coef(parity_idx, *missing_idx, parity_count);
+        }
+    }
+
+    let nibble_tables = gf256_nibble_tables();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "x86_64")]
+    let use_ssse3 = !use_avx2 && std::arch::is_x86_feature_detected!("ssse3");
+
+    let mut row_coefs = [0u8; VIDEO_FEC_MAX_PARITY_SHARDS];
+    for data_idx in 0..parts {
+        if !entry.has_part(data_idx) {
+            continue;
+        }
+        let len = usize::from(entry.part_lengths[data_idx]);
+        let len_bytes = (len as u16).to_le_bytes();
+        let start = data_idx * VIDEO_FRAGMENT_STRIDE;
+        let chunk = &entry.storage[start..start + len];
+        for (row, slot) in row_coefs.iter_mut().enumerate().take(recovery_count) {
+            let parity_idx = workspace.parity_rows[row].0;
+            let coef = cauchy_coef(parity_idx, data_idx, parity_count);
+            *slot = coef;
+            let table = &nibble_tables[usize::from(coef)];
+            let row_base = row * shard_len;
+            workspace.rhs[row_base] ^= gf256_mul_via_table(table, len_bytes[0]);
+            workspace.rhs[row_base + 1] ^= gf256_mul_via_table(table, len_bytes[1]);
+        }
+
+        let mut row = 0;
+        while row + 4 <= recovery_count {
+            let base = row * shard_len;
+            let group = &mut workspace.rhs[base..base + 4 * shard_len];
+            let (r0, rest) = group.split_at_mut(shard_len);
+            let (r1, rest) = rest.split_at_mut(shard_len);
+            let (r2, r3) = rest.split_at_mut(shard_len);
+            let d0 = &mut r0[2..2 + len];
+            let d1 = &mut r1[2..2 + len];
+            let d2 = &mut r2[2..2 + len];
+            let d3 = &mut r3[2..2 + len];
+            let tables = [
+                &nibble_tables[usize::from(row_coefs[row])],
+                &nibble_tables[usize::from(row_coefs[row + 1])],
+                &nibble_tables[usize::from(row_coefs[row + 2])],
+                &nibble_tables[usize::from(row_coefs[row + 3])],
+            ];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_avx2 {
+                    unsafe { gf256_xor_mul_4_avx2(d0, d1, d2, d3, chunk, tables) };
+                    row += 4;
+                    continue;
+                }
+                if use_ssse3 {
+                    unsafe { gf256_xor_mul_4_ssse3(d0, d1, d2, d3, chunk, tables) };
+                    row += 4;
+                    continue;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe { gf256_xor_mul_4_neon(d0, d1, d2, d3, chunk, tables) };
+                row += 4;
+                continue;
+            }
+            #[allow(unreachable_code)]
+            {
+                gf256_xor_mul_scalar(d0, chunk, tables[0]);
+                gf256_xor_mul_scalar(d1, chunk, tables[1]);
+                gf256_xor_mul_scalar(d2, chunk, tables[2]);
+                gf256_xor_mul_scalar(d3, chunk, tables[3]);
+                row += 4;
+            }
+        }
+
+        while row < recovery_count {
+            let coef = row_coefs[row];
+            if coef != 0 {
+                let row_base = row * shard_len;
+                let dst = &mut workspace.rhs[row_base + 2..row_base + 2 + len];
+                if coef == 1 {
+                    for (d, s) in dst.iter_mut().zip(chunk) {
+                        *d ^= *s;
+                    }
+                } else {
+                    let table = &nibble_tables[usize::from(coef)];
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            unsafe { gf256_xor_mul_avx2(dst, chunk, table) };
+                            row += 1;
+                            continue;
+                        }
+                        if use_ssse3 {
+                            unsafe { gf256_xor_mul_ssse3(dst, chunk, table) };
+                            row += 1;
+                            continue;
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        unsafe { gf256_xor_mul_neon(dst, chunk, table) };
+                        row += 1;
+                        continue;
+                    }
+                    #[allow(unreachable_code)]
+                    gf256_xor_mul_scalar(dst, chunk, table);
+                }
+            }
+            row += 1;
         }
     }
 
@@ -5580,6 +6071,113 @@ mod tests {
     }
 
     #[test]
+    fn gf256_desktop_static_tables_and_simd_kernels_match_scalar_reference() {
+        let tables = gf256_nibble_tables();
+        for coef in 0..=u8::MAX {
+            let table = &tables[usize::from(coef)];
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    gf256_mul_via_table(table, byte),
+                    gf256_mul(coef, byte),
+                    "nibble table mismatch coef={coef} byte={byte}"
+                );
+            }
+        }
+
+        let lengths = [
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1159, 1160, 1162,
+        ];
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let mut simd_backends_tested = Vec::new();
+        for &len in &lengths {
+            let src: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5a) & 0xff) as u8)
+                .collect();
+            let base: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73) ^ 0xa5) & 0xff) as u8)
+                .collect();
+
+            for coef in [0u8, 1, 2, 17, 128, 255] {
+                let mut expected_xor = base.clone();
+                gf256_xor_mul_scalar(&mut expected_xor, &src, &tables[usize::from(coef)]);
+                let mut got_xor = base.clone();
+                gf256_xor_mul(&mut got_xor, &src, coef);
+                assert_eq!(got_xor, expected_xor, "xor_mul len={len} coef={coef}");
+
+                let mut expected_mul = src.clone();
+                gf256_mul_in_place_scalar(&mut expected_mul, &tables[usize::from(coef)]);
+                let mut got_mul = src.clone();
+                xor_mul_in_place(&mut got_mul, coef);
+                assert_eq!(got_mul, expected_mul, "mul_in_place len={len} coef={coef}");
+            }
+
+            let coefs = [3u8, 19, 129, 241];
+            let mut exp = [base.clone(), base.clone(), base.clone(), base.clone()];
+            for (dst, &coef) in exp.iter_mut().zip(&coefs) {
+                gf256_xor_mul_scalar(dst, &src, &tables[usize::from(coef)]);
+            }
+            let tbls = [
+                &tables[usize::from(coefs[0])],
+                &tables[usize::from(coefs[1])],
+                &tables[usize::from(coefs[2])],
+                &tables[usize::from(coefs[3])],
+            ];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    let mut got = [base.clone(), base.clone(), base.clone(), base.clone()];
+                    let (a, rest) = got.split_at_mut(1);
+                    let (b, rest) = rest.split_at_mut(1);
+                    let (c, d) = rest.split_at_mut(1);
+                    unsafe {
+                        gf256_xor_mul_4_ssse3(
+                            &mut a[0], &mut b[0], &mut c[0], &mut d[0], &src, tbls,
+                        );
+                    }
+                    assert_eq!(got, exp, "4_ssse3 mismatch len={len}");
+                    if !simd_backends_tested.contains(&"ssse3") {
+                        simd_backends_tested.push("ssse3");
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut got = [base.clone(), base.clone(), base.clone(), base.clone()];
+                    let (a, rest) = got.split_at_mut(1);
+                    let (b, rest) = rest.split_at_mut(1);
+                    let (c, d) = rest.split_at_mut(1);
+                    unsafe {
+                        gf256_xor_mul_4_avx2(
+                            &mut a[0], &mut b[0], &mut c[0], &mut d[0], &src, tbls,
+                        );
+                    }
+                    assert_eq!(got, exp, "4_avx2 mismatch len={len}");
+                    if !simd_backends_tested.contains(&"avx2") {
+                        simd_backends_tested.push("avx2");
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut got = [base.clone(), base.clone(), base.clone(), base.clone()];
+                let (a, rest) = got.split_at_mut(1);
+                let (b, rest) = rest.split_at_mut(1);
+                let (c, d) = rest.split_at_mut(1);
+                unsafe {
+                    gf256_xor_mul_4_neon(&mut a[0], &mut b[0], &mut c[0], &mut d[0], &src, tbls);
+                }
+                assert_eq!(got, exp, "4_neon mismatch len={len}");
+                if !simd_backends_tested.contains(&"neon4") {
+                    simd_backends_tested.push("neon4");
+                }
+            }
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        println!(
+            "gf256_simd_backend_execution: tested={} lengths={lengths:?}",
+            simd_backends_tested.join("+")
+        );
+    }
+
+    #[test]
     fn video_fec_recovers_multi_packet_losses_with_variable_tail_bit_for_bit() {
         let t0 = Instant::now();
         let mut rx = VideoReassembler::new(true);
@@ -6007,11 +6605,45 @@ mod tests {
             } else {
                 values.iter().sum::<f64>() / values.len() as f64
             };
+            let variance = if values.is_empty() {
+                0.0
+            } else {
+                values
+                    .iter()
+                    .map(|value| (*value - mean).powi(2))
+                    .sum::<f64>()
+                    / values.len() as f64
+            };
             serde_json::json!({
                 "mean": mean,
                 "p50": percentile(&mut sorted, 0.50),
                 "p95": percentile(&mut sorted, 0.95),
                 "p99": percentile(&mut sorted, 0.99),
+                "variance": variance,
+                "samples": values.len(),
+            })
+        }
+
+        fn bench_cpu_features() -> serde_json::Value {
+            let mut simd_features: Vec<&str> = Vec::new();
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    simd_features.push("ssse3");
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    simd_features.push("avx2");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                simd_features.push("neon");
+            }
+            serde_json::json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "simd_features": simd_features,
+                "cpu_pinning": "not pinned by this harness",
             })
         }
 
@@ -6344,8 +6976,9 @@ mod tests {
                         let started = Instant::now();
                         let before = AllocSnapshot::now();
                         let actions = rx.poll(now);
+                        let after = AllocSnapshot::now();
                         let elapsed = started.elapsed().as_nanos() as u64;
-                        let delta = AllocSnapshot::now().delta(before);
+                        let delta = after.delta(before);
                         if at >= measure_after_us {
                             metrics.receive_cpu_ns.push(elapsed);
                             metrics.receive_allocs.push(delta.count);
@@ -6368,8 +7001,9 @@ mod tests {
                         let started = Instant::now();
                         let before = AllocSnapshot::now();
                         let actions = rx.receive(packet, now);
+                        let after = AllocSnapshot::now();
                         let elapsed = started.elapsed().as_nanos() as u64;
-                        let delta = AllocSnapshot::now().delta(before);
+                        let delta = after.delta(before);
                         if at >= measure_after_us {
                             metrics.receive_cpu_ns.push(elapsed);
                             metrics.receive_allocs.push(delta.count);
@@ -6382,8 +7016,9 @@ mod tests {
                         let started = Instant::now();
                         let before = AllocSnapshot::now();
                         let actions = rx.receive_fec(packet, now);
+                        let after = AllocSnapshot::now();
                         let elapsed = started.elapsed().as_nanos() as u64;
-                        let delta = AllocSnapshot::now().delta(before);
+                        let delta = after.delta(before);
                         if at >= measure_after_us {
                             metrics.receive_cpu_ns.push(elapsed);
                             metrics.receive_allocs.push(delta.count);
@@ -6474,6 +7109,7 @@ mod tests {
                 "frames": FRAME_COUNT,
                 "measured_frames": FRAME_COUNT - WARMUP_FRAMES,
                 "completed_frames": metrics.completed,
+                "incomplete_frames": FRAME_COUNT - WARMUP_FRAMES - metrics.completed,
                 "completion_percent": metrics.completed as f64 * 100.0 / (FRAME_COUNT - WARMUP_FRAMES) as f64,
                 "media_goodput_mbps": completed_payload_bytes as f64 * 8.0 / measured_duration_s / 1e6,
                 "offered_video_bitrate_mbps": bitrate / 1e6,
@@ -7049,7 +7685,16 @@ mod tests {
             }
             let json = serde_json::json!({
                 "benchmark": "desktop-video-hot-path",
-                "model": "high-motion bursty keyframes and deltas, 20ms repair turnaround, 10ms one-way, <=2ms jitter",
+                "model": "synthetic pseudo-random payloads with key/delta frame-size variation and clustered loss, 20ms repair turnaround, 10ms one-way, <=2ms jitter",
+                "methodology": {
+                    "payload": "pseudo-random bytes sized by a key/delta frame model; not encoded video and not a gaming or screen-content certification",
+                    "network_clock": "simulated event time independent of CPU time",
+                    "cpu_timing_scope": "individual VideoReassembler::poll, receive, and receive_fec calls including allocation-counter reads; excludes socket receipt, outer protocol parsing, action handling, decode, and presentation",
+                    "warmup_frames_excluded": WARMUP_FRAMES,
+                    "latency_scope": "completed measured frames only; incomplete frames are excluded from latency samples",
+                    "aggregation": "one run per scenario; this harness neither compares against a pinned baseline nor computes multi-run medians",
+                    "cpu": bench_cpu_features(),
+                },
                 "scenarios": scenarios,
             });
             let text = serde_json::to_string_pretty(&json).unwrap();
