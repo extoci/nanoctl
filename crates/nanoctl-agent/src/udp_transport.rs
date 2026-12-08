@@ -1993,6 +1993,7 @@ impl UdpVideoSink {
             self.fec_policy.lock().unwrap().parity_count(
                 fec_parts_usize,
                 is_keyframe,
+                is_keyframe && self.initial_keyframe_fec_pending.load(Ordering::Acquire),
                 Instant::now(),
             )
         } else {
