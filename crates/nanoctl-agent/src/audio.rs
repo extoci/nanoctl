@@ -18,17 +18,35 @@ pub(crate) const PCM_QUEUE_CAPACITY: usize = 1;
 const ENCODED_QUEUE_CAPACITY: usize = 1;
 
 #[derive(Debug)]
+struct PcmQueueState {
+    frames: VecDeque<Vec<i16>>,
+    spare: Vec<Vec<i16>>,
+}
+
+#[derive(Debug)]
 struct PcmQueueInner {
-    frames: Mutex<VecDeque<Vec<i16>>>,
+    state: Mutex<PcmQueueState>,
     frame_ready: Condvar,
     capacity: usize,
+    max_spare: usize,
     open: AtomicBool,
     receiver_open: AtomicBool,
 }
 
 impl PcmQueueInner {
-    fn lock_frames(&self) -> MutexGuard<'_, VecDeque<Vec<i16>>> {
-        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> MutexGuard<'_, PcmQueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn return_spare(&self, mut frame: Vec<i16>) {
+        if frame.capacity() < SAMPLES {
+            return;
+        }
+        frame.clear();
+        let mut state = self.lock_state();
+        if state.spare.len() < self.max_spare {
+            state.spare.push(frame);
+        }
     }
 }
 
@@ -41,16 +59,35 @@ pub(crate) struct PcmSender {
 }
 
 impl PcmSender {
+    /// Returns a pre-allocated PCM buffer with capacity for one 20 ms stereo
+    /// frame (`SAMPLES`), reusing recycled buffers from the consumer to avoid
+    /// steady-state heap allocations on realtime capture callbacks.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn take_buffer(&self) -> Vec<i16> {
+        let mut state = self.inner.lock_state();
+        if let Some(mut buf) = state.spare.pop() {
+            buf.clear();
+            return buf;
+        }
+        drop(state);
+        Vec::with_capacity(SAMPLES)
+    }
+
     pub(crate) fn send_drop_oldest(&self, frame: Vec<i16>) -> bool {
         if self.is_closed() || !self.inner.open.load(Ordering::Acquire) {
             return false;
         }
         {
-            let mut frames = self.inner.lock_frames();
-            if frames.len() == self.inner.capacity {
-                frames.pop_front();
+            let mut state = self.inner.lock_state();
+            if state.frames.len() == self.inner.capacity
+                && let Some(mut evicted) = state.frames.pop_front()
+                && evicted.capacity() >= SAMPLES
+                && state.spare.len() < self.inner.max_spare
+            {
+                evicted.clear();
+                state.spare.push(evicted);
             }
-            frames.push_back(frame);
+            state.frames.push_back(frame);
         }
         self.inner.frame_ready.notify_one();
         true
@@ -60,7 +97,7 @@ impl PcmSender {
         self.inner.open.store(false, Ordering::Release);
         // Pair with the receiver's mutex-protected open check so its wait cannot
         // miss this notification.
-        drop(self.inner.lock_frames());
+        drop(self.inner.lock_state());
         self.inner.frame_ready.notify_all();
     }
 
@@ -81,20 +118,26 @@ pub(crate) struct PcmReceiver {
 
 impl PcmReceiver {
     pub(crate) fn blocking_recv(&self) -> Option<Vec<i16>> {
-        let mut frames = self.inner.lock_frames();
+        let mut state = self.inner.lock_state();
         loop {
-            if let Some(frame) = frames.pop_front() {
+            if let Some(frame) = state.frames.pop_front() {
                 return Some(frame);
             }
             if !self.inner.open.load(Ordering::Acquire) {
                 return None;
             }
-            frames = self
+            state = self
                 .inner
                 .frame_ready
-                .wait(frames)
+                .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// Returns a consumed PCM frame buffer back to the channel's spare pool so
+    /// capture callbacks can reuse it without reallocating.
+    pub(crate) fn recycle(&self, frame: Vec<i16>) {
+        self.inner.return_spare(frame);
     }
 }
 
@@ -105,10 +148,16 @@ impl Drop for PcmReceiver {
 }
 
 pub(crate) fn pcm_channel(capacity: usize) -> (PcmSender, PcmReceiver) {
+    let capacity = capacity.max(1);
+    let max_spare = capacity + 2;
     let inner = Arc::new(PcmQueueInner {
-        frames: Mutex::new(VecDeque::with_capacity(capacity.max(1))),
+        state: Mutex::new(PcmQueueState {
+            frames: VecDeque::with_capacity(capacity),
+            spare: Vec::with_capacity(max_spare),
+        }),
         frame_ready: Condvar::new(),
-        capacity: capacity.max(1),
+        capacity,
+        max_spare,
         open: AtomicBool::new(true),
         receiver_open: AtomicBool::new(true),
     });
@@ -671,14 +720,42 @@ impl StereoResampler {
 
 // Keep framing separate from the device callback so capacity and sample order
 // can be checked without a WASAPI device.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn take_pcm_frame(accumulator: &mut Vec<i16>) -> Option<Vec<i16>> {
     if accumulator.len() < SAMPLES {
         return None;
     }
     let mut frame = Vec::with_capacity(SAMPLES);
-    frame.extend(accumulator.drain(..SAMPLES));
+    frame.extend_from_slice(&accumulator[..SAMPLES]);
+    let remaining = accumulator.len() - SAMPLES;
+    accumulator.copy_within(SAMPLES.., 0);
+    accumulator.truncate(remaining);
     Some(frame)
+}
+
+/// Zero-allocation frame extraction for realtime capture callbacks.
+/// When `accumulator.len() == SAMPLES` (the 48 kHz passthrough fast path),
+/// swaps the accumulator buffer with a recycled buffer in O(1) with zero copies.
+#[cfg(any(target_os = "windows", test))]
+fn take_pcm_frame_pooled(
+    accumulator: &mut Vec<i16>,
+    mut take_spare: impl FnMut() -> Vec<i16>,
+) -> Option<Vec<i16>> {
+    if accumulator.len() < SAMPLES {
+        return None;
+    }
+    let mut spare = take_spare();
+    if accumulator.len() == SAMPLES && spare.capacity() >= SAMPLES {
+        spare.clear();
+        std::mem::swap(accumulator, &mut spare);
+        return Some(spare);
+    }
+    spare.clear();
+    spare.extend_from_slice(&accumulator[..SAMPLES]);
+    let remaining = accumulator.len() - SAMPLES;
+    accumulator.copy_within(SAMPLES.., 0);
+    accumulator.truncate(remaining);
+    Some(spare)
 }
 
 #[cfg(target_os = "windows")]
@@ -711,7 +788,7 @@ where
                 let left: f32 = input[0].to_sample();
                 let right: f32 = input[1.min(channels - 1)].to_sample();
                 resampler.push_stereo([left, right], &mut frame);
-                while let Some(ready) = take_pcm_frame(&mut frame) {
+                while let Some(ready) = take_pcm_frame_pooled(&mut frame, || sender.take_buffer()) {
                     let _ = sender.send_drop_oldest(ready);
                 }
             }
@@ -752,10 +829,27 @@ impl Default for AudioClock {
     }
 }
 
+const ENCODED_POOL_CAPACITY: usize = 4;
+
 struct EncodedAudio {
     sequence: u32,
     timestamp: u32,
     data: Vec<u8>,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Drop for EncodedAudio {
+    fn drop(&mut self) {
+        if self.data.capacity() == 0 {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.data);
+        buf.clear();
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < ENCODED_POOL_CAPACITY {
+            pool.push(buf);
+        }
+    }
 }
 
 fn encode_audio(
@@ -767,6 +861,8 @@ fn encode_audio(
     let mut encoder = encoder()?;
     let (encoded, packets) = mpsc::channel(ENCODED_QUEUE_CAPACITY);
     let encode_enabled = enabled.clone();
+    let encoded_pool: Arc<Mutex<Vec<Vec<u8>>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(ENCODED_POOL_CAPACITY)));
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         let _mmcss = crate::media::register_mmcss();
@@ -775,6 +871,7 @@ fn encode_audio(
         let mut encoder_kbps = 128;
         while let Some(frame) = pcm.blocking_recv() {
             if encoded.is_closed() {
+                pcm.recycle(frame);
                 break;
             }
             let sequence = clock
@@ -782,9 +879,11 @@ fn encode_audio(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let timestamp = (clock.started.elapsed().as_micros() * 48 / 1_000) as u32;
             if frame.len() != SAMPLES {
+                pcm.recycle(frame);
                 continue;
             }
             if !*encode_enabled.borrow() {
+                pcm.recycle(frame);
                 crate::flight_recorder::record_audio_packet(
                     crate::flight_recorder::AudioPacketMeta {
                         seq: sequence,
@@ -817,17 +916,27 @@ fn encode_audio(
                 }
             }
             let encode_started = Instant::now();
-            match encoder.encode(&frame, &mut output) {
+            let encode_result = encoder.encode(&frame, &mut output);
+            pcm.recycle(frame);
+            match encode_result {
                 Ok(size) => {
                     let encode_us =
                         encode_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
                     let queue_depth =
                         ENCODED_QUEUE_CAPACITY.saturating_sub(encoded.capacity()) as u32;
+                    let mut data = {
+                        let mut pool = encoded_pool.lock().unwrap_or_else(PoisonError::into_inner);
+                        pool.pop()
+                            .unwrap_or_else(|| Vec::with_capacity(size.max(512)))
+                    };
+                    data.clear();
+                    data.extend_from_slice(&output[..size]);
                     let dropped = encoded
                         .try_send(EncodedAudio {
                             sequence,
                             timestamp,
-                            data: output[..size].to_vec(),
+                            data,
+                            pool: Arc::clone(&encoded_pool),
                         })
                         .is_err();
                     crate::flight_recorder::record_audio_packet(
@@ -1514,5 +1623,109 @@ mod tests {
                  (linear={linear_snr:.1} dB, nn={nn_snr:.1} dB)"
             );
         }
+    }
+
+    #[test]
+    fn pcm_channel_and_pooled_framing_reuse_buffers_without_allocating() {
+        let (sender, receiver) = pcm_channel(PCM_QUEUE_CAPACITY);
+        let mut accumulator = Vec::with_capacity(SAMPLES);
+
+        // Warm up two buffers (accumulator + one in flight).
+        accumulator.resize(SAMPLES, 1234);
+        let first = take_pcm_frame_pooled(&mut accumulator, || sender.take_buffer()).unwrap();
+        let ptr_a = first.as_ptr();
+        let ptr_b = accumulator.as_ptr();
+        assert!(sender.send_drop_oldest(first));
+        let received = receiver.blocking_recv().unwrap();
+        assert_eq!(received.as_ptr(), ptr_a);
+        receiver.recycle(received);
+
+        // Steady-state 48 kHz passthrough swaps between the exact same two heap allocations.
+        for iter in 0..500 {
+            accumulator.resize(SAMPLES, iter as i16);
+            let ready = take_pcm_frame_pooled(&mut accumulator, || sender.take_buffer()).unwrap();
+            assert!(ready.as_ptr() == ptr_a || ready.as_ptr() == ptr_b);
+            assert!(sender.send_drop_oldest(ready));
+            let got = receiver.blocking_recv().unwrap();
+            assert_eq!(got[0], iter as i16);
+            receiver.recycle(got);
+        }
+
+        // Drop-oldest overflow also recycles evicted buffers back into the spare pool.
+        let mut buf1 = sender.take_buffer();
+        buf1.resize(SAMPLES, 1);
+        let evicted_ptr = buf1.as_ptr();
+        assert!(sender.send_drop_oldest(buf1));
+        let mut buf2 = sender.take_buffer();
+        buf2.resize(SAMPLES, 2);
+        assert!(sender.send_drop_oldest(buf2));
+        let recycled = sender.take_buffer();
+        assert_eq!(recycled.as_ptr(), evicted_ptr);
+    }
+
+    #[tokio::test]
+    async fn encoded_audio_recycles_packet_buffers_in_steady_state() {
+        let clock = Arc::new(AudioClock::default());
+        let (_, enabled) = watch::channel(true);
+        let (_, network) = watch::channel(None);
+        let (sender, pcm) = pcm_channel(2);
+        let mut packets = encode_audio(pcm, enabled, network, clock).unwrap();
+
+        let mut seen_ptrs = std::collections::HashSet::new();
+        for i in 0..20 {
+            let mut frame = sender.take_buffer();
+            frame.resize(SAMPLES, (i * 100) as i16);
+            assert!(sender.send_drop_oldest(frame));
+            let pkt = packets.recv().await.unwrap();
+            seen_ptrs.insert(pkt.data.as_ptr() as usize);
+            drop(pkt);
+        }
+        assert!(
+            seen_ptrs.len() <= ENCODED_POOL_CAPACITY,
+            "expected encoded packets to reuse <= {ENCODED_POOL_CAPACITY} buffers, saw {}",
+            seen_ptrs.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_pcm_handoff_pooling -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_pcm_handoff_pooling() {
+        let frames = 50_000usize; // 1,000 seconds of 48 kHz 20 ms game audio
+        let input = vec![1234i16; SAMPLES];
+
+        // Baseline: allocate Vec<i16> per frame + drain
+        let (tx_base, rx_base) = pcm_channel(2);
+        let mut acc_base = Vec::with_capacity(SAMPLES);
+        let t_base = Instant::now();
+        let mut base_sum = 0i64;
+        for _ in 0..frames {
+            acc_base.extend_from_slice(&input);
+            let frame = take_pcm_frame(&mut acc_base).unwrap();
+            assert!(tx_base.send_drop_oldest(frame));
+            let got = rx_base.blocking_recv().unwrap();
+            base_sum += i64::from(std::hint::black_box(got[0]));
+        }
+        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+
+        // Candidate: O(1) pooled swap + recycle
+        let (tx_pool, rx_pool) = pcm_channel(2);
+        let mut acc_pool = Vec::with_capacity(SAMPLES);
+        let t_pool = Instant::now();
+        let mut pool_sum = 0i64;
+        for _ in 0..frames {
+            acc_pool.extend_from_slice(&input);
+            let frame = take_pcm_frame_pooled(&mut acc_pool, || tx_pool.take_buffer()).unwrap();
+            assert!(tx_pool.send_drop_oldest(frame));
+            let got = rx_pool.blocking_recv().unwrap();
+            pool_sum += i64::from(std::hint::black_box(got[0]));
+            rx_pool.recycle(got);
+        }
+        let pool_ms = t_pool.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(base_sum, pool_sum);
+
+        eprintln!(
+            "[audio-pool] 50k 20ms stereo PCM frames: alloc+copy={base_ms:.3}ms pooled_swap={pool_ms:.3}ms speedup={:.2}x",
+            base_ms / pool_ms.max(1e-6)
+        );
     }
 }
