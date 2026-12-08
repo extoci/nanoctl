@@ -349,7 +349,7 @@ impl GpuDevice {
                 cached.processor.clone(),
             ));
         }
-        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        let mut content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
                 Numerator: 60,
@@ -363,11 +363,15 @@ impl GpuDevice {
             },
             OutputWidth: output_width,
             OutputHeight: output_height,
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let enumerator = unsafe {
             self.video_device
                 .CreateVideoProcessorEnumerator(&content)
+                .or_else(|_| {
+                    content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+                    self.video_device.CreateVideoProcessorEnumerator(&content)
+                })
                 .context("cannot create a D3D11 video processor enumerator")?
         };
         let input_caps = unsafe {
