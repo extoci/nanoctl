@@ -46,8 +46,8 @@ fn h264_ref_frames() -> u32 {
 
 fn quality_speed(mode: LatencyMode) -> u32 {
     match mode {
-        LatencyMode::Responsiveness => 30,
-        LatencyMode::Balanced => 60,
+        LatencyMode::Responsiveness => 20,
+        LatencyMode::Balanced => 40,
         LatencyMode::Quality => 85,
     }
 }
