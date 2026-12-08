@@ -1497,7 +1497,7 @@ struct I420Frame {
     bytes: Vec<u8>,
 }
 
-const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_920 * 1_080;
 const I420_MAX_CONVERT_THREADS: usize = 4;
 static I420_BAND_POOL: OnceLock<I420BandPool> = OnceLock::new();
 
@@ -1715,7 +1715,9 @@ fn i420_band_worker(shared: &I420BandWorkers, index: usize) {
             state.error = Some(error);
         }
         state.pending -= 1;
-        shared.done.notify_one();
+        if state.pending == 0 {
+            shared.done.notify_one();
+        }
     }
 }
 

@@ -36,7 +36,7 @@ pub fn pixels_to_nv12(
     pixels_to_nv12_slice(rgba, width as u32, height as u32, format, output)
 }
 
-const PARALLEL_PIXEL_THRESHOLD: usize = 1_280 * 720;
+const PARALLEL_PIXEL_THRESHOLD: usize = 1_920 * 1_080;
 const MAX_CONVERT_THREADS: usize = 4;
 static BAND_POOL: OnceLock<BandPool> = OnceLock::new();
 
@@ -241,7 +241,9 @@ fn band_worker(shared: &BandWorkers, index: usize) {
             state.error = Some(error);
         }
         state.pending -= 1;
-        shared.done.notify_one();
+        if state.pending == 0 {
+            shared.done.notify_one();
+        }
     }
 }
 
