@@ -17,6 +17,7 @@ pub struct PendingAudioPacket {
     pub opus: Vec<u8>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayoutFrame {
     Packet(PendingAudioPacket),
@@ -149,6 +150,7 @@ impl OpusAudioPlayout {
         self.expected_sequence = Some(slice[trim]);
     }
 
+    #[cfg(test)]
     pub fn receive(&mut self, sequence: u32, timestamp: u32, opus: Vec<u8>, now: Instant) {
         if !self.prepare_receive(sequence, now) {
             return;
@@ -210,6 +212,7 @@ impl OpusAudioPlayout {
         None
     }
 
+    #[cfg(test)]
     pub fn next_frame(&mut self, now: Instant) -> Option<PlayoutFrame> {
         match self.next_frame_ref(now)? {
             PlayoutFrameRef::Packet { timestamp, opus } => {
