@@ -21,7 +21,10 @@ pub(super) struct RgbaResizer {
 }
 
 const PARALLEL_PIXEL_THRESHOLD: usize = 1280 * 720;
-const MAX_RESIZE_THREADS: usize = 4;
+const PARALLEL_SOURCE_PIXEL_THRESHOLD: usize = 1920 * 1080;
+const HIGH_RES_HALF_SOURCE_PIXEL_THRESHOLD: usize = 3840 * 2160;
+const BASE_RESIZE_THREADS: usize = 4;
+const MAX_RESIZE_THREADS: usize = 8;
 
 /// A job borrows the full source and one disjoint destination band.
 struct BandJob<'a> {
@@ -546,6 +549,9 @@ impl RgbaResizer {
                 == Some(pixels.len()),
             "resize pixels do not match RGBA dimensions"
         );
+        let source_pixels = (width as usize)
+            .checked_mul(height as usize)
+            .context("resize source dimensions overflow")?;
         let target_pixels = (target_width as usize)
             .checked_mul(target_height as usize)
             .context("resize target dimensions overflow")?;
@@ -556,10 +562,23 @@ impl RgbaResizer {
             self.output.resize(output_len, 0);
         }
         let source = ImageRef::new(width, height, pixels, PixelType::U8x4)?;
-        let threads = if target_pixels >= parallel_threshold && target_height >= 64 {
-            *self.thread_limit.get_or_insert_with(|| {
+        let parallel_eligible = target_height >= 64
+            && (target_pixels >= parallel_threshold
+                || (parallel_threshold == PARALLEL_PIXEL_THRESHOLD
+                    && source_pixels >= PARALLEL_SOURCE_PIXEL_THRESHOLD));
+        let threads = if parallel_eligible {
+            let limit = *self.thread_limit.get_or_insert_with(|| {
                 thread::available_parallelism().map_or(1, |n| n.get().min(MAX_RESIZE_THREADS))
-            })
+            });
+            let budget = if parallel_threshold == 0
+                || (is_exact_half_downscale(width, height, target_width, target_height)
+                    && source_pixels >= HIGH_RES_HALF_SOURCE_PIXEL_THRESHOLD)
+            {
+                MAX_RESIZE_THREADS
+            } else {
+                BASE_RESIZE_THREADS
+            };
+            limit.min(budget)
         } else {
             1
         };
@@ -845,7 +864,7 @@ mod tests {
                 )
                 .unwrap();
 
-            for threads in 2..=MAX_RESIZE_THREADS {
+            for threads in [2, 3, BASE_RESIZE_THREADS, MAX_RESIZE_THREADS] {
                 let mut parallel = RgbaResizer {
                     thread_limit: Some(threads),
                     ..RgbaResizer::default()
@@ -1284,6 +1303,85 @@ mod tests {
                 new_ms[iters / 2],
                 new_ms[iters * 95 / 100],
                 fir_1t[iters / 2] / new_ms[iters / 2],
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media media::resize::tests::benchmark_resize_thread_scaling -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_resize_thread_scaling() {
+        let cases = [
+            ("4K->1080p", 3840u32, 2160u32, 1920u32, 1080u32),
+            ("4K->1440p", 3840, 2160, 2560, 1440),
+            ("1440p->1080p", 2560, 1440, 1920, 1080),
+            ("1440p->720p", 2560, 1440, 1280, 720),
+            ("1080p->540p", 1920, 1080, 960, 540),
+        ];
+        let blocks = 6usize;
+        let iters_per_block = 10usize;
+
+        for (label, sw, sh, tw, th) in cases {
+            let src: Vec<u8> = (0..(sw as usize * sh as usize * 4))
+                .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+                .collect();
+
+            // Old: capped at 4 threads and only parallel when target_pixels >= 1280*720.
+            let mut old_resizer = RgbaResizer {
+                thread_limit: Some(
+                    if (tw as usize) * (th as usize) >= PARALLEL_PIXEL_THRESHOLD {
+                        4
+                    } else {
+                        1
+                    },
+                ),
+                ..Default::default()
+            };
+            // New: adaptive 4T/8T with source_pixels parallel threshold.
+            let mut new_resizer = RgbaResizer::default();
+
+            // Warmup & bit-exact check
+            for _ in 0..3 {
+                let a = old_resizer
+                    .resize_into(&src, sw, sh, tw, th)
+                    .unwrap()
+                    .to_vec();
+                let b = new_resizer
+                    .resize_into(&src, sw, sh, tw, th)
+                    .unwrap()
+                    .to_vec();
+                assert_eq!(a, b, "mismatch on {label}");
+            }
+
+            let mut old_ms = Vec::with_capacity(blocks * iters_per_block);
+            let mut new_ms = Vec::with_capacity(blocks * iters_per_block);
+            for b in 0..blocks {
+                let run = |r: &mut RgbaResizer, out: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let t0 = std::time::Instant::now();
+                        let slice = r.resize_into(&src, sw, sh, tw, th).unwrap();
+                        std::hint::black_box(slice);
+                        out.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                };
+                if b % 2 == 0 {
+                    run(&mut old_resizer, &mut old_ms);
+                    run(&mut new_resizer, &mut new_ms);
+                } else {
+                    run(&mut new_resizer, &mut new_ms);
+                    run(&mut old_resizer, &mut old_ms);
+                }
+            }
+            old_ms.sort_by(|a, b| a.total_cmp(b));
+            new_ms.sort_by(|a, b| a.total_cmp(b));
+            let n = old_ms.len();
+            let o50 = old_ms[n / 2];
+            let o95 = old_ms[(n * 95) / 100];
+            let n50 = new_ms[n / 2];
+            let n95 = new_ms[(n * 95) / 100];
+            println!(
+                "RESIZE_THREADS {label:<12} | old P50={o50:6.3}ms P95={o95:6.3}ms | new P50={n50:6.3}ms P95={n95:6.3}ms | speedup={:.2}x (P95 {:.2}x)",
+                o50 / n50,
+                o95 / n95,
             );
         }
     }
