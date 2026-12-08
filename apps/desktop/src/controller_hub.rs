@@ -442,8 +442,11 @@ fn run_worker(
     let mut gilrs = Gilrs::new().ok();
     let mut effects: HashMap<String, Effect> = HashMap::new();
     let mut last_scan = Instant::now() - Duration::from_secs(10);
-    let mut last_input_signature = Vec::new();
+    let mut last_input_signature: Vec<InputSignatureEntry> = Vec::new();
+    let mut dead_ids: Vec<String> = Vec::new();
+    let mut opened_sony_models: Vec<SonyModel> = Vec::new();
     let mut buf = [0u8; 128];
+    let mut latest_buf = [0u8; 128];
 
     loop {
         // 1. Drain commands
@@ -721,15 +724,16 @@ fn run_worker(
 
         // 3. Poll open Sony HID devices (drain queued reports to stay low-latency)
         let now = Instant::now();
-        let mut dead_ids = Vec::new();
+        dead_ids.clear();
         for (id, dev) in sony_devices.iter_mut() {
-            let mut latest: Option<Vec<u8>> = None;
+            let mut latest_len = 0usize;
             for _ in 0..16 {
                 match dev.device.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         dev.reports_in_window = dev.reports_in_window.saturating_add(1);
-                        latest = Some(buf[..n].to_vec());
+                        std::mem::swap(&mut buf, &mut latest_buf);
+                        latest_len = n;
                     }
                     Err(_) => {
                         dead_ids.push(id.clone());
@@ -737,9 +741,12 @@ fn run_worker(
                     }
                 }
             }
-            if let Some(report) = latest
-                && let Some(parsed) =
-                    decode_sony_input(&report, dev.model, dev.calibration.as_ref())
+            if latest_len > 0
+                && let Some(parsed) = decode_sony_input(
+                    &latest_buf[..latest_len],
+                    dev.model,
+                    dev.calibration.as_ref(),
+                )
             {
                 dev.transport = parsed.transport;
                 dev.state.transport = Some(parsed.transport);
@@ -774,14 +781,17 @@ fn run_worker(
                 dev.write_output();
             }
         }
-        for id in dead_ids {
+        for id in dead_ids.drain(..) {
             sony_devices.remove(&id);
         }
 
         // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
-        let mut controllers: Vec<ControllerState> =
-            sony_devices.values().map(|d| d.state.clone()).collect();
-        let opened_sony_models: Vec<SonyModel> = sony_devices.values().map(|d| d.model).collect();
+        let mut controllers: Vec<ControllerState> = Vec::with_capacity(sony_devices.len());
+        opened_sony_models.clear();
+        for dev in sony_devices.values() {
+            controllers.push(dev.state.clone());
+            opened_sony_models.push(dev.model);
+        }
 
         if let Some(g) = gilrs.as_mut() {
             while g.next_event().is_some() {}
@@ -805,16 +815,14 @@ fn run_worker(
         // Only wake sessions for input-relevant state transitions. Output
         // feedback, battery bookkeeping, and poll-rate metadata change in the
         // same worker loop but must not make every session reserialize input.
-        let input_signature = input_signature(&controllers);
-        let input_changed = input_signature != last_input_signature;
-        if input_changed {
-            last_input_signature = input_signature;
-        }
+        let input_changed = update_input_signature(&controllers, &mut last_input_signature);
 
         if let Ok(mut guard) = snapshot.lock() {
             guard.controllers = controllers;
             guard.hid_available = hid_api.is_some();
-            guard.hid_error = hid_error.clone();
+            if guard.hid_error != hid_error {
+                guard.hid_error = hid_error.clone();
+            }
         }
         if input_changed {
             let _ = input_tx.try_send(());
@@ -824,22 +832,60 @@ fn run_worker(
     }
 }
 
-fn input_signature(
+type InputSignatureEntry = (String, ButtonState, [f32; 2], [f32; 2], u8, u8);
+
+/// Compares `controllers` against `last` without allocating, and updates `last`
+/// in place (reusing both `Vec` and `String` capacity) only when an input-relevant
+/// field actually changed.
+fn update_input_signature(
     controllers: &[ControllerState],
-) -> Vec<(String, ButtonState, [f32; 2], [f32; 2], u8, u8)> {
-    controllers
-        .iter()
-        .map(|pad| {
-            (
+    last: &mut Vec<InputSignatureEntry>,
+) -> bool {
+    let unchanged = controllers.len() == last.len()
+        && controllers.iter().zip(last.iter()).all(|(pad, prev)| {
+            prev.0 == pad.id
+                && prev.1 == pad.buttons
+                && prev.2 == pad.left_stick
+                && prev.3 == pad.right_stick
+                && prev.4 == pad.l2_analog
+                && prev.5 == pad.r2_analog
+        });
+    if unchanged {
+        return false;
+    }
+    if last.len() > controllers.len() {
+        last.truncate(controllers.len());
+    }
+    for (idx, pad) in controllers.iter().enumerate() {
+        if let Some(entry) = last.get_mut(idx) {
+            if entry.0 != pad.id {
+                entry.0.clear();
+                entry.0.push_str(&pad.id);
+            }
+            entry.1 = pad.buttons;
+            entry.2 = pad.left_stick;
+            entry.3 = pad.right_stick;
+            entry.4 = pad.l2_analog;
+            entry.5 = pad.r2_analog;
+        } else {
+            last.push((
                 pad.id.clone(),
                 pad.buttons,
                 pad.left_stick,
                 pad.right_stick,
                 pad.l2_analog,
                 pad.r2_analog,
-            )
-        })
-        .collect()
+            ));
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn input_signature(controllers: &[ControllerState]) -> Vec<InputSignatureEntry> {
+    let mut out = Vec::with_capacity(controllers.len());
+    update_input_signature(controllers, &mut out);
+    out
 }
 
 fn should_skip_gilrs_pad(
@@ -1550,5 +1596,111 @@ mod tests {
         assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
         assert_eq!(hsv_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
         assert_eq!(hsv_to_rgb(2.0 / 3.0, 1.0, 1.0), [0, 0, 255]);
+    }
+
+    #[test]
+    fn update_input_signature_reuses_buffers_and_detects_all_changes() {
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.id = "hid:dualsense-0".into();
+        let mut last = Vec::new();
+        assert!(update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
+        let vec_ptr = last.as_ptr();
+        let id_ptr = last[0].0.as_ptr();
+
+        // Metadata changes must not trigger wakeups or reallocate.
+        pad.battery_percent = Some(75);
+        pad.poll_hz = 250;
+        assert!(!update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
+
+        // Stick/button changes trigger wakeup while reusing Vec and String buffers.
+        pad.left_stick[0] = 0.5;
+        assert!(update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
+        assert_eq!(last.as_ptr(), vec_ptr);
+        assert_eq!(last[0].0.as_ptr(), id_ptr);
+        assert!(!update_input_signature(
+            std::slice::from_ref(&pad),
+            &mut last
+        ));
+
+        // Disconnect shrinks signature.
+        assert!(update_input_signature(&[], &mut last));
+        assert!(last.is_empty());
+        assert!(!update_input_signature(&[], &mut last));
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_controller_hub_250hz_poll -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_controller_hub_250hz_poll() {
+        const TICKS: usize = 50_000; // 200s of 250Hz controller polling
+        let mut pads: Vec<ControllerState> = (0..2)
+            .map(|idx| {
+                let mut pad = preview_dualsense_state(
+                    0.0,
+                    DualSenseOutput::default(),
+                    false,
+                    DualSenseColorway::MIDNIGHT_BLACK,
+                );
+                pad.id = format!("hid:dualsense-usb-{idx}");
+                pad
+            })
+            .collect();
+        let raw_report = [0x01u8; 64];
+
+        // Baseline: allocate Vec<u8> for HID drain + allocate Vec<InputSignatureEntry> with String clones
+        let t_old = Instant::now();
+        let mut old_changes = 0usize;
+        let mut old_sig = Vec::new();
+        for tick in 0..TICKS {
+            let latest = Some(raw_report.to_vec());
+            std::hint::black_box(&latest);
+            if tick % 4 == 0 {
+                pads[0].left_stick[0] = ((tick % 100) as f32) * 0.01;
+            }
+            let sig = input_signature(&pads);
+            if sig != old_sig {
+                old_sig = sig;
+                old_changes += 1;
+            }
+        }
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        // Candidate: stack buffer swap for HID drain + zero-alloc in-place update_input_signature
+        pads[0].left_stick[0] = 0.0;
+        let t_new = Instant::now();
+        let mut new_changes = 0usize;
+        let mut new_sig = Vec::new();
+        let mut buf = raw_report;
+        let mut latest_buf = [0u8; 64];
+        for tick in 0..TICKS {
+            std::mem::swap(&mut buf, &mut latest_buf);
+            std::hint::black_box(&latest_buf);
+            if tick % 4 == 0 {
+                pads[0].left_stick[0] = ((tick % 100) as f32) * 0.01;
+            }
+            if update_input_signature(&pads, &mut new_sig) {
+                new_changes += 1;
+            }
+        }
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_changes, new_changes);
+
+        eprintln!(
+            "[controller-hub-250hz] {TICKS} 250Hz ticks (2 DualSense): old_alloc={old_ms:.3}ms new_zero_alloc={new_ms:.3}ms speedup={:.2}x (200k -> 0 steady-state allocs)",
+            old_ms / new_ms.max(1e-6),
+        );
     }
 }
