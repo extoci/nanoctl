@@ -299,6 +299,7 @@ struct ActiveEncoder {
     recycled_outputs: Vec<Vec<u8>>,
     peak_bitrate_configured: bool,
     sequence_header: Option<Vec<u8>>,
+    last_frame_is_keyframe: Option<bool>,
     shut_down: bool,
 }
 
@@ -589,6 +590,12 @@ impl FrameEncoder for WindowsEncoder {
         self.active.as_ref().map_or(0, |active| {
             usize::from(active.buffered_inputs) + active.pending_outputs.len()
         })
+    }
+
+    fn last_frame_is_keyframe(&self) -> Option<bool> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.last_frame_is_keyframe)
     }
 }
 
@@ -1143,6 +1150,7 @@ impl WindowsEncoder {
             recycled_outputs: Vec::new(),
             peak_bitrate_configured,
             sequence_header: None,
+            last_frame_is_keyframe: None,
             shut_down: false,
         };
         wait_until_input_needed(&mut active, Instant::now() + MFT_STARTUP_BUDGET)?;
@@ -1189,16 +1197,16 @@ fn repair_access_unit_headers(
     bytes: &mut Vec<u8>,
     cached_header: &mut Option<Vec<u8>>,
     fetch_mft_header: impl FnOnce() -> Option<Vec<u8>>,
-) {
+) -> Option<bool> {
     if codec == VideoCodec::Av1 {
         let Ok(info) = crate::codec::inspect_av1_access_unit(bytes) else {
-            return;
+            return Some(false);
         };
         if let Some(range) = info.sequence_header {
             if cached_header.is_none() {
                 *cached_header = Some(bytes[range].to_vec());
             }
-            return;
+            return Some(info.coded_keyframe);
         }
         if info.coded_keyframe {
             if cached_header.is_none() {
@@ -1210,13 +1218,13 @@ fn repair_access_unit_headers(
                     info.temporal_delimiter_end,
                     bytes,
                 );
+                return Some(true);
             }
         }
-        return;
+        return Some(false);
     }
-    if crate::codec::is_coded_keyframe(codec, bytes)
-        && !crate::codec::has_parameter_sets(codec, bytes)
-    {
+    let coded_keyframe = crate::codec::is_coded_keyframe(codec, bytes);
+    if coded_keyframe && !crate::codec::has_parameter_sets(codec, bytes) {
         if cached_header.is_none() {
             *cached_header = fetch_mft_header();
         }
@@ -1226,6 +1234,7 @@ fn repair_access_unit_headers(
             *bytes = prefixed;
         }
     }
+    Some(coded_keyframe)
 }
 
 fn ui4_variant(value: u32) -> VARIANT {
@@ -1431,6 +1440,7 @@ fn receive_encoded_output(
     deadline: Instant,
     codec: VideoCodec,
 ) -> Result<Vec<u8>> {
+    active.last_frame_is_keyframe = None;
     let mut bytes = wait_for_output(active, deadline)?;
     if bytes.is_empty() {
         return Ok(bytes);
@@ -1442,9 +1452,10 @@ fn receive_encoded_output(
     // sequence headers only in their first access unit, so repair IDRs must have
     // the cached configuration prepended when the driver omits it.
     let transform = &active.transform;
-    repair_access_unit_headers(codec, &mut bytes, &mut active.sequence_header, || {
-        sequence_header(codec, transform)
-    });
+    active.last_frame_is_keyframe =
+        repair_access_unit_headers(codec, &mut bytes, &mut active.sequence_header, || {
+            sequence_header(codec, transform)
+        });
     Ok(bytes)
 }
 
@@ -1898,37 +1909,179 @@ mod tests {
 
         let mut cached = None;
         let mut mft_blob_queries = 0_u32;
-        repair_access_unit_headers(VideoCodec::Av1, &mut opening_idr, &mut cached, || {
-            mft_blob_queries += 1;
-            None
-        });
+        assert_eq!(
+            repair_access_unit_headers(VideoCodec::Av1, &mut opening_idr, &mut cached, || {
+                mft_blob_queries += 1;
+                None
+            }),
+            Some(true),
+        );
         assert_eq!(cached.as_deref(), Some(seq_obu.as_slice()));
         assert_eq!(mft_blob_queries, 0);
 
         // Subsequent forced IDR omits OBU_SEQUENCE_HEADER and MFT exposes no MF_MT_MPEG_SEQUENCE_HEADER.
         let mut forced_idr = vec![0x12, 0x00, 0x32, 0x02, 0x10, 0x00];
-        repair_access_unit_headers(VideoCodec::Av1, &mut forced_idr, &mut cached, || {
-            mft_blob_queries += 1;
-            None
-        });
+        assert_eq!(
+            repair_access_unit_headers(VideoCodec::Av1, &mut forced_idr, &mut cached, || {
+                mft_blob_queries += 1;
+                None
+            }),
+            Some(true),
+        );
         assert_eq!(mft_blob_queries, 0);
         assert_eq!(&forced_idr[0..2], &[0x12, 0x00]);
         assert_eq!(&forced_idr[2..7], &seq_obu);
         assert!(crate::codec::validate_initial_access_unit(VideoCodec::Av1, &forced_idr).is_ok());
+
+        // Delta frame returns Some(false) and matches codec::is_keyframe.
+        let mut delta = vec![0x12, 0x00, 0x32, 0x02, 0x20, 0x00];
+        assert_eq!(
+            repair_access_unit_headers(VideoCodec::Av1, &mut delta, &mut cached, || None),
+            Some(false),
+        );
+        assert!(!crate::codec::is_keyframe(VideoCodec::Av1, &delta));
+
+        // Unrepaired bare IDR (no cached header and no MFT blob) returns Some(false).
+        let mut unrepaired_idr = vec![0x12, 0x00, 0x32, 0x02, 0x10, 0x00];
+        let mut empty_cache = None;
+        assert_eq!(
+            repair_access_unit_headers(
+                VideoCodec::Av1,
+                &mut unrepaired_idr,
+                &mut empty_cache,
+                || None,
+            ),
+            Some(false),
+        );
+        assert!(!crate::codec::is_keyframe(VideoCodec::Av1, &unrepaired_idr));
+
+        // Malformed AV1 AU returns Some(false) matching codec::is_keyframe.
+        let mut malformed = vec![0x80, 0x00];
+        assert_eq!(
+            repair_access_unit_headers(VideoCodec::Av1, &mut malformed, &mut cached, || None),
+            Some(false),
+        );
 
         // Also verify av1C blob extraction when the opening keyframe itself omitted sequence header.
         let mut av1c_blob = vec![0x81, 0x04, 0x0c, 0x00];
         av1c_blob.extend_from_slice(&seq_obu);
         let mut cached_from_blob = None;
         let mut bare_idr = vec![0x32, 0x02, 0x10, 0x00];
-        repair_access_unit_headers(
-            VideoCodec::Av1,
-            &mut bare_idr,
-            &mut cached_from_blob,
-            || extract_sequence_header_blob(VideoCodec::Av1, &av1c_blob),
+        assert_eq!(
+            repair_access_unit_headers(
+                VideoCodec::Av1,
+                &mut bare_idr,
+                &mut cached_from_blob,
+                || extract_sequence_header_blob(VideoCodec::Av1, &av1c_blob),
+            ),
+            Some(true),
         );
         assert_eq!(cached_from_blob.as_deref(), Some(seq_obu.as_slice()));
         assert!(crate::codec::validate_initial_access_unit(VideoCodec::Av1, &bare_idr).is_ok());
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media windows_encoder::tests::benchmark_av1_producer_keyframe_classification -- --ignored --nocapture"]
+    fn benchmark_av1_producer_keyframe_classification() {
+        use super::*;
+        use std::time::Instant;
+
+        fn push_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) {
+            out.push((obu_type << 3) | 0x02);
+            let mut size = payload.len();
+            loop {
+                let mut b = (size & 0x7f) as u8;
+                size >>= 7;
+                if size != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if size == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+        }
+
+        let seq_payload = [
+            0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+        ];
+        let meta_payload = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let mut rng = 0x243f_6a88_u32;
+        let mut make_av1 = |payload_kb: usize, keyframe: bool, tiles: usize| -> Vec<u8> {
+            let mut au = Vec::with_capacity(payload_kb * 1024 + 256);
+            push_obu(&mut au, 2, &[]);
+            if keyframe {
+                push_obu(&mut au, 1, &seq_payload);
+            }
+            push_obu(&mut au, 5, &meta_payload);
+            let frame_hdr = if keyframe {
+                [0x00, 0x11, 0x22, 0x33]
+            } else {
+                [0x20, 0x11, 0x22, 0x33]
+            };
+            push_obu(&mut au, 3, &frame_hdr);
+            let tile_len = (payload_kb * 1024) / tiles.max(1);
+            for _ in 0..tiles {
+                let tile: Vec<u8> = (0..tile_len)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        rng as u8
+                    })
+                    .collect();
+                push_obu(&mut au, 4, &tile);
+            }
+            au
+        };
+
+        let cases = [
+            ("1080p60 AV1 delta    ( 36 KB,  4 tiles)", 36, false, 4),
+            ("1080p60 AV1 keyframe (180 KB,  8 tiles)", 180, true, 8),
+            ("4K60    AV1 delta    ( 96 KB,  8 tiles)", 96, false, 8),
+            ("4K60    AV1 keyframe (450 KB, 16 tiles)", 450, true, 16),
+        ];
+
+        for (label, kb, keyframe, tiles) in cases {
+            let mut au = make_av1(kb, keyframe, tiles);
+            let mut cached = Some(vec![
+                0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x5d, 0xa7, 0xfb, 0x8d, 0x5f, 0x30, 0x08,
+            ]);
+            let samples = 200usize;
+            let batch = 512usize;
+
+            let mut old_ns = Vec::with_capacity(samples);
+            let mut mf_new_ns = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let t = Instant::now();
+                for _ in 0..batch {
+                    let _ =
+                        repair_access_unit_headers(VideoCodec::Av1, &mut au, &mut cached, || None);
+                    let is_idr = crate::codec::is_keyframe(VideoCodec::Av1, &au);
+                    std::hint::black_box(is_idr);
+                }
+                old_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
+
+                let t = Instant::now();
+                for _ in 0..batch {
+                    let known =
+                        repair_access_unit_headers(VideoCodec::Av1, &mut au, &mut cached, || None);
+                    let is_idr =
+                        known.unwrap_or_else(|| crate::codec::is_keyframe(VideoCodec::Av1, &au));
+                    std::hint::black_box(is_idr);
+                }
+                mf_new_ns.push(t.elapsed().as_nanos() as f64 / batch as f64);
+            }
+            old_ns.sort_by(|a, b| a.total_cmp(b));
+            mf_new_ns.sort_by(|a, b| a.total_cmp(b));
+            let o_p50 = old_ns[samples / 2];
+            let n_p50 = mf_new_ns[samples / 2];
+            println!(
+                "AV1_CLASSIFY {label} | old(2-pass) P50={o_p50:6.1}ns | new(1-pass MF) P50={n_p50:6.1}ns | speedup={:.2}x",
+                o_p50 / n_p50.max(0.1),
+            );
+        }
     }
 
     #[test]

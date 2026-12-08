@@ -376,6 +376,7 @@ int nanoctl_win_nvenc_encode(
     int force_keyframe,
     NanoWinNvencOutput callback,
     void *user,
+    int *is_idr_out,
     char *error,
     size_t len
 ) {
@@ -422,6 +423,9 @@ int nanoctl_win_nvenc_encode(
         return fail(error, len, "nvEncLockBitstream failed", (int)status);
     }
 
+    if (is_idr_out) {
+        *is_idr_out = (lock.pictureType == NV_ENC_PIC_TYPE_IDR) ? 1 : 0;
+    }
     callback(user, (const uint8_t *)lock.bitstreamBufferPtr, (size_t)lock.bitstreamSizeInBytes);
 
     NVENCSTATUS unlock_status = h->api.nvEncUnlockBitstream(h->session, h->output);
