@@ -247,7 +247,150 @@ fn band_worker(shared: &BandWorkers, index: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn convert_nv12_strided_avx512bw(
+    rgba: &[u8],
+    rgba_stride: usize,
+    luma: &mut [u8],
+    luma_stride: usize,
+    chroma: &mut [u8],
+    chroma_stride: usize,
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+) {
+    use std::arch::x86_64::{
+        _mm_storeu_si128, _mm512_add_epi32, _mm512_avg_epu8, _mm512_castps_si512,
+        _mm512_castsi512_ps, _mm512_cvtepi32_epi8, _mm512_loadu_si512, _mm512_madd_epi16,
+        _mm512_maddubs_epi16, _mm512_moveldup_ps, _mm512_set1_epi16, _mm512_set1_epi32,
+        _mm512_set1_epi64, _mm512_srai_epi32, _mm512_srli_epi32, _mm512_srli_epi64,
+    };
+
+    let (y_bytes, u_bytes, v_bytes): ([i8; 4], [i8; 4], [i8; 4]) = match format {
+        PixelFormat::Rgba => ([33, 65, 12, 0], [-38, -74, 112, 0], [112, -94, -18, 0]),
+        PixelFormat::Bgra => ([12, 65, 33, 0], [112, -74, -38, 0], [-18, -94, 112, 0]),
+    };
+    let y_coef = _mm512_set1_epi32(i32::from_le_bytes(y_bytes.map(|b| b as u8)));
+    let u_word = u32::from_le_bytes(u_bytes.map(|b| b as u8)) as u64;
+    let v_word = u32::from_le_bytes(v_bytes.map(|b| b as u8)) as u64;
+    let uv_coef = _mm512_set1_epi64((u_word | (v_word << 32)) as i64);
+    let ones = _mm512_set1_epi16(1);
+    let y_bias = _mm512_set1_epi32(16 * 128 + 64);
+    let uv_bias = _mm512_set1_epi32(128 * 256 + 128);
+
+    let (r_idx, g_idx, b_idx) = match format {
+        PixelFormat::Rgba => (0usize, 1usize, 2usize),
+        PixelFormat::Bgra => (2usize, 1usize, 0usize),
+    };
+
+    let mut y = 0usize;
+    while y < height {
+        let src0_row = &rgba[y * rgba_stride..y * rgba_stride + width * 4];
+        let src1_row = &rgba[(y + 1) * rgba_stride..(y + 1) * rgba_stride + width * 4];
+        let (y0_rest, y1_rest) = luma[y * luma_stride..].split_at_mut(luma_stride);
+        let y0_row = &mut y0_rest[..width];
+        let y1_row = &mut y1_rest[..width];
+        let uv_row = &mut chroma[(y / 2) * chroma_stride..(y / 2) * chroma_stride + width];
+
+        let mut x = 0usize;
+        while x + 16 <= width {
+            unsafe {
+                let row0 = _mm512_loadu_si512(src0_row.as_ptr().add(x * 4).cast());
+                let row1 = _mm512_loadu_si512(src1_row.as_ptr().add(x * 4).cast());
+
+                let p0 = _mm512_maddubs_epi16(row0, y_coef);
+                let luma0 =
+                    _mm512_srli_epi32(_mm512_add_epi32(_mm512_madd_epi16(p0, ones), y_bias), 7);
+                _mm_storeu_si128(
+                    y0_row.as_mut_ptr().add(x).cast(),
+                    _mm512_cvtepi32_epi8(luma0),
+                );
+
+                let p1 = _mm512_maddubs_epi16(row1, y_coef);
+                let luma1 =
+                    _mm512_srli_epi32(_mm512_add_epi32(_mm512_madd_epi16(p1, ones), y_bias), 7);
+                _mm_storeu_si128(
+                    y1_row.as_mut_ptr().add(x).cast(),
+                    _mm512_cvtepi32_epi8(luma1),
+                );
+
+                let vavg = _mm512_avg_epu8(row0, row1);
+                let avg2x2 = _mm512_avg_epu8(vavg, _mm512_srli_epi64(vavg, 32));
+                let dup = _mm512_castps_si512(_mm512_moveldup_ps(_mm512_castsi512_ps(avg2x2)));
+                let uv_partial = _mm512_maddubs_epi16(dup, uv_coef);
+                let uv = _mm512_srai_epi32(
+                    _mm512_add_epi32(_mm512_madd_epi16(uv_partial, ones), uv_bias),
+                    8,
+                );
+                _mm_storeu_si128(uv_row.as_mut_ptr().add(x).cast(), _mm512_cvtepi32_epi8(uv));
+            }
+            x += 16;
+        }
+
+        while x < width {
+            let p00 = &src0_row[x * 4..x * 4 + 4];
+            let p01 = &src0_row[(x + 1) * 4..(x + 1) * 4 + 4];
+            let p10 = &src1_row[x * 4..x * 4 + 4];
+            let p11 = &src1_row[(x + 1) * 4..(x + 1) * 4 + 4];
+
+            let luma_of = |p: &[u8]| -> u8 {
+                let r = i32::from(p[r_idx]);
+                let g = i32::from(p[g_idx]);
+                let b = i32::from(p[b_idx]);
+                ((33 * r + 65 * g + 12 * b + (16 * 128 + 64)) >> 7) as u8
+            };
+            y0_row[x] = luma_of(p00);
+            y0_row[x + 1] = luma_of(p01);
+            y1_row[x] = luma_of(p10);
+            y1_row[x + 1] = luma_of(p11);
+
+            let avg2 = |c: usize| -> i32 {
+                let v0 = (u16::from(p00[c]) + u16::from(p10[c]) + 1) >> 1;
+                let v1 = (u16::from(p01[c]) + u16::from(p11[c]) + 1) >> 1;
+                i32::from((v0 + v1 + 1) >> 1)
+            };
+            let r = avg2(r_idx);
+            let g = avg2(g_idx);
+            let b = avg2(b_idx);
+            uv_row[x] = ((-38 * r - 74 * g + 112 * b + (128 * 256 + 128)) >> 8) as u8;
+            uv_row[x + 1] = ((112 * r - 94 * g - 18 * b + (128 * 256 + 128)) >> 8) as u8;
+            x += 2;
+        }
+        y += 2;
+    }
+}
+
 fn convert_nv12_band(
+    rgba: &[u8],
+    luma: &mut [u8],
+    chroma: &mut [u8],
+    width: usize,
+    band_height: usize,
+    format: PixelFormat,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw") {
+        unsafe {
+            convert_nv12_strided_avx512bw(
+                rgba,
+                width * 4,
+                luma,
+                width,
+                chroma,
+                width,
+                width,
+                band_height,
+                format,
+            );
+        }
+        return Ok(());
+    }
+    convert_nv12_band_yuv(rgba, luma, chroma, width, band_height, format)
+}
+
+fn convert_nv12_band_yuv(
     rgba: &[u8],
     luma: &mut [u8],
     chroma: &mut [u8],
@@ -372,6 +515,29 @@ fn pixels_to_nv12_rect_slice(
         || top >= bottom
     {
         bail!("invalid partial NV12 conversion rectangle");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw") {
+        let rect_width = right - left;
+        let rect_height = bottom - top;
+        let (luma, chroma) = output.split_at_mut(pixels);
+        let rgba_start = (top * width + left) * 4;
+        let luma_start = top * width + left;
+        let chroma_start = (top / 2) * width + left;
+        unsafe {
+            convert_nv12_strided_avx512bw(
+                &rgba[rgba_start..],
+                width * 4,
+                &mut luma[luma_start..],
+                width,
+                &mut chroma[chroma_start..],
+                width,
+                rect_width,
+                rect_height,
+                format,
+            );
+        }
+        return Ok(());
     }
     // `yuv` walks stride-sized rows and therefore needs the padding after
     // the final row to exist in the slice, even though it converts only
@@ -1242,5 +1408,97 @@ mod tests {
         println!(
             "4K RGBA->NV12: reference {reference_ms:.2} ms, scalar-parallel {scalar_ms:.2} ms, SIMD {fast_ms:.2} ms"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_nv12_avx512bw -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_nv12_avx512bw() {
+        if !std::arch::is_x86_feature_detected!("avx512bw") {
+            return;
+        }
+        let sizes = [
+            ("1080p", 1_920usize, 1_080usize),
+            ("1440p", 2_560usize, 1_440usize),
+            ("4K", 3_840usize, 2_160usize),
+        ];
+        let blocks = 6usize;
+        let iters_per_block = 10usize;
+        for (label, width, height) in sizes {
+            let bgra = noise(width * height * 4);
+            let pixels = width * height;
+            let mut out_yuv = vec![0u8; pixels + pixels / 2];
+            let mut out_512 = vec![0u8; pixels + pixels / 2];
+            let mut yuv_ms = Vec::with_capacity(blocks * iters_per_block);
+            let mut avx512_ms = Vec::with_capacity(blocks * iters_per_block);
+
+            for b in 0..blocks {
+                let run_yuv = |out: &mut [u8], times: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let t0 = std::time::Instant::now();
+                        let (luma, chroma) = out.split_at_mut(pixels);
+                        super::convert_nv12_band_yuv(
+                            &bgra,
+                            luma,
+                            chroma,
+                            width,
+                            height,
+                            PixelFormat::Bgra,
+                        )
+                        .unwrap();
+                        std::hint::black_box(&*out);
+                        times.push(t0.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+                let run_512 = |out: &mut [u8], times: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let t0 = std::time::Instant::now();
+                        let (luma, chroma) = out.split_at_mut(pixels);
+                        unsafe {
+                            super::convert_nv12_strided_avx512bw(
+                                &bgra,
+                                width * 4,
+                                luma,
+                                width,
+                                chroma,
+                                width,
+                                width,
+                                height,
+                                PixelFormat::Bgra,
+                            );
+                        }
+                        std::hint::black_box(&*out);
+                        times.push(t0.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+                if b % 2 == 0 {
+                    run_yuv(&mut out_yuv, &mut yuv_ms);
+                    run_512(&mut out_512, &mut avx512_ms);
+                } else {
+                    run_512(&mut out_512, &mut avx512_ms);
+                    run_yuv(&mut out_yuv, &mut yuv_ms);
+                }
+            }
+
+            let max_diff = out_yuv
+                .iter()
+                .zip(&out_512)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(max_diff <= 2, "{label} max_diff={max_diff}");
+            yuv_ms.sort_by(|a, b| a.total_cmp(b));
+            avx512_ms.sort_by(|a, b| a.total_cmp(b));
+            let n = yuv_ms.len();
+            let o50 = yuv_ms[n / 2];
+            let o95 = yuv_ms[n * 95 / 100];
+            let n50 = avx512_ms[n / 2];
+            let n95 = avx512_ms[n * 95 / 100];
+            println!(
+                "NV12_AVX512 {label:<6} | yuv-avx2-1t P50={o50:.3}ms P95={o95:.3}ms | avx512bw-1t P50={n50:.3}ms P95={n95:.3}ms | speedup={:.2}x (P95 {:.2}x) max_diff={max_diff}",
+                o50 / n50.max(0.001),
+                o95 / n95.max(0.001),
+            );
+        }
     }
 }
