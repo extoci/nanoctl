@@ -237,6 +237,123 @@ unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_w
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn downscale_2x_vertical_row_avx512bw(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    out: &mut [u8],
+) {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm256_storeu_si256, _mm512_add_epi16, _mm512_cvtepi16_epi8,
+        _mm512_cvtepu8_epi16, _mm512_set1_epi16, _mm512_slli_epi16, _mm512_srli_epi16,
+    };
+
+    let len = out.len();
+    let mut offset = 0usize;
+    let four = _mm512_set1_epi16(4);
+
+    while offset + 32 <= len {
+        unsafe {
+            let a = _mm512_cvtepu8_epi16(_mm256_loadu_si256(r0.as_ptr().add(offset).cast()));
+            let b = _mm512_cvtepu8_epi16(_mm256_loadu_si256(r1.as_ptr().add(offset).cast()));
+            let c = _mm512_cvtepu8_epi16(_mm256_loadu_si256(r2.as_ptr().add(offset).cast()));
+            let d = _mm512_cvtepu8_epi16(_mm256_loadu_si256(r3.as_ptr().add(offset).cast()));
+            let bc = _mm512_add_epi16(b, c);
+            let bc3 = _mm512_add_epi16(bc, _mm512_slli_epi16(bc, 1));
+            let sum = _mm512_add_epi16(_mm512_add_epi16(a, d), _mm512_add_epi16(bc3, four));
+            let res = _mm512_srli_epi16(sum, 3);
+            let packed = _mm512_cvtepi16_epi8(res);
+            _mm256_storeu_si256(out.as_mut_ptr().add(offset).cast(), packed);
+        }
+        offset += 32;
+    }
+
+    if offset < len {
+        unsafe {
+            downscale_2x_vertical_row_avx2(
+                &r0[offset..len],
+                &r1[offset..len],
+                &r2[offset..len],
+                &r3[offset..len],
+                &mut out[offset..len],
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn downscale_2x_horizontal_row_avx512bw(vrow: &[u8], dst: &mut [u8], target_width: usize) {
+    use std::arch::x86_64::{
+        _mm256_storeu_si256, _mm512_add_epi16, _mm512_castsi512_si256, _mm512_cvtepi16_epi8,
+        _mm512_cvtepu8_epi16, _mm512_loadu_si512, _mm512_permutexvar_epi32, _mm512_set1_epi16,
+        _mm512_setr_epi32, _mm512_slli_epi16, _mm512_srli_epi16,
+    };
+
+    // Left edge (x = 0): weights [3, 3, 1] / 7.
+    for c in 0..4 {
+        let sum = 3 * (u16::from(vrow[c]) + u16::from(vrow[4 + c])) + u16::from(vrow[8 + c]) + 3;
+        dst[c] = (sum / 7) as u8;
+    }
+
+    let four = _mm512_set1_epi16(4);
+    let idx_even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+    let idx_odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut x = 1usize;
+    // Each SIMD step outputs 8 pixels [x..x+8) and reads bytes up to (2x + 17) * 4.
+    while x + 9 <= target_width {
+        unsafe {
+            let base = (2 * x - 1) * 4;
+            let v0 = _mm512_loadu_si512(vrow.as_ptr().add(base).cast());
+            let v1 = _mm512_loadu_si512(vrow.as_ptr().add(base + 8).cast());
+
+            let a8 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(idx_even, v0));
+            let b8 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(idx_odd, v0));
+            let c8 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(idx_even, v1));
+            let d8 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(idx_odd, v1));
+
+            let a = _mm512_cvtepu8_epi16(a8);
+            let b = _mm512_cvtepu8_epi16(b8);
+            let c = _mm512_cvtepu8_epi16(c8);
+            let d = _mm512_cvtepu8_epi16(d8);
+
+            let bc = _mm512_add_epi16(b, c);
+            let bc3 = _mm512_add_epi16(bc, _mm512_slli_epi16(bc, 1));
+            let sum = _mm512_add_epi16(_mm512_add_epi16(a, d), _mm512_add_epi16(bc3, four));
+            let res = _mm512_srli_epi16(sum, 3);
+            let packed = _mm512_cvtepi16_epi8(res);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(x * 4).cast(), packed);
+        }
+        x += 8;
+    }
+
+    while x + 1 < target_width {
+        let s = (2 * x - 1) * 4;
+        let d = x * 4;
+        for c in 0..4 {
+            let sum = u16::from(vrow[s + c])
+                + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+                + u16::from(vrow[s + 12 + c])
+                + 4;
+            dst[d + c] = (sum >> 3) as u8;
+        }
+        x += 1;
+    }
+
+    // Right edge (x = target_width - 1): weights [1, 3, 3] / 7.
+    let s = (2 * target_width - 3) * 4;
+    let d = (target_width - 1) * 4;
+    for c in 0..4 {
+        let sum = u16::from(vrow[s + c])
+            + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+            + 3;
+        dst[d + c] = (sum / 7) as u8;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HalfBandGeometry {
     src_width: usize,
@@ -268,7 +385,9 @@ fn downscale_2x_band(
     }
 
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx512bw = std::arch::is_x86_feature_detected!("avx512bw");
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = !use_avx512bw && std::arch::is_x86_feature_detected!("avx2");
 
     for dy in 0..band_height {
         let y = band_y0 + dy;
@@ -296,7 +415,9 @@ fn downscale_2x_band(
             let r2 = &source[base + 2 * src_stride..base + 3 * src_stride];
             let r3 = &source[base + 3 * src_stride..base + 4 * src_stride];
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
+            if use_avx512bw {
+                unsafe { downscale_2x_vertical_row_avx512bw(r0, r1, r2, r3, scratch) };
+            } else if use_avx2 {
                 unsafe { downscale_2x_vertical_row_avx2(r0, r1, r2, r3, scratch) };
             } else {
                 downscale_2x_vertical_row_scalar(r0, r1, r2, r3, scratch);
@@ -307,7 +428,9 @@ fn downscale_2x_band(
 
         let dst_row = &mut output[dy * dst_stride..(dy + 1) * dst_stride];
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
+        if use_avx512bw {
+            unsafe { downscale_2x_horizontal_row_avx512bw(scratch, dst_row, target_width) };
+        } else if use_avx2 {
             unsafe { downscale_2x_horizontal_row_avx2(scratch, dst_row, target_width) };
         } else {
             downscale_2x_horizontal_row_scalar(scratch, dst_row, target_width);
@@ -1284,6 +1407,126 @@ mod tests {
                 new_ms[iters / 2],
                 new_ms[iters * 95 / 100],
                 fir_1t[iters / 2] / new_ms[iters / 2],
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn downscale_2x_avx512bw_matches_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx512bw") {
+            return;
+        }
+        for target_width in [
+            4usize, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 640, 960, 1280, 1920,
+        ] {
+            let src_width = target_width * 2;
+            let stride = src_width * 4;
+            let make_row = |seed: usize| -> Vec<u8> {
+                (0..stride)
+                    .map(|i| ((i.wrapping_mul(37) ^ seed.wrapping_mul(91) ^ (i >> 3)) & 0xff) as u8)
+                    .collect()
+            };
+            let r0 = make_row(1);
+            let r1 = make_row(2);
+            let r2 = make_row(3);
+            let r3 = make_row(4);
+            let mut v_scalar = vec![0u8; stride];
+            let mut v_512 = vec![0u8; stride];
+            downscale_2x_vertical_row_scalar(&r0, &r1, &r2, &r3, &mut v_scalar);
+            unsafe { downscale_2x_vertical_row_avx512bw(&r0, &r1, &r2, &r3, &mut v_512) };
+            assert_eq!(
+                v_512, v_scalar,
+                "vertical mismatch at target_width={target_width}"
+            );
+
+            let mut h_scalar = vec![0u8; target_width * 4];
+            let mut h_512 = vec![0u8; target_width * 4];
+            downscale_2x_horizontal_row_scalar(&v_scalar, &mut h_scalar, target_width);
+            unsafe { downscale_2x_horizontal_row_avx512bw(&v_scalar, &mut h_512, target_width) };
+            assert_eq!(
+                h_512, h_scalar,
+                "horizontal mismatch at target_width={target_width}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release -p nanoctl-agent benchmark_downscale_2x_avx512bw -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_downscale_2x_avx512bw() {
+        if !std::arch::is_x86_feature_detected!("avx512bw")
+            || !std::arch::is_x86_feature_detected!("avx2")
+        {
+            return;
+        }
+        let cases = [
+            ("1080p->540p", 1920usize, 1080usize),
+            ("1440p->720p", 2560usize, 1440usize),
+            ("4K->1080p", 3840usize, 2160usize),
+        ];
+        let blocks = 6usize;
+        let iters_per_block = 10usize;
+        for (label, sw, sh) in cases {
+            let tw = sw / 2;
+            let th = sh / 2;
+            let src_stride = sw * 4;
+            let dst_stride = tw * 4;
+            let src: Vec<u8> = (0..sw * sh * 4)
+                .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)) & 0xff) as u8)
+                .collect();
+            let mut out_avx2 = vec![0u8; tw * th * 4];
+            let mut out_avx512 = vec![0u8; tw * th * 4];
+            let mut scratch = vec![0u8; src_stride];
+            let mut avx2_ms = Vec::with_capacity(blocks * iters_per_block);
+            let mut avx512_ms = Vec::with_capacity(blocks * iters_per_block);
+
+            let mut run = |out: &mut [u8], use_512: bool, times: &mut Vec<f64>| {
+                for _ in 0..iters_per_block {
+                    let t0 = std::time::Instant::now();
+                    for y in 1..th - 1 {
+                        let base = (2 * y - 1) * src_stride;
+                        let r0 = &src[base..base + src_stride];
+                        let r1 = &src[base + src_stride..base + 2 * src_stride];
+                        let r2 = &src[base + 2 * src_stride..base + 3 * src_stride];
+                        let r3 = &src[base + 3 * src_stride..base + 4 * src_stride];
+                        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
+                        unsafe {
+                            if use_512 {
+                                downscale_2x_vertical_row_avx512bw(r0, r1, r2, r3, &mut scratch);
+                                downscale_2x_horizontal_row_avx512bw(&scratch, dst_row, tw);
+                            } else {
+                                downscale_2x_vertical_row_avx2(r0, r1, r2, r3, &mut scratch);
+                                downscale_2x_horizontal_row_avx2(&scratch, dst_row, tw);
+                            }
+                        }
+                    }
+                    std::hint::black_box(&*out);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            };
+
+            for b in 0..blocks {
+                if b % 2 == 0 {
+                    run(&mut out_avx2, false, &mut avx2_ms);
+                    run(&mut out_avx512, true, &mut avx512_ms);
+                } else {
+                    run(&mut out_avx512, true, &mut avx512_ms);
+                    run(&mut out_avx2, false, &mut avx2_ms);
+                }
+            }
+            assert_eq!(out_avx2, out_avx512);
+            avx2_ms.sort_by(|a, b| a.total_cmp(b));
+            avx512_ms.sort_by(|a, b| a.total_cmp(b));
+            let n = avx2_ms.len();
+            let o50 = avx2_ms[n / 2];
+            let o95 = avx2_ms[n * 95 / 100];
+            let n50 = avx512_ms[n / 2];
+            let n95 = avx512_ms[n * 95 / 100];
+            println!(
+                "RESIZE_AVX512 {label:<12} | avx2 P50={o50:.3}ms P95={o95:.3}ms | avx512bw P50={n50:.3}ms P95={n95:.3}ms | speedup={:.2}x (P95 {:.2}x)",
+                o50 / n50.max(0.001),
+                o95 / n95.max(0.001),
             );
         }
     }
