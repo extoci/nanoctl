@@ -44,7 +44,12 @@ static void rate_control(NV_ENC_RC_PARAMS *rc, uint32_t bitrate, uint32_t fps) {
     rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
     rc->averageBitRate = bitrate;
     rc->maxBitRate = bitrate;
-    rc->vbvBufferSize = bitrate / fps + (bitrate % fps != 0 ? 1u : 0u);
+    // A 2-frame VBV window (33ms at 60fps, 16.7ms at 120fps) avoids single-frame
+    // rate-control overshoot on low/mid bitrates and avoids crushing keyframes or
+    // undershooting on high-bitrate / two-pass quality modes.
+    uint64_t one_frame = (uint64_t)(bitrate / fps) + (bitrate % fps != 0 ? 1ull : 0ull);
+    uint64_t two_frames = one_frame * 2ull;
+    rc->vbvBufferSize = two_frames > UINT32_MAX ? UINT32_MAX : (uint32_t)two_frames;
     rc->vbvInitialDelay = rc->vbvBufferSize;
 }
 
