@@ -11,18 +11,21 @@ fn legacy_fragment_with_sent_ms(
 ) -> Vec<Bytes> {
     let parts = data.len().div_ceil(chunk).max(1) as u16;
     let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    let mut base_flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
     if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
-    }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
+        base_flags |= VIDEO_FLAG_FRAGMENTED;
     }
     let mut messages = Vec::with_capacity(usize::from(parts));
     for part in 0..parts {
         let start = usize::from(part) * chunk;
         let end = (start + chunk).min(data.len());
-        let mut header = 5 + usize::from(timestamped) * 8;
+        let include_timestamp = timestamped && part == 0;
+        let flags = if include_timestamp {
+            base_flags | VIDEO_FLAG_TIMESTAMP
+        } else {
+            base_flags
+        };
+        let mut header = 5 + usize::from(include_timestamp) * 8;
         if parts > 1 {
             header += 4;
         }
@@ -33,7 +36,7 @@ fn legacy_fragment_with_sent_ms(
             msg.extend_from_slice(&part.to_le_bytes());
             msg.extend_from_slice(&parts.to_le_bytes());
         }
-        if timestamped {
+        if include_timestamp {
             msg.extend_from_slice(&sent_ms.to_le_bytes());
         }
         msg.extend_from_slice(&data[start..end]);
@@ -51,26 +54,31 @@ fn coalesced_fragment_with_sent_ms(
 ) -> Vec<Bytes> {
     let parts = data.len().div_ceil(chunk).max(1) as u16;
     let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    let mut base_flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
     if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
+        base_flags |= VIDEO_FLAG_FRAGMENTED;
     }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
-    }
-    let header_len = 5 + usize::from(parts > 1) * 4 + usize::from(timestamped) * 8;
-    let mut storage = bytes::BytesMut::with_capacity(usize::from(parts) * header_len + data.len());
+    let base_header = 5 + usize::from(parts > 1) * 4;
+    let mut storage = bytes::BytesMut::with_capacity(
+        usize::from(parts) * base_header + usize::from(timestamped) * 8 + data.len(),
+    );
     let mut messages = Vec::with_capacity(usize::from(parts));
     for part in 0..parts {
         let start = usize::from(part) * chunk;
         let end = (start + chunk).min(data.len());
+        let include_timestamp = timestamped && part == 0;
+        let flags = if include_timestamp {
+            base_flags | VIDEO_FLAG_TIMESTAMP
+        } else {
+            base_flags
+        };
         storage.extend_from_slice(&seq.to_le_bytes());
         storage.extend_from_slice(&[flags]);
         if parts > 1 {
             storage.extend_from_slice(&part.to_le_bytes());
             storage.extend_from_slice(&parts.to_le_bytes());
         }
-        if timestamped {
+        if include_timestamp {
             storage.extend_from_slice(&sent_ms.to_le_bytes());
         }
         storage.extend_from_slice(&data[start..end]);
@@ -220,13 +228,20 @@ fn video_fragmenter_production_constructor_writes_one_fresh_timestamp_per_frame(
                         .unwrap(),
                 )
             };
+            assert_ne!(first[4] & VIDEO_FLAG_TIMESTAMP, 0);
             let first_timestamp = read_timestamp(&first);
-            assert_eq!(first_timestamp, read_timestamp(&last));
             let tolerance_ms = 1_000;
             assert!(
                 (before.saturating_sub(tolerance_ms)..=after.saturating_add(tolerance_ms))
                     .contains(&first_timestamp),
                 "timestamp {first_timestamp} outside constructor range {before}..={after}"
+            );
+            assert_eq!(last[4] & VIDEO_FLAG_TIMESTAMP, 0);
+            let last_part = fragmenter.parts() - 1;
+            let tail_len = payload.len() - usize::from(last_part) * UDP_VIDEO_CHUNK;
+            assert_eq!(
+                last.len(),
+                fragmenter.header_len_for_part(last_part) + tail_len
             );
         } else {
             assert_eq!(first[4] & VIDEO_FLAG_TIMESTAMP, 0);
