@@ -109,13 +109,35 @@ impl<'a> VideoFragmenter<'a> {
     }
 
     #[inline]
+    pub(crate) fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    #[inline]
+    pub(crate) fn is_keyframe(&self) -> bool {
+        self.flags & VIDEO_FLAG_KEYFRAME != 0
+    }
+
+    #[inline]
     pub(crate) fn parts(&self) -> u16 {
         self.parts
     }
 
     #[inline]
+    pub(crate) fn part_payload(&self, part: u16) -> &'a [u8] {
+        let start = usize::from(part) * self.chunk;
+        let end = (start + self.chunk).min(self.data.len());
+        &self.data[start..end]
+    }
+
+    #[inline]
     pub(crate) fn header_len(&self) -> usize {
         5 + usize::from(self.parts > 1) * 4 + usize::from(self.timestamped) * 8
+    }
+
+    #[inline]
+    pub(crate) fn part_len(&self, part: u16) -> usize {
+        self.header_len() + self.part_payload(part).len()
     }
 
     #[inline]
@@ -129,20 +151,34 @@ impl<'a> VideoFragmenter<'a> {
     }
 
     #[inline]
-    pub(crate) fn write_part_into(&self, part: u16, dst: &mut Vec<u8>) {
-        let start = usize::from(part) * self.chunk;
-        let end = (start + self.chunk).min(self.data.len());
-        dst.clear();
-        dst.extend_from_slice(&self.seq.to_le_bytes());
-        dst.push(self.flags);
+    pub(crate) fn write_part_slice(&self, part: u16, dst: &mut [u8]) -> usize {
+        let payload = self.part_payload(part);
+        let mut cursor = 0;
+        dst[cursor..cursor + 4].copy_from_slice(&self.seq.to_le_bytes());
+        cursor += 4;
+        dst[cursor] = self.flags;
+        cursor += 1;
         if self.parts > 1 {
-            dst.extend_from_slice(&part.to_le_bytes());
-            dst.extend_from_slice(&self.parts.to_le_bytes());
+            dst[cursor..cursor + 2].copy_from_slice(&part.to_le_bytes());
+            cursor += 2;
+            dst[cursor..cursor + 2].copy_from_slice(&self.parts.to_le_bytes());
+            cursor += 2;
         }
         if self.timestamped {
-            dst.extend_from_slice(&self.sent_ms.to_le_bytes());
+            dst[cursor..cursor + 8].copy_from_slice(&self.sent_ms.to_le_bytes());
+            cursor += 8;
         }
-        dst.extend_from_slice(&self.data[start..end]);
+        dst[cursor..cursor + payload.len()].copy_from_slice(payload);
+        cursor + payload.len()
+    }
+
+    #[inline]
+    pub(crate) fn write_part_into(&self, part: u16, dst: &mut Vec<u8>) {
+        let len = self.part_len(part);
+        dst.clear();
+        dst.resize(len, 0);
+        let written = self.write_part_slice(part, dst);
+        debug_assert_eq!(written, len);
     }
 }
 
@@ -773,8 +809,89 @@ impl VideoRepairCache {
         }
     }
 
+    fn remember_fragmenter(&mut self, fragmenter: &VideoFragmenter<'_>, now: Instant) {
+        let parts = fragmenter.parts();
+        if parts == 0 {
+            return;
+        }
+        let seq = fragmenter.seq();
+        let parts_hint = usize::from(parts);
+        if self.frames.back().is_none_or(|frame| frame.seq != seq) {
+            while self
+                .frames
+                .front()
+                .is_some_and(|frame| now.duration_since(frame.stored) > REPAIR_AGE)
+                || self.frames.len() >= REPAIR_FRAME_LIMIT
+            {
+                self.remove_oldest();
+            }
+            let mut frame = self.spare_frames.pop().unwrap_or_default();
+            frame.seq = seq;
+            frame.bytes = 0;
+            frame.stored = now;
+            frame.chunks.clear();
+            let capped_hint = parts_hint.min(4096);
+            if frame.chunks.capacity() < capped_hint {
+                frame
+                    .chunks
+                    .reserve_exact(capped_hint - frame.chunks.capacity());
+            }
+            self.frames.push_back(frame);
+        }
+
+        for part in 0..parts {
+            let len = fragmenter.part_len(part);
+            if !(5..=REPAIR_SLAB_LEN).contains(&len) {
+                continue;
+            }
+            let stored = self.write_to_slab_with(len, |dst| {
+                let written = fragmenter.write_part_slice(part, dst);
+                debug_assert_eq!(written, len);
+            });
+            let chunk = RepairChunk {
+                slab: stored.0,
+                offset: stored.1 as u32,
+                len: len as u32,
+                last_repair_sent: None,
+            };
+            let replaced = {
+                let frame = self.frames.back_mut().unwrap();
+                let replaced = if frame.chunks.last().is_none_or(|last| last.part < part) {
+                    frame.chunks.push(RepairPart { part, chunk });
+                    None
+                } else {
+                    match frame.chunks.binary_search_by_key(&part, |entry| entry.part) {
+                        Ok(index) => {
+                            let old = frame.chunks[index].chunk;
+                            frame.bytes -= old.len as usize;
+                            frame.chunks[index].chunk = chunk;
+                            Some(old)
+                        }
+                        Err(index) => {
+                            frame.chunks.insert(index, RepairPart { part, chunk });
+                            None
+                        }
+                    }
+                };
+                frame.bytes += len;
+                replaced
+            };
+            if let Some(old) = replaced {
+                self.release_chunk(old);
+                self.bytes -= old.len as usize;
+            }
+            self.bytes += len;
+        }
+        while self.bytes > REPAIR_BYTE_LIMIT {
+            self.remove_oldest();
+        }
+    }
+
     fn write_to_slab(&mut self, message: &[u8]) -> (u8, usize) {
-        let len = message.len();
+        self.write_to_slab_with(message.len(), |dst| dst.copy_from_slice(message))
+    }
+
+    fn write_to_slab_with(&mut self, len: usize, write: impl FnOnce(&mut [u8])) -> (u8, usize) {
         let mut slab_index = self.active_slab;
         loop {
             if self.slabs[slab_index].used + len <= REPAIR_SLAB_LEN {
@@ -802,7 +919,7 @@ impl VideoRepairCache {
             slab.storage.resize(REPAIR_SLAB_LEN, 0);
         }
         let offset = slab.used;
-        slab.storage[offset..offset + len].copy_from_slice(message);
+        write(&mut slab.storage[offset..offset + len]);
         slab.used += len;
         slab.live_bytes += len;
         (slab_index as u8, offset)
@@ -1172,6 +1289,59 @@ impl VideoFecAccumulator {
             packet_stride: VIDEO_FEC_PACKET_STRIDE,
             packet_len: VIDEO_FEC_HEADER_LEN + shard_len,
             count: self.parity_count,
+        };
+        self.reset();
+        Some(batch)
+    }
+
+    fn encode_fragmenter(
+        &mut self,
+        fragmenter: &VideoFragmenter<'_>,
+        parity_count: usize,
+    ) -> Option<VideoFecParityBatch> {
+        let parts = fragmenter.parts();
+        let parts_usize = usize::from(parts);
+        if parity_count == 0
+            || parity_count > VIDEO_FEC_MAX_PARITY_SHARDS
+            || !(2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&parts_usize)
+        {
+            return None;
+        }
+        self.begin_frame(
+            fragmenter.seq(),
+            fragmenter.is_keyframe(),
+            parts_usize,
+            parity_count,
+        );
+        let nibble_tables = gf256_nibble_tables();
+        let mut coefs = [0_u8; VIDEO_FEC_MAX_PARITY_SHARDS];
+        for part in 0..parts {
+            let part_usize = usize::from(part);
+            let chunk = fragmenter.part_payload(part);
+            if chunk.len() > UDP_VIDEO_CHUNK {
+                self.reset();
+                return None;
+            }
+            self.max_chunk_len = self.max_chunk_len.max(chunk.len());
+            let len_bytes = (chunk.len() as u16).to_le_bytes();
+            for (p, slot) in coefs.iter_mut().enumerate().take(parity_count) {
+                *slot = cauchy_coef(p, part_usize, parity_count);
+            }
+            accumulate_fec_parity_rows(
+                &mut self.parity_storage,
+                parity_count,
+                &coefs[..parity_count],
+                len_bytes,
+                chunk,
+                nibble_tables,
+            );
+        }
+        let shard_len = 2 + self.max_chunk_len;
+        let batch = VideoFecParityBatch {
+            storage: std::mem::take(&mut self.parity_storage),
+            packet_stride: VIDEO_FEC_PACKET_STRIDE,
+            packet_len: VIDEO_FEC_HEADER_LEN + shard_len,
+            count: parity_count,
         };
         self.reset();
         Some(batch)
@@ -2019,6 +2189,14 @@ impl UdpVideoSink {
             0
         };
 
+        // Store all frame fragments in the repair cache in a single lock acquisition
+        // before sending so early NACKs during paced keyframes hit immediately and we
+        // avoid per-packet mutex/clock/header-parse overhead.
+        self.repair
+            .lock()
+            .unwrap()
+            .remember_fragmenter(fragmenter, Instant::now());
+
         for part in 0..fec_parts {
             fragmenter.write_part_into(part, fragment_buf);
             let video_msg = fragment_buf.as_slice();
@@ -2043,54 +2221,47 @@ impl UdpVideoSink {
                 return Err(error);
             }
             sent += datagram_len as u64;
-            let now = Instant::now();
-            self.repair.lock().unwrap().remember(video_msg, now);
-            if parity_count > 0
-                && let Some((seq, frag_key, part_idx, parts, chunk)) =
-                    parse_video_fragment_header(video_msg)
-            {
-                let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
-                    seq,
-                    frag_key,
-                    part_idx,
-                    parts,
-                    chunk,
-                    parity_count,
-                );
-                if let Some(batch) = parity_packets {
-                    let mut send_result = Ok(());
-                    for payload in batch.iter() {
-                        encode_packet_into(
-                            PacketKind::VideoFec,
-                            flags,
-                            self.token,
-                            payload,
-                            datagram.bytes.as_mut().unwrap(),
+        }
+
+        if parity_count > 0 {
+            let parity_packets = self
+                .fec_accumulator
+                .lock()
+                .unwrap()
+                .encode_fragmenter(fragmenter, parity_count);
+            if let Some(batch) = parity_packets {
+                let mut send_result = Ok(());
+                for payload in batch.iter() {
+                    encode_packet_into(
+                        PacketKind::VideoFec,
+                        flags,
+                        self.token,
+                        payload,
+                        datagram.bytes.as_mut().unwrap(),
+                    );
+                    let fec_len = datagram.len();
+                    self.pace_video(fec_len, false).await;
+                    if let Err(error) =
+                        send_datagram_fast(&self.socket, datagram.as_slice(), peer).await
+                    {
+                        crate::flight_recorder::record_udp_socket_error(
+                            crate::flight_recorder::UdpSocketErrorMeta {
+                                op: "send_video_fec",
+                                kind: io_error_kind_label(error.kind()),
+                                raw_os_error: error.raw_os_error(),
+                                bytes: fec_len as u32,
+                            },
                         );
-                        let fec_len = datagram.len();
-                        self.pace_video(fec_len, false).await;
-                        if let Err(error) =
-                            send_datagram_fast(&self.socket, datagram.as_slice(), peer).await
-                        {
-                            crate::flight_recorder::record_udp_socket_error(
-                                crate::flight_recorder::UdpSocketErrorMeta {
-                                    op: "send_video_fec",
-                                    kind: io_error_kind_label(error.kind()),
-                                    raw_os_error: error.raw_os_error(),
-                                    bytes: fec_len as u32,
-                                },
-                            );
-                            send_result = Err(error);
-                            break;
-                        }
-                        self.fec_bytes.fetch_add(fec_len as u64, Ordering::Relaxed);
+                        send_result = Err(error);
+                        break;
                     }
-                    self.fec_accumulator
-                        .lock()
-                        .unwrap()
-                        .recycle_parity_storage(batch.into_storage());
-                    send_result?;
+                    self.fec_bytes.fetch_add(fec_len as u64, Ordering::Relaxed);
                 }
+                self.fec_accumulator
+                    .lock()
+                    .unwrap()
+                    .recycle_parity_storage(batch.into_storage());
+                send_result?;
             }
         }
         Ok(Some(sent))
@@ -5868,6 +6039,229 @@ mod tests {
         }
 
         drain.abort();
+    }
+
+    #[test]
+    fn batched_repair_and_fec_match_per_part_paths_bit_exact() {
+        let now = Instant::now();
+        for &(len, is_key, parity_count) in &[
+            (512_usize, false, 0_usize),
+            (30 * UDP_VIDEO_CHUNK - 17, false, 4),
+            (180 * UDP_VIDEO_CHUNK + 421, true, 16),
+            (239 * UDP_VIDEO_CHUNK, true, 16),
+        ] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let fragmenter =
+                VideoFragmenter::new_with_sent_ms_for_test(42, is_key, &data, UDP_VIDEO_CHUNK, 999);
+
+            // Compare VideoRepairCache::remember (per-part) vs remember_fragmenter (batched).
+            let mut per_part_cache = VideoRepairCache::default();
+            let mut batch_cache = VideoRepairCache::default();
+            let mut part_buf = Vec::new();
+            for part in 0..fragmenter.parts() {
+                fragmenter.write_part_into(part, &mut part_buf);
+                per_part_cache.remember(&part_buf, now);
+            }
+            batch_cache.remember_fragmenter(&fragmenter, now);
+
+            let mut req = 42_u32.to_le_bytes().to_vec();
+            for part in 0..fragmenter.parts().min(256) {
+                req.extend_from_slice(&part.to_le_bytes());
+            }
+            let expected_repairs: Vec<(u16, Vec<u8>)> = per_part_cache
+                .requested(&req, now, now)
+                .iter()
+                .map(|(p, b)| (p, b.to_vec()))
+                .collect();
+            let actual_repairs: Vec<(u16, Vec<u8>)> = batch_cache
+                .requested(&req, now, now)
+                .iter()
+                .map(|(p, b)| (p, b.to_vec()))
+                .collect();
+            assert_eq!(actual_repairs, expected_repairs);
+
+            // Compare VideoFecAccumulator::push_and_maybe_encode vs encode_fragmenter.
+            if parity_count > 0 {
+                let mut per_part_fec = VideoFecAccumulator::default();
+                let mut batch_fec = VideoFecAccumulator::default();
+                let mut expected_batch = None;
+                for part in 0..fragmenter.parts() {
+                    fragmenter.write_part_into(part, &mut part_buf);
+                    let (seq, key, part_idx, parts, chunk) =
+                        parse_video_fragment_header(&part_buf).unwrap();
+                    expected_batch = per_part_fec.push_and_maybe_encode(
+                        seq,
+                        key,
+                        part_idx,
+                        parts,
+                        chunk,
+                        parity_count,
+                    );
+                }
+                let expected_batch = expected_batch.expect("per-part FEC must emit batch");
+                let actual_batch = batch_fec
+                    .encode_fragmenter(&fragmenter, parity_count)
+                    .expect("batched FEC must emit batch");
+                let expected_pkts: Vec<Vec<u8>> =
+                    expected_batch.iter().map(|p| p.to_vec()).collect();
+                let actual_pkts: Vec<Vec<u8>> = actual_batch.iter().map(|p| p.to_vec()).collect();
+                assert_eq!(actual_pkts, expected_pkts);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_batched_repair_and_fec -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_batched_repair_and_fec() {
+        let workloads = [
+            (
+                "1080p60 delta    ( 30p, 4 fec)",
+                30 * UDP_VIDEO_CHUNK,
+                false,
+                4_usize,
+            ),
+            (
+                "1440p120 delta   ( 60p, 4 fec)",
+                60 * UDP_VIDEO_CHUNK,
+                false,
+                4_usize,
+            ),
+            (
+                "1080p60 keyframe (180p, 16 fec)",
+                180 * UDP_VIDEO_CHUNK,
+                true,
+                16_usize,
+            ),
+            (
+                "4K60 keyframe    (239p, 16 fec)",
+                239 * UDP_VIDEO_CHUNK,
+                true,
+                16_usize,
+            ),
+        ];
+
+        for &(label, size, is_key, parity_count) in &workloads {
+            let data: Vec<u8> = (0..size)
+                .map(|i| ((i.wrapping_mul(97) ^ (i >> 4)) & 0xff) as u8)
+                .collect();
+            let iters = 120;
+            let mut old_us = Vec::with_capacity(iters);
+            let mut new_us = Vec::with_capacity(iters);
+            let repair_old = Mutex::new(VideoRepairCache::default());
+            let repair_new = Mutex::new(VideoRepairCache::default());
+            let fec_old = Mutex::new(VideoFecAccumulator::default());
+            let fec_new = Mutex::new(VideoFecAccumulator::default());
+            let mut part_buf = Vec::with_capacity(VIDEO_FRAGMENT_HEADER_MAX_LEN + UDP_VIDEO_CHUNK);
+
+            // Warmup both paths.
+            for w in 0..8_u32 {
+                let frag = VideoFragmenter::new(w, is_key, &data, UDP_VIDEO_CHUNK);
+                for part in 0..frag.parts() {
+                    frag.write_part_into(part, &mut part_buf);
+                    repair_old
+                        .lock()
+                        .unwrap()
+                        .remember(&part_buf, Instant::now());
+                    if let Some((seq, key, idx, parts, chunk)) =
+                        parse_video_fragment_header(&part_buf)
+                    {
+                        let batch = fec_old.lock().unwrap().push_and_maybe_encode(
+                            seq,
+                            key,
+                            idx,
+                            parts,
+                            chunk,
+                            parity_count,
+                        );
+                        if let Some(batch) = batch {
+                            fec_old
+                                .lock()
+                                .unwrap()
+                                .recycle_parity_storage(batch.into_storage());
+                        }
+                    }
+                }
+                repair_new
+                    .lock()
+                    .unwrap()
+                    .remember_fragmenter(&frag, Instant::now());
+                let batch = fec_new
+                    .lock()
+                    .unwrap()
+                    .encode_fragmenter(&frag, parity_count);
+                if let Some(batch) = batch {
+                    fec_new
+                        .lock()
+                        .unwrap()
+                        .recycle_parity_storage(batch.into_storage());
+                }
+            }
+
+            // Interleaved measurement to eliminate CPU frequency drift.
+            for iter in 0..iters {
+                let seq = 100 + iter as u32;
+                let frag = VideoFragmenter::new(seq, is_key, &data, UDP_VIDEO_CHUNK);
+
+                let t0 = Instant::now();
+                for part in 0..frag.parts() {
+                    frag.write_part_into(part, &mut part_buf);
+                    repair_old
+                        .lock()
+                        .unwrap()
+                        .remember(&part_buf, Instant::now());
+                    if let Some((s, key, idx, parts, chunk)) =
+                        parse_video_fragment_header(&part_buf)
+                    {
+                        let batch = fec_old.lock().unwrap().push_and_maybe_encode(
+                            s,
+                            key,
+                            idx,
+                            parts,
+                            chunk,
+                            parity_count,
+                        );
+                        if let Some(batch) = batch {
+                            fec_old
+                                .lock()
+                                .unwrap()
+                                .recycle_parity_storage(batch.into_storage());
+                        }
+                    }
+                }
+                old_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
+
+                let t1 = Instant::now();
+                repair_new
+                    .lock()
+                    .unwrap()
+                    .remember_fragmenter(&frag, Instant::now());
+                let batch = fec_new
+                    .lock()
+                    .unwrap()
+                    .encode_fragmenter(&frag, parity_count);
+                if let Some(batch) = batch {
+                    fec_new
+                        .lock()
+                        .unwrap()
+                        .recycle_parity_storage(batch.into_storage());
+                }
+                new_us.push(t1.elapsed().as_nanos() as f64 / 1000.0);
+            }
+
+            old_us.sort_by(|a, b| a.total_cmp(b));
+            new_us.sort_by(|a, b| a.total_cmp(b));
+            let old_p50 = old_us[iters / 2];
+            let new_p50 = new_us[iters / 2];
+            let old_p95 = old_us[(iters * 95) / 100];
+            let new_p95 = new_us[(iters * 95) / 100];
+            println!(
+                "BATCH_REPAIR_FEC {label} | per-part P50={old_p50:.1}us P95={old_p95:.1}us | batched P50={new_p50:.1}us P95={new_p95:.1}us | speedup={:.2}x (P95 {:.2}x)",
+                old_p50 / new_p50.max(0.01),
+                old_p95 / new_p95.max(0.01),
+            );
+        }
     }
 }
 
