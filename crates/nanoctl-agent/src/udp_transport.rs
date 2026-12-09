@@ -911,6 +911,8 @@ const VIDEO_FEC_HEADER_LEN: usize = 10;
 const VIDEO_FEC_MAX_DATA_SHARDS: usize = 239;
 const VIDEO_FEC_MAX_PARITY_SHARDS: usize = 16;
 const VIDEO_FEC_LOSS_MEMORY: Duration = Duration::from_secs(10);
+const VIDEO_FEC_CLEAN_REPORTS_TO_CLEAR: u8 = 4;
+const VIDEO_FEC_CLEAN_REPORT_MIN_PACKETS: u32 = 10;
 
 struct Gf256Tables {
     exp: [u8; 512],
@@ -992,11 +994,13 @@ fn parse_video_fragment_header(video_msg: &[u8]) -> Option<(u32, bool, u16, u16,
 struct VideoFecPolicy {
     last_loss_at: Option<Instant>,
     smoothed_loss_bps: u16,
+    consecutive_clean_reports: u8,
 }
 
 impl VideoFecPolicy {
     fn note_repair_request(&mut self, now: Instant) {
         self.last_loss_at = Some(now);
+        self.consecutive_clean_reports = 0;
         self.smoothed_loss_bps = self.smoothed_loss_bps.max(200);
     }
 
@@ -1008,6 +1012,7 @@ impl VideoFecPolicy {
         let sample_bps = ((u64::from(lost) * 10_000) / u64::from(total)).min(10_000) as u16;
         if lost > 0 {
             self.last_loss_at = Some(now);
+            self.consecutive_clean_reports = 0;
             self.smoothed_loss_bps = if self.smoothed_loss_bps == 0 {
                 sample_bps.max(200)
             } else {
@@ -1018,9 +1023,20 @@ impl VideoFecPolicy {
             .last_loss_at
             .is_none_or(|at| now.saturating_duration_since(at) >= VIDEO_FEC_LOSS_MEMORY)
         {
+            self.last_loss_at = None;
             self.smoothed_loss_bps = 0;
+            self.consecutive_clean_reports = 0;
         } else {
-            self.smoothed_loss_bps = (self.smoothed_loss_bps / 2).max(100);
+            if received >= VIDEO_FEC_CLEAN_REPORT_MIN_PACKETS {
+                self.consecutive_clean_reports = self.consecutive_clean_reports.saturating_add(1);
+            }
+            if self.consecutive_clean_reports >= VIDEO_FEC_CLEAN_REPORTS_TO_CLEAR {
+                self.last_loss_at = None;
+                self.smoothed_loss_bps = 0;
+                self.consecutive_clean_reports = 0;
+            } else {
+                self.smoothed_loss_bps = (self.smoothed_loss_bps / 2).max(100);
+            }
         }
     }
 
@@ -5454,6 +5470,39 @@ mod tests {
             policy.parity_count(20, false, false, t0 + Duration::from_secs(11)),
             0
         );
+    }
+
+    #[test]
+    fn video_fec_policy_clears_delta_overhead_after_consecutive_clean_reports() {
+        let mut policy = VideoFecPolicy::default();
+        let t0 = Instant::now();
+
+        // Transient single-packet repair activates delta FEC.
+        policy.note_repair_request(t0);
+        assert!(policy.parity_count(20, false, false, t0 + Duration::from_millis(50)) >= 2);
+
+        // Idle/tiny clean reports (< 10 packets) do not prematurely clear FEC.
+        for i in 1..=5 {
+            policy.note_link_stats(3, 0, t0 + Duration::from_millis(200 * i));
+        }
+        assert!(policy.parity_count(20, false, false, t0 + Duration::from_secs(1)) >= 2);
+
+        // 3 active clean reports keep FEC on during short quiet gaps.
+        for i in 1..=3 {
+            let at = t0 + Duration::from_secs(1) + Duration::from_millis(500 * i);
+            policy.note_link_stats(50, 0, at);
+            assert!(policy.parity_count(20, false, false, at + Duration::from_millis(10)) >= 2);
+        }
+
+        // 4th consecutive clean report clears delta FEC without waiting 10s.
+        let cleared_at = t0 + Duration::from_secs(3);
+        policy.note_link_stats(50, 0, cleared_at);
+        assert_eq!(policy.parity_count(20, false, false, cleared_at), 0);
+
+        // Any subsequent loss immediately reactivates delta FEC.
+        let loss_at = t0 + Duration::from_millis(3200);
+        policy.note_link_stats(95, 5, loss_at);
+        assert!(policy.parity_count(20, false, false, loss_at + Duration::from_millis(50)) >= 2);
     }
 
     #[tokio::test]
