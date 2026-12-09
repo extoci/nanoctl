@@ -504,4 +504,280 @@ mod tests {
             assert!(!cpu_frame.bytes.is_empty());
         }
     }
+
+    #[test]
+    fn nvenc_cq_vbr_respects_low_bitrate_cap() {
+        if unsafe { nanoctl_win_nvenc_probe() } == 0 {
+            return;
+        }
+        let gpu_dev = GpuDevice::create().expect("GpuDevice::create");
+        let (w, h) = (1280u32, 720u32);
+        let tex = GpuTexture::new(gpu_dev.clone(), w, h).expect("GpuTexture::new");
+        let mut enc = WindowsNvencEncoder::with_codec(
+            VideoCodec::Hevc,
+            true,
+            4_000,
+            60,
+            LatencyMode::Responsiveness,
+            (w, h),
+        )
+        .expect("WindowsNvencEncoder::with_codec");
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut total_bytes = 0usize;
+        for f in 0..60usize {
+            let pan = f * 9;
+            for y in 0..h as usize {
+                let row = y * w as usize;
+                for x in 0..w as usize {
+                    let i = (row + x) * 4;
+                    let wx = x + pan;
+                    let detail = (((wx.wrapping_mul(17) ^ y.wrapping_mul(31)) >> 2) & 0x7f) as u8;
+                    buf[i] = detail;
+                    buf[i + 1] = detail.wrapping_add(40);
+                    buf[i + 2] = detail.wrapping_add(80);
+                    buf[i + 3] = 255;
+                }
+            }
+            {
+                let _g = gpu_dev.lock_context();
+                unsafe {
+                    gpu_dev.context().UpdateSubresource(
+                        tex.texture(),
+                        0,
+                        None,
+                        buf.as_ptr().cast(),
+                        w * 4,
+                        0,
+                    );
+                    gpu_dev.context().Flush();
+                }
+            }
+            let frame = enc.encode_d3d11(&tex, w, h).unwrap().unwrap();
+            total_bytes += frame.bytes.len();
+        }
+        let kbps = (total_bytes as f64 * 8.0) / 1_000.0;
+        assert!(
+            kbps <= 5_200.0,
+            "CQ-VBR must respect 4000 kbps maxBitRate cap, got {kbps:.1} kbps"
+        );
+    }
+
+    #[test]
+    #[ignore = "GPU benchmark: cargo test --release --features media windows_nvenc::tests::bench_nvenc_quality_and_bytes -- --ignored --nocapture"]
+    fn bench_nvenc_quality_and_bytes() {
+        use std::io::Write;
+        use std::process::Command;
+        use std::time::Instant;
+
+        if unsafe { nanoctl_win_nvenc_probe() } == 0 {
+            panic!("NVENC not available");
+        }
+        let gpu_dev = GpuDevice::create().expect("GpuDevice::create");
+        let (w, h) = (1920u32, 1080u32);
+        let frames = 120usize; // 2 seconds at 60 FPS
+        let tex = GpuTexture::new(gpu_dev.clone(), w, h).expect("GpuTexture::new");
+
+        fn make_scrolling_frame(f: usize, w: u32, h: u32, out: &mut [u8]) {
+            let scroll = f * 12;
+            for y in 0..h as usize {
+                let row = y * w as usize;
+                let sy = y + scroll;
+                let in_line = (sy % 24) >= 4 && (sy % 24) < 18;
+                let line_idx = sy / 24;
+                for x in 0..w as usize {
+                    let i = (row + x) * 4;
+                    let (r, g, b) = if y < 44 {
+                        (30u8, 34, 42)
+                    } else if x < 240 {
+                        let item = (y / 28) % 2 == 0;
+                        if item { (28, 31, 38) } else { (24, 27, 33) }
+                    } else if in_line && x >= 280 && x < 280 + 400 + ((line_idx * 173) % 900) {
+                        let glyph = ((x ^ (sy * 7) ^ (line_idx * 31)) & 7) < 3;
+                        if glyph {
+                            match line_idx % 4 {
+                                0 => (198, 120, 221),
+                                1 => (97, 175, 239),
+                                2 => (152, 195, 121),
+                                _ => (220, 223, 228),
+                            }
+                        } else {
+                            (34, 38, 46)
+                        }
+                    } else {
+                        (34, 38, 46)
+                    };
+                    out[i] = b;
+                    out[i + 1] = g;
+                    out[i + 2] = r;
+                    out[i + 3] = 255;
+                }
+            }
+        }
+
+        fn make_gaming_frame(f: usize, w: u32, h: u32, out: &mut [u8]) {
+            let pan_x = f * 7;
+            let pan_y = (f * 3) / 2;
+            for y in 0..h as usize {
+                let row = y * w as usize;
+                let wy = y + pan_y;
+                for x in 0..w as usize {
+                    let i = (row + x) * 4;
+                    let wx = x + pan_x;
+                    // Textured moving terrain + high-frequency foliage/edges + fixed HUD bar
+                    let (r, g, b) = if y < 64 && (x < 360 || x > w as usize - 360) {
+                        let bar = x < 300 && y > 20 && y < 44;
+                        if bar { (210, 48, 52) } else { (20, 24, 32) }
+                    } else if y < 380 {
+                        let sky = ((y * 160) / 380) as u8;
+                        let cloud =
+                            (((wx >> 4).wrapping_mul(13) ^ (wy >> 3).wrapping_mul(7)) & 31) as u8;
+                        (40 + sky / 2 + cloud, 85 + sky / 2 + cloud, 160 + sky / 3)
+                    } else {
+                        let tile = ((wx / 48) ^ (wy / 48)) & 1;
+                        let detail =
+                            (((wx.wrapping_mul(17) ^ wy.wrapping_mul(31)) >> 2) & 0x3f) as u8;
+                        let base = if tile == 0 { 64u8 } else { 92u8 };
+                        (
+                            base.saturating_add(detail / 2),
+                            (base + 30).saturating_add(detail / 2),
+                            (base - 20).saturating_add(detail / 3),
+                        )
+                    };
+                    out[i] = b;
+                    out[i + 1] = g;
+                    out[i + 2] = r;
+                    out[i + 3] = 255;
+                }
+            }
+        }
+
+        type SceneRenderer = fn(usize, u32, u32, &mut [u8]);
+        let tmp = std::env::temp_dir();
+        let scenes: [(&str, SceneRenderer); 2] = [
+            ("scrolling_1080p60", make_scrolling_frame),
+            ("gaming_1080p60", make_gaming_frame),
+        ];
+        for (scene_name, render) in scenes {
+            let raw_path = tmp.join(format!("nvenc_bench_{scene_name}.bgra"));
+            let mut raw_frames: Vec<Vec<u8>> = Vec::with_capacity(frames);
+            {
+                let mut f_raw = std::fs::File::create(&raw_path).unwrap();
+                for idx in 0..frames {
+                    let mut buf = vec![0u8; (w * h * 4) as usize];
+                    render(idx, w, h, &mut buf);
+                    f_raw.write_all(&buf).unwrap();
+                    raw_frames.push(buf);
+                }
+            }
+
+            for bitrate_kbps in [25_000u32, 50_000u32] {
+                for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+                    let mut enc = WindowsNvencEncoder::with_codec(
+                        codec,
+                        true,
+                        bitrate_kbps,
+                        60,
+                        LatencyMode::Responsiveness,
+                        (w, h),
+                    )
+                    .expect("WindowsNvencEncoder::with_codec");
+
+                    let ext = if codec == VideoCodec::Hevc {
+                        "h265"
+                    } else {
+                        "h264"
+                    };
+                    let enc_path =
+                        tmp.join(format!("nvenc_bench_{scene_name}_{bitrate_kbps}.{ext}"));
+                    let mut f_enc = std::fs::File::create(&enc_path).unwrap();
+                    let mut total_bytes = 0usize;
+                    let mut filler_bytes = 0usize;
+                    let mut latencies_us = Vec::with_capacity(frames);
+
+                    for buf in &raw_frames {
+                        {
+                            let _g = gpu_dev.lock_context();
+                            unsafe {
+                                gpu_dev.context().UpdateSubresource(
+                                    tex.texture(),
+                                    0,
+                                    None,
+                                    buf.as_ptr().cast(),
+                                    w * 4,
+                                    0,
+                                );
+                                gpu_dev.context().Flush();
+                            }
+                        }
+                        let t0 = Instant::now();
+                        let frame = enc.encode_d3d11(&tex, w, h).unwrap().unwrap();
+                        latencies_us.push(t0.elapsed().as_micros() as u64);
+                        total_bytes += frame.bytes.len();
+                        let mut check = frame.bytes.clone();
+                        // Check if any filler NALs exist
+                        let mut pos = 0usize;
+                        while pos + 4 < check.len() {
+                            if check[pos] == 0 && check[pos + 1] == 0 && check[pos + 2] == 1 {
+                                let hdr = check[pos + 3];
+                                let is_filler = match codec {
+                                    VideoCodec::H264 => (hdr & 0x1f) == 12,
+                                    VideoCodec::Hevc => ((hdr >> 1) & 0x3f) == 38,
+                                    VideoCodec::Av1 => false,
+                                };
+                                if is_filler {
+                                    filler_bytes += 1;
+                                }
+                            }
+                            pos += 1;
+                        }
+                        check.clear();
+                        f_enc.write_all(&frame.bytes).unwrap();
+                    }
+                    drop(f_enc);
+                    latencies_us.sort_unstable();
+                    let p50 = latencies_us[latencies_us.len() / 2] as f64 / 1000.0;
+                    let p95 = latencies_us[(latencies_us.len() * 95) / 100] as f64 / 1000.0;
+                    let mbps = (total_bytes as f64 * 8.0) / (frames as f64 / 60.0) / 1_000_000.0;
+
+                    let out = Command::new("ffmpeg")
+                        .args([
+                            "-hide_banner",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "bgra",
+                            "-s",
+                            "1920x1080",
+                            "-r",
+                            "60",
+                            "-i",
+                            raw_path.to_str().unwrap(),
+                            "-r",
+                            "60",
+                            "-i",
+                            enc_path.to_str().unwrap(),
+                            "-lavfi",
+                            "[0:v]format=yuv420p[ref];[1:v]format=yuv420p[dist];[dist][ref]ssim;[dist][ref]psnr",
+                            "-f",
+                            "null",
+                            "-",
+                        ])
+                        .output()
+                        .expect("ffmpeg failed");
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let ssim = stderr
+                        .lines()
+                        .find(|l| l.contains("SSIM"))
+                        .unwrap_or("SSIM=?");
+                    let psnr = stderr
+                        .lines()
+                        .find(|l| l.contains("PSNR"))
+                        .unwrap_or("PSNR=?");
+                    println!(
+                        "RESULT scene={scene_name} codec={codec:?} cap={bitrate_kbps}kbps mbps={mbps:.2} bytes={total_bytes} filler_nals={filler_bytes} p50={p50:.2}ms p95={p95:.2}ms | {ssim} | {psnr}"
+                    );
+                }
+            }
+        }
+    }
 }
