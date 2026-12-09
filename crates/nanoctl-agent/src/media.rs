@@ -5606,7 +5606,7 @@ fn spawn_video_inner(
                     while let Some(buf) = producer_slot.0.take_recycled_buffer() {
                         encoder.encoder.recycle_output_buffer(buf);
                     }
-                    let (frame, timing) = encoder.encode_captured_frame_with_damage(
+                    let (mut frame, timing) = encoder.encode_captured_frame_with_damage(
                         captured,
                         max_width,
                         max_height,
@@ -5633,6 +5633,7 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
+                    crate::codec::strip_padding_in_place(quality.codec, &mut frame.bytes);
                     let frame_is_idr = is_keyframe(quality.codec, &frame.bytes);
                     if frame_is_idr {
                         last_idr_at = Instant::now();
