@@ -2523,12 +2523,15 @@ impl FragmentedFrame {
         }
     }
 
-    fn reset(&mut self, key: bool, parts: u16, now: Instant, storage: Vec<u8>) {
+    fn reset(&mut self, key: bool, parts: u16, now: Instant, mut storage: Vec<u8>) {
         self.key = key;
         self.parts = parts;
+        let required = usize::from(parts) * VIDEO_FRAGMENT_STRIDE;
+        storage.clear();
+        if storage.capacity() < required {
+            storage.reserve(required);
+        }
         self.storage = storage;
-        self.storage
-            .resize(usize::from(parts) * VIDEO_FRAGMENT_STRIDE, 0);
         self.part_lengths[..usize::from(parts)].fill(0);
         self.received_parts.fill(0);
         self.count = 0;
@@ -2545,6 +2548,16 @@ impl FragmentedFrame {
         self.received_parts[part / 64] & (1u64 << (part % 64)) != 0
     }
 
+    fn part_slice(&self, part: usize) -> &[u8] {
+        debug_assert!(self.has_part(part));
+        let len = usize::from(self.part_lengths[part]);
+        let start = part * VIDEO_FRAGMENT_STRIDE;
+        debug_assert!(start + len <= self.storage.capacity());
+        // SAFETY: Caller verified `has_part(part)`, which is only set by `write_data`
+        // after writing `[start..start + len]` inside `self.storage`'s capacity.
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(start), len) }
+    }
+
     fn write_data(&mut self, part: usize, payload: &[u8]) -> bool {
         if part >= usize::from(self.parts)
             || payload.len() > VIDEO_FRAGMENT_STRIDE
@@ -2553,7 +2566,17 @@ impl FragmentedFrame {
             return false;
         }
         let start = part * VIDEO_FRAGMENT_STRIDE;
-        self.storage[start..start + payload.len()].copy_from_slice(payload);
+        debug_assert!(start + payload.len() <= self.storage.capacity());
+        // SAFETY: `reset` ensured `self.storage.capacity() >= parts * VIDEO_FRAGMENT_STRIDE`,
+        // `part < parts`, and `payload.len() <= VIDEO_FRAGMENT_STRIDE`. `part_lengths` and
+        // `received_parts` track the initialized range for `part_slice` and `finish`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                self.storage.as_mut_ptr().add(start),
+                payload.len(),
+            );
+        }
         self.part_lengths[part] = payload.len() as u16;
         self.received_parts[part / 64] |= 1u64 << (part % 64);
         self.count += 1;
@@ -2584,17 +2607,29 @@ impl FragmentedFrame {
     }
 
     fn finish(&mut self) -> Vec<u8> {
+        assert_eq!(self.count, self.parts);
         let parts = usize::from(self.parts);
         let mut write = 0usize;
+        let base = self.storage.as_mut_ptr();
         for part in 0..parts {
+            debug_assert!(self.has_part(part));
             let len = usize::from(self.part_lengths[part]);
             let start = part * VIDEO_FRAGMENT_STRIDE;
             if start != write {
-                self.storage.copy_within(start..start + len, write);
+                // SAFETY: `start >= write` because each preceding part had
+                // `len <= VIDEO_FRAGMENT_STRIDE`, `[start..start + len]` was
+                // initialized by `write_data`, and `ptr::copy` handles overlap.
+                unsafe {
+                    std::ptr::copy(base.add(start), base.add(write), len);
+                }
             }
             write += len;
         }
-        self.storage.truncate(write);
+        debug_assert!(write <= self.storage.capacity());
+        // SAFETY: Every part in `0..parts` was written and compacted into `[0..write]`.
+        unsafe {
+            self.storage.set_len(write);
+        }
         std::mem::take(&mut self.storage)
     }
 }
@@ -2799,8 +2834,9 @@ impl VideoReassembler {
             Some((idx, _)) => self.frame_buffers.swap_remove(idx),
             None => Vec::new(),
         };
+        buffer.clear();
         if buffer.capacity() < required {
-            buffer.reserve(required - buffer.len());
+            buffer.reserve(required);
         }
         buffer
     }
@@ -3709,8 +3745,7 @@ fn try_fec_recover_entry(entry: &mut FragmentedFrame, workspace: &mut FecWorkspa
         }
         let len = usize::from(entry.part_lengths[data_idx]);
         let len_bytes = (len as u16).to_le_bytes();
-        let start = data_idx * VIDEO_FRAGMENT_STRIDE;
-        let chunk = &entry.storage[start..start + len];
+        let chunk = entry.part_slice(data_idx);
         for (row, slot) in row_coefs.iter_mut().enumerate().take(recovery_count) {
             let parity_idx = workspace.parity_rows[row].0;
             let coef = cauchy_coef(parity_idx, data_idx, parity_count);
@@ -7980,6 +8015,92 @@ mod tests {
                     batch_us[iters / 2],
                     batch_us[(iters * 95) / 100],
                     single_us[iters / 2] / batch_us[iters / 2],
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml session::tests::benchmark_video_reassembler_zero_fill -- --ignored --nocapture"]
+        fn benchmark_video_reassembler_zero_fill() {
+            // Compare old FragmentedFrame::reset (zero-fill resize(parts*stride, 0) +
+            // copy_from_slice) vs new direct-capacity write without zero-fill across
+            // realistic 1080p60-4K60 AV1 frame sizes.
+            let workloads = [
+                ("1080p60 AV1 delta   ", 30usize, false),
+                ("1080p60 AV1 keyframe", 150usize, true),
+                ("4K60    AV1 delta   ", 80usize, false),
+                ("4K60    AV1 keyframe", 230usize, true),
+            ];
+            let blocks = 6usize;
+            let iters_per_block = 200usize;
+
+            for (label, parts, key) in workloads {
+                let frame_len = (parts - 1) * VIDEO_FRAGMENT_STRIDE + 700;
+                let payload: Vec<u8> = (0..frame_len)
+                    .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+                    .collect();
+                let chunks: Vec<&[u8]> = payload.chunks(VIDEO_FRAGMENT_STRIDE).collect();
+                assert_eq!(chunks.len(), parts);
+
+                let mut old_us = Vec::with_capacity(blocks * iters_per_block);
+                let mut new_us = Vec::with_capacity(blocks * iters_per_block);
+                let mut old_buf = Vec::with_capacity(parts * VIDEO_FRAGMENT_STRIDE);
+                let mut new_entry = FragmentedFrame::empty();
+                let mut new_buf = Vec::with_capacity(parts * VIDEO_FRAGMENT_STRIDE);
+                let now = Instant::now();
+
+                for b in 0..blocks {
+                    let run_old = |buf: &mut Vec<u8>, out: &mut Vec<f64>| {
+                        for _ in 0..iters_per_block {
+                            let t = Instant::now();
+                            buf.clear();
+                            buf.resize(parts * VIDEO_FRAGMENT_STRIDE, 0);
+                            for (p, chunk) in chunks.iter().enumerate() {
+                                let start = p * VIDEO_FRAGMENT_STRIDE;
+                                buf[start..start + chunk.len()].copy_from_slice(chunk);
+                            }
+                            buf.truncate(frame_len);
+                            std::hint::black_box(&*buf);
+                            out.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+                        }
+                    };
+                    let run_new =
+                        |entry: &mut FragmentedFrame, buf: &mut Vec<u8>, out: &mut Vec<f64>| {
+                            for _ in 0..iters_per_block {
+                                let t = Instant::now();
+                                let storage = std::mem::take(buf);
+                                entry.reset(key, parts as u16, now, storage);
+                                for (p, chunk) in chunks.iter().enumerate() {
+                                    entry.write_data(p, chunk);
+                                }
+                                let assembled = entry.finish();
+                                std::hint::black_box(&assembled);
+                                *buf = assembled;
+                                out.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+                            }
+                        };
+                    if b % 2 == 0 {
+                        run_old(&mut old_buf, &mut old_us);
+                        run_new(&mut new_entry, &mut new_buf, &mut new_us);
+                    } else {
+                        run_new(&mut new_entry, &mut new_buf, &mut new_us);
+                        run_old(&mut old_buf, &mut old_us);
+                    }
+                }
+                assert_eq!(old_buf, payload);
+                assert_eq!(new_buf, payload);
+
+                old_us.sort_by(|a, b| a.total_cmp(b));
+                new_us.sort_by(|a, b| a.total_cmp(b));
+                let n = old_us.len();
+                let o50 = old_us[n / 2];
+                let o95 = old_us[(n * 95) / 100];
+                let n50 = new_us[n / 2];
+                let n95 = new_us[(n * 95) / 100];
+                println!(
+                    "REASSEMBLER_NO_ZERO {label} ({parts:3} parts) | old(zero-fill) P50={o50:6.2}us P95={o95:6.2}us | new(no-zero) P50={n50:6.2}us P95={n95:6.2}us | speedup={:.2}x (P95 {:.2}x)",
+                    o50 / n50.max(0.01),
+                    o95 / n95.max(0.01),
                 );
             }
         }
