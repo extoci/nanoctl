@@ -2184,9 +2184,7 @@ impl CaptureEncoder {
                 encoder_preference,
                 (initial_width, initial_height),
             )?;
-            let gpu_capture = encoder
-                .selected_hardware()
-                .is_some_and(|hardware| hardware.id == "media-foundation");
+            let gpu_capture = encoder.supports_gpu_capture();
             let capture =
                 start_capture(&monitor, stats, Some((max_width, max_height)), gpu_capture)?;
             (encoder, capture)
@@ -2287,9 +2285,7 @@ impl CaptureEncoder {
             &monitor,
             self.latest_frame.stats.clone(),
             None,
-            self.encoder
-                .selected_hardware()
-                .is_some_and(|hardware| hardware.id == "media-foundation"),
+            self.encoder.supports_gpu_capture(),
         )?;
         self.latest_frame.stopped.store(true, Ordering::Release);
         if let Some(old_recorder) = self.recorder.take() {
@@ -3160,11 +3156,17 @@ impl EncoderBackend {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn supports_gpu_capture(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| active.hardware.is_some() && active.encoder.supports_d3d11())
+        #[cfg(target_os = "windows")]
+        {
+            self.active
+                .as_ref()
+                .is_some_and(|active| active.hardware.is_some() && active.encoder.supports_d3d11())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     fn selected_hardware(&self) -> Option<&'static HardwareBackend> {
@@ -8108,6 +8110,54 @@ mod tests {
             missing_headers: false,
         });
         assert!(!capture.encoder.supports_gpu_capture());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn nvenc_hardware_backend_enables_gpu_capture() {
+        struct FakeD3d11Nvenc;
+
+        impl FrameEncoder for FakeD3d11Nvenc {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, _image: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                Ok(EncodedFrame {
+                    bytes: vec![0, 0, 0, 1, 0x65],
+                    width: 1920,
+                    height: 1080,
+                })
+            }
+            fn supports_d3d11(&self) -> bool {
+                true
+            }
+        }
+
+        let nvenc_backend = super::HARDWARE_BACKENDS
+            .iter()
+            .find(|backend| backend.id == "nvenc")
+            .expect("Windows NVENC hardware backend should be registered");
+        let encoder = EncoderBackend {
+            active: Some(super::ActiveEncoder {
+                hardware: Some(nvenc_backend),
+                encoder: Box::new(FakeD3d11Nvenc),
+                needs_initial_idr: false,
+            }),
+            remaining_hardware: &[],
+            preference: EncoderPreference::Auto,
+            settings: EncoderSettings {
+                codec: VideoCodec::Av1,
+                h264_high: false,
+                h264_cabac: false,
+                bitrate_kbps: 8_000,
+                max_fps: 60,
+                latency_mode: LatencyMode::Balanced,
+            },
+            dimensions: (1920, 1080),
+            network_constrained: false,
+        };
+        assert!(encoder.supports_gpu_capture());
     }
 
     #[cfg(target_os = "windows")]
