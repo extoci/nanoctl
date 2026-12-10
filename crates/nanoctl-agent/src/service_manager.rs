@@ -5,8 +5,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "macos"))]
 use serde::Deserialize;
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WindowsTaskStatus {
@@ -15,18 +17,22 @@ pub(crate) struct WindowsTaskStatus {
     pub sign_in_enabled: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn task_status() -> Result<Option<WindowsTaskStatus>> {
     task_status_platform()
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn set_sign_in_enabled(enabled: bool) -> Result<()> {
     set_sign_in_enabled_platform(enabled)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn start_task() -> Result<()> {
     start_task_platform()
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn running() -> Result<bool> {
     crate::service_control::service_is_running_default()
 }
@@ -112,21 +118,22 @@ fn start_task_platform() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn task_status_platform() -> Result<Option<WindowsTaskStatus>> {
     Ok(None)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn set_sign_in_enabled_platform(_enabled: bool) -> Result<()> {
     bail!("nanoctl service sign-in control is currently supported on Windows only")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn start_task_platform() -> Result<()> {
     bail!("nanoctl service control is currently supported on Windows only")
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn env_preference(name: &str) -> Result<Option<bool>> {
     let Some(value) = std::env::var_os(name) else {
         return Ok(None);
@@ -140,6 +147,7 @@ pub(crate) fn env_preference(name: &str) -> Result<Option<bool>> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| {
         matches!(
@@ -176,6 +184,7 @@ pub(crate) fn prompt_yes_no(question: &str, default: bool) -> Result<bool> {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -235,28 +244,319 @@ pub(crate) enum ServiceAction {
     Onboard { fresh_install: bool },
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn render_launchd_plist(binary_path: &Path) -> String {
+    let raw = binary_path.to_string_lossy();
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.nanoctl.agent</string>
+  <key>ProgramArguments</key>
+  <array><string>{escaped}</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>ThrottleInterval</key><integer>5</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_launchctl_pid(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        if let (Some("pid"), Some("="), Some(raw_pid)) =
+            (tokens.next(), tokens.next(), tokens.next())
+            && let Ok(pid) = raw_pid.parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod macos_service {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const LABEL: &str = "dev.nanoctl.agent";
+
+    fn home_dir() -> Result<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("HOME is not set"))
+    }
+
+    pub(super) fn plist_path() -> Result<PathBuf> {
+        Ok(home_dir()?
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.nanoctl.agent.plist"))
+    }
+
+    pub(super) fn installed_binary_paths() -> Result<Vec<PathBuf>> {
+        let home = home_dir()?;
+        Ok(vec![
+            home.join(".local").join("bin").join("nanoctl"),
+            home.join("Library")
+                .join("Application Support")
+                .join("nanoctl")
+                .join("bin")
+                .join("nanoctl"),
+        ])
+    }
+
+    fn resolved_service_binary() -> Result<PathBuf> {
+        for candidate in installed_binary_paths()? {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        std::env::current_exe().context("cannot determine nanoctl executable path")
+    }
+
+    fn gui_domain() -> Result<String> {
+        let output = Command::new("id")
+            .arg("-u")
+            .output()
+            .context("cannot determine current user ID")?;
+        if !output.status.success() {
+            bail!("`id -u` failed with status {}", output.status);
+        }
+        let uid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("unexpected user ID from `id -u`: {uid}");
+        }
+        Ok(format!("gui/{uid}"))
+    }
+
+    fn launchctl_print(target: &str) -> Result<Option<String>> {
+        let output = Command::new("launchctl")
+            .args(["print", target])
+            .output()
+            .context("cannot run launchctl")?;
+        if output.status.success() {
+            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn launchctl_run(args: &[&str]) -> Result<()> {
+        let output = Command::new("launchctl")
+            .args(args)
+            .output()
+            .with_context(|| format!("cannot run `launchctl {}`", args.join(" ")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
+            bail!("`launchctl {}` failed: {detail}", args.join(" "));
+        }
+        Ok(())
+    }
+
+    pub(super) fn bootout_if_loaded() -> Result<bool> {
+        let domain = gui_domain()?;
+        let target = format!("{domain}/{LABEL}");
+        if launchctl_print(&target)?.is_none() {
+            return Ok(false);
+        }
+        let _ = Command::new("launchctl")
+            .args(["bootout", &target])
+            .output();
+        Ok(true)
+    }
+
+    pub(super) async fn print_status() -> Result<()> {
+        let domain = gui_domain()?;
+        let target = format!("{domain}/{LABEL}");
+        let plist = plist_path()?;
+        let job_output = launchctl_print(&target)?;
+        let launchd_running = job_output
+            .as_deref()
+            .and_then(parse_launchctl_pid)
+            .is_some();
+        let running = launchd_running || crate::service_control::service_is_running_default()?;
+
+        println!("service: {}", if running { "running" } else { "stopped" });
+        if plist.is_file() {
+            println!("start when you sign in: on ({})", plist.display());
+        } else {
+            println!("start when you sign in: off");
+        }
+        if !running {
+            println!(
+                "Turn it on with `nanoctl service on`; turn it off with `nanoctl service off`."
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn service_on() -> Result<()> {
+        let domain = gui_domain()?;
+        let target = format!("{domain}/{LABEL}");
+        let plist = plist_path()?;
+        if let Some(parent) = plist.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        if !plist.is_file() {
+            let binary = resolved_service_binary()?;
+            let contents = render_launchd_plist(&binary);
+            fs::write(&plist, contents)
+                .with_context(|| format!("cannot write {}", plist.display()))?;
+            fs::set_permissions(&plist, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot set permissions on {}", plist.display()))?;
+        }
+        if launchctl_print(&target)?.is_none() {
+            let plist_str = plist.to_string_lossy().into_owned();
+            launchctl_run(&["bootstrap", &domain, &plist_str])?;
+        }
+        launchctl_run(&["kickstart", "-k", &target])?;
+        println!("nanoctl service is on. It will start when you sign in to macOS.");
+        Ok(())
+    }
+
+    pub(super) async fn service_off() -> Result<()> {
+        let booted_out = bootout_if_loaded()?;
+        let plist = plist_path()?;
+        if plist.is_file() {
+            fs::remove_file(&plist)
+                .with_context(|| format!("cannot remove {}", plist.display()))?;
+        }
+        let stopped = matches!(
+            crate::service_control::request_stop().await?,
+            crate::service_control::StopOutcome::Stopped
+        );
+        if booted_out || stopped {
+            println!("nanoctl service is off and the running agent was stopped.");
+        } else {
+            println!("nanoctl service is off; the agent was already stopped.");
+        }
+        println!("It will not start when you sign in to macOS.");
+        Ok(())
+    }
+
+    pub(super) async fn run_uninstall(
+        options: crate::windows_install::UninstallOptions,
+        config_path: &Path,
+    ) -> Result<()> {
+        if !options.yes && interactive_terminal() {
+            let prompt = if options.purge {
+                "Uninstall nanoctl, remove its LaunchAgent, and delete configuration and logs?"
+            } else {
+                "Uninstall nanoctl and remove its LaunchAgent?"
+            };
+            if !prompt_yes_no(prompt, false)? {
+                println!("Uninstallation cancelled.");
+                return Ok(());
+            }
+        }
+        let _ = bootout_if_loaded();
+        let _ = crate::service_control::request_stop().await;
+
+        let plist = plist_path()?;
+        if plist.exists() {
+            fs::remove_file(&plist)
+                .with_context(|| format!("cannot remove {}", plist.display()))?;
+        }
+        for binary in installed_binary_paths()? {
+            if binary.exists() {
+                fs::remove_file(&binary)
+                    .with_context(|| format!("cannot remove {}", binary.display()))?;
+            }
+        }
+        if options.purge {
+            if let Some(config_dir) = config_path.parent()
+                && config_dir.exists()
+            {
+                let _ = fs::remove_dir_all(config_dir);
+            }
+            if let Ok(home) = home_dir() {
+                let app_support = home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("nanoctl");
+                if app_support.exists() {
+                    let _ = fs::remove_dir_all(&app_support);
+                }
+            }
+            println!("nanoctl, its LaunchAgent, configuration, and logs were removed.");
+        } else {
+            println!("nanoctl and its LaunchAgent were removed; configuration was preserved.");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn run_macos_uninstall(
+    options: crate::windows_install::UninstallOptions,
+    config_path: &Path,
+) -> Result<()> {
+    macos_service::run_uninstall(options, config_path).await
+}
+
 pub(crate) async fn run_service_action(
     action: ServiceAction,
     explicit_config: Option<&Path>,
     config_path: &Path,
 ) -> Result<()> {
-    if !cfg!(windows) {
-        if matches!(action, ServiceAction::Status) {
-            println!("background service control is not implemented on this platform yet.");
-            return Ok(());
-        }
-        bail!("background service control is not implemented on this platform yet");
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (explicit_config, config_path);
+        return match action {
+            ServiceAction::Status => macos_service::print_status().await,
+            ServiceAction::On { .. } => macos_service::service_on().await,
+            ServiceAction::Off => macos_service::service_off().await,
+            ServiceAction::Onboard { .. } => Ok(()),
+        };
     }
-    match action {
-        ServiceAction::Status => print_status(config_path).await,
-        ServiceAction::On { auto_update } => {
-            service_on(explicit_config, config_path, auto_update).await
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !cfg!(windows) {
+            if matches!(action, ServiceAction::Status) {
+                println!("background service control is not implemented on this platform yet.");
+                return Ok(());
+            }
+            bail!("background service control is not implemented on this platform yet");
         }
-        ServiceAction::Off => service_off().await,
-        ServiceAction::Onboard { fresh_install } => onboard(config_path, fresh_install),
+        match action {
+            ServiceAction::Status => print_status(config_path).await,
+            ServiceAction::On { auto_update } => {
+                service_on(explicit_config, config_path, auto_update).await
+            }
+            ServiceAction::Off => service_off().await,
+            ServiceAction::Onboard { fresh_install } => onboard(config_path, fresh_install),
+        }
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn print_status(config_path: &Path) -> Result<()> {
     if let Some(exe) = crate::windows_install::uninstalled_current_exe() {
         println!(
@@ -293,6 +593,7 @@ async fn print_status(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn service_on(
     explicit_config: Option<&Path>,
     config_path: &Path,
@@ -369,6 +670,7 @@ async fn service_on(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn service_off() -> Result<()> {
     if task_status()?.is_some() {
         set_sign_in_enabled(false)?;
@@ -387,6 +689,7 @@ async fn service_off() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn onboard(config_path: &Path, fresh_install: bool) -> Result<()> {
     if config_path.exists() {
         crate::config::AgentConfig::load(config_path)?;
@@ -465,5 +768,25 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.contains("auto_update = false"));
         assert!(!written.contains("auto_update = true"));
+    }
+
+    #[test]
+    fn render_launchd_plist_escapes_xml_and_sets_label() {
+        let plist = render_launchd_plist(Path::new("/Users/a&b/<nanoctl>/bin/nanoctl"));
+        assert!(plist.contains("<key>Label</key><string>dev.nanoctl.agent</string>"));
+        assert!(plist.contains(
+            "<array><string>/Users/a&amp;b/&lt;nanoctl&gt;/bin/nanoctl</string><string>run</string></array>"
+        ));
+        assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+    }
+
+    #[test]
+    fn parse_launchctl_pid_reads_running_pid_only() {
+        let running = "gui/501/dev.nanoctl.agent = {\n\tstate = running\n\tpid = 4219\n}\n";
+        assert_eq!(parse_launchctl_pid(running), Some(4219));
+
+        let stopped = "gui/501/dev.nanoctl.agent = {\n\tstate = not running\n\tpid = 0\n}\n";
+        assert_eq!(parse_launchctl_pid(stopped), None);
+        assert_eq!(parse_launchctl_pid(""), None);
     }
 }

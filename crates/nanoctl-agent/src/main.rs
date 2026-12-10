@@ -348,7 +348,7 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Uninstall nanoctl, its background service, PATH entry, and Windows app registration (Windows).
+    /// Uninstall nanoctl and its background service.
     Uninstall {
         /// Also remove configuration files and logs.
         #[arg(long)]

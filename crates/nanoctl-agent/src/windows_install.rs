@@ -85,6 +85,7 @@ pub(crate) fn is_running_outside_install_root() -> bool {
     false
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn uninstalled_current_exe() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -102,6 +103,7 @@ pub(crate) fn uninstalled_current_exe() -> Option<PathBuf> {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn format_install_command(exe: &Path) -> String {
     format!("\"{}\" install", exe.display())
 }
@@ -320,10 +322,14 @@ pub(crate) async fn run_uninstall(options: UninstallOptions, config_path: &Path)
     {
         windows_impl::run_uninstall(options, config_path).await
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::service_manager::run_macos_uninstall(options, config_path).await
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (options, config_path);
-        bail!("native `nanoctl uninstall` is currently supported on Windows only")
+        bail!("native `nanoctl uninstall` is supported on Windows and macOS only")
     }
 }
 
