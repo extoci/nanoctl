@@ -26,6 +26,15 @@ impl VideoCodec {
         }
     }
 
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "h264" | "h.264" | "avc" => Self::H264,
+            "hevc" | "h265" | "h.265" => Self::Hevc,
+            "av1" | "av01" => Self::Av1,
+            _ => bail!("codec must be h264, hevc or av1"),
+        })
+    }
+
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {

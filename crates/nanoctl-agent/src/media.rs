@@ -891,7 +891,6 @@ impl CapturedFrame {
 }
 
 impl LatestFrame {
-    #[cfg(any(target_os = "linux", test))]
     fn replace(&self, frame: Frame) -> bool {
         self.replace_hint(frame, PixelFormat::Rgba, None, 0, None)
     }
@@ -906,7 +905,6 @@ impl LatestFrame {
             .unwrap_or_default()
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     fn replace_hint(
         &self,
         frame: Frame,
@@ -940,7 +938,6 @@ impl LatestFrame {
         )
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", test))]
     fn replace_impl(
         &self,
         frame: Frame,
@@ -4941,6 +4938,200 @@ pub fn run_smoke(
             .load(Ordering::Relaxed),
         x264_adapt_tier: adapt_state.map(|(tier, _)| tier),
         x264_adapt_switches: adapt_state.map_or(0, |(_, switches)| switches),
+    })
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct MediaBenchReport {
+    pub schema_version: u8,
+    pub agent_version: &'static str,
+    pub target_os: &'static str,
+    pub target_arch: &'static str,
+    pub codec: String,
+    pub backend: &'static str,
+    pub content: &'static str,
+    pub seed: u64,
+    pub width: u32,
+    pub height: u32,
+    pub requested_seconds: u64,
+    pub requested_fps: u16,
+    pub requested_bitrate_kbps: u32,
+    pub elapsed_milliseconds: u128,
+    pub frames: u64,
+    pub frames_per_second: f64,
+    pub encoded_bytes: u64,
+    pub average_bitrate_kbps: f64,
+    /// Wall-clock encode time per frame: the throughput ceiling for this codec
+    /// and backend on this machine. p99 is the frame budget worst case.
+    pub encode_p50_milliseconds: f64,
+    pub encode_p95_milliseconds: f64,
+    pub encode_p99_milliseconds: f64,
+    /// Content generation time per frame. Must stay far below encode time or
+    /// the harness is measuring the generator instead of the encoder.
+    pub generate_p50_milliseconds: f64,
+    pub generate_max_milliseconds: f64,
+    pub color_convert_mean_milliseconds: f64,
+    pub keyframes: u64,
+    pub au_p50_bytes: u64,
+    pub au_max_bytes: u64,
+    pub fresh_frames: u64,
+    /// Optional Y+U+V PSNR where the in-process decoder supports the codec
+    /// (H.264 only); AV1 quality analysis happens offline from the bitstream.
+    pub psnr_p50_db: Option<f64>,
+    pub psnr_p05_db: Option<f64>,
+}
+
+/// Encodes deterministic gaming-realistic synthetic content through the real
+/// capture/convert/encode pipeline. Unlike media-smoke this does not depend on
+/// what the host desktop happens to show, so codec and backend comparisons are
+/// reproducible across machines and runs.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench(
+    quality: &QualityConfig,
+    codec: VideoCodec,
+    seconds: u64,
+    width: u32,
+    height: u32,
+    seed: u64,
+    bitstream_out: Option<&std::path::Path>,
+    measure_psnr: bool,
+) -> Result<MediaBenchReport> {
+    if !(1..=600).contains(&seconds) {
+        bail!("media bench duration must be between 1 and 600 seconds");
+    }
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        bail!("media bench dimensions must be non-zero and even");
+    }
+    let fps = effective_max_fps(quality.max_fps);
+    let stats = Arc::new(PipelineStats::default());
+    let latest_frame = Arc::new(LatestFrame {
+        stats: stats.clone(),
+        ..Default::default()
+    });
+    let mut encoder = CaptureEncoder::from_injected(
+        width,
+        height,
+        latest_frame,
+        quality.max_bitrate_kbps,
+        fps,
+        width,
+        height,
+        quality.latency_mode,
+        quality.encoder,
+        codec,
+        false,
+        false,
+    )?;
+    if measure_psnr {
+        encoder.enable_psnr_probe()?;
+    }
+    let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, seed);
+    let mut bitstream = match bitstream_out {
+        Some(path) => Some(
+            std::fs::File::create(path)
+                .with_context(|| format!("cannot write bitstream {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(seconds);
+    let mut frames = 0_u64;
+    let mut encoded_bytes = 0_u64;
+    let mut keyframes = 0_u64;
+    let mut fresh_frames = 0_u64;
+    let mut au_sizes: Vec<u64> = Vec::new();
+    let mut encode_micros: Vec<u64> = Vec::new();
+    let mut generate_micros: Vec<u64> = Vec::new();
+    while Instant::now() < deadline {
+        let generate_started = Instant::now();
+        let rgba = scene.next_frame().to_vec();
+        let generate_elapsed = generate_started.elapsed();
+        if generate_micros.len() < MAX_TIMING_SAMPLES {
+            generate_micros.push(generate_elapsed.as_micros().min(u128::from(u64::MAX)) as u64);
+        }
+        if !encoder
+            .latest_frame
+            .replace(Frame::new(width, height, rgba))
+        {
+            bail!("injected capture stopped accepting frames");
+        }
+        let (frame, timing, fresh) = encoder.next_access_unit_with_timings(width, height)?;
+        if fresh {
+            fresh_frames += 1;
+        }
+        if encode_micros.len() < MAX_TIMING_SAMPLES {
+            encode_micros.push(timing.encode.as_micros().min(u128::from(u64::MAX)) as u64);
+        }
+        if frame.bytes.is_empty() {
+            continue;
+        }
+        if crate::codec::is_keyframe(codec, &frame.bytes) {
+            keyframes += 1;
+        }
+        if let Some(out) = bitstream.as_mut() {
+            use std::io::Write;
+            out.write_all(&frame.bytes)
+                .context("cannot write encoded bitstream")?;
+        }
+        encoded_bytes += frame.bytes.len() as u64;
+        if au_sizes.len() < MAX_TIMING_SAMPLES {
+            au_sizes.push(frame.bytes.len() as u64);
+        }
+        frames += 1;
+    }
+    let elapsed = started.elapsed();
+    let elapsed_seconds = elapsed.as_secs_f64().max(f64::EPSILON);
+    let backend = encoder.encoder.name();
+    let psnr = encoder
+        .psnr_report()
+        .map(|(decoded, samples)| (decoded, samples.to_vec()));
+    let encode_ms: Vec<f64> = encode_micros.iter().map(|v| *v as f64 / 1_000.0).collect();
+    let generate_ms: Vec<f64> = generate_micros
+        .iter()
+        .map(|v| *v as f64 / 1_000.0)
+        .collect();
+    Ok(MediaBenchReport {
+        schema_version: 1,
+        agent_version: env!("CARGO_PKG_VERSION"),
+        target_os: std::env::consts::OS,
+        target_arch: std::env::consts::ARCH,
+        codec: codec.label().to_owned(),
+        backend,
+        content: "gaming-synthetic-v1",
+        seed,
+        width,
+        height,
+        requested_seconds: seconds,
+        requested_fps: fps,
+        requested_bitrate_kbps: quality.max_bitrate_kbps,
+        elapsed_milliseconds: elapsed.as_millis(),
+        frames,
+        frames_per_second: frames as f64 / elapsed_seconds,
+        encoded_bytes,
+        average_bitrate_kbps: encoded_bytes as f64 * 8.0 / elapsed_seconds / 1_000.0,
+        encode_p50_milliseconds: percentile_f64(&encode_ms, 0.50),
+        encode_p95_milliseconds: percentile_f64(&encode_ms, 0.95),
+        encode_p99_milliseconds: percentile_f64(&encode_ms, 0.99),
+        generate_p50_milliseconds: percentile_f64(&generate_ms, 0.50),
+        generate_max_milliseconds: generate_ms.iter().copied().fold(0.0, f64::max),
+        color_convert_mean_milliseconds: if frames > 0 {
+            encoder.color_convert_ns() as f64 / frames as f64 / 1_000_000.0
+        } else {
+            0.0
+        },
+        keyframes,
+        au_p50_bytes: percentile_f64(
+            &au_sizes.iter().map(|size| *size as f64).collect::<Vec<_>>(),
+            0.50,
+        ) as u64,
+        au_max_bytes: au_sizes.iter().copied().max().unwrap_or(0),
+        fresh_frames,
+        psnr_p50_db: psnr
+            .as_ref()
+            .and_then(|(d, s)| (*d > 0).then(|| percentile_f64(s, 0.50))),
+        psnr_p05_db: psnr
+            .as_ref()
+            .and_then(|(d, s)| (*d > 0).then(|| percentile_f64(s, 0.05))),
     })
 }
 
