@@ -1,0 +1,312 @@
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr::NonNull;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use openh264::formats::YUVSource;
+
+use super::{EncodedFrame, FrameEncoder, I420Frame, PixelFormat, RgbaFrame};
+
+unsafe extern "C" {
+    fn nano_svt_av1_open(
+        width: c_int,
+        height: c_int,
+        kbps: c_int,
+        fps: c_int,
+        preset: c_int,
+        library: *const c_char,
+    ) -> *mut c_void;
+    fn nano_svt_av1_close(context: *mut c_void);
+    fn nano_svt_av1_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
+    fn nano_svt_av1_encode(
+        context: *mut c_void,
+        y: *const u8,
+        u: *const u8,
+        v: *const u8,
+        pts: i64,
+        keyframe: c_int,
+        bytes: *mut *const u8,
+    ) -> c_int;
+}
+
+fn default_preset(dimensions: (u32, u32)) -> c_int {
+    if let Ok(value) = std::env::var("NANOCTL_SVT_AV1_PRESET")
+        && let Ok(preset) = value.parse::<i32>()
+    {
+        return preset;
+    }
+    // Preset 10 is the measured realtime point for low-delay 1080p60 software
+    // encoding on an eight-core-class host; smaller frames can afford preset 8.
+    if u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080 {
+        10
+    } else {
+        8
+    }
+}
+
+struct Active {
+    handle: NonNull<c_void>,
+    dimensions: (u32, u32),
+}
+
+impl Active {
+    fn new(dimensions: (u32, u32), bitrate_kbps: u32, max_fps: u16) -> Result<Self> {
+        let (width, height) = dimensions;
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            bail!("SVT-AV1 dimensions must be non-zero and even");
+        }
+        // SAFETY: Only scalar parameters enter the shim. A successful open transfers
+        // ownership of one opaque encoder to us.
+        let handle = unsafe {
+            nano_svt_av1_open(
+                width.try_into().context("SVT-AV1 width overflows")?,
+                height.try_into().context("SVT-AV1 height overflows")?,
+                bitrate_kbps
+                    .try_into()
+                    .context("SVT-AV1 bitrate overflows")?,
+                max_fps.into(),
+                default_preset(dimensions),
+                std::ptr::null::<c_char>(),
+            )
+        };
+        Ok(Self {
+            handle: NonNull::new(handle).context(
+                "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize",
+            )?,
+            dimensions,
+        })
+    }
+
+    fn encode(&mut self, yuv: &I420Frame, pts: i64, keyframe: bool) -> Result<Vec<u8>> {
+        if yuv.dimensions() != (self.dimensions.0 as usize, self.dimensions.1 as usize) {
+            bail!("I420 buffer does not match SVT-AV1 dimensions");
+        }
+        let mut bytes = std::ptr::null();
+        // SAFETY: All three planes match this encoder's dimensions and remain alive during
+        // the synchronous call. The shim copies input; output remains valid until its next
+        // call, so it is copied into an owned Vec before returning.
+        let length = unsafe {
+            nano_svt_av1_encode(
+                self.handle.as_ptr(),
+                yuv.y().as_ptr(),
+                yuv.u().as_ptr(),
+                yuv.v().as_ptr(),
+                pts,
+                keyframe.into(),
+                &mut bytes,
+            )
+        };
+        if length <= 0 || bytes.is_null() {
+            bail!("SVT-AV1 failed to produce an immediate temporal unit: {length}");
+        }
+        // SAFETY: The shim returns length bytes in its own reused buffer; copy them before
+        // another encode can invalidate the pointer.
+        Ok(unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec())
+    }
+
+    fn apply_bitrate(&mut self, kbps: u32) -> Result<()> {
+        // SAFETY: The handle is exclusively borrowed and the shim consumes one scalar.
+        let result = unsafe {
+            nano_svt_av1_bitrate(
+                self.handle.as_ptr(),
+                kbps.try_into().context("SVT-AV1 bitrate overflows")?,
+            )
+        };
+        if result < 0 {
+            bail!("SVT-AV1 bitrate reinit failed: {result}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // SAFETY: This is the sole owner; close releases the encoder before its library.
+        unsafe { nano_svt_av1_close(self.handle.as_ptr()) };
+    }
+}
+
+/// Software AV1 encoder backed by a runtime-loaded libSvtAv1Enc. The shim
+/// degrades gracefully when the library is absent, so binaries can compile
+/// this in without a hard dependency: hosts with AV1 hardware encoders still
+/// prefer those, and hosts without them withdraw AV1 exactly as before.
+pub struct SvtAv1Encoder {
+    active: Active,
+    bitrate_kbps: u32,
+    max_fps: u16,
+    force_idr: bool,
+    pts: i64,
+    yuv: Option<I420Frame>,
+    color_convert_ns: u64,
+}
+
+impl SvtAv1Encoder {
+    pub fn new(bitrate_kbps: u32, max_fps: u16, dimensions: (u32, u32)) -> Result<Self> {
+        Ok(Self {
+            active: Active::new(dimensions, bitrate_kbps, max_fps)?,
+            bitrate_kbps,
+            max_fps,
+            force_idr: true,
+            pts: 0,
+            yuv: None,
+            color_convert_ns: 0,
+        })
+    }
+
+    fn encode_inner(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<EncodedFrame> {
+        let dimensions = (image.width(), image.height());
+        if self.active.dimensions != dimensions {
+            self.active = Active::new(dimensions, self.bitrate_kbps, self.max_fps)?;
+            self.yuv = None;
+            self.force_idr = true;
+        }
+        let color_started = Instant::now();
+        if self.yuv.is_none() {
+            self.yuv = Some(I420Frame::new(
+                dimensions.0 as usize,
+                dimensions.1 as usize,
+            )?);
+        }
+        let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
+        yuv.read_pixels(image.as_raw(), format)?;
+        self.color_convert_ns = color_started.elapsed().as_nanos() as u64;
+
+        let keyframe = std::mem::take(&mut self.force_idr);
+        let bytes = self.active.encode(yuv, self.pts, keyframe)?;
+        self.pts += 1;
+        Ok(EncodedFrame {
+            bytes,
+            width: dimensions.0,
+            height: dimensions.1,
+        })
+    }
+}
+
+impl FrameEncoder for SvtAv1Encoder {
+    fn force_keyframe(&mut self) {
+        self.force_idr = true;
+    }
+
+    fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
+        self.active.apply_bitrate(target_kbps)?;
+        self.bitrate_kbps = target_kbps;
+        // The shim reinitialises the encoder for a bitrate change; the first
+        // frame out of a fresh encoder must be a keyframe or the reference
+        // chain the decoder holds is meaningless.
+        self.force_idr = true;
+        Ok(())
+    }
+
+    fn color_convert_ns(&self) -> u64 {
+        self.color_convert_ns
+    }
+
+    fn encode_format(
+        &mut self,
+        image: &RgbaFrame<'_>,
+        format: PixelFormat,
+    ) -> Result<EncodedFrame> {
+        self.encode_inner(image, format)
+    }
+
+    fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+        self.encode_inner(image, PixelFormat::Rgba)
+    }
+
+    fn software_backend(&self) -> (&'static str, &'static str) {
+        ("SVT-AV1", "software-svt-av1")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_scales_with_resolution() {
+        assert_eq!(default_preset((64, 64)), 8);
+        assert_eq!(default_preset((1920, 1080)), 10);
+    }
+
+    fn moving_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let offset = (y * width as usize + x) * 4;
+                rgba[offset] = ((x + frame as usize) % 256) as u8;
+                rgba[offset + 1] = ((y * 3 + frame as usize * 5) % 256) as u8;
+                rgba[offset + 2] = ((x * y / 4 + frame as usize) % 256) as u8;
+                rgba[offset + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    /// Encodes real frames when libSvtAv1Enc is installed; skips cleanly where
+    /// it is not, so machines without the library still run the test suite.
+    #[test]
+    fn encodes_parseable_temporal_units_with_forced_keyframes() {
+        let (width, height) = (64, 64);
+        let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        };
+        let mut outputs = Vec::new();
+        for frame in 0..12u32 {
+            if frame == 6 {
+                encoder.force_keyframe();
+            }
+            let rgba = moving_frame(width, height, frame);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            let encoded = encoder.encode(&image).expect("encode must succeed");
+            outputs.push(encoded.bytes);
+        }
+        assert_eq!(outputs.len(), 12);
+        let first = crate::codec::inspect_av1_access_unit(&outputs[0]).expect("first unit parses");
+        assert!(first.coded_keyframe, "first frame must be a keyframe");
+        assert!(
+            first.sequence_header.is_some(),
+            "first unit must carry the sequence header"
+        );
+        let sixth = crate::codec::inspect_av1_access_unit(&outputs[6]).expect("forced unit parses");
+        assert!(sixth.coded_keyframe, "forced keyframe must be coded as one");
+        for (index, bytes) in outputs.iter().enumerate() {
+            let info = crate::codec::inspect_av1_access_unit(bytes)
+                .unwrap_or_else(|error| panic!("temporal unit {index} must parse: {error}"));
+            assert!(info.frames >= 1, "temporal unit {index} must code a frame");
+        }
+        crate::codec::is_keyframe(crate::codec::VideoCodec::Av1, &outputs[0]);
+        assert!(crate::codec::is_keyframe(
+            crate::codec::VideoCodec::Av1,
+            &outputs[0]
+        ));
+        assert!(!crate::codec::is_keyframe(
+            crate::codec::VideoCodec::Av1,
+            &outputs[1]
+        ));
+    }
+
+    #[test]
+    fn bitrate_retarget_keeps_encoding() {
+        let (width, height) = (64, 64);
+        let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        };
+        for frame in 0..6u32 {
+            let rgba = moving_frame(width, height, frame);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            encoder.encode(&image).expect("encode must succeed");
+        }
+        encoder
+            .set_bitrate(1200)
+            .expect("bitrate reinit must succeed");
+        let rgba = moving_frame(width, height, 7);
+        let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+        let encoded = encoder
+            .encode(&image)
+            .expect("post-reinit encode must succeed");
+        let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
+        assert!(info.coded_keyframe, "reinit must restart with a keyframe");
+    }
+}
