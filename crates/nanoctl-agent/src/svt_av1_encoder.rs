@@ -288,7 +288,10 @@ impl SvtAv1Encoder {
             // Intra-only keyframes cost 3-6x a delta frame; feeding them into
             // the adaptation signal would false-trigger speed steps.
         } else if let Some(preset) = self.adaptive.observe(encode_ns) {
-            tracing::info!(
+            // debug rather than info: media-bench writes machine-readable
+            // JSON to stdout, and per-run adaptation events are diagnostic
+            // detail, not operational signal.
+            tracing::debug!(
                 preset,
                 encode_ms = encode_ns / 1_000_000,
                 "SVT-AV1 adaptive preset switch"
