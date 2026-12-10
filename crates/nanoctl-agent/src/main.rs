@@ -425,6 +425,10 @@ enum Command {
         /// Write the concatenated encoded bitstream here for offline quality analysis.
         #[arg(long)]
         bitstream_out: Option<PathBuf>,
+        /// Stop after exactly this many generated frames instead of only the time limit.
+        /// Fixed counts make quality comparisons across codecs frame-aligned.
+        #[arg(long)]
+        frames: Option<u64>,
         /// Also decode each access unit in-process and report PSNR (H.264 only).
         #[arg(long)]
         psnr: bool,
@@ -879,6 +883,7 @@ async fn run(cli: Cli) -> Result<()> {
             height,
             seed,
             bitstream_out,
+            frames,
             bitrate_kbps,
             fps,
             encoder,
@@ -910,6 +915,7 @@ async fn run(cli: Cli) -> Result<()> {
                 height,
                 seed,
                 bitstream_out.as_deref(),
+                frames,
                 psnr,
             )?;
             if json {

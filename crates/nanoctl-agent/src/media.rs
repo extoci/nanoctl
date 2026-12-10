@@ -4994,6 +4994,7 @@ pub fn run_bench(
     height: u32,
     seed: u64,
     bitstream_out: Option<&std::path::Path>,
+    max_frames: Option<u64>,
     measure_psnr: bool,
 ) -> Result<MediaBenchReport> {
     if !(1..=600).contains(&seconds) {
@@ -5042,7 +5043,9 @@ pub fn run_bench(
     let mut au_sizes: Vec<u64> = Vec::new();
     let mut encode_micros: Vec<u64> = Vec::new();
     let mut generate_micros: Vec<u64> = Vec::new();
-    while Instant::now() < deadline {
+    let mut iterations = 0_u64;
+    while Instant::now() < deadline && max_frames.is_none_or(|max| iterations < max) {
+        iterations += 1;
         let generate_started = Instant::now();
         let rgba = scene.next_frame().to_vec();
         let generate_elapsed = generate_started.elapsed();
