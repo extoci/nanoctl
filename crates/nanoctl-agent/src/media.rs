@@ -202,6 +202,7 @@ impl NativeVideoFrame {
     /// no range conversion. Software encoders consuming I420 use this to skip
     /// the NV12 -> BGRA -> I420 roundtrip the CPU fallback otherwise pays
     /// twice per frame.
+    #[cfg(feature = "svt-av1")]
     pub(crate) fn copy_nv12_into(&self, yuv: &mut I420Frame) -> Result<()> {
         use objc2_core_video::{
             CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
@@ -1679,7 +1680,7 @@ struct SoftwareEncoder {
     cabac_encode_time_override_ns: Option<u64>,
 }
 
-struct I420Frame {
+pub(crate) struct I420Frame {
     width: usize,
     height: usize,
     bytes: Vec<u8>,
