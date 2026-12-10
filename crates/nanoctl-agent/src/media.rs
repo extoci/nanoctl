@@ -1278,6 +1278,13 @@ pub(crate) trait FrameEncoder {
     fn buffered_frames(&self) -> usize {
         0
     }
+    /// If the encoder already classified whether its most recently returned
+    /// non-empty frame is a decodable keyframe (including required parameter
+    /// sets / AV1 sequence header), returns `Some(bool)` so the producer loop
+    /// can skip re-scanning the encoded bitstream.
+    fn last_frame_is_keyframe(&self) -> Option<bool> {
+        None
+    }
 
     fn software_backend(&self) -> (&'static str, &'static str) {
         ("OpenH264", "software-openh264")
@@ -3175,6 +3182,12 @@ impl EncoderBackend {
         self.active
             .as_ref()
             .map_or(0, |active| active.encoder.buffered_frames())
+    }
+
+    fn last_frame_is_keyframe(&self) -> Option<bool> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.encoder.last_frame_is_keyframe())
     }
 
     fn name(&self) -> &'static str {
@@ -5633,7 +5646,10 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
-                    let frame_is_idr = is_keyframe(quality.codec, &frame.bytes);
+                    let frame_is_idr = encoder
+                        .encoder
+                        .last_frame_is_keyframe()
+                        .unwrap_or_else(|| is_keyframe(quality.codec, &frame.bytes));
                     if frame_is_idr {
                         last_idr_at = Instant::now();
                     }

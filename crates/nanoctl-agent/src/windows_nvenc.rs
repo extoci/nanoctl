@@ -54,6 +54,7 @@ unsafe extern "C" {
         force_keyframe: c_int,
         callback: extern "C" fn(*mut c_void, *const u8, usize),
         user: *mut c_void,
+        is_idr_out: *mut c_int,
         error: *mut c_char,
         len: usize,
     ) -> c_int;
@@ -116,6 +117,7 @@ pub struct WindowsNvencEncoder {
     latency_mode: LatencyMode,
     timestamp: u64,
     force_keyframe: bool,
+    last_frame_is_keyframe: Option<bool>,
     nv12_scratch: Vec<u8>,
 }
 
@@ -140,6 +142,7 @@ impl WindowsNvencEncoder {
             latency_mode,
             timestamp: 0,
             force_keyframe: false,
+            last_frame_is_keyframe: None,
             nv12_scratch: Vec::new(),
         };
         let probe_device = GpuDevice::create().context("cannot create D3D11 device for NVENC")?;
@@ -198,11 +201,13 @@ impl WindowsNvencEncoder {
     }
 
     fn encode_registered_surface(&mut self, width: u32, height: u32) -> Result<EncodedFrame> {
+        self.last_frame_is_keyframe = None;
         let session = self
             .session
             .as_ref()
             .context("Windows NVENC session is not initialized")?;
         let mut bytes = Vec::new();
+        let mut is_idr: c_int = 0;
         let mut error = [0 as c_char; ERROR_BUFFER_LEN];
         let status = unsafe {
             nanoctl_win_nvenc_encode(
@@ -211,6 +216,7 @@ impl WindowsNvencEncoder {
                 c_int::from(self.force_keyframe),
                 copy_encoded_output,
                 (&mut bytes as *mut Vec<u8>).cast(),
+                &mut is_idr,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -220,6 +226,10 @@ impl WindowsNvencEncoder {
         }
         self.timestamp = self.timestamp.wrapping_add(1);
         self.force_keyframe = false;
+        // Delta frames (99%+ of frames) are guaranteed non-keyframes directly from
+        // NVENC's lock.pictureType, skipping bitstream scanning in media.rs. On IDRs,
+        // return None so media.rs still verifies in-band sequence headers / SPS+PPS.
+        self.last_frame_is_keyframe = (is_idr == 0).then_some(false);
         Ok(EncodedFrame {
             bytes,
             width,
@@ -306,10 +316,15 @@ impl FrameEncoder for WindowsNvencEncoder {
     fn device_lost(&mut self) {
         self.session = None;
         self.force_keyframe = true;
+        self.last_frame_is_keyframe = None;
     }
 
     fn force_keyframe(&mut self) {
         self.force_keyframe = true;
+    }
+
+    fn last_frame_is_keyframe(&self) -> Option<bool> {
+        self.last_frame_is_keyframe
     }
 
     fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
