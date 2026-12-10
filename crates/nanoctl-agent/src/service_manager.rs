@@ -529,12 +529,18 @@ pub(crate) async fn run_service_action(
     #[cfg(target_os = "macos")]
     {
         let _ = (explicit_config, config_path);
-        return match action {
+        match action {
             ServiceAction::Status => macos_service::print_status().await,
-            ServiceAction::On { .. } => macos_service::service_on().await,
+            ServiceAction::On { auto_update } => {
+                let _ = auto_update;
+                macos_service::service_on().await
+            }
             ServiceAction::Off => macos_service::service_off().await,
-            ServiceAction::Onboard { .. } => Ok(()),
-        };
+            ServiceAction::Onboard { fresh_install } => {
+                let _ = fresh_install;
+                Ok(())
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
