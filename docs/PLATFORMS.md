@@ -1,104 +1,80 @@
 # Platforms
 
-All platforms need an interactive desktop user, Tailscale installed/running, and
-network policy allowing the agent's TCP port (7337 by default) plus WebRTC UDP.
-No platform needs nanoctl enrollment or a keyring credential.
-The agent discovers the Tailscale CLI on PATH, at the standard macOS app path or
-Windows Program Files path, with `tailnet.tailscale_cli` as an override.
+Hosts require an interactive desktop user session, Tailscale running and signed
+in, and network/firewall policy allowing the agent's TCP port (7337 by default)
+plus direct UDP media traffic. No enrollment or keyring credential is needed.
+The agent locates the Tailscale CLI on `PATH`, at the standard macOS app path,
+or in Windows Program Files (override with `tailnet.tailscale_cli`).
 
-## Windows
+## Windows (x64)
 
-Target Windows 10 1903+ / Windows 11. The public installer places the binary under
-`%LOCALAPPDATA%\nanoctl` and registers a hidden, non-elevated interactive-user
-Scheduled Task via `wscript.exe`. Logs are owner-protected. PID/version/token ready
-markers and startup stability checks gate transactional upgrades.
+Targets Windows 10 1903+ and Windows 11. The installer places `nanoctl.exe`
+under `%LOCALAPPDATA%\nanoctl`, adds it to user `PATH`, registers Installed
+Apps uninstall metadata, and creates a hidden, non-elevated interactive-user
+Scheduled Task (`nanoctl Agent`). Logs are owner-protected. PID/version/token
+ready markers and startup stability checks gate transactional updates.
 
-The managed `packaging/windows/install-service.ps1` helper supports Program Files
-deployments but still runs capture/input in the interactive user's task, not Session 0.
-Config/task owner checks reject cross-user migration; legacy Administrators-owned
-config repair requires elevating the same user. Existing config remains unchanged.
-Old Windows Credential Manager entries are deleted best-effort.
+DXGI Desktop Duplication / Windows.Graphics.Capture supplies frames, hardware
+NVENC or Media Foundation encodes video (with OpenH264 software fallback),
+WASAPI loopback captures system audio, and [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)
+provides virtual Xbox 360 and DualShock 4 gamepads. Secure desktop, sign-in
+screens, and elevated UAC prompts remain restricted by Windows session
+isolation.
 
-Windows.Graphics.Capture supplies frames, enigo supplies input, and hardware Media
-Foundation H.264 is preferred. Secure desktop, sign-in screens
-and elevated application control remain restricted. Direct zero-copy D3D11 capture
-is not a claimed capability.
+## macOS (Apple Silicon)
 
-## macOS
-
-Target macOS 14+. A per-user LaunchAgent keeps capture/input in the correct login
-session. Grant Screen Recording and Accessibility to the installed binary; permission
-cannot be silently granted by the installer. Tailscale's CLI can be discovered at
+Targets macOS 14+ on Apple Silicon. A per-user LaunchAgent keeps capture and
+input inside the logged-in GUI session. Grant **Screen Recording** and
+**Accessibility** to `~/.local/bin/nanoctl` in **System Settings → Privacy &
+Security**; macOS does not allow installers to grant these silently. The
+Tailscale CLI is discovered automatically at
 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
 
-macOS 15+ prefers low-queue-depth ScreenCaptureKit, including cursor and click highlights.
-macOS 14 and ScreenCaptureKit startup failures use the existing AVCapture backend.
-Both paths copy frames and feed real-time hardware VideoToolbox H.264.
-Legacy Keychain entry deletion is best-effort and is not needed for normal operation.
-
-## Linux
-
-The installer registers a systemd user service. Run it in the graphical user's session,
-not as root. X11 and PipeWire/Wayland capture support depend on the desktop environment
-and permissions. Wayland portal input/restore-token integration is not a blanket promise
-of unattended input support. X11 is a weaker input-isolation environment.
-
-The encoder tries VA-API first, then NVIDIA NVENC. VA-API needs a writable render
-device and an H.264 encode-capable driver. NVENC needs an encode-capable NVIDIA GPU
-and driver libraries (`libcuda.so.1` and `libnvidia-encode.so.1`) supporting the
-NVENC API used at build time; a CUDA toolkit is not required at runtime. To build the
-Linux media binary, install `libva-dev` and `libffmpeg-nvenc-dev` on Debian/Ubuntu
-(libva and nv-codec-headers on other distributions). Direct DMA-BUF zero-copy is not claimed.
-Legacy Linux keyutils credentials are invalidated best-effort when `keyctl` is available.
+macOS 15+ uses low-queue-depth ScreenCaptureKit (including cursor), falling
+back to AVCapture on macOS 14 or startup failure. VideoToolbox provides
+real-time hardware encoding.
 
 ## Encoder selection
 
-`quality.encoder = "auto"` (default) tries the native encoder first, then uses
-OpenH264 if hardware is unavailable or fails during encoding or reconfiguration.
-After a switch, the replacement starts with a new keyframe and stays active
-for that session. Set `"hardware"` to fail instead of using OpenH264, or
-`"software"` to skip hardware entirely. `nanoctl doctor` reports the selected
-backend at probe time; the media smoke report shows the backend that actually encoded.
+`quality.encoder = "auto"` (default) tries the native hardware encoder first
+and falls back to OpenH264 if hardware is unavailable or fails during encoding
+or reconfiguration. After a fallback, the replacement starts with a fresh
+keyframe and stays active for that session. Set `"hardware"` to fail instead of
+using software encoding, or `"software"` to skip hardware. `nanoctl doctor`
+reports the probed backend.
 
 ## Codec selection
 
-`quality.codec = "auto"` (default) streams the most efficient codec that the host can
-encode in hardware and the browser decodes in hardware: AV1, then HEVC, then H.264.
-The viewer orders its WebRTC offer from `MediaCapabilities.decodingInfo`, so a browser
-without a hardware AV1 decoder is not handed a 4K software AV1 decode. The viewer's
-**Video codec** buttons override this per browser (stored locally; switching reconnects).
-`"av1"`, `"hevc"` or `"h264"` in the config sets the host preference instead of the
-browser order. H.264 is always available through the software fallback.
+`quality.codec = "auto"` (default) negotiates the most efficient codec both the
+host encoder and native client hardware decoder support: AV1, then HEVC, then
+H.264. Clients can override the preferred codec per host in stream settings.
+Setting `"av1"`, `"hevc"`, or `"h264"` in host config pins the host preference.
+H.264 is always available through software fallback.
 
-At startup the agent opens a short-lived native encoder for each advanced codec and only
-advertises codecs that opened (`capabilities.codecs`). If an AV1/HEVC encoder later fails,
-that codec is withdrawn for the rest of the process and the next session negotiates H.264.
+At startup the agent probes each advanced codec and only advertises codecs that
+opened cleanly (`capabilities.codecs`). If an AV1/HEVC encoder later fails, it
+is withdrawn for the rest of the process and subsequent sessions negotiate
+H.264.
 
-| Codec | Linux                                                   | Windows                                                                    | macOS                  |
-| ----- | ------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------- |
-| AV1   | NVENC (RTX 40 or newer; agent built with NVENC SDK 12+) | Media Foundation hardware MFT (RTX 40, Intel Arc, Radeon RX 7000 or newer) | —                      |
-| HEVC  | NVENC (GTX 900 or newer)                                | Media Foundation hardware MFT                                              | —                      |
-| H.264 | VA-API, NVENC, OpenH264/x264                            | Media Foundation, OpenH264                                                 | VideoToolbox, OpenH264 |
-
-Browser decode support varies: Chromium-based browsers decode AV1 and, on hardware with
-a decoder, HEVC; Safari decodes HEVC and, on M3/A17 or newer, AV1.
+| Codec | Windows                                                       | macOS                  |
+| ----- | ------------------------------------------------------------- | ---------------------- |
+| AV1   | NVENC / Media Foundation hardware MFT (RTX 40, Arc, RX 7000+) | —                      |
+| HEVC  | NVENC / Media Foundation hardware MFT                         | VideoToolbox           |
+| H.264 | NVENC, Media Foundation, OpenH264                             | VideoToolbox, OpenH264 |
 
 ## Frame rate and bitrate
 
-`[quality] max_fps` (24–240; the default 0 follows the primary display's refresh rate, or 60 when unknown) and `max_bitrate_kbps` are the host's ceilings.
-The adaptive controller stays below both. It ramps bitrate from the link estimate and
-lowers frame rate only when bitrate drops below 2.5 Mbps.
-The viewer's Frame rate and Bitrate buttons send `{"type":"quality","maxFps":30,
-"maxBitrateKbps":10000}` on the reliable control channel. These caps apply live without
-renegotiating, also apply in view-only sessions, and are clamped to the host ceilings.
-"Max" removes the viewer cap. macOS capture follows the display refresh rate (up to
-240 Hz) instead of a fixed 60 Hz.
+`[quality] max_fps` (24–240; default `0` follows the primary display's refresh
+rate, or 60 when unknown) and `max_bitrate_kbps` set the host ceilings. The
+adaptive rate controller stays below both, ramping bitrate with link headroom
+and lowering frame rate only under severe congestion.
 
-## Browser and HTTPS
+Clients can send live frame-rate and bitrate caps on the control channel
+without reconnecting (clamped to host ceilings). macOS capture follows the
+display refresh rate up to 240 Hz.
 
-Use a current WebRTC browser; automated coverage is Chromium.
-Native HTTPS uses `tailscale cert` after HTTPS is enabled in the tailnet admin console,
-with warned HTTP fallback if issuance fails. WireGuard encrypts either, but keyboard lock
-requires a supporting browser, secure context and fullscreen.
-The viewer adapts to missing capture/input capability and view-only authorization.
-See [setup](SETUP.md), [security](SECURITY.md) and [testing](TESTING.md).
+## Native clients and HTTPS
+
+Native clients (iOS 17+ and Desktop Preview) require valid HTTPS certificates
+issued via `tailscale cert` for the host's MagicDNS hostname. See
+[Setup](SETUP.md), [Security](SECURITY.md), and [Testing](TESTING.md).

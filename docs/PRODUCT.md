@@ -1,37 +1,36 @@
 # Product
 
-nanoctl is a small, self-hosted remote desktop for devices on your Tailscale network.
-The host agent serves the controller itself; opening its URL is the complete browser
-workflow. See [ADR 0004](adr/0004-tailnet-native.md).
+nanoctl is a self-hosted native remote desktop for devices on your Tailscale
+network. Windows and macOS hosts stream directly to native iOS and Desktop
+(Preview) clients over UDP — no account, relay infrastructure, or browser
+viewer. See [ADR 0004](adr/0004-tailnet-native.md).
 
 ## Experience
 
-- Install Tailscale, run the nanoctl installer, open the printed host URL.
-- Auto-connect to the host; see its name, platform and your authenticated tailnet identity.
-- H.264 video fits the viewport. Pick a display, toggle remote input, enter fullscreen,
-  or enable keyboard lock where the secure-context browser API is available.
-- Release remote input with Ctrl+Alt+Shift+Esc. View-only users cannot enable input.
-- Inspect resolution, decoded FPS, fractional kbps, RTT and ICE route. Unknown rates
-  show a dash until sampled; a static desktop can have sparse frames and very low traffic.
-- Socket loss gets bounded reconnect. Another viewer taking over gets a clear message
-  and explicit Reconnect action. Only one session is active per host.
+- Install Tailscale, run the host installer, and enter the printed HTTPS
+  MagicDNS address in the native client.
+- Direct UDP carries AV1, HEVC, or H.264 video, Opus audio, and high-frequency
+  pointer/gamepad input with RTT-aware NACK packet repair and FEC.
+- Reliable WebSocket handles signaling, display switching, audio output
+  selection, clipboard, and controller setup.
+- Only one viewer is active per host; a new viewer replaces the previous one
+  and releases held input. Unexpected disconnects automatically reconnect with
+  bounded backoff.
+- Multi-slot gamepad forwarding supports up to four independent virtual Xbox
+  360 or DualShock 4 controllers on Windows hosts with ViGEmBus.
 
 ## Boundaries
 
-There is no hosted nanoctl account, device inventory, control plane, enrollment service,
-STUN/TURN deployment or web application to operate. Tailscale provides reachability
-and identity, including its own encrypted DERP fallback. The default owner policy can
-be extended with users, tags or control/view-only capability grants.
+There is no hosted nanoctl account, device inventory, control plane, enrollment
+service, or STUN/TURN deployment. Tailscale provides reachability, WireGuard
+encryption, and identity (owner-only by default, extensible with `allow_users`,
+`allow_tags`, or Tailscale capability grants).
 
-Native HTTPS uses `tailscale cert` after HTTPS is enabled in the tailnet admin console;
-HTTP fallback remains encrypted by WireGuard but loses ordinary secure-context APIs.
-Tailnet networking must permit both signaling and WebRTC traffic.
+Native HTTPS uses `tailscale cert` after HTTPS Certificates are enabled in the
+Tailscale admin console. Tailnet ACLs and host firewalls must allow TCP 7337
+and dynamic UDP traffic.
 
-Text clipboard sync is available to controlling viewers when enabled and supported by the host.
-System audio streams to controlling and view-only viewers on Linux (PulseAudio/PipeWire-pulse)
-and Windows (WASAPI loopback); browser playback starts muted. macOS audio is unsupported.
-This alpha does not provide file transfer, multiple simultaneous
-viewers, unattended sign-in-screen access, UAC secure-desktop control or a public
-internet gateway. Hardware encoder availability and OS capture/input consent vary;
-see [platforms](PLATFORMS.md). Do not equate a successful local test with physical
-cross-platform or real-tailnet release qualification.
+nanoctl does not provide file transfer, multiple simultaneous viewers,
+unattended sign-in-screen access, UAC secure-desktop control, or a public
+internet gateway. Hardware encoder availability and OS capture/input consent
+vary by platform; see [Platforms](PLATFORMS.md).

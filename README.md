@@ -1,46 +1,83 @@
 # nanoctl
 
 Native remote desktop over Tailscale. Windows and macOS hosts stream video,
-audio, and input directly to native clients over UDP. The iPhone app uses
-VideoToolbox and Metal for AV1, HEVC, and H.264 playback.
+audio, and input directly to native clients over UDP with AV1, HEVC, and H.264.
+No account, relay service, or browser viewer.
 
 ## Install the host
 
-Sign the host and client into the same Tailscale network. Enable HTTPS
-certificates in the Tailscale admin console. The agent obtains and renews its
-certificate with `tailscale cert`.
+Sign the host and client into the same Tailscale network, and enable
+**DNS → HTTPS Certificates** in the Tailscale admin console. Run the installer
+as the interactive desktop user (not Administrator/root).
 
-On Windows, run:
+### Windows (x64)
 
 ```powershell
-irm https://github.com/extoci/nanoctl/releases/latest/download/install.ps1 | iex
+irm https://extoci.lol/nanoctl/install.ps1 | iex
 ```
 
-For macOS, use the installer from the selected release. Installers verify
-checksums, preserve configuration, and restore the previous binary if startup
-fails. Prerelease installations can select a version with `NANOCTL_VERSION`.
+You can also download `nanoctl-windows-x64.exe` from
+[Releases](https://github.com/extoci/nanoctl/releases/latest) and double-click
+it. Installation registers a hidden per-user background task with sign-in
+startup and background auto-update enabled by default.
 
-Run `nanoctl url` to print the host address. Enter that HTTPS MagicDNS address
-in the native client. The host exposes an API on port 7337; it does not serve a
-browser viewer. Run `nanoctl update` to install newer verified releases. See
-[setup](docs/SETUP.md) and [iPhone build instructions](apps/ios/README.md).
+### macOS (Apple Silicon)
 
-## Streaming and input
+```sh
+curl -fsSL https://extoci.lol/nanoctl/install | sh
+```
 
-Video uses direct UDP with selective packet repair. Receiver loss and round-trip
-time control bitrate and frame rate. The bitrate can rise again when the link
-recovers. Congestion does not change the codec. Reliable control, clipboard,
-and controller setup use the authenticated WebSocket.
+Installs `~/.local/bin/nanoctl` as a per-user LaunchAgent. Allow **Screen
+Recording** and **Accessibility** for `nanoctl` when macOS prompts.
 
-Only one viewer is active at a time. A new connection replaces the previous
-viewer and releases its held input. The host owner has access by default;
-allowed users, tags, and Tailscale grants can extend access or allow viewing only.
-See [security](docs/SECURITY.md) for policy and network rules.
+Run `nanoctl url` to print the host's HTTPS MagicDNS address (port 7337) and
+enter it in a native client. Use `nanoctl update` to update, `nanoctl service`
+to manage background startup, and `nanoctl doctor` to check host readiness. See
+[Setup](docs/SETUP.md) for configuration and firewall details.
 
-Windows gamepad forwarding requires [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases).
-Pair the controller with the client device. The host supports up to four virtual
-Xbox 360 or DualShock 4 controllers. Input permission and host driver readiness
-are separate from the client detecting a paired controller.
+## Get a client
+
+### iPhone (iOS 17+)
+
+Bring your own Xcode, or sideload the unsigned `.ipa` from
+[Releases](https://github.com/extoci/nanoctl/releases/latest):
+
+- **Xcode:** Install Xcode 26+ and `brew install xcodegen`, run
+  `cd apps/ios && xcodegen generate`, open `Nanoctl.xcodeproj`, select your
+  signing team, and run on your iPhone.
+- **Sideload:** Download `Nanoctl-ios-unsigned.ipa` from Releases and sign it
+  with your preferred tool (AltStore, SideStore, Sideloadly, etc.).
+
+See [iPhone instructions](apps/ios/README.md) for controls, AirPlay external
+display, and gamepad support.
+
+### Desktop (Preview)
+
+Native Rust/GPUI viewer for macOS and Windows — currently in **Preview**:
+
+- **macOS (Apple Silicon):** Download `nanoctl-desktop-macos-arm64.zip` from
+  [Releases](https://github.com/extoci/nanoctl/releases/latest) and move
+  `Nanoctl.app` to `/Applications`. The app is ad-hoc signed; if Gatekeeper
+  blocks launch, run `xattr -dr com.apple.quarantine /Applications/Nanoctl.app`.
+- **Windows (x64):** Download and run `nanoctl-desktop-windows-x64.exe` from
+  [Releases](https://github.com/extoci/nanoctl/releases/latest).
+
+## Streaming, input, and controllers
+
+Video, Opus audio, and high-frequency input run over direct UDP with selective
+packet repair and FEC. Receiver loss and round-trip time drive bitrate and frame
+rate while keeping the negotiated codec. Reliable control, clipboard, display
+switching, and controller setup use an authenticated WebSocket.
+
+Only one viewer is active at a time; a new connection replaces the previous
+viewer and releases held input. The host owner has access by default;
+`allow_users`, `allow_tags`, and Tailscale grants extend access or grant
+view-only access. See [Security](docs/SECURITY.md).
+
+Windows gamepad forwarding requires
+[ViGEmBus](https://github.com/nefarius/ViGEmBus/releases). Pair up to four
+controllers with the client device; the host exposes independent virtual Xbox
+360 or DualShock 4 controllers.
 
 ## Develop
 
@@ -50,10 +87,12 @@ bun run check
 bun run build:agent
 ```
 
-Cargo builds the host directly. It does not need browser assets or a WebRTC SDK.
 Release hosts target Windows x64 and macOS arm64.
 
+- [Setup](docs/SETUP.md)
+- [Operations](docs/OPERATIONS.md)
+- [Platforms](docs/PLATFORMS.md)
+- [Security](docs/SECURITY.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Protocol](docs/PROTOCOL.md)
 - [Testing](docs/TESTING.md)
-- [Security](docs/SECURITY.md)

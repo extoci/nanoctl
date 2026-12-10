@@ -1,62 +1,122 @@
 # Setup
 
-1. [Install Tailscale](https://tailscale.com/download) on the host and native client device.
-   Sign into your tailnet and make sure Tailscale is running.
-2. Run the [installer](../README.md#install-the-host) as the interactive desktop user,
-   not root, LocalSystem, or a different Windows administrator.
-3. Enter the printed HTTPS host address in the native client. The host does not serve a browser viewer.
+1. [Install Tailscale](https://tailscale.com/download) on the host and client
+   device, sign into the same tailnet, and enable **DNS → HTTPS Certificates**
+   in the Tailscale admin console.
+2. Install the host agent as the interactive desktop user (not root,
+   LocalSystem, or a separate Windows administrator account).
+3. Run `nanoctl url` and enter the printed HTTPS MagicDNS address in the native
+   iPhone or Desktop (Preview) client.
 
-No nanoctl account, setup code, enrollment or keyring unlock is needed. Installers warn
-but still install if Tailscale is missing/stopped; the agent waits for it to become
-available. Run `nanoctl url` once Tailscale is running.
+No nanoctl account, enrollment token, or keyring unlock is needed. Installers
+warn and continue if Tailscale is not running yet; the agent waits for
+Tailscale and starts serving as soon as it comes up.
 
-The Linux installer uses a systemd user service, macOS a LaunchAgent, and Windows
-a hidden per-user Scheduled Task. Allow Screen Recording and Accessibility on macOS.
-The desktop user must be signed in. See [platform constraints](PLATFORMS.md).
+## Host installation
 
-On Windows, installation starts nanoctl for you. Use `nanoctl url` to print the
-link again without restarting anything, or `nanoctl url --wait` if the agent is
-still starting. `nanoctl stop` stops the agent; `nanoctl run` starts it in the
-current PowerShell window until you press Ctrl+C or stop it from another window.
-If it is already running, `nanoctl run` just shows the link.
+### Windows (x64)
 
-Fresh interactive Windows installs ask whether nanoctl should start in the background
-when you sign in; noninteractive installs default that preference off. The follow-up
-prompt can enable background auto-update when the service starts. Change startup with
-`nanoctl service on` or `nanoctl service off`, inspect it with `nanoctl service`, and
-set auto-update explicitly with `nanoctl service on --auto-update` or
-`nanoctl service on --no-auto-update`. Automated installations can opt in with
-`NANOCTL_SERVICE=on` and `NANOCTL_AUTO_UPDATE=on`.
+Run in PowerShell:
 
-By default, a foreground run prints short, plain-text status messages: the viewer
-link when ready, viewer connections and disconnections, and important problems.
-For detailed console diagnostics, use `nanoctl run --verbose` (or `-v`), or set
-`RUST_LOG` to a tracing filter. To capture diagnostics in a file instead of the
-console, use `nanoctl run --log-file <path>`.
+```powershell
+irm https://extoci.lol/nanoctl/install.ps1 | iex
+```
+
+Or download `nanoctl-windows-x64.exe` from
+[Releases](https://github.com/extoci/nanoctl/releases/latest) and double-click
+it for a one-prompt guided install.
+
+What it does:
+
+- Verifies the SHA-256 checksum and installs to `%LOCALAPPDATA%\nanoctl`.
+- Adds `%LOCALAPPDATA%\nanoctl` to your user `PATH` and registers nanoctl in
+  Windows Installed Apps.
+- Registers a hidden per-user Scheduled Task (`nanoctl Agent`) with sign-in
+  startup **on** and background auto-update **on** by default, and starts the
+  agent immediately.
+
+Override defaults during automated installs with `NANOCTL_SERVICE=off`,
+`NANOCTL_AUTO_UPDATE=off`, or `NANOCTL_VERSION=3.0.0`. Change them any time
+afterward:
+
+```powershell
+nanoctl service                       # show running, sign-in, and auto-update status
+nanoctl service on --auto-update      # enable sign-in startup + auto-update and start now
+nanoctl service on --no-auto-update   # enable sign-in startup without auto-update
+nanoctl service off                   # disable sign-in startup and stop the agent
+nanoctl stop                          # stop the running agent without changing sign-in startup
+nanoctl run                           # run in the foreground (or print URL if already running)
+```
+
+### macOS (Apple Silicon)
+
+Run in Terminal:
+
+```sh
+curl -fsSL https://extoci.lol/nanoctl/install | sh
+```
+
+What it does:
+
+- Verifies the SHA-256 checksum and installs `~/.local/bin/nanoctl` (adding
+  `~/.local/bin` to your shell profile if needed).
+- Installs and starts the per-user LaunchAgent
+  (`~/Library/LaunchAgents/dev.nanoctl.agent.plist`), rolling back to the
+  previous binary if startup fails.
+- Allow **Screen Recording** and **Accessibility** for `nanoctl` in **System
+  Settings → Privacy & Security** so capture and input work.
+
+Use `NANOCTL_VERSION=v3.0.0` to install a specific release. Manage the
+LaunchAgent with `nanoctl service` (`status`, `on`, `off`), `nanoctl stop`, and
+`nanoctl uninstall`.
+
+### Foreground logging
+
+A foreground `nanoctl run` prints short status lines (viewer URL, connections,
+and errors). Use `nanoctl run --verbose` (or `RUST_LOG=...`) for detailed
+console diagnostics, or `nanoctl run --log-file <path>` to write to a file.
+
+## Client setup
+
+### iPhone (iOS 17+)
+
+- **Build with Xcode:** On a Mac with Xcode 26+, run `brew install xcodegen`
+  and `cd apps/ios && xcodegen generate`, open `Nanoctl.xcodeproj`, select your
+  Apple signing team (and a unique bundle ID if needed), and run on your iPhone.
+- **Sideload `.ipa`:** Download `Nanoctl-ios-unsigned.ipa` from
+  [Releases](https://github.com/extoci/nanoctl/releases/latest) and sign/install
+  it with AltStore, SideStore, Sideloadly, or your own signing tool.
+
+Connect Tailscale on the iPhone to the same tailnet and enter the host's full
+HTTPS MagicDNS address (`https://<host>.<tailnet>.ts.net:7337`). Do not
+substitute the Tailscale IP: the TLS certificate is issued for the MagicDNS
+name. See [iPhone instructions](../apps/ios/README.md).
+
+### Desktop (Preview)
+
+- **macOS (Apple Silicon):** Download `nanoctl-desktop-macos-arm64.zip` from
+  [Releases](https://github.com/extoci/nanoctl/releases/latest), unzip, and
+  copy `Nanoctl.app` to `/Applications`. Because the bundle is ad-hoc signed,
+  clear quarantine on first launch if macOS blocks it:
+  `xattr -dr com.apple.quarantine /Applications/Nanoctl.app`.
+- **Windows (x64):** Download and launch `nanoctl-desktop-windows-x64.exe` from
+  [Releases](https://github.com/extoci/nanoctl/releases/latest).
 
 ## HTTPS
 
-Enable **DNS → HTTPS Certificates** in the Tailscale admin console and use MagicDNS.
-Default `tailnet.tls="auto"` invokes `tailscale cert` for the node's validated FQDN.
-Grant the desktop user certificate-issuance permission if tailscaled requires it.
-Certificates and keys are stored privately; renewal is automatic within 14 days of expiry.
+Default `tailnet.tls = "auto"` runs `tailscale cert` for the host's MagicDNS
+FQDN and renews automatically within 14 days of expiry. Grant the desktop user
+certificate-issuance permission if `tailscaled` requires it.
 
-The normal URL is `https://<host>.<tailnet>.ts.net:7337/`. Failed issuance without a
-valid existing certificate warns and falls back to `http://<host>.<tailnet>.ts.net:7337/`.
-WireGuard still encrypts HTTP over the tailnet. Native remote clients require a valid HTTPS certificate. Use `nanoctl doctor` to see the fallback reason
-and `nanoctl url` for the URL to open. `tls="off"` explicitly disables native TLS.
-
-On iPhone, connect Tailscale to the same tailnet and paste the full HTTPS link
-(including the port) into Safari. Don’t substitute the PC’s Tailscale IP for its
-MagicDNS name: the HTTPS certificate is issued for the name. Tap Safari’s
-**Share → Add to Home Screen** to open the viewer without Safari’s toolbars.
-In the viewer, tap the blue **Session options** tab for trackpad and keyboard
-controls. See [Game controllers](../README.md#game-controllers) for DualSense setup.
+If certificate issuance fails and no valid certificate exists, the agent warns
+and falls back to `http://` (still WireGuard-encrypted over Tailscale), but
+native remote clients require valid HTTPS. Run `nanoctl doctor` to see why
+issuance failed and `nanoctl url` for the active address.
 
 ## Configuration and access
 
-Defaults require no config file. `nanoctl config` prints the effective redacted
-configuration. Example optional configuration:
+No config file is needed for defaults. Run `nanoctl config` to print the
+effective redacted configuration. Optional `config.toml` example:
 
 ```toml
 [tailnet]
@@ -66,7 +126,7 @@ allow_users = ["alice@example.com"]
 allow_tags = []
 # Only enable on single-user machines when fronted by tailscale serve.
 serve_loopback = false
-discover_peers = true # Probe online tailnet peers for the viewer host picker
+discover_peers = true # Probe online tailnet peers for the client host picker
 # tailscale_cli = "/custom/path/to/tailscale"
 
 [features]
@@ -75,34 +135,28 @@ clipboard = true
 system_audio = true
 ```
 
-An empty `allow_users` allows the host node's owner by default. A nonempty list
-replaces that default. Grants can authorize control or view-only through
-`extoci.lol/cap/nanoctl`; tagged callers additionally require `allow_tags`.
-See [security](SECURITY.md#authorization) for a sample tailnet `grants` policy.
-Permit TCP 7337 and dynamic native UDP traffic through tailnet policy and host firewalls.
-Restart the agent after config changes.
+An empty `allow_users` authorizes the host node's owner by default; a nonempty
+list replaces that default. Tailscale grants can authorize control or view-only
+access through `extoci.lol/cap/nanoctl`; tagged callers also require
+`allow_tags`. See [Security](SECURITY.md#authorization).
 
-Clipboard and system audio default to enabled. Clipboard is restricted to controlling
-viewers; system audio is available to view-only viewers too. Disable either feature above
-to prevent its transport from being negotiated. Linux audio requires `pulseaudio-utils`
-(`parec` and `pactl`) and a reachable PulseAudio or PipeWire-pulse server in the desktop
-user session. Windows captures the default output device via WASAPI loopback. macOS
-system audio is currently unsupported. Viewers must click **Enable sound** to hear audio.
+Allow TCP 7337 and dynamic UDP traffic through tailnet ACLs and host firewalls.
+Restart the agent (`nanoctl stop` then `nanoctl service on`, or restart
+`nanoctl run`) after editing `config.toml`.
 
-Native HTTPS does not require `tailscale serve`. If you choose serve instead,
-explicitly opt into loopback only on a single-user host: local users can forge its
-identity header. Do not expose the listener through a public reverse proxy or Funnel.
+Clipboard and system audio default to enabled. Clipboard is restricted to
+controlling viewers; system audio is available to view-only viewers too. Windows
+captures the default output device via WASAPI loopback.
 
-## Updating
+Native HTTPS does not require `tailscale serve`. Never expose the listener
+through a public reverse proxy or Tailscale Funnel.
 
-Run `nanoctl update` as the desktop user. Use `nanoctl update --check` to only
-check whether a release is available. The updater preserves configuration and
-uses the same checksum, activation, rollback, and service-health gates as the
-release installer.
+## Updating and uninstalling
 
-## Upgrading from v2
-
-Re-run the installer. It preserves the existing config, ignores removed legacy keys
-with warnings, and best-effort deletes the old platform credential after a successful
-upgrade. Do not delete config to work around a Tailscale warning. Checksum validation,
-transactional activation/rollback and service startup health gates remain in place.
+- **Update:** Run `nanoctl update` as the desktop user (`nanoctl update --check`
+  to check without installing, or `nanoctl update --version X.Y.Z` for a
+  specific release). Updates preserve configuration, verify SHA-256 checksums,
+  and roll back if the new binary fails startup health checks.
+- **Uninstall:** Run `nanoctl uninstall` (add `--purge` to also delete config
+  and logs, or `--yes` to skip confirmation). On Windows you can also uninstall
+  from **Settings → Apps → Installed apps**.
