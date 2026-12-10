@@ -133,6 +133,8 @@ static int configure(NanoSvtAv1 *context) {
     }
     int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", -1);
     if (intra_pct > 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
+    int hier = env_int("NANOCTL_SVT_AV1_HIER_LEVELS", -1);
+    if (hier >= 0) c->hierarchical_levels = (uint8_t)hier;
     int grain = env_int("NANOCTL_SVT_AV1_FILM_GRAIN", -1);
     if (grain > 0) {
         c->film_grain_denoise_strength = (uint32_t)grain;
