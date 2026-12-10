@@ -18,6 +18,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
     fn nano_svt_av1_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
+    fn nano_svt_av1_reconfigure(context: *mut c_void, kbps: c_int, preset: c_int) -> c_int;
     fn nano_svt_av1_encode(
         context: *mut c_void,
         y: *const u8,
@@ -41,6 +42,89 @@ fn default_preset(dimensions: (u32, u32)) -> c_int {
         10
     } else {
         8
+    }
+}
+
+/// Encode-time-driven preset adaptation. The static resolution-based preset
+/// guess cannot know the host's CPU power, and the software encoder is
+/// precisely the fallback for hosts without modern GPUs — older, weaker
+/// machines with the widest variance. The controller measures wall encode
+/// time per frame and walks the preset toward the slowest (best-quality) one
+/// that still fits 70% of the frame interval: overload steps are fast
+/// because dropped frames are the worst outcome; quality steps are slow and
+/// need sustained headroom because every switch costs a forced keyframe.
+struct AdaptivePreset {
+    current: c_int,
+    floor: c_int,
+    ceil: c_int,
+    budget_ns: u64,
+    ema_ns: f64,
+    over: u32,
+    under: u32,
+    since_switch: u32,
+    enabled: bool,
+}
+
+impl AdaptivePreset {
+    fn new(initial: c_int, max_fps: u16, enabled: bool) -> Self {
+        let interval_ns = 1_000_000_000_u64 / u64::from(max_fps.max(1));
+        Self {
+            current: initial,
+            floor: 8,
+            ceil: 12,
+            budget_ns: interval_ns * 7 / 10,
+            ema_ns: 0.0,
+            over: 0,
+            under: 0,
+            since_switch: 0,
+            enabled,
+        }
+    }
+
+    /// Feeds one encode wall time; returns the new preset when a switch is due.
+    fn observe(&mut self, encode_ns: u64) -> Option<c_int> {
+        if !self.enabled {
+            return None;
+        }
+        self.ema_ns = if self.ema_ns == 0.0 {
+            encode_ns as f64
+        } else {
+            self.ema_ns.mul_add(0.95, encode_ns as f64 * 0.05)
+        };
+        self.since_switch += 1;
+        let budget = self.budget_ns as f64;
+        if self.ema_ns > budget {
+            self.over += 1;
+            self.under = 0;
+        } else if self.ema_ns < budget * 0.5 {
+            // Strict headroom gate: the next-slower preset costs roughly 1.4x
+            // per step, so 0.5 means the stepped-down encoder is predicted to
+            // use at most ~70% of the frame budget. The margin is deliberate:
+            // encode time rises with content difficulty, and a down-step that
+            // only fits easy content would drop frames the moment the scene
+            // gets hard. Quality upgrades should only happen when headroom is
+            // unambiguous; overload protection reacts at 100% regardless.
+            self.under += 1;
+            self.over = 0;
+        } else {
+            self.over = 0;
+            self.under = 0;
+        }
+        if self.over >= 45 && self.current < self.ceil && self.since_switch >= 45 {
+            self.current += 1;
+            self.since_switch = 0;
+            self.over = 0;
+            self.under = 0;
+            return Some(self.current);
+        }
+        if self.under >= 300 && self.current > self.floor && self.since_switch >= 300 {
+            self.current -= 1;
+            self.since_switch = 0;
+            self.over = 0;
+            self.under = 0;
+            return Some(self.current);
+        }
+        None
     }
 }
 
@@ -117,6 +201,21 @@ impl Active {
         }
         Ok(())
     }
+
+    fn apply_reconfigure(&mut self, kbps: u32, preset: c_int) -> Result<()> {
+        // SAFETY: The handle is exclusively borrowed and the shim consumes scalars.
+        let result = unsafe {
+            nano_svt_av1_reconfigure(
+                self.handle.as_ptr(),
+                kbps.try_into().context("SVT-AV1 bitrate overflows")?,
+                preset,
+            )
+        };
+        if result < 0 {
+            bail!("SVT-AV1 preset reinit failed: {result}");
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Active {
@@ -138,10 +237,16 @@ pub struct SvtAv1Encoder {
     pts: i64,
     yuv: Option<I420Frame>,
     color_convert_ns: u64,
+    adaptive: AdaptivePreset,
 }
 
 impl SvtAv1Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u16, dimensions: (u32, u32)) -> Result<Self> {
+        let initial = default_preset(dimensions);
+        // An explicit preset pin means the user owns the speed/quality
+        // tradeoff; adaptation would override their intent.
+        let pinned = std::env::var("NANOCTL_SVT_AV1_PRESET").is_ok();
+        let adaptive_off = std::env::var("NANOCTL_SVT_AV1_ADAPTIVE").is_ok_and(|v| v == "0");
         Ok(Self {
             active: Active::new(dimensions, bitrate_kbps, max_fps)?,
             bitrate_kbps,
@@ -150,6 +255,7 @@ impl SvtAv1Encoder {
             pts: 0,
             yuv: None,
             color_convert_ns: 0,
+            adaptive: AdaptivePreset::new(initial, max_fps, !pinned && !adaptive_off),
         })
     }
 
@@ -159,6 +265,8 @@ impl SvtAv1Encoder {
             self.active = Active::new(dimensions, self.bitrate_kbps, self.max_fps)?;
             self.yuv = None;
             self.force_idr = true;
+            let pinned = std::env::var("NANOCTL_SVT_AV1_PRESET").is_ok();
+            self.adaptive = AdaptivePreset::new(default_preset(dimensions), self.max_fps, !pinned);
         }
         let color_started = Instant::now();
         if self.yuv.is_none() {
@@ -172,8 +280,22 @@ impl SvtAv1Encoder {
         self.color_convert_ns = color_started.elapsed().as_nanos() as u64;
 
         let keyframe = std::mem::take(&mut self.force_idr);
+        let encode_started = Instant::now();
         let bytes = self.active.encode(yuv, self.pts, keyframe)?;
+        let encode_ns = encode_started.elapsed().as_nanos() as u64;
         self.pts += 1;
+        if keyframe {
+            // Intra-only keyframes cost 3-6x a delta frame; feeding them into
+            // the adaptation signal would false-trigger speed steps.
+        } else if let Some(preset) = self.adaptive.observe(encode_ns) {
+            tracing::info!(
+                preset,
+                encode_ms = encode_ns / 1_000_000,
+                "SVT-AV1 adaptive preset switch"
+            );
+            self.active.apply_reconfigure(self.bitrate_kbps, preset)?;
+            self.force_idr = true;
+        }
         Ok(EncodedFrame {
             bytes,
             width: dimensions.0,
@@ -308,6 +430,110 @@ mod tests {
             .expect("post-reinit encode must succeed");
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
         assert!(info.coded_keyframe, "reinit must restart with a keyframe");
+    }
+
+    #[test]
+    fn adaptive_preset_steps_up_fast_under_sustained_overload() {
+        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        // budget at 60fps: 16.67ms * 0.7 = 11.67ms. 13ms encode times are over.
+        let mut switched = None;
+        for _ in 0..45 {
+            if let Some(preset) = adaptive.observe(13_000_000) {
+                switched = Some(preset);
+            }
+        }
+        assert_eq!(
+            switched,
+            Some(11),
+            "must step up after 45 sustained over-budget frames"
+        );
+    }
+
+    #[test]
+    fn adaptive_preset_does_not_react_to_brief_spikes() {
+        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        // Mostly-fast frames with a periodic slow spike (scene cut, keyframe
+        // noise): the EMA stays under budget, so nothing may ever switch.
+        for frame in 0..600u32 {
+            let encode_ns = if frame % 30 == 0 {
+                13_000_000
+            } else {
+                5_000_000
+            };
+            if let Some(preset) = adaptive.observe(encode_ns) {
+                assert!(
+                    preset <= 10,
+                    "brief spikes must never trigger a speed step: got {preset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_preset_switches_up_when_most_frames_are_slow() {
+        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        // 29 of 30 frames over budget: even with occasional fast frames the
+        // EMA stays over and adaptation must eventually fire.
+        let mut switched = None;
+        for frame in 0..600u32 {
+            let encode_ns = if frame % 30 == 0 {
+                5_000_000
+            } else {
+                13_000_000
+            };
+            if let Some(preset) = adaptive.observe(encode_ns) {
+                switched = Some(preset);
+                break;
+            }
+        }
+        assert_eq!(
+            switched,
+            Some(11),
+            "sustained overload must adapt even with occasional fast frames"
+        );
+    }
+
+    #[test]
+    fn adaptive_preset_steps_down_only_with_sustained_headroom() {
+        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        // budget 11.67ms; under-threshold is 55% = 6.4ms. 5ms qualifies.
+        for _ in 0..299 {
+            assert_eq!(
+                adaptive.observe(5_000_000),
+                None,
+                "must not step down early"
+            );
+        }
+        let switched = adaptive.observe(5_000_000);
+        assert_eq!(
+            switched,
+            Some(9),
+            "must step down after 300 sustained headroom frames"
+        );
+    }
+
+    #[test]
+    fn adaptive_preset_respects_bounds_and_disabled() {
+        let mut adaptive = AdaptivePreset::new(12, 60, true);
+        for _ in 0..200 {
+            assert_ne!(
+                adaptive.observe(20_000_000),
+                Some(13),
+                "never exceeds ceil 12"
+            );
+        }
+        let mut disabled = AdaptivePreset::new(10, 60, false);
+        for _ in 0..400 {
+            assert_eq!(
+                disabled.observe(20_000_000),
+                None,
+                "disabled never switches"
+            );
+        }
+        let mut floored = AdaptivePreset::new(8, 60, true);
+        for _ in 0..400 {
+            assert_eq!(floored.observe(1_000_000), None, "never goes below floor 8");
+        }
     }
 
     #[test]

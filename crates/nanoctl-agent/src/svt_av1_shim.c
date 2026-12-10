@@ -243,6 +243,16 @@ int nano_svt_av1_bitrate(NanoSvtAv1 *context, int kbps) {
     return restart(context);
 }
 
+/* Combined bitrate+preset reconfigure for the adaptive controller: the preset
+   lives in context and is reapplied by configure() inside restart. */
+int nano_svt_av1_reconfigure(NanoSvtAv1 *context, int kbps, int preset) {
+    if (!context || kbps <= 0 || preset < 0) return -1;
+    context->kbps = kbps;
+    context->preset = preset;
+    context->config.target_bit_rate = (uint32_t)kbps * 1000;
+    return restart(context);
+}
+
 /* Encodes one I420 frame. Copies planes into the persistent input picture,
    sends it and blocks for the encoded packet. Returns the temporal-unit byte
    count in *bytes (memory owned by the shim, valid until the next call),
