@@ -163,6 +163,17 @@ impl Active {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("SVT-AV1 dimensions must be non-zero and even");
         }
+        // Deployment override: Windows library search covers the executable
+        // directory but not PATH, and some installations stage the shared
+        // library elsewhere. NUL-terminated on the spot; the pointer only
+        // needs to outlive the open call.
+        let library = std::env::var("NANOCTL_SVT_AV1_LIBRARY")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .and_then(|value| std::ffi::CString::new(value).ok());
+        let library_ptr = library
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
         // SAFETY: Only scalar parameters enter the shim. A successful open transfers
         // ownership of one opaque encoder to us.
         let handle = unsafe {
@@ -174,7 +185,7 @@ impl Active {
                     .context("SVT-AV1 bitrate overflows")?,
                 max_fps.into(),
                 default_preset(dimensions),
-                std::ptr::null::<c_char>(),
+                library_ptr,
             )
         };
         Ok(Self {
@@ -290,7 +301,9 @@ impl SvtAv1Encoder {
             self.yuv = None;
             self.force_idr = true;
             let pinned = std::env::var("NANOCTL_SVT_AV1_PRESET").is_ok();
-            self.adaptive = AdaptivePreset::new(default_preset(dimensions), self.max_fps, !pinned);
+            let adaptive_off = std::env::var("NANOCTL_SVT_AV1_ADAPTIVE").is_ok_and(|v| v == "0");
+            self.adaptive =
+                AdaptivePreset::new(default_preset(dimensions), self.max_fps, !pinned && !adaptive_off);
         }
         let color_started = Instant::now();
         if self.yuv.is_none() {
