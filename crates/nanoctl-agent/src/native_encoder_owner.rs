@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 pub(super) const NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_NATIVE_WORKERS: usize = 4;
+const MAX_PENDING_RECYCLED_OUTPUTS: usize = 2;
+const MAX_RECYCLED_OUTPUT_CAPACITY: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct Slots {
@@ -222,6 +224,7 @@ pub(super) struct NativeOwner {
     timeout: Duration,
     pixels: Vec<u8>,
     constant_mb: Vec<u8>,
+    recycled_outputs: [Option<Vec<u8>>; MAX_PENDING_RECYCLED_OUTPUTS],
 }
 
 impl NativeOwner {
@@ -277,6 +280,7 @@ impl NativeOwner {
             timeout,
             pixels: Vec::new(),
             constant_mb: Vec::new(),
+            recycled_outputs: Default::default(),
         };
         match proxy.wait(&ready_rx) {
             Ok(status) => {
@@ -313,8 +317,12 @@ impl NativeOwner {
             .as_ref()
             .context("native encoder owner is unavailable")?;
         let (tx, rx) = mpsc::channel();
+        let recycled = std::mem::take(&mut self.recycled_outputs);
         commands
             .try_send(Box::new(move |encoder| {
+                for buf in recycled.into_iter().flatten() {
+                    encoder.recycle_output_buffer(buf);
+                }
                 let result = call(encoder);
                 let _ = tx.send(Ok((result, Status::read(encoder))));
             }))
@@ -363,8 +371,26 @@ impl FrameEncoder for NativeOwner {
         self.status.buffered_frames
     }
 
+    fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_OUTPUT_CAPACITY {
+            return;
+        }
+        buf.clear();
+        if let Some(slot) = self.recycled_outputs.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(buf);
+        }
+    }
+
     fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
         self.encode_format_with_constant_mb(frame, PixelFormat::Rgba, None)
+    }
+
+    fn encode_format(
+        &mut self,
+        frame: &RgbaFrame<'_>,
+        format: PixelFormat,
+    ) -> Result<EncodedFrame> {
+        self.encode_format_with_constant_mb(frame, format, None)
     }
 
     fn encode_format_with_constant_mb(
@@ -1021,5 +1047,178 @@ mod tests {
     #[test]
     fn capture_device_alias_keeps_readback_and_later_capture_running() {
         readback_and_capture_after_gpu_timeout(GpuInput::CaptureAlias);
+    }
+
+    #[test]
+    fn recycle_output_buffer_forwards_to_inner_encoder_on_next_encode_and_bounds_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecyclingEncoder {
+            recycled: Vec<Vec<u8>>,
+            received_formats: Arc<Mutex<Vec<PixelFormat>>>,
+            reused_count: Arc<AtomicUsize>,
+        }
+
+        impl FrameEncoder for RecyclingEncoder {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
+                buf.clear();
+                self.recycled.push(buf);
+            }
+            fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+                self.encode_format(image, PixelFormat::Rgba)
+            }
+            fn encode_format(
+                &mut self,
+                image: &RgbaFrame<'_>,
+                format: PixelFormat,
+            ) -> Result<EncodedFrame> {
+                self.received_formats.lock().unwrap().push(format);
+                let mut bytes = if let Some(buf) = self.recycled.pop() {
+                    self.reused_count.fetch_add(1, Ordering::Relaxed);
+                    buf
+                } else {
+                    Vec::with_capacity(64 * 1024)
+                };
+                bytes.resize(32 * 1024, 0xAB);
+                Ok(EncodedFrame {
+                    bytes,
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+
+        let admission = Admission::new(|| {});
+        let formats = Arc::new(Mutex::new(Vec::new()));
+        let reused_count = Arc::new(AtomicUsize::new(0));
+        let formats_clone = formats.clone();
+        let reused_clone = reused_count.clone();
+        let mut owner =
+            NativeOwner::open_with(admission.clone(), "recycle-test", WAIT, move || {
+                Ok(Box::new(RecyclingEncoder {
+                    recycled: Vec::new(),
+                    received_formats: formats_clone,
+                    reused_count: reused_clone,
+                }))
+            })
+            .unwrap();
+
+        let pixels = vec![0u8; 4 * 4 * 4];
+        let view = RgbaFrame::from_raw(4, 4, &pixels).unwrap();
+
+        // First encode allocates a fresh buffer; encode_format(Bgra) must not swizzle to Rgba.
+        let first = owner.encode_format(&view, PixelFormat::Bgra).unwrap();
+        let first_ptr = first.bytes.as_ptr() as usize;
+        assert_eq!(reused_count.load(Ordering::Relaxed), 0);
+
+        // Return the buffer, plus an oversized buffer (> 4 MiB) that must be dropped.
+        owner.recycle_output_buffer(first.bytes);
+        owner.recycle_output_buffer(Vec::with_capacity(MAX_RECYCLED_OUTPUT_CAPACITY + 1024));
+
+        // Second encode must reuse the exact allocation from the first encode.
+        let second = owner.encode_format(&view, PixelFormat::Bgra).unwrap();
+        assert_eq!(reused_count.load(Ordering::Relaxed), 1);
+        assert_eq!(second.bytes.as_ptr() as usize, first_ptr);
+        assert_eq!(
+            *formats.lock().unwrap(),
+            vec![PixelFormat::Bgra, PixelFormat::Bgra]
+        );
+
+        drop(owner);
+        wait_empty(&admission);
+    }
+
+    #[test]
+    #[ignore = "local benchmark measuring NativeOwner recycled vs unrecycled output buffers"]
+    fn benchmark_native_owner_output_buffer_recycling() {
+        struct MockHwEncoder {
+            recycled: Vec<Vec<u8>>,
+            payload: Vec<u8>,
+        }
+
+        impl FrameEncoder for MockHwEncoder {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn recycle_output_buffer(&mut self, mut buf: Vec<u8>) {
+                buf.clear();
+                self.recycled.push(buf);
+            }
+            fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame> {
+                let mut bytes = self.recycled.pop().unwrap_or_default();
+                bytes.clear();
+                bytes.extend_from_slice(&self.payload);
+                Ok(EncodedFrame {
+                    bytes,
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+
+        let pixels = vec![0u8; 16 * 16 * 4];
+        let view = RgbaFrame::from_raw(16, 16, &pixels).unwrap();
+
+        for (label, frame_bytes, iters) in [
+            ("1080p60 AV1/HEVC delta (64 KB)", 64 * 1024usize, 400usize),
+            ("1440p60 AV1/HEVC keyframe (256 KB)", 256 * 1024, 300),
+            ("4K60 AV1/HEVC keyframe (768 KB)", 768 * 1024, 200),
+        ] {
+            let admission = Admission::new(|| {});
+            let payload = vec![0x5Au8; frame_bytes];
+            let mut owner =
+                NativeOwner::open_with(admission.clone(), "bench-recycle", WAIT, move || {
+                    Ok(Box::new(MockHwEncoder {
+                        recycled: Vec::new(),
+                        payload,
+                    }))
+                })
+                .unwrap();
+
+            // Warmup
+            for _ in 0..10 {
+                let f = owner.encode(&view).unwrap();
+                owner.recycle_output_buffer(f.bytes);
+            }
+
+            let mut unrecycled = Vec::with_capacity(iters);
+            let mut recycled = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                // Simulate previous behavior where NativeOwner dropped recycled buffers.
+                let t0 = Instant::now();
+                let f = owner.encode(&view).unwrap();
+                let dt = t0.elapsed().as_secs_f64() * 1e6;
+                drop(f.bytes);
+                unrecycled.push(dt);
+
+                // New behavior: recycle_output_buffer forwards to inner encoder on next encode.
+                let f_seed = owner.encode(&view).unwrap();
+                owner.recycle_output_buffer(f_seed.bytes);
+                let t1 = Instant::now();
+                let f2 = owner.encode(&view).unwrap();
+                let dt2 = t1.elapsed().as_secs_f64() * 1e6;
+                drop(f2.bytes);
+                recycled.push(dt2);
+            }
+            unrecycled.sort_by(|a, b| a.total_cmp(b));
+            recycled.sort_by(|a, b| a.total_cmp(b));
+            let u_p50 = unrecycled[unrecycled.len() / 2];
+            let u_p95 = unrecycled[(unrecycled.len() * 95) / 100];
+            let r_p50 = recycled[recycled.len() / 2];
+            let r_p95 = recycled[(recycled.len() * 95) / 100];
+            println!(
+                "NATIVE_OWNER_RECYCLE {:36} | before p50={u_p50:6.1}us p95={u_p95:6.1}us | after p50={r_p50:6.1}us p95={r_p95:6.1}us | speedup p50={:.2}x p95={:.2}x",
+                label,
+                u_p50 / r_p50,
+                u_p95 / r_p95,
+            );
+            drop(owner);
+            wait_empty(&admission);
+        }
     }
 }
