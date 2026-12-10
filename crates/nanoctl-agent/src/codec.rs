@@ -26,6 +26,7 @@ impl VideoCodec {
         }
     }
 
+    #[cfg_attr(not(feature = "media"), allow(dead_code))]
     pub fn parse(name: &str) -> Result<Self> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "h264" | "h.264" | "avc" => Self::H264,
