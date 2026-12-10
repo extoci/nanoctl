@@ -109,6 +109,18 @@ static int configure(NanoSvtAv1 *context) {
     if (tune >= 0) c->tune = (uint8_t)tune;
     int rtc = env_int("NANOCTL_SVT_AV1_RTC", -1);
     if (rtc >= 0) c->rtc = rtc != 0;
+    /* Rate-control latency shaping: the VBV buffer bounds how many milliseconds
+       of bits the encoder may bank or borrow. Large defaults let keyframes and
+       hard scenes spike far above the link budget; interactive streaming wants
+       a shallow buffer so frame sizes stay close to the per-frame target. */
+    int vbv_ms = env_int("NANOCTL_SVT_AV1_VBV_MS", -1);
+    if (vbv_ms > 0) {
+        c->maximum_buffer_size_ms = vbv_ms;
+        c->starting_buffer_level_ms = vbv_ms / 2;
+        c->optimal_buffer_level_ms = vbv_ms / 2;
+    }
+    int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", -1);
+    if (intra_pct > 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
     return 0;
 }
 
