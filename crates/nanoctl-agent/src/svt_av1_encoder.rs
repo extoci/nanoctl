@@ -309,4 +309,40 @@ mod tests {
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
         assert!(info.coded_keyframe, "reinit must restart with a keyframe");
     }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features svt-av1 bitrate_retarget_cost -- --ignored --nocapture"]
+    fn bitrate_retarget_cost() {
+        // Congestion control retargets bitrate mid-stream, and SVT-AV1 has no
+        // dynamic reconfiguration: every retarget is a full encoder teardown
+        // and recreate on the encode thread. This measures what that costs at
+        // realistic dimensions so the transport's adaptation policy can be
+        // weighed against real numbers instead of guesses.
+        let (width, height) = (1920, 1080);
+        let mut encoder = match SvtAv1Encoder::new(15000, 60, (width, height)) {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        };
+        for frame in 0..10u32 {
+            let rgba = moving_frame(width, height, frame);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            encoder.encode(&image).expect("warmup encode must succeed");
+        }
+        for target in [8000u32, 4000, 15000] {
+            let retarget_started = std::time::Instant::now();
+            encoder.set_bitrate(target).expect("retarget must succeed");
+            let retarget_elapsed = retarget_started.elapsed();
+            let rgba = moving_frame(width, height, 11);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            let first_started = std::time::Instant::now();
+            encoder
+                .encode(&image)
+                .expect("post-retarget encode must succeed");
+            let first_elapsed = first_started.elapsed();
+            eprintln!(
+                "retarget to {target} kbps: reinit {:?}, first post-retarget encode {:?}",
+                retarget_elapsed, first_elapsed
+            );
+        }
+    }
 }
