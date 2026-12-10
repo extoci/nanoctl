@@ -1686,7 +1686,11 @@ pub(crate) struct I420Frame {
     bytes: Vec<u8>,
 }
 
-const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_920 * 1_080;
+// Measured on an M4 Pro (i420_parallel_threshold_probe): the persistent band
+// pool matches single-threaded conversion even at 640x360 and wins clearly
+// from 960x540 up (1.8x-2.8x). Weaker hosts scale both paths up in absolute
+// cost, so the crossover stays valid; keep the floor only for tiny frames.
+const I420_PARALLEL_PIXEL_THRESHOLD: usize = 960 * 540;
 const I420_MAX_CONVERT_THREADS: usize = 4;
 static I420_BAND_POOL: OnceLock<I420BandPool> = OnceLock::new();
 
@@ -7166,6 +7170,34 @@ mod tests {
                 }
             }
             assert_eq!(attempts, available_workers + 1);
+        }
+    }
+
+    /// Timing comparison for the parallel-conversion pixel threshold: run with
+    /// cargo test --release --features media i420_parallel_threshold_probe -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn i420_parallel_threshold_probe() {
+        for (width, height) in [(640, 360), (960, 540), (1_280, 720), (1_600, 1_200), (1_920, 1_080)] {
+            let input = i420_benchmark_scene(width, height);
+            let mut output = super::I420Frame::new(width, height).unwrap();
+            let single = std::time::Instant::now();
+            for _ in 0..30 {
+                output
+                    .read_pixels_rect(&input, PixelFormat::Bgra, 0, 0, width, height)
+                    .unwrap();
+            }
+            let single = single.elapsed().as_secs_f64() / 30.0 * 1e3;
+            let pool = super::I420BandPool::new();
+            let parallel = std::time::Instant::now();
+            for _ in 0..30 {
+                pool.convert(&input, &mut output, PixelFormat::Bgra).unwrap();
+            }
+            let parallel = parallel.elapsed().as_secs_f64() / 30.0 * 1e3;
+            println!(
+                "{width}x{height}: single {single:.2}ms parallel {parallel:.2}ms speedup {:.1}x",
+                single / parallel
+            );
         }
     }
 
