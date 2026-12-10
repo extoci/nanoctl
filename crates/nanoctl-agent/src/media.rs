@@ -195,6 +195,75 @@ impl NativeVideoFrame {
         result?;
         Ok(Frame::new(self.width, self.height, raw))
     }
+
+    /// Copies the captured NV12 planes directly into a packed I420 image.
+    /// NV12 and I420 share the luma plane layout exactly and differ only in
+    /// chroma interleaving, so this is pure memory movement — no color math,
+    /// no range conversion. Software encoders consuming I420 use this to skip
+    /// the NV12 -> BGRA -> I420 roundtrip the CPU fallback otherwise pays
+    /// twice per frame.
+    pub(crate) fn copy_nv12_into(&self, yuv: &mut I420Frame) -> Result<()> {
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+            CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+            CVPixelBufferUnlockBaseAddress,
+        };
+
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if yuv.width != width || yuv.height != height {
+            bail!("I420 destination dimensions do not match the captured frame");
+        }
+        let access = CVPixelBufferLockFlags::ReadOnly;
+        if unsafe { CVPixelBufferLockBaseAddress(&self.pixels, access) } != 0 {
+            bail!("cannot lock captured NV12 pixel buffer");
+        }
+        let result = (|| {
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 0);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 1);
+            let y_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 0);
+            let uv_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 1);
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 0);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 1);
+            let chroma_width = width / 2;
+            let chroma_height = height / 2;
+            if y_base.is_null()
+                || uv_base.is_null()
+                || y_stride < width
+                || uv_stride < width
+                || y_height < height
+                || uv_height < chroma_height
+            {
+                bail!("captured NV12 planes are incomplete");
+            }
+            let pixels = width * height;
+            let (luma, chroma) = yuv.bytes.split_at_mut(pixels);
+            let (u_plane, v_plane) = chroma.split_at_mut(pixels / 4);
+            for row in 0..height {
+                let src = unsafe {
+                    std::slice::from_raw_parts(y_base.cast::<u8>().add(row * y_stride), width)
+                };
+                luma[row * width..(row + 1) * width].copy_from_slice(src);
+            }
+            for row in 0..chroma_height {
+                let src = unsafe {
+                    std::slice::from_raw_parts(
+                        uv_base.cast::<u8>().add(row * uv_stride),
+                        chroma_width * 2,
+                    )
+                };
+                let u_row = &mut u_plane[row * chroma_width..(row + 1) * chroma_width];
+                let v_row = &mut v_plane[row * chroma_width..(row + 1) * chroma_width];
+                for col in 0..chroma_width {
+                    u_row[col] = src[col * 2];
+                    v_row[col] = src[col * 2 + 1];
+                }
+            }
+            Ok(())
+        })();
+        unsafe { CVPixelBufferUnlockBaseAddress(&self.pixels, access) };
+        result
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

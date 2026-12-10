@@ -294,8 +294,7 @@ impl SvtAv1Encoder {
         })
     }
 
-    fn encode_inner(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<EncodedFrame> {
-        let dimensions = (image.width(), image.height());
+    fn ensure_dimensions(&mut self, dimensions: (u32, u32)) -> Result<()> {
         if self.active.dimensions != dimensions {
             self.active = Active::new(dimensions, self.bitrate_kbps, self.max_fps)?;
             self.yuv = None;
@@ -305,19 +304,33 @@ impl SvtAv1Encoder {
             self.adaptive =
                 AdaptivePreset::new(default_preset(dimensions), self.max_fps, !pinned && !adaptive_off);
         }
-        let color_started = Instant::now();
         if self.yuv.is_none() {
             self.yuv = Some(I420Frame::new(
                 dimensions.0 as usize,
                 dimensions.1 as usize,
             )?);
         }
+        Ok(())
+    }
+
+    fn encode_inner(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<EncodedFrame> {
+        let dimensions = (image.width(), image.height());
+        self.ensure_dimensions(dimensions)?;
+        let color_started = Instant::now();
         let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
         yuv.read_pixels(image.as_raw(), format)?;
         self.color_convert_ns = color_started.elapsed().as_nanos() as u64;
 
+        self.finish_encode()
+    }
+
+    /// Shared tail once the persistent I420 image is filled by whichever input
+    /// path ran: RGBA conversion or a direct native-plane copy.
+    fn finish_encode(&mut self) -> Result<EncodedFrame> {
+        let dimensions = self.active.dimensions;
         let keyframe = std::mem::take(&mut self.force_idr);
         let encode_started = Instant::now();
+        let yuv = self.yuv.as_ref().context("I420 buffer is unavailable")?;
         let bytes = self.active.encode(yuv, self.pts, keyframe)?;
         let encode_ns = encode_started.elapsed().as_nanos() as u64;
         self.pts += 1;
@@ -357,6 +370,24 @@ impl FrameEncoder for SvtAv1Encoder {
         // chain the decoder holds is meaningless.
         self.force_idr = true;
         Ok(())
+    }
+
+    /// Zero-copy capture path: the macOS capture is already NV12, and I420
+    /// shares its luma plane exactly. Copying planes directly costs a fraction
+    /// of the NV12 -> BGRA -> I420 roundtrip the CPU fallback otherwise pays
+    /// twice per frame — measured preprocessing dominates the software encode
+    /// pipeline at ~3ms/frame on an M4 Pro at 1600x1200.
+    fn encode_native_macos(
+        &mut self,
+        frame: &super::NativeVideoFrame,
+    ) -> Result<Option<EncodedFrame>> {
+        let dimensions = frame.dimensions();
+        self.ensure_dimensions(dimensions)?;
+        let color_started = Instant::now();
+        let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
+        frame.copy_nv12_into(yuv)?;
+        self.color_convert_ns = color_started.elapsed().as_nanos() as u64;
+        Ok(Some(self.finish_encode()?))
     }
 
     fn color_convert_ns(&self) -> u64 {
