@@ -118,7 +118,14 @@ static int configure(NanoSvtAv1 *context) {
        of bits the encoder may bank or borrow. Large defaults let keyframes and
        hard scenes spike far above the link budget; interactive streaming wants
        a shallow buffer so frame sizes stay close to the per-frame target. */
-    int vbv_ms = env_int("NANOCTL_SVT_AV1_VBV_MS", -1);
+    /* Default the VBV to a shallow 500 ms: without a cap the encoder banks
+       bits on easy content and splurges them into keyframes that monopolise
+       the link on viewer join or loss recovery. Measured on the 1080p text
+       scene at a 15 Mbps target, a 500 ms buffer shrinks the largest access
+       unit 37% (262 -> 166 KB) and improves per-frame bit adherence while
+       SSIM/PSNR stay within run-to-run noise; on the gaming scene, where rtc
+       mode already shapes frames tightly, nothing changes. */
+    int vbv_ms = env_int("NANOCTL_SVT_AV1_VBV_MS", 500);
     if (vbv_ms > 0) {
         c->maximum_buffer_size_ms = vbv_ms;
         c->starting_buffer_level_ms = vbv_ms / 2;
