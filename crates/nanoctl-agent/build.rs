@@ -1,11 +1,13 @@
 use std::env;
-#[cfg(feature = "x264")]
+#[cfg(any(feature = "x264", feature = "svt-av1"))]
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "x264")]
     build_x264();
+    #[cfg(feature = "svt-av1")]
+    build_svt_av1();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && env::var_os("CARGO_FEATURE_MEDIA").is_some()
     {
@@ -57,4 +59,37 @@ fn build_x264() {
         println!("cargo:rustc-link-lib=dl");
     }
     println!("cargo:rerun-if-changed=src/x264_shim.c");
+}
+
+#[cfg(feature = "svt-av1")]
+fn build_svt_av1() {
+    // libSvtAv1Enc is only dlopen'ed at runtime, so the build needs its headers alone.
+    // pkg-config supplies them where it exists; NANOCTL_SVT_AV1_INCLUDE covers platforms
+    // where a vendored tree is the only source of EbSvtAv1Enc.h.
+    let include_paths: Vec<PathBuf> = match env::var_os("NANOCTL_SVT_AV1_INCLUDE") {
+        Some(dir) if !dir.is_empty() => vec![PathBuf::from(dir)],
+        _ => {
+            pkg_config::Config::new()
+                .cargo_metadata(false)
+                .statik(false)
+                .probe("SvtAv1Enc")
+                .expect(
+                    "feature svt-av1 requires system libSvtAv1Enc headers or \
+                 NANOCTL_SVT_AV1_INCLUDE=<dir containing EbSvtAv1Enc.h>",
+                )
+                .include_paths
+        }
+    };
+    let mut build = cc::Build::new();
+    build.file("src/svt_av1_shim.c");
+    for include in include_paths {
+        // svt-av1 headers live in an svt-av1/ subdirectory on most systems.
+        build.include(include.join("svt-av1"));
+        build.include(include);
+    }
+    build.compile("nanoctl_svt_av1_shim");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    println!("cargo:rerun-if-changed=src/svt_av1_shim.c");
 }

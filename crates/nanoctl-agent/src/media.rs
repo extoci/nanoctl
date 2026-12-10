@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 #[path = "linux_damage.rs"]
 mod linux_damage;
 
+#[cfg(feature = "svt-av1")]
+#[path = "svt_av1_encoder.rs"]
+mod svt_av1_encoder;
 #[cfg(feature = "x264")]
 #[path = "x264_encoder.rs"]
 mod x264_encoder;
@@ -2828,6 +2831,28 @@ impl EncoderBackend {
             }
         }
         let codec = self.settings.codec;
+        #[cfg(feature = "svt-av1")]
+        if codec == VideoCodec::Av1 && !matches!(self.preference, EncoderPreference::Hardware) {
+            match svt_av1_encoder::SvtAv1Encoder::new(
+                self.settings.bitrate_kbps,
+                self.settings.max_fps,
+                self.dimensions,
+            ) {
+                Ok(mut encoder) => {
+                    encoder.set_network_constrained(self.network_constrained);
+                    self.active = Some(ActiveEncoder {
+                        hardware: None,
+                        encoder: Box::new(encoder),
+                        needs_initial_idr: true,
+                    });
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "SVT-AV1 unavailable; withdrawing AV1");
+                    last_error = Some(error.context("software-svt-av1"));
+                }
+            }
+        }
         if codec != VideoCodec::H264 {
             // Only native encoders produce HEVC and AV1. Withdraw the codec so the next
             // negotiation falls back to H.264 instead of repeating this failure.
@@ -4994,6 +5019,7 @@ pub fn run_bench(
     height: u32,
     seed: u64,
     bitstream_out: Option<&std::path::Path>,
+    source_out: Option<&std::path::Path>,
     max_frames: Option<u64>,
     measure_psnr: bool,
 ) -> Result<MediaBenchReport> {
@@ -5034,6 +5060,13 @@ pub fn run_bench(
         ),
         None => None,
     };
+    let mut source_dump = match source_out {
+        Some(path) => Some(
+            std::fs::File::create(path)
+                .with_context(|| format!("cannot write source frames {}", path.display()))?,
+        ),
+        None => None,
+    };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(seconds);
     let mut frames = 0_u64;
@@ -5048,6 +5081,10 @@ pub fn run_bench(
         iterations += 1;
         let generate_started = Instant::now();
         let rgba = scene.next_frame().to_vec();
+        if let Some(dump) = &mut source_dump {
+            use std::io::Write as _;
+            dump.write_all(&rgba)?;
+        }
         let generate_elapsed = generate_started.elapsed();
         if generate_micros.len() < MAX_TIMING_SAMPLES {
             generate_micros.push(generate_elapsed.as_micros().min(u128::from(u64::MAX)) as u64);

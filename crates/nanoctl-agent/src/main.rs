@@ -425,6 +425,9 @@ enum Command {
         /// Write the concatenated encoded bitstream here for offline quality analysis.
         #[arg(long)]
         bitstream_out: Option<PathBuf>,
+        /// Write the raw RGBA source frames to this path for external quality analysis.
+        #[arg(long)]
+        source_out: Option<PathBuf>,
         /// Stop after exactly this many generated frames instead of only the time limit.
         /// Fixed counts make quality comparisons across codecs frame-aligned.
         #[arg(long)]
@@ -883,6 +886,7 @@ async fn run(cli: Cli) -> Result<()> {
             height,
             seed,
             bitstream_out,
+            source_out,
             frames,
             bitrate_kbps,
             fps,
@@ -915,6 +919,7 @@ async fn run(cli: Cli) -> Result<()> {
                 height,
                 seed,
                 bitstream_out.as_deref(),
+                source_out.as_deref(),
                 frames,
                 psnr,
             )?;
