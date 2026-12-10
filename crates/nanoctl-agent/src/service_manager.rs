@@ -3,8 +3,25 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+async fn wait_for_service_running(timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if crate::service_control::service_is_running_default()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "nanoctl service did not start within {} seconds; check the agent log or run `nanoctl doctor`",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
 #[cfg(not(target_os = "macos"))]
 use serde::Deserialize;
 
@@ -437,6 +454,7 @@ mod macos_service {
             launchctl_run(&["bootstrap", &domain, &plist_str])?;
         }
         launchctl_run(&["kickstart", "-k", &target])?;
+        wait_for_service_running(Duration::from_secs(15)).await?;
         println!("nanoctl service is on. It will start when you sign in to macOS.");
         Ok(())
     }
@@ -529,12 +547,22 @@ pub(crate) async fn run_service_action(
     #[cfg(target_os = "macos")]
     {
         let _ = (explicit_config, config_path);
-        return match action {
+        match action {
             ServiceAction::Status => macos_service::print_status().await,
-            ServiceAction::On { .. } => macos_service::service_on().await,
+            ServiceAction::On { auto_update } => {
+                if auto_update.is_some() {
+                    eprintln!(
+                        "Note: background auto-update toggling is currently Windows-only; run `nanoctl update` on macOS."
+                    );
+                }
+                macos_service::service_on().await
+            }
             ServiceAction::Off => macos_service::service_off().await,
-            ServiceAction::Onboard { .. } => Ok(()),
-        };
+            ServiceAction::Onboard { fresh_install } => {
+                let _ = fresh_install;
+                Ok(())
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -660,6 +688,7 @@ async fn service_on(
 
     set_sign_in_enabled(true)?;
     start_task()?;
+    wait_for_service_running(Duration::from_secs(15)).await?;
     println!("nanoctl service is on. It will start when you sign in to Windows.");
     if let Some(enabled) = selected_auto_update {
         println!(
