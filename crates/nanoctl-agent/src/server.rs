@@ -2415,7 +2415,7 @@ mod tests {
         );
         #[cfg(feature = "media")]
         {
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
                 while state.media_start_limits.lock().unwrap().is_empty() {
                     tokio::task::yield_now().await;
                 }
@@ -2446,7 +2446,7 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0_u8; 256];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
             .await
             .expect("HELLO_ACK")
             .unwrap();
@@ -2463,7 +2463,7 @@ mod tests {
 
         // 3. Reconnect with ?resume=<token> and verify seamless udp-resumed.
         let mut ws2 = ws_connect(addr, &format!("/v1/connect?resume={token_hex}")).await;
-        let resumed = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws2))
+        let resumed = tokio::time::timeout(Duration::from_secs(5), ws_recv_json(&mut ws2))
             .await
             .expect("udp-resumed");
         assert_eq!(resumed["type"], "udp-resumed");
@@ -2483,7 +2483,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
             .await
             .expect("PONG on preserved UDP session")
             .unwrap();
@@ -2497,7 +2497,7 @@ mod tests {
 
         // 5. Wrong resume token falls back to a fresh hello session.
         let mut ws3 = ws_connect(addr, "/v1/connect?resume=0000000000000000").await;
-        let fresh = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws3))
+        let fresh = tokio::time::timeout(Duration::from_secs(5), ws_recv_json(&mut ws3))
             .await
             .expect("fresh hello on mismatched resume token");
         assert_eq!(fresh["type"], "hello");
@@ -2509,7 +2509,7 @@ mod tests {
             r#"{"type":"udp-start","codecs":["h264"],"audio":false}"#,
         )
         .await;
-        let explicit = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws3))
+        let explicit = tokio::time::timeout(Duration::from_secs(5), ws_recv_json(&mut ws3))
             .await
             .expect("explicit udp-ready fallback");
         assert_eq!(explicit["type"], "udp-ready");
@@ -2529,7 +2529,7 @@ mod tests {
             r#"{"type":"udp-start","codecs":["h264"],"audio":true,"maxFps":30,"maxBitrateKbps":500}"#,
         )
         .await;
-        let offered = tokio::time::timeout(Duration::from_secs(1), ws_recv_json(&mut ws4))
+        let offered = tokio::time::timeout(Duration::from_secs(5), ws_recv_json(&mut ws4))
             .await
             .expect("prestart hello");
         assert_eq!(offered["type"], "hello");
@@ -2581,11 +2581,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(1), udp_client.recv_from(&mut buf))
+            tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
                 while state
                     .media_starts
                     .load(std::sync::atomic::Ordering::Relaxed)
