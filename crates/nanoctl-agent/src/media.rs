@@ -5022,6 +5022,7 @@ pub fn run_bench(
     source_out: Option<&std::path::Path>,
     max_frames: Option<u64>,
     measure_psnr: bool,
+    scene_kind: crate::bench_content::SceneKind,
 ) -> Result<MediaBenchReport> {
     if !(1..=600).contains(&seconds) {
         bail!("media bench duration must be between 1 and 600 seconds");
@@ -5052,7 +5053,8 @@ pub fn run_bench(
     if measure_psnr {
         encoder.enable_psnr_probe()?;
     }
-    let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, seed);
+    let mut scene =
+        crate::bench_content::BenchScene::new(scene_kind, width as usize, height as usize, seed);
     let mut bitstream = match bitstream_out {
         Some(path) => Some(
             std::fs::File::create(path)
@@ -5137,7 +5139,10 @@ pub fn run_bench(
         target_arch: std::env::consts::ARCH,
         codec: codec.label().to_owned(),
         backend,
-        content: "gaming-synthetic-v1",
+        content: match scene_kind {
+            crate::bench_content::SceneKind::Gaming => "gaming-synthetic-v1",
+            crate::bench_content::SceneKind::TextScroll => "text-scroll-synthetic-v1",
+        },
         seed,
         width,
         height,
