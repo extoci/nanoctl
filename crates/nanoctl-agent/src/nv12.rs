@@ -45,6 +45,7 @@ struct BandJob {
     luma: *mut [u8],
     chroma: *mut [u8],
     width: usize,
+    row_stride: usize,
     height: usize,
     format: PixelFormat,
     #[cfg(test)]
@@ -62,7 +63,15 @@ impl BandJob {
         // SAFETY: These pointers retain the original slices' lengths. The output
         // bands are disjoint, and BandFrame keeps their buffers live until completion.
         let (rgba, luma, chroma) = unsafe { (&*self.rgba, &mut *self.luma, &mut *self.chroma) };
-        convert_nv12_band(rgba, luma, chroma, self.width, self.height, self.format)
+        convert_nv12_band_strided(
+            rgba,
+            luma,
+            chroma,
+            self.width,
+            self.row_stride,
+            self.height,
+            self.format,
+        )
     }
 }
 
@@ -114,12 +123,27 @@ impl BandPool {
         pool
     }
 
+    #[cfg(test)]
     fn convert(
         &self,
         rgba: &[u8],
         luma: &mut [u8],
         chroma: &mut [u8],
         width: usize,
+        height: usize,
+        format: PixelFormat,
+    ) -> Result<()> {
+        self.convert_strided(rgba, luma, chroma, width, width, height, format)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_strided(
+        &self,
+        rgba: &[u8],
+        luma: &mut [u8],
+        chroma: &mut [u8],
+        width: usize,
+        row_stride: usize,
         height: usize,
         format: PixelFormat,
     ) -> Result<()> {
@@ -133,8 +157,8 @@ impl BandPool {
         let pairs_per_band = (height / 2).div_ceil(self.workers + 1);
         let mut bands = rgba
             .chunks(pairs_per_band * 2 * width * 4)
-            .zip(luma.chunks_mut(pairs_per_band * 2 * width))
-            .zip(chroma.chunks_mut(pairs_per_band * width));
+            .zip(luma.chunks_mut(pairs_per_band * 2 * row_stride))
+            .zip(chroma.chunks_mut(pairs_per_band * row_stride));
         let ((first_rgba, first_luma), first_chroma) = bands.next().expect("non-empty frame");
         let mut jobs = [const { None }; MAX_CONVERT_THREADS - 1];
         let mut pending = 0;
@@ -144,7 +168,8 @@ impl BandPool {
                 luma: luma as *mut [u8],
                 chroma: chroma as *mut [u8],
                 width,
-                height: luma.len() / width,
+                row_stride,
+                height: luma.len() / row_stride,
                 format,
                 #[cfg(test)]
                 panic: false,
@@ -162,12 +187,13 @@ impl BandPool {
             state.error = None;
         }
         self.shared.ready.notify_all();
-        let first_height = first_luma.len() / width;
-        let result = convert_nv12_band(
+        let first_height = first_luma.len() / row_stride;
+        let result = convert_nv12_band_strided(
             first_rgba,
             first_luma,
             first_chroma,
             width,
+            row_stride,
             first_height,
             format,
         );
@@ -247,6 +273,7 @@ fn band_worker(shared: &BandWorkers, index: usize) {
     }
 }
 
+#[cfg(test)]
 fn convert_nv12_band(
     rgba: &[u8],
     luma: &mut [u8],
@@ -255,11 +282,23 @@ fn convert_nv12_band(
     band_height: usize,
     format: PixelFormat,
 ) -> Result<()> {
+    convert_nv12_band_strided(rgba, luma, chroma, width, width, band_height, format)
+}
+
+fn convert_nv12_band_strided(
+    rgba: &[u8],
+    luma: &mut [u8],
+    chroma: &mut [u8],
+    width: usize,
+    row_stride: usize,
+    band_height: usize,
+    format: PixelFormat,
+) -> Result<()> {
     let mut planar = yuv::YuvBiPlanarImageMut {
         y_plane: yuv::BufferStoreMut::Borrowed(luma),
-        y_stride: width as u32,
+        y_stride: row_stride as u32,
         uv_plane: yuv::BufferStoreMut::Borrowed(chroma),
-        uv_stride: width as u32,
+        uv_stride: row_stride as u32,
         width: width as u32,
         height: band_height as u32,
     };
@@ -293,10 +332,36 @@ pub fn pixels_to_nv12_slice(
     format: PixelFormat,
     output: &mut [u8],
 ) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let pixels = w.checked_mul(h).context("frame dimensions overflow")?;
+    let nv12_len = pixels
+        .checked_add(pixels / 2)
+        .context("NV12 size overflows")?;
+    if output.len() != nv12_len {
+        bail!("NV12 output length does not match its dimensions");
+    }
+    pixels_to_nv12_strided(rgba, width, height, format, output, w)
+}
+
+/// Converts packed RGBA/BGRA pixels directly into a strided NV12 surface
+/// (`y_stride == uv_stride == row_stride`), avoiding an intermediate packed
+/// scratch buffer and copy when writing into a mapped D3D11 staging texture.
+pub fn pixels_to_nv12_strided(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    output: &mut [u8],
+    row_stride: usize,
+) -> Result<()> {
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         bail!("NV12 dimensions must be non-zero and even");
+    }
+    if row_stride < width || row_stride > u32::MAX as usize {
+        bail!("NV12 row stride is invalid for frame width");
     }
     let pixels = width
         .checked_mul(height)
@@ -304,23 +369,29 @@ pub fn pixels_to_nv12_slice(
     if rgba.len() != pixels.checked_mul(4).context("RGBA frame size overflow")? {
         bail!("RGBA frame length does not match its dimensions");
     }
-    let nv12_len = pixels
-        .checked_add(pixels / 2)
-        .context("NV12 size overflows")?;
-    if output.len() != nv12_len {
-        bail!("NV12 output length does not match its dimensions");
+    let y_len = row_stride
+        .checked_mul(height)
+        .context("NV12 luma plane size overflows")?;
+    let uv_len = row_stride
+        .checked_mul(height / 2)
+        .context("NV12 chroma plane size overflows")?;
+    let required_len = y_len
+        .checked_add(uv_len)
+        .context("NV12 strided size overflows")?;
+    if output.len() < required_len {
+        bail!("NV12 strided output buffer is too small");
     }
-    let (luma, chroma) = output.split_at_mut(pixels);
+    let (luma, chroma) = output[..required_len].split_at_mut(y_len);
     if pixels < PARALLEL_PIXEL_THRESHOLD || height < 64 {
-        return convert_nv12_band(rgba, luma, chroma, width, height, format);
+        return convert_nv12_band_strided(rgba, luma, chroma, width, row_stride, height, format);
     }
     let pool = BAND_POOL.get_or_init(BandPool::new);
     if pool.workers == 0 {
-        return convert_nv12_band(rgba, luma, chroma, width, height, format);
+        return convert_nv12_band_strided(rgba, luma, chroma, width, row_stride, height, format);
     }
     // Even-row boundaries keep every 2x2 chroma block in one band, preserving
     // byte-for-byte equality with single-threaded SIMD conversion.
-    pool.convert(rgba, luma, chroma, width, height, format)
+    pool.convert_strided(rgba, luma, chroma, width, row_stride, height, format)
 }
 
 /// Converts one even-aligned rectangle inside a persistent full-frame NV12 image.
@@ -1125,6 +1196,7 @@ mod tests {
                         luma: luma as *mut [u8],
                         chroma: chroma as *mut [u8],
                         width,
+                        row_stride: width,
                         height,
                         format: PixelFormat::Bgra,
                         panic: worker_panics,
@@ -1242,5 +1314,148 @@ mod tests {
         println!(
             "4K RGBA->NV12: reference {reference_ms:.2} ms, scalar-parallel {scalar_ms:.2} ms, SIMD {fast_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn pixels_to_nv12_strided_matches_packed_for_tight_and_padded_pitches() {
+        for (width, height) in [(320usize, 180usize), (1_920, 1_080)] {
+            let input = noise(width * height * 4);
+            let rows = height + height / 2;
+            for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                let mut packed = vec![0u8; width * rows];
+                super::pixels_to_nv12_slice(
+                    &input,
+                    width as u32,
+                    height as u32,
+                    format,
+                    &mut packed,
+                )
+                .unwrap();
+
+                for pitch in [width, (width + 255) & !255, width + 256] {
+                    let mut strided = vec![0x5a_u8; pitch * rows];
+                    super::pixels_to_nv12_strided(
+                        &input,
+                        width as u32,
+                        height as u32,
+                        format,
+                        &mut strided,
+                        pitch,
+                    )
+                    .unwrap();
+                    for row in 0..rows {
+                        assert_eq!(
+                            &strided[row * pitch..row * pitch + width],
+                            &packed[row * width..(row + 1) * width],
+                            "mismatch at {width}x{height} pitch={pitch} row={row} format={format:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let small = vec![0u8; 4 * 4 * 4];
+        let mut buf = vec![0u8; 64];
+        assert!(
+            super::pixels_to_nv12_strided(&small, 4, 4, PixelFormat::Bgra, &mut buf, 2).is_err()
+        );
+        let mut short = vec![0u8; 10];
+        assert!(
+            super::pixels_to_nv12_strided(&small, 4, 4, PixelFormat::Bgra, &mut short, 4).is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media nv12::tests::benchmark_strided_nv12_direct_upload -- --ignored --nocapture"]
+    fn benchmark_strided_nv12_direct_upload() {
+        use std::time::Instant;
+
+        // Compare old NVENC CPU upload (BGRA->packed nv12_scratch + pitched row copy
+        // into mapped D3D11 staging surface) vs new single-pass direct strided write.
+        let workloads = [
+            ("1080p BGRA->NV12", 1_920usize, 1_080usize, 2_048usize),
+            ("1440p BGRA->NV12", 2_560usize, 1_440usize, 2_560usize),
+            ("4K    BGRA->NV12", 3_840usize, 2_160usize, 4_096usize),
+        ];
+        let blocks = 4usize;
+        let iters_per_block = 15usize;
+
+        for (label, width, height, pitch) in workloads {
+            let input = noise(width * height * 4);
+            let rows = height + height / 2;
+            let mut scratch = vec![0u8; width * rows];
+            let mut staging_old = vec![0u8; pitch * rows];
+            let mut staging_new = vec![0u8; pitch * rows];
+            let mut old_ms = Vec::with_capacity(blocks * iters_per_block);
+            let mut new_ms = Vec::with_capacity(blocks * iters_per_block);
+
+            for b in 0..blocks {
+                let run_old = |scratch: &mut [u8], staging: &mut [u8], out: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let start = Instant::now();
+                        super::pixels_to_nv12_slice(
+                            &input,
+                            width as u32,
+                            height as u32,
+                            PixelFormat::Bgra,
+                            scratch,
+                        )
+                        .unwrap();
+                        if pitch == width {
+                            staging.copy_from_slice(scratch);
+                        } else {
+                            for row in 0..rows {
+                                staging[row * pitch..row * pitch + width]
+                                    .copy_from_slice(&scratch[row * width..(row + 1) * width]);
+                            }
+                        }
+                        std::hint::black_box(&*staging);
+                        out.push(start.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+                let run_new = |staging: &mut [u8], out: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let start = Instant::now();
+                        super::pixels_to_nv12_strided(
+                            &input,
+                            width as u32,
+                            height as u32,
+                            PixelFormat::Bgra,
+                            staging,
+                            pitch,
+                        )
+                        .unwrap();
+                        std::hint::black_box(&*staging);
+                        out.push(start.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+
+                if b % 2 == 0 {
+                    run_old(&mut scratch, &mut staging_old, &mut old_ms);
+                    run_new(&mut staging_new, &mut new_ms);
+                } else {
+                    run_new(&mut staging_new, &mut new_ms);
+                    run_old(&mut scratch, &mut staging_old, &mut old_ms);
+                }
+            }
+
+            for row in 0..rows {
+                assert_eq!(
+                    &staging_old[row * pitch..row * pitch + width],
+                    &staging_new[row * pitch..row * pitch + width],
+                );
+            }
+            old_ms.sort_by(|a, b| a.total_cmp(b));
+            new_ms.sort_by(|a, b| a.total_cmp(b));
+            let n = old_ms.len();
+            let o50 = old_ms[n / 2];
+            let o95 = old_ms[(n * 95) / 100];
+            let n50 = new_ms[n / 2];
+            let n95 = new_ms[(n * 95) / 100];
+            println!(
+                "NV12_STRIDED {label} (pitch={pitch}) | old(scratch+copy) P50={o50:.3}ms P95={o95:.3}ms | new(direct) P50={n50:.3}ms P95={n95:.3}ms | speedup={:.2}x (saved {:.2}ms/frame)",
+                o50 / n50.max(0.0001),
+                o50 - n50,
+            );
+        }
     }
 }

@@ -116,7 +116,6 @@ pub struct WindowsNvencEncoder {
     latency_mode: LatencyMode,
     timestamp: u64,
     force_keyframe: bool,
-    nv12_scratch: Vec<u8>,
 }
 
 impl WindowsNvencEncoder {
@@ -140,7 +139,6 @@ impl WindowsNvencEncoder {
             latency_mode,
             timestamp: 0,
             force_keyframe: false,
-            nv12_scratch: Vec::new(),
         };
         let probe_device = GpuDevice::create().context("cannot create D3D11 device for NVENC")?;
         encoder.open_session(probe_device, None, probe_width, probe_height)?;
@@ -227,7 +225,9 @@ impl WindowsNvencEncoder {
         })
     }
 
-    fn upload_cpu_nv12(&mut self, width: u32, height: u32) -> Result<()> {
+    fn upload_cpu_nv12(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<()> {
+        let width = image.width();
+        let height = image.height();
         let session = self
             .session
             .as_mut()
@@ -280,18 +280,20 @@ impl WindowsNvencEncoder {
                 session.encode_device.context().Unmap(&staging, 0);
                 bail!("NV12 staging texture has invalid row pitch");
             }
-            if pitch == row_bytes {
-                std::ptr::copy_nonoverlapping(self.nv12_scratch.as_ptr(), dst, row_bytes * rows);
-            } else {
-                for row in 0..rows {
-                    std::ptr::copy_nonoverlapping(
-                        self.nv12_scratch.as_ptr().add(row * row_bytes),
-                        dst.add(row * pitch),
-                        row_bytes,
-                    );
-                }
-            }
+            let total_bytes = pitch
+                .checked_mul(rows)
+                .context("NV12 staging texture size overflows")?;
+            let dst_slice = slice::from_raw_parts_mut(dst, total_bytes);
+            let convert_result = crate::nv12::pixels_to_nv12_strided(
+                image.as_raw(),
+                width,
+                height,
+                format,
+                dst_slice,
+                pitch,
+            );
             session.encode_device.context().Unmap(&staging, 0);
+            convert_result?;
             session
                 .encode_device
                 .context()
@@ -361,22 +363,7 @@ impl FrameEncoder for WindowsNvencEncoder {
                 .map_or_else(GpuDevice::create, Ok)?;
             self.open_session(device, None, width, height)?;
         }
-        let nv12_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(3))
-            .map(|n| n / 2)
-            .context("NV12 frame dimensions overflow")?;
-        if self.nv12_scratch.len() != nv12_len {
-            self.nv12_scratch.resize(nv12_len, 0);
-        }
-        crate::nv12::pixels_to_nv12_slice(
-            image.as_raw(),
-            width,
-            height,
-            format,
-            &mut self.nv12_scratch,
-        )?;
-        self.upload_cpu_nv12(width, height)?;
+        self.upload_cpu_nv12(image, format)?;
         self.encode_registered_surface(width, height)
     }
 
