@@ -37,7 +37,9 @@ pub fn pixels_to_nv12(
 }
 
 const PARALLEL_PIXEL_THRESHOLD: usize = 1_920 * 1_080;
-const MAX_CONVERT_THREADS: usize = 4;
+const BASE_CONVERT_THREADS: usize = 4;
+const HIGH_RES_PIXEL_THRESHOLD: usize = 2_560 * 1_440;
+const MAX_CONVERT_THREADS: usize = 8;
 static BAND_POOL: OnceLock<BandPool> = OnceLock::new();
 
 struct BandJob {
@@ -77,6 +79,7 @@ struct BandState {
 struct BandWorkers {
     state: Mutex<BandState>,
     ready: Condvar,
+    ready_high: Condvar,
     done: Condvar,
 }
 
@@ -130,7 +133,13 @@ impl BandPool {
             _caller: self.caller.lock().unwrap_or_else(PoisonError::into_inner),
             complete: false,
         };
-        let pairs_per_band = (height / 2).div_ceil(self.workers + 1);
+        let max_threads = if width * height >= HIGH_RES_PIXEL_THRESHOLD {
+            MAX_CONVERT_THREADS
+        } else {
+            BASE_CONVERT_THREADS
+        };
+        let active_threads = (self.workers + 1).min(max_threads);
+        let pairs_per_band = (height / 2).div_ceil(active_threads);
         let mut bands = rgba
             .chunks(pairs_per_band * 2 * width * 4)
             .zip(luma.chunks_mut(pairs_per_band * 2 * width))
@@ -162,6 +171,9 @@ impl BandPool {
             state.error = None;
         }
         self.shared.ready.notify_all();
+        if pending >= BASE_CONVERT_THREADS {
+            self.shared.ready_high.notify_all();
+        }
         let first_height = first_luma.len() / width;
         let result = convert_nv12_band(
             first_rgba,
@@ -213,11 +225,15 @@ impl Drop for BandFrame<'_> {
 }
 
 fn band_worker(shared: &BandWorkers, index: usize) {
+    let ready = if index < BASE_CONVERT_THREADS - 1 {
+        &shared.ready
+    } else {
+        &shared.ready_high
+    };
     loop {
         let job = {
             let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut state = shared
-                .ready
+            let mut state = ready
                 .wait_while(state, |state| state.jobs[index].is_none())
                 .unwrap_or_else(PoisonError::into_inner);
             state.jobs[index].take().expect("worker has a job")
@@ -1054,7 +1070,7 @@ mod tests {
     fn persistent_test_pool() -> &'static super::BandPool {
         static POOL: std::sync::OnceLock<super::BandPool> = std::sync::OnceLock::new();
         let pool = POOL.get_or_init(|| super::BandPool::with_threads(super::MAX_CONVERT_THREADS));
-        // Exercise all three workers even on test runners with only one CPU.
+        // Exercise all workers even on test runners with only one CPU.
         assert_eq!(pool.workers, super::MAX_CONVERT_THREADS - 1);
         pool
     }
@@ -1242,5 +1258,85 @@ mod tests {
         println!(
             "4K RGBA->NV12: reference {reference_ms:.2} ms, scalar-parallel {scalar_ms:.2} ms, SIMD {fast_ms:.2} ms"
         );
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media nv12::tests::benchmark_thread_scaling -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_thread_scaling() {
+        let sizes = [
+            ("1080p", 1_920usize, 1_080usize),
+            ("1440p", 2_560, 1_440),
+            ("4K   ", 3_840, 2_160),
+        ];
+        let pool4 = super::BandPool::with_threads(super::BASE_CONVERT_THREADS);
+        let pool_adaptive = super::BandPool::with_threads(super::MAX_CONVERT_THREADS);
+        let blocks = 6usize;
+        let iters_per_block = 15usize;
+
+        for (label, width, height) in sizes {
+            let pixels = width * height;
+            let input = noise(pixels * 4);
+            let mut out4 = vec![0u8; pixels + pixels / 2];
+            let mut out_new = vec![0u8; pixels + pixels / 2];
+
+            for _ in 0..3 {
+                let (y, uv) = out4.split_at_mut(pixels);
+                pool4
+                    .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                    .unwrap();
+                let (y, uv) = out_new.split_at_mut(pixels);
+                pool_adaptive
+                    .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                    .unwrap();
+            }
+            assert_eq!(out4, out_new);
+
+            let mut ms4 = Vec::with_capacity(blocks * iters_per_block);
+            let mut ms_new = Vec::with_capacity(blocks * iters_per_block);
+
+            for b in 0..blocks {
+                let run_4 = |out: &mut [u8], times: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let t = std::time::Instant::now();
+                        let (y, uv) = out.split_at_mut(pixels);
+                        pool4
+                            .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                            .unwrap();
+                        std::hint::black_box(&*out);
+                        times.push(t.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+                let run_new = |out: &mut [u8], times: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let t = std::time::Instant::now();
+                        let (y, uv) = out.split_at_mut(pixels);
+                        pool_adaptive
+                            .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                            .unwrap();
+                        std::hint::black_box(&*out);
+                        times.push(t.elapsed().as_secs_f64() * 1_000.0);
+                    }
+                };
+                if b % 2 == 0 {
+                    run_4(&mut out4, &mut ms4);
+                    run_new(&mut out_new, &mut ms_new);
+                } else {
+                    run_new(&mut out_new, &mut ms_new);
+                    run_4(&mut out4, &mut ms4);
+                }
+            }
+            ms4.sort_by(|a, b| a.total_cmp(b));
+            ms_new.sort_by(|a, b| a.total_cmp(b));
+            let n = ms4.len();
+            let o50 = ms4[n / 2];
+            let o95 = ms4[(n * 95) / 100];
+            let n50 = ms_new[n / 2];
+            let n95 = ms_new[(n * 95) / 100];
+            println!(
+                "NV12_THREADS {label} | 4T P50={o50:.3}ms P95={o95:.3}ms | adaptive(4T/8T) P50={n50:.3}ms P95={n95:.3}ms | speedup={:.2}x (P95 {:.2}x)",
+                o50 / n50,
+                o95 / n95,
+            );
+        }
     }
 }
