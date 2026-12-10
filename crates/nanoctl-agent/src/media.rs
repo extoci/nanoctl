@@ -1134,6 +1134,96 @@ impl LatestFrame {
     }
 }
 
+/// Encode-time-driven capture resolution scaling. When the host cannot encode
+/// a frame within the frame budget even after the encoder's own speed/quality
+/// adaptation, dropping capture resolution is the remaining lever that recovers
+/// frame rate: encode cost scales roughly with pixel count, while the decoder
+/// rebuilds cleanly because every recreation emits a keyframe and a fresh
+/// sequence header. Tiers multiply the quality-capped capture dimensions.
+const RESOLUTION_SCALE_TIERS: [f64; 3] = [1.0, 0.75, 0.5];
+
+/// Frames must violate the budget consecutively before a down-step so keyframe
+/// cost spikes and transient system noise cannot trigger scaling. At 60 fps
+/// 90 frames is 1.5s of sustained overload.
+const RESOLUTION_SCALE_DOWN_FRAMES: u32 = 90;
+/// Recovery is deliberately slow: 10s of sustained headroom before stepping
+/// back up, so borderline hosts settle instead of oscillating.
+const RESOLUTION_SCALE_UP_FRAMES: u32 = 600;
+const RESOLUTION_SCALE_COOLDOWN: Duration = Duration::from_secs(4);
+
+struct ResolutionScaler {
+    tier: usize,
+    over_frames: u32,
+    under_frames: u32,
+    cooldown_until: Option<Instant>,
+    budget: Duration,
+    enabled: bool,
+}
+
+impl ResolutionScaler {
+    fn new(max_fps: u16, enabled: bool) -> Self {
+        Self {
+            tier: 0,
+            over_frames: 0,
+            under_frames: 0,
+            cooldown_until: None,
+            budget: Duration::from_secs(1) / u32::from(max_fps.max(1)),
+            enabled,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self::new(60, false)
+    }
+
+    fn scale(&self) -> f64 {
+        RESOLUTION_SCALE_TIERS[self.tier]
+    }
+
+    fn observe(&mut self, cost: Duration) {
+        if !self.enabled {
+            return;
+        }
+        if cost > self.budget.mul_f64(0.85) {
+            self.over_frames += 1;
+            self.under_frames = 0;
+        } else if cost < self.budget.mul_f64(0.45) {
+            self.under_frames += 1;
+            self.over_frames = 0;
+        } else {
+            self.over_frames = 0;
+            self.under_frames = 0;
+        }
+        if self
+            .cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        if self.over_frames >= RESOLUTION_SCALE_DOWN_FRAMES
+            && self.tier < RESOLUTION_SCALE_TIERS.len() - 1
+        {
+            self.tier += 1;
+            tracing::info!(
+                scale = self.scale(),
+                "encode sustainedly over frame budget; scaling capture resolution down"
+            );
+            self.cooldown_until = Some(Instant::now() + RESOLUTION_SCALE_COOLDOWN);
+        } else if self.under_frames >= RESOLUTION_SCALE_UP_FRAMES && self.tier > 0 {
+            self.tier -= 1;
+            tracing::info!(
+                scale = self.scale(),
+                "encode headroom recovered; scaling capture resolution up"
+            );
+            self.cooldown_until = Some(Instant::now() + RESOLUTION_SCALE_COOLDOWN);
+        } else {
+            return;
+        }
+        self.over_frames = 0;
+        self.under_frames = 0;
+    }
+}
+
 pub struct CaptureEncoder {
     // Keeping the recorder alive preserves one native capture session instead of rebuilding the
     // OS capture pipeline for every frame.
@@ -1146,6 +1236,7 @@ pub struct CaptureEncoder {
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
     constant_mb_scratch: Vec<u8>,
+    scaler: ResolutionScaler,
     #[cfg(target_os = "windows")]
     gpu_recovery: crate::windows_encode_state::DeviceRecovery<
         windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -2205,6 +2296,7 @@ impl CaptureEncoder {
             psnr: None,
             resizer: resize::RgbaResizer::default(),
             constant_mb_scratch: Vec::new(),
+            scaler: ResolutionScaler::new(max_fps, true),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         })
@@ -2248,6 +2340,9 @@ impl CaptureEncoder {
             psnr: None,
             resizer: resize::RgbaResizer::default(),
             constant_mb_scratch: Vec::new(),
+            // Injected benchmarks measure the pipeline at fixed dimensions;
+            // adaptive scaling would invalidate their measurements.
+            scaler: ResolutionScaler::disabled(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         })
@@ -2389,7 +2484,11 @@ impl CaptureEncoder {
         {
             return Ok(Self::dropped_gpu_frame(captured, max_width, max_height));
         }
+        let encode_started = Instant::now();
         let result = self.encode_captured_frame_inner(captured, max_width, max_height, dirty_rects);
+        if result.is_ok() {
+            self.scaler.observe(encode_started.elapsed());
+        }
         #[cfg(target_os = "windows")]
         if let Err(error) = &result
             && crate::windows_gpu::is_device_lost(
@@ -2462,8 +2561,17 @@ impl CaptureEncoder {
         let source_width = frame.width;
         let source_height = frame.height;
         let (content_width, content_height) = captured.content_dimensions();
-        let (target_width, target_height) =
+        let (fitted_width, fitted_height) =
             fit_dimensions(content_width, content_height, max_width, max_height);
+        let scale = self.scaler.scale();
+        let (target_width, target_height) = if scale < 1.0 {
+            (
+                ((f64::from(fitted_width) * scale).floor() as u32).max(2) & !1,
+                ((f64::from(fitted_height) * scale).floor() as u32).max(2) & !1,
+            )
+        } else {
+            (fitted_width, fitted_height)
+        };
         if target_width == 0
             || target_height == 0
             || target_width % 2 != 0
@@ -3229,6 +3337,60 @@ fn force_openh264(value: Option<&str>) -> Result<bool> {
 #[cfg(test)]
 mod software_selection_tests {
     use super::*;
+
+    #[test]
+    fn resolution_scaler_steps_down_only_after_sustained_overload() {
+        let mut scaler = super::ResolutionScaler::new(60, true);
+        let frame = std::time::Duration::from_secs(1) / 60;
+        // Brief overload must not scale: keyframe spikes and noise stay below
+        // the consecutive-frame requirement.
+        for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+        scaler.observe(frame);
+        assert_eq!(scaler.scale(), 0.75);
+    }
+
+    #[test]
+    fn resolution_scaler_recovers_only_after_sustained_headroom() {
+        let mut scaler = super::ResolutionScaler::new(60, true);
+        let frame = std::time::Duration::from_secs(1) / 60;
+        for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        // Cheap frames during the post-step cooldown must not trigger recovery.
+        for _ in 0..super::RESOLUTION_SCALE_UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+    }
+
+    #[test]
+    fn resolution_scaler_never_scales_when_disabled() {
+        let mut scaler = super::ResolutionScaler::disabled();
+        let frame = std::time::Duration::from_secs(1) / 60;
+        for _ in 0..2 * super::RESOLUTION_SCALE_DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
+
+    #[test]
+    fn resolution_scaler_counters_reset_on_mixed_signal() {
+        let mut scaler = super::ResolutionScaler::new(60, true);
+        let frame = std::time::Duration::from_secs(1) / 60;
+        for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        // One frame inside the hysteresis dead zone resets the overload run.
+        scaler.observe(frame / 2);
+        for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
 
     #[test]
     fn runtime_override_accepts_auto_or_openh264_and_rejects_empty_or_unknown() {
@@ -7622,6 +7784,7 @@ mod tests {
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
             constant_mb_scratch: Vec::new(),
+            scaler: super::ResolutionScaler::disabled(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         };
@@ -7654,6 +7817,7 @@ mod tests {
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
             constant_mb_scratch: Vec::new(),
+            scaler: super::ResolutionScaler::disabled(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         };
@@ -8357,6 +8521,7 @@ mod tests {
             psnr: None,
             resizer: Default::default(),
             constant_mb_scratch: Vec::new(),
+            scaler: super::ResolutionScaler::disabled(),
             gpu_recovery: Default::default(),
         };
         capture.update_gpu_capture_policy();
@@ -8468,6 +8633,7 @@ mod tests {
                     psnr: None,
                     resizer: super::resize::RgbaResizer::default(),
                     constant_mb_scratch: Vec::new(),
+            scaler: super::ResolutionScaler::disabled(),
                     gpu_recovery: Default::default(),
                 };
                 encoder
@@ -8635,6 +8801,7 @@ mod tests {
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
             constant_mb_scratch: Vec::new(),
+            scaler: super::ResolutionScaler::disabled(),
             gpu_recovery: Default::default(),
         };
 
