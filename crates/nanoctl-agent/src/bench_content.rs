@@ -429,6 +429,264 @@ fn range(n: usize) -> std::ops::Range<usize> {
     0..n
 }
 
+/// Scrolling code-editor scene: the desktop-productivity counterpart to the
+/// gaming scene. High-frequency text edges, smooth subpixel-ish scrolling,
+/// localized typing updates, a blinking cursor, and a light/dark theme cut
+/// halfway through mirror what remote desktop sessions actually carry when
+/// the user is scrolling through code or documents. Text content is the
+/// hardest common case for low-latency tuning: encoders tuned for gaming
+/// motion can smear sharp text edges, and quality regressions here do not
+/// show up in gaming-scene metrics.
+/// Selects the synthetic content family for a bench run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneKind {
+    Gaming,
+    TextScroll,
+}
+
+impl SceneKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "gaming" => Some(Self::Gaming),
+            "text" | "text-scroll" => Some(Self::TextScroll),
+            _ => None,
+        }
+    }
+}
+
+/// Owning dispatch over the scene generators so `run_bench` stays
+/// generator-agnostic.
+pub enum BenchScene {
+    Gaming(GamingScene),
+    TextScroll(TextScrollScene),
+}
+
+impl BenchScene {
+    pub fn new(kind: SceneKind, width: usize, height: usize, seed: u64) -> Self {
+        match kind {
+            SceneKind::Gaming => Self::Gaming(GamingScene::new(width, height, seed)),
+            SceneKind::TextScroll => Self::TextScroll(TextScrollScene::new(width, height, seed)),
+        }
+    }
+
+    pub fn next_frame(&mut self) -> &[u8] {
+        match self {
+            Self::Gaming(scene) => scene.next_frame(),
+            Self::TextScroll(scene) => scene.next_frame(),
+        }
+    }
+}
+
+pub struct TextScrollScene {
+    width: usize,
+    height: usize,
+    rng: Rng,
+    frame: Vec<u8>,
+    index: u64,
+    scroll: f32,
+    scroll_v: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+}
+
+const TEXT_LINE_HEIGHT: usize = 16;
+const TEXT_CHAR_WIDTH: usize = 12;
+
+impl TextScrollScene {
+    pub fn new(width: usize, height: usize, seed: u64) -> Self {
+        Self {
+            width,
+            height,
+            rng: Rng(seed.wrapping_add(77)),
+            frame: vec![0_u8; width * height * 4],
+            index: 0,
+            scroll: 0.0,
+            scroll_v: 1.4,
+            mouse_x: width as f32 * 0.6,
+            mouse_y: height as f32 * 0.4,
+        }
+    }
+
+    fn put_pixel(&mut self, x: usize, y: usize, rgb: [u8; 3]) {
+        if x < self.width && y < self.height {
+            let i = (y * self.width + x) * 4;
+            self.frame[i] = rgb[0];
+            self.frame[i + 1] = rgb[1];
+            self.frame[i + 2] = rgb[2];
+        }
+    }
+
+    fn fill_rect(&mut self, x0: usize, y0: usize, w: usize, h: usize, rgb: [u8; 3]) {
+        for y in y0..(y0 + h).min(self.height) {
+            for x in x0..(x0 + w).min(self.width) {
+                self.put_pixel(x, y, rgb);
+            }
+        }
+    }
+
+    fn draw_glyph(&mut self, x0: usize, y0: usize, ch: u8, scale: usize, rgb: [u8; 3]) {
+        let glyph = font5x7::bitmap(ch.to_ascii_uppercase());
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..font5x7::WIDTH {
+                if bits & (0b10000 >> col) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            self.put_pixel(x0 + col * scale + sx, y0 + row * scale + sy, rgb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deterministic pseudo-code line for a given line index: regenerating
+    /// from the index means scrolling never stores the document.
+    fn line_chars(line: u64) -> ([u8; 96], usize, [u8; 3]) {
+        let mut rng = Rng(line.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(5));
+        let mut buf = [b' '; 96];
+        let words: &[&[u8]] = &[
+            b"fn", b"let", b"mut", b"self", b"frame", b"encode", b"bitrate", b"packet", b"stream",
+            b"return", b"match", b"impl", b"pub", b"struct", b"encoder", b"decode", b"latency",
+            b"buffer", b"socket", b"result", b"codec", b"width",
+        ];
+        let indent = (rng.next_u64() % 4) as usize;
+        let mut pos = indent * 4;
+        let len = 30 + (rng.next_u64() % 50) as usize;
+        while pos < len.min(90) {
+            let word = words[(rng.next_u64() as usize) % words.len()];
+            for b in word {
+                if pos < 94 {
+                    buf[pos] = *b;
+                    pos += 1;
+                }
+            }
+            pos += 1;
+            if rng.unit() < 0.25 {
+                buf[pos.min(95)] = b'(';
+                pos += 1;
+            }
+        }
+        let palette: [[u8; 3]; 5] = [
+            [197, 200, 214],
+            [150, 120, 220],
+            [130, 200, 140],
+            [210, 160, 100],
+            [110, 115, 130],
+        ];
+        let color = palette[(line as usize + indent) % palette.len()];
+        (buf, len.min(96), color)
+    }
+
+    pub fn next_frame(&mut self) -> &[u8] {
+        // Light/dark theme cut every 240 frames, the desktop-scrolling
+        // analogue of the gaming scene cut: encoders must absorb a full-frame
+        // content change without smearing the text that survives it.
+        let dark = (self.index as usize / 240).is_multiple_of(2);
+        let (bg, gutter_bg) = if dark {
+            ([24_u8, 24, 32], [18_u8, 18, 26])
+        } else {
+            ([240_u8, 240, 236], [225_u8, 224, 220])
+        };
+        // Invert text brightness on the light theme.
+        let brightness_flip = !dark;
+
+        self.scroll += self.scroll_v;
+        // Scroll bursts: every ~90 frames the user flicks the wheel.
+        if self.index % 90 == 45 {
+            self.scroll_v = self.rng.range(6.0, 14.0);
+        }
+        self.scroll_v = (self.scroll_v * 0.94).max(1.4);
+        self.mouse_x += self.rng.range(-3.0, 3.0);
+        self.mouse_y += self.rng.range(-2.0, 2.0);
+        self.mouse_x = self.mouse_x.clamp(0.0, self.width as f32 - 20.0);
+        self.mouse_y = self.mouse_y.clamp(0.0, self.height as f32 - 20.0);
+
+        self.fill_rect(0, 0, self.width, self.height, bg);
+        self.fill_rect(0, 0, 64, self.height, gutter_bg);
+
+        let scroll_px = self.scroll as usize;
+        let first_line = scroll_px / TEXT_LINE_HEIGHT;
+        let row_offset = scroll_px % TEXT_LINE_HEIGHT;
+        let visible = self.height / TEXT_LINE_HEIGHT + 2;
+        let scale = 2_usize;
+        // Typing target: a line mid-screen whose tail characters appear over
+        // time, the localized-update pattern of live editing.
+        let typing_line = first_line + visible / 2;
+        let typing_chars = ((self.index as usize) / 2) % 40;
+
+        for row in 0..visible {
+            let line_index = first_line + row;
+            let y = row * TEXT_LINE_HEIGHT;
+            if y < row_offset {
+                continue;
+            }
+            let y = y - row_offset;
+            if y + TEXT_LINE_HEIGHT > self.height {
+                break;
+            }
+            let (chars, len, mut color) = Self::line_chars(line_index as u64);
+            if brightness_flip {
+                color = [
+                    (255u16 - color[0] as u16) as u8 / 2,
+                    (255u16 - color[1] as u16) as u8 / 2,
+                    (255u16 - color[2] as u16) as u8 / 2,
+                ];
+            }
+            // Line-number gutter digits.
+            let mut num = line_index % 1000;
+            for digit in 0..3 {
+                let d = b'0' + (num % 10) as u8;
+                num /= 10;
+                self.draw_glyph(
+                    44 - digit * 12,
+                    y + 1,
+                    d,
+                    scale,
+                    if dark { [90, 92, 110] } else { [150, 148, 140] },
+                );
+            }
+            let mut visible_len = len;
+            if line_index == typing_line {
+                visible_len = len.min(30 + typing_chars);
+            }
+            for (n, ch) in chars.iter().enumerate().take(visible_len) {
+                let x = 72 + n * TEXT_CHAR_WIDTH;
+                if x + TEXT_CHAR_WIDTH > self.width {
+                    break;
+                }
+                self.draw_glyph(x, y + 1, *ch, scale, color);
+            }
+            // Blinking block cursor at the typing point.
+            if line_index == typing_line && (self.index / 15).is_multiple_of(2) {
+                let cx = 72 + visible_len * TEXT_CHAR_WIDTH;
+                let cursor = if dark {
+                    [220_u8, 220, 230]
+                } else {
+                    [40_u8, 40, 50]
+                };
+                self.fill_rect(cx, y + 1, TEXT_CHAR_WIDTH - 2, 13, cursor);
+            }
+        }
+
+        // Mouse pointer: small white arrow with dark edge drifting in a small
+        // area, the classic tiny-moving-element torture case for inter coding.
+        let (mx, my) = (self.mouse_x as usize, self.mouse_y as usize);
+        for row in 0..14_usize {
+            for col in 0..=(row * 2 / 3) {
+                let edge = col == 0 || col == row * 2 / 3 || row > 11;
+                self.put_pixel(
+                    mx + col,
+                    my + row,
+                    if edge { [20, 20, 20] } else { [245, 245, 245] },
+                );
+            }
+        }
+
+        self.index += 1;
+        &self.frame
+    }
+}
+
 pub struct GamingScene {
     width: usize,
     height: usize,
@@ -815,6 +1073,32 @@ mod tests {
         // Camera pan moves most of the frame; static HUD must not dominate.
         let total = 320 * 180;
         assert!(changed > total / 4, "too little motion: {changed}/{total}");
+        assert!(changed < total, "whole frame flickered: {changed}/{total}");
+    }
+
+    #[test]
+    fn text_scene_is_deterministic() {
+        let mut a = TextScrollScene::new(320, 180, 1);
+        let mut b = TextScrollScene::new(320, 180, 1);
+        for _ in 0..10 {
+            assert_eq!(a.next_frame(), b.next_frame());
+        }
+    }
+
+    #[test]
+    fn text_scene_scrolls_but_keeps_structure() {
+        let mut scene = TextScrollScene::new(320, 180, 1);
+        let first = scene.next_frame().to_vec();
+        let second = scene.next_frame().to_vec();
+        assert_ne!(first, second);
+        let changed = first
+            .chunks_exact(4)
+            .zip(second.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        let total = 320 * 180;
+        // Scrolling moves text rows but large areas stay stable between frames.
+        assert!(changed > total / 20, "too little motion: {changed}/{total}");
         assert!(changed < total, "whole frame flickered: {changed}/{total}");
     }
 
