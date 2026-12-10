@@ -635,6 +635,7 @@ describe("macOS desktop packaging", () => {
         "nanoctl-desktop-macos-arm64.zip",
         "nanoctl-windows-x64.exe",
         "nanoctl-desktop-windows-x64.exe",
+        "Nanoctl-ios-unsigned.ipa",
       ];
       const archive = await fixture.run(
         `python3 - <<'PY'
@@ -647,6 +648,8 @@ with zipfile.ZipFile("dist/nanoctl-desktop-macos-arm64.zip", "w") as archive:
     archive.writestr("Nanoctl.app/Contents/Info.plist", "<string>1.0.0</string>")
     for index in range(2048):
         archive.writestr(f"Nanoctl.app/Contents/Resources/padding-{index}.dat", "x")
+with zipfile.ZipFile("dist/Nanoctl-ios-unsigned.ipa", "w") as ipa:
+    ipa.writestr("Payload/Nanoctl.app/Info.plist", "<string>1.0.0</string>")
 PY`,
         { SIGNATURE_ENTRY: signed ? "1" : "0" },
       );

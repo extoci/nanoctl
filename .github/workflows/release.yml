@@ -141,6 +141,8 @@ jobs:
             nanoctl-windows-x64.exe.sha256
             nanoctl-desktop-windows-x64.exe
             nanoctl-desktop-windows-x64.exe.sha256
+            Nanoctl-ios-unsigned.ipa
+            Nanoctl-ios-unsigned.ipa.sha256
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {
@@ -157,6 +159,7 @@ jobs:
           unzip -l dist/nanoctl-desktop-macos-arm64.zip | grep -F 'Nanoctl.app/Contents/MacOS/nanoctl-agent' >/dev/null
           unzip -Z1 dist/nanoctl-desktop-macos-arm64.zip | grep -Fx 'Nanoctl.app/Contents/_CodeSignature/CodeResources'
           unzip -p dist/nanoctl-desktop-macos-arm64.zip 'Nanoctl.app/Contents/Info.plist' | grep -F "<string>${version}</string>" >/dev/null
+          unzip -l dist/Nanoctl-ios-unsigned.ipa | grep -F 'Payload/Nanoctl.app/Info.plist' >/dev/null
 
   publish:
     needs: candidate
@@ -192,6 +195,8 @@ jobs:
             nanoctl-windows-x64.exe.sha256
             nanoctl-desktop-windows-x64.exe
             nanoctl-desktop-windows-x64.exe.sha256
+            Nanoctl-ios-unsigned.ipa
+            Nanoctl-ios-unsigned.ipa.sha256
           )
           for file in "${expected[@]}"; do
             test -s "dist/$file" || {

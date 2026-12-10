@@ -290,6 +290,46 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  release-ios-candidate:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Require Xcode 26 (iOS 26 SDK)
+        run: |
+          xcodebuild -version
+          major=$(xcodebuild -version | awk 'NR==1 {split($2, v, "."); print v[1]}')
+          [ "$major" -ge 26 ] || { echo "::error::Xcode $major is too old; need 26+"; exit 1; }
+      - name: Generate Xcode project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Build unsigned iOS IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -project Nanoctl.xcodeproj -scheme Nanoctl -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/Nanoctl.xcarchive \
+            CODE_SIGNING_ALLOWED=NO archive
+          rm -rf Payload Nanoctl-ios-unsigned.ipa Nanoctl-ios-unsigned.ipa.sha256
+          mkdir -p Payload
+          cp -R build/Nanoctl.xcarchive/Products/Applications/Nanoctl.app Payload/Nanoctl.app
+          zip -qry Nanoctl-ios-unsigned.ipa Payload
+          test -s Nanoctl-ios-unsigned.ipa
+          shasum -a 256 Nanoctl-ios-unsigned.ipa >Nanoctl-ios-unsigned.ipa.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanoctl-release-ios
+          path: |
+            apps/ios/Nanoctl-ios-unsigned.ipa
+            apps/ios/Nanoctl-ios-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   desktop-windows:
     runs-on: windows-2025
     timeout-minutes: 30
