@@ -117,32 +117,51 @@ unsafe fn downscale_2x_vertical_row_avx2(
     out: &mut [u8],
 ) {
     use std::arch::x86_64::{
-        _mm_loadu_si128, _mm_packus_epi16, _mm_storeu_si128, _mm256_add_epi16,
-        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16,
-        _mm256_slli_epi16, _mm256_srli_epi16,
+        _mm256_add_epi16, _mm256_loadu_si256, _mm256_packus_epi16, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
     let len = out.len();
     let mut offset = 0usize;
+    let zero = _mm256_setzero_si256();
     let four = _mm256_set1_epi16(4);
 
-    while offset + 16 <= len {
+    // Process 32 bytes (8 RGBA pixels) per iteration in-lane:
+    // unpacklo/unpackhi + packus_epi16 preserves exact byte order with zero cross-lane permutes.
+    while offset + 32 <= len {
         unsafe {
-            let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(offset).cast()));
-            let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1.as_ptr().add(offset).cast()));
-            let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(offset).cast()));
-            let d = _mm256_cvtepu8_epi16(_mm_loadu_si128(r3.as_ptr().add(offset).cast()));
-            let bc = _mm256_add_epi16(b, c);
-            let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
-            let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
-            let res = _mm256_srli_epi16(sum, 3);
-            let packed = _mm_packus_epi16(
-                _mm256_castsi256_si128(res),
-                _mm256_extracti128_si256(res, 1),
+            let v0 = _mm256_loadu_si256(r0.as_ptr().add(offset).cast());
+            let v1 = _mm256_loadu_si256(r1.as_ptr().add(offset).cast());
+            let v2 = _mm256_loadu_si256(r2.as_ptr().add(offset).cast());
+            let v3 = _mm256_loadu_si256(r3.as_ptr().add(offset).cast());
+
+            let a_lo = _mm256_unpacklo_epi8(v0, zero);
+            let b_lo = _mm256_unpacklo_epi8(v1, zero);
+            let c_lo = _mm256_unpacklo_epi8(v2, zero);
+            let d_lo = _mm256_unpacklo_epi8(v3, zero);
+            let bc_lo = _mm256_add_epi16(b_lo, c_lo);
+            let bc3_lo = _mm256_add_epi16(bc_lo, _mm256_slli_epi16(bc_lo, 1));
+            let res_lo = _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(a_lo, d_lo), _mm256_add_epi16(bc3_lo, four)),
+                3,
             );
-            _mm_storeu_si128(out.as_mut_ptr().add(offset).cast(), packed);
+
+            let a_hi = _mm256_unpackhi_epi8(v0, zero);
+            let b_hi = _mm256_unpackhi_epi8(v1, zero);
+            let c_hi = _mm256_unpackhi_epi8(v2, zero);
+            let d_hi = _mm256_unpackhi_epi8(v3, zero);
+            let bc_hi = _mm256_add_epi16(b_hi, c_hi);
+            let bc3_hi = _mm256_add_epi16(bc_hi, _mm256_slli_epi16(bc_hi, 1));
+            let res_hi = _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(a_hi, d_hi), _mm256_add_epi16(bc3_hi, four)),
+                3,
+            );
+
+            let packed = _mm256_packus_epi16(res_lo, res_hi);
+            _mm256_storeu_si256(out.as_mut_ptr().add(offset).cast(), packed);
         }
-        offset += 16;
+        offset += 32;
     }
 
     if offset < len {
@@ -160,10 +179,10 @@ unsafe fn downscale_2x_vertical_row_avx2(
 #[target_feature(enable = "avx2")]
 unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_width: usize) {
     use std::arch::x86_64::{
-        _mm_alignr_epi8, _mm_castps_si128, _mm_castsi128_ps, _mm_loadu_si128, _mm_packus_epi16,
-        _mm_shuffle_ps, _mm_srli_si128, _mm_storeu_si128, _mm256_add_epi16, _mm256_castsi256_si128,
-        _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_set1_epi16, _mm256_slli_epi16,
-        _mm256_srli_epi16,
+        _mm256_add_epi16, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_loadu_si256,
+        _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_setzero_si256,
+        _mm256_shuffle_ps, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
     // Left edge (x = 0): weights [3, 3, 1] / 7.
@@ -172,45 +191,53 @@ unsafe fn downscale_2x_horizontal_row_avx2(vrow: &[u8], dst: &mut [u8], target_w
         dst[c] = (sum / 7) as u8;
     }
 
+    let zero = _mm256_setzero_si256();
     let four = _mm256_set1_epi16(4);
     let mut x = 1usize;
-    // Each SIMD step outputs 4 pixels [x..x+4) and reads up to source pixel 2x + 10.
-    while x + 5 < target_width {
+    // Each SIMD step outputs 8 pixels [x..x+8) (32 bytes) and reads up to source pixel 2x + 17.
+    while x + 9 <= target_width {
         unsafe {
             let base = (2 * x - 1) * 4;
-            let v0 = _mm_loadu_si128(vrow.as_ptr().add(base).cast());
-            let v1 = _mm_loadu_si128(vrow.as_ptr().add(base + 16).cast());
-            let v2 = _mm_loadu_si128(vrow.as_ptr().add(base + 32).cast());
+            let v0 = _mm256_castsi256_ps(_mm256_loadu_si256(vrow.as_ptr().add(base).cast()));
+            let v1 = _mm256_castsi256_ps(_mm256_loadu_si256(vrow.as_ptr().add(base + 32).cast()));
+            let v2 = _mm256_castsi256_ps(_mm256_loadu_si256(vrow.as_ptr().add(base + 8).cast()));
+            let v3 = _mm256_castsi256_ps(_mm256_loadu_si256(vrow.as_ptr().add(base + 40).cast()));
 
-            let a8 = _mm_castps_si128(_mm_shuffle_ps(
-                _mm_castsi128_ps(v0),
-                _mm_castsi128_ps(v1),
-                0x88,
-            ));
-            let b8 = _mm_castps_si128(_mm_shuffle_ps(
-                _mm_castsi128_ps(v0),
-                _mm_castsi128_ps(v1),
-                0xDD,
-            ));
-            let c8 = _mm_alignr_epi8::<4>(v2, a8);
-            let d8 = _mm_alignr_epi8::<4>(_mm_srli_si128::<4>(v2), b8);
+            // Each vector holds 8 pixels in lane order [0, 1, 4, 5 | 2, 3, 6, 7].
+            let a8 = _mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0x88));
+            let b8 = _mm256_castps_si256(_mm256_shuffle_ps(v0, v1, 0xDD));
+            let c8 = _mm256_castps_si256(_mm256_shuffle_ps(v2, v3, 0x88));
+            let d8 = _mm256_castps_si256(_mm256_shuffle_ps(v2, v3, 0xDD));
 
-            let a = _mm256_cvtepu8_epi16(a8);
-            let b = _mm256_cvtepu8_epi16(b8);
-            let c = _mm256_cvtepu8_epi16(c8);
-            let d = _mm256_cvtepu8_epi16(d8);
-
-            let bc = _mm256_add_epi16(b, c);
-            let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
-            let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
-            let res = _mm256_srli_epi16(sum, 3);
-            let packed = _mm_packus_epi16(
-                _mm256_castsi256_si128(res),
-                _mm256_extracti128_si256(res, 1),
+            let a_lo = _mm256_unpacklo_epi8(a8, zero);
+            let b_lo = _mm256_unpacklo_epi8(b8, zero);
+            let c_lo = _mm256_unpacklo_epi8(c8, zero);
+            let d_lo = _mm256_unpacklo_epi8(d8, zero);
+            let bc_lo = _mm256_add_epi16(b_lo, c_lo);
+            let bc3_lo = _mm256_add_epi16(bc_lo, _mm256_slli_epi16(bc_lo, 1));
+            let res_lo = _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(a_lo, d_lo), _mm256_add_epi16(bc3_lo, four)),
+                3,
             );
-            _mm_storeu_si128(dst.as_mut_ptr().add(x * 4).cast(), packed);
+
+            let a_hi = _mm256_unpackhi_epi8(a8, zero);
+            let b_hi = _mm256_unpackhi_epi8(b8, zero);
+            let c_hi = _mm256_unpackhi_epi8(c8, zero);
+            let d_hi = _mm256_unpackhi_epi8(d8, zero);
+            let bc_hi = _mm256_add_epi16(b_hi, c_hi);
+            let bc3_hi = _mm256_add_epi16(bc_hi, _mm256_slli_epi16(bc_hi, 1));
+            let res_hi = _mm256_srli_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(a_hi, d_hi), _mm256_add_epi16(bc3_hi, four)),
+                3,
+            );
+
+            // Pack in-lane -> [out0, out1, out4, out5 | out2, out3, out6, out7],
+            // then permute 64-bit chunks [0, 2, 1, 3] -> [out0..out7].
+            let packed = _mm256_packus_epi16(res_lo, res_hi);
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(x * 4).cast(), ordered);
         }
-        x += 4;
+        x += 8;
     }
 
     while x + 1 < target_width {
@@ -1284,6 +1311,248 @@ mod tests {
                 new_ms[iters / 2],
                 new_ms[iters * 95 / 100],
                 fir_1t[iters / 2] / new_ms[iters / 2],
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn downscale_2x_avx2_32b_matches_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for &tw in &[
+            4_usize, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 640, 960, 1280, 1920,
+        ] {
+            let sw = tw * 2;
+            let row_bytes = sw * 4;
+            let mk = |seed: usize| -> Vec<u8> {
+                (0..row_bytes)
+                    .map(|i| ((i.wrapping_mul(37 + seed) ^ (i >> 2)) & 0xff) as u8)
+                    .collect()
+            };
+            let (r0, r1, r2, r3) = (mk(1), mk(2), mk(3), mk(4));
+            let mut v_scalar = vec![0u8; row_bytes];
+            let mut v_avx2 = vec![0u8; row_bytes];
+            super::downscale_2x_vertical_row_scalar(&r0, &r1, &r2, &r3, &mut v_scalar);
+            unsafe { super::downscale_2x_vertical_row_avx2(&r0, &r1, &r2, &r3, &mut v_avx2) };
+            assert_eq!(v_avx2, v_scalar, "vertical mismatch at tw={tw}");
+
+            let mut h_scalar = vec![0u8; tw * 4];
+            let mut h_avx2 = vec![0u8; tw * 4];
+            super::downscale_2x_horizontal_row_scalar(&v_scalar, &mut h_scalar, tw);
+            unsafe { super::downscale_2x_horizontal_row_avx2(&v_avx2, &mut h_avx2, tw) };
+            assert_eq!(h_avx2, h_scalar, "horizontal mismatch at tw={tw}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_downscale_2x_avx2_32b -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_downscale_2x_avx2_32b() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn vertical_old_16b(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], out: &mut [u8]) {
+            use std::arch::x86_64::{
+                _mm_loadu_si128, _mm_packus_epi16, _mm_storeu_si128, _mm256_add_epi16,
+                _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+                _mm256_set1_epi16, _mm256_slli_epi16, _mm256_srli_epi16,
+            };
+            let len = out.len();
+            let mut offset = 0usize;
+            let four = _mm256_set1_epi16(4);
+            while offset + 16 <= len {
+                unsafe {
+                    let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(r0.as_ptr().add(offset).cast()));
+                    let b = _mm256_cvtepu8_epi16(_mm_loadu_si128(r1.as_ptr().add(offset).cast()));
+                    let c = _mm256_cvtepu8_epi16(_mm_loadu_si128(r2.as_ptr().add(offset).cast()));
+                    let d = _mm256_cvtepu8_epi16(_mm_loadu_si128(r3.as_ptr().add(offset).cast()));
+                    let bc = _mm256_add_epi16(b, c);
+                    let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
+                    let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
+                    let res = _mm256_srli_epi16(sum, 3);
+                    let packed = _mm_packus_epi16(
+                        _mm256_castsi256_si128(res),
+                        _mm256_extracti128_si256(res, 1),
+                    );
+                    _mm_storeu_si128(out.as_mut_ptr().add(offset).cast(), packed);
+                }
+                offset += 16;
+            }
+            if offset < len {
+                super::downscale_2x_vertical_row_scalar(
+                    &r0[offset..len],
+                    &r1[offset..len],
+                    &r2[offset..len],
+                    &r3[offset..len],
+                    &mut out[offset..len],
+                );
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn horizontal_old_16b(vrow: &[u8], dst: &mut [u8], target_width: usize) {
+            use std::arch::x86_64::{
+                _mm_alignr_epi8, _mm_castps_si128, _mm_castsi128_ps, _mm_loadu_si128,
+                _mm_packus_epi16, _mm_shuffle_ps, _mm_srli_si128, _mm_storeu_si128,
+                _mm256_add_epi16, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
+                _mm256_extracti128_si256, _mm256_set1_epi16, _mm256_slli_epi16, _mm256_srli_epi16,
+            };
+            for c in 0..4 {
+                let sum =
+                    3 * (u16::from(vrow[c]) + u16::from(vrow[4 + c])) + u16::from(vrow[8 + c]) + 3;
+                dst[c] = (sum / 7) as u8;
+            }
+            let four = _mm256_set1_epi16(4);
+            let mut x = 1usize;
+            while x + 5 < target_width {
+                unsafe {
+                    let base = (2 * x - 1) * 4;
+                    let v0 = _mm_loadu_si128(vrow.as_ptr().add(base).cast());
+                    let v1 = _mm_loadu_si128(vrow.as_ptr().add(base + 16).cast());
+                    let v2 = _mm_loadu_si128(vrow.as_ptr().add(base + 32).cast());
+                    let a8 = _mm_castps_si128(_mm_shuffle_ps(
+                        _mm_castsi128_ps(v0),
+                        _mm_castsi128_ps(v1),
+                        0x88,
+                    ));
+                    let b8 = _mm_castps_si128(_mm_shuffle_ps(
+                        _mm_castsi128_ps(v0),
+                        _mm_castsi128_ps(v1),
+                        0xDD,
+                    ));
+                    let c8 = _mm_alignr_epi8::<4>(v2, a8);
+                    let d8 = _mm_alignr_epi8::<4>(_mm_srli_si128::<4>(v2), b8);
+                    let a = _mm256_cvtepu8_epi16(a8);
+                    let b = _mm256_cvtepu8_epi16(b8);
+                    let c = _mm256_cvtepu8_epi16(c8);
+                    let d = _mm256_cvtepu8_epi16(d8);
+                    let bc = _mm256_add_epi16(b, c);
+                    let bc3 = _mm256_add_epi16(bc, _mm256_slli_epi16(bc, 1));
+                    let sum = _mm256_add_epi16(_mm256_add_epi16(a, d), _mm256_add_epi16(bc3, four));
+                    let res = _mm256_srli_epi16(sum, 3);
+                    let packed = _mm_packus_epi16(
+                        _mm256_castsi256_si128(res),
+                        _mm256_extracti128_si256(res, 1),
+                    );
+                    _mm_storeu_si128(dst.as_mut_ptr().add(x * 4).cast(), packed);
+                }
+                x += 4;
+            }
+            while x + 1 < target_width {
+                let s = (2 * x - 1) * 4;
+                let d = x * 4;
+                for c in 0..4 {
+                    let sum = u16::from(vrow[s + c])
+                        + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+                        + u16::from(vrow[s + 12 + c])
+                        + 4;
+                    dst[d + c] = (sum >> 3) as u8;
+                }
+                x += 1;
+            }
+            let s = (2 * target_width - 3) * 4;
+            let d = (target_width - 1) * 4;
+            for c in 0..4 {
+                let sum = u16::from(vrow[s + c])
+                    + 3 * (u16::from(vrow[s + 4 + c]) + u16::from(vrow[s + 8 + c]))
+                    + 3;
+                dst[d + c] = (sum / 7) as u8;
+            }
+        }
+
+        let cases = [
+            (
+                "1080p->540p",
+                1920usize,
+                1080usize,
+                960usize,
+                540usize,
+                60usize,
+            ),
+            ("1440p->720p", 2560, 1440, 1280, 720, 40),
+            ("4K->1080p", 3840, 2160, 1920, 1080, 24),
+        ];
+        for &(label, sw, sh, tw, th, iters) in &cases {
+            let src_stride = sw * 4;
+            let dst_stride = tw * 4;
+            let src: Vec<u8> = (0..src_stride * sh)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            let mut vrow = vec![0u8; src_stride];
+            let mut out_old = vec![0u8; dst_stride * th];
+            let mut out_new = vec![0u8; dst_stride * th];
+
+            let run_pass = |use_new: bool, out: &mut [u8], vrow: &mut [u8]| {
+                for y in 0..th {
+                    if y == 0 {
+                        super::downscale_2x_vertical_edge_row(
+                            &src[..src_stride],
+                            &src[src_stride..2 * src_stride],
+                            &src[2 * src_stride..3 * src_stride],
+                            true,
+                            vrow,
+                        );
+                    } else if y + 1 == th {
+                        let base = (sh - 3) * src_stride;
+                        super::downscale_2x_vertical_edge_row(
+                            &src[base..base + src_stride],
+                            &src[base + src_stride..base + 2 * src_stride],
+                            &src[base + 2 * src_stride..base + 3 * src_stride],
+                            false,
+                            vrow,
+                        );
+                    } else {
+                        let base = (2 * y - 1) * src_stride;
+                        let r0 = &src[base..base + src_stride];
+                        let r1 = &src[base + src_stride..base + 2 * src_stride];
+                        let r2 = &src[base + 2 * src_stride..base + 3 * src_stride];
+                        let r3 = &src[base + 3 * src_stride..base + 4 * src_stride];
+                        if use_new {
+                            unsafe { super::downscale_2x_vertical_row_avx2(r0, r1, r2, r3, vrow) };
+                        } else {
+                            unsafe { vertical_old_16b(r0, r1, r2, r3, vrow) };
+                        }
+                    }
+                    let dst = &mut out[y * dst_stride..(y + 1) * dst_stride];
+                    if use_new {
+                        unsafe { super::downscale_2x_horizontal_row_avx2(vrow, dst, tw) };
+                    } else {
+                        unsafe { horizontal_old_16b(vrow, dst, tw) };
+                    }
+                }
+            };
+
+            run_pass(false, &mut out_old, &mut vrow);
+            run_pass(true, &mut out_new, &mut vrow);
+            assert_eq!(out_old, out_new, "bit-exactness mismatch for {label}");
+
+            let mut old_ms = Vec::with_capacity(iters);
+            let mut new_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                run_pass(false, &mut out_old, &mut vrow);
+                std::hint::black_box(&out_old);
+                old_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = std::time::Instant::now();
+                run_pass(true, &mut out_new, &mut vrow);
+                std::hint::black_box(&out_new);
+                new_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            old_ms.sort_by(|a, b| a.total_cmp(b));
+            new_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "RESIZE_AVX2_32B {label:<12} | avx2-16b P50={:.3}ms P95={:.3}ms | avx2-32b P50={:.3}ms P95={:.3}ms | speedup={:.2}x (P95 {:.2}x)",
+                old_ms[iters / 2],
+                old_ms[iters * 95 / 100],
+                new_ms[iters / 2],
+                new_ms[iters * 95 / 100],
+                old_ms[iters / 2] / new_ms[iters / 2],
+                old_ms[iters * 95 / 100] / new_ms[iters * 95 / 100],
             );
         }
     }
