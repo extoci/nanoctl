@@ -1158,6 +1158,12 @@ struct ResolutionScaler {
     cooldown_until: Option<Instant>,
     budget: Duration,
     enabled: bool,
+    /// Exponentially smoothed encode cost. Keyframes cost 3-6x a delta frame
+    /// and content noise jitters frame to frame; comparing raw costs against
+    /// the thresholds would let one spike erase minutes of consecutive-frame
+    /// progress toward recovery. alpha 0.05 reaches a new level in ~60 frames
+    /// while a single keyframe moves it only ~10-15%.
+    cost_ema: Option<f64>,
 }
 
 impl ResolutionScaler {
@@ -1169,6 +1175,7 @@ impl ResolutionScaler {
             cooldown_until: None,
             budget: Duration::from_secs(1) / u32::from(max_fps.max(1)),
             enabled,
+            cost_ema: None,
         }
     }
 
@@ -1180,14 +1187,25 @@ impl ResolutionScaler {
         RESOLUTION_SCALE_TIERS[self.tier]
     }
 
+    fn set_fps(&mut self, fps: u16) {
+        self.budget = Duration::from_secs(1) / u32::from(fps.max(1));
+    }
+
     fn observe(&mut self, cost: Duration) {
         if !self.enabled {
             return;
         }
-        if cost > self.budget.mul_f64(0.85) {
+        let cost = cost.as_secs_f64();
+        let ema = match self.cost_ema {
+            Some(previous) => previous * 0.95 + cost * 0.05,
+            None => cost,
+        };
+        self.cost_ema = Some(ema);
+        let budget = self.budget.as_secs_f64();
+        if ema > budget * 0.85 {
             self.over_frames += 1;
             self.under_frames = 0;
-        } else if cost < self.budget.mul_f64(0.45) {
+        } else if ema < budget * 0.45 {
             self.under_frames += 1;
             self.over_frames = 0;
         } else {
@@ -2420,6 +2438,13 @@ impl CaptureEncoder {
             .map(|probe| (probe.decoded, probe.samples.as_slice()))
     }
 
+    /// The scaler's frame budget follows the live frame-rate target: when
+    /// congestion drops the tier to 30 fps a host that cannot sustain 60 must
+    /// not scale down, because at 30 it is already keeping up.
+    pub fn note_fps(&mut self, fps: u16) {
+        self.scaler.set_fps(fps);
+    }
+
     pub fn apply_bitrate_estimate(
         &mut self,
         estimate_kbps: u32,
@@ -3384,8 +3409,22 @@ mod software_selection_tests {
         for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES - 1 {
             scaler.observe(frame);
         }
-        // One frame inside the hysteresis dead zone resets the overload run.
+        // A single dead-zone frame must not erase the overload run: the
+        // smoothed cost absorbs isolated noise exactly so keyframe spikes and
+        // jitter cannot reset progress. Sustained dead-zone input does.
         scaler.observe(frame / 2);
+        scaler.observe(frame);
+        assert_eq!(scaler.scale(), 0.75);
+        // A run interrupted well before the threshold must reset: 60 frames
+        // of overload, enough dead-zone input for the smoothed cost to leave
+        // the over band, then a fresh run one short of the threshold.
+        let mut scaler = super::ResolutionScaler::new(60, true);
+        for _ in 0..60 {
+            scaler.observe(frame);
+        }
+        for _ in 0..20 {
+            scaler.observe(frame / 2);
+        }
         for _ in 0..super::RESOLUTION_SCALE_DOWN_FRAMES - 1 {
             scaler.observe(frame);
         }
@@ -5633,6 +5672,7 @@ fn spawn_video_inner(
                 let display_selection_feedback = display_selection_feedback;
                 let mut fps = startup.fps;
                 let mut pacer = DamagePacer::new(fps);
+                encoder.note_fps(fps);
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
@@ -5789,6 +5829,7 @@ fn spawn_video_inner(
                             encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
                             fps = decision.fps;
                             pacer.set_fps(fps);
+                            encoder.note_fps(fps);
                             forced_keyframe |= scale.changed_limits(
                                 decision.bitrate_kbps,
                                 quality.max_width,
@@ -5815,6 +5856,7 @@ fn spawn_video_inner(
                                 encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
                                 fps = decision.fps;
                                 pacer.set_fps(fps);
+                                encoder.note_fps(fps);
                                 forced_keyframe |= scale.changed_limits(
                                     decision.bitrate_kbps,
                                     quality.max_width,
@@ -5851,6 +5893,7 @@ fn spawn_video_inner(
                         encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
                         fps = decision.fps;
                         pacer.set_fps(fps);
+                        encoder.note_fps(fps);
                         forced_keyframe |= scale.changed_limits(
                             decision.bitrate_kbps,
                             quality.max_width,
