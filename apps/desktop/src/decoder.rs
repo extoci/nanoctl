@@ -2354,6 +2354,54 @@ mod tests {
     }
 
     #[test]
+    fn svt_av1_encoder_output_decodes_through_videotoolbox() {
+        // The fixture is real SVT-AV1 encoder output captured from the host's
+        // media-bench (320x180 gaming scene, 12 temporal units, first is a
+        // keyframe). Hosts without AV1 GPUs encode through SVT-AV1 in
+        // production, so its exact output must decode in the client's
+        // VideoToolbox pipeline — synthetic OBU fixtures cannot prove that.
+        if !unsafe { VTIsHardwareDecodeSupported(AV1) } {
+            eprintln!("skipping: AV1 hardware decode unsupported on this machine");
+            return;
+        }
+        let stream = include_bytes!("../assets/svt-av1-fixture.av1");
+        let units = av1_temporal_units(stream);
+        assert_eq!(units.len(), 12, "fixture must split into 12 temporal units");
+        let (tx, rx) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, tx);
+        decoder
+            .decode(units[0], true, 1)
+            .expect("keyframe submission must succeed");
+        let mut decoded = 0usize;
+        let mut errors = Vec::new();
+        for (index, unit) in units.iter().enumerate().skip(1) {
+            decoder
+                .decode(unit, false, index as u32 + 1)
+                .expect("delta submission must succeed");
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    Ok(_) => decoded += 1,
+                    Err(error) => errors.push(error),
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while decoded + errors.len() < units.len() && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(_frame)) => decoded += 1,
+                Ok(Err(error)) => errors.push(error),
+                Err(_) => {}
+            }
+        }
+        assert!(errors.is_empty(), "decode errors: {errors:?}");
+        assert_eq!(
+            decoded,
+            units.len(),
+            "every temporal unit should produce a decoded frame"
+        );
+    }
+
+    #[test]
     fn validate_gpui_pixel_buffer_rejects_incompatible_buffers() {
         let valid = iosurface_nv12_pixel(64, 64);
         assert_eq!(validate_gpui_pixel_buffer(&valid), Ok(()));
