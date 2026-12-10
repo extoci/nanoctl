@@ -715,6 +715,11 @@ mod windows_impl {
         } else {
             format!("exit status {}", output.status)
         };
+        if super::is_windows_access_denied(&detail) {
+            return anyhow::anyhow!(
+                "{action}: Windows requires Administrator permissions to update the nanoctl background service. Please re-run from an elevated terminal (right-click PowerShell or Command Prompt -> \"Run as administrator\")."
+            );
+        }
         anyhow::anyhow!("{action}: {detail}")
     }
 
@@ -722,6 +727,7 @@ mod windows_impl {
     #[serde(rename_all = "camelCase")]
     struct ExistingTaskInfo {
         exists: bool,
+        is_elevated: bool,
         current_user: String,
         current_user_sid: String,
         sign_in_enabled: bool,
@@ -734,12 +740,14 @@ mod windows_impl {
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isElevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $currentUser = $identity.Name
 $currentUserSid = $identity.User.Value
 $task = Get-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\' -ErrorAction SilentlyContinue
 if ($null -eq $task) {
   [pscustomobject]@{
     exists = $false
+    isElevated = $isElevated
     currentUser = $currentUser
     currentUserSid = $currentUserSid
     signInEnabled = $false
@@ -789,6 +797,7 @@ foreach ($action in @($task.Actions)) {
 $xml = Export-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\'
 [pscustomobject]@{
   exists = $true
+  isElevated = $isElevated
   currentUser = $currentUser
   currentUserSid = $currentUserSid
   signInEnabled = $signIn
@@ -1220,6 +1229,13 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
 
         let lock = InstallLockGuard::acquire(&install_root)?;
         let existing_task = inspect_existing_task()?;
+        if !existing_task.is_elevated {
+            lock.release();
+            bail!(
+                "Windows requires Administrator permissions to register the nanoctl background service.\n\
+                 Please re-run from an elevated terminal (right-click PowerShell or Command Prompt -> \"Run as administrator\")."
+            );
+        }
         let is_fresh_install = !existing_task.exists;
 
         let legacy_binary_path = existing_task.task_binary_path.as_deref().map(PathBuf::from);
@@ -1348,7 +1364,8 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             }
             let _ = fs::remove_file(&candidate_path);
             let _ = fs::remove_file(&ready_path);
-            if existing_task.exists
+            if task_replaced
+                && existing_task.exists
                 && let Some(ref xml) = existing_task.xml
                 && let Err(restore_error) = restore_task_xml(xml)
             {
@@ -1564,6 +1581,14 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_access_denied(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("access is denied")
+        || lower.contains("0x80070005")
+        || lower.contains("permissiondenied")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1698,5 +1723,19 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn windows_access_denied_detector_matches_cim_errors() {
+        assert!(is_windows_access_denied(
+            "Unregister-ScheduledTask : Access is denied.\n+ FullyQualifiedErrorId : HRESULT 0x80070005,Unregister-ScheduledTask"
+        ));
+        assert!(is_windows_access_denied(
+            "CategoryInfo : PermissionDenied: (MSFT_ScheduledTask)"
+        ));
+        assert!(is_windows_access_denied("HRESULT 0x80070005"));
+        assert!(!is_windows_access_denied(
+            "No mapping between account names"
+        ));
     }
 }

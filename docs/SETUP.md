@@ -3,8 +3,10 @@
 1. [Install Tailscale](https://tailscale.com/download) on the host and client
    device, sign into the same tailnet, and enable **DNS → HTTPS Certificates**
    in the Tailscale admin console.
-2. Install the host agent as the interactive desktop user (not root,
-   LocalSystem, or a separate Windows administrator account).
+2. Install the host agent under your interactive desktop user account (on
+   Windows, open PowerShell as Administrator so Windows Task Scheduler allows
+   registering the sign-in task; on macOS, run as your normal user without
+   `sudo`).
 3. Run `nanoctl url` and enter the printed HTTPS MagicDNS address in the native
    iPhone or Desktop (Preview) client.
 
@@ -16,15 +18,15 @@ Tailscale and starts serving as soon as it comes up.
 
 ### Windows (x64)
 
-Run in PowerShell:
+Run in **PowerShell as Administrator** (under your desktop user account):
 
 ```powershell
 irm https://extoci.lol/nanoctl/install.ps1 | iex
 ```
 
 Or download `nanoctl-windows-x64.exe` from
-[Releases](https://github.com/extoci/nanoctl/releases/latest) and double-click
-it for a one-prompt guided install.
+[Releases](https://github.com/extoci/nanoctl/releases/latest) and right-click →
+**Run as administrator** for a one-prompt guided install.
 
 What it does:
 

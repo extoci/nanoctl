@@ -7,21 +7,24 @@ No account, relay service, or browser viewer.
 ## Install the host
 
 Sign the host and client into the same Tailscale network, and enable
-**DNS → HTTPS Certificates** in the Tailscale admin console. Run the installer
-as the interactive desktop user (not Administrator/root).
+**DNS → HTTPS Certificates** in the Tailscale admin console.
 
 ### Windows (x64)
+
+Run in **PowerShell as Administrator** (under your desktop user account):
 
 ```powershell
 irm https://extoci.lol/nanoctl/install.ps1 | iex
 ```
 
 You can also download `nanoctl-windows-x64.exe` from
-[Releases](https://github.com/extoci/nanoctl/releases/latest) and double-click
-it. Installation registers a hidden per-user background task with sign-in
-startup and background auto-update enabled by default.
+[Releases](https://github.com/extoci/nanoctl/releases/latest) and right-click →
+**Run as administrator**. Installation registers a hidden per-user background
+task with sign-in startup and background auto-update enabled by default.
 
 ### macOS (Apple Silicon)
+
+Run in Terminal as your normal desktop user (not `sudo`):
 
 ```sh
 curl -fsSL https://extoci.lol/nanoctl/install | sh

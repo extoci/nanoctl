@@ -88,6 +88,11 @@ fn scheduler_failure(output: &std::process::Output) -> anyhow::Error {
     } else {
         format!("exit status {}", output.status)
     };
+    if crate::windows_install::is_windows_access_denied(&detail) {
+        return anyhow::anyhow!(
+            "Windows requires Administrator permissions to update the nanoctl background service. Please re-run from an elevated terminal (right-click PowerShell or Command Prompt -> \"Run as administrator\")."
+        );
+    }
     anyhow::anyhow!("Windows Task Scheduler control failed: {detail}")
 }
 

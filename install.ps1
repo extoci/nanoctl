@@ -10,6 +10,11 @@ if (-not $IsWindows -and $PSVersionTable.PSEdition -eq "Core") {
   throw "This installer supports Windows. On Linux or macOS, use install.sh."
 }
 
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+  throw "Windows requires Administrator permissions to register the nanoctl background service. Please re-run from an elevated PowerShell prompt (right-click PowerShell -> 'Run as administrator')."
+}
+
 $architecture = if ($env:PROCESSOR_ARCHITEW6432) {
   $env:PROCESSOR_ARCHITEW6432
 } else {
