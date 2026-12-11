@@ -338,7 +338,12 @@ impl RateController {
         }
         self.last_local_backpressure_cut = Some(at);
         self.last_congestion = Some(at);
-        self.congestion_rate = Some(self.rate);
+        // Same upper-bound semantics as report-driven cuts: congestion
+        // observed at a rate only proves the bottleneck sits below it.
+        self.congestion_rate = Some(
+            self.congestion_rate
+                .map_or(self.rate, |memory| memory.min(self.rate)),
+        );
         self.clean_since = None;
         let previous_rate = self.rate;
         self.rate *= 0.8;
@@ -657,7 +662,21 @@ impl RateController {
             self.last_congestion_cut = Some(cut);
             if self.rate < previous_rate {
                 self.last_congestion = Some(sample.at);
-                self.congestion_rate = Some(cut.rate_before);
+                // Congestion observed at a rate only proves capacity is BELOW
+                // it: the observation lags the moment the probe crossed the
+                // bottleneck, so rate_before is an upper bound inflated by the
+                // feedback delay. Taking the minimum over successive episodes
+                // lets the estimate converge down toward the true bottleneck
+                // instead of circularly re-inflating: probe peaks overshoot,
+                // the overshoot is recorded, and the 75% smooth-cap then
+                // allows the next probe almost as deep — the engine behind
+                // settle-phase hunting around constrained links. Memory still
+                // resets after sustained clean feedback, so genuine capacity
+                // increases are rediscovered.
+                self.congestion_rate = Some(
+                    self.congestion_rate
+                        .map_or(cut.rate_before, |memory| memory.min(cut.rate_before)),
+                );
                 if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
                     // Allow one report interval on top of the measured RTT
                     // before repeating a cut for a deep standing queue.
@@ -669,10 +688,23 @@ impl RateController {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
+                    // The LAN fast probe must respect congestion memory like
+                    // every other recovery path: doubling straight through the
+                    // remembered bottleneck re-jams the link within one or two
+                    // reports — the engine behind settle-phase hunting — so the
+                    // fast gain applies only while still well below the memory,
+                    // capped at the same 75% handoff, and the cautious normal
+                    // gain takes over near it. With no memory (startup or after
+                    // a sustained-clean reset) fast LAN recovery is unchanged.
+                    let near_or_past_memory = self
+                        .congestion_rate
+                        .is_some_and(|rate| self.rate >= rate * 0.75);
                     let gain = if delay
                         .rtt
                         .is_some_and(|rtt| rtt <= Duration::from_millis(10))
+                        && !near_or_past_memory
                     {
+                        smooth_cap = self.congestion_rate.map(|rate| rate * 0.75);
                         2.0_f64
                     } else {
                         let gain = Self::probe_gain(delay.rtt);
