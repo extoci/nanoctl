@@ -1802,11 +1802,16 @@ async fn connect_once(
                 };
                 let bitrate_kbps = ((udp_bytes_since_stats as f64 * 8.0) / elapsed / 1000.0).round() as u32;
                 udp_bytes_since_stats = 0;
+                let rtt_ms = rtt.current_ms(now);
+                eprintln!(
+                    "stream statistics fps={fps} bitrate_kbps={bitrate_kbps} rtt_ms={rtt_ms:?} packet_loss_percent={packet_loss_percent:.1} fed_total={}",
+                    video.fed
+                );
                 let _ = events
                     .send(Event::Stats(StreamStats {
                         fps,
                         bitrate_kbps,
-                        rtt_ms: rtt.current_ms(now),
+                        rtt_ms,
                         packet_loss_percent,
                         codec: codec_id(codec),
                     }))
