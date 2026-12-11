@@ -28,7 +28,12 @@ pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 /// the host startup pipeline guarantees a connected keyframe, so the viewer
 /// does not need to send the compatibility startup keyframe request.
 pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
-const UDP_CAP_SUPPORTED: u8 = UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME;
+/// Client capability flag in `Hello.flags` (and echoed in `HelloAck.flags`):
+/// the viewer may send redundant copies of each `LinkStats` report to survive
+/// lossy feedback paths; the host deduplicates identical copies.
+pub const UDP_CAP_LINK_STATS_REDUNDANCY: u8 = 1 << 2;
+const UDP_CAP_SUPPORTED: u8 =
+    UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_LINK_STATS_REDUNDANCY;
 /// Fixed header size: `[u8 version_and_kind][u8 flags][u64 session_token LE]`.
 pub const UDP_HEADER_LEN: usize = 10;
 /// Maximum video chunk payload inside a UDP `Video` packet so the complete
@@ -527,6 +532,30 @@ impl Drop for PooledUdpPacket<'_> {
             pool.push(bytes);
         }
     }
+}
+
+/// Exact-duplicate suppression for retransmitted `LinkStats` reports. The
+/// payload carries per-interval counters plus the viewer's measured RTT, so a
+/// legitimate repeat of the full wire bytes within the window is vanishingly
+/// unlikely; retransmitted copies are byte-identical by construction.
+fn link_stats_duplicate(
+    last: &mut Option<([u8; 10], Instant)>,
+    payload: &[u8],
+    now: Instant,
+) -> bool {
+    const LINK_STATS_DEDUPE_WINDOW: Duration = Duration::from_millis(900);
+    let Some(wire) = payload.get(..10).and_then(|b| b.try_into().ok()) else {
+        return false;
+    };
+    let wire: [u8; 10] = wire;
+    if let Some((previous, at)) = *last
+        && previous == wire
+        && now.saturating_duration_since(at) < LINK_STATS_DEDUPE_WINDOW
+    {
+        return true;
+    }
+    *last = Some((wire, now));
+    false
 }
 
 pub fn parse_link_stats(payload: &[u8]) -> Option<(u32, u32, u16)> {
@@ -2722,6 +2751,7 @@ impl UdpHostSession {
                 const RECV_BATCH_LIMIT: usize = 32;
                 let mut buf = vec![0_u8; 64 * 1024];
                 let mut cached_peer: Option<SocketAddr> = None;
+                let mut last_link_stats_wire: Option<([u8; 10], Instant)> = None;
                 loop {
                     let first = tokio::select! {
                         _ = stop.changed() => break,
@@ -2878,7 +2908,21 @@ impl UdpHostSession {
                                     }
                                 }
                                 PacketKind::LinkStats | PacketKind::RttReport => {
-                                    let report = if hdr.kind == PacketKind::RttReport {
+                                    // Viewers may retransmit identical LinkStats copies to
+                                    // survive lossy feedback paths. Counting one interval's
+                                    // evidence several times would corrupt sustained-loss
+                                    // detection, so drop exact duplicates inside a window
+                                    // comfortably longer than the retransmit spacing and
+                                    // shorter than the report cadence.
+                                    let duplicate = hdr.kind == PacketKind::LinkStats
+                                        && link_stats_duplicate(
+                                            &mut last_link_stats_wire,
+                                            payload,
+                                            Instant::now(),
+                                        );
+                                    let report = if duplicate {
+                                        None
+                                    } else if hdr.kind == PacketKind::RttReport {
                                         payload
                                             .try_into()
                                             .ok()
@@ -4251,10 +4295,16 @@ mod tests {
             } else {
                 (60, 0)
             };
+            // The host deduplicates byte-identical reports inside a 900 ms
+            // window, while this loop fast-forwards a minute of feedback in
+            // milliseconds. Real viewers measure RTT with small variations, so
+            // jitter the wire value the same way; every value still clamps to
+            // the controller's 300 ms response floor.
+            let rtt_ms = 25 + (second % 7) as u16;
             let mut payload = Vec::new();
             payload.extend_from_slice(&received.to_le_bytes());
             payload.extend_from_slice(&lost.to_le_bytes());
-            payload.extend_from_slice(&25_u16.to_le_bytes());
+            payload.extend_from_slice(&rtt_ms.to_le_bytes());
             client
                 .send_to(
                     &encode_packet(PacketKind::LinkStats, 0, token, &payload),
@@ -4685,6 +4735,43 @@ mod tests {
                 encode_feedback(message).unwrap().as_slice()
             );
         }
+    }
+
+    #[test]
+    fn link_stats_duplicate_suppresses_only_identical_copies_inside_the_window() {
+        let mut last = None;
+        let now = Instant::now();
+        let report: [u8; 10] = [100, 0, 0, 0, 5, 0, 0, 0, 12, 0];
+        // First sighting passes and is remembered.
+        assert!(!link_stats_duplicate(&mut last, &report, now));
+        // Byte-identical copy shortly after is a retransmission: dropped.
+        assert!(link_stats_duplicate(
+            &mut last,
+            &report,
+            now + Duration::from_millis(150)
+        ));
+        assert!(link_stats_duplicate(
+            &mut last,
+            &report,
+            now + Duration::from_millis(300)
+        ));
+        // Same counters with a fresh RTT measurement is a new report.
+        let mut newer = report;
+        newer[8] = 13;
+        assert!(!link_stats_duplicate(
+            &mut last,
+            &newer,
+            now + Duration::from_millis(320)
+        ));
+        // Even an identical payload passes again once the window expired,
+        // so a pathologically steady stream can never starve feedback.
+        assert!(!link_stats_duplicate(
+            &mut last,
+            &newer,
+            now + Duration::from_millis(320) + Duration::from_millis(901)
+        ));
+        // Short payloads are never deduplicated.
+        assert!(!link_stats_duplicate(&mut last, &[1, 2, 3], now));
     }
 
     #[cfg(feature = "udp")]
