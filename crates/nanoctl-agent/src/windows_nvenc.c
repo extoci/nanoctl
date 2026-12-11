@@ -38,14 +38,18 @@ static int fail(char *error, size_t len, const char *message, int code) {
 }
 
 static void rate_control(NV_ENC_RC_PARAMS *rc, uint32_t bitrate, uint32_t fps) {
-    if (fps == 0) {
-        fps = 60;
-    }
+    (void)fps;
     rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    rc->averageBitRate = bitrate;
+    // Constant-quality VBR capped at `maxBitRate`: spends up to the full
+    // configured ceiling on complex motion while letting simpler frames
+    // settle at visually transparent quality instead of spending the full
+    // average bitrate on near-lossless noise. `vbvBufferSize = 0` lets NVENC
+    // honor `targetQuality` under ultra-low-latency tuning.
+    rc->averageBitRate = 0;
     rc->maxBitRate = bitrate;
-    rc->vbvBufferSize = bitrate / fps + (bitrate % fps != 0 ? 1u : 0u);
-    rc->vbvInitialDelay = rc->vbvBufferSize;
+    rc->targetQuality = 19;
+    rc->vbvBufferSize = 0;
+    rc->vbvInitialDelay = 0;
 }
 
 static int codec_guid(uint32_t codec, GUID *guid) {
