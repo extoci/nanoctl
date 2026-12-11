@@ -5396,6 +5396,35 @@ fn spawn_video_inner(
                             }));
                         }
                     }
+                    // Viewer feedback is clocked continuously while connected; a
+                    // long total silence while actively streaming means the
+                    // feedback path itself is jammed, so waiting for reports
+                    // that cannot arrive would leave the rate far above a
+                    // crushed link's capacity for tens of seconds.
+                    if let Some(last) = last_feedback_at {
+                        let silence = now.saturating_duration_since(last);
+                        if silence >= Duration::from_millis(2_000)
+                            && let Some(decision) = controller.note_feedback_silence(now)
+                        {
+                            let (target_kbps, target_ceiling) = viewport_scaled_rate(
+                                decision.bitrate_kbps,
+                                bitrate_ceiling,
+                                viewport_bitrate_scale,
+                            );
+                            encoder.apply_bitrate_estimate(target_kbps, target_ceiling)?;
+                            fps = decision.fps;
+                            pacer.set_fps(fps);
+                            forced_keyframe |= scale.changed_limits(
+                                decision.bitrate_kbps,
+                                quality.max_width,
+                                quality.max_height,
+                            );
+                            producer_stats
+                                .target_kbps
+                                .store(target_kbps, Ordering::Relaxed);
+                            producer_stats.target_fps.store(fps, Ordering::Relaxed);
+                        }
+                    }
                     if viewer_limits.has_changed().unwrap_or(false) {
                         let limits = *viewer_limits.borrow_and_update();
                         let dimensions =

@@ -135,6 +135,7 @@ pub struct RateController {
     active_since: Option<Instant>,
     last_loss_report: Option<Instant>,
     high_loss_reports: u8,
+    last_silence_cut: Option<Instant>,
 }
 
 impl RateController {
@@ -171,6 +172,7 @@ impl RateController {
             active_since: None,
             last_loss_report: None,
             high_loss_reports: 0,
+            last_silence_cut: None,
         }
     }
 
@@ -364,6 +366,69 @@ impl RateController {
                 "targetFps": decision.fps,
                 "applied": changed,
                 "sendKbps": self.send_kbps,
+                "ceilingKbps": self.ceiling,
+                "rateScale": self.rate_scale,
+            })
+        });
+        if changed {
+            self.reported = decision;
+            Some(decision)
+        } else {
+            None
+        }
+    }
+
+    /// Viewer feedback is clocked continuously while connected — frame reports
+    /// every second plus RTT reports for every pong — so a long total silence
+    /// while actively streaming is itself congestion evidence: the feedback
+    /// path is jammed or lossy enough that nothing gets through. Waiting for
+    /// reports that cannot arrive turns every deep-crush transient into tens of
+    /// seconds of dead video, so sustained silence applies a gentle cut on a
+    /// fixed cadence, no feedback required. The cut is deliberately milder
+    /// than a measured-loss cut: silence can also mean a one-way reverse-path
+    /// failure where the forward path is fine. Feedback resuming as the queue
+    /// drains ends the silence, so this is self-limiting; probing requires
+    /// positive feedback already, so no probe can fire while silent.
+    pub fn note_feedback_silence(&mut self, at: Instant) -> Option<RateDecision> {
+        if self.app_limited || self.active_since.is_none() {
+            return None;
+        }
+        if self
+            .last_silence_cut
+            .is_some_and(|cut| at.saturating_duration_since(cut) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        let floor = self.ceiling.min(MIN_BITRATE_KBPS) as f64;
+        if self.rate <= floor {
+            return None;
+        }
+        self.last_silence_cut = Some(at);
+        self.last_congestion = Some(at);
+        // Weak evidence must not overwrite a measured bottleneck memory.
+        self.congestion_rate = self.congestion_rate.or(Some(self.rate));
+        self.clean_since = None;
+        let previous_rate = self.rate;
+        self.rate *= 0.7;
+        self.rate = self.rate.clamp(floor, self.ceiling as f64);
+        self.update_fps(at, false);
+        let decision = self.decision();
+        let changed = decision != self.reported;
+        tracing::info!(
+            reason = "silence",
+            previous_kbps = previous_rate,
+            target_kbps = decision.bitrate_kbps,
+            target_fps = decision.fps,
+            applied = changed,
+            "video rate decision"
+        );
+        crate::diagnostics::event_lazy("host.video.rateDecision", || {
+            serde_json::json!({
+                "reason": "silence",
+                "previousKbps": previous_rate,
+                "targetKbps": decision.bitrate_kbps,
+                "targetFps": decision.fps,
+                "applied": changed,
                 "ceilingKbps": self.ceiling,
                 "rateScale": self.rate_scale,
             })
@@ -916,6 +981,68 @@ mod tests {
                 .unwrap()
                 .bitrate_kbps,
             1_600
+        );
+    }
+
+    #[test]
+    fn feedback_silence_cuts_on_a_fixed_cadence_while_active() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        // Actively streaming near target: silence is meaningful.
+        controller.update_sender(1_800.0, false, now);
+        let first = controller.note_feedback_silence(now).unwrap();
+        let initial = 2_000_f64;
+        assert_eq!(first.bitrate_kbps, (initial * 0.7) as u32);
+        // A second note inside the one-second cadence does not compound.
+        assert!(
+            controller
+                .note_feedback_silence(now + Duration::from_millis(500))
+                .is_none()
+        );
+        let second = controller
+            .note_feedback_silence(now + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(second.bitrate_kbps, (initial * 0.7 * 0.7) as u32);
+    }
+
+    #[test]
+    fn feedback_silence_does_not_cut_idle_or_static_streams() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        // No sender activity at all: nothing is congesting the link.
+        assert_eq!(controller.note_feedback_silence(now), None);
+        // Application-limited static content: the silence is not evidence.
+        controller.update_sender(50.0, true, now);
+        assert_eq!(controller.note_feedback_silence(now), None);
+        assert_eq!(controller.decision().bitrate_kbps, 2_000);
+    }
+
+    #[test]
+    fn feedback_silence_respects_the_bitrate_floor() {
+        let now = Instant::now();
+        let mut controller = RateController::new(8_000, 60);
+        controller.update_sender(1_800.0, false, now);
+        for step in 0..20 {
+            controller.note_feedback_silence(now + Duration::from_secs(step));
+        }
+        assert_eq!(controller.decision().bitrate_kbps, 250);
+    }
+
+    #[test]
+    fn feedback_silence_does_not_overwrite_measured_congestion_memory() {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        controller.update_sender(1_800.0, false, now);
+        // A measured severe-loss cut establishes the bottleneck memory first.
+        let mut input = sample(now, 0.5);
+        input.loss_evidence = 30;
+        controller.observe(input);
+        let measured = controller.congestion_rate;
+        assert!(measured.is_some());
+        controller.note_feedback_silence(now + Duration::from_secs(2));
+        assert_eq!(
+            controller.congestion_rate, measured,
+            "silence is weaker evidence than a measured loss report"
         );
     }
 
