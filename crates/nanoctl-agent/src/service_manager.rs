@@ -206,8 +206,10 @@ pub(crate) fn prompt_yes_no(question: &str, default: bool) -> Result<bool> {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
+fn edit_service_config(
+    config_path: &Path,
+    update: impl FnOnce(&mut toml_edit::Item),
+) -> Result<()> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).with_context(|| {
             format!("cannot create configuration directory {}", parent.display())
@@ -232,7 +234,7 @@ pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
     if !document.contains_key("service") {
         document["service"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    document["service"]["auto_update"] = toml_edit::value(enabled);
+    update(&mut document["service"]);
     let mut rendered = document.to_string();
     if !rendered.ends_with('\n') {
         rendered.push('\n');
@@ -256,6 +258,22 @@ pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
             let _ = fs::remove_file(&temporary_path);
         })
         .with_context(|| format!("cannot replace configuration at {}", config_path.display()))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn set_auto_update(config_path: &Path, enabled: bool) -> Result<()> {
+    edit_service_config(config_path, |service| {
+        service["auto_update"] = toml_edit::value(enabled);
+    })
+}
+
+pub(crate) fn set_update_channel(
+    config_path: &Path,
+    channel: crate::config::UpdateChannel,
+) -> Result<()> {
+    edit_service_config(config_path, |service| {
+        service["update_channel"] = toml_edit::value(channel.as_str());
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -413,7 +431,7 @@ mod macos_service {
         Ok(true)
     }
 
-    pub(super) async fn print_status() -> Result<()> {
+    pub(super) async fn print_status(config_path: &Path) -> Result<()> {
         let domain = gui_domain()?;
         let target = format!("{domain}/{LABEL}");
         let plist = plist_path()?;
@@ -423,6 +441,9 @@ mod macos_service {
             .and_then(parse_launchctl_pid)
             .is_some();
         let running = launchd_running || crate::service_control::service_is_running_default()?;
+        let config = crate::config::AgentConfig::load_or_default(config_path)?;
+        let track =
+            crate::self_update::effective_update_channel_for_current(config.service.update_channel);
 
         println!("service: {}", if running { "running" } else { "stopped" });
         if plist.is_file() {
@@ -430,6 +451,7 @@ mod macos_service {
         } else {
             println!("start when you sign in: off");
         }
+        println!("update track: {track}");
         if !running {
             println!(
                 "Turn it on with `nanoctl service on`; turn it off with `nanoctl service off`."
@@ -551,9 +573,9 @@ pub(crate) async fn run_service_action(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (explicit_config, config_path);
+        let _ = explicit_config;
         match action {
-            ServiceAction::Status => macos_service::print_status().await,
+            ServiceAction::Status => macos_service::print_status(config_path).await,
             ServiceAction::On { auto_update } => {
                 if auto_update.is_some() {
                     eprintln!(
@@ -620,6 +642,9 @@ async fn print_status(config_path: &Path) -> Result<()> {
             "off"
         }
     );
+    let track =
+        crate::self_update::effective_update_channel_for_current(config.service.update_channel);
+    println!("update track: {track}");
     if !running {
         println!("Turn it on with `nanoctl service on`; turn it off with `nanoctl service off`.");
     }
@@ -822,5 +847,25 @@ mod tests {
         let stopped = "gui/501/dev.nanoctl.agent = {\n\tstate = not running\n\tpid = 0\n}\n";
         assert_eq!(parse_launchctl_pid(stopped), None);
         assert_eq!(parse_launchctl_pid(""), None);
+    }
+
+    #[test]
+    fn update_channel_edit_persists_and_preserves_auto_update() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[service]\nauto_update = true\n").unwrap();
+        set_update_channel(&path, crate::config::UpdateChannel::Alpha).unwrap();
+        let config = crate::config::AgentConfig::load_or_default(&path).unwrap();
+        assert_eq!(config.service.auto_update, Some(true));
+        assert_eq!(
+            config.service.update_channel,
+            Some(crate::config::UpdateChannel::Alpha)
+        );
+        set_update_channel(&path, crate::config::UpdateChannel::Stable).unwrap();
+        let config = crate::config::AgentConfig::load_or_default(&path).unwrap();
+        assert_eq!(
+            config.service.update_channel,
+            Some(crate::config::UpdateChannel::Stable)
+        );
     }
 }

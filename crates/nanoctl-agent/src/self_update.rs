@@ -5,7 +5,29 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use semver::Version;
 
+use crate::config::UpdateChannel;
+
 pub const DEFAULT_REPOSITORY: &str = "extoci/nanoctl";
+
+pub fn resolve_update_channel(
+    configured: Option<UpdateChannel>,
+    current: &Version,
+) -> UpdateChannel {
+    configured.unwrap_or_else(|| {
+        if current.pre.is_empty() {
+            UpdateChannel::Stable
+        } else {
+            UpdateChannel::Alpha
+        }
+    })
+}
+
+pub fn effective_update_channel_for_current(configured: Option<UpdateChannel>) -> UpdateChannel {
+    match Version::parse(env!("CARGO_PKG_VERSION")) {
+        Ok(current) => resolve_update_channel(configured, &current),
+        Err(_) => configured.unwrap_or(UpdateChannel::Stable),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAvailability {
@@ -33,6 +55,7 @@ pub async fn check_for_update(
     repository: &str,
     current_version: &str,
     requested_version: Option<&str>,
+    channel_override: Option<UpdateChannel>,
 ) -> Result<UpdateAvailability> {
     validate_repository(repository)?;
     let current = Version::parse(current_version).context("current nanoctl version is invalid")?;
@@ -41,7 +64,8 @@ pub async fn check_for_update(
         ensure_release_exists(client, repository, &selected.0).await?;
         selected
     } else {
-        fetch_latest_release(client, repository, &current).await?
+        let channel = resolve_update_channel(channel_override, &current);
+        fetch_latest_release(client, repository, channel).await?
     };
 
     if requested_version.is_none() && latest <= current {
@@ -57,7 +81,10 @@ pub async fn check_for_update(
     })
 }
 
-pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
+pub async fn run_background_update(
+    log_file: Option<PathBuf>,
+    configured_channel: Option<UpdateChannel>,
+) -> Result<()> {
     if !cfg!(windows) {
         return Ok(());
     }
@@ -75,7 +102,14 @@ pub async fn run_background_update(log_file: Option<PathBuf>) -> Result<()> {
         .user_agent(concat!("nanoctl/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("cannot initialize update client")?;
-    let update = check_for_update(&client, &repository, env!("CARGO_PKG_VERSION"), None).await?;
+    let update = check_for_update(
+        &client,
+        &repository,
+        env!("CARGO_PKG_VERSION"),
+        None,
+        configured_channel,
+    )
+    .await?;
     let UpdateAvailability::Available { latest, tag, .. } = update else {
         tracing::info!("nanoctl background auto-update found no newer release");
         return Ok(());
@@ -146,7 +180,25 @@ fn background_update_recently_failed(marker: &Path, tag: &str) -> bool {
     }
 }
 
-pub async fn run_update(check_only: bool, requested_version: Option<String>) -> Result<()> {
+pub async fn run_update(
+    check_only: bool,
+    requested_version: Option<String>,
+    alpha: bool,
+    track: Option<UpdateChannel>,
+    config_path: &Path,
+) -> Result<()> {
+    if let Some(new_track) = track {
+        crate::service_manager::set_update_channel(config_path, new_track)?;
+        println!("Update track set to {new_track}.");
+    }
+    let config = crate::config::AgentConfig::load_or_default(config_path)?;
+    let channel_override = if alpha {
+        Some(UpdateChannel::Alpha)
+    } else {
+        track.or(config.service.update_channel)
+    };
+    let effective_channel = effective_update_channel_for_current(channel_override);
+
     let repository = repository_from_env();
     let explicit_version = requested_version.is_some();
     let client = reqwest::Client::builder()
@@ -160,12 +212,15 @@ pub async fn run_update(check_only: bool, requested_version: Option<String>) -> 
         &repository,
         env!("CARGO_PKG_VERSION"),
         requested_version.as_deref(),
+        channel_override,
     )
     .await?;
 
     match update {
         UpdateAvailability::UpToDate { current, latest } => {
-            println!("nanoctl is up to date ({current}; latest release is {latest}).");
+            println!(
+                "nanoctl is up to date ({current}; latest {effective_channel} release is {latest})."
+            );
         }
         UpdateAvailability::Available {
             current,
@@ -177,9 +232,13 @@ pub async fn run_update(check_only: bool, requested_version: Option<String>) -> 
                     println!(
                         "nanoctl {latest} is selected (installed {current}). Run `nanoctl update --version {latest}` to install it."
                     );
+                } else if alpha {
+                    println!(
+                        "nanoctl {latest} is available on the alpha track (installed {current}). Run `nanoctl update --alpha` to install it."
+                    );
                 } else {
                     println!(
-                        "nanoctl {latest} is available (installed {current}). Run `nanoctl update` to install it."
+                        "nanoctl {latest} is available on the {effective_channel} track (installed {current}). Run `nanoctl update` to install it."
                     );
                 }
                 return Ok(());
@@ -245,7 +304,7 @@ async fn ensure_release_exists(
 async fn fetch_latest_release(
     client: &reqwest::Client,
     repository: &str,
-    current: &Version,
+    channel: UpdateChannel,
 ) -> Result<(String, Version)> {
     let url = format!("https://github.com/{repository}/releases.atom");
     let bytes = client
@@ -260,7 +319,7 @@ async fn fetch_latest_release(
         .await
         .context("GitHub returned an invalid release response")?;
     let xml = String::from_utf8(bytes.to_vec()).context("release feed is not valid UTF-8")?;
-    select_latest_release(release_tags_from_atom(&xml)?, current)
+    select_latest_release(release_tags_from_atom(&xml)?, channel)
 }
 
 fn release_tags_from_atom(xml: &str) -> Result<Vec<String>> {
@@ -280,8 +339,8 @@ fn release_tags_from_atom(xml: &str) -> Result<Vec<String>> {
     Ok(tags)
 }
 
-fn select_latest_release(tags: Vec<String>, current: &Version) -> Result<(String, Version)> {
-    let include_prereleases = !current.pre.is_empty();
+fn select_latest_release(tags: Vec<String>, channel: UpdateChannel) -> Result<(String, Version)> {
+    let include_prereleases = matches!(channel, UpdateChannel::Alpha);
     tags.into_iter()
         .filter_map(|tag| parse_release_tag(&tag).ok())
         .filter(|(_, version)| include_prereleases || version.pre.is_empty())
@@ -798,16 +857,48 @@ mod tests {
             "v2.9.0".to_owned(),
         ];
         let current = Version::parse("3.0.0-alpha.43").unwrap();
-        let (_, selected) = select_latest_release(releases, &current).unwrap();
+        let channel = resolve_update_channel(None, &current);
+        assert_eq!(channel, UpdateChannel::Alpha);
+        let (_, selected) = select_latest_release(releases, channel).unwrap();
         assert_eq!(selected.to_string(), "3.0.0-alpha.44");
     }
 
     #[test]
-    fn stable_installations_do_not_track_prereleases() {
+    fn stable_installations_do_not_track_prereleases_by_default() {
         let releases = vec!["v3.0.0-alpha.44".to_owned(), "v2.9.0".to_owned()];
         let current = Version::parse("2.8.0").unwrap();
-        let (_, selected) = select_latest_release(releases, &current).unwrap();
+        let channel = resolve_update_channel(None, &current);
+        assert_eq!(channel, UpdateChannel::Stable);
+        let (_, selected) = select_latest_release(releases, channel).unwrap();
         assert_eq!(selected.to_string(), "2.9.0");
+    }
+
+    #[test]
+    fn explicit_alpha_track_persists_across_stable_releases() {
+        let releases = vec![
+            "v3.0.1-alpha.1".to_owned(),
+            "v3.0.0".to_owned(),
+            "v3.0.0-alpha.50".to_owned(),
+        ];
+        let current = Version::parse("3.0.0").unwrap();
+        let channel = resolve_update_channel(Some(UpdateChannel::Alpha), &current);
+        assert_eq!(channel, UpdateChannel::Alpha);
+        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        assert_eq!(selected.to_string(), "3.0.1-alpha.1");
+    }
+
+    #[test]
+    fn explicit_stable_track_ignores_newer_prereleases() {
+        let releases = vec![
+            "v3.0.1-alpha.1".to_owned(),
+            "v3.0.0".to_owned(),
+            "v3.0.0-alpha.50".to_owned(),
+        ];
+        let current = Version::parse("3.0.0-alpha.50").unwrap();
+        let channel = resolve_update_channel(Some(UpdateChannel::Stable), &current);
+        assert_eq!(channel, UpdateChannel::Stable);
+        let (_, selected) = select_latest_release(releases, channel).unwrap();
+        assert_eq!(selected.to_string(), "3.0.0");
     }
 
     #[test]

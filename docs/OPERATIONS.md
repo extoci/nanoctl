@@ -38,13 +38,22 @@ valid certificate.
 Run `nanoctl update` as the desktop user to download the latest verified
 release, check its SHA-256, replace the binary atomically, and verify the
 restarted service stays healthy (rolling back automatically on failure). Use
-`nanoctl update --check` to inspect availability without installing, or
-`nanoctl update --version X.Y.Z` to select a specific version.
+`nanoctl update --check` to inspect availability without installing,
+`nanoctl update --alpha` for a one-shot check/install of the latest alpha
+release, or `nanoctl update --version X.Y.Z` to select a specific version.
 
-Stable installs follow stable releases. Prerelease installs (`-alpha`, `-rc`)
-upgrade automatically to newer prereleases and to the final stable release once
-published. If an installation is too old or damaged to self-update, re-run the
-installer from [Setup](SETUP.md).
+To persist an update track in `config.toml` (`service.update_channel`) so manual
+and background auto-updates stay on it across releases:
+
+```sh
+nanoctl update --track alpha   # stay on alpha + newer stable releases
+nanoctl update --track stable  # follow stable releases only
+```
+
+When no track is explicitly configured, stable installs follow stable releases
+and prerelease installs (`-alpha`, `-rc`) follow newer prereleases and the final
+stable release. If an installation is too old or damaged to self-update, re-run
+the installer from [Setup](SETUP.md).
 
 ## Debugging
 

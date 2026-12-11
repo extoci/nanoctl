@@ -47,7 +47,11 @@ async fn run_until(
         crate::server::ServerState::new(config.clone(), crate::tailnet::real(&config.tailnet));
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     if ready_file.is_some() && config.service.auto_update == Some(true) {
-        spawn_background_update(log_file, shutdown.subscribe());
+        spawn_background_update(
+            log_file,
+            config.service.update_channel,
+            shutdown.subscribe(),
+        );
     }
     #[cfg(all(feature = "media", target_os = "macos"))]
     crate::media::prewarm_capture_display_lookup();
@@ -79,12 +83,13 @@ async fn run_until(
 
 fn spawn_background_update(
     log_file: Option<PathBuf>,
+    update_channel: Option<crate::config::UpdateChannel>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::spawn(run_background_update_when_due(
         shutdown,
         std::time::Duration::from_secs(20),
-        move || crate::self_update::run_background_update(log_file),
+        move || crate::self_update::run_background_update(log_file, update_channel),
     ));
 }
 

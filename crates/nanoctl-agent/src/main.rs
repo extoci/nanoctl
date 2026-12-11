@@ -368,8 +368,14 @@ enum Command {
         #[arg(long)]
         check: bool,
         /// Install a specific release version instead of the latest release.
-        #[arg(long, value_name = "VERSION")]
+        #[arg(long, value_name = "VERSION", conflicts_with_all = ["alpha", "track"])]
         version: Option<String>,
+        /// Check/install the latest alpha release without changing your saved update track.
+        #[arg(long, conflicts_with = "track")]
+        alpha: bool,
+        /// Set and persist the update track (`stable` or `alpha`) in config.toml.
+        #[arg(long, alias = "channel", value_enum, value_name = "TRACK")]
+        track: Option<config::UpdateChannel>,
     },
     /// Check configuration, Tailscale, capture, and input readiness.
     Doctor {
@@ -782,8 +788,13 @@ async fn run(cli: Cli) -> Result<()> {
             service_manager::run_service_action(action, explicit_config.as_deref(), &config_path)
                 .await?;
         }
-        Command::Update { check, version } => {
-            self_update::run_update(check, version).await?;
+        Command::Update {
+            check,
+            version,
+            alpha,
+            track,
+        } => {
+            self_update::run_update(check, version, alpha, track, &config_path).await?;
         }
         Command::Doctor { json } => {
             let config = AgentConfig::load_or_default(&config_path)?;
@@ -1087,6 +1098,8 @@ mod tests {
             Command::Update {
                 check: true,
                 version: None,
+                alpha: false,
+                track: None,
             }
         ));
         assert!(
@@ -1110,6 +1123,47 @@ mod tests {
         assert!(!should_offer_double_click_install(1, false, true, true));
         assert!(!should_offer_double_click_install(1, true, false, true));
         assert!(!should_offer_double_click_install(1, true, true, false));
+    }
+
+    #[test]
+    fn update_cli_parses_alpha_and_track_flags() {
+        let alpha = Cli::try_parse_from(["nanoctl", "update", "--alpha"]).unwrap();
+        assert!(matches!(
+            alpha.command,
+            Command::Update {
+                check: false,
+                version: None,
+                alpha: true,
+                track: None,
+            }
+        ));
+        let track = Cli::try_parse_from(["nanoctl", "update", "--track", "alpha"]).unwrap();
+        assert!(matches!(
+            track.command,
+            Command::Update {
+                check: false,
+                version: None,
+                alpha: false,
+                track: Some(config::UpdateChannel::Alpha),
+            }
+        ));
+        let alias =
+            Cli::try_parse_from(["nanoctl", "update", "--channel", "stable", "--check"]).unwrap();
+        assert!(matches!(
+            alias.command,
+            Command::Update {
+                check: true,
+                version: None,
+                alpha: false,
+                track: Some(config::UpdateChannel::Stable),
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["nanoctl", "update", "--alpha", "--track", "stable"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["nanoctl", "update", "--alpha", "--version", "3.0.0"]).is_err()
+        );
     }
 
     #[test]
