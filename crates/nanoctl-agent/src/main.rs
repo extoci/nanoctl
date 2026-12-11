@@ -166,6 +166,8 @@ pub(crate) mod input_timing {
 mod adaptive;
 #[cfg(feature = "media")]
 mod audio;
+#[cfg(feature = "media")]
+mod bench_content;
 #[cfg(any(feature = "media", test))]
 mod clipboard;
 #[cfg(feature = "udp")]
@@ -397,6 +399,49 @@ enum Command {
         #[arg(long)]
         psnr: bool,
         /// Print the acceptance record as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Encode deterministic gaming-realistic synthetic content through the real
+    /// capture/encode pipeline for reproducible codec benchmarks.
+    #[cfg(feature = "media")]
+    #[command(hide = true)]
+    MediaBench {
+        /// Codec to encode: h264, hevc or av1.
+        #[arg(long, default_value = "h264")]
+        codec: String,
+        /// Duration of the run in seconds.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=600))]
+        seconds: u64,
+        /// Content width in pixels.
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        /// Content height in pixels.
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        /// Content seed; the same seed reproduces identical frames everywhere.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Write the concatenated encoded bitstream here for offline quality analysis.
+        #[arg(long)]
+        bitstream_out: Option<PathBuf>,
+        /// Stop after exactly this many generated frames instead of only the time limit.
+        /// Fixed counts make quality comparisons across codecs frame-aligned.
+        #[arg(long)]
+        frames: Option<u64>,
+        /// Also decode each access unit in-process and report PSNR (H.264 only).
+        #[arg(long)]
+        psnr: bool,
+        /// Override the encoder bitrate target in kbps.
+        #[arg(long)]
+        bitrate_kbps: Option<u32>,
+        /// Override the frame rate cap.
+        #[arg(long)]
+        fps: Option<u16>,
+        /// Encoder preference: auto, hardware or software.
+        #[arg(long)]
+        encoder: Option<String>,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -828,6 +873,65 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if !report.passed {
                 std::process::exit(2);
+            }
+        }
+        #[cfg(feature = "media")]
+        Command::MediaBench {
+            codec,
+            seconds,
+            width,
+            height,
+            seed,
+            bitstream_out,
+            frames,
+            bitrate_kbps,
+            fps,
+            encoder,
+            psnr,
+            json,
+        } => {
+            let mut config = AgentConfig::load_or_default(&config_path)?;
+            if let Some(bitrate_kbps) = bitrate_kbps {
+                config.quality.max_bitrate_kbps = bitrate_kbps;
+            }
+            if let Some(fps) = fps {
+                config.quality.max_fps = fps;
+            }
+            if let Some(encoder) = &encoder {
+                config.quality.encoder = match encoder.to_ascii_lowercase().as_str() {
+                    "auto" => crate::config::EncoderPreference::Auto,
+                    "hardware" => crate::config::EncoderPreference::Hardware,
+                    "software" => crate::config::EncoderPreference::Software,
+                    _ => anyhow::bail!("encoder must be auto, hardware or software"),
+                };
+            }
+            config.validate()?;
+            let codec = crate::codec::VideoCodec::parse(&codec)?;
+            let report = crate::media::run_bench(
+                &config.quality,
+                codec,
+                seconds,
+                width,
+                height,
+                seed,
+                bitstream_out.as_deref(),
+                frames,
+                psnr,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "media-bench codec={} backend={} frames={} fps={:.2} bitrate_kbps={:.2} encode_p50_ms={:.2} encode_p95_ms={:.2} keyframes={}",
+                    report.codec,
+                    report.backend,
+                    report.frames,
+                    report.frames_per_second,
+                    report.average_bitrate_kbps,
+                    report.encode_p50_milliseconds,
+                    report.encode_p95_milliseconds,
+                    report.keyframes,
+                );
             }
         }
         Command::Debug { lines, output } => {
