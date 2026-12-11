@@ -4104,6 +4104,45 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
             }
         }
     }
+    // Software AV1 through SVT-AV1 fills the gap left by hardware probing:
+    // without it the codec would never be advertised on hosts whose GPUs
+    // cannot encode AV1, and the software fallback in `ensure_encoder` could
+    // never be reached through negotiation. It is advertised when the
+    // operator explicitly prefers AV1, or when no advanced hardware encoder
+    // exists at all — in which case the realistic alternative is software
+    // H.264, which SVT-AV1 dominates in quality per bit at every speed point
+    // measured. When hardware HEVC is available the zero-CPU-cost hardware
+    // path stays the negotiated default unless the operator opts into AV1.
+    #[cfg(feature = "svt-av1")]
+    {
+        let explicit_av1 = matches!(
+            crate::codec::host_preference(),
+            crate::config::CodecPreference::Av1
+        );
+        let advanced_hardware = codecs.contains(&VideoCodec::Av1) || codecs.contains(&VideoCodec::Hevc);
+        let advertise_software = !matches!(preference, EncoderPreference::Hardware)
+            && !codecs.contains(&VideoCodec::Av1)
+            && (explicit_av1 || !advanced_hardware);
+        if advertise_software {
+            let probed = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (320, 180)).and_then(
+                |mut encoder| {
+                    let black = vec![0u8; 320 * 180 * 4];
+                    let frame = crate::display::RgbaFrame::from_raw(320, 180, black.as_slice())
+                        .context("probe frame dimensions")?;
+                    encoder.encode(&frame).map(|_| ())
+                },
+            );
+            match probed {
+                Ok(()) => {
+                    tracing::info!(codec = "av1", backend = "svt-av1", "software encoder available");
+                    codecs.push(VideoCodec::Av1);
+                }
+                Err(error) => {
+                    tracing::debug!(codec = "av1", %error, "SVT-AV1 software encoder unavailable")
+                }
+            }
+        }
+    }
     codecs.push(VideoCodec::H264);
     crate::codec::set_host_codecs(&codecs);
     codecs
