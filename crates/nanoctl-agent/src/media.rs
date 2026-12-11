@@ -6231,9 +6231,10 @@ mod tests {
             &[0, 0, expected_parts as u8, (expected_parts >> 8) as u8]
         );
         assert_eq!(keyframe[0].len(), 17 + VIDEO_CHUNK);
+        assert_eq!(keyframe[1][4], 3);
         assert_eq!(
             keyframe[expected_parts - 1].len(),
-            17 + (100_000 - (expected_parts - 1) * VIDEO_CHUNK)
+            9 + (100_000 - (expected_parts - 1) * VIDEO_CHUNK)
         );
 
         let fragmented_delta = video_data_messages(33, false, &vec![8; 10_000]);
