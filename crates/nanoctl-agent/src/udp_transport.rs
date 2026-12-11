@@ -543,6 +543,17 @@ const REPAIR_FRAME_LIMIT: usize = 64;
 const REPAIR_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const REPAIR_MAX_PARTS: usize = 256;
 const REPAIR_AGE: Duration = Duration::from_millis(1_500);
+// The viewer drops an incomplete delta frame 400ms after its first fragment
+// arrives and immediately treats the reference chain as broken, so a repair
+// sent later than that can never reassemble: it is pure bandwidth cost paid
+// in exactly the congestion window that caused the loss. The viewer's drop
+// clock starts when the fragment arrives, not when it was sent, but one-way
+// transit affects the original fragments and the repair equally and cancels
+// out, so the host-side send age is a correct cutoff. Keyframes get the
+// viewer's longer keyframe reorder window because a repaired keyframe still
+// recovers the stream after the viewer has given up on the delta chain.
+const REPAIR_DELTA_AGE: Duration = Duration::from_millis(400);
+const REPAIR_KEYFRAME_AGE: Duration = Duration::from_millis(1_200);
 const DELTA_REPAIR_BUDGET: Duration = Duration::from_millis(200);
 const KEYFRAME_REPAIR_BUDGET: Duration = Duration::from_millis(450);
 
@@ -551,6 +562,7 @@ struct RepairFrame {
     chunks: Vec<RepairPart>,
     bytes: usize,
     stored: Instant,
+    keyframe: bool,
 }
 
 impl Default for RepairFrame {
@@ -560,6 +572,7 @@ impl Default for RepairFrame {
             chunks: Vec::with_capacity(1024),
             bytes: 0,
             stored: Instant::now(),
+            keyframe: false,
         }
     }
 }
@@ -723,6 +736,7 @@ impl VideoRepairCache {
             frame.seq = seq;
             frame.bytes = 0;
             frame.stored = now;
+            frame.keyframe = message[4] & VIDEO_FLAG_KEYFRAME != 0;
             frame.chunks.clear();
             let parts_hint = parts_hint.min(4096);
             if frame.chunks.capacity() < parts_hint {
@@ -852,7 +866,13 @@ impl VideoRepairCache {
         let Some(frame_index) = self.frames.iter().rposition(|frame| frame.seq == seq) else {
             return RepairBatch::default();
         };
-        if now.duration_since(self.frames[frame_index].stored) > REPAIR_AGE {
+        let frame_age = now.duration_since(self.frames[frame_index].stored);
+        let age_limit = if self.frames[frame_index].keyframe {
+            REPAIR_KEYFRAME_AGE
+        } else {
+            REPAIR_DELTA_AGE
+        };
+        if frame_age > age_limit {
             return RepairBatch::default();
         }
         let mut out = std::mem::take(&mut self.requested_scratch);
@@ -4022,6 +4042,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delta_repairs_stop_after_the_viewer_assembly_window() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+        let sink = UdpVideoSink::new(socket, peer, 42);
+        let insert = |sequence: u32, keyframe: bool| {
+            for part in 0..4_u16 {
+                let mut payload = vec![0; UDP_VIDEO_CHUNK + 9];
+                payload[..4].copy_from_slice(&sequence.to_le_bytes());
+                payload[4] = 2 | u8::from(keyframe);
+                payload[5..7].copy_from_slice(&part.to_le_bytes());
+                payload[7..9].copy_from_slice(&4_u16.to_le_bytes());
+                sink.repair
+                    .lock()
+                    .unwrap()
+                    .remember(&Bytes::from(payload), Instant::now());
+            }
+        };
+        let age = |sequence: u32, by: Duration| {
+            let mut repair = sink.repair.lock().unwrap();
+            let frame = repair
+                .frames
+                .iter_mut()
+                .find(|frame| frame.seq == sequence)
+                .unwrap();
+            frame.stored = Instant::now() - by;
+        };
+        let request_repair = |sequence: u32| {
+            let sink = &sink;
+            async move {
+                sink.resend_video(&sequence.to_le_bytes(), Instant::now()).await;
+                sink.take_repair_bytes()
+            }
+        };
+
+        insert(7, false);
+        age(7, Duration::from_millis(300));
+        assert!(
+            request_repair(7).await > 0,
+            "delta repair inside the 400ms assembly window must be served"
+        );
+
+        insert(8, false);
+        age(8, Duration::from_millis(500));
+        assert_eq!(
+            request_repair(8).await,
+            0,
+            "delta repair past the viewer's 400ms assembly window is wasted bandwidth"
+        );
+
+        insert(9, true);
+        age(9, Duration::from_millis(1_000));
+        assert!(
+            request_repair(9).await > 0,
+            "keyframe repair inside the 1200ms keyframe window must be served"
+        );
+
+        insert(10, true);
+        age(10, Duration::from_millis(1_300));
+        assert_eq!(
+            request_repair(10).await,
+            0,
+            "keyframe repair past the viewer's keyframe window is wasted bandwidth"
+        );
+    }
+
     async fn queued_retries_repair_parts_left_by_an_expired_or_partial_send() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
