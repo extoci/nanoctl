@@ -1501,6 +1501,12 @@ async fn connect_once(
     maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
 
+    // When the host deduplicates LinkStats copies, every report rides the wire
+    // three times spaced across 300 ms: at 85% packet loss a lone 1 Hz report
+    // arrives about once every seven seconds, which is exactly how congestion
+    // feedback starves precisely when the controller needs it most.
+    let link_stats_redundancy = hello_ack_flags & UDP_CAP_LINK_STATS_REDUNDANCY != 0;
+
     // Fresh sessions can use the negotiated connected keyframe. A resumed
     // viewer has a fresh decoder and must request an IDR immediately.
     if should_request_startup_keyframe(hello_ack_flags, resumed) {
@@ -1758,6 +1764,7 @@ async fn connect_once(
                     let stats_payload = encode_link_stats(received, lost, rtt_wire);
                     let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
                     let _ = socket.send(&pkt).await;
+                    schedule_link_stats_copies(&socket, &pkt, link_stats_redundancy);
                 }
                 #[cfg(target_os = "macos")]
                 if let Err(error) = decoder.poll_error() {
@@ -1789,6 +1796,7 @@ async fn connect_once(
                 let stats_payload = encode_link_stats(report_received, report_lost, rtt_wire);
                 let pkt = encode_udp_packet(UdpPacketKind::LinkStats, 0, token, &stats_payload);
                 let _ = socket.send(&pkt).await;
+                schedule_link_stats_copies(&socket, &pkt, link_stats_redundancy);
 
                 let elapsed = last_stats.elapsed().as_secs_f64().max(0.001);
                 let fps = ((video.fed - last_fed) as f64 / elapsed).round() as usize;
@@ -1820,6 +1828,25 @@ async fn connect_once(
     let _ = shutdown_tx.send(true);
     gamepad_task.stop().await;
     result
+}
+
+/// Schedules two retransmissions of one LinkStats datagram 150 ms apart when
+/// redundancy was negotiated. Copies are byte-identical by design: the host
+/// drops exact duplicates, while independent loss events get independent
+/// chances to deliver this interval's counters. Extra cost is 40 bytes per
+/// report, noise even on a dial-up link.
+fn schedule_link_stats_copies(socket: &Arc<UdpSocket>, pkt: &[u8], redundant: bool) {
+    if !redundant {
+        return;
+    }
+    let socket = socket.clone();
+    let pkt = pkt.to_vec();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = socket.send(&pkt).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = socket.send(&pkt).await;
+    });
 }
 
 async fn send_keyframe_request(socket: &UdpSocket, token: u64) -> std::io::Result<usize> {

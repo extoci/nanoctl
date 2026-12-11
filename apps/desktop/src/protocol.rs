@@ -266,6 +266,9 @@ pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 /// Host startup media guarantees a connected keyframe without the legacy
 /// post-handshake keyframe request.
 pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
+/// The host deduplicates identical `LinkStats` copies, so the viewer may
+/// retransmit each report to survive lossy feedback paths.
+pub const UDP_CAP_LINK_STATS_REDUNDANCY: u8 = 1 << 2;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
