@@ -4108,6 +4108,7 @@ mod tests {
         );
     }
 
+    #[tokio::test]
     async fn queued_retries_repair_parts_left_by_an_expired_or_partial_send() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
