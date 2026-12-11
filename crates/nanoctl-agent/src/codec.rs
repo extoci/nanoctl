@@ -263,6 +263,7 @@ const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
 const AV1_OBU_TEMPORAL_DELIMITER: u8 = 2;
 const AV1_OBU_FRAME_HEADER: u8 = 3;
 const AV1_OBU_FRAME: u8 = 6;
+const AV1_OBU_PADDING: u8 = 15;
 
 struct Av1Summary {
     sequence_header: bool,
@@ -426,6 +427,116 @@ pub fn prepend_av1_sequence_header_at(
     rebuilt.extend_from_slice(sequence_header);
     rebuilt.extend_from_slice(&access_unit[insert_at..]);
     *access_unit = rebuilt;
+}
+
+fn strip_av1_padding_in_place(bytes: &mut Vec<u8>) -> usize {
+    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+        return 0;
+    }
+    let mut offset = 0_usize;
+    let mut first_padding = None;
+    while offset < bytes.len() {
+        let Ok((obu_type, _, end)) = next_av1_obu(bytes, offset) else {
+            return 0;
+        };
+        if obu_type == AV1_OBU_PADDING && first_padding.is_none() {
+            first_padding = Some(offset);
+        }
+        offset = end;
+    }
+    let Some(first) = first_padding else {
+        return 0;
+    };
+    let mut write = first;
+    let mut read = first;
+    while read < bytes.len() {
+        let Ok((obu_type, _, end)) = next_av1_obu(bytes, read) else {
+            return 0;
+        };
+        if obu_type != AV1_OBU_PADDING {
+            if write != read {
+                bytes.copy_within(read..end, write);
+            }
+            write += end - read;
+        }
+        read = end;
+    }
+    let removed = bytes.len() - write;
+    bytes.truncate(write);
+    removed
+}
+
+#[inline]
+fn annex_b_nal_start(bytes: &[u8], sc_pos: usize) -> usize {
+    if sc_pos > 0 && bytes[sc_pos - 1] == 0 {
+        sc_pos - 1
+    } else {
+        sc_pos
+    }
+}
+
+fn strip_annex_b_filler_in_place(bytes: &mut Vec<u8>, is_filler: fn(u8) -> bool) -> usize {
+    if bytes.len() < 4 || bytes.len() > 32 * 1024 * 1024 {
+        return 0;
+    }
+    let mut has_filler = false;
+    let mut scan = 0_usize;
+    while let Some(pos) = find_start_code(bytes, scan) {
+        let header_pos = pos + 3;
+        let Some(&header) = bytes.get(header_pos) else {
+            return 0;
+        };
+        if is_filler(header) {
+            has_filler = true;
+        }
+        scan = header_pos + 1;
+    }
+    if !has_filler {
+        return 0;
+    }
+
+    let len = bytes.len();
+    let Some(mut cur_sc) = find_start_code(bytes, 0) else {
+        return 0;
+    };
+    let mut cur_start = annex_b_nal_start(bytes, cur_sc);
+    let mut write = cur_start;
+    loop {
+        let header = bytes[cur_sc + 3];
+        let next_sc = find_start_code(bytes, cur_sc + 4);
+        let cur_end = match next_sc {
+            Some(pos) => annex_b_nal_start(bytes, pos),
+            None => len,
+        };
+        if !is_filler(header) {
+            if write != cur_start {
+                bytes.copy_within(cur_start..cur_end, write);
+            }
+            write += cur_end - cur_start;
+        }
+        match next_sc {
+            Some(pos) => {
+                cur_sc = pos;
+                cur_start = cur_end;
+            }
+            None => break,
+        }
+    }
+    let removed = len - write;
+    bytes.truncate(write);
+    removed
+}
+
+/// Losslessly removes zero-information bitstream padding (`OBU_PADDING` for AV1,
+/// filler NAL type 12 for H.264, `FD_NUT` type 38 for HEVC) in place without
+/// allocating. Returns the number of bytes removed.
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub fn strip_padding_in_place(codec: VideoCodec, bytes: &mut Vec<u8>) -> usize {
+    match codec {
+        VideoCodec::Av1 => strip_av1_padding_in_place(bytes),
+        VideoCodec::H264 => strip_annex_b_filler_in_place(bytes, |h| (h & 0x1f) == 12),
+        VideoCodec::Hevc => strip_annex_b_filler_in_place(bytes, |h| ((h >> 1) & 0x3f) == 38),
+    }
 }
 
 /// Whether an encoded access unit starts with a coded keyframe, even if the
@@ -1014,5 +1125,74 @@ mod tests {
             assert!(annex_b_nal_headers(&buf).is_err());
             assert!(scalar_headers(&buf).is_none());
         }
+    }
+
+    #[test]
+    fn strip_padding_removes_av1_obu_padding_losslessly() {
+        let td = vec![0x12, 0x00]; // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
+        let seq = vec![0x0a, 0x03, 0x01, 0x02, 0x03]; // OBU_SEQUENCE_HEADER (type=1, size=3)
+        let mut pad = vec![0x7a, 0x80, 0x04]; // OBU_PADDING (type=15, has_size=1, size=512 LEB128)
+        pad.extend(std::iter::repeat_n(0x00, 512));
+        let frame = vec![0x32, 0x04, 0x00, 0xaa, 0xbb, 0xcc]; // OBU_FRAME (type=6, keyframe, size=4)
+
+        let mut clean = Vec::new();
+        clean.extend_from_slice(&td);
+        clean.extend_from_slice(&seq);
+        clean.extend_from_slice(&frame);
+
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&td);
+        padded.extend_from_slice(&seq);
+        padded.extend_from_slice(&pad);
+        padded.extend_from_slice(&frame);
+        padded.extend_from_slice(&pad);
+
+        let removed = strip_padding_in_place(VideoCodec::Av1, &mut padded);
+        assert_eq!(removed, pad.len() * 2);
+        assert_eq!(padded, clean);
+        assert!(is_keyframe(VideoCodec::Av1, &padded));
+
+        // Second pass is a no-op fast path.
+        assert_eq!(strip_padding_in_place(VideoCodec::Av1, &mut padded), 0);
+        assert_eq!(padded, clean);
+
+        // Malformed trailing OBU leaves the buffer untouched.
+        let mut malformed = vec![0x7a, 0x01, 0x00, 0x32, 0x7f];
+        let snapshot = malformed.clone();
+        assert_eq!(strip_padding_in_place(VideoCodec::Av1, &mut malformed), 0);
+        assert_eq!(malformed, snapshot);
+    }
+
+    #[test]
+    fn strip_padding_removes_h264_and_hevc_filler_nals_losslessly() {
+        // H.264: SPS (7) + filler (12, 4-byte SC) + IDR (5, 3-byte SC) + trailing filler (12)
+        let mut h264 = Vec::new();
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]);
+        h264.extend_from_slice(&[0, 0, 0, 1, 0x0c, 0xff, 0xff, 0xff, 0x80]);
+        h264.extend_from_slice(&[0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+        h264.extend_from_slice(&[0, 0, 1, 0x0c, 0xff, 0x80]);
+
+        let expected_h264 = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
+        let removed_h264 = strip_padding_in_place(VideoCodec::H264, &mut h264);
+        assert_eq!(removed_h264, 9 + 6);
+        assert_eq!(h264, expected_h264);
+        assert!(is_keyframe(VideoCodec::H264, &h264));
+        assert_eq!(strip_padding_in_place(VideoCodec::H264, &mut h264), 0);
+
+        // HEVC: IDR_W_RADL (type 19 -> header 0x26) + FD_NUT (type 38 -> header 0x4c)
+        let mut hevc = Vec::new();
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0c]); // VPS (32)
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x4c, 0x01, 0xff, 0xff, 0x80]); // FD_NUT (38)
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x02]); // IDR_W_RADL (19)
+
+        let expected_hevc = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x02,
+        ];
+        let removed_hevc = strip_padding_in_place(VideoCodec::Hevc, &mut hevc);
+        assert_eq!(removed_hevc, 9);
+        assert_eq!(hevc, expected_hevc);
+        assert_eq!(strip_padding_in_place(VideoCodec::Hevc, &mut hevc), 0);
     }
 }
