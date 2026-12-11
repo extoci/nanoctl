@@ -32,10 +32,29 @@ use windows::core::{HRESULT, Interface};
 
 use super::{DirtyRect, LatestFrame, PipelineStats};
 
-/// Native BGRA bytes of one dirty rect.
-type Patch = (RECT, Vec<u8>);
+const MAX_PATCH_LOG_LEN: usize = 4;
+
+/// Contiguous native BGRA bytes for all dirty rects of one emitted frame,
+/// pooled across frames to avoid per-frame `VirtualAlloc`/`VirtualFree` and
+/// zero-page-fault storms on windowed gaming and desktop scrolling.
+#[derive(Default)]
+struct PatchEntry {
+    emit_gen: u64,
+    /// `(clipped rect, byte length in `bytes`)` in order.
+    rects: Vec<(RECT, usize)>,
+    bytes: Vec<u8>,
+}
+
+impl PatchEntry {
+    fn clear(&mut self) {
+        self.emit_gen = 0;
+        self.rects.clear();
+        self.bytes.clear();
+    }
+}
+
 /// Dirty-region pixels of a contiguous run of small-dirty emits.
-type PatchLog = std::collections::VecDeque<(u64, Vec<Patch>)>;
+type PatchLog = std::collections::VecDeque<PatchEntry>;
 type AcquiredFrame = (Frame, Vec<DirtyRect>, Option<Arc<GpuTexture>>);
 
 static ACTIVE_OUTPUTS: OnceLock<(Mutex<HashSet<usize>>, Condvar)> = OnceLock::new();
@@ -123,11 +142,13 @@ struct Duplication {
     /// Number of frames emitted so far — recycled buffers older than this
     /// generation need the logged patches below to catch up.
     emit_gen: u64,
-    /// Pixel data of recent emits' dirty regions: (emit generation, per-rect
-    /// (rect, native BGRA bytes)) for a contiguous run of small-dirty
-    /// emits. A high-dirty emit clears it (storing patches would cost more
-    /// than the clone it saves), so entries are a gap-free run.
+    /// Pixel data of recent emits' dirty regions for a contiguous run of
+    /// small-dirty emits. A high-dirty emit clears it (storing patches would
+    /// cost more than the clone it saves), so entries are a gap-free run.
     patch_log: PatchLog,
+    /// Recycled `PatchEntry` buffers evicted from `patch_log` so steady-state
+    /// dirty-rect logging performs zero per-frame multi-megabyte allocations.
+    patch_pool: Vec<PatchEntry>,
     /// First emit generation covered by `patch_log` (== next emit when empty).
     /// A recycled buffer emitted at gen >= log_base - 1 can be brought
     /// current by replaying the log.
@@ -154,25 +175,72 @@ fn clip_dirty_rects(width: u32, height: u32, rects: &[RECT]) -> Vec<DirtyRect> {
 
 fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u8]) {
     let w = width as usize;
-    for (patch_gen, patches) in patch_log {
-        if *patch_gen <= buf_gen {
+    let frame_row_bytes = w * 4;
+    for entry in patch_log {
+        if entry.emit_gen <= buf_gen {
             continue;
         }
-        for (rect, bytes) in patches {
-            let mut offset = 0usize;
+        let mut base = 0usize;
+        for &(rect, byte_len) in &entry.rects {
+            let end = base.saturating_add(byte_len).min(entry.bytes.len());
+            let bytes = &entry.bytes[base..end];
+            base = end;
             let left = rect.left.max(0) as usize;
             let top = rect.top.max(0) as usize;
             let cols = (rect.right - rect.left).max(0) as usize;
             let rows = (rect.bottom - rect.top).max(0) as usize;
+            if cols == 0 || rows == 0 {
+                continue;
+            }
+            if left == 0 && cols == w {
+                let start = top * frame_row_bytes;
+                let len = rows * frame_row_bytes;
+                if start + len <= buf.len() && len <= bytes.len() {
+                    buf[start..start + len].copy_from_slice(&bytes[..len]);
+                }
+                continue;
+            }
+            let mut offset = 0usize;
+            let len = cols * 4;
             for y in top..top + rows {
                 let start = (y * w + left) * 4;
-                let len = cols * 4;
                 if start + len <= buf.len() && offset + len <= bytes.len() {
                     buf[start..start + len].copy_from_slice(&bytes[offset..offset + len]);
                 }
                 offset += len;
             }
         }
+    }
+}
+
+fn push_patch_entry(
+    patch_log: &mut PatchLog,
+    patch_pool: &mut Vec<PatchEntry>,
+    entry: PatchEntry,
+    max_entry_bytes: usize,
+) {
+    patch_log.push_back(entry);
+    while patch_log.len() > MAX_PATCH_LOG_LEN {
+        if let Some(evicted) = patch_log.pop_front() {
+            recycle_patch_entry(patch_pool, evicted, max_entry_bytes);
+        }
+    }
+}
+
+fn take_patch_entry(patch_pool: &mut Vec<PatchEntry>) -> PatchEntry {
+    let mut entry = patch_pool.pop().unwrap_or_default();
+    entry.clear();
+    entry
+}
+
+fn recycle_patch_entry(
+    patch_pool: &mut Vec<PatchEntry>,
+    mut entry: PatchEntry,
+    max_entry_bytes: usize,
+) {
+    if patch_pool.len() < MAX_PATCH_LOG_LEN && entry.bytes.capacity() <= max_entry_bytes {
+        entry.clear();
+        patch_pool.push(entry);
     }
 }
 
@@ -259,6 +327,7 @@ impl Duplication {
                         height,
                         emit_gen: 0,
                         patch_log: PatchLog::new(),
+                        patch_pool: Vec::with_capacity(MAX_PATCH_LOG_LEN),
                         log_base: 0,
                     });
                 }
@@ -346,6 +415,7 @@ impl Duplication {
                             .fetch_add(copy_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         self.emit_gen += 1;
                         self.patch_log.clear();
+                        self.patch_pool.clear();
                         self.log_base = self.emit_gen + 1;
                         return Ok(Some((
                             Frame::new(self.width, self.height, Vec::new()),
@@ -382,8 +452,9 @@ impl Duplication {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
                     self.replay_patches(buf_gen, &mut buf);
                     let copy_started = Instant::now();
-                    let logged = self.copy_dirty(&texture, rect_count, &mut buf, log_patches)?;
-                    (buf, logged, copy_started.elapsed())
+                    let mut entry = log_patches.then(|| take_patch_entry(&mut self.patch_pool));
+                    self.copy_dirty(&texture, rect_count, &mut buf, entry.as_mut())?;
+                    (buf, entry, copy_started.elapsed())
                 }
                 recycled => {
                     // Without a patchable previous emission, read the complete
@@ -398,8 +469,11 @@ impl Duplication {
                     };
                     let copy_started = Instant::now();
                     self.copy_full(&texture, &mut buf)?;
-                    let logged = log_patches
-                        .then(|| self.frame_patches(&self.dirty_rect_scratch[..rect_count], &buf));
+                    let logged = log_patches.then(|| {
+                        let mut entry = take_patch_entry(&mut self.patch_pool);
+                        self.frame_patches(rect_count, &buf, &mut entry);
+                        entry
+                    });
                     (buf, logged, copy_started.elapsed())
                 }
             };
@@ -409,21 +483,23 @@ impl Duplication {
                 .fetch_add(copy_elapsed.as_nanos() as u64, Ordering::Relaxed);
             self.emit_gen += 1;
             match logged {
-                Some(patches) => {
-                    self.patch_log.push_back((self.emit_gen, patches));
-                    while self.patch_log.len() > 4 {
-                        self.patch_log.pop_front();
-                    }
+                Some(mut entry) => {
+                    entry.emit_gen = self.emit_gen;
+                    push_patch_entry(&mut self.patch_log, &mut self.patch_pool, entry, frame_len);
                     self.log_base = self
                         .patch_log
                         .front()
-                        .map(|(eg, _)| *eg)
+                        .map(|entry| entry.emit_gen)
                         .unwrap_or(self.emit_gen + 1);
                 }
                 None => {
                     // A large-dirty emit breaks the logged run: buffers older
-                    // than this emit can no longer catch up.
-                    self.patch_log.clear();
+                    // than this emit can no longer catch up. Recycle the
+                    // backing allocations so returning to windowed/scrolling
+                    // updates stays zero-allocation.
+                    while let Some(evicted) = self.patch_log.pop_front() {
+                        recycle_patch_entry(&mut self.patch_pool, evicted, frame_len);
+                    }
                     self.log_base = self.emit_gen + 1;
                 }
             }
@@ -603,38 +679,67 @@ impl Duplication {
         Ok(())
     }
 
-    /// Extracts dirty-region bytes from a complete frame for future recycled
-    /// buffers. The rectangles are clipped the same way as `copy_dirty`.
-    fn frame_patches(&self, rects: &[RECT], frame: &[u8]) -> Vec<Patch> {
-        rects
-            .iter()
-            .map(|rect| {
-                let left = (rect.left.max(0) as usize).min(self.width as usize);
-                let right = (rect.right as usize).min(self.width as usize);
-                let top = (rect.top.max(0) as usize).min(self.height as usize);
-                let bottom = (rect.bottom as usize).min(self.height as usize);
-                let cols = (right - left) * 4;
-                let mut bytes = Vec::with_capacity(cols * (bottom - top));
+    /// Extracts dirty-region bytes from a complete frame into `entry` for
+    /// future recycled buffers. The rectangles are clipped the same way as
+    /// `copy_dirty`.
+    fn frame_patches(&self, rect_count: usize, frame: &[u8], entry: &mut PatchEntry) {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let rects = &self.dirty_rect_scratch[..rect_count];
+        let mut total_bytes = 0usize;
+        for rect in rects {
+            let left = (rect.left.max(0) as usize).min(width);
+            let right = (rect.right.max(0) as usize).min(width);
+            let top = (rect.top.max(0) as usize).min(height);
+            let bottom = (rect.bottom.max(0) as usize).min(height);
+            if left < right && top < bottom {
+                total_bytes = total_bytes.saturating_add((right - left) * 4 * (bottom - top));
+            }
+        }
+        entry.rects.reserve(rects.len());
+        entry.bytes.reserve(total_bytes);
+        for rect in rects {
+            let left = (rect.left.max(0) as usize).min(width);
+            let right = (rect.right.max(0) as usize).min(width);
+            let top = (rect.top.max(0) as usize).min(height);
+            let bottom = (rect.bottom.max(0) as usize).min(height);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let cols = (right - left) * 4;
+            let before = entry.bytes.len();
+            if left == 0 && right == width {
+                let start = top * width * 4;
+                let len = (bottom - top) * width * 4;
+                entry.bytes.extend_from_slice(&frame[start..start + len]);
+            } else {
                 for y in top..bottom {
-                    let start = (y * self.width as usize + left) * 4;
-                    bytes.extend_from_slice(&frame[start..start + cols]);
+                    let start = (y * width + left) * 4;
+                    entry.bytes.extend_from_slice(&frame[start..start + cols]);
                 }
-                (*rect, bytes)
-            })
-            .collect()
+            }
+            let clipped = RECT {
+                left: left as i32,
+                top: top as i32,
+                right: right as i32,
+                bottom: bottom as i32,
+            };
+            entry.rects.push((clipped, entry.bytes.len() - before));
+        }
     }
 
     /// Copies each dirty rect GPU→staging (sub-resource copies, so only dirty
     /// data crosses the bus), then copies native BGRA once into the emit
-    /// buffer. When `log_patches` is set the rect bytes are retained so future
-    /// recycled buffers can catch up cheaply.
+    /// buffer. When `patch_entry` is `Some`, the rect bytes are appended into
+    /// its pooled contiguous buffer so future recycled buffers can catch up
+    /// with zero per-frame heap allocations.
     fn copy_dirty(
         &mut self,
         texture: &ID3D11Texture2D,
         rect_count: usize,
         emit: &mut [u8],
-        log_patches: bool,
-    ) -> Result<Option<Vec<Patch>>> {
+        mut patch_entry: Option<&mut PatchEntry>,
+    ) -> Result<()> {
         let staging = self.ensure_staging()?;
         let rects = &self.dirty_rect_scratch[..rect_count];
         unsafe {
@@ -673,7 +778,21 @@ impl Duplication {
                 .saturating_mul(height.saturating_sub(1))
                 .saturating_add(width * 4);
             let src_slice = std::slice::from_raw_parts(src, src_len);
-            let mut logged = log_patches.then(|| Vec::with_capacity(rects.len()));
+            if let Some(entry) = patch_entry.as_deref_mut() {
+                let mut total_bytes = 0usize;
+                for rect in rects {
+                    let left = (rect.left.max(0) as usize).min(width);
+                    let right = (rect.right.max(0) as usize).min(width);
+                    let top = (rect.top.max(0) as usize).min(height);
+                    let bottom = (rect.bottom.max(0) as usize).min(height);
+                    if left < right && top < bottom {
+                        total_bytes =
+                            total_bytes.saturating_add((right - left) * 4 * (bottom - top));
+                    }
+                }
+                entry.rects.reserve(rects.len());
+                entry.bytes.reserve(total_bytes);
+            }
             for rect in rects {
                 let left = (rect.left.max(0) as usize).min(width);
                 let right = (rect.right.max(0) as usize).min(width);
@@ -688,16 +807,29 @@ impl Duplication {
                     right,
                     bottom,
                 };
-                if let Some(log) = &mut logged {
-                    let mut bytes = Vec::with_capacity((right - left) * 4 * (bottom - top));
-                    copy_bgra_region(src_slice, row_pitch, width, bounds, emit, Some(&mut bytes));
-                    log.push((*rect, bytes));
+                if let Some(entry) = patch_entry.as_deref_mut() {
+                    let before = entry.bytes.len();
+                    copy_bgra_region(
+                        src_slice,
+                        row_pitch,
+                        width,
+                        bounds,
+                        emit,
+                        Some(&mut entry.bytes),
+                    );
+                    let clipped = RECT {
+                        left: left as i32,
+                        top: top as i32,
+                        right: right as i32,
+                        bottom: bottom as i32,
+                    };
+                    entry.rects.push((clipped, entry.bytes.len() - before));
                 } else {
                     copy_bgra_region(src_slice, row_pitch, width, bounds, emit, None);
                 }
             }
             context.Unmap(&staging, 0);
-            Ok(logged)
+            Ok(())
         }
     }
 }
@@ -1081,8 +1213,16 @@ mod tests {
             bottom: 1,
         };
         let mut log = PatchLog::new();
-        log.push_back((1, vec![(first, vec![10, 0, 0, 255])]));
-        log.push_back((2, vec![(second, vec![30, 0, 0, 255])]));
+        log.push_back(PatchEntry {
+            emit_gen: 1,
+            rects: vec![(first, 4)],
+            bytes: vec![10, 0, 0, 255],
+        });
+        log.push_back(PatchEntry {
+            emit_gen: 2,
+            rects: vec![(second, 4)],
+            bytes: vec![30, 0, 0, 255],
+        });
         // The recycled generation-2 buffer already has generation 2's first-pixel
         // contents. Replaying generation 1 must not overwrite them merely because
         // generation 2 touched a different rectangle.
@@ -1100,8 +1240,16 @@ mod tests {
             bottom: 1,
         };
         let mut log = PatchLog::new();
-        log.push_back((1, vec![(rect, vec![10, 0, 0, 255])]));
-        log.push_back((2, vec![(rect, vec![20, 0, 0, 255])]));
+        log.push_back(PatchEntry {
+            emit_gen: 1,
+            rects: vec![(rect, 4)],
+            bytes: vec![10, 0, 0, 255],
+        });
+        log.push_back(PatchEntry {
+            emit_gen: 2,
+            rects: vec![(rect, 4)],
+            bytes: vec![20, 0, 0, 255],
+        });
         let mut buf = vec![0, 0, 0, 255];
         replay_patches_for_test(1, 0, &log, &mut buf);
         assert_eq!(buf, [20, 0, 0, 255]);
@@ -1337,6 +1485,377 @@ mod tests {
                 reuse_ms / frames as f64,
                 alloc_ms / reuse_ms.max(1e-6),
                 (alloc_ms - reuse_ms) / frames as f64,
+            );
+        }
+    }
+
+    #[test]
+    fn patch_pool_recycles_backing_allocations_and_drops_oversized() {
+        let frame_len = 1920 * 1080 * 4;
+        let mut log = PatchLog::new();
+        let mut pool = Vec::with_capacity(MAX_PATCH_LOG_LEN);
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let mut first_ptr = std::ptr::null();
+        for emit_gen in 1..=(MAX_PATCH_LOG_LEN as u64 + 1) {
+            let mut entry = take_patch_entry(&mut pool);
+            entry.emit_gen = emit_gen;
+            entry.bytes.resize(64 * 64 * 4, emit_gen as u8);
+            entry.rects.push((rect, 64 * 64 * 4));
+            if emit_gen == 1 {
+                first_ptr = entry.bytes.as_ptr();
+            }
+            push_patch_entry(&mut log, &mut pool, entry, frame_len);
+        }
+        assert_eq!(log.len(), MAX_PATCH_LOG_LEN);
+        assert_eq!(pool.len(), 1);
+        let recycled = take_patch_entry(&mut pool);
+        assert_eq!(recycled.bytes.as_ptr(), first_ptr);
+        assert!(recycled.bytes.is_empty());
+        assert!(recycled.rects.is_empty());
+
+        // Oversized entry after monitor resolution shrink is dropped, not pooled.
+        let mut oversized = PatchEntry::default();
+        oversized.bytes.reserve(frame_len + 4096);
+        recycle_patch_entry(&mut pool, oversized, frame_len);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn replay_patch_log_handles_full_width_and_multi_subrect_entries() {
+        let width = 8u32;
+        let height = 4u32;
+        let mut buf = vec![0u8; (width * height * 4) as usize];
+        let full_band = RECT {
+            left: 0,
+            top: 1,
+            right: 8,
+            bottom: 3,
+        };
+        let sub_rect = RECT {
+            left: 2,
+            top: 2,
+            right: 5,
+            bottom: 4,
+        };
+        let full_len = 8 * 2 * 4;
+        let sub_len = 3 * 2 * 4;
+        let mut bytes = Vec::with_capacity(full_len + sub_len);
+        bytes.extend(std::iter::repeat_n(0x11u8, full_len));
+        bytes.extend(std::iter::repeat_n(0x22u8, sub_len));
+        let mut log = PatchLog::new();
+        log.push_back(PatchEntry {
+            emit_gen: 1,
+            rects: vec![(full_band, full_len), (sub_rect, sub_len)],
+            bytes,
+        });
+        replay_patch_log(width, 0, &log, &mut buf);
+        // Row 0 untouched
+        assert!(buf[..8 * 4].iter().all(|&b| b == 0));
+        // Row 1 fully 0x11
+        assert!(buf[8 * 4..16 * 4].iter().all(|&b| b == 0x11));
+        // Row 2: cols 0..2 are 0x11, cols 2..5 overwritten to 0x22, cols 5..8 are 0x11
+        let row2 = &buf[16 * 4..24 * 4];
+        assert!(row2[..2 * 4].iter().all(|&b| b == 0x11));
+        assert!(row2[2 * 4..5 * 4].iter().all(|&b| b == 0x22));
+        assert!(row2[5 * 4..].iter().all(|&b| b == 0x11));
+        // Row 3: cols 2..5 are 0x22, rest 0
+        let row3 = &buf[24 * 4..32 * 4];
+        assert!(row3[..2 * 4].iter().all(|&b| b == 0));
+        assert!(row3[2 * 4..5 * 4].iter().all(|&b| b == 0x22));
+        assert!(row3[5 * 4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_dxgi_patch_log_pooling -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_dxgi_patch_log_pooling() {
+        let cases: &[(&str, usize, usize, &[RECT])] = &[
+            (
+                "1080p windowed gaming (50% dirty)",
+                1920,
+                1080,
+                &[RECT {
+                    left: 160,
+                    top: 90,
+                    right: 1760,
+                    bottom: 765,
+                }],
+            ),
+            (
+                "1080p IDE/browser scroll (full-width band)",
+                1920,
+                1080,
+                &[RECT {
+                    left: 0,
+                    top: 120,
+                    right: 1920,
+                    bottom: 920,
+                }],
+            ),
+            (
+                "1440p windowed gaming (50% dirty)",
+                2560,
+                1440,
+                &[RECT {
+                    left: 200,
+                    top: 120,
+                    right: 2360,
+                    bottom: 975,
+                }],
+            ),
+            (
+                "4K windowed gaming / video (50% dirty)",
+                3840,
+                2160,
+                &[RECT {
+                    left: 0,
+                    top: 160,
+                    right: 3840,
+                    bottom: 1240,
+                }],
+            ),
+            (
+                "4K multi-rect HUD (16 dirty rects)",
+                3840,
+                2160,
+                &[
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 960,
+                        bottom: 270,
+                    },
+                    RECT {
+                        left: 960,
+                        top: 0,
+                        right: 1920,
+                        bottom: 270,
+                    },
+                    RECT {
+                        left: 1920,
+                        top: 0,
+                        right: 2880,
+                        bottom: 270,
+                    },
+                    RECT {
+                        left: 2880,
+                        top: 0,
+                        right: 3840,
+                        bottom: 270,
+                    },
+                    RECT {
+                        left: 0,
+                        top: 1890,
+                        right: 960,
+                        bottom: 2160,
+                    },
+                    RECT {
+                        left: 960,
+                        top: 1890,
+                        right: 1920,
+                        bottom: 2160,
+                    },
+                    RECT {
+                        left: 1920,
+                        top: 1890,
+                        right: 2880,
+                        bottom: 2160,
+                    },
+                    RECT {
+                        left: 2880,
+                        top: 1890,
+                        right: 3840,
+                        bottom: 2160,
+                    },
+                    RECT {
+                        left: 64,
+                        top: 400,
+                        right: 576,
+                        bottom: 656,
+                    },
+                    RECT {
+                        left: 3264,
+                        top: 400,
+                        right: 3776,
+                        bottom: 656,
+                    },
+                    RECT {
+                        left: 64,
+                        top: 800,
+                        right: 576,
+                        bottom: 1056,
+                    },
+                    RECT {
+                        left: 3264,
+                        top: 800,
+                        right: 3776,
+                        bottom: 1056,
+                    },
+                    RECT {
+                        left: 1400,
+                        top: 900,
+                        right: 2440,
+                        bottom: 1156,
+                    },
+                    RECT {
+                        left: 1400,
+                        top: 1200,
+                        right: 2440,
+                        bottom: 1456,
+                    },
+                    RECT {
+                        left: 600,
+                        top: 1500,
+                        right: 1600,
+                        bottom: 1756,
+                    },
+                    RECT {
+                        left: 2240,
+                        top: 1500,
+                        right: 3240,
+                        bottom: 1756,
+                    },
+                ],
+            ),
+        ];
+
+        let iters = 120usize;
+        for &(label, width, height, rects) in cases {
+            let frame_len = width * height * 4;
+            let pitch = width * 4;
+            let src: Vec<u8> = (0..frame_len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 4)) & 0xFF) as u8)
+                .collect();
+            let mut emit_old = vec![0u8; frame_len];
+            let mut emit_new = vec![0u8; frame_len];
+
+            // Baseline: fresh Vec<(RECT, Vec<u8>)> per frame + VecDeque eviction drop
+            type LegacyPatch = (RECT, Vec<u8>);
+            let mut old_log: std::collections::VecDeque<(u64, Vec<LegacyPatch>)> =
+                std::collections::VecDeque::new();
+            let mut old_ns = Vec::with_capacity(iters);
+            for frame in 0..iters {
+                let start = Instant::now();
+                let mut patches = Vec::with_capacity(rects.len());
+                for rect in rects {
+                    let left = rect.left as usize;
+                    let right = rect.right as usize;
+                    let top = rect.top as usize;
+                    let bottom = rect.bottom as usize;
+                    let mut bytes = Vec::with_capacity((right - left) * 4 * (bottom - top));
+                    copy_bgra_region(
+                        &src,
+                        pitch,
+                        width,
+                        CopyBounds {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        &mut emit_old,
+                        Some(&mut bytes),
+                    );
+                    patches.push((*rect, bytes));
+                }
+                old_log.push_back((frame as u64 + 1, patches));
+                while old_log.len() > MAX_PATCH_LOG_LEN {
+                    old_log.pop_front();
+                }
+                std::hint::black_box(&emit_old);
+                old_ns.push(start.elapsed().as_nanos() as u64);
+            }
+            drop(old_log);
+
+            // Candidate: pooled contiguous PatchEntry (0 per-frame VirtualAlloc/page faults)
+            let mut new_log = PatchLog::new();
+            let mut pool = Vec::with_capacity(MAX_PATCH_LOG_LEN);
+            // Warm up 4 entries (steady state after first 4 frames of a session)
+            for frame in 0..MAX_PATCH_LOG_LEN {
+                let mut entry = take_patch_entry(&mut pool);
+                entry.emit_gen = frame as u64 + 1;
+                for rect in rects {
+                    let left = rect.left as usize;
+                    let right = rect.right as usize;
+                    let top = rect.top as usize;
+                    let bottom = rect.bottom as usize;
+                    let before = entry.bytes.len();
+                    copy_bgra_region(
+                        &src,
+                        pitch,
+                        width,
+                        CopyBounds {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        &mut emit_new,
+                        Some(&mut entry.bytes),
+                    );
+                    entry.rects.push((*rect, entry.bytes.len() - before));
+                }
+                push_patch_entry(&mut new_log, &mut pool, entry, frame_len);
+            }
+            let mut new_ns = Vec::with_capacity(iters);
+            for frame in 0..iters {
+                let start = Instant::now();
+                let mut entry = take_patch_entry(&mut pool);
+                entry.emit_gen = (frame + MAX_PATCH_LOG_LEN) as u64 + 1;
+                let mut total_bytes = 0usize;
+                for rect in rects {
+                    total_bytes +=
+                        (rect.right - rect.left) as usize * 4 * (rect.bottom - rect.top) as usize;
+                }
+                entry.rects.reserve(rects.len());
+                entry.bytes.reserve(total_bytes);
+                for rect in rects {
+                    let left = rect.left as usize;
+                    let right = rect.right as usize;
+                    let top = rect.top as usize;
+                    let bottom = rect.bottom as usize;
+                    let before = entry.bytes.len();
+                    copy_bgra_region(
+                        &src,
+                        pitch,
+                        width,
+                        CopyBounds {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        },
+                        &mut emit_new,
+                        Some(&mut entry.bytes),
+                    );
+                    entry.rects.push((*rect, entry.bytes.len() - before));
+                }
+                push_patch_entry(&mut new_log, &mut pool, entry, frame_len);
+                std::hint::black_box(&emit_new);
+                new_ns.push(start.elapsed().as_nanos() as u64);
+            }
+            assert_eq!(emit_old, emit_new);
+
+            // Verify bit-exact replay output
+            let mut replay_buf = vec![0u8; frame_len];
+            let latest_gen = new_log.back().unwrap().emit_gen;
+            replay_patch_log(width as u32, latest_gen - 1, &new_log, &mut replay_buf);
+            assert_eq!(replay_buf, emit_new);
+
+            old_ns.sort_unstable();
+            new_ns.sort_unstable();
+            let o_p50 = old_ns[iters / 2] as f64 / 1000.0;
+            let o_p95 = old_ns[(iters * 95) / 100] as f64 / 1000.0;
+            let n_p50 = new_ns[iters / 2] as f64 / 1000.0;
+            let n_p95 = new_ns[(iters * 95) / 100] as f64 / 1000.0;
+            eprintln!(
+                "[dxgi-patch-pool] {label}: old p50={o_p50:.1}us p95={o_p95:.1}us | new p50={n_p50:.1}us p95={n_p95:.1}us | p50={:.2}x p95={:.2}x",
+                o_p50 / n_p50.max(0.001),
+                o_p95 / n_p95.max(0.001),
             );
         }
     }
