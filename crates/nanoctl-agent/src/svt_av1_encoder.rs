@@ -63,6 +63,13 @@ struct AdaptivePreset {
     under: u32,
     since_switch: u32,
     enabled: bool,
+    /// Bitmask of presets this controller has stepped *up* from. Re-entering
+    /// one of them downward requires dramatic headroom, because the up-step
+    /// already proved the machine could not sustain that preset on real
+    /// content. Without this memory a host whose per-preset cost ratio
+    /// straddles the budget oscillates quality forever (measured cost ratio
+    /// p8 -> p6 is ~3-4x, wide enough to straddle a 0.5-only threshold).
+    up_from: u32,
 }
 
 impl AdaptivePreset {
@@ -70,7 +77,7 @@ impl AdaptivePreset {
         let interval_ns = 1_000_000_000_u64 / u64::from(max_fps.max(1));
         Self {
             current: initial,
-            floor: 8,
+            floor: 6,
             ceil: 12,
             budget_ns: interval_ns * 7 / 10,
             ema_ns: 0.0,
@@ -78,6 +85,7 @@ impl AdaptivePreset {
             under: 0,
             since_switch: 0,
             enabled,
+            up_from: 0,
         }
     }
 
@@ -96,7 +104,7 @@ impl AdaptivePreset {
         if self.ema_ns > budget {
             self.over += 1;
             self.under = 0;
-        } else if self.ema_ns < budget * 0.5 {
+        } else if self.ema_ns < budget * self.under_threshold() {
             // Strict headroom gate: the next-slower preset costs roughly 1.4x
             // per step, so 0.5 means the stepped-down encoder is predicted to
             // use at most ~70% of the frame budget. The margin is deliberate:
@@ -111,6 +119,9 @@ impl AdaptivePreset {
             self.under = 0;
         }
         if self.over >= 45 && self.current < self.ceil && self.since_switch >= 45 {
+            if (0..31).contains(&self.current) {
+                self.up_from |= 1 << self.current;
+            }
             self.current += 1;
             self.since_switch = 0;
             self.over = 0;
@@ -125,6 +136,19 @@ impl AdaptivePreset {
             return Some(self.current);
         }
         None
+    }
+
+    /// Headroom ratio a frame must beat to count toward a down-step. First
+    /// visits to a slower preset need 0.5; re-entering a preset this machine
+    /// already failed to sustain needs 0.25 so a borderline host settles one
+    /// step higher instead of oscillating.
+    fn under_threshold(&self) -> f64 {
+        let target = self.current - 1;
+        if (0..31).contains(&target) && self.up_from & (1 << target) != 0 {
+            0.25
+        } else {
+            0.5
+        }
     }
 }
 
@@ -533,10 +557,56 @@ mod tests {
                 "disabled never switches"
             );
         }
-        let mut floored = AdaptivePreset::new(8, 60, true);
+        let mut floored = AdaptivePreset::new(6, 60, true);
         for _ in 0..400 {
-            assert_eq!(floored.observe(1_000_000), None, "never goes below floor 8");
+            assert_eq!(floored.observe(1_000_000), None, "never goes below floor 6");
         }
+    }
+
+    #[test]
+    fn adaptive_preset_does_not_oscillate_after_forced_up_step() {
+        // Borderline host: preset 7 fits easily (5ms, under half the 11.67ms
+        // budget) but preset 6 does not (13ms, over budget). Without memory of
+        // the forced up-step the controller would bounce 7 -> 6 -> 7 forever;
+        // after the first rescue it must demand dramatic headroom before
+        // re-entering 6, so the host settles at 7.
+        let mut adaptive = AdaptivePreset::new(7, 60, true);
+        // Settle at 7 with headroom, accumulate the 300 under-frames.
+        let mut switch = None;
+        for _ in 0..400 {
+            if let Some(preset) = adaptive.observe(5_000_000) {
+                switch = Some(preset);
+                break;
+            }
+        }
+        assert_eq!(switch, Some(6), "first down-step fires at 0.5 threshold");
+        // Preset 6 is over budget; the controller must rescue back up fast.
+        let mut switch = None;
+        for _ in 0..200 {
+            if let Some(preset) = adaptive.observe(13_000_000) {
+                switch = Some(preset);
+                break;
+            }
+        }
+        assert_eq!(switch, Some(7), "forced up-step rescues the overload");
+        // Same 5ms headroom as before: 45% of budget, which no longer counts
+        // as headroom toward re-entering 6 (0.25 required). Must never switch.
+        for _ in 0..900 {
+            assert_eq!(
+                adaptive.observe(5_000_000),
+                None,
+                "no re-entry into a preset the host already failed"
+            );
+        }
+        // Dramatic headroom (2ms = 17% of budget) does re-enter eventually.
+        let mut reentered = false;
+        for _ in 0..400 {
+            if adaptive.observe(2_000_000) == Some(6) {
+                reentered = true;
+                break;
+            }
+        }
+        assert!(reentered, "dramatic headroom still earns the quality step");
     }
 
     #[test]
