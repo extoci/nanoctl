@@ -69,9 +69,23 @@ static void free_input(NanoSvtAv1 *context) {
     context->input_planes_len = 0;
 }
 
+static void send_eos(NanoSvtAv1 *context) {
+    context->input.n_filled_len = 0;
+    context->input.flags = EB_BUFFERFLAG_EOS;
+    context->send_picture(context->handle, &context->input);
+    context->input.flags = 0;
+    for (;;) {
+        EbBufferHeaderType *drain = NULL;
+        EbErrorType drain_status = context->get_packet(context->handle, &drain, 0);
+        if (drain_status != EB_ErrorNone || !drain) break;
+        context->release_out_buffer(&drain);
+    }
+}
+
 void nano_svt_av1_close(NanoSvtAv1 *context) {
     if (!context) return;
     if (context->handle) {
+        send_eos(context);
         context->deinit(context->handle);
         context->deinit_handle(context->handle);
     }
@@ -184,18 +198,24 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
 
     const char *names[8];
     int count = 0;
-    if (library && library[0]) names[count++] = library;
+    int explicit_override = library && library[0];
+    if (explicit_override) names[count++] = library;
+    /* An explicit override names the exact deployment layout: if it does not
+       load, failing loudly beats silently encoding through a different build
+       of the library than the operator intended. */
+    if (!explicit_override) {
 #ifdef _WIN32
-    names[count++] = "SvtAv1Enc.dll";
+        names[count++] = "SvtAv1Enc.dll";
 #elif defined(__APPLE__)
-    names[count++] = "libSvtAv1Enc.dylib";
-    names[count++] = "libSvtAv1Enc.4.dylib";
-    names[count++] = "/opt/homebrew/lib/libSvtAv1Enc.dylib";
-    names[count++] = "/usr/local/lib/libSvtAv1Enc.dylib";
+        names[count++] = "libSvtAv1Enc.dylib";
+        names[count++] = "libSvtAv1Enc.4.dylib";
+        names[count++] = "/opt/homebrew/lib/libSvtAv1Enc.dylib";
+        names[count++] = "/usr/local/lib/libSvtAv1Enc.dylib";
 #else
-    names[count++] = "libSvtAv1Enc.so.4";
-    names[count++] = "libSvtAv1Enc.so";
+        names[count++] = "libSvtAv1Enc.so.4";
+        names[count++] = "libSvtAv1Enc.so";
 #endif
+    }
     for (int i = 0; i < count && !context->library; i++) context->library = load(names[i]);
     if (!context->library) goto fail;
 
@@ -222,6 +242,11 @@ fail:
 }
 
 static int restart(NanoSvtAv1 *context) {
+    /* Signal end-of-stream before teardown: the pipeline is empty by
+       construction (every frame is consumed synchronously), so this costs
+       nothing, but without it the library logs a scary "deinit called
+       without sending EOS" error on every mid-stream retarget. */
+    send_eos(context);
     /* A mid-stream bitrate change cannot drain the encoder cleanly, so the
        component is fully torn down and recreated with the updated config. */
     context->deinit(context->handle);
