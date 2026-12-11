@@ -428,6 +428,9 @@ enum Command {
         /// Write the raw RGBA source frames to this path for external quality analysis.
         #[arg(long)]
         source_out: Option<PathBuf>,
+        /// Synthetic content family: "gaming" (default) or "text" (scrolling code editor).
+        #[arg(long, default_value = "gaming")]
+        scene: String,
         /// Stop after exactly this many generated frames instead of only the time limit.
         /// Fixed counts make quality comparisons across codecs frame-aligned.
         #[arg(long)]
@@ -887,6 +890,7 @@ async fn run(cli: Cli) -> Result<()> {
             seed,
             bitstream_out,
             source_out,
+            scene,
             frames,
             bitrate_kbps,
             fps,
@@ -911,6 +915,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             config.validate()?;
             let codec = crate::codec::VideoCodec::parse(&codec)?;
+            let scene_kind = crate::bench_content::SceneKind::parse(&scene)
+                .ok_or_else(|| anyhow::anyhow!("scene must be gaming or text"))?;
             let report = crate::media::run_bench(
                 &config.quality,
                 codec,
@@ -922,6 +928,7 @@ async fn run(cli: Cli) -> Result<()> {
                 source_out.as_deref(),
                 frames,
                 psnr,
+                scene_kind,
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
