@@ -67,6 +67,30 @@ const VIDEO_SAMPLE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FORCED_IDR_COOLDOWN: Duration = Duration::from_millis(300);
 const ROAM_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
 const PERIODIC_IDR_INTERVAL: Duration = Duration::from_secs(20);
+const PERIODIC_IDR_CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(5);
+
+fn should_force_periodic_idr(
+    now: Instant,
+    last_idr_at: Instant,
+    encoded_delta_since_idr: bool,
+    last_clean_feedback_at: Option<Instant>,
+    last_loss_feedback_at: Option<Instant>,
+) -> bool {
+    if !encoded_delta_since_idr
+        || now.saturating_duration_since(last_idr_at) < PERIODIC_IDR_INTERVAL
+    {
+        return false;
+    }
+    let clean_feedback_fresh = last_clean_feedback_at.is_some_and(|at| {
+        now.saturating_duration_since(at) < PERIODIC_IDR_CLEAN_FEEDBACK_FRESHNESS
+    });
+    let clean_after_loss = match (last_clean_feedback_at, last_loss_feedback_at) {
+        (Some(clean), Some(loss)) => clean > loss,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    !(clean_feedback_fresh && clean_after_loss)
+}
 
 // Video heartbeats share the compact sequence/flags packet header.
 const VIDEO_FLAG_HEARTBEAT: u8 = 8;
@@ -5208,11 +5232,12 @@ fn spawn_video_inner(
                 let mut last_forced_idr: Option<Instant> = None;
                 let mut udp_backpressure_seen = 0_u64;
                 // Explicit requests are the low-latency repair path. A bounded
-                // periodic IDR remains the last-resort safety net only for
-                // transports without the reliable IDR lane; when that lane is
-                // attached, every repair keyframe is already loss-proof and
-                // periodic intra refreshes are pure bandwidth overhead.
+                // periodic IDR remains a last-resort safety net only when active
+                // deltas have been encoded and fresh clean link feedback is absent.
                 let mut last_idr_at = Instant::now();
+                let mut encoded_delta_since_idr = false;
+                let mut last_clean_feedback_at: Option<Instant> = None;
+                let mut last_loss_feedback_at: Option<Instant> = None;
                 let mut viewer_dimensions = startup_dimensions;
                 producer_stats
                     .target_kbps
@@ -5260,10 +5285,16 @@ fn spawn_video_inner(
                         delivery_recovery_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
-                    if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
+                    let now = Instant::now();
+                    if should_force_periodic_idr(
+                        now,
+                        last_idr_at,
+                        encoded_delta_since_idr,
+                        last_clean_feedback_at,
+                        last_loss_feedback_at,
+                    ) {
                         forced_keyframe = true;
                     }
-                    let now = Instant::now();
                     // The 16ms cap bounds how long a keyframe request stays
                     // unseen while the producer is blocked here: the channel
                     // is only polled after `take` returns. Idle wakeups are
@@ -5317,10 +5348,16 @@ fn spawn_video_inner(
                         delivery_recovery_requests.borrow_and_update();
                         forced_keyframe = true;
                     }
-                    if last_idr_at.elapsed() >= PERIODIC_IDR_INTERVAL {
+                    let now = Instant::now();
+                    if should_force_periodic_idr(
+                        now,
+                        last_idr_at,
+                        encoded_delta_since_idr,
+                        last_clean_feedback_at,
+                        last_loss_feedback_at,
+                    ) {
                         forced_keyframe = true;
                     }
-                    let now = Instant::now();
                     let overhead = producer_stream.udp_sink.take_video_overhead_bytes();
                     if overhead > 0 {
                         producer_stats
@@ -5369,6 +5406,13 @@ fn spawn_video_inner(
                             .reports_after(last_feedback_at);
                         for sample in reports.into_iter().flatten() {
                             last_feedback_at = Some(sample.at);
+                            if sample.loss_evidence > 0 {
+                                if sample.fraction_lost == 0.0 {
+                                    last_clean_feedback_at = Some(sample.at);
+                                } else {
+                                    last_loss_feedback_at = Some(sample.at);
+                                }
+                            }
                             if let Some(decision) = controller.observe(sample) {
                                 let (target_kbps, target_ceiling) = viewport_scaled_rate(
                                     decision.bitrate_kbps,
@@ -5636,6 +5680,9 @@ fn spawn_video_inner(
                     let frame_is_idr = is_keyframe(quality.codec, &frame.bytes);
                     if frame_is_idr {
                         last_idr_at = Instant::now();
+                        encoded_delta_since_idr = false;
+                    } else {
+                        encoded_delta_since_idr = true;
                     }
                     if recording {
                         let resize_nv12_us = encoder
@@ -9485,5 +9532,67 @@ mod tests {
                 prop_assert_eq!(recovery.pending, expected_pending);
             }
         }
+    }
+
+    #[test]
+    fn periodic_idr_is_skipped_when_idle_or_clean_feedback_is_fresh() {
+        let start = Instant::now();
+        let after_interval = start + super::PERIODIC_IDR_INTERVAL;
+
+        // Idle screen (no delta encoded since the last IDR): never wake the encoder.
+        assert!(!super::should_force_periodic_idr(
+            after_interval,
+            start,
+            false,
+            None,
+            None,
+        ));
+
+        // Active stream with fresh zero-loss feedback: skip redundant periodic IDR.
+        let fresh_clean = after_interval - Duration::from_secs(1);
+        assert!(!super::should_force_periodic_idr(
+            after_interval,
+            start,
+            true,
+            Some(fresh_clean),
+            None,
+        ));
+
+        // Active stream after transient loss that recovered cleanly: skip periodic IDR.
+        let earlier_loss = after_interval - Duration::from_secs(6);
+        assert!(!super::should_force_periodic_idr(
+            after_interval,
+            start,
+            true,
+            Some(fresh_clean),
+            Some(earlier_loss),
+        ));
+
+        // Active stream with missing or stale feedback: keep the safety-net IDR.
+        assert!(super::should_force_periodic_idr(
+            after_interval,
+            start,
+            true,
+            None,
+            None,
+        ));
+        let stale_clean = after_interval - super::PERIODIC_IDR_CLEAN_FEEDBACK_FRESHNESS;
+        assert!(super::should_force_periodic_idr(
+            after_interval,
+            start,
+            true,
+            Some(stale_clean),
+            None,
+        ));
+
+        // Active stream with unrecovered loss after the latest clean report: keep safety-net IDR.
+        let recent_loss = after_interval - Duration::from_millis(500);
+        assert!(super::should_force_periodic_idr(
+            after_interval,
+            start,
+            true,
+            Some(fresh_clean),
+            Some(recent_loss),
+        ));
     }
 }
