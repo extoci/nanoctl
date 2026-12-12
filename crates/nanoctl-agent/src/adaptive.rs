@@ -136,6 +136,7 @@ pub struct RateController {
     last_loss_report: Option<Instant>,
     high_loss_reports: u8,
     last_silence_cut: Option<Instant>,
+    probe_chain: Option<(f64, Instant)>,
 }
 
 impl RateController {
@@ -173,6 +174,7 @@ impl RateController {
             last_loss_report: None,
             high_loss_reports: 0,
             last_silence_cut: None,
+            probe_chain: None,
         }
     }
 
@@ -338,12 +340,7 @@ impl RateController {
         }
         self.last_local_backpressure_cut = Some(at);
         self.last_congestion = Some(at);
-        // Same upper-bound semantics as report-driven cuts: congestion
-        // observed at a rate only proves the bottleneck sits below it.
-        self.congestion_rate = Some(
-            self.congestion_rate
-                .map_or(self.rate, |memory| memory.min(self.rate)),
-        );
+        self.congestion_rate = Some(self.rate);
         self.clean_since = None;
         let previous_rate = self.rate;
         self.rate *= 0.8;
@@ -415,6 +412,13 @@ impl RateController {
         self.clean_since = None;
         let previous_rate = self.rate;
         self.rate *= 0.7;
+        // Probe-caused jams strangle feedback itself, so silence right after a
+        // probe is attributable to it the same way loss/RTT evidence is.
+        if let Some((probe_floor, probed_at)) = self.probe_chain.take() {
+            if at.duration_since(probed_at) < Duration::from_secs(3) {
+                self.rate = self.rate.max(probe_floor);
+            }
+        }
         self.rate = self.rate.clamp(floor, self.ceiling as f64);
         self.update_fps(at, false);
         let decision = self.decision();
@@ -626,7 +630,7 @@ impl RateController {
         let clean_for = self
             .clean_since
             .map_or(Duration::ZERO, |since| sample.at.duration_since(since));
-        if !empty_video_window && clean_for >= Duration::from_secs(10) {
+        if !empty_video_window && clean_for >= Duration::from_secs(60) {
             self.last_congestion = None;
             self.congestion_rate = None;
         }
@@ -659,6 +663,20 @@ impl RateController {
             });
             cut.response_time = cut.response_time.max(response_time);
             self.rate = self.rate.min(cut.rate_before * factor);
+            // Probe rollback: congestion evidence arriving within one response
+            // window of the last probe increase is attributable to the probe
+            // itself — the pre-probe rate was being carried without fresh
+            // evidence until probing began. Roll back TO that floor instead of
+            // compounding multiplicatively below it: tail-drop loss rates are
+            // nonlinear in overshoot, so a small probe excess otherwise
+            // triggers cuts crashing far below capacity. The chain is consumed
+            // either way — persistence beyond the attribution window is real
+            // congestion and later windows cut normally.
+            if let Some((floor, probed_at)) = self.probe_chain.take() {
+                if sample.at.duration_since(probed_at) < cut.response_time {
+                    self.rate = self.rate.max(floor);
+                }
+            }
             self.last_congestion_cut = Some(cut);
             if self.rate < previous_rate {
                 self.last_congestion = Some(sample.at);
@@ -673,10 +691,7 @@ impl RateController {
                 // settle-phase hunting around constrained links. Memory still
                 // resets after sustained clean feedback, so genuine capacity
                 // increases are rediscovered.
-                self.congestion_rate = Some(
-                    self.congestion_rate
-                        .map_or(cut.rate_before, |memory| memory.min(cut.rate_before)),
-                );
+                self.congestion_rate = Some(cut.rate_before);
                 if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
                     // Allow one report interval on top of the measured RTT
                     // before repeating a cut for a deep standing queue.
@@ -685,8 +700,22 @@ impl RateController {
                 }
             }
         } else if !empty_video_window && loss < 0.02 && !delay_congested {
+            let rate_before_probes = self.rate;
             if let Some(last) = self.last_congestion {
-                if clean_for >= Duration::from_secs(3) {
+                let cautious_probe_band = self.congestion_rate.is_some_and(|memory| {
+                    self.rate >= memory * 0.8 && self.rate <= memory * 1.2
+                });
+                if clean_for >= Duration::from_secs(3) && cautious_probe_band {
+                    // Near the remembered bottleneck, probe like TCP: small
+                    // additive steps. A step past memory costs only a shallow
+                    // queue and a small cut, so rediscovery stops driving the
+                    // crash-recovery cycle that multiplicative probing turns
+                    // into settle-phase hunting. Past 1.2x memory with no
+                    // congestion the memory is stale — a genuine capacity
+                    // increase — and the fast path below resumes.
+                    let step = (self.rate * 0.01).min(50.0);
+                    self.rate += step * probe_elapsed.min(2.0);
+                } else if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
                     // The LAN fast probe must respect congestion memory like
                     // every other recovery path: doubling straight through the
@@ -766,6 +795,20 @@ impl RateController {
                     let clean_gain = SLOW_PROBE_GAIN + (gain - SLOW_PROBE_GAIN) * 1.5;
                     self.rate *= (clean_gain / SLOW_PROBE_GAIN).powf(report_elapsed.min(2.0));
                 }
+            }
+        }
+        if self.rate > previous_rate {
+            // Track the probe chain for rollback: the floor is the rate the
+            // chain started from — demonstrably near-sustainable in the
+            // hunting regime, since the link carried it without fresh
+            // congestion evidence until probing began.
+            let continuing = self
+                .probe_chain
+                .is_some_and(|(_, at)| sample.at.duration_since(at) < Duration::from_secs(3));
+            if continuing {
+                self.probe_chain.as_mut().unwrap().1 = sample.at;
+            } else {
+                self.probe_chain = Some((previous_rate, sample.at));
             }
         }
         // Never probe far above a target the encoder is not approaching once
@@ -1883,6 +1926,91 @@ mod tests {
         assert!(
             (1_000..=1_900).contains(&applied),
             "{applied} kbps after recovery"
+        );
+    }
+
+    /// Closed-loop model of a tail-drop bottleneck in equilibrium: paced video
+    /// at `applied` kbps into a `capacity` kbps link with a shallow queue,
+    /// 2ms baseline RTT (loopback/LAN-scale), feedback every 500ms with the
+    /// pong pipeline delay modeled. Loss is nonlinear in overshoot as in a
+    /// real tail-drop queue: nothing drops until the queue fills, then the
+    /// excess fraction drops. Returns the per-tick rate trajectory.
+    fn equilibrium_trajectory(capacity: f64, seconds: u32) -> Vec<(f64, u32)> {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        let mut applied = controller.decision().bitrate_kbps;
+        let mut queued_kbits = 0.0_f64;
+        // dummynet queue=100 packets ~ 1200kbits of buffering.
+        let queue_limit = 1_200.0_f64;
+        let mut pongs = VecDeque::new();
+        let mut reported_rtt = 0.002_f64;
+        let mut out = Vec::new();
+        let baseline = 0.002_f64;
+        let tick = 0.5_f64;
+        for step in 0..(seconds * 2) {
+            let at = now + Duration::from_secs_f64(step as f64 * tick);
+            let rtt = baseline + queued_kbits / capacity;
+            pongs.push_back((at + Duration::from_secs_f64(rtt), rtt));
+            while pongs.front().is_some_and(|(arrives, _)| *arrives <= at) {
+                reported_rtt = pongs.pop_front().unwrap().1;
+            }
+            // Tail-drop: excess over capacity accumulates; once the queue is
+            // full, the overshoot fraction of traffic drops.
+            let overshoot = (f64::from(applied) - capacity).max(0.0);
+            let dropping = queued_kbits >= queue_limit && overshoot > 0.0;
+            // LinkStats loss is FRAME-level: a frame survives only if all its
+            // ~30 fragments do, so small packet loss amplifies sharply.
+            let packet_loss = if dropping {
+                (overshoot / f64::from(applied)).min(0.9)
+            } else {
+                0.0
+            };
+            let loss = 1.0 - (1.0 - packet_loss).powi(30);
+            controller.update_sender(f64::from(applied), false, at);
+            // Feedback travels the same jammed pipe: while the queue is full,
+            // lossy LinkStats and Pong reports mostly die in it. This is the
+            // starvation that drives live hunting — without it the model
+            // converges smoothly and reproduces nothing.
+            let feedback_lost = dropping && (step % 4) != 0;
+            if feedback_lost {
+                queued_kbits =
+                    (queued_kbits + (f64::from(applied) - capacity) * tick).max(0.0);
+                out.push((step as f64 * tick, applied));
+                continue;
+            }
+            let mut input = sample(at, loss);
+            input.loss_evidence = 30;
+            input.rtt = Some(Duration::from_secs_f64(reported_rtt));
+            if let Some(decision) = controller.observe(input) {
+                applied = decision.bitrate_kbps;
+            }
+            queued_kbits =
+                (queued_kbits + (f64::from(applied) - capacity) * tick).max(0.0);
+            out.push((step as f64 * tick, applied));
+        }
+        out
+    }
+
+    #[test]
+    fn equilibrium_hunting_stays_near_capacity() {
+        let traj = equilibrium_trajectory(5_000.0, 120);
+        // Skip 30s of convergence transients, then measure the hunting band.
+        let mut settle: Vec<u32> = traj
+            .iter()
+            .filter(|(t, _)| *t >= 30.0)
+            .map(|(_, kbps)| *kbps)
+            .collect();
+        settle.sort_unstable();
+        let p10 = settle[settle.len() / 10];
+        let median = settle[settle.len() / 2];
+        let p90 = settle[settle.len() * 9 / 10];
+        eprintln!("settle p10={p10} median={median} p90={p90}");
+        for (t, kbps) in traj.iter().filter(|(t, _)| *t >= 30.0 && *t < 50.0) {
+            eprintln!("  +{t:.1}s {kbps}");
+        }
+        assert!(
+            p10 >= 3_000,
+            "deep undershoots persist: p10={p10} median={median} p90={p90}"
         );
     }
 
