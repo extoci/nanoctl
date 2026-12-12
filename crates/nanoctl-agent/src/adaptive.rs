@@ -760,13 +760,7 @@ impl RateController {
                     // probing is slow — mild overshoots instead of re-jams —
                     // while a genuine capacity increase leaves memory far below
                     // the link, so most of the recovery climb runs at full speed.
-                    let exponent_scale = if let Some(memory) = self.congestion_rate {
-                        let headroom = ((memory - self.rate) / memory).clamp(0.0, 1.0);
-                        headroom.max((clean_for.as_secs_f64() / 20.0).min(1.0))
-                    } else {
-                        1.0
-                    };
-                    self.rate *= gain.powf(probe_elapsed.min(2.0) * exponent_scale.max(0.05));
+                    self.rate *= gain.powf(probe_elapsed.min(2.0));
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
                     }
