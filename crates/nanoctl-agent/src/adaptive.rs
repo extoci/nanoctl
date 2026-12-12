@@ -126,6 +126,7 @@ pub struct RateController {
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
+    memory_clean_since: Option<Instant>,
     clean_since: Option<Instant>,
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
@@ -162,6 +163,7 @@ impl RateController {
             hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
+            memory_clean_since: None,
             clean_since: None,
             low_fps_since: None,
             last_local_backpressure_cut: None,
@@ -604,13 +606,26 @@ impl RateController {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
-                    // The cautious band ends past 1.3x memory: reaching it
-                    // with clean feedback proves the memory stale — capacity
-                    // has genuinely increased — and fast probing resumes.
-                    // When memory is correct, congestion evidence arrives
-                    // long before the slow climb carries the rate that far.
+                    // The cautious band releases when the rate has sat at or
+                    // past memory without any excess queue building: when
+                    // memory is correct, crossing it fills the queue within
+                    // about a second and the excess evidence keeps the band
+                    // closed; when memory is stale — capacity genuinely
+                    // increased — no queue ever appears and fast recovery
+                    // probing resumes. The 3s threshold exceeds the time a
+                    // real bottleneck queue needs to become visible.
+                    if let Some(memory) = self.congestion_rate {
+                        if self.rate >= memory && delay.excess < Duration::from_millis(15) {
+                            self.memory_clean_since.get_or_insert(sample.at);
+                        } else {
+                            self.memory_clean_since = None;
+                        }
+                    }
+                    let memory_proven_stale = self
+                        .memory_clean_since
+                        .is_some_and(|since| sample.at.duration_since(since) >= Duration::from_secs(2));
                     let near_memory = self.congestion_rate.is_some_and(|rate| {
-                        self.rate >= rate * 0.75 && self.rate <= rate * 1.3
+                        self.rate >= rate * 0.9 && !memory_proven_stale
                     });
                     let gain = if delay
                         .rtt
