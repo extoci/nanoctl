@@ -705,18 +705,8 @@ impl RateController {
                 let cautious_probe_band = self.congestion_rate.is_some_and(|memory| {
                     self.rate >= memory * 0.8 && self.rate <= memory * 1.2
                 });
-                if clean_for >= Duration::from_secs(3) && cautious_probe_band {
-                    // Near the remembered bottleneck, probe like TCP: small
-                    // additive steps. A step past memory costs only a shallow
-                    // queue and a small cut, so rediscovery stops driving the
-                    // crash-recovery cycle that multiplicative probing turns
-                    // into settle-phase hunting. Past 1.2x memory with no
-                    // congestion the memory is stale — a genuine capacity
-                    // increase — and the fast path below resumes.
-                    let accel = (clean_for.as_secs_f64() / 3.0).clamp(1.0, 16.0);
-                    let step = (self.rate * 0.01).min(50.0) * accel;
-                    self.rate += step * probe_elapsed.min(2.0);
-                } else if clean_for >= Duration::from_secs(3) {
+                let _ = cautious_probe_band;
+                if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
                     // The LAN fast probe must respect congestion memory like
                     // every other recovery path: doubling straight through the
@@ -762,7 +752,8 @@ impl RateController {
                             gain
                         }
                     };
-                    self.rate *= gain.powf(probe_elapsed.min(2.0));
+                    let clean_scale = (clean_for.as_secs_f64() / 10.0).clamp(0.15, 1.0);
+                    self.rate *= gain.powf(probe_elapsed.min(2.0) * clean_scale);
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
                     }
