@@ -713,7 +713,8 @@ impl RateController {
                     // into settle-phase hunting. Past 1.2x memory with no
                     // congestion the memory is stale — a genuine capacity
                     // increase — and the fast path below resumes.
-                    let step = (self.rate * 0.01).min(50.0);
+                    let accel = (clean_for.as_secs_f64() / 3.0).clamp(1.0, 16.0);
+                    let step = (self.rate * 0.01).min(50.0) * accel;
                     self.rate += step * probe_elapsed.min(2.0);
                 } else if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
