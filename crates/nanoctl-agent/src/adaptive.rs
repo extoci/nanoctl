@@ -752,8 +752,21 @@ impl RateController {
                             gain
                         }
                     };
-                    let clean_scale = (clean_for.as_secs_f64() / 10.0).clamp(0.15, 1.0);
-                    self.rate *= gain.powf(probe_elapsed.min(2.0) * clean_scale);
+                    // Probe speed scales with both headroom below the remembered
+                    // bottleneck and staleness evidence: fast while far below
+                    // memory (safe regardless), cautious as the rate closes in
+                    // on it, released only as sustained clean time proves the
+                    // memory stale. Fixed-capacity orbits stay near memory where
+                    // probing is slow — mild overshoots instead of re-jams —
+                    // while a genuine capacity increase leaves memory far below
+                    // the link, so most of the recovery climb runs at full speed.
+                    let exponent_scale = if let Some(memory) = self.congestion_rate {
+                        let headroom = ((memory - self.rate) / memory).clamp(0.0, 1.0);
+                        headroom.max((clean_for.as_secs_f64() / 20.0).min(1.0))
+                    } else {
+                        1.0
+                    };
+                    self.rate *= gain.powf(probe_elapsed.min(2.0) * exponent_scale.max(0.05));
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
                     }
