@@ -2667,4 +2667,82 @@ mod tests {
             timeline,
         }
     }
+    fn equilibrium_trajectory(capacity: f64, seconds: u32) -> Vec<(f64, u32)> {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        let mut applied = controller.decision().bitrate_kbps;
+        let mut queued_kbits = 0.0_f64;
+        // dummynet queue=100 packets ~ 1200kbits of buffering.
+        let queue_limit = 1_200.0_f64;
+        let mut pongs = VecDeque::new();
+        let mut reported_rtt = 0.002_f64;
+        let mut out = Vec::new();
+        let baseline = 0.002_f64;
+        let tick = 0.5_f64;
+        for step in 0..(seconds * 2) {
+            let at = now + Duration::from_secs_f64(step as f64 * tick);
+            let rtt = baseline + queued_kbits / capacity;
+            pongs.push_back((at + Duration::from_secs_f64(rtt), rtt));
+            while pongs.front().is_some_and(|(arrives, _)| *arrives <= at) {
+                reported_rtt = pongs.pop_front().unwrap().1;
+            }
+            // Tail-drop: excess over capacity accumulates; once the queue is
+            // full, the overshoot fraction of traffic drops.
+            let overshoot = (f64::from(applied) - capacity).max(0.0);
+            let dropping = queued_kbits >= queue_limit && overshoot > 0.0;
+            // LinkStats loss is FRAME-level: a frame survives only if all its
+            // ~30 fragments do, so small packet loss amplifies sharply.
+            let packet_loss = if dropping {
+                (overshoot / f64::from(applied)).min(0.9)
+            } else {
+                0.0
+            };
+            let loss = 1.0 - (1.0 - packet_loss).powi(30);
+            controller.update_sender(f64::from(applied), false, at);
+            // Feedback travels the same jammed pipe: while the queue is full,
+            // lossy LinkStats and Pong reports mostly die in it. This is the
+            // starvation that drives live hunting — without it the model
+            // converges smoothly and reproduces nothing.
+            let feedback_lost = dropping && (step % 4) != 0;
+            if feedback_lost {
+                queued_kbits =
+                    (queued_kbits + (f64::from(applied) - capacity) * tick).max(0.0);
+                out.push((step as f64 * tick, applied));
+                continue;
+            }
+            let mut input = sample(at, loss);
+            input.loss_evidence = 30;
+            input.rtt = Some(Duration::from_secs_f64(reported_rtt));
+            if let Some(decision) = controller.observe(input) {
+                applied = decision.bitrate_kbps;
+            }
+            queued_kbits =
+                (queued_kbits + (f64::from(applied) - capacity) * tick).max(0.0);
+            out.push((step as f64 * tick, applied));
+        }
+        out
+    }
+
+    #[test]
+    fn equilibrium_hunting_stays_near_capacity() {
+        let traj = equilibrium_trajectory(5_000.0, 120);
+        // Skip 30s of convergence transients, then measure the hunting band.
+        let mut settle: Vec<u32> = traj
+            .iter()
+            .filter(|(t, _)| *t >= 30.0)
+            .map(|(_, kbps)| *kbps)
+            .collect();
+        settle.sort_unstable();
+        let p10 = settle[settle.len() / 10];
+        let median = settle[settle.len() / 2];
+        let p90 = settle[settle.len() * 9 / 10];
+        eprintln!("settle p10={p10} median={median} p90={p90}");
+        for (t, kbps) in traj.iter().filter(|(t, _)| *t >= 30.0 && *t < 50.0) {
+            eprintln!("  +{t:.1}s {kbps}");
+        }
+        assert!(
+            p10 >= 3_000,
+            "deep undershoots persist: p10={p10} median={median} p90={p90}"
+        );
+    }
 }
