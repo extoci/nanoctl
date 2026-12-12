@@ -739,10 +739,11 @@ impl RateController {
                     // A step chosen below the caution window must not jump
                     // clear over it: land at the window edge, where the
                     // small-step creep takes over.
-                    if let Some(memory) = self.congestion_rate {
-                        if rate_before_probe < memory * 0.9 && self.rate > memory * 0.9 {
-                            self.rate = memory * 0.9;
-                        }
+                    if let Some(memory) = self.congestion_rate
+                        && rate_before_probe < memory * 0.9
+                        && self.rate > memory * 0.9
+                    {
+                        self.rate = memory * 0.9;
                     }
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
