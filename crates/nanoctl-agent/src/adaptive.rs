@@ -672,9 +672,11 @@ impl RateController {
             // triggers cuts crashing far below capacity. The chain is consumed
             // either way — persistence beyond the attribution window is real
             // congestion and later windows cut normally.
+            let mut probe_attributable_floor = None;
             if let Some((floor, probed_at)) = self.probe_chain.take() {
                 if sample.at.duration_since(probed_at) < cut.response_time {
                     self.rate = self.rate.max(floor);
+                    probe_attributable_floor = Some(floor);
                 }
             }
             self.last_congestion_cut = Some(cut);
@@ -691,7 +693,13 @@ impl RateController {
                 // settle-phase hunting around constrained links. Memory still
                 // resets after sustained clean feedback, so genuine capacity
                 // increases are rediscovered.
-                self.congestion_rate = Some(cut.rate_before);
+                // A cut attributable to the probe itself proves capacity is
+                // below the OVERSHOT probe peak, not below the pre-probe rate
+                // that was being carried cleanly. Recording rate_before would
+                // circularly inflate the memory — the 75% smooth-cap then
+                // reaches past the true bottleneck and the next probe re-jams.
+                // The pre-probe floor is the tightest justified upper bound.
+                self.congestion_rate = Some(probe_attributable_floor.unwrap_or(cut.rate_before));
                 if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
                     // Allow one report interval on top of the measured RTT
                     // before repeating a cut for a deep standing queue.
@@ -760,6 +768,21 @@ impl RateController {
                     // probing is slow — mild overshoots instead of re-jams —
                     // while a genuine capacity increase leaves memory far below
                     // the link, so most of the recovery climb runs at full speed.
+                    // Near the remembered bottleneck the per-report gain must
+                    // stay small: large multiplicative jumps outrun the
+                    // queue-delay feedback — the rate lands deep past capacity
+                    // before the first inflated-RTT report can arrive, turning
+                    // a probe into a loss jam and a compounding cut. Small
+                    // steps let the delay-cut path catch the overshoot while
+                    // still compounding fast enough for recovery.
+                    let gain = if self
+                        .congestion_rate
+                        .is_some_and(|memory| self.rate >= memory * 0.75)
+                    {
+                        gain.min(1.15)
+                    } else {
+                        gain
+                    };
                     self.rate *= gain.powf(probe_elapsed.min(2.0));
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
