@@ -206,7 +206,7 @@ impl Simulation {
             if missing.is_empty() {
                 continue;
             }
-            if let Some(deadline) = self.pacer.start_repair(
+            if let Ok(deadline) = self.pacer.start_repair(
                 bytes,
                 self.frames[id].key,
                 self.start + arrival,

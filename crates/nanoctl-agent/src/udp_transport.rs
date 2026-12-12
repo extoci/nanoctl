@@ -162,6 +162,17 @@ struct UdpPacer {
     rtt_floor_ms: Option<u16>,
 }
 
+/// Why a repair batch was refused before sending any bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairRejection {
+    /// The request outlived its assembly budget before we could start.
+    Expired,
+    /// The batch cannot fit inside the repair share of the video budget
+    /// before its deadline; partial sends waste bytes on a frame the viewer
+    /// can never assemble.
+    Overbudget,
+}
+
 impl UdpPacer {
     const HEADROOM: f64 = 1.5;
     const MIN_TARGET_KBPS: u32 = 250;
@@ -182,6 +193,11 @@ impl UdpPacer {
     const FRAME_BURST_CAP: f64 = (48 * 1024) as f64;
     const CONGESTION_MEMORY: Duration = Duration::from_secs(4);
     const CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(2);
+    // While congestion evidence is fresh, a repair batch may pace at most
+    // this fraction of the live video target rate. Uncapped, loss-driven
+    // repair demand scales with congestion itself — positive feedback
+    // measured doubling wire load in cap5m harness runs.
+    const REPAIR_RATE_FRACTION: f64 = 0.15;
 
     fn new(now: Instant) -> Self {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
@@ -284,7 +300,7 @@ impl UdpPacer {
         keyframe: bool,
         arrival: Instant,
         now: Instant,
-    ) -> Option<Instant> {
+    ) -> Result<Instant, RepairRejection> {
         let budget = if keyframe {
             KEYFRAME_REPAIR_BUDGET
         } else {
@@ -292,14 +308,25 @@ impl UdpPacer {
         };
         let deadline = arrival + budget;
         if now >= deadline {
-            return None;
+            return Err(RepairRejection::Expired);
         }
         // Use the same byte budget as live video. Size this batch to leave
         // room for scheduling and new packets before the request expires.
         let remaining = deadline.duration_since(now);
         let pacing_window = remaining.mul_f64(0.75).max(budget / 2);
-        self.set_repair_rate(bytes as f64 / pacing_window.as_secs_f64(), now);
-        Some(deadline)
+        let rate = bytes as f64 / pacing_window.as_secs_f64();
+        // While congestion evidence is fresh, batches that cannot fit inside
+        // the repair share of the video budget before their deadline are
+        // refused whole: a partial send wastes bytes on a frame the viewer
+        // can never assemble. On clean links the deadline alone bounds
+        // repairs, so healthy-headroom recovery is unaffected.
+        if self.congested_until.is_some_and(|until| now < until)
+            && rate > self.target_bytes_per_second * Self::REPAIR_RATE_FRACTION
+        {
+            return Err(RepairRejection::Overbudget);
+        }
+        self.set_repair_rate(rate, now);
+        Ok(deadline)
     }
 
     fn target_rate(kbps: u32) -> f64 {
@@ -2135,21 +2162,29 @@ impl UdpVideoSink {
             .iter()
             .map(|(_, message)| message.len() + UDP_HEADER_LEN)
             .sum();
-        let Some(deadline) =
-            self.pacing
-                .lock()
-                .unwrap()
-                .start_repair(bytes, is_keyframe, arrival, now)
-        else {
-            crate::flight_recorder::record_udp_repair(crate::flight_recorder::UdpRepairMeta {
-                kind: "expired",
-                frame_seq: sequence,
-                part: 0,
-                parts_requested: parts_requested as u16,
-                parts_sent: 0,
-                bytes: 0,
-            });
-            return;
+        let deadline = match self.pacing.lock().unwrap().start_repair(
+            bytes,
+            is_keyframe,
+            arrival,
+            now,
+        ) {
+            Ok(deadline) => deadline,
+            Err(rejection) => {
+                crate::flight_recorder::record_udp_repair(
+                    crate::flight_recorder::UdpRepairMeta {
+                        kind: match rejection {
+                            RepairRejection::Expired => "expired",
+                            RepairRejection::Overbudget => "overbudget",
+                        },
+                        frame_seq: sequence,
+                        part: 0,
+                        parts_requested: parts_requested as u16,
+                        parts_sent: 0,
+                        bytes: 0,
+                    },
+                );
+                return;
+            }
         };
         let mut parts_sent = 0_u16;
         let mut bytes_sent = 0_u32;
@@ -3955,7 +3990,7 @@ mod tests {
             assert!(
                 pacer
                     .start_repair(parts * datagram, keyframe, arrival, deadline)
-                    .is_none(),
+                    == Err(RepairRejection::Expired),
                 "queued requests must expire at the original deadline"
             );
         }
@@ -3982,6 +4017,33 @@ mod tests {
         sink.note_encoded_video_frame();
         assert!(*started.borrow());
         assert!(!sink.is_connected());
+    }
+
+    #[test]
+    fn congestion_caps_repair_batch_rate_but_clean_link_admits() {
+        let now = Instant::now();
+        let mut pacer = UdpPacer::new(now);
+        // 1000kbps target -> target_bytes_per_second = 1000*125*1.5 = 187_500.
+        pacer.start_frame(5_000, 1_000, false, now);
+        // 30KB inside the 150ms delta pacing window needs 200KB/s — past the
+        // 15% congestion cap (28KB/s) but fine for a clean link's headroom.
+        let big = 30_000_usize;
+        assert!(pacer.start_repair(big, false, now, now).is_ok());
+        pacer.set_repair_rate(0.0, now);
+        // Loss feedback marks the link congested for the memory window.
+        pacer.note_link_stats(10, 5, 20, now);
+        assert_eq!(
+            pacer.start_repair(big, false, now, now),
+            Err(RepairRejection::Overbudget),
+            "congested links must refuse batches that cannot fit the repair share"
+        );
+        // Small batches still fit the repair share and must be admitted.
+        assert!(pacer.start_repair(3_000, false, now, now).is_ok());
+        pacer.set_repair_rate(0.0, now);
+        // After the congestion memory expires the link is treated as clean
+        // again and large fast repairs are admitted.
+        let later = now + Duration::from_secs(5);
+        assert!(pacer.start_repair(big, false, later, later).is_ok());
     }
 
     #[tokio::test]
