@@ -604,11 +604,25 @@ impl RateController {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
+                    // The cautious band ends past 1.3x memory: reaching it
+                    // with clean feedback proves the memory stale — capacity
+                    // has genuinely increased — and fast probing resumes.
+                    // When memory is correct, congestion evidence arrives
+                    // long before the slow climb carries the rate that far.
+                    let near_memory = self.congestion_rate.is_some_and(|rate| {
+                        self.rate >= rate * 0.75 && self.rate <= rate * 1.3
+                    });
                     let gain = if delay
                         .rtt
                         .is_some_and(|rtt| rtt <= Duration::from_millis(10))
                     {
-                        2.0_f64
+                        // Near the remembered bottleneck, even the LAN fast
+                        // probe must shrink: a doubling step crosses the entire
+                        // headroom and lands deep past capacity before the
+                        // feedback loop can report the building queue. Small
+                        // compounding steps still recover quickly (1.1^n grows
+                        // fast) but give delay evidence time to arrive.
+                        if near_memory { 1.1_f64 } else { 2.0_f64 }
                     } else {
                         let gain = Self::probe_gain(delay.rtt);
                         let well_below_congestion = self
@@ -635,6 +649,7 @@ impl RateController {
                             gain
                         }
                     };
+                    let gain = if near_memory { gain.min(1.1) } else { gain };
                     self.rate *= gain.powf(probe_elapsed.min(2.0));
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
