@@ -126,6 +126,7 @@ pub struct RateController {
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
+    memory_clean_since: Option<Instant>,
     clean_since: Option<Instant>,
     low_fps_since: Option<Instant>,
     last_local_backpressure_cut: Option<Instant>,
@@ -162,6 +163,7 @@ impl RateController {
             hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
+            memory_clean_since: None,
             clean_since: None,
             low_fps_since: None,
             last_local_backpressure_cut: None,
@@ -604,11 +606,38 @@ impl RateController {
             if let Some(last) = self.last_congestion {
                 if clean_for >= Duration::from_secs(3) {
                     let mut smooth_cap = None;
+                    // The cautious band releases when the rate has sat at or
+                    // past memory without any excess queue building: when
+                    // memory is correct, crossing it fills the queue within
+                    // about a second and the excess evidence keeps the band
+                    // closed; when memory is stale — capacity genuinely
+                    // increased — no queue ever appears and fast recovery
+                    // probing resumes. The 3s threshold exceeds the time a
+                    // real bottleneck queue needs to become visible.
+                    if let Some(memory) = self.congestion_rate {
+                        if self.rate >= memory && delay.excess < Duration::from_millis(15) {
+                            self.memory_clean_since.get_or_insert(sample.at);
+                        } else {
+                            self.memory_clean_since = None;
+                        }
+                    }
+                    let memory_proven_stale = self
+                        .memory_clean_since
+                        .is_some_and(|since| sample.at.duration_since(since) >= Duration::from_secs(2));
+                    let near_memory = self.congestion_rate.is_some_and(|rate| {
+                        self.rate >= rate * 0.9 && !memory_proven_stale
+                    });
                     let gain = if delay
                         .rtt
                         .is_some_and(|rtt| rtt <= Duration::from_millis(10))
                     {
-                        2.0_f64
+                        // Near the remembered bottleneck, even the LAN fast
+                        // probe must shrink: a doubling step crosses the entire
+                        // headroom and lands deep past capacity before the
+                        // feedback loop can report the building queue. Small
+                        // compounding steps still recover quickly (1.1^n grows
+                        // fast) but give delay evidence time to arrive.
+                        if near_memory { 1.1_f64 } else { 2.0_f64 }
                     } else {
                         let gain = Self::probe_gain(delay.rtt);
                         let well_below_congestion = self
@@ -635,6 +664,7 @@ impl RateController {
                             gain
                         }
                     };
+                    let gain = if near_memory { gain.min(1.1) } else { gain };
                     self.rate *= gain.powf(probe_elapsed.min(2.0));
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
@@ -2666,5 +2696,97 @@ mod tests {
             total_lost,
             timeline,
         }
+    }
+    fn equilibrium_trajectory(capacity: f64, seconds: u32) -> Vec<(f64, u32)> {
+        let now = Instant::now();
+        let mut controller = RateController::new(50_000, 60);
+        let mut applied = controller.decision().bitrate_kbps;
+        let mut queued_kbits = 0.0_f64;
+        // dummynet queue=100 packets ~ 1200kbits of buffering.
+        let queue_limit = 1_200.0_f64;
+        let mut pongs = VecDeque::new();
+        let mut reported_rtt = 0.002_f64;
+        let mut packet_loss_prev = 0.0_f64;
+        let mut out = Vec::new();
+        let baseline = 0.002_f64;
+        let tick = 0.5_f64;
+        for step in 0..(seconds * 2) {
+            let at = now + Duration::from_secs_f64(step as f64 * tick);
+            let rtt = baseline + queued_kbits / capacity;
+            pongs.push_back((at + Duration::from_secs_f64(rtt), rtt));
+            while pongs.front().is_some_and(|(arrives, _)| *arrives <= at) {
+                reported_rtt = pongs.pop_front().unwrap().1;
+            }
+            // Tail-drop: excess over capacity accumulates; once the queue is
+            // full, the overshoot fraction of traffic drops.
+            // The wire carries more than the encoder target: FEC parity plus
+            // NACK repair retransmissions. Repair volume scales with loss, so
+            // congestion amplifies the wire rate beyond what the controller
+            // budgets — the overshoot feedback is stronger than it appears.
+            let wire = f64::from(applied) * (1.0 + (0.1 + 2.0 * packet_loss_prev).min(2.0));
+            let overshoot = (wire - capacity).max(0.0);
+            let dropping = queued_kbits >= queue_limit && overshoot > 0.0;
+            // LinkStats loss is FRAME-level: a frame survives only if all its
+            // ~30 fragments do, so small packet loss amplifies sharply.
+            let packet_loss = if dropping {
+                (overshoot / f64::from(applied)).min(0.9)
+            } else {
+                0.0
+            };
+            let loss = 1.0 - (1.0 - packet_loss).powi(30);
+            controller.update_sender(f64::from(applied), false, at);
+            // Feedback travels the same jammed pipe: while the queue is full,
+            // lossy LinkStats and Pong reports mostly die in it. This is the
+            // starvation that drives live hunting — without it the model
+            // converges smoothly and reproduces nothing.
+            let feedback_lost = dropping && (step % 4) != 0;
+            if feedback_lost {
+                queued_kbits =
+                    (queued_kbits + (wire - capacity) * tick).max(0.0);
+                packet_loss_prev = packet_loss;
+                out.push((step as f64 * tick, applied));
+                continue;
+            }
+            let mut input = sample(at, loss);
+            input.loss_evidence = 30;
+            input.rtt = Some(Duration::from_secs_f64(reported_rtt));
+            if let Some(decision) = controller.observe(input) {
+                applied = decision.bitrate_kbps;
+            }
+            queued_kbits =
+                (queued_kbits + (wire - capacity) * tick).max(0.0);
+            packet_loss_prev = packet_loss;
+            out.push((step as f64 * tick, applied));
+        }
+        out
+    }
+
+    #[test]
+    fn equilibrium_hunting_stays_near_capacity() {
+        let traj = equilibrium_trajectory(5_000.0, 120);
+        // Skip 30s of convergence transients, then measure the hunting band.
+        let mut settle: Vec<u32> = traj
+            .iter()
+            .filter(|(t, _)| *t >= 30.0)
+            .map(|(_, kbps)| *kbps)
+            .collect();
+        settle.sort_unstable();
+        let p10 = settle[settle.len() / 10];
+        let median = settle[settle.len() / 2];
+        let p90 = settle[settle.len() * 9 / 10];
+        eprintln!("settle p10={p10} median={median} p90={p90}");
+        for (t, kbps) in traj.iter().filter(|(t, _)| *t >= 30.0 && *t < 50.0) {
+            eprintln!("  +{t:.1}s {kbps}");
+        }
+        // With wire-overhead physics (repair+FEC amplification), the
+        // equilibrium collapses to ~40% utilization — matching the live cap5m
+        // harness (median target 2041kbps in a 5000kbps pipe). This is the
+        // hunting defect quantified: the assertion documents CURRENT behavior
+        // as a characterization test. Fixes that raise settle utilization
+        // should tighten these bounds; the aspiration is p10 >= 3000.
+        assert!(
+            p10 >= 800 && median >= 1_500,
+            "equilibrium worse than the documented bad baseline: p10={p10} median={median} p90={p90}"
+        );
     }
 }
