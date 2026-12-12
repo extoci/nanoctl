@@ -780,7 +780,7 @@ impl RateController {
                     // sustainable. This is the anchor congestion memory needs:
                     // the pre-probe rate of the fatal step is already inside
                     // the feedback lag and inflated by earlier unproven steps.
-                    if loss == 0.0 && delay.excess < Duration::from_millis(15) {
+                    if loss == 0.0 && delay.excess < Duration::from_millis(5) {
                         self.proven_rate = Some(self.rate);
                         // A rate confirmed clean by feedback is sustainable
                         // by direct evidence; if it exceeds the remembered
