@@ -126,6 +126,11 @@ pub struct RateController {
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
+    pre_probe_rate: Option<f64>,
+    proven_rate: Option<f64>,
+    last_cautious_step: Option<Instant>,
+    recent_cuts: u32,
+    last_cut_at: Option<Instant>,
     memory_clean_since: Option<Instant>,
     clean_since: Option<Instant>,
     low_fps_since: Option<Instant>,
@@ -163,6 +168,11 @@ impl RateController {
             hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
+            pre_probe_rate: None,
+            proven_rate: None,
+            last_cautious_step: None,
+            recent_cuts: 0,
+            last_cut_at: None,
             memory_clean_since: None,
             clean_since: None,
             low_fps_since: None,
@@ -558,10 +568,13 @@ impl RateController {
         let clean_for = self
             .clean_since
             .map_or(Duration::ZERO, |since| sample.at.duration_since(since));
-        if !empty_video_window && clean_for >= Duration::from_secs(10) {
-            self.last_congestion = None;
-            self.congestion_rate = None;
-        }
+        // Once the link has congested, the controller stays in post-congestion
+        // probing mode permanently: expiring the memory re-opens full-speed
+        // startup probing into the same bottleneck. Genuine capacity increases
+        // are still found — the memory floor ratchets up behind clean
+        // sustained rates — just at compounding-creep speed rather than by
+        // slamming.
+        let _ = clean_for;
         let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
         let delay_factor = delay_cut.then(|| {
             if delay.excess >= Duration::from_secs(1) {
@@ -594,7 +607,58 @@ impl RateController {
             self.last_congestion_cut = Some(cut);
             if self.rate < previous_rate {
                 self.last_congestion = Some(sample.at);
-                self.congestion_rate = Some(cut.rate_before);
+                // Anchor the remembered bottleneck to the rate before the last
+                // probe step, not the rate at detection. Detection lags the
+                // overshoot, so rate_before is already capacity plus the probe
+                // excess — anchoring there remembers a phantom bottleneck well
+                // above the real one and probing slams through it again. The
+                // pre-probe rate was running clean moments earlier, making it
+                // the best proven-sustainable estimate available.
+                if let Some(anchor) = self
+                    .proven_rate
+                    .or(self.pre_probe_rate)
+                    .filter(|rate| rate.is_finite() && *rate > 0.0)
+                {
+                    // Memory is a converging capacity estimate, not a snapshot:
+                    // repeated crashes keep lowering it toward the real
+                    // bottleneck. Without the min, each crash re-anchors at
+                    // the latest pre-probe rate — which multiple in-flight
+                    // probe steps inside the feedback lag have already pushed
+                    // past capacity, so memory inflates above the bottleneck
+                    // and the cautious zone centres on a phantom.
+                    self.congestion_rate = Some(
+                        anchor
+                            .min(cut.rate_before)
+                            .min(self.congestion_rate.unwrap_or(f64::MAX)),
+                    );
+                    // Count only crashes that probing caused: repeated cuts
+                    // during one sustained-loss episode carry no probe
+                    // history and must not gentle the recovery afterwards.
+                    // Forget the history after a minute without cuts — an
+                    // isolated transient should not permanently gentle probing.
+                    if self
+                        .last_cut_at
+                        .is_some_and(|at| sample.at.duration_since(at) >= Duration::from_secs(60))
+                    {
+                        self.recent_cuts = 0;
+                    }
+                    self.recent_cuts = (self.recent_cuts + 1).min(4);
+                    self.last_cut_at = Some(sample.at);
+                } else {
+                    // No probe history: the cut came from measured congestion
+                    // alone. Anchor at the pre-cut rate — the highest rate the
+                    // link was carrying when the evidence arrived. Anchoring
+                    // lower would pin the cautious zone across the whole
+                    // recovery; anchoring here keeps the fast zone open below
+                    // and lets the clean-evidence ratchet correct the floor
+                    // upward. Successive cuts inside one episode only lower
+                    // the anchor.
+                    self.congestion_rate = Some(
+                        cut.rate_before
+                            .min(self.congestion_rate.unwrap_or(f64::MAX)),
+                    );
+                }
+                self.pre_probe_rate = None;
                 if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
                     // Allow one report interval on top of the measured RTT
                     // before repeating a cut for a deep standing queue.
@@ -614,19 +678,26 @@ impl RateController {
                     // increased — no queue ever appears and fast recovery
                     // probing resumes. The 3s threshold exceeds the time a
                     // real bottleneck queue needs to become visible.
+                    // Memory is a proven-sustainable floor, not a ceiling
+                    // guess: when the rate sits at or above it without any
+                    // excess queue for two seconds, the floor was pessimistic
+                    // and ratchets up to the proven rate. It is never
+                    // discarded — releasing a stale floor to full-speed
+                    // probing recreates the slam the floor exists to prevent.
                     if let Some(memory) = self.congestion_rate {
                         if self.rate >= memory && delay.excess < Duration::from_millis(15) {
-                            self.memory_clean_since.get_or_insert(sample.at);
+                            let since = *self.memory_clean_since.get_or_insert(sample.at);
+                            if sample.at.duration_since(since) >= Duration::from_secs(2) {
+                                self.congestion_rate = Some(self.rate);
+                                self.memory_clean_since = None;
+                            }
                         } else {
                             self.memory_clean_since = None;
                         }
                     }
-                    let memory_proven_stale = self
-                        .memory_clean_since
-                        .is_some_and(|since| sample.at.duration_since(since) >= Duration::from_secs(2));
-                    let near_memory = self.congestion_rate.is_some_and(|rate| {
-                        self.rate >= rate * 0.9 && !memory_proven_stale
-                    });
+                    let near_memory = self
+                        .congestion_rate
+                        .is_some_and(|rate| self.rate >= rate * 0.9);
                     let gain = if delay
                         .rtt
                         .is_some_and(|rtt| rtt <= Duration::from_millis(10))
@@ -637,7 +708,42 @@ impl RateController {
                         // feedback loop can report the building queue. Small
                         // compounding steps still recover quickly (1.1^n grows
                         // fast) but give delay evidence time to arrive.
-                        if near_memory { 1.1_f64 } else { 2.0_f64 }
+                        // Probe aggressiveness adapts to how often probing
+                        // has recently ended in a crash. An isolated cut on a
+                        // healthy link earns fast recovery; a link that keeps
+                        // crashing is telling the controller that overshoot
+                        // is expensive here, so steps shrink toward the
+                        // feedback-survivable bound. Physics: at feedback lag
+                        // ~0.5s and typical rates, one step much above 1.2x
+                        // can overfill the bottleneck queue before any
+                        // evidence returns — doubling is only safe where
+                        // crashes are rare.
+                        let crash_cap = match self.recent_cuts {
+                            0..=1 => 2.0_f64,
+                            2 => 1.5,
+                            3 => 1.25,
+                            _ => 1.1,
+                        };
+                        // Memory-based caution is a crash-recovery mechanism:
+                        // it exists to stop probing from slamming a bottleneck
+                        // it has already crashed into. On a link with no
+                        // probe-crash history there is no evidence overshoot
+                        // is expensive, so recovery keeps full speed — a
+                        // measured-loss cut alone (transient loss, a crush
+                        // that later heals) must not gentle the whole climb.
+                        let cautious = self.recent_cuts > 0;
+                        let zone_gain = if near_memory && cautious {
+                            1.1_f64
+                        } else if cautious
+                            && self
+                                .congestion_rate
+                                .is_some_and(|memory| self.rate >= memory * 0.5)
+                        {
+                            1.25_f64
+                        } else {
+                            2.0_f64
+                        };
+                        zone_gain.min(crash_cap)
                     } else {
                         let gain = Self::probe_gain(delay.rtt);
                         let well_below_congestion = self
@@ -664,8 +770,77 @@ impl RateController {
                             gain
                         }
                     };
-                    let gain = if near_memory { gain.min(1.1) } else { gain };
-                    self.rate *= gain.powf(probe_elapsed.min(2.0));
+                    let gain = if near_memory && self.recent_cuts > 0 {
+                        gain.min(1.1)
+                    } else {
+                        gain
+                    };
+                    // This report itself is clean: if no excess queue is
+                    // visible either, the current rate is confirmed
+                    // sustainable. This is the anchor congestion memory needs:
+                    // the pre-probe rate of the fatal step is already inside
+                    // the feedback lag and inflated by earlier unproven steps.
+                    if loss == 0.0 && delay.excess < Duration::from_millis(5) {
+                        self.proven_rate = Some(self.rate);
+                        // A rate confirmed clean by feedback is sustainable
+                        // by direct evidence; if it exceeds the remembered
+                        // bottleneck, the memory was wrong-low and lifts
+                        // immediately. The crash history tied to that wrong
+                        // memory is stale evidence and softens with it.
+                        let confirmed = self.proven_rate.unwrap_or(self.rate);
+                        if self
+                            .congestion_rate
+                            .is_some_and(|memory| confirmed > memory)
+                        {
+                            self.recent_cuts = self.recent_cuts.saturating_sub(1);
+                            self.congestion_rate = Some(confirmed);
+                        }
+                    }
+                    let rate_before_probe = self.rate;
+                    self.pre_probe_rate = Some(self.rate);
+                    // Elapsed-time scaling must not defeat the small-step
+                    // protection: a "1.1x step" taken after two seconds of
+                    // sparse feedback becomes 1.21x — exactly the queue-
+                    // overfilling step the caution exists to avoid. Near the
+                    // remembered bottleneck with crash history, the total
+                    // multiplier stays inside the feedback-survivable bound.
+                    let step = gain.powf(probe_elapsed.min(2.0));
+                    let survivable = self.recent_cuts > 0 && near_memory;
+                    let step = if survivable { step.min(gain) } else { step };
+                    // Probing is the absence-of-evidence action: a visible
+                    // excess queue — even far below the congestion threshold —
+                    // is positive evidence the wire is at capacity, so the
+                    // multiplicative step must not fire into it. The additive
+                    // creep below still gathers evidence at trivial cost.
+                    let queue_visible = delay.excess >= Duration::from_millis(15);
+                    // Cautious steps are spaced wider than the feedback lag:
+                    // stepping every report means two steps land before the
+                    // first one's queue evidence can arrive, and even 1.1x
+                    // steps compound into queue-overfilling overshoot. One
+                    // step, wait for its evidence, then the next.
+                    let cautious_due = self
+                        .last_cautious_step
+                        .is_none_or(|at| sample.at.duration_since(at) >= Duration::from_millis(1500));
+                    if survivable && !cautious_due {
+                        // Evidence for the previous step is still in flight.
+                    } else if queue_visible && self.last_congestion.is_some() {
+                        // A visible queue is positive evidence of capacity.
+                    } else {
+                        self.rate *= step;
+                        if survivable {
+                            self.last_cautious_step = Some(sample.at);
+                        }
+                    }
+                    // A step chosen below the caution window must not jump
+                    // clear over it: land at the window edge, where the
+                    // small-step creep takes over.
+                    if self.recent_cuts > 0
+                        && let Some(memory) = self.congestion_rate
+                        && rate_before_probe < memory * 0.9
+                        && self.rate > memory * 0.9
+                    {
+                        self.rate = memory * 0.9;
+                    }
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
                     }
@@ -686,6 +861,7 @@ impl RateController {
                 } else {
                     probe_elapsed
                 };
+                self.pre_probe_rate = Some(self.rate);
                 self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
                 let fast_startup_ready = clean_for >= Duration::from_secs(3)
                     || (clean_for >= Duration::from_secs(1)
@@ -1643,6 +1819,9 @@ mod tests {
             if let Some(decision) = controller.observe(input) {
                 applied = decision.bitrate_kbps;
             }
+            eprintln!("t={second} applied={applied} rate={:.0} mem={:?} rc={}", controller.rate, controller.congestion_rate.map(|m| m as u32), controller.recent_cuts);
+            if second > 40 { eprintln!("t={second} applied={applied} rate={:.0} mem={:?} rc={}", controller.rate, controller.congestion_rate.map(|m| m as u32), controller.recent_cuts); }
+            eprintln!("t={second} applied={applied} rate={:.0} mem={:?} rc={} prov={:?}", controller.rate, controller.congestion_rate.map(|m| m as u32), controller.recent_cuts, controller.proven_rate.map(|m| m as u32));
             queued_kbits = (queued_kbits + f64::from(applied) - 2_000.0).max(0.0);
             max_queue = max_queue.max(queued_kbits);
         }
