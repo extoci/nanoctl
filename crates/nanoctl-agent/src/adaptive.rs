@@ -464,8 +464,15 @@ impl RateController {
         let severe = excess > SEVERE_QUEUE_EXCESS;
         let draining = if severe {
             // Require a material decline before holding a cut on a deep queue.
-            // Use the filtered trend to keep a single noisy Pong from hiding it.
-            trend.is_some_and(|slope| slope < -(excess.as_secs_f64() * 0.05).max(0.05))
+            // Use the filtered trend to keep a single noisy Pong from hiding it —
+            // but fall back to the raw trend when the filtered one is absent:
+            // deep queues starve feedback, pong spacing exceeds the filter
+            // window, the filtered trend goes missing exactly when the queue
+            // starts draining, and every cut fired into an active drain is an
+            // overcut the recovery then has to climb back from.
+            trend
+                .or(raw_trend)
+                .is_some_and(|slope| slope < -(excess.as_secs_f64() * 0.05).max(0.05))
         } else {
             (if sending_at_target { raw_trend } else { trend }).is_some_and(|slope| slope < -0.005)
         };
@@ -848,8 +855,7 @@ impl RateController {
                     // A step chosen below the caution window must not jump
                     // clear over it: land at the window edge, where the
                     // small-step creep takes over.
-                    if self.recent_cuts > 0
-                        && let Some(memory) = self.congestion_rate
+                    if let Some(memory) = self.congestion_rate
                         && rate_before_probe < memory * 0.9
                         && self.rate > memory * 0.9
                     {
