@@ -532,6 +532,19 @@ impl RateController {
             !empty_video_window && loss > loss_threshold && (sustained_loss || severe_unrecovered);
         let previous_rate = self.rate;
         let delay = self.delay_signal(sample);
+        // `delay.excess` is min-filtered over the jitter window, which is the
+        // right evidence for cuts (confidence before acting) but blinds
+        // acceleration to a fast-building queue: on a live 5 Mbps harness the
+        // startup probe doubled into a pipe whose latest RTT already read
+        // 587 ms over a 4 ms baseline, because earlier low samples still
+        // dominated the filter minimum. Probing is the absence-of-evidence
+        // action — the latest raw sample alone is enough doubt to pause it.
+        // Pausing costs little: the unfiltered additive creep still gathers
+        // evidence meanwhile.
+        let raw_queue_excess = match (sample.rtt, delay.baseline) {
+            (Some(rtt), Some(base)) => rtt.saturating_sub(base),
+            _ => Duration::ZERO,
+        };
         let delay_congested = delay.congested;
         let response_time = sample
             .rtt
@@ -812,7 +825,8 @@ impl RateController {
                     // is positive evidence the wire is at capacity, so the
                     // multiplicative step must not fire into it. The additive
                     // creep below still gathers evidence at trivial cost.
-                    let queue_visible = delay.excess >= Duration::from_millis(15);
+                    let queue_visible = delay.excess >= Duration::from_millis(15)
+                        || raw_queue_excess >= Duration::from_millis(15);
                     // Cautious steps are spaced wider than the feedback lag:
                     // stepping every report means two steps land before the
                     // first one's queue evidence can arrive, and even 1.1x
@@ -863,13 +877,18 @@ impl RateController {
                 };
                 self.pre_probe_rate = Some(self.rate);
                 self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
-                let fast_startup_ready = clean_for >= Duration::from_secs(3)
-                    || (clean_for >= Duration::from_secs(1)
-                        && loss == 0.0
-                        && delay.excess < Duration::from_millis(10)
-                        && delay
-                            .rtt
-                            .is_some_and(|rtt| rtt <= Duration::from_millis(25)));
+                // The startup ramp is the dangerous case — it compounds before
+                // any feedback exists — so even the latest single RTT sample
+                // showing a building queue must hold it back, on top of the
+                // filtered evidence.
+                let fast_startup_ready = raw_queue_excess < Duration::from_millis(10)
+                    && (clean_for >= Duration::from_secs(3)
+                        || (clean_for >= Duration::from_secs(1)
+                            && loss == 0.0
+                            && delay.excess < Duration::from_millis(10)
+                            && delay
+                                .rtt
+                                .is_some_and(|rtt| rtt <= Duration::from_millis(25))));
                 if fast_startup_ready && let Some(report_elapsed) = report_elapsed {
                     let gain = Self::probe_gain(delay.rtt);
                     let clean_gain = SLOW_PROBE_GAIN + (gain - SLOW_PROBE_GAIN) * 1.5;
