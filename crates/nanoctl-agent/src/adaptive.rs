@@ -882,7 +882,14 @@ impl RateController {
                     probe_elapsed
                 };
                 self.pre_probe_rate = Some(self.rate);
-                self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
+                // The compounding slow probe is multiplication too: at startup
+                // rates a 1.08^2 step adds hundreds of kbps, and pumping that
+                // into a visibly building queue is what turns the first
+                // feedback lag into the connect-time jam. Same evidence rule
+                // as the fast boost — the latest raw sample is enough doubt.
+                if raw_queue_excess < Duration::from_millis(10) {
+                    self.rate *= SLOW_PROBE_GAIN.powf(slow_elapsed);
+                }
                 // The startup ramp is the dangerous case — it compounds before
                 // any feedback exists — so even the latest single RTT sample
                 // showing a building queue must hold it back, on top of the
