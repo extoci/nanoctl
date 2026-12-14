@@ -5999,6 +5999,12 @@ fn spawn_video_inner(
                     } else {
                         0
                     };
+                    // Media Foundation already inspected and stripped the output
+                    // while repairing its cached sequence headers.
+                    let frame_is_idr = !frame.bytes.is_empty()
+                        && encoder.encoder.last_frame_is_keyframe().unwrap_or_else(|| {
+                            crate::codec::prepare_access_unit(quality.codec, &mut frame.bytes)
+                        });
                     if frame.bytes.is_empty() {
                         pending_drain_frames =
                             pending_drain_frames.max(encoder.encoder.buffered_frames());
@@ -6015,11 +6021,6 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
-                    crate::codec::strip_padding_in_place(quality.codec, &mut frame.bytes);
-                    let frame_is_idr = encoder
-                        .encoder
-                        .last_frame_is_keyframe()
-                        .unwrap_or_else(|| is_keyframe(quality.codec, &frame.bytes));
                     if frame_is_idr {
                         last_idr_at = Instant::now();
                     } else if let Some(scaler) = &mut compute_scale {
