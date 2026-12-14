@@ -1215,33 +1215,33 @@ mod tests {
         }
     }
 
-    fn half_downscale_gaming_frame(width: usize, height: usize, frame: usize) -> Vec<u8> {
-        let mut pixels = vec![0u8; width * height * 4];
-        let shift = (frame * 11) % width;
-        for y in 0..height {
-            let row = y * width * 4;
-            for x in 0..width {
-                let off = row + x * 4;
-                let sx = (x + shift) % width;
-                pixels[off] = ((sx * 255) / width) as u8;
-                pixels[off + 1] = ((y * 255) / height) as u8;
-                pixels[off + 2] = ((sx ^ y).wrapping_add(frame * 17)) as u8;
-                pixels[off + 3] = 255;
-            }
-        }
-        pixels
-    }
-
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features media media::resize::tests::benchmark_half_downscale_realistic -- --ignored --nocapture"]
     fn benchmark_half_downscale_realistic() {
+        fn gaming_frame(width: usize, height: usize, frame: usize) -> Vec<u8> {
+            let mut pixels = vec![0u8; width * height * 4];
+            let shift = (frame * 11) % width;
+            for y in 0..height {
+                let row = y * width * 4;
+                for x in 0..width {
+                    let off = row + x * 4;
+                    let sx = (x + shift) % width;
+                    pixels[off] = ((sx * 255) / width) as u8;
+                    pixels[off + 1] = ((y * 255) / height) as u8;
+                    pixels[off + 2] = ((sx ^ y).wrapping_add(frame * 17)) as u8;
+                    pixels[off + 3] = 255;
+                }
+            }
+            pixels
+        }
+
         for (label, sw, sh, tw, th) in [
             ("4K->1080p", 3840u32, 2160u32, 1920u32, 1080u32),
             ("1440p->720p", 2560, 1440, 1280, 720),
             ("1080p->540p", 1920, 1080, 960, 540),
         ] {
             let frames: Vec<_> = (0..8)
-                .map(|i| half_downscale_gaming_frame(sw as usize, sh as usize, i))
+                .map(|i| gaming_frame(sw as usize, sh as usize, i))
                 .collect();
 
             // Baseline: fast_image_resize with 4-thread parallel bands (prior path).
@@ -1324,9 +1324,8 @@ mod tests {
         let iters_per_block = 10usize;
 
         for (label, sw, sh, tw, th) in cases {
-            let frames: Vec<_> = (0..8)
-                .map(|i| half_downscale_gaming_frame(sw as usize, sh as usize, i))
-                .collect();
+            let mut scene = crate::bench_content::GamingScene::new(sw as usize, sh as usize, 1);
+            let frames: Vec<_> = (0..8).map(|_| scene.next_frame().to_vec()).collect();
 
             // Old: capped at 4 threads and only parallel when target_pixels >= 1280*720.
             let mut old_resizer = RgbaResizer {
