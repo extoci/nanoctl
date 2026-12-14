@@ -1,7 +1,7 @@
 name: Compare media kernels
 on:
   push:
-    branches: [devin/triage-x86-proof]
+    branches: [devin/verify-dispatch]
 permissions:
   contents: read
 jobs:

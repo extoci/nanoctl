@@ -30,7 +30,7 @@ def tests(code, check, bench):
     return ("mod tests { use super::*; #[test]\n" + function(code, check)
             + "#[test] #[ignore]\n" + function(code, bench) + "}\n")
 
-for pr, ref in [(692, "ed84ff03"), (693, "70b906b6")]:
+for pr, ref in [(692, "ac3cd875"), (693, "fad1138d")]:
     code = read(ref, agent / "udp_transport.rs" if pr == 692 else "apps/desktop/src/session.rs")
     data = "use std::time::Instant;\n"
     data += code[code.index("struct Gf256Tables"):code.index("\n}", code.index("fn cauchy_coef"))+2]
@@ -39,6 +39,33 @@ for pr, ref in [(692, "ed84ff03"), (693, "70b906b6")]:
         for name in ["UDP_VIDEO_CHUNK", "VIDEO_FEC_HEADER_LEN", "VIDEO_FEC_MAX_SHARD_LEN", "VIDEO_FEC_PACKET_STRIDE"]:
             data += re.search("const " + name + ":[^;]+;", code)[0] + "\n"
         data += tests(code, "fec_avx512bw_matches_scalar_across_lengths_and_parity_counts", "benchmark_fec_avx512bw")
+        dispatch = function(code, "accumulate_fec_parity_rows")
+        data += dispatch
+        for variant, disable in [("scalar", ["avx512bw","avx2","ssse3"]), ("avx2", ["avx512bw"]), ("ssse3", ["avx512bw", "avx2"])]:
+            forced = dispatch.replace("accumulate_fec_parity_rows", variant)
+            for feature in disable:
+                forced = forced.replace(f'std::arch::is_x86_feature_detected!("{feature}")', "false")
+            data += forced
+        data += """
+#[test]
+fn dispatched_parity() {
+    for count in 1..=16 {
+        let mut expected = vec![0; count*VIDEO_FEC_PACKET_STRIDE];
+        let mut actual = [expected.clone(),expected.clone(),expected.clone()];
+        for index in 0..239 {
+            let size = if index == 238 { 697 } else { 1160 };
+            let bytes:Vec<_> = (0..size).map(|i| (i*17+index*7) as u8).collect();
+            let coefs:Vec<_> = (0..count).map(|p| cauchy_coef(p,index,count)).collect();
+            let len = (size as u16).to_le_bytes();
+            scalar(&mut expected,count,&coefs,len,&bytes,gf256_nibble_tables());
+            for (i,implementation) in [accumulate_fec_parity_rows,avx2,ssse3].iter().enumerate() {
+                implementation(&mut actual[i],count,&coefs,len,&bytes,gf256_nibble_tables());
+                assert!(expected==actual[i]);
+            }
+        }
+    }
+}
+"""
     else:
         data += tests(code, "gf256_desktop_avx512bw_kernels_match_scalar", "benchmark_desktop_fec_avx512bw").replace("super::super::", "super::")
     data += """
@@ -59,13 +86,47 @@ fn offsets() {
 """
     (src / f"pr{pr}.rs").write_text(data)
 
-for pr, ref, suffix in [(694, "43ee5553", "avx512bw"), (698, "47447715", "avx2_32b")]:
+for pr, ref, suffix in [(694, "e6b29669", "avx512bw"), (698, "95d13010", "avx2_32b")]:
     code = read(ref, agent / "media_resize.rs")
     data = code[code.index("fn downscale_2x_vertical_row_scalar"):code.index("#[derive(Clone, Copy)]\nstruct HalfBandGeometry")]
     data += tests(code, f"downscale_2x_{suffix}_matches_scalar_bit_exact", f"benchmark_downscale_2x_{suffix}")
+    data += code[code.index("#[derive(Clone, Copy)]\nstruct HalfBandGeometry"):code.index("impl BandJob<'_>")]
+    dispatch = function(code, "downscale_2x_band")
+    avx2 = dispatch.replace('std::arch::is_x86_feature_detected!("avx512bw")', "false")
+    data += avx2.replace("downscale_2x_band","avx2_only")
+    data += avx2.replace('std::arch::is_x86_feature_detected!("avx2")', "false").replace("downscale_2x_band","scalar")
+    data += """
+#[test]
+fn moving_resize() {
+    use crate::bench_content::{BenchScene,SceneKind};
+    for kind in [SceneKind::Gaming, SceneKind::TextScroll] {
+        for (w,h) in [(1920,1080),(2560,1440),(2562,1442),(3840,2160)] {
+            let mut scene = BenchScene::new(kind,w,h,42);
+            let mut expected = vec![0; w*h];
+            let mut output = expected.clone();
+            let mut scratch = Vec::new();
+            let mut times = [Vec::new(), Vec::new()];
+            let geom = HalfBandGeometry{src_width:w,src_height:h,target_width:w/2,target_height:h/2,band_y0:0,band_height:h/2};
+            for i in 0..16 {
+                let frame = scene.next_frame();
+                scalar(frame,&mut expected,geom,&mut scratch);
+                for j in 0..2 {
+                    let k = (i+j)%2;
+                    let start = std::time::Instant::now();
+                    [avx2_only,downscale_2x_band][k](frame,&mut output,geom,&mut scratch);
+                    times[k].push(start.elapsed().as_micros());
+                    assert!(output==expected);
+                }
+            }
+            for t in &mut times {t.sort();}
+            println!("MOTION {kind:?} {w}x{h} AVX2 {} us auto {} us",times[0][8],times[1][8]);
+        }
+    }
+}
+"""
     (src / f"pr{pr}.rs").write_text(data)
 
-for pr, ref, feature in [(695, "5f2acf8a", "avx512bw"), (696, "3ffb533d", "avx2")]:
+for pr, ref, feature in [(695, "5f2acf8a", "avx512bw")]:
     code = read(ref, agent / "nv12.rs")
     data = "use crate::pixel_format::PixelFormat;\nuse anyhow::Result;\n"
     data += code[code.index("#[target_feature"):code.index("fn convert_nv12_band(")]
