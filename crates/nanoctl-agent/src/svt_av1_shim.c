@@ -173,7 +173,7 @@ static int allocate_input(NanoSvtAv1 *context) {
 
 /* library: explicit override path or NULL for platform defaults. */
 NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int preset,
-                              int realtime, const char *library) {
+                              int realtime, const void *library) {
     if (width <= 0 || height <= 0 || kbps <= 0 || fps <= 0) return NULL;
     NanoSvtAv1 *context = calloc(1, sizeof(*context));
     if (!context) return NULL;
@@ -183,21 +183,29 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     context->fps = fps;
     context->preset = preset;
 
-    const char *names[8];
-    int count = 0;
-    if (library && library[0]) names[count++] = library;
+    if (library) {
 #ifdef _WIN32
-    names[count++] = "SvtAv1Enc.dll";
-#elif defined(__APPLE__)
-    names[count++] = "libSvtAv1Enc.dylib";
-    names[count++] = "libSvtAv1Enc.4.dylib";
-    names[count++] = "/opt/homebrew/lib/libSvtAv1Enc.dylib";
-    names[count++] = "/usr/local/lib/libSvtAv1Enc.dylib";
+        context->library = LoadLibraryExW(library, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
-    names[count++] = "libSvtAv1Enc.so.4";
-    names[count++] = "libSvtAv1Enc.so";
+        context->library = load(library);
 #endif
-    for (int i = 0; i < count && !context->library; i++) context->library = load(names[i]);
+    } else {
+        const char *names[] = {
+#ifdef _WIN32
+            "SvtAv1Enc.dll",
+#elif defined(__APPLE__)
+            "libSvtAv1Enc.dylib",
+            "libSvtAv1Enc.4.dylib",
+            "/opt/homebrew/lib/libSvtAv1Enc.dylib",
+            "/usr/local/lib/libSvtAv1Enc.dylib",
+#else
+            "libSvtAv1Enc.so.4",
+            "libSvtAv1Enc.so",
+#endif
+        };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && !context->library; i++)
+            context->library = load(names[i]);
+    }
     if (!context->library) goto fail;
 
     /* Check the runtime before it writes into the caller-sized config.

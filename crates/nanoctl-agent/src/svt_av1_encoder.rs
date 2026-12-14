@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ unsafe extern "C" {
         fps: c_int,
         preset: c_int,
         realtime: c_int,
-        library: *const c_char,
+        library: *const c_void,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
     fn nano_svt_av1_encode(
@@ -151,8 +151,21 @@ impl Active {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("SVT-AV1 dimensions must be non-zero and even");
         }
-        // SAFETY: Only scalar parameters enter the shim. A successful open transfers
-        // ownership of one opaque encoder to us.
+        let library = std::env::var_os("NANOCTL_SVT_AV1_LIBRARY").filter(|path| !path.is_empty());
+        #[cfg(windows)]
+        let library = library.map(|path| {
+            use std::os::windows::ffi::OsStrExt;
+            path.encode_wide().chain([0]).collect::<Vec<_>>()
+        });
+        #[cfg(unix)]
+        let library = library.map(|path| {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = path.into_vec();
+            bytes.push(0);
+            bytes
+        });
+        // SAFETY: The native, NUL-terminated path stays alive through open.
+        // A successful open transfers ownership of one opaque encoder to us.
         let handle = unsafe {
             nano_svt_av1_open(
                 width.try_into().context("SVT-AV1 width overflows")?,
@@ -163,13 +176,17 @@ impl Active {
                 max_fps.into(),
                 preset,
                 realtime(dimensions).into(),
-                std::ptr::null::<c_char>(),
+                library
+                    .as_ref()
+                    .map_or(std::ptr::null(), |path| path.as_ptr().cast()),
             )
         };
         Ok(Self {
-            handle: NonNull::new(handle).context(
-                "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize",
-            )?,
+            handle: NonNull::new(handle).context(if library.is_some() {
+                "cannot load or initialize SVT-AV1 with NANOCTL_SVT_AV1_LIBRARY"
+            } else {
+                "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize"
+            })?,
             dimensions,
         })
     }
