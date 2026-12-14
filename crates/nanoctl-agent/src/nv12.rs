@@ -1086,9 +1086,13 @@ mod tests {
                     let mut output = Vec::new();
                     start.wait();
                     for frame in 0..6 {
-                        let (width, height) =
-                            [(1_280, 720), (1_922, 1_082), (2_560, 1_440), (18, 66)]
-                                [(caller + frame) % 4];
+                        let (width, height) = [
+                            (1_280, 720),
+                            (1_922, 1_082),
+                            (2_560, 1_440),
+                            (18, 66),
+                            (2_562, 1_442),
+                        ][(caller + frame) % 5];
                         let format = if (caller + frame + frame / 4) % 2 == 0 {
                             PixelFormat::Rgba
                         } else {
@@ -1275,54 +1279,52 @@ mod tests {
 
         for (label, width, height) in sizes {
             let pixels = width * height;
-            let input = noise(pixels * 4);
+            let mut scene = crate::bench_content::GamingScene::new(width, height, 1);
+            let frames: Vec<_> = (0..8)
+                .map(|_| {
+                    let mut bgra = scene.next_frame().to_vec();
+                    for pixel in bgra.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    bgra
+                })
+                .collect();
             let mut out4 = vec![0u8; pixels + pixels / 2];
             let mut out_new = vec![0u8; pixels + pixels / 2];
 
-            for _ in 0..3 {
+            for input in &frames {
                 let (y, uv) = out4.split_at_mut(pixels);
                 pool4
-                    .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                    .convert(input, y, uv, width, height, PixelFormat::Bgra)
                     .unwrap();
                 let (y, uv) = out_new.split_at_mut(pixels);
                 pool_adaptive
-                    .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                    .convert(input, y, uv, width, height, PixelFormat::Bgra)
                     .unwrap();
+                assert!(out4 == out_new, "conversion mismatch at {label}");
             }
-            assert_eq!(out4, out_new);
 
             let mut ms4 = Vec::with_capacity(blocks * iters_per_block);
             let mut ms_new = Vec::with_capacity(blocks * iters_per_block);
 
             for b in 0..blocks {
-                let run_4 = |out: &mut [u8], times: &mut Vec<f64>| {
-                    for _ in 0..iters_per_block {
+                let run = |pool: &super::BandPool, out: &mut [u8], times: &mut Vec<f64>| {
+                    for i in 0..iters_per_block {
+                        let input = &frames[(b * iters_per_block + i) % frames.len()];
                         let t = std::time::Instant::now();
                         let (y, uv) = out.split_at_mut(pixels);
-                        pool4
-                            .convert(&input, y, uv, width, height, PixelFormat::Bgra)
-                            .unwrap();
-                        std::hint::black_box(&*out);
-                        times.push(t.elapsed().as_secs_f64() * 1_000.0);
-                    }
-                };
-                let run_new = |out: &mut [u8], times: &mut Vec<f64>| {
-                    for _ in 0..iters_per_block {
-                        let t = std::time::Instant::now();
-                        let (y, uv) = out.split_at_mut(pixels);
-                        pool_adaptive
-                            .convert(&input, y, uv, width, height, PixelFormat::Bgra)
+                        pool.convert(input, y, uv, width, height, PixelFormat::Bgra)
                             .unwrap();
                         std::hint::black_box(&*out);
                         times.push(t.elapsed().as_secs_f64() * 1_000.0);
                     }
                 };
                 if b % 2 == 0 {
-                    run_4(&mut out4, &mut ms4);
-                    run_new(&mut out_new, &mut ms_new);
+                    run(&pool4, &mut out4, &mut ms4);
+                    run(&pool_adaptive, &mut out_new, &mut ms_new);
                 } else {
-                    run_new(&mut out_new, &mut ms_new);
-                    run_4(&mut out4, &mut ms4);
+                    run(&pool_adaptive, &mut out_new, &mut ms_new);
+                    run(&pool4, &mut out4, &mut ms4);
                 }
             }
             ms4.sort_by(|a, b| a.total_cmp(b));
