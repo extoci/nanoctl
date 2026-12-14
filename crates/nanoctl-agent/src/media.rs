@@ -9926,6 +9926,54 @@ mod tests {
     }
 
     #[test]
+    fn lost_idle_idr() {
+        use crate::bench_content::{BenchScene, SceneKind};
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource;
+        for kind in [SceneKind::Gaming, SceneKind::TextScroll] {
+            for candidate in [false, true] {
+                let mut source = BenchScene::new(kind, 1920, 1080, 42);
+                let mut encoder = super::create_encoder(20_000, 60, LatencyMode::Balanced).unwrap();
+                let mut image = super::I420Frame::new(1920, 1080).unwrap();
+                image.read_rgba(source.next_frame()).unwrap();
+                let mut decoder = Decoder::new().unwrap();
+                let start = Instant::now();
+                let mut last = start;
+                let mut bytes = 0;
+                let mut idrs = 0;
+                let mut recovered_at = None;
+                // Lose the first IDR. The screen is unchanged and feedback is unavailable.
+                // Simulate an idle producer tick at each safety-net deadline.
+                for seconds in [0, 20, 40, 60] {
+                    let now = start + Duration::from_secs(seconds);
+                    let force = if candidate {
+                        super::should_force_periodic_idr(now, last, false, None, None)
+                    } else {
+                        now.duration_since(last) >= super::PERIODIC_IDR_INTERVAL
+                    };
+                    if seconds > 0 && !force {
+                        continue;
+                    }
+                    encoder.force_intra_frame();
+                    let encoded = encoder.encode(&image).unwrap().to_vec();
+                    assert!(super::annex_b_nal_types(&encoded).unwrap().contains(&5));
+                    last = now;
+                    if seconds == 0 {
+                        continue;
+                    }
+                    bytes += encoded.len();
+                    idrs += 1;
+                    let decoded = decoder.decode(&encoded).unwrap().unwrap();
+                    assert_eq!(decoded.dimensions(), (1920, 1080));
+                    recovered_at.get_or_insert(seconds);
+                }
+                eprintln!("scene={kind:?} candidate={candidate} retries={idrs} bytes={bytes} recovered_at={recovered_at:?}");
+                assert_eq!(recovered_at, if candidate { None } else { Some(20) });
+            }
+        }
+    }
+
+    #[test]
     fn periodic_idr_is_skipped_when_idle_or_clean_feedback_is_fresh() {
         let start = Instant::now();
         let after_interval = start + super::PERIODIC_IDR_INTERVAL;
