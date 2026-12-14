@@ -425,8 +425,8 @@ enum Command {
         /// Write the concatenated encoded bitstream here for offline quality analysis.
         #[arg(long)]
         bitstream_out: Option<PathBuf>,
-        /// Generate exactly this many frames, overriding --seconds.
-        /// Fixed counts make quality comparisons across codecs frame-aligned.
+        /// Stop after exactly this many generated frames instead of only the time limit.
+        /// Overrides --seconds. Encoders may skip frames under bitrate pressure.
         #[arg(long)]
         frames: Option<u64>,
         /// Also decode each access unit in-process and report PSNR (H.264 only).
