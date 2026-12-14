@@ -14,6 +14,7 @@ unsafe extern "C" {
         kbps: c_int,
         fps: c_int,
         preset: c_int,
+        realtime: c_int,
         library: *const c_char,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
@@ -28,6 +29,18 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+fn full_hd_or_larger(dimensions: (u32, u32)) -> bool {
+    u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080
+}
+
+fn realtime(dimensions: (u32, u32)) -> bool {
+    match std::env::var("NANOCTL_SVT_AV1_RTC").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => full_hd_or_larger(dimensions),
+    }
+}
+
 fn default_preset(dimensions: (u32, u32)) -> c_int {
     if let Ok(value) = std::env::var("NANOCTL_SVT_AV1_PRESET")
         && let Ok(preset) = value.parse::<i32>()
@@ -35,12 +48,17 @@ fn default_preset(dimensions: (u32, u32)) -> c_int {
     {
         return preset;
     }
-    // Preset 10 is the measured realtime point for low-delay 1080p60 software
-    // encoding on an eight-core-class host; smaller frames can afford preset 8.
-    if u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080 {
-        10
-    } else {
+    resolution_preset(dimensions, realtime(dimensions))
+}
+
+fn resolution_preset(dimensions: (u32, u32), realtime: bool) -> c_int {
+    // Spend part of RTC's speedup on the next higher quality preset.
+    if !full_hd_or_larger(dimensions) {
         8
+    } else if realtime {
+        9
+    } else {
+        10
     }
 }
 
@@ -66,6 +84,7 @@ impl Active {
                     .context("SVT-AV1 bitrate overflows")?,
                 max_fps.into(),
                 default_preset(dimensions),
+                realtime(dimensions).into(),
                 std::ptr::null::<c_char>(),
             )
         };
@@ -211,8 +230,9 @@ mod tests {
 
     #[test]
     fn preset_scales_with_resolution() {
-        assert_eq!(default_preset((64, 64)), 8);
-        assert_eq!(default_preset((1920, 1080)), 10);
+        assert_eq!(resolution_preset((1280, 720), false), 8);
+        assert_eq!(resolution_preset((1920, 1080), false), 10);
+        assert_eq!(resolution_preset((1920, 1080), true), 9);
     }
 
     fn moving_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {

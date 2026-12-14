@@ -102,7 +102,7 @@ void nano_svt_av1_close(NanoSvtAv1 *context) {
     free(context);
 }
 
-static int configure(NanoSvtAv1 *context) {
+static int configure(NanoSvtAv1 *context, int realtime) {
     EbSvtAv1EncConfiguration *c = &context->config;
     c->source_width = (uint32_t)context->width;
     c->source_height = (uint32_t)context->height;
@@ -127,13 +127,7 @@ static int configure(NanoSvtAv1 *context) {
     c->fast_decode = 1;
     int tune = env_int("NANOCTL_SVT_AV1_TUNE", -1);
     if (tune >= 0) c->tune = (uint8_t)tune;
-    /* RTC mode is the measured realtime operating point for interactive
-       streaming: same per-frame bit budget, but encode latency drops ~26%,
-       throughput rises ~27% and keyframe spikes shrink ~76% versus the
-       offline-oriented default, at a barely measurable quality cost. */
-    c->rtc = 1;
-    int rtc = env_int("NANOCTL_SVT_AV1_RTC", -1);
-    if (rtc >= 0) c->rtc = rtc != 0;
+    c->rtc = realtime != 0;
     /* Rate-control latency shaping: the VBV buffer bounds how many milliseconds
        of bits the encoder may bank or borrow. Large defaults let keyframes and
        hard scenes spike far above the link budget; interactive streaming wants
@@ -144,8 +138,9 @@ static int configure(NanoSvtAv1 *context) {
         c->starting_buffer_level_ms = vbv_ms / 2;
         c->optimal_buffer_level_ms = vbv_ms / 2;
     }
-    int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", -1);
-    if (intra_pct > 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
+    /* RTC alone can increase the initial burst on high-motion content. */
+    int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", realtime ? 100 : -1);
+    if (intra_pct >= 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
     return 0;
 }
 
@@ -178,7 +173,7 @@ static int allocate_input(NanoSvtAv1 *context) {
 
 /* library: explicit override path or NULL for platform defaults. */
 NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int preset,
-                              const char *library) {
+                              int realtime, const char *library) {
     if (width <= 0 || height <= 0 || kbps <= 0 || fps <= 0) return NULL;
     NanoSvtAv1 *context = calloc(1, sizeof(*context));
     if (!context) return NULL;
@@ -229,7 +224,7 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     memset(&context->config, 0, sizeof(context->config));
     if (context->init_handle(&context->handle, &context->config) != EB_ErrorNone) goto fail;
     if (!context->handle) goto fail;
-    configure(context);
+    configure(context, realtime);
     if (start_encoder(context) != 0) goto fail;
     context->initialized = 1;
     if (allocate_input(context) != 0) goto fail;
