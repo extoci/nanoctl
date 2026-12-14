@@ -1447,6 +1447,11 @@ mod tests {
                             &packed[row * width..(row + 1) * width],
                             "mismatch at {width}x{height} pitch={pitch} row={row} format={format:?}"
                         );
+                        assert!(
+                            strided[row * pitch + width..(row + 1) * pitch]
+                                .iter()
+                                .all(|&value| value == 0x5a)
+                        );
                     }
                 }
             }
@@ -1513,6 +1518,7 @@ mod tests {
                 let run_new = |staging: &mut [u8], out: &mut Vec<f64>| {
                     for _ in 0..iters_per_block {
                         let start = Instant::now();
+                        staging.fill(0);
                         super::pixels_to_nv12_strided(
                             &input,
                             width as u32,

@@ -95,6 +95,18 @@ fn quality_level(mode: LatencyMode) -> u32 {
     }
 }
 
+struct MappedUpload<'a> {
+    device: &'a GpuDevice,
+    staging: &'a ID3D11Texture2D,
+}
+
+impl Drop for MappedUpload<'_> {
+    fn drop(&mut self) {
+        // Created only after Map succeeds, while the context lock is held.
+        unsafe { self.device.context().Unmap(self.staging, 0) };
+    }
+}
+
 struct NvencSession {
     handle: NonNull<c_void>,
     // Keep the registered D3D11 NV12 texture and owning device alive until
@@ -299,26 +311,32 @@ impl WindowsNvencEncoder {
                 .context()
                 .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
                 .context("cannot map NV12 staging texture for NVENC")?;
+            let upload = MappedUpload {
+                device: &session.encode_device,
+                staging: &staging,
+            };
             let pitch = mapped.RowPitch as usize;
             let dst = mapped.pData as *mut u8;
             if dst.is_null() || pitch < row_bytes {
-                session.encode_device.context().Unmap(&staging, 0);
                 bail!("NV12 staging texture has invalid row pitch");
             }
             let total_bytes = pitch
                 .checked_mul(rows)
+                .filter(|&size| size <= isize::MAX as usize)
                 .context("NV12 staging texture size overflows")?;
+            // A fresh write mapping may contain uninitialized pixels and padding.
+            // Initialize both planes before borrowing the allocation as bytes.
+            dst.write_bytes(0, total_bytes);
             let dst_slice = slice::from_raw_parts_mut(dst, total_bytes);
-            let convert_result = crate::nv12::pixels_to_nv12_strided(
+            crate::nv12::pixels_to_nv12_strided(
                 image.as_raw(),
                 width,
                 height,
                 format,
                 dst_slice,
                 pitch,
-            );
-            session.encode_device.context().Unmap(&staging, 0);
-            convert_result?;
+            )?;
+            drop(upload);
             session
                 .encode_device
                 .context()
@@ -462,7 +480,6 @@ mod tests {
             latency_mode: LatencyMode::Balanced,
             timestamp: 0,
             force_keyframe: false,
-            nv12_scratch: Vec::new(),
             recycled_outputs: Vec::with_capacity(MAX_RECYCLED_OUTPUT_BUFFERS),
         }
     }
