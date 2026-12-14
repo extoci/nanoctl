@@ -1,0 +1,195 @@
+use std::time::{Duration, Instant};
+
+const TIERS: [f64; 3] = [1.0, 0.75, 0.5];
+const DOWN_FRAMES: u16 = 90;
+const UP_FRAMES: u16 = 600;
+const COOLDOWN: Duration = Duration::from_secs(4);
+
+/// Reduce resolution only when sustained processing cost exceeds the live frame interval.
+/// Recovery requires spare capacity for the larger frame and lasts much longer.
+pub(super) struct ResolutionScaler {
+    tier: usize,
+    over_frames: u16,
+    under_frames: u16,
+    cooldown_until: Option<Instant>,
+    fps: u16,
+    cost_ema: Option<f64>,
+}
+
+impl ResolutionScaler {
+    pub(super) fn new(fps: u16) -> Self {
+        Self {
+            tier: 0,
+            over_frames: 0,
+            under_frames: 0,
+            cooldown_until: None,
+            fps,
+            cost_ema: None,
+        }
+    }
+
+    fn scale(&self) -> f64 {
+        TIERS[self.tier]
+    }
+
+    pub(super) fn limits(&self, content: (u32, u32), caps: (u32, u32)) -> (u32, u32) {
+        if self.tier == 0 {
+            return caps;
+        }
+        // The configured limits may exceed the actual display dimensions.
+        let (width, height) = super::fit_dimensions(content.0, content.1, caps.0, caps.1);
+        let scaled = |side| ((f64::from(side) * self.scale()) as u32).max(2) & !1;
+        (scaled(width), scaled(height))
+    }
+
+    pub(super) fn set_fps(&mut self, fps: u16) {
+        if self.fps != fps {
+            self.fps = fps;
+            self.reset_samples();
+        }
+    }
+
+    fn reset_samples(&mut self) {
+        self.over_frames = 0;
+        self.under_frames = 0;
+        self.cost_ema = None;
+    }
+
+    pub(super) fn observe(&mut self, cost: Duration) {
+        if self
+            .cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        let cost = cost.as_secs_f64();
+        let ema = self
+            .cost_ema
+            .map_or(cost, |previous| previous * 0.95 + cost * 0.05);
+        self.cost_ema = Some(ema);
+        let budget = 1.0 / f64::from(self.fps.max(1));
+        if ema > budget && self.tier + 1 < TIERS.len() {
+            self.under_frames = 0;
+            self.over_frames += 1;
+            if self.over_frames < DOWN_FRAMES {
+                return;
+            }
+            self.tier += 1;
+        } else if ema < budget * 0.4 && self.tier > 0 {
+            self.over_frames = 0;
+            self.under_frames += 1;
+            if self.under_frames < UP_FRAMES {
+                return;
+            }
+            self.tier -= 1;
+        } else {
+            self.over_frames = 0;
+            self.under_frames = 0;
+            return;
+        }
+        self.reset_samples();
+        self.cooldown_until = Some(Instant::now() + COOLDOWN);
+        tracing::info!(
+            scale = self.scale(),
+            fps = self.fps,
+            "adjusting capture resolution for encode cost"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_follow_display_size_and_existing_network_caps() {
+        let mut scaler = ResolutionScaler::new(60);
+        scaler.tier = 1;
+        assert_eq!(scaler.limits((1600, 1200), (3840, 2160)), (1200, 900));
+        scaler.tier = 2;
+        assert_eq!(scaler.limits((1600, 1200), (800, 600)), (400, 300));
+    }
+
+    #[test]
+    fn resolution_scaler_keeps_full_size_when_frames_meet_the_deadline() {
+        let mut scaler = ResolutionScaler::new(60);
+        for _ in 0..300 {
+            scaler.observe(Duration::from_millis(15));
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
+
+    #[test]
+    fn resolution_scaler_discards_old_samples_after_fps_change() {
+        let mut scaler = ResolutionScaler::new(60);
+        for _ in 0..89 {
+            scaler.observe(Duration::from_millis(40));
+        }
+        scaler.set_fps(30);
+        scaler.observe(Duration::from_millis(10));
+        assert_eq!(scaler.scale(), 1.0);
+    }
+
+    #[test]
+    fn resolution_scaler_steps_down_only_after_sustained_overload() {
+        let mut scaler = ResolutionScaler::new(60);
+        let frame = Duration::from_millis(20);
+        // Brief overload must not scale: keyframe spikes and noise stay below
+        // the consecutive-frame requirement.
+        for _ in 0..DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+        scaler.observe(frame);
+        assert_eq!(scaler.scale(), 0.75);
+    }
+
+    #[test]
+    fn resolution_scaler_recovers_only_after_sustained_headroom() {
+        let mut scaler = ResolutionScaler::new(60);
+        let frame = Duration::from_millis(20);
+        for _ in 0..DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        // The cooldown alone prevents a second transition.
+        for _ in 0..UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        scaler.cooldown_until = None;
+        for _ in 0..UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
+
+    #[test]
+    fn resolution_scaler_counters_reset_on_mixed_signal() {
+        let mut scaler = ResolutionScaler::new(60);
+        let frame = Duration::from_millis(20);
+        for _ in 0..DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        // A single dead-zone frame must not erase the overload run: the
+        // smoothed cost absorbs isolated noise exactly so keyframe spikes and
+        // jitter cannot reset progress. Sustained dead-zone input does.
+        scaler.observe(frame / 2);
+        scaler.observe(frame);
+        assert_eq!(scaler.scale(), 0.75);
+        // A run interrupted well before the threshold must reset: 60 frames
+        // of overload, enough dead-zone input for the smoothed cost to leave
+        // the over band, then a fresh run one short of the threshold.
+        let mut scaler = ResolutionScaler::new(60);
+        for _ in 0..60 {
+            scaler.observe(frame);
+        }
+        for _ in 0..20 {
+            scaler.observe(frame / 2);
+        }
+        for _ in 0..DOWN_FRAMES - 1 {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
+}

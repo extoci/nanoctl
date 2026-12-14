@@ -58,6 +58,9 @@ use crate::config::{EncoderPreference, LatencyMode};
 #[path = "media_resize.rs"]
 mod resize;
 
+#[path = "resolution_scaler.rs"]
+mod resolution_scaler;
+
 #[path = "native_encoder_owner.rs"]
 mod native_encoder_owner;
 
@@ -5482,6 +5485,10 @@ fn spawn_video_inner(
                 let mut fps = startup.fps;
                 let mut pacer = DamagePacer::new(fps);
                 let mut scale = EncodeScale::new(startup.bitrate_kbps);
+                // Keep fixed-size benchmarks and normal sessions independent of CPU load.
+                let mut compute_scale = (std::env::var("NANOCTL_ADAPTIVE_RESOLUTION").as_deref()
+                    == Ok("1"))
+                .then(|| resolution_scaler::ResolutionScaler::new(fps));
                 let mut last: Option<Arc<CapturedFrame>> = None;
                 let mut last_encoded: Option<Arc<CapturedFrame>> = None;
                 let mut pending_drain_frames: usize = 0;
@@ -5719,6 +5726,9 @@ fn spawn_video_inner(
                                 last_encoded = None;
                                 damage_since_encode = None;
                                 pacer = DamagePacer::new(fps);
+                                if let Some(scaler) = &mut compute_scale {
+                                    *scaler = resolution_scaler::ResolutionScaler::new(fps);
+                                }
                                 forced_keyframe = true;
                                 waiting_since = Instant::now();
                                 switched = true;
@@ -5851,6 +5861,10 @@ fn spawn_video_inner(
                     let max_width = scale_width.min(viewer_dimensions.0);
                     let max_height = scale_height.min(viewer_dimensions.1);
                     let (content_width, content_height) = captured.content_dimensions();
+                    let caps = (max_width, max_height);
+                    let (max_width, max_height) = compute_scale.as_ref().map_or(caps, |scaler| {
+                        scaler.limits((content_width, content_height), caps)
+                    });
                     let (viewer_fit_width, viewer_fit_height) = fit_dimensions(
                         content_width,
                         content_height,
@@ -5921,6 +5935,10 @@ fn spawn_video_inner(
                     let frame_is_idr = is_keyframe(quality.codec, &frame.bytes);
                     if frame_is_idr {
                         last_idr_at = Instant::now();
+                    } else if let Some(scaler) = &mut compute_scale {
+                        scaler.set_fps(fps);
+                        // Measure preprocessing and encoding, excluding time spent waiting in the queue.
+                        scaler.observe(timing.capture_to_encode.saturating_sub(timing.queue));
                     }
                     if recording {
                         let resize_nv12_us = encoder
