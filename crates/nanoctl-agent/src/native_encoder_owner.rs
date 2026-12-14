@@ -193,6 +193,7 @@ fn receive<T>(rx: &mpsc::Receiver<T>, timeout: Duration) -> Result<T> {
 
 #[derive(Default)]
 struct Status {
+    last_frame_is_keyframe: Option<bool>,
     color_convert_ns: u64,
     adapt_state: Option<(u8, u32)>,
     buffered_frames: usize,
@@ -203,6 +204,7 @@ struct Status {
 impl Status {
     fn read(encoder: &dyn FrameEncoder) -> Self {
         Self {
+            last_frame_is_keyframe: encoder.last_frame_is_keyframe(),
             color_convert_ns: encoder.color_convert_ns(),
             adapt_state: encoder.adapt_state(),
             buffered_frames: encoder.buffered_frames(),
@@ -347,6 +349,10 @@ impl Drop for NativeOwner {
 }
 
 impl FrameEncoder for NativeOwner {
+    fn last_frame_is_keyframe(&self) -> Option<bool> {
+        self.status.last_frame_is_keyframe
+    }
+
     fn force_keyframe(&mut self) {
         let _ = self.call(|encoder| {
             encoder.force_keyframe();
@@ -472,6 +478,7 @@ mod tests {
 
     // Rc makes the encoder !Send. Only its factory and owned input cross threads.
     struct AffineEncoder {
+        classification: Option<bool>,
         owner: ThreadId,
         _local: Rc<()>,
         events: mpsc::Sender<&'static str>,
@@ -483,6 +490,7 @@ mod tests {
         fn new(events: mpsc::Sender<&'static str>) -> Self {
             events.send("open").unwrap();
             Self {
+                classification: None,
                 owner: thread::current().id(),
                 _local: Rc::new(()),
                 events,
@@ -498,6 +506,9 @@ mod tests {
     }
 
     impl FrameEncoder for AffineEncoder {
+        fn last_frame_is_keyframe(&self) -> Option<bool> {
+            self.classification
+        }
         fn force_keyframe(&mut self) {
             self.event("keyframe");
         }
@@ -510,6 +521,7 @@ mod tests {
         }
         fn encode(&mut self, frame: &RgbaFrame<'_>) -> Result<EncodedFrame> {
             self.event("encode");
+            self.classification = Some(self.classification.is_none());
             if let Some(release) = self.encode_release.take() {
                 release.recv_timeout(WAIT).unwrap();
             }
@@ -553,11 +565,17 @@ mod tests {
         owner.set_network_constrained(true);
         let pixels = [17; 16 * 16 * 4];
         let frame = RgbaFrame::from_raw(16, 16, pixels.as_slice()).unwrap();
+        assert_eq!(owner.last_frame_is_keyframe(), None);
         assert_eq!(owner.encode(&frame).unwrap().bytes, pixels);
+        assert_eq!(owner.last_frame_is_keyframe(), Some(true));
+        assert_eq!(owner.encode(&frame).unwrap().bytes, pixels);
+        assert_eq!(owner.last_frame_is_keyframe(), Some(false));
         drop(owner);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
-            ["open", "keyframe", "bitrate", "network", "encode", "drop"]
+            [
+                "open", "keyframe", "bitrate", "network", "encode", "encode", "drop"
+            ]
         );
         wait_empty(&admission);
     }
