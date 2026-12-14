@@ -14,10 +14,10 @@ unsafe extern "C" {
         kbps: c_int,
         fps: c_int,
         preset: c_int,
+        realtime: c_int,
         library: *const c_char,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
-    fn nano_svt_av1_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
     fn nano_svt_av1_encode(
         context: *mut c_void,
         y: *const u8,
@@ -29,18 +29,36 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+fn full_hd_or_larger(dimensions: (u32, u32)) -> bool {
+    u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080
+}
+
+fn realtime(dimensions: (u32, u32)) -> bool {
+    match std::env::var("NANOCTL_SVT_AV1_RTC").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => full_hd_or_larger(dimensions),
+    }
+}
+
 fn default_preset(dimensions: (u32, u32)) -> c_int {
     if let Ok(value) = std::env::var("NANOCTL_SVT_AV1_PRESET")
         && let Ok(preset) = value.parse::<i32>()
+        && (0..=13).contains(&preset)
     {
         return preset;
     }
-    // Preset 10 is the measured realtime point for low-delay 1080p60 software
-    // encoding on an eight-core-class host; smaller frames can afford preset 8.
-    if u64::from(dimensions.0) * u64::from(dimensions.1) >= 1920 * 1080 {
-        10
-    } else {
+    resolution_preset(dimensions, realtime(dimensions))
+}
+
+fn resolution_preset(dimensions: (u32, u32), realtime: bool) -> c_int {
+    // Spend part of RTC's speedup on the next higher quality preset.
+    if !full_hd_or_larger(dimensions) {
         8
+    } else if realtime {
+        9
+    } else {
+        10
     }
 }
 
@@ -66,6 +84,7 @@ impl Active {
                     .context("SVT-AV1 bitrate overflows")?,
                 max_fps.into(),
                 default_preset(dimensions),
+                realtime(dimensions).into(),
                 std::ptr::null::<c_char>(),
             )
         };
@@ -102,20 +121,6 @@ impl Active {
         // SAFETY: The shim returns length bytes in its own reused buffer; copy them before
         // another encode can invalidate the pointer.
         Ok(unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec())
-    }
-
-    fn apply_bitrate(&mut self, kbps: u32) -> Result<()> {
-        // SAFETY: The handle is exclusively borrowed and the shim consumes one scalar.
-        let result = unsafe {
-            nano_svt_av1_bitrate(
-                self.handle.as_ptr(),
-                kbps.try_into().context("SVT-AV1 bitrate overflows")?,
-            )
-        };
-        if result < 0 {
-            bail!("SVT-AV1 bitrate reinit failed: {result}");
-        }
-        Ok(())
     }
 }
 
@@ -169,7 +174,7 @@ impl SvtAv1Encoder {
         }
         let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
         yuv.read_pixels(image.as_raw(), format)?;
-        self.color_convert_ns = color_started.elapsed().as_nanos() as u64;
+        self.color_convert_ns += color_started.elapsed().as_nanos() as u64;
 
         let keyframe = std::mem::take(&mut self.force_idr);
         let bytes = self.active.encode(yuv, self.pts, keyframe)?;
@@ -188,11 +193,12 @@ impl FrameEncoder for SvtAv1Encoder {
     }
 
     fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
-        self.active.apply_bitrate(target_kbps)?;
+        if target_kbps == self.bitrate_kbps {
+            return Ok(());
+        }
+        // Construct first so a rejected configuration leaves the stream usable.
+        self.active = Active::new(self.active.dimensions, target_kbps, self.max_fps)?;
         self.bitrate_kbps = target_kbps;
-        // The shim reinitialises the encoder for a bitrate change; the first
-        // frame out of a fresh encoder must be a keyframe or the reference
-        // chain the decoder holds is meaningless.
         self.force_idr = true;
         Ok(())
     }
@@ -224,8 +230,9 @@ mod tests {
 
     #[test]
     fn preset_scales_with_resolution() {
-        assert_eq!(default_preset((64, 64)), 8);
-        assert_eq!(default_preset((1920, 1080)), 10);
+        assert_eq!(resolution_preset((1280, 720), false), 8);
+        assert_eq!(resolution_preset((1920, 1080), false), 10);
+        assert_eq!(resolution_preset((1920, 1080), true), 9);
     }
 
     fn moving_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {
@@ -275,7 +282,6 @@ mod tests {
                 .unwrap_or_else(|error| panic!("temporal unit {index} must parse: {error}"));
             assert!(info.frames >= 1, "temporal unit {index} must code a frame");
         }
-        crate::codec::is_keyframe(crate::codec::VideoCodec::Av1, &outputs[0]);
         assert!(crate::codec::is_keyframe(
             crate::codec::VideoCodec::Av1,
             &outputs[0]
@@ -298,6 +304,14 @@ mod tests {
             let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
             encoder.encode(&image).expect("encode must succeed");
         }
+        assert!(encoder.set_bitrate(0).is_err());
+        let previous = encoder.color_convert_ns();
+        let rgba = moving_frame(width, height, 6);
+        let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+        encoder
+            .encode(&image)
+            .expect("old configuration still works");
+        assert!(encoder.color_convert_ns() > previous);
         encoder
             .set_bitrate(1200)
             .expect("bitrate reinit must succeed");

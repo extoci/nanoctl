@@ -63,6 +63,7 @@ fn build_x264() {
 
 #[cfg(feature = "svt-av1")]
 fn build_svt_av1() {
+    println!("cargo:rerun-if-env-changed=NANOCTL_SVT_AV1_INCLUDE");
     // libSvtAv1Enc is only dlopen'ed at runtime, so the build needs its headers alone.
     // pkg-config supplies them where it exists; NANOCTL_SVT_AV1_INCLUDE covers platforms
     // where a vendored tree is the only source of EbSvtAv1Enc.h.

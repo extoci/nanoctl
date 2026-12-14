@@ -2854,15 +2854,11 @@ impl EncoderBackend {
             }
         }
         if codec != VideoCodec::H264 {
-            // Only native encoders produce HEVC and AV1. Withdraw the codec so the next
-            // negotiation falls back to H.264 instead of repeating this failure.
+            // All allowed backends failed. Fall back at the next negotiation.
             crate::codec::withdraw_host_codec(codec);
             return Err(last_error
                 .unwrap_or_else(|| anyhow!("no native {} encoder was compiled", codec.label())))
-            .context(format!(
-                "{} requires a hardware encoder but no usable backend remains",
-                codec.label()
-            ));
+            .context(format!("no usable {} encoder remains", codec.label()));
         }
         if matches!(self.preference, EncoderPreference::Hardware) {
             return Err(
@@ -5100,11 +5096,11 @@ pub fn run_bench(
         iterations += 1;
         let generate_started = Instant::now();
         let rgba = scene.next_frame().to_vec();
+        let generate_elapsed = generate_started.elapsed();
         if let Some(dump) = &mut source_dump {
             use std::io::Write as _;
             dump.write_all(&rgba)?;
         }
-        let generate_elapsed = generate_started.elapsed();
         if generate_micros.len() < MAX_TIMING_SAMPLES {
             generate_micros.push(generate_elapsed.as_micros().min(u128::from(u64::MAX)) as u64);
         }

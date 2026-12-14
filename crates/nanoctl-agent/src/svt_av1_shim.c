@@ -29,6 +29,8 @@ static void *symbol(Library library, const char *name) { return dlsym(library, n
 typedef struct {
     Library library;
     EbComponentType *handle;
+    int initialized;
+    const char *(*version)(void);
     EbSvtAv1EncConfiguration config;
     EbErrorType (*init_handle)(EbComponentType **, EbSvtAv1EncConfiguration *);
     EbErrorType (*set_parameter)(EbComponentType *, EbSvtAv1EncConfiguration *);
@@ -45,7 +47,6 @@ typedef struct {
     size_t input_planes_len;
     /* Reused output copy buffer so Rust receives stable memory. */
     uint8_t *output;
-    size_t output_len;
     size_t output_capacity;
     int width, height, kbps, fps, preset;
 } NanoSvtAv1;
@@ -69,10 +70,30 @@ static void free_input(NanoSvtAv1 *context) {
     context->input_planes_len = 0;
 }
 
+/* Every submitted frame has already been consumed in low-delay mode.
+   Stop at the EOS packet because another get_packet would block. */
+static void finish_encoder(NanoSvtAv1 *context) {
+    EbBufferHeaderType eos = {0};
+    eos.size = sizeof(eos);
+    eos.flags = EB_BUFFERFLAG_EOS;
+    if (context->send_picture(context->handle, &eos) != EB_ErrorNone) return;
+    for (;;) {
+        EbBufferHeaderType *packet = NULL;
+        EbErrorType status = context->get_packet(context->handle, &packet, 1);
+        if (!packet) return;
+        int done = (packet->flags & EB_BUFFERFLAG_EOS) != 0;
+        context->release_out_buffer(&packet);
+        if (done || status != EB_ErrorNone) return;
+    }
+}
+
 void nano_svt_av1_close(NanoSvtAv1 *context) {
     if (!context) return;
     if (context->handle) {
-        context->deinit(context->handle);
+        if (context->initialized) {
+            finish_encoder(context);
+            context->deinit(context->handle);
+        }
         context->deinit_handle(context->handle);
     }
     free_input(context);
@@ -81,7 +102,7 @@ void nano_svt_av1_close(NanoSvtAv1 *context) {
     free(context);
 }
 
-static int configure(NanoSvtAv1 *context) {
+static int configure(NanoSvtAv1 *context, int realtime) {
     EbSvtAv1EncConfiguration *c = &context->config;
     c->source_width = (uint32_t)context->width;
     c->source_height = (uint32_t)context->height;
@@ -98,22 +119,15 @@ static int configure(NanoSvtAv1 *context) {
     c->enable_tf = 0;
 
     c->enc_mode = (int8_t)context->preset;
-    c->rate_control_mode = 2; /* CBR: the bitrate target is a hard network ceiling */
+    c->rate_control_mode = 2; /* CBR averaged over the rate-control buffer */
     c->target_bit_rate = (uint32_t)context->kbps * 1000;
     c->scene_change_detection = 1;
     c->intra_period_length = -1; /* keyframes only on demand */
-    c->force_key_frames = 1;
     c->hierarchical_levels = 0;
     c->fast_decode = 1;
     int tune = env_int("NANOCTL_SVT_AV1_TUNE", -1);
     if (tune >= 0) c->tune = (uint8_t)tune;
-    /* RTC mode is the measured realtime operating point for interactive
-       streaming: same per-frame bit budget, but encode latency drops ~26%,
-       throughput rises ~27% and keyframe spikes shrink ~76% versus the
-       offline-oriented default, at a barely measurable quality cost. */
-    c->rtc = 1;
-    int rtc = env_int("NANOCTL_SVT_AV1_RTC", -1);
-    if (rtc >= 0) c->rtc = rtc != 0;
+    c->rtc = realtime != 0;
     /* Rate-control latency shaping: the VBV buffer bounds how many milliseconds
        of bits the encoder may bank or borrow. Large defaults let keyframes and
        hard scenes spike far above the link budget; interactive streaming wants
@@ -124,13 +138,9 @@ static int configure(NanoSvtAv1 *context) {
         c->starting_buffer_level_ms = vbv_ms / 2;
         c->optimal_buffer_level_ms = vbv_ms / 2;
     }
-    int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", -1);
-    if (intra_pct > 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
-    int grain = env_int("NANOCTL_SVT_AV1_FILM_GRAIN", -1);
-    if (grain > 0) {
-        c->film_grain_denoise_strength = (uint32_t)grain;
-        c->film_grain_denoise_apply = 1;
-    }
+    /* RTC alone can increase the initial burst on high-motion content. */
+    int intra_pct = env_int("NANOCTL_SVT_AV1_MAX_INTRA_PCT", realtime ? 100 : -1);
+    if (intra_pct >= 0) c->max_intra_bitrate_pct = (uint32_t)intra_pct;
     return 0;
 }
 
@@ -163,7 +173,7 @@ static int allocate_input(NanoSvtAv1 *context) {
 
 /* library: explicit override path or NULL for platform defaults. */
 NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int preset,
-                              const char *library) {
+                              int realtime, const char *library) {
     if (width <= 0 || height <= 0 || kbps <= 0 || fps <= 0) return NULL;
     NanoSvtAv1 *context = calloc(1, sizeof(*context));
     if (!context) return NULL;
@@ -190,6 +200,18 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     for (int i = 0; i < count && !context->library; i++) context->library = load(names[i]);
     if (!context->library) goto fail;
 
+    /* Check the runtime before it writes into the caller-sized config.
+       Older libraries even have a different init_handle signature. */
+    RESOLVE(version, "svt_av1_get_version");
+    const char *version = context->version();
+    if (!version) goto fail;
+    if (*version == 'v') version++;
+    char *end;
+    long major = strtol(version, &end, 10);
+    if (major != SVT_AV1_VERSION_MAJOR || *end != '.') goto fail;
+    long minor = strtol(end + 1, &end, 10);
+    if (minor != SVT_AV1_VERSION_MINOR || *end != '.') goto fail;
+
     RESOLVE(init_handle, "svt_av1_enc_init_handle");
     RESOLVE(set_parameter, "svt_av1_enc_set_parameter");
     RESOLVE(init, "svt_av1_enc_init");
@@ -202,8 +224,9 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     memset(&context->config, 0, sizeof(context->config));
     if (context->init_handle(&context->handle, &context->config) != EB_ErrorNone) goto fail;
     if (!context->handle) goto fail;
-    configure(context);
+    configure(context, realtime);
     if (start_encoder(context) != 0) goto fail;
+    context->initialized = 1;
     if (allocate_input(context) != 0) goto fail;
     return context;
 
@@ -212,29 +235,6 @@ fail:
     return NULL;
 }
 
-static int restart(NanoSvtAv1 *context) {
-    /* A mid-stream bitrate change cannot drain the encoder cleanly, so the
-       component is fully torn down and recreated with the updated config. */
-    context->deinit(context->handle);
-    context->deinit_handle(context->handle);
-    context->handle = NULL;
-    if (context->init_handle(&context->handle, &context->config) != EB_ErrorNone) return -1;
-    if (!context->handle) return -1;
-    /* init_handle reloads defaults, so the streaming configuration must be
-       reapplied before the bitrate override below. */
-    configure(context);
-    return start_encoder(context);
-}
-
-/* Runtime bitrate change. SVT-AV1 has no mid-stream reconfig, so the encoder
-   is deinitialised and reinitialised in place; the next forced keyframe from
-   the Rust side re-establishes a clean reference chain. */
-int nano_svt_av1_bitrate(NanoSvtAv1 *context, int kbps) {
-    if (!context || kbps <= 0) return -1;
-    context->kbps = kbps;
-    context->config.target_bit_rate = (uint32_t)kbps * 1000;
-    return restart(context);
-}
 
 /* Encodes one I420 frame. Copies planes into the persistent input picture,
    sends it and blocks for the encoded packet. Returns the temporal-unit byte
@@ -257,9 +257,12 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
     if (context->send_picture(context->handle, &context->input) != EB_ErrorNone) return -2;
 
     EbBufferHeaderType *packet = NULL;
-    EbErrorType status = context->get_packet(context->handle, &packet, 1);
-    if (status == EB_NoErrorEmptyQueue || !packet) return 0;
-    if (status != EB_ErrorNone) return -3;
+    EbErrorType status = context->get_packet(context->handle, &packet, 0);
+    if (!packet) return status == EB_NoErrorEmptyQueue ? 0 : -3;
+    if (status != EB_ErrorNone || !packet->n_filled_len || !packet->p_buffer) {
+        context->release_out_buffer(&packet);
+        return -3;
+    }
 
     size_t length = packet->n_filled_len;
     if (length > context->output_capacity) {
@@ -273,7 +276,6 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
         context->output_capacity = capacity;
     }
     memcpy(context->output, packet->p_buffer, length);
-    context->output_len = length;
     context->release_out_buffer(&packet);
     *bytes = context->output;
     return (int)length;
