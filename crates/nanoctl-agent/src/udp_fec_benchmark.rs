@@ -4,7 +4,7 @@
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 
-const FRAME_COUNT: usize = 180;
+const FRAME_COUNT: usize = 600;
 const NACK_DELAY: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy)]
@@ -71,6 +71,8 @@ struct Simulation {
     link_free: Duration,
     rng: u64,
     loss_burst: bool,
+    recurrence: Option<usize>,
+    report_frames: usize,
     metrics: Measurements,
 }
 
@@ -125,6 +127,8 @@ impl Simulation {
             link_free: Duration::ZERO,
             rng: 42,
             loss_burst: false,
+            recurrence: None,
+            report_frames: 0,
             metrics: Measurements::default(),
         };
         for frame in 0..FRAME_COUNT {
@@ -253,6 +257,14 @@ impl Simulation {
             return;
         }
         self.link_free = departure;
+        if self.report_frames > 0 {
+            if self.recurrence == Some(id) && matches!(shard, Shard::Data(3)) && !repair {
+                self.metrics.dropped += 1;
+                return;
+            }
+            self.schedule(departure + self.one_way, Event::Arrival(id, shard));
+            return;
+        }
         // Gilbert-Elliott: about 2.7% loss with mean bursts of 1.54 packets.
         let threshold = if self.loss_burst { 350 } else { 18 };
         self.loss_burst = self.random() % 1000 < threshold;
@@ -317,6 +329,14 @@ impl Simulation {
                 .push((now - frame.captured).as_secs_f64() * 1000.0);
         }
         if complete {
+            if self.recurrence == Some(id) {
+                eprintln!(
+                    "frame={id} parity={} attempts={} assembly={:.2}ms",
+                    frame.parity.len(),
+                    frame.attempts,
+                    self.metrics.latencies_ms.last().unwrap()
+                );
+            }
             frame.done = true;
             return;
         }
@@ -346,6 +366,10 @@ impl Simulation {
         while let Some(((now, _), event)) = self.events.pop_first() {
             match event {
                 Event::Frame(id) => {
+                    if self.report_frames > 0 && id > 0 && id.is_multiple_of(self.report_frames) {
+                        self.policy
+                            .note_link_stats(self.report_frames as u32, 0, self.start + now);
+                    }
                     self.ready.push_back(id);
                     self.start_next_frame(now);
                 }
@@ -450,6 +474,27 @@ impl Simulation {
             FRAME_COUNT
         );
         self.metrics
+    }
+}
+
+#[test]
+fn repeated_glitches() {
+    for report in [30, 60] {
+        for rtt in [8, 45, 80] {
+            for recurrence in [None, Some(4 * report + 15)] {
+                let mut sim = Simulation::new(40.0, rtt, true);
+                sim.policy.note_repair_request(sim.start);
+                sim.report_frames = report;
+                sim.recurrence = recurrence;
+                let m = sim.run();
+                assert_eq!(m.expired, 0);
+                assert_eq!(m.dropped, usize::from(recurrence.is_some()));
+                eprintln!(
+                    "report={report} rtt={rtt} recurrence={recurrence:?} parity={} repair={} recovered={}",
+                    m.parity_bytes, m.repair_bytes, m.recovered
+                );
+            }
+        }
     }
 }
 
