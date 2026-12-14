@@ -56,6 +56,8 @@ fn resolution_preset(dimensions: (u32, u32), realtime: bool) -> c_int {
 /// keyframe, so require substantially more evidence for a quality upgrade.
 struct AdaptivePreset {
     current: c_int,
+    floor: c_int,
+    overloaded: u16,
     budget_ns: f64,
     ema_ns: f64,
     over: u16,
@@ -69,21 +71,42 @@ impl AdaptivePreset {
             .ok()
             .and_then(|value| value.parse::<c_int>().ok())
             .filter(|preset| (0..=13).contains(preset));
-        let initial = pinned.unwrap_or_else(|| resolution_preset(dimensions, realtime(dimensions)));
+        let rtc = realtime(dimensions);
+        let initial = pinned.unwrap_or_else(|| resolution_preset(dimensions, rtc));
         let enabled =
             pinned.is_none() && std::env::var("NANOCTL_SVT_AV1_ADAPTIVE").as_deref() == Ok("1");
-        Self::new(initial, max_fps, enabled)
+        Self::new(initial, max_fps, enabled, rtc)
     }
 
-    fn new(current: c_int, max_fps: u16, enabled: bool) -> Self {
+    fn new(current: c_int, max_fps: u16, enabled: bool, rtc: bool) -> Self {
         Self {
             current,
+            // SVT 4 clamps RTC presets below 7 to 7. A redundant rebuild
+            // would send another keyframe with no gain in quality.
+            floor: if rtc { 7 } else { 6 },
+            overloaded: 0,
             budget_ns: 700_000_000.0 / f64::from(max_fps.max(1)),
             ema_ns: 0.0,
             over: 0,
             under: 0,
             enabled,
         }
+    }
+
+    fn switched(&mut self, preset: c_int) {
+        if preset > self.current {
+            self.overloaded |= 1 << self.current;
+        }
+        self.current = preset;
+        self.ema_ns = 0.0;
+    }
+
+    fn has_headroom(&self) -> bool {
+        if self.current <= self.floor {
+            return false;
+        }
+        let retry = self.overloaded & (1 << (self.current - 1)) != 0;
+        self.ema_ns < self.budget_ns * if retry { 0.25 } else { 0.5 }
     }
 
     fn observe(&mut self, encode_ns: u64) -> Option<c_int> {
@@ -102,7 +125,7 @@ impl AdaptivePreset {
                 self.over = 0;
                 return Some(self.current + 1);
             }
-        } else if self.current > 8 && self.ema_ns < self.budget_ns * 0.5 {
+        } else if self.has_headroom() {
             self.over = 0;
             self.under += 1;
             if self.under == 300 {
@@ -252,7 +275,7 @@ impl SvtAv1Encoder {
             match Active::new(dimensions, self.bitrate_kbps, self.max_fps, preset) {
                 Ok(next) => {
                     self.active = next;
-                    self.adaptive = AdaptivePreset::new(preset, self.max_fps, true);
+                    self.adaptive.switched(preset);
                     self.force_idr = true;
                     tracing::debug!(preset, "SVT-AV1 adaptive preset switch");
                 }
@@ -414,7 +437,7 @@ mod tests {
 
     #[test]
     fn adaptive_preset_steps_up_fast_under_sustained_overload() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
         // budget at 60fps: 16.67ms * 0.7 = 11.67ms. 13ms encode times are over.
         let mut switched = None;
         for _ in 0..45 {
@@ -431,7 +454,7 @@ mod tests {
 
     #[test]
     fn adaptive_preset_does_not_react_to_brief_spikes() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
         // Mostly-fast frames with a periodic slow spike (scene cut, keyframe
         // noise): the EMA stays under budget, so only a quality upgrade is possible.
         for frame in 0..600u32 {
@@ -451,7 +474,7 @@ mod tests {
 
     #[test]
     fn adaptive_preset_switches_up_when_most_frames_are_slow() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
         // 29 of 30 frames over budget: even with occasional fast frames the
         // EMA stays over and adaptation must eventually fire.
         let mut switched = None;
@@ -475,7 +498,7 @@ mod tests {
 
     #[test]
     fn adaptive_preset_steps_down_only_with_sustained_headroom() {
-        let mut adaptive = AdaptivePreset::new(10, 60, true);
+        let mut adaptive = AdaptivePreset::new(10, 60, true, true);
         // budget 11.67ms; under-threshold is 50% = 5.83ms. 5ms qualifies.
         for _ in 0..299 {
             assert_eq!(
@@ -494,7 +517,7 @@ mod tests {
 
     #[test]
     fn adaptive_preset_respects_bounds_and_disabled() {
-        let mut adaptive = AdaptivePreset::new(12, 60, true);
+        let mut adaptive = AdaptivePreset::new(12, 60, true, true);
         for _ in 0..200 {
             assert_ne!(
                 adaptive.observe(20_000_000),
@@ -502,7 +525,7 @@ mod tests {
                 "never exceeds ceil 12"
             );
         }
-        let mut disabled = AdaptivePreset::new(10, 60, false);
+        let mut disabled = AdaptivePreset::new(10, 60, false, true);
         for _ in 0..400 {
             assert_eq!(
                 disabled.observe(20_000_000),
@@ -510,9 +533,32 @@ mod tests {
                 "disabled never switches"
             );
         }
-        let mut floored = AdaptivePreset::new(8, 60, true);
-        for _ in 0..400 {
-            assert_eq!(floored.observe(1_000_000), None, "never goes below floor 8");
+        for (rtc, floor) in [(true, 7), (false, 6)] {
+            let mut controller = AdaptivePreset::new(8, 60, true, rtc);
+            for _ in 0..1000 {
+                if let Some(next) = controller.observe(1_000_000) {
+                    controller.switched(next);
+                }
+            }
+            assert_eq!(controller.current, floor);
+        }
+    }
+
+    #[test]
+    fn adaptive_preset_requires_extra_headroom_to_retry_an_overloaded_preset() {
+        let mut controller = AdaptivePreset::new(8, 60, true, true);
+        for (cost, frames, expected) in [
+            (5_000_000, 300, 7),
+            (13_000_000, 45, 8),
+            (5_000_000, 900, 8),
+            (2_000_000, 400, 7),
+        ] {
+            for _ in 0..frames {
+                if let Some(next) = controller.observe(cost) {
+                    controller.switched(next);
+                }
+            }
+            assert_eq!(controller.current, expected);
         }
     }
 
@@ -521,7 +567,7 @@ mod tests {
         let Ok(mut encoder) = SvtAv1Encoder::new(500, 60, (64, 64)) else {
             return;
         };
-        encoder.adaptive = AdaptivePreset::new(10, 60, true);
+        encoder.adaptive = AdaptivePreset::new(10, 60, true, true);
         encoder.set_bitrate(600).unwrap();
         assert_eq!(encoder.adaptive.current, 10);
         let rgba = moving_frame(64, 64, 1);
