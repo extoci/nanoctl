@@ -173,7 +173,7 @@ static int allocate_input(NanoSvtAv1 *context) {
 
 /* library: explicit override path or NULL for platform defaults. */
 NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int preset,
-                              int realtime, const void *library) {
+                              int realtime, int bt709, const void *library) {
     if (width <= 0 || height <= 0 || kbps <= 0 || fps <= 0) return NULL;
     NanoSvtAv1 *context = calloc(1, sizeof(*context));
     if (!context) return NULL;
@@ -233,6 +233,7 @@ NanoSvtAv1 *nano_svt_av1_open(int width, int height, int kbps, int fps, int pres
     if (context->init_handle(&context->handle, &context->config) != EB_ErrorNone) goto fail;
     if (!context->handle) goto fail;
     configure(context, realtime);
+    if (bt709) context->config.matrix_coefficients = EB_CICP_MC_BT_709;
     if (start_encoder(context) != 0) goto fail;
     context->initialized = 1;
     if (allocate_input(context) != 0) goto fail;

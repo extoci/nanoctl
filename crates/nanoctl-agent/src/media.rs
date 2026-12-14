@@ -142,61 +142,120 @@ impl NativeVideoFrame {
     /// CPU fallback for scaling, quality probing, or a non-VideoToolbox encoder. The
     /// production unscaled hardware path must not call this: it is intentionally a copy.
     pub(crate) fn to_bgra_frame(&self) -> Result<Frame> {
-        use objc2_core_video::{
-            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-            CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-            CVPixelBufferUnlockBaseAddress,
-        };
-
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let mut raw = vec![0_u8; width * height * 4];
-        let access = CVPixelBufferLockFlags::ReadOnly;
-        if unsafe { CVPixelBufferLockBaseAddress(&self.pixels, access) } != 0 {
-            bail!("cannot lock captured NV12 pixel buffer");
-        }
-        let result = (|| {
-            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 0);
-            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 1);
-            let y_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 0);
-            let uv_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 1);
-            let y_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 0);
-            let uv_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 1);
-            if y_base.is_null()
-                || uv_base.is_null()
-                || y_stride < width
-                || uv_stride < width
-                || y_height < height
-                || uv_height < height.div_ceil(2)
-            {
-                bail!("captured NV12 planes are incomplete");
-            }
-            let y_plane =
-                unsafe { std::slice::from_raw_parts(y_base.cast::<u8>(), y_stride * y_height) };
-            let uv_plane =
-                unsafe { std::slice::from_raw_parts(uv_base.cast::<u8>(), uv_stride * uv_height) };
-            let image = yuv::YuvBiPlanarImage {
-                y_plane,
-                y_stride: y_stride as u32,
-                uv_plane,
-                uv_stride: uv_stride as u32,
-                width: self.width,
-                height: self.height,
-            };
+        let mut raw = vec![0_u8; self.width as usize * self.height as usize * 4];
+        self.with_nv12(|image| {
             yuv::yuv_nv12_to_bgra(
-                &image,
+                image,
                 &mut raw,
-                (width * 4) as u32,
+                self.width * 4,
                 yuv::YuvRange::Limited,
                 yuv::YuvStandardMatrix::Bt709,
                 yuv::YuvConversionMode::Balanced,
             )
-            .map_err(|error| anyhow!("captured NV12 to BGRA conversion failed: {error}"))?;
-            Ok(())
-        })();
-        unsafe { CVPixelBufferUnlockBaseAddress(&self.pixels, access) };
-        result?;
+            .map_err(|error| anyhow!("captured NV12 to BGRA conversion failed: {error}"))
+        })?;
         Ok(Frame::new(self.width, self.height, raw))
+    }
+
+    #[cfg(feature = "svt-av1")]
+    fn copy_nv12_into(&self, yuv: &mut I420Frame) -> Result<()> {
+        let width = yuv.width;
+        let height = yuv.height;
+        if (width, height) != (self.width as usize, self.height as usize) {
+            bail!("I420 destination dimensions do not match the captured frame");
+        }
+        self.with_nv12(|image| {
+            let (luma, chroma) = yuv.bytes.split_at_mut(width * height);
+            let (u, v) = chroma.split_at_mut(width * height / 4);
+            for (src, dst) in image
+                .y_plane
+                .chunks_exact(image.y_stride as usize)
+                .zip(luma.chunks_exact_mut(width))
+            {
+                dst.copy_from_slice(&src[..width]);
+            }
+            for (row, src) in image
+                .uv_plane
+                .chunks_exact(image.uv_stride as usize)
+                .take(height / 2)
+                .enumerate()
+            {
+                let start = row * (width / 2);
+                let u_row = &mut u[start..start + width / 2];
+                let v_row = &mut v[start..start + width / 2];
+                for col in 0..width / 2 {
+                    u_row[col] = src[2 * col];
+                    v_row[col] = src[2 * col + 1];
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn with_nv12(
+        &self,
+        read: impl FnOnce(&yuv::YuvBiPlanarImage<'_, u8>) -> Result<()>,
+    ) -> Result<()> {
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+            CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount,
+            CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        };
+
+        struct ReadLock<'a>(&'a objc2_core_video::CVPixelBuffer);
+        impl Drop for ReadLock<'_> {
+            fn drop(&mut self) {
+                // SAFETY: created only after a successful read lock on this buffer.
+                unsafe { CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly) };
+            }
+        }
+
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if CVPixelBufferGetPlaneCount(&self.pixels) != 2 {
+            bail!("expected two captured NV12 planes");
+        }
+        let access = CVPixelBufferLockFlags::ReadOnly;
+        if unsafe { CVPixelBufferLockBaseAddress(&self.pixels, access) } != 0 {
+            bail!("cannot lock captured NV12 pixel buffer");
+        }
+        let _lock = ReadLock(&self.pixels);
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 0);
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&self.pixels, 1);
+        let y_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 0);
+        let uv_height = CVPixelBufferGetHeightOfPlane(&self.pixels, 1);
+        let y_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 0);
+        let uv_base = CVPixelBufferGetBaseAddressOfPlane(&self.pixels, 1);
+        if y_base.is_null()
+            || uv_base.is_null()
+            || y_stride < width
+            || uv_stride < width.div_ceil(2) * 2
+            || y_height < height
+            || uv_height < height.div_ceil(2)
+        {
+            bail!("captured NV12 planes are incomplete");
+        }
+        let y_stride = u32::try_from(y_stride).context("NV12 luma stride too large")?;
+        let uv_stride = u32::try_from(uv_stride).context("NV12 chroma stride too large")?;
+        // SAFETY: the locked planes cover the validated rows, and the callback
+        // cannot retain a reference to either slice after the lock drops.
+        let y_plane =
+            unsafe { std::slice::from_raw_parts(y_base.cast::<u8>(), y_stride as usize * height) };
+        let uv_plane = unsafe {
+            std::slice::from_raw_parts(
+                uv_base.cast::<u8>(),
+                uv_stride as usize * height.div_ceil(2),
+            )
+        };
+        let image = yuv::YuvBiPlanarImage {
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            width: self.width,
+            height: self.height,
+        };
+        read(&image)
     }
 }
 
@@ -2489,6 +2548,7 @@ impl CaptureEncoder {
             && let Some(native) = captured.native.as_ref()
         {
             let encode_started = Instant::now();
+            let color_before = self.encoder.color_convert_ns();
             if let Some(encoded) = self.encoder.encode_native_macos(native)? {
                 let encoded_at = Instant::now();
                 if let Some(probe) = self.psnr.as_mut() {
@@ -2508,10 +2568,17 @@ impl CaptureEncoder {
                     encoded_at.duration_since(encode_started).as_nanos() as u64,
                     Ordering::Relaxed,
                 );
-                self.latest_frame
-                    .stats
-                    .native_zero_copy_encodes
-                    .fetch_add(1, Ordering::Relaxed);
+                if self.encoder.selected_hardware().is_some() {
+                    self.latest_frame
+                        .stats
+                        .native_zero_copy_encodes
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.latest_frame.stats.color_convert_ns.fetch_add(
+                        self.encoder.color_convert_ns().saturating_sub(color_before),
+                        Ordering::Relaxed,
+                    );
+                }
                 if encoded.bytes.is_empty() {
                     self.latest_frame
                         .stats

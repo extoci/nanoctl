@@ -15,6 +15,7 @@ unsafe extern "C" {
         fps: c_int,
         preset: c_int,
         realtime: c_int,
+        bt709: c_int,
         library: *const c_void,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
@@ -143,10 +144,17 @@ impl AdaptivePreset {
 struct Active {
     handle: NonNull<c_void>,
     dimensions: (u32, u32),
+    bt709: bool,
 }
 
 impl Active {
-    fn new(dimensions: (u32, u32), bitrate_kbps: u32, max_fps: u16, preset: c_int) -> Result<Self> {
+    fn new(
+        dimensions: (u32, u32),
+        bitrate_kbps: u32,
+        max_fps: u16,
+        preset: c_int,
+        bt709: bool,
+    ) -> Result<Self> {
         let (width, height) = dimensions;
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             bail!("SVT-AV1 dimensions must be non-zero and even");
@@ -176,6 +184,7 @@ impl Active {
                 max_fps.into(),
                 preset,
                 realtime(dimensions).into(),
+                bt709.into(),
                 library
                     .as_ref()
                     .map_or(std::ptr::null(), |path| path.as_ptr().cast()),
@@ -188,6 +197,7 @@ impl Active {
                 "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize"
             })?,
             dimensions,
+            bt709,
         })
     }
 
@@ -239,13 +249,15 @@ pub struct SvtAv1Encoder {
     pts: i64,
     yuv: Option<I420Frame>,
     color_convert_ns: u64,
+    #[cfg(target_os = "macos")]
+    direct_nv12: bool,
 }
 
 impl SvtAv1Encoder {
     pub fn new(bitrate_kbps: u32, max_fps: u16, dimensions: (u32, u32)) -> Result<Self> {
         let adaptive = AdaptivePreset::configured(dimensions, max_fps);
         Ok(Self {
-            active: Active::new(dimensions, bitrate_kbps, max_fps, adaptive.current)?,
+            active: Active::new(dimensions, bitrate_kbps, max_fps, adaptive.current, false)?,
             adaptive,
             bitrate_kbps,
             max_fps,
@@ -253,18 +265,27 @@ impl SvtAv1Encoder {
             pts: 0,
             yuv: None,
             color_convert_ns: 0,
+            #[cfg(target_os = "macos")]
+            direct_nv12: std::env::var("NANOCTL_SVT_AV1_DIRECT_NV12").as_deref() == Ok("1"),
         })
     }
 
-    fn encode_inner(&mut self, image: &RgbaFrame<'_>, format: PixelFormat) -> Result<EncodedFrame> {
-        let dimensions = (image.width(), image.height());
-        if self.active.dimensions != dimensions {
+    fn encode_planes(
+        &mut self,
+        dimensions: (u32, u32),
+        bt709: bool,
+        fill: impl FnOnce(&mut I420Frame) -> Result<()>,
+    ) -> Result<EncodedFrame> {
+        // The sequence header describes the matrix. ScreenCaptureKit supplies
+        // BT.709 while the existing CPU conversion uses BT.601 coefficients.
+        if self.active.dimensions != dimensions || self.active.bt709 != bt709 {
             let adaptive = AdaptivePreset::configured(dimensions, self.max_fps);
             self.active = Active::new(
                 dimensions,
                 self.bitrate_kbps,
                 self.max_fps,
                 adaptive.current,
+                bt709,
             )?;
             self.adaptive = adaptive;
             self.yuv = None;
@@ -278,7 +299,7 @@ impl SvtAv1Encoder {
             )?);
         }
         let yuv = self.yuv.as_mut().context("I420 buffer is unavailable")?;
-        yuv.read_pixels(image.as_raw(), format)?;
+        fill(yuv)?;
         self.color_convert_ns += color_started.elapsed().as_nanos() as u64;
 
         let keyframe = std::mem::take(&mut self.force_idr);
@@ -289,7 +310,7 @@ impl SvtAv1Encoder {
             && let Some(preset) = self.adaptive.observe(started.elapsed().as_nanos() as u64)
         {
             // Always deliver this frame, even if the optional switch fails.
-            match Active::new(dimensions, self.bitrate_kbps, self.max_fps, preset) {
+            match Active::new(dimensions, self.bitrate_kbps, self.max_fps, preset, bt709) {
                 Ok(next) => {
                     self.active = next;
                     self.adaptive.switched(preset);
@@ -325,6 +346,7 @@ impl FrameEncoder for SvtAv1Encoder {
             target_kbps,
             self.max_fps,
             self.adaptive.current,
+            self.active.bt709,
         )?;
         self.bitrate_kbps = target_kbps;
         self.force_idr = true;
@@ -340,11 +362,26 @@ impl FrameEncoder for SvtAv1Encoder {
         image: &RgbaFrame<'_>,
         format: PixelFormat,
     ) -> Result<EncodedFrame> {
-        self.encode_inner(image, format)
+        self.encode_planes(image.dimensions(), false, |yuv| {
+            yuv.read_pixels(image.as_raw(), format)
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn encode_native_macos(
+        &mut self,
+        frame: &super::NativeVideoFrame,
+    ) -> Result<Option<EncodedFrame>> {
+        // Direct capture uses a different color matrix and can change rate allocation.
+        if !self.direct_nv12 {
+            return Ok(None);
+        }
+        self.encode_planes(frame.dimensions(), true, |yuv| frame.copy_nv12_into(yuv))
+            .map(Some)
     }
 
     fn encode(&mut self, image: &RgbaFrame<'_>) -> Result<EncodedFrame> {
-        self.encode_inner(image, PixelFormat::Rgba)
+        self.encode_format(image, PixelFormat::Rgba)
     }
 
     fn software_backend(&self) -> (&'static str, &'static str) {

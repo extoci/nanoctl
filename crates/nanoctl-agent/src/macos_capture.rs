@@ -1147,6 +1147,29 @@ mod tests {
         (average, minimum)
     }
 
+    #[cfg(feature = "svt-av1")]
+    #[test]
+    fn direct_i420_copy_preserves_padded_rows_and_chroma_order() {
+        use super::super::I420Frame;
+        let (width, height) = (318, 178);
+        let surface = create_nv12_surface(width, height);
+        let pixels = width * height;
+        let input: Vec<u8> = (0..pixels * 3 / 2).map(|i| (i % 251) as u8).collect();
+        fill_nv12_surface(&surface, width, height, &input);
+        let frame = native_from_nv12_surface(&surface);
+        let mut wrong = I420Frame::new(width + 2, height).unwrap();
+        assert!(frame.copy_nv12_into(&mut wrong).is_err());
+        let mut output = I420Frame::new(width, height).unwrap();
+        frame.copy_nv12_into(&mut output).unwrap();
+        let (luma, chroma) = output.bytes.split_at(pixels);
+        assert_eq!(luma, &input[..pixels]);
+        let (u, v) = chroma.split_at(pixels / 4);
+        for (i, pair) in input[pixels..].chunks_exact(2).enumerate() {
+            assert_eq!([u[i], v[i]], pair);
+        }
+        assert!(frame.to_bgra_frame().is_ok());
+    }
+
     fn build_nv12_frame_pool(
         scene: BenchScene,
         width: u32,
