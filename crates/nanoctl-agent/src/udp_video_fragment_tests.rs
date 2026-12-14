@@ -176,12 +176,17 @@ fn video_fragmenter_matches_independent_wire_oracle_and_has_zero_steady_state_al
         // path is allocation-free. Only these writes are measured; constructor,
         // socket, pool, repair, FEC, and statistics costs are outside this claim.
         for part in 0..fragmenter.parts() {
-            fragmenter.write_part_into(part, &mut scratch);
+            fragmenter.write_datagram(part, 77, &mut scratch);
         }
         let before = crate::test_alloc::thread_allocation_snapshot();
         for part in 0..fragmenter.parts() {
-            fragmenter.write_part_into(part, &mut scratch);
-            assert_eq!(scratch, expected[usize::from(part)].as_ref());
+            let chunk = fragmenter.write_datagram(part, 77, &mut scratch);
+            let (header, message) = decode_packet(&scratch).unwrap();
+            assert_eq!(header.kind, PacketKind::Video);
+            assert_eq!(header.flags, u8::from(key));
+            assert_eq!(header.token, 77);
+            assert_eq!(message, expected[usize::from(part)].as_ref());
+            assert_eq!(chunk, &message[fragmenter.header_len()..]);
         }
         let after = crate::test_alloc::thread_allocation_snapshot();
         assert_eq!(

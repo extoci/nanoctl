@@ -39,12 +39,13 @@ const UDP_GAMEPAD_FEEDBACK_SEQUENCE_LEN: usize = 4;
 const UDP_GAMEPAD_FEEDBACK_LANES: usize = 8;
 
 // Video packets carry a compact sequence/flags header and optional fragment
-// indices. The fragmenter owns no payload storage: callers reuse one warmed
-// scratch buffer while repair/FEC copies live behind the UDP sink boundary.
+// indices. The fragmenter borrows the frame and writes directly into the
+// pooled datagram. Repair and FEC copies live behind the UDP sink boundary.
 const VIDEO_FLAG_KEYFRAME: u8 = 1;
 const VIDEO_FLAG_FRAGMENTED: u8 = 2;
 const VIDEO_FLAG_TIMESTAMP: u8 = 4;
 
+#[cfg(test)]
 pub(crate) const VIDEO_FRAGMENT_HEADER_MAX_LEN: usize = 5 + 4 + 8;
 
 pub(crate) struct VideoFragmenter<'a> {
@@ -129,10 +130,14 @@ impl<'a> VideoFragmenter<'a> {
     }
 
     #[inline]
-    pub(crate) fn write_part_into(&self, part: u16, dst: &mut Vec<u8>) {
+    fn part_payload(&self, part: u16) -> &'a [u8] {
         let start = usize::from(part) * self.chunk;
         let end = (start + self.chunk).min(self.data.len());
-        dst.clear();
+        &self.data[start..end]
+    }
+
+    #[inline]
+    fn append_part_into(&self, part: u16, chunk: &[u8], dst: &mut Vec<u8>) {
         dst.extend_from_slice(&self.seq.to_le_bytes());
         dst.push(self.flags);
         if self.parts > 1 {
@@ -142,7 +147,27 @@ impl<'a> VideoFragmenter<'a> {
         if self.timestamped {
             dst.extend_from_slice(&self.sent_ms.to_le_bytes());
         }
-        dst.extend_from_slice(&self.data[start..end]);
+        dst.extend_from_slice(chunk);
+    }
+
+    fn write_datagram(&self, part: u16, token: u64, dst: &mut Vec<u8>) -> &'a [u8] {
+        let chunk = self.part_payload(part);
+        begin_packet(
+            PacketKind::Video,
+            self.flags & VIDEO_FLAG_KEYFRAME,
+            token,
+            self.header_len() + chunk.len(),
+            dst,
+        );
+        self.append_part_into(part, chunk, dst);
+        chunk
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn write_part_into(&self, part: u16, dst: &mut Vec<u8>) {
+        dst.clear();
+        self.append_part_into(part, self.part_payload(part), dst);
     }
 }
 
@@ -710,6 +735,20 @@ impl VideoRepairCache {
         } else {
             (0, 1)
         };
+        self.remember_part(seq, part, parts_hint, message, now);
+    }
+
+    fn remember_part(
+        &mut self,
+        seq: u32,
+        part: u16,
+        parts_hint: usize,
+        message: &[u8],
+        now: Instant,
+    ) {
+        if message.len() < 5 || message.len() > REPAIR_SLAB_LEN {
+            return;
+        }
         if self.frames.back().is_none_or(|frame| frame.seq != seq) {
             while self
                 .frames
@@ -1994,13 +2033,11 @@ impl UdpVideoSink {
     pub async fn send_video_fragmenter(
         &self,
         fragmenter: &VideoFragmenter<'_>,
-        fragment_buf: &mut Vec<u8>,
-        is_keyframe: bool,
     ) -> std::io::Result<Option<u64>> {
         let Some(peer) = self.current_peer() else {
             return Ok(None);
         };
-        let flags = u8::from(is_keyframe);
+        let is_keyframe = fragmenter.flags & VIDEO_FLAG_KEYFRAME != 0;
         let mut datagram = checkout_pooled_packet(&self.packet_pool);
         let mut sent = 0_u64;
 
@@ -2020,15 +2057,8 @@ impl UdpVideoSink {
         };
 
         for part in 0..fec_parts {
-            fragmenter.write_part_into(part, fragment_buf);
-            let video_msg = fragment_buf.as_slice();
-            encode_packet_into(
-                PacketKind::Video,
-                flags,
-                self.token,
-                video_msg,
-                datagram.bytes.as_mut().unwrap(),
-            );
+            let chunk =
+                fragmenter.write_datagram(part, self.token, datagram.bytes.as_mut().unwrap());
             let datagram_len = datagram.len();
             self.pace_video(datagram_len, false).await;
             if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
@@ -2044,16 +2074,20 @@ impl UdpVideoSink {
             }
             sent += datagram_len as u64;
             let now = Instant::now();
-            self.repair.lock().unwrap().remember(video_msg, now);
-            if parity_count > 0
-                && let Some((seq, frag_key, part_idx, parts, chunk)) =
-                    parse_video_fragment_header(video_msg)
-            {
+            let video_msg = &datagram.as_slice()[UDP_HEADER_LEN..];
+            self.repair.lock().unwrap().remember_part(
+                fragmenter.seq,
+                part,
+                fec_parts_usize,
+                video_msg,
+                now,
+            );
+            if parity_count > 0 {
                 let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
-                    seq,
-                    frag_key,
-                    part_idx,
-                    parts,
+                    fragmenter.seq,
+                    is_keyframe,
+                    part,
+                    fec_parts,
                     chunk,
                     parity_count,
                 );
@@ -2062,7 +2096,7 @@ impl UdpVideoSink {
                     for payload in batch.iter() {
                         encode_packet_into(
                             PacketKind::VideoFec,
-                            flags,
+                            u8::from(is_keyframe),
                             self.token,
                             payload,
                             datagram.bytes.as_mut().unwrap(),
@@ -5735,7 +5769,7 @@ mod tests {
         let fragmenter = VideoFragmenter::new_with_sent_ms_for_test(21, true, &data, 64, 1234);
         let mut fragment_buf = Vec::new();
         let sent = batched
-            .send_video_fragmenter(&fragmenter, &mut fragment_buf, true)
+            .send_video_fragmenter(&fragmenter)
             .await
             .unwrap()
             .unwrap();
@@ -5784,13 +5818,7 @@ mod tests {
                 .unwrap(),
         );
         let sink = UdpVideoSink::new(host, Arc::new(RwLock::new(None)), 77);
-        let mut fragment_buf = Vec::new();
-        assert_eq!(
-            sink.send_video_fragmenter(fragmenter, &mut fragment_buf, true)
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(sink.send_video_fragmenter(fragmenter).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -5848,9 +5876,7 @@ mod tests {
                 seq = seq.wrapping_add(1);
                 sink.start_video_frame(fragmenter.wire_bytes(), 1_000_000, is_key);
                 let start = Instant::now();
-                sink.send_video_fragmenter(&fragmenter, &mut fragment_buf, is_key)
-                    .await
-                    .unwrap();
+                sink.send_video_fragmenter(&fragmenter).await.unwrap();
                 new_us.push(start.elapsed().as_nanos() as f64 / 1000.0);
                 sink.finish_video_frame();
             }
@@ -5868,6 +5894,132 @@ mod tests {
         }
 
         drain.abort();
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features media udp_transport::tests::benchmark_udp_single_copy_packetization -- --ignored --nocapture"]
+    fn benchmark_udp_single_copy_packetization() {
+        let workloads = [
+            ("1080p60 AV1 delta    ( 30 frags)", 30_usize, false),
+            ("1080p60 AV1 keyframe (150 frags)", 150_usize, true),
+            ("4K60    AV1 delta    ( 80 frags)", 80_usize, false),
+            ("4K60    AV1 keyframe (375 frags)", 375_usize, true),
+        ];
+
+        let mut seq = 1_u32;
+        let blocks = 4_usize;
+        let iters_per_block = 100_usize;
+
+        for (label, parts, is_key) in workloads {
+            let mut rng = 0x85eb_ca6b_u32;
+            let data: Vec<u8> = (0..parts * UDP_VIDEO_CHUNK)
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    rng as u8
+                })
+                .collect();
+            let flags = u8::from(is_key);
+            let session_id = 77_u64;
+            let mut fragment_buf = Vec::with_capacity(UDP_VIDEO_CHUNK + 32);
+            let mut datagram = Vec::with_capacity(UDP_HEADER_LEN + UDP_VIDEO_CHUNK + 32);
+            let mut old_repair = VideoRepairCache::default();
+            let mut new_repair = VideoRepairCache::default();
+            let mut old_us = Vec::with_capacity(blocks * iters_per_block);
+            let mut new_us = Vec::with_capacity(blocks * iters_per_block);
+
+            for b in 0..blocks {
+                let run_old = |seq: &mut u32,
+                               fragment_buf: &mut Vec<u8>,
+                               datagram: &mut Vec<u8>,
+                               repair: &mut VideoRepairCache,
+                               out: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let fragmenter = VideoFragmenter::new(*seq, is_key, &data, UDP_VIDEO_CHUNK);
+                        *seq = seq.wrapping_add(1);
+                        let now = Instant::now();
+                        let start = Instant::now();
+                        for part in 0..fragmenter.parts() {
+                            fragmenter.write_part_into(part, fragment_buf);
+                            let video_msg = fragment_buf.as_slice();
+                            encode_packet_into(
+                                PacketKind::Video,
+                                flags,
+                                session_id,
+                                video_msg,
+                                datagram,
+                            );
+                            std::hint::black_box(datagram.as_slice());
+                            repair.remember(video_msg, now);
+                            let parsed = parse_video_fragment_header(video_msg);
+                            std::hint::black_box(parsed);
+                        }
+                        out.push(start.elapsed().as_nanos() as f64 / 1000.0);
+                    }
+                };
+                let run_new = |seq: &mut u32,
+                               datagram: &mut Vec<u8>,
+                               repair: &mut VideoRepairCache,
+                               out: &mut Vec<f64>| {
+                    for _ in 0..iters_per_block {
+                        let fragmenter = VideoFragmenter::new(*seq, is_key, &data, UDP_VIDEO_CHUNK);
+                        *seq = seq.wrapping_add(1);
+                        let fec_parts = fragmenter.parts();
+                        let fec_parts_usize = usize::from(fec_parts);
+                        let now = Instant::now();
+                        let start = Instant::now();
+                        for part in 0..fec_parts {
+                            let chunk = fragmenter.write_datagram(part, session_id, datagram);
+                            std::hint::black_box(datagram.as_slice());
+                            let video_msg = &datagram[UDP_HEADER_LEN..];
+                            repair.remember_part(
+                                fragmenter.seq,
+                                part,
+                                fec_parts_usize,
+                                video_msg,
+                                now,
+                            );
+                            std::hint::black_box((fragmenter.seq, is_key, part, fec_parts, chunk));
+                        }
+                        out.push(start.elapsed().as_nanos() as f64 / 1000.0);
+                    }
+                };
+
+                if b % 2 == 0 {
+                    run_old(
+                        &mut seq,
+                        &mut fragment_buf,
+                        &mut datagram,
+                        &mut old_repair,
+                        &mut old_us,
+                    );
+                    run_new(&mut seq, &mut datagram, &mut new_repair, &mut new_us);
+                } else {
+                    run_new(&mut seq, &mut datagram, &mut new_repair, &mut new_us);
+                    run_old(
+                        &mut seq,
+                        &mut fragment_buf,
+                        &mut datagram,
+                        &mut old_repair,
+                        &mut old_us,
+                    );
+                }
+            }
+
+            old_us.sort_by(|a, b| a.total_cmp(b));
+            new_us.sort_by(|a, b| a.total_cmp(b));
+            let n = old_us.len();
+            let o50 = old_us[n / 2];
+            let o95 = old_us[(n * 95) / 100];
+            let n50 = new_us[n / 2];
+            let n95 = new_us[(n * 95) / 100];
+            println!(
+                "UDP_SINGLE_COPY {label} | old(2-copy) P50={o50:6.2}us P95={o95:6.2}us | new(1-copy) P50={n50:6.2}us P95={n95:6.2}us | speedup={:.2}x (P95 {:.2}x)",
+                o50 / n50.max(0.01),
+                o95 / n95.max(0.01),
+            );
+        }
     }
 }
 

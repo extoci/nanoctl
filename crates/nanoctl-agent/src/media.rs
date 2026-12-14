@@ -6141,10 +6141,6 @@ fn spawn_video_inner(
         let mut last_activity = Instant::now();
         let mut failed_since = None;
         let mut write_result = Ok(());
-        let mut fragment_buf = Vec::with_capacity(
-            crate::udp_transport::VIDEO_FRAGMENT_HEADER_MAX_LEN
-                + crate::udp_transport::UDP_VIDEO_CHUNK,
-        );
         'writer: loop {
             tokio::select! {
                 _ = stats_tick.tick() => writer_stats.log(),
@@ -6217,7 +6213,7 @@ fn spawn_video_inner(
                     sink.start_video_frame(wire_bytes, pacing_kbps, is_idr);
                     let delivery = async {
                         let Some(frame_sent) = sink
-                            .send_video_fragmenter(&fragmenter, &mut fragment_buf, is_idr)
+                            .send_video_fragmenter(&fragmenter)
                             .await?
                         else {
                             bail!("UDP peer is unavailable");
