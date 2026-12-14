@@ -2566,8 +2566,6 @@ impl FragmentedFrame {
         self.key = key;
         self.parts = parts;
         self.storage = storage;
-        self.storage
-            .resize(usize::from(parts) * VIDEO_FRAGMENT_STRIDE, 0);
         self.part_lengths[..usize::from(parts)].fill(0);
         self.received_parts.fill(0);
         self.count = 0;
@@ -2592,7 +2590,15 @@ impl FragmentedFrame {
             return false;
         }
         let start = part * VIDEO_FRAGMENT_STRIDE;
-        self.storage[start..start + payload.len()].copy_from_slice(payload);
+        // Reuse initialized bytes from the previous frame. Only zero a gap
+        // when a fragment arrives beyond the initialized prefix.
+        let end = start + payload.len();
+        if end <= self.storage.len() {
+            self.storage[start..end].copy_from_slice(payload);
+        } else {
+            self.storage.resize(start, 0);
+            self.storage.extend_from_slice(payload);
+        }
         self.part_lengths[part] = payload.len() as u16;
         self.received_parts[part / 64] |= 1u64 << (part % 64);
         self.count += 1;
@@ -2623,7 +2629,19 @@ impl FragmentedFrame {
     }
 
     fn finish(&mut self) -> Vec<u8> {
+        assert_eq!(self.count, self.parts);
         let parts = usize::from(self.parts);
+        // Only a short non-final fragment can leave a gap to compact.
+        if parts > 0
+            && self.part_lengths[..parts - 1]
+                .iter()
+                .all(|&len| usize::from(len) == VIDEO_FRAGMENT_STRIDE)
+        {
+            self.storage.truncate(
+                (parts - 1) * VIDEO_FRAGMENT_STRIDE + usize::from(self.part_lengths[parts - 1]),
+            );
+            return std::mem::take(&mut self.storage);
+        }
         let mut write = 0usize;
         for part in 0..parts {
             let len = usize::from(self.part_lengths[part]);
@@ -6130,6 +6148,29 @@ mod tests {
     }
 
     #[test]
+    fn recycled_frame_compacts_short_reordered_and_duplicate_parts() {
+        let mut frame = FragmentedFrame::empty();
+        let mut storage = vec![0xaa; VIDEO_FRAGMENT_STRIDE * 4];
+        let allocation = storage.as_ptr();
+        let chunks: [&[u8]; 4] = [b"abc", &[42; VIDEO_FRAGMENT_STRIDE], b"d", b"end"];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            frame.reset(false, 4, Instant::now(), storage);
+            for part in order {
+                assert!(frame.write_data(part, chunks[part]));
+                assert!(!frame.write_data(part, b"duplicate"));
+            }
+            storage = frame.finish();
+            assert_eq!(storage.as_ptr(), allocation);
+            assert_eq!(storage, chunks.concat());
+        }
+        storage.resize(VIDEO_FRAGMENT_STRIDE * 4, 0xbb);
+        frame.reset(false, 2, Instant::now(), storage);
+        assert!(frame.write_data(1, b"end"));
+        assert!(frame.write_data(0, chunks[1]));
+        assert_eq!(frame.finish(), [chunks[1], &b"end"[..]].concat());
+    }
+
+    #[test]
     fn reassembles_fragmented_frames_and_repairs_missing_part() {
         let t0 = Instant::now();
         let mut rx = VideoReassembler::new(true);
@@ -8020,6 +8061,55 @@ mod tests {
                     batch_us[(iters * 95) / 100],
                     single_us[iters / 2] / batch_us[iters / 2],
                 );
+            }
+        }
+
+        #[test]
+        #[ignore = "release benchmark for eager versus on-demand fragment initialization"]
+        fn benchmark_video_reassembler_zero_fill() {
+            for parts in [30, 80, 150, 230] {
+                let required = parts * VIDEO_FRAGMENT_STRIDE;
+                let payload: Vec<u8> = (0..required - 460)
+                    .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+                    .collect();
+                for cleared in [false, true] {
+                    let mut frame = FragmentedFrame::empty();
+                    let mut buffers = [Vec::with_capacity(required), Vec::with_capacity(required)];
+                    let mut samples = [Vec::new(), Vec::new()];
+                    for block in 0..6 {
+                        for mode in [block % 2, 1 - block % 2] {
+                            for _ in 0..200 {
+                                let mut storage = std::mem::take(&mut buffers[mode]);
+                                // A decoder returns a populated buffer. An empty buffer
+                                // models a first frame or a jump in frame size.
+                                if cleared {
+                                    storage.clear();
+                                }
+                                let start = Instant::now();
+                                if mode == 0 {
+                                    storage.resize(required, 0);
+                                }
+                                frame.reset(parts >= 150, parts as u16, start, storage);
+                                for (part, bytes) in
+                                    payload.chunks(VIDEO_FRAGMENT_STRIDE).enumerate()
+                                {
+                                    assert!(frame.write_data(part, bytes));
+                                }
+                                buffers[mode] = frame.finish();
+                                samples[mode].push(start.elapsed().as_nanos());
+                                assert_eq!(buffers[mode], payload);
+                            }
+                        }
+                    }
+                    for (label, mut times) in ["eager", "on-demand"].into_iter().zip(samples) {
+                        times.sort_unstable();
+                        eprintln!(
+                            "{parts} parts cleared={cleared} {label} P50={}ns P95={}ns",
+                            times[times.len() / 2],
+                            times[times.len() * 95 / 100],
+                        );
+                    }
+                }
             }
         }
     }
