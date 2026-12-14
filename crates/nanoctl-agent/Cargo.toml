@@ -46,6 +46,7 @@ media = [
   "udp",
 ]
 udp = []
+svt-av1 = ["media", "dep:pkg-config"]
 x264 = ["media", "dep:pkg-config"]
 
 [[bin]]
