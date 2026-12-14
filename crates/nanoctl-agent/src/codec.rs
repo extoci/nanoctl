@@ -1281,6 +1281,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a corpus and ffprobe packet sizes"]
+    fn padding_corpus() {
+        use std::{fs, hint::black_box, time::Instant};
+        let root = std::env::var("CORPUS").unwrap();
+        for scene in ["gaming", "text"] {
+            for (extension, codec) in [
+                ("h264", VideoCodec::H264),
+                ("openh264", VideoCodec::H264),
+                ("hevc", VideoCodec::Hevc),
+                ("obu", VideoCodec::Av1),
+            ] {
+                let path = format!("{root}/nbr-{scene}.{extension}");
+                let data = fs::read(&path).unwrap();
+                let mut offset = 0;
+                let mut stripped = Vec::new();
+                let mut padded = Vec::new();
+                let mut frames = Vec::new();
+                for size in fs::read_to_string(format!("{path}.sizes")).unwrap().split_whitespace() {
+                    let end = offset + size.parse::<usize>().unwrap();
+                    let mut frame = data[offset..end].to_vec();
+                    offset = end;
+                    let key = is_keyframe(codec, &frame);
+                    let original = frame.as_ptr();
+                    strip_padding_in_place(codec, &mut frame);
+                    assert_eq!(frame.as_ptr(), original);
+                    assert_eq!(key, is_keyframe(codec, &frame));
+                    assert!(!frame.is_empty());
+                    stripped.extend_from_slice(&frame);
+                    let mut injected = frame.clone();
+                    let pad: &[u8] = match codec {
+                        VideoCodec::H264 => &[0, 0, 0, 1, 12, 255, 128],
+                        VideoCodec::Hevc => &[0, 0, 0, 1, 76, 1, 255, 128],
+                        VideoCodec::Av1 => &[122, 1, 128],
+                    };
+                    injected.extend_from_slice(pad);
+                    padded.extend_from_slice(&injected);
+                    assert_eq!(strip_padding_in_place(codec, &mut injected), pad.len());
+                    assert_eq!(injected, frame);
+                    frames.push(frame);
+                }
+                assert_eq!(offset, data.len());
+                fs::write(format!("{path}.stripped"), &stripped).unwrap();
+                fs::write(format!("{path}.padded"), &padded).unwrap();
+                for candidate in [false, true] {
+                    let mut timings = Vec::new();
+                    for _ in 0..101 {
+                        let start = Instant::now();
+                        for frame in &mut frames {
+                            if candidate {
+                                black_box(strip_padding_in_place(codec, black_box(frame)));
+                            }
+                            black_box(is_keyframe(codec, black_box(frame)));
+                        }
+                        timings.push(start.elapsed().as_nanos() / frames.len() as u128);
+                    }
+                    timings.sort_unstable();
+                    eprintln!("{scene} {extension} frames={} bytes={} removed={} unpadded candidate={candidate} ns/frame={} p95={}",
+                        frames.len(), offset, offset - stripped.len(), timings[50], timings[95]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn strip_padding_removes_av1_obu_padding_losslessly() {
         let td = vec![0x12, 0x00]; // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
         let seq = vec![0x0a, 0x03, 0x01, 0x02, 0x03]; // OBU_SEQUENCE_HEADER (type=1, size=3)
