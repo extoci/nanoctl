@@ -325,6 +325,7 @@ fn next_av1_obu(bytes: &[u8], offset: usize) -> Result<(u8, usize, usize)> {
 #[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1AccessUnit {
+    first_padding: Option<usize>,
     /// Byte range of the first non-empty `OBU_SEQUENCE_HEADER` (including OBU header/size), if any.
     pub sequence_header: Option<std::ops::Range<usize>>,
     /// Byte offset immediately after a leading `OBU_TEMPORAL_DELIMITER`, or `0`.
@@ -341,6 +342,7 @@ pub fn inspect_av1_access_unit(bytes: &[u8]) -> Result<Av1AccessUnit> {
         bail!("AV1 temporal unit exceeds the size limit");
     }
     let mut info = Av1AccessUnit {
+        first_padding: None,
         sequence_header: None,
         temporal_delimiter_end: 0,
         coded_keyframe: false,
@@ -351,6 +353,7 @@ pub fn inspect_av1_access_unit(bytes: &[u8]) -> Result<Av1AccessUnit> {
         let (obu_type, payload_start, end) = next_av1_obu(bytes, offset)?;
         let payload_len = end - payload_start;
         match obu_type {
+            AV1_OBU_PADDING if info.first_padding.is_none() => info.first_padding = Some(offset),
             AV1_OBU_TEMPORAL_DELIMITER if offset == 0 => {
                 info.temporal_delimiter_end = end;
             }
@@ -452,41 +455,25 @@ pub fn prepend_av1_sequence_header_at(
     access_unit[insert_at..insert_at + seq_len].copy_from_slice(sequence_header);
 }
 
-fn strip_av1_padding_in_place(bytes: &mut Vec<u8>) -> usize {
-    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-        return 0;
-    }
-    let mut offset = 0_usize;
-    let mut first_padding = None;
-    while offset < bytes.len() {
-        let Ok((obu_type, _, end)) = next_av1_obu(bytes, offset) else {
-            return 0;
-        };
-        if obu_type == AV1_OBU_PADDING && first_padding.is_none() {
-            first_padding = Some(offset);
-        }
-        offset = end;
-    }
-    let Some(first) = first_padding else {
-        return 0;
+/// Validate before moving bytes, and refresh header offsets after compaction.
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub fn prepare_av1_access_unit(bytes: &mut Vec<u8>) -> Result<Av1AccessUnit> {
+    let info = inspect_av1_access_unit(bytes)?;
+    let Some(first) = info.first_padding else {
+        return Ok(info);
     };
     let mut write = first;
     let mut read = first;
     while read < bytes.len() {
-        let Ok((obu_type, _, end)) = next_av1_obu(bytes, read) else {
-            return 0;
-        };
+        let (obu_type, _, end) = next_av1_obu(bytes, read)?;
         if obu_type != AV1_OBU_PADDING {
-            if write != read {
-                bytes.copy_within(read..end, write);
-            }
+            bytes.copy_within(read..end, write);
             write += end - read;
         }
         read = end;
     }
-    let removed = bytes.len() - write;
     bytes.truncate(write);
-    removed
+    inspect_av1_access_unit(bytes)
 }
 
 #[inline]
@@ -498,29 +485,28 @@ fn annex_b_nal_start(bytes: &[u8], sc_pos: usize) -> usize {
     }
 }
 
-fn strip_annex_b_filler_in_place(bytes: &mut Vec<u8>, is_filler: fn(u8) -> bool) -> usize {
-    if bytes.len() < 4 || bytes.len() > 32 * 1024 * 1024 {
-        return 0;
+fn prepare_annex_b(
+    bytes: &mut Vec<u8>,
+    is_key: impl Fn(u8) -> bool,
+    is_filler: impl Fn(u8) -> bool,
+) -> bool {
+    let mut key = false;
+    let mut filler = false;
+    if visit_annex_b_nal_headers(bytes, |header| {
+        key |= is_key(header);
+        filler |= is_filler(header);
+    })
+    .is_err()
+    {
+        return false;
     }
-    let mut has_filler = false;
-    let mut scan = 0_usize;
-    while let Some(pos) = find_start_code(bytes, scan) {
-        let header_pos = pos + 3;
-        let Some(&header) = bytes.get(header_pos) else {
-            return 0;
-        };
-        if is_filler(header) {
-            has_filler = true;
-        }
-        scan = header_pos + 1;
-    }
-    if !has_filler {
-        return 0;
+    if !filler {
+        return key;
     }
 
     let len = bytes.len();
     let Some(mut cur_sc) = find_start_code(bytes, 0) else {
-        return 0;
+        return false;
     };
     let mut cur_start = annex_b_nal_start(bytes, cur_sc);
     let mut write = cur_start;
@@ -545,27 +531,29 @@ fn strip_annex_b_filler_in_place(bytes: &mut Vec<u8>, is_filler: fn(u8) -> bool)
             None => break,
         }
     }
-    let removed = len - write;
     bytes.truncate(write);
-    removed
+    key
 }
 
-/// Losslessly removes zero-information bitstream padding (`OBU_PADDING` for AV1,
-/// filler NAL type 12 for H.264, `FD_NUT` type 38 for HEVC) in place without
-/// allocating. Returns the number of bytes removed.
+/// Classify the frame and look for padding in the same header walk.
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
-pub fn strip_padding_in_place(codec: VideoCodec, bytes: &mut Vec<u8>) -> usize {
+pub fn prepare_access_unit(codec: VideoCodec, bytes: &mut Vec<u8>) -> bool {
     match codec {
-        VideoCodec::Av1 => strip_av1_padding_in_place(bytes),
-        VideoCodec::H264 => strip_annex_b_filler_in_place(bytes, |h| (h & 0x1f) == 12),
-        VideoCodec::Hevc => strip_annex_b_filler_in_place(bytes, |h| ((h >> 1) & 0x3f) == 38),
+        VideoCodec::H264 => prepare_annex_b(bytes, |h| h & 0x1f == 5, |h| h & 0x1f == 12),
+        VideoCodec::Hevc => prepare_annex_b(
+            bytes,
+            |h| (16..=21).contains(&((h >> 1) & 0x3f)),
+            |h| (h >> 1) & 0x3f == 38,
+        ),
+        VideoCodec::Av1 => prepare_av1_access_unit(bytes)
+            .is_ok_and(|info| info.sequence_header.is_some() && info.coded_keyframe),
     }
 }
 
 /// Whether an encoded access unit starts with a coded keyframe, even if the
 /// encoder omitted in-band sequence headers (e.g. a forced AV1 IDR from a
 /// Windows MFT that needs cached parameter sets prepended).
-#[cfg_attr(not(all(feature = "media", windows)), allow(dead_code))]
+#[cfg(test)]
 pub fn is_coded_keyframe(codec: VideoCodec, bytes: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 | VideoCodec::Hevc => is_keyframe(codec, bytes),
@@ -1280,6 +1268,30 @@ mod tests {
         }
     }
 
+    fn strip_padding_in_place(codec: VideoCodec, bytes: &mut Vec<u8>) -> usize {
+        let len = bytes.len();
+        let key = is_keyframe(codec, bytes);
+        assert_eq!(prepare_access_unit(codec, bytes), key);
+        len - bytes.len()
+    }
+
+    #[test]
+    fn padding_only_and_truncated_units() {
+        for (codec, mut bytes) in [
+            (VideoCodec::H264, vec![0, 0, 1, 12, 255, 128]),
+            (VideoCodec::Hevc, vec![0, 0, 1, 76, 1, 128]),
+            (VideoCodec::Av1, vec![122, 1, 128]),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed.extend_from_slice(&[0, 0, 1]);
+            let original = malformed.clone();
+            assert!(!prepare_access_unit(codec, &mut malformed));
+            assert_eq!(malformed, original);
+            assert!(!prepare_access_unit(codec, &mut bytes));
+            assert!(bytes.is_empty());
+        }
+    }
+
     #[test]
     fn strip_padding_removes_av1_obu_padding_losslessly() {
         let td = vec![0x12, 0x00]; // OBU_TEMPORAL_DELIMITER (type=2, has_size=1, size=0)
@@ -1304,6 +1316,12 @@ mod tests {
         assert_eq!(removed, pad.len() * 2);
         assert_eq!(padded, clean);
         assert!(is_keyframe(VideoCodec::Av1, &padded));
+
+        // Media Foundation uses these offsets to cache the sequence header.
+        let mut leading_padding = [pad.as_slice(), clean.as_slice()].concat();
+        let info = prepare_av1_access_unit(&mut leading_padding).unwrap();
+        assert_eq!(info.temporal_delimiter_end, td.len());
+        assert_eq!(&leading_padding[info.sequence_header.unwrap()], &seq);
 
         // Second pass is a no-op fast path.
         assert_eq!(strip_padding_in_place(VideoCodec::Av1, &mut padded), 0);
