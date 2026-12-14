@@ -209,6 +209,39 @@ fn video_fragmenter_matches_independent_wire_oracle_and_has_zero_steady_state_al
 }
 
 #[test]
+#[ignore = "paired desktop corpus test"]
+fn export_wire_corpus() {
+    use std::{fs, io::Write};
+    let root = std::env::var("CORPUS").unwrap();
+    for scene in ["gaming", "text"] {
+        let path = format!("{root}/nbr-{scene}.openh264");
+        let bytes = fs::read(&path).unwrap();
+        let mut output = fs::File::create(format!("{path}.packets")).unwrap();
+        let (mut offset, mut before, mut after) = (0, 0, 0);
+        for (seq, size) in fs::read_to_string(format!("{path}.sizes")).unwrap().split_whitespace().enumerate() {
+            let end = offset + size.parse::<usize>().unwrap();
+            let fragmenter = VideoFragmenter::new(seq as u32, seq == 0, &bytes[offset..end], UDP_VIDEO_CHUNK);
+            let mut packet = Vec::new();
+            let mut wire = 0;
+            for part in 0..fragmenter.parts() {
+                let chunk = fragmenter.write_datagram(part, 77, &mut packet);
+                let (_, message) = decode_packet(&packet).unwrap();
+                before += UDP_HEADER_LEN + 5 + 4 * usize::from(fragmenter.parts() > 1)
+                    + 8 * usize::from(seq.is_multiple_of(16)) + chunk.len();
+                wire += packet.len();
+                output.write_all(&(message.len() as u16).to_le_bytes()).unwrap();
+                output.write_all(message).unwrap();
+            }
+            assert_eq!(wire, fragmenter.wire_bytes());
+            after += wire;
+            offset = end;
+        }
+        assert_eq!(offset, bytes.len());
+        eprintln!("{scene}: {before} -> {after}");
+    }
+}
+
+#[test]
 fn video_fragmenter_production_constructor_writes_one_fresh_timestamp_per_frame() {
     let payload = vec![0x5a; 2 * UDP_VIDEO_CHUNK + 19];
     for (seq, is_keyframe, expect_timestamp) in

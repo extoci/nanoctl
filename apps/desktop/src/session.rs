@@ -6341,6 +6341,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "paired agent corpus test"]
+    fn import_wire_corpus() {
+        use std::fs;
+        let root = std::env::var("CORPUS").unwrap();
+        for scene in ["gaming", "text"] {
+            let path = format!("{root}/nbr-{scene}.openh264");
+            let bytes = fs::read(&path).unwrap();
+            let packets = fs::read(format!("{path}.packets")).unwrap();
+            for reverse in [false, true] {
+                let mut rx = VideoReassembler::new(true);
+                let start = Instant::now();
+                let mut input = packets.as_slice();
+                let mut offset = 0;
+                let mut frames = 0;
+                for (seq, size) in fs::read_to_string(format!("{path}.sizes")).unwrap().split_whitespace().enumerate() {
+                    let end = offset + size.parse::<usize>().unwrap();
+                    let mut parts = Vec::new();
+                    while !input.is_empty() && u32::from_le_bytes(input[2..6].try_into().unwrap()) == seq as u32 {
+                        let len = u16::from_le_bytes(input[..2].try_into().unwrap()) as usize;
+                        parts.push(&input[2..2 + len]);
+                        input = &input[2 + len..];
+                    }
+                    if reverse { parts.reverse(); }
+                    let now = start + Duration::from_millis(seq as u64 * 17);
+                    let mut actions = VideoActions::new();
+                    for part in parts {
+                        actions.extend(rx.receive(part, now));
+                    }
+                    assert_eq!(actions, decode_actions(seq as u32, bytes[offset..end].to_vec(), seq == 0));
+                    offset = end;
+                    frames += 1;
+                }
+                assert!(input.is_empty());
+                assert_eq!(offset, bytes.len());
+                eprintln!("{scene} reverse={reverse}: {frames} frames {offset} bytes");
+            }
+        }
+    }
+
+    #[test]
     fn reassembles_fragmented_frames_and_repairs_missing_part() {
         let t0 = Instant::now();
         let mut rx = VideoReassembler::new(true);
