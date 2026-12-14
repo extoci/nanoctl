@@ -1,0 +1,27 @@
+name: Windows D3D11 upload verification
+on:
+  push:
+    branches: [devin/windows-mapped-proof]
+permissions:
+  contents: read
+jobs:
+  readback:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.96.1
+      - name: Verify capture policy, fallback and moving workloads
+        shell: bash
+        working-directory: crates/nanoctl-agent
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --features media,udp -- --test-threads=1 gpu_capture gpu_direct device_loss nv12::tests isolated_gpu
+          cargo test --locked --release --features media,udp -- --test-threads=1 --ignored --nocapture benchmark_resize_thread_scaling benchmark_thread_scaling benchmark_strided_nv12_direct_upload
+      - name: Verify mapped D3D11 bytes
+        working-directory: crates/nanoctl-agent
+        run: cargo test --locked --release --features media,udp mapped_nv12_round_trip -- --ignored --nocapture
