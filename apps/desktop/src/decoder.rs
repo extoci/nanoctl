@@ -1693,12 +1693,17 @@ pub(crate) fn avcc_into(
     scan.changed
 }
 
+// Avoid competing for VideoToolbox startup during the timed H.264 prewarm.
+#[cfg(test)]
+static DECODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod prewarm_tests {
     use super::*;
 
     #[test]
     fn warmup_fixtures_are_decodable_keyframes() {
+        let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         prewarm_h264_decoder().expect("H.264 warmup fixture should decode");
     }
 }
@@ -2351,6 +2356,41 @@ mod tests {
         assert!(avcc_into(&res_change, Codec::Hevc, &mut params, &mut out));
         assert!(params.is_complete(Codec::Hevc));
         assert_eq!(params.sps.as_deref(), Some(&[0x42, 1, 21][..]));
+    }
+
+    #[test]
+    fn svt_av1_encoder_output_decodes_through_videotoolbox() {
+        // Captured from media-bench, 320x180 gaming, 12 low-delay temporal units.
+        let stream = include_bytes!("../assets/svt-av1-fixture.av1");
+        let units = av1_temporal_units(stream);
+        assert_eq!(units.len(), 12);
+        assert_eq!(
+            units.iter().map(|unit| unit.len()).sum::<usize>(),
+            stream.len()
+        );
+        let (info, _, _) = av1_configuration(units[0]).expect("SVT sequence header");
+        assert_eq!((info.width, info.height, info.bitdepth), (320, 180, 8));
+        let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !Codec::Av1.hardware() {
+            eprintln!("verified fixture only, AV1 hardware decode unsupported");
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut decoder = Decoder::new(Codec::Av1, tx);
+        for (index, unit) in units.iter().enumerate() {
+            decoder
+                .decode(unit, index == 0, index as u32 + 1)
+                .unwrap_or_else(|error| panic!("submission {index} failed: {error}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for index in 0..units.len() {
+            let SendFrame(pixel) = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("missing output {index}: {error}"))
+                .unwrap_or_else(|error| panic!("decode {index} failed: {error}"));
+            assert_eq!((pixel.get_width(), pixel.get_height()), (320, 180));
+        }
     }
 
     #[test]
