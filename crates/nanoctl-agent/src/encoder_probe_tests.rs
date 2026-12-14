@@ -6,6 +6,35 @@ use std::sync::mpsc;
 const WAIT: Duration = Duration::from_secs(5);
 const DEADLINE: Duration = Duration::from_millis(50);
 
+#[cfg(feature = "svt-av1")]
+#[test]
+fn software_av1_probe_requires_an_explicit_request_and_no_native_av1() {
+    use crate::config::CodecPreference;
+    use EncoderPreference::{Auto, Hardware, Software};
+
+    for encoder in [Auto, Software] {
+        assert!(should_probe_svt(encoder, CodecPreference::Av1, &[]));
+        assert!(should_probe_svt(
+            encoder,
+            CodecPreference::Av1,
+            &[VideoCodec::Hevc]
+        ));
+        assert!(!should_probe_svt(
+            encoder,
+            CodecPreference::Av1,
+            &[VideoCodec::Av1]
+        ));
+        for codec in [
+            CodecPreference::Auto,
+            CodecPreference::Hevc,
+            CodecPreference::H264,
+        ] {
+            assert!(!should_probe_svt(encoder, codec, &[]));
+        }
+    }
+    assert!(!should_probe_svt(Hardware, CodecPreference::Av1, &[]));
+}
+
 struct BufferedProbe {
     owner: std::thread::ThreadId,
     calls: Rc<Cell<usize>>,

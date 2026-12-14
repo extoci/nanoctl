@@ -4059,6 +4059,19 @@ pub fn ensure_codecs_probed(preference: EncoderPreference) {
     });
 }
 
+#[cfg(feature = "svt-av1")]
+fn should_probe_svt(
+    encoder: EncoderPreference,
+    codec: crate::config::CodecPreference,
+    available: &[VideoCodec],
+) -> bool {
+    // A host without hardware HEVC or AV1 may still have fast hardware H.264.
+    // Only replace that default when the operator asks for AV1.
+    matches!(codec, crate::config::CodecPreference::Av1)
+        && encoder != EncoderPreference::Hardware
+        && !available.contains(&VideoCodec::Av1)
+}
+
 /// Warms each advanced codec with a validated initial access unit on its native owner.
 /// H.264 is always included because a software fallback backs it.
 pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
@@ -4098,6 +4111,24 @@ pub fn probe_codecs(preference: EncoderPreference) -> Vec<VideoCodec> {
                     tracing::debug!(codec = codec.id(), %error, "hardware encoder unavailable")
                 }
             }
+        }
+    }
+    #[cfg(feature = "svt-av1")]
+    if should_probe_svt(preference, crate::codec::host_preference(), &codecs) {
+        let probe = native_encoder_owner::probe("svt-av1", || {
+            let mut encoder = svt_av1_encoder::SvtAv1Encoder::new(1_000, 30, (1_280, 720))?;
+            warm_encoder_probe(&mut encoder, VideoCodec::Av1)
+        });
+        match probe {
+            Ok(()) => {
+                tracing::info!(
+                    codec = "av1",
+                    backend = "svt-av1",
+                    "software encoder available"
+                );
+                codecs.insert(0, VideoCodec::Av1);
+            }
+            Err(error) => tracing::debug!(%error, "SVT-AV1 software encoder unavailable"),
         }
     }
     codecs.push(VideoCodec::H264);

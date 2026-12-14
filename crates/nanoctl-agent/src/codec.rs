@@ -63,8 +63,8 @@ pub fn host_preference() -> CodecPreference {
 }
 
 /// Codecs this host can currently encode, most efficient first. H.264 is always available
-/// because a software encoder backs it; HEVC and AV1 are recorded only after a native hardware
-/// encoder opened successfully, and are withdrawn again when that encoder fails mid-session.
+/// because a software encoder backs it. HEVC and AV1 require a successful probe
+/// and are withdrawn when all permitted backends fail mid-session.
 pub fn host_codecs() -> Vec<VideoCodec> {
     let mut codecs = HOST_CODECS
         .read()
