@@ -1,0 +1,69 @@
+name: Windows SVT library path verification
+on:
+  push:
+    branches: [devin/verify-svt-win-path]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: crates/nanoctl-agent
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.96.1
+      - name: Install signed UCRT64 SVT package
+        run: |
+          & C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --needed --noconfirm mingw-w64-ucrt-x86_64-svt-av1'
+      - name: Build the exact merged encoder with SVT enabled
+        env:
+          NANOCTL_SVT_AV1_INCLUDE: 'C:\msys64\ucrt64\include'
+        run: cargo build --release --locked --features svt-av1,udp --bin nanoctl
+      - name: Compare gaming bitstreams and reject a missing override
+        shell: python
+        run: |
+          import hashlib, json, os, shutil, subprocess
+          from pathlib import Path
+
+          binary = Path("target/release/nanoctl.exe").resolve()
+          source = Path("C:/msys64/ucrt64/bin")
+          dll = next(source.glob("libSvtAv1Enc-*.dll"))
+          for pattern in ("libwinpthread*.dll", "libgcc*.dll", "libstdc++*.dll"):
+              for dep in source.glob(pattern):
+                  shutil.copy(dep, binary.parent)
+          default = binary.with_name("SvtAv1Enc.dll")
+          override = Path("映像 test").resolve() / "écran.dll"
+          override.parent.mkdir()
+          shutil.copy(dll, override)
+          key = "NANOCTL_SVT_AV1_LIBRARY"
+          expected = None
+          for case, path in [("unicode", override), ("ordinary", dll), ("unset", None), ("empty", ""), ("missing", override.with_name("不存在.dll"))]:
+              if case == "unset":
+                  shutil.copy(dll, default)
+              env = os.environ.copy()
+              if path is not None:
+                  env[key] = str(path)
+              out = Path(case + ".av1")
+              p = subprocess.run([binary, "--config", "test.toml", "media-bench", "--codec", "av1",
+                  "--encoder", "software", "--width", "1920", "--height", "1080", "--fps", "60",
+                  "--seed", "1", "--frames", "90", "--bitrate-kbps", "15000", "--json",
+                  "--bitstream-out", out], env=env, capture_output=True, timeout=150)
+              if case == "missing":
+                  assert p.returncode and key.encode() in p.stderr, p.stderr[-1000:]
+                  print("Missing override rejected with default DLL present")
+                  continue
+              assert p.returncode == 0, p.stderr[-2000:]
+              report = json.loads(p.stdout)
+              stream = out.read_bytes()
+              print(case, report["backend"], report["frames"], len(stream), hashlib.sha256(stream).hexdigest())
+              assert report["generated_frames"] == report["frames"] == 90
+              assert len(stream) == report["encoded_bytes"] > 0
+              if expected is None:
+                  expected = stream
+              assert stream == expected
