@@ -126,8 +126,8 @@ struct CachedStagingTexture {
 pub struct GpuDevice {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
+    video_device: Option<ID3D11VideoDevice>,
+    video_context: Option<ID3D11VideoContext>,
     context_lock: Mutex<()>,
     video_processor: Mutex<Option<CachedVideoProcessor>>,
     readback_staging: Mutex<Option<CachedStagingTexture>>,
@@ -162,12 +162,10 @@ impl GpuDevice {
                     }
                 }
             }
-            let video_device = device
-                .cast::<ID3D11VideoDevice>()
-                .context("D3D11 device does not expose video processing")?;
-            let video_context = context
-                .cast::<ID3D11VideoContext>()
-                .context("D3D11 context does not expose video processing")?;
+            // Proof branch only. WARP exposes texture readback but lacks video interfaces.
+            // Require those interfaces at each use so an unexpected conversion fails hard.
+            let video_device = device.cast::<ID3D11VideoDevice>().ok();
+            let video_context = context.cast::<ID3D11VideoContext>().ok();
             Ok(Arc::new(Self {
                 device,
                 context,
@@ -391,10 +389,15 @@ impl GpuDevice {
         };
         let enumerator = unsafe {
             self.video_device
+                .as_ref()
+                .expect("readback proof must never invoke video processing")
                 .CreateVideoProcessorEnumerator(&content)
                 .or_else(|_| {
                     content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-                    self.video_device.CreateVideoProcessorEnumerator(&content)
+                    self.video_device
+                        .as_ref()
+                        .expect("readback proof must never invoke video processing")
+                        .CreateVideoProcessorEnumerator(&content)
                 })
                 .context("cannot create a D3D11 video processor enumerator")?
         };
@@ -415,6 +418,8 @@ impl GpuDevice {
         }
         let processor = unsafe {
             self.video_device
+                .as_ref()
+                .expect("readback proof must never invoke video processing")
                 .CreateVideoProcessor(&enumerator, 0)
                 .context("cannot create a D3D11 video processor")?
         };
@@ -438,28 +443,29 @@ impl GpuDevice {
             let _guard = self.lock_context();
             unsafe {
                 self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
                     .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
                 self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
                     .VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
                 self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
                     .VideoProcessorSetOutputColorSpace(&processor, &output_color);
-                self.video_context.VideoProcessorSetStreamSourceRect(
-                    &processor,
-                    0,
-                    true,
-                    Some(&input_rect),
-                );
-                self.video_context.VideoProcessorSetStreamDestRect(
-                    &processor,
-                    0,
-                    true,
-                    Some(&output_rect),
-                );
-                self.video_context.VideoProcessorSetOutputTargetRect(
-                    &processor,
-                    true,
-                    Some(&output_rect),
-                );
+                self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
+                    .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&input_rect));
+                self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
+                    .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&output_rect));
+                self.video_context
+                    .as_ref()
+                    .expect("readback proof must never invoke video processing")
+                    .VideoProcessorSetOutputTargetRect(&processor, true, Some(&output_rect));
             }
         }
         let generation = NEXT_VP_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -492,12 +498,15 @@ impl GpuDevice {
         };
         let mut input_view = None;
         unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                input,
-                enumerator,
-                &input_view_desc,
-                Some(&mut input_view),
-            )?;
+            self.video_device
+                .as_ref()
+                .expect("readback proof must never invoke video processing")
+                .CreateVideoProcessorInputView(
+                    input,
+                    enumerator,
+                    &input_view_desc,
+                    Some(&mut input_view),
+                )?;
         }
         input_view.context("D3D11 input view creation returned no view")
     }
@@ -515,12 +524,15 @@ impl GpuDevice {
         };
         let mut output_view = None;
         unsafe {
-            self.video_device.CreateVideoProcessorOutputView(
-                output,
-                enumerator,
-                &output_view_desc,
-                Some(&mut output_view),
-            )?;
+            self.video_device
+                .as_ref()
+                .expect("readback proof must never invoke video processing")
+                .CreateVideoProcessorOutputView(
+                    output,
+                    enumerator,
+                    &output_view_desc,
+                    Some(&mut output_view),
+                )?;
         }
         output_view.context("D3D11 output view creation returned no view")
     }
@@ -546,12 +558,11 @@ impl GpuDevice {
         };
         let _guard = self.lock_context();
         unsafe {
-            let result = self.video_context.VideoProcessorBlt(
-                processor,
-                output_view,
-                0,
-                std::slice::from_ref(&stream),
-            );
+            let result = self
+                .video_context
+                .as_ref()
+                .expect("readback proof must never invoke video processing")
+                .VideoProcessorBlt(processor, output_view, 0, std::slice::from_ref(&stream));
             let _input_view = ManuallyDrop::take(&mut stream.pInputSurface);
             result.context("D3D11 BGRA to NV12 conversion failed")?;
             // Flush queued video-processor work so an asynchronous hardware MFT
