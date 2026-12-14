@@ -126,6 +126,7 @@ pub struct RateController {
     hold_delay_cut_until: Option<Instant>,
     last_congestion: Option<Instant>,
     congestion_rate: Option<f64>,
+    loss_ceiling: Option<(f64, Instant)>,
     pre_probe_rate: Option<f64>,
     proven_rate: Option<f64>,
     last_cautious_step: Option<Instant>,
@@ -168,6 +169,7 @@ impl RateController {
             hold_delay_cut_until: None,
             last_congestion: None,
             congestion_rate: None,
+            loss_ceiling: None,
             pre_probe_rate: None,
             proven_rate: None,
             last_cautious_step: None,
@@ -678,6 +680,32 @@ impl RateController {
                             .min(self.congestion_rate.unwrap_or(f64::MAX)),
                     );
                 }
+                // Loss measured together with a standing queue is positive
+                // evidence capacity sits below the rate that produced it —
+                // transient loss arrives without queue evidence and must not
+                // set a ceiling. The ceiling converges down across repeated
+                // slams, mirroring how the floor memory converges: each crash
+                // tightens the proven-unsafe bound. Probing then cannot
+                // multiply straight back through the rate that just crashed,
+                // which is what recreates the slam cycle every recovery.
+                if loss >= 0.03 && delay.excess >= Duration::from_millis(30) {
+                    // Only the first cut of a congestion episode carries ceiling
+                    // evidence: the chain of cuts that follows is one collapse
+                    // whose later rates are reduced versions of the same event —
+                    // converging on them would pin exploration at the collapse
+                    // bottom far below the rate that actually saturated the pipe.
+                    let same_episode = self
+                        .loss_ceiling
+                        .is_some_and(|(_, at)| sample.at.duration_since(at) < Duration::from_secs(4));
+                    if !same_episode {
+                        let observed = cut.rate_before;
+                        self.loss_ceiling = Some((
+                            self.loss_ceiling
+                                .map_or(observed, |(existing, _)| existing.min(observed)),
+                            sample.at,
+                        ));
+                    }
+                }
                 self.pre_probe_rate = None;
                 if delay_cut && delay.excess > SEVERE_QUEUE_EXCESS {
                     // Allow one report interval on top of the measured RTT
@@ -827,6 +855,27 @@ impl RateController {
                     let step = gain.powf(probe_elapsed.min(2.0));
                     let survivable = self.recent_cuts > 0 && near_memory;
                     let step = if survivable { step.min(gain) } else { step };
+                    // Proven-unsafe territory from a queued-loss crash must not
+                    // be multiplied through again: near or past the loss
+                    // ceiling only feedback-survivable steps explore the gap.
+                    // The ceiling expires so a genuinely healed link is
+                    // retested at full speed rather than pinned forever.
+                    let step = match self.loss_ceiling {
+                        Some((ceil, at))
+                            if sample.at.duration_since(at) < Duration::from_secs(90)
+                                && self.rate >= ceil * 0.85 =>
+                        {
+                            step.min(1.1)
+                        }
+                        Some(_) if self.loss_ceiling.is_some_and(|(_, at)| {
+                            sample.at.duration_since(at) >= Duration::from_secs(90)
+                        }) =>
+                        {
+                            self.loss_ceiling = None;
+                            step
+                        }
+                        _ => step,
+                    };
                     // Probing is the absence-of-evidence action: a visible
                     // excess queue — even far below the congestion threshold —
                     // is positive evidence the wire is at capacity, so the
@@ -860,6 +909,18 @@ impl RateController {
                         && self.rate > memory * 0.9
                     {
                         self.rate = memory * 0.9;
+                    }
+                    // A step taken below the loss ceiling must not jump clear
+                    // over the caution zone either: land at its edge, where the
+                    // small-step exploration takes over. Without this clamp a
+                    // doubling from deep in recovery crosses the entire zone in
+                    // one feedback-blind step and re-slams the proven wall.
+                    if let Some((ceil, at)) = self.loss_ceiling
+                        && sample.at.duration_since(at) < Duration::from_secs(90)
+                        && rate_before_probe < ceil * 0.85
+                        && self.rate > ceil * 0.85
+                    {
+                        self.rate = ceil * 0.85;
                     }
                     if let Some(cap) = smooth_cap {
                         self.rate = self.rate.min(cap);
