@@ -1,0 +1,83 @@
+name: Native media benchmarks
+on:
+  push:
+    branches: [devin/native-benchmark-reproduction]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: windows-2025
+    name: Windows PR ${{ matrix.pr }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - pr: 686
+            ref: 4de46534df46d41e4e72e3de35b0241b6e1a592e
+            tests: av1_repair
+            bench: benchmark_av1_producer_keyframe_classification benchmark_prepend_av1_sequence_header_inplace
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 688
+            ref: 047749a9fce0089aa839ab9a00bb9ae5e001e3c7
+            tests: nv12::tests
+            bench: benchmark_strided_nv12_direct_upload
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 692
+            ref: ed84ff03299462e07ea7c4fe3d7bc6200a7cb8fc
+            tests: fec_avx512bw_matches
+            bench: benchmark_fec_avx512bw
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 693
+            ref: 70b906b602f8ae632293fb0b1d8561c8b394aede
+            tests: gf256_desktop_avx512bw
+            bench: benchmark_desktop_fec_avx512bw
+            args: --manifest-path apps/desktop/Cargo.toml
+          - pr: 694
+            ref: 43ee555335a03fbe5ee2c8d8f02a7509ae36b7a1
+            tests: downscale_2x_avx512bw_matches
+            bench: benchmark_downscale_2x_avx512bw
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 695
+            ref: 5f2acf8a76308921378dabd4e29d4657729f0541
+            tests: nv12::tests
+            bench: benchmark_nv12_avx512bw
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 696
+            ref: 3ffb533df6f093bd8a07b90d651d2c3f40f0acbe
+            tests: nv12::tests
+            bench: benchmark_nv12_avx2_maddubs
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 698
+            ref: 47447715d4e2a91139dbf442b8fa578d68d70069
+            tests: downscale_2x_avx2_32b_matches
+            bench: benchmark_downscale_2x_avx2_32b
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+          - pr: 714
+            ref: e123887f0c3c7dbec91d4ddfb9ab00868e8e3ba7
+            tests: patch_pool_recycles replay_patch_log_handles
+            bench: benchmark_dxgi_patch_log_pooling
+            args: --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.96.1
+      - name: Record CPU and supported instructions
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          rustc -C target-cpu=native --print cfg | Select-String 'avx'
+      - name: Verify outputs and measure three runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release ${{ matrix.args }} -- --test-threads=1 ${{ matrix.tests }}
+          for i in 1 2 3
+          do
+            cargo test --locked --release ${{ matrix.args }} -- --ignored --nocapture --test-threads=1 ${{ matrix.bench }}
+          done
