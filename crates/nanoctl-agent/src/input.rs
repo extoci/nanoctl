@@ -236,15 +236,123 @@ mod mac_send {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VirtualScreenBounds {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Caches Windows virtual desktop metrics for 1 second so high-rate absolute
+/// mouse moves (120–1000 Hz) don't pay four `GetSystemMetrics` syscalls per event.
+#[cfg(any(target_os = "windows", test))]
+struct VirtualScreenCache {
+    ttl: Duration,
+    entry: std::sync::Mutex<Option<(VirtualScreenBounds, Instant)>>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl VirtualScreenCache {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entry: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn get_or_refresh(
+        &self,
+        now: Instant,
+        query: impl FnOnce() -> VirtualScreenBounds,
+    ) -> VirtualScreenBounds {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some((bounds, sampled_at)) = *guard
+            && now.saturating_duration_since(sampled_at) < self.ttl
+        {
+            return bounds;
+        }
+        let fresh = query();
+        if fresh.width > 1 && fresh.height > 1 {
+            *guard = Some((fresh, now));
+        }
+        fresh
+    }
+
+    #[cfg(test)]
+    fn invalidate(&self) {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = None;
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn win_button_flags(button: Button, press: bool) -> Option<(u32, i32)> {
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+    const MOUSEEVENTF_XUP: u32 = 0x0100;
+    const XBUTTON1: i32 = 0x0001;
+    const XBUTTON2: i32 = 0x0002;
+
+    match (button, press) {
+        (Button::Left, true) => Some((MOUSEEVENTF_LEFTDOWN, 0)),
+        (Button::Left, false) => Some((MOUSEEVENTF_LEFTUP, 0)),
+        (Button::Right, true) => Some((MOUSEEVENTF_RIGHTDOWN, 0)),
+        (Button::Right, false) => Some((MOUSEEVENTF_RIGHTUP, 0)),
+        (Button::Middle, true) => Some((MOUSEEVENTF_MIDDLEDOWN, 0)),
+        (Button::Middle, false) => Some((MOUSEEVENTF_MIDDLEUP, 0)),
+        (Button::Back, true) => Some((MOUSEEVENTF_XDOWN, XBUTTON1)),
+        (Button::Back, false) => Some((MOUSEEVENTF_XUP, XBUTTON1)),
+        (Button::Forward, true) => Some((MOUSEEVENTF_XDOWN, XBUTTON2)),
+        (Button::Forward, false) => Some((MOUSEEVENTF_XUP, XBUTTON2)),
+        _ => None,
+    }
+}
+
+/// Raises the current OS thread's scheduling priority on Windows so input
+/// delivery isn't preempted by background work or heavy video encoding.
+pub(crate) fn boost_input_thread_priority() {
+    #[cfg(target_os = "windows")]
+    {
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_send {
-    //! Raw `SendInput` for absolute moves and wheel deltas. enigo 0.6 maps
+    //! Raw `SendInput` for absolute moves, buttons, and wheel deltas. enigo 0.6 maps
     //! absolute coordinates onto the primary display only (no
     //! `MOUSEEVENTF_VIRTUALDESK`), so input intended for a secondary monitor
     //! lands on the wrong screen, and it can only emit whole wheel notches,
     //! which discards fine-grained precision-trackpad deltas.
 
+    use super::{VirtualScreenBounds, VirtualScreenCache, win_button_flags};
     use anyhow::Result;
+    use enigo::Button;
+    use std::time::{Duration, Instant};
+
+    static VIRTUAL_SCREEN_CACHE: VirtualScreenCache =
+        VirtualScreenCache::new(Duration::from_secs(1));
 
     const INPUT_MOUSE: u32 = 0;
     const INPUT_KEYBOARD: u32 = 1;
@@ -338,19 +446,32 @@ mod win_send {
 
     /// Absolute move across the whole virtual desktop (all monitors).
     pub fn move_abs(x: i32, y: i32) -> Result<()> {
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        anyhow::ensure!(vw > 1 && vh > 1, "virtual screen metrics unavailable");
-        let nx = virtual_normalized(x - vx, vw);
-        let ny = virtual_normalized(y - vy, vh);
+        let bounds = VIRTUAL_SCREEN_CACHE.get_or_refresh(Instant::now(), || VirtualScreenBounds {
+            x: unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
+            y: unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) },
+            width: unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
+            height: unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
+        });
+        anyhow::ensure!(
+            bounds.width > 1 && bounds.height > 1,
+            "virtual screen metrics unavailable"
+        );
+        let nx = virtual_normalized(x - bounds.x, bounds.width);
+        let ny = virtual_normalized(y - bounds.y, bounds.height);
         send(&event(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             0,
             nx,
             ny,
         ))
+    }
+
+    /// Raw mouse button press/release via SendInput.
+    pub fn button(button: Button, press: bool) -> Result<()> {
+        let Some((flags, data)) = win_button_flags(button, press) else {
+            anyhow::bail!("unsupported pointer button for SendInput");
+        };
+        send(&event(flags, data, 0, 0))
     }
 
     /// Relative mouse motion in desktop pixels, used by pointer-lock/game mouse mode.
@@ -1210,7 +1331,7 @@ impl InputController {
                     self.move_to(x, y)?;
                 }
                 let button = map_button(button)?;
-                self.enigo.button(button, Direction::Press)?;
+                inject_button(&mut self.enigo, button, Direction::Press)?;
                 self.held_buttons.insert(button);
             }
             PointerAction::Up => {
@@ -1219,7 +1340,7 @@ impl InputController {
                 }
                 let button = map_button(button)?;
                 self.held_buttons.remove(&button);
-                self.enigo.button(button, Direction::Release)?;
+                inject_button(&mut self.enigo, button, Direction::Release)?;
             }
             PointerAction::Wheel => {
                 // Legacy wheel packets position the cursor first. Game mouse
@@ -1375,7 +1496,7 @@ impl InputController {
             let _ = inject_key(&mut self.enigo, key, Direction::Release);
         }
         for button in self.held_buttons.drain() {
-            let _ = self.enigo.button(button, Direction::Release);
+            let _ = inject_button(&mut self.enigo, button, Direction::Release);
         }
     }
 
@@ -1456,6 +1577,30 @@ fn accrued_notches(remainder: &mut f64, pixels: f64) -> i32 {
     let notches = (*remainder / PIXELS_PER_NOTCH).trunc() as i32;
     *remainder -= f64::from(notches) * PIXELS_PER_NOTCH;
     notches
+}
+
+fn inject_button(enigo: &mut InputInjector, button: Button, direction: Direction) -> Result<()> {
+    #[cfg(test)]
+    if enigo.mock().is_some() {
+        enigo.button(button, direction)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let press = match direction {
+            Direction::Press => true,
+            Direction::Release => false,
+            Direction::Click => {
+                win_send::button(button, true)?;
+                return win_send::button(button, false);
+            }
+        };
+        if win_button_flags(button, press).is_some() {
+            return win_send::button(button, press);
+        }
+    }
+    enigo.button(button, direction)?;
+    Ok(())
 }
 
 fn map_button(value: Option<u8>) -> Result<Button> {
@@ -2376,5 +2521,67 @@ mod tests {
                 let _ = serde_json::from_slice::<ControlMessage>(&bytes);
             }
         }
+    }
+
+    #[test]
+    fn virtual_screen_cache_reuses_bounds_within_ttl_and_refreshes_after() {
+        let cache = VirtualScreenCache::new(Duration::from_secs(1));
+        let mut queries = 0u32;
+        let t0 = Instant::now();
+        let initial = VirtualScreenBounds {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let resized = VirtualScreenBounds {
+            x: -1920,
+            y: 0,
+            width: 5760,
+            height: 2160,
+        };
+
+        // 10,000 absolute moves within 1 second (realistic 1000 Hz gaming/scrolling burst)
+        // must query Win32 virtual screen metrics only ONCE instead of 40,000 times.
+        for i in 0..10_000u32 {
+            let now = t0 + Duration::from_micros(u64::from(i) * 90);
+            let got = cache.get_or_refresh(now, || {
+                queries += 1;
+                initial
+            });
+            assert_eq!(got, initial);
+        }
+        assert_eq!(queries, 1, "expected 1 refresh across 10,000 moves");
+
+        // After TTL expires, monitor hotplug / resize is picked up immediately.
+        let got = cache.get_or_refresh(t0 + Duration::from_secs(1), || {
+            queries += 1;
+            resized
+        });
+        assert_eq!(got, resized);
+        assert_eq!(queries, 2);
+
+        // Explicit invalidation forces a fresh query.
+        cache.invalidate();
+        let got = cache.get_or_refresh(t0 + Duration::from_millis(1005), || {
+            queries += 1;
+            initial
+        });
+        assert_eq!(got, initial);
+        assert_eq!(queries, 3);
+    }
+
+    #[test]
+    fn win_button_flags_cover_all_standard_mouse_buttons() {
+        assert_eq!(win_button_flags(Button::Left, true), Some((0x0002, 0)));
+        assert_eq!(win_button_flags(Button::Left, false), Some((0x0004, 0)));
+        assert_eq!(win_button_flags(Button::Right, true), Some((0x0008, 0)));
+        assert_eq!(win_button_flags(Button::Right, false), Some((0x0010, 0)));
+        assert_eq!(win_button_flags(Button::Middle, true), Some((0x0020, 0)));
+        assert_eq!(win_button_flags(Button::Middle, false), Some((0x0040, 0)));
+        assert_eq!(win_button_flags(Button::Back, true), Some((0x0080, 1)));
+        assert_eq!(win_button_flags(Button::Back, false), Some((0x0100, 1)));
+        assert_eq!(win_button_flags(Button::Forward, true), Some((0x0080, 2)));
+        assert_eq!(win_button_flags(Button::Forward, false), Some((0x0100, 2)));
     }
 }

@@ -547,12 +547,16 @@ fn start_input_workers(
         |thread| {
             std::thread::Builder::new()
                 .name("nanoctl-input".into())
-                .spawn(thread)
+                .spawn(move || {
+                    crate::input::boost_input_thread_priority();
+                    thread();
+                })
         },
         || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("nanoctl-input-worker")
+                .on_thread_start(crate::input::boost_input_thread_priority)
                 .enable_all()
                 .build()
         },

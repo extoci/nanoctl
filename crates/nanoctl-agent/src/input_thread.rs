@@ -136,6 +136,8 @@ fn spawn_receiver(
     let thread = std::thread::Builder::new()
         .name("nanoctl-input-recv".into())
         .spawn(move || {
+            #[cfg(feature = "media")]
+            crate::input::boost_input_thread_priority();
             // Queue admission has no OS dispatch and never waits on the input
             // controller. A full queue waits here, with shutdown cancellation.
             let mut buf = vec![0_u8; 64 * 1024];
