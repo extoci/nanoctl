@@ -323,4 +323,36 @@ mod tests {
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
         assert!(info.coded_keyframe, "reinit must restart with a keyframe");
     }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --features svt-av1 bitrate_retarget_cost -- --ignored --nocapture"]
+    fn bitrate_retarget_cost() {
+        // Measure the synchronous rebuild and the first keyframe separately.
+        // Generate input outside both timed sections.
+        let (width, height) = (1920, 1080);
+        let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
+        let mut encoder = SvtAv1Encoder::new(15000, 60, (width, height))
+            .expect("benchmark requires the SVT-AV1 runtime");
+        for target in [8000, 4000, 15000] {
+            for _ in 0..30 {
+                let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+                encoder.encode(&image).expect("warmup encode must succeed");
+            }
+            let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+            let retarget_started = Instant::now();
+            encoder.set_bitrate(target).expect("retarget must succeed");
+            let retarget_elapsed = retarget_started.elapsed();
+            let first_started = Instant::now();
+            let encoded = encoder
+                .encode(&image)
+                .expect("post-retarget encode must succeed");
+            let first_elapsed = first_started.elapsed();
+            let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
+            assert!(info.coded_keyframe, "missing keyframe at {target} kbps");
+            eprintln!(
+                "retarget to {target} kbps: reinit {retarget_elapsed:?}, first encode {first_elapsed:?}, keyframe {} bytes",
+                encoded.bytes.len()
+            );
+        }
+    }
 }
