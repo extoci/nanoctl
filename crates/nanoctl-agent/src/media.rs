@@ -8504,6 +8504,182 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn unshareable_probe_through_capture_and_owner() -> anyhow::Result<()> {
+        use super::native_encoder_owner::{Admission, NATIVE_TIMEOUT, NativeOwner};
+        use crate::bench_content::{BenchScene, SceneKind};
+        use crate::windows_gpu::{GpuDevice, GpuTexture};
+        use crate::windows_nvenc::{WindowsNvencEncoder, tests::test_encoder_shell};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Probe {
+            encoder: WindowsNvencEncoder,
+            errors: Arc<AtomicUsize>,
+            bytes: Arc<AtomicUsize>,
+        }
+        impl FrameEncoder for Probe {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn supports_d3d11(&self) -> bool {
+                self.encoder.supports_d3d11()
+            }
+            fn encode_d3d11(
+                &mut self,
+                gpu: &GpuTexture,
+                w: u32,
+                h: u32,
+            ) -> anyhow::Result<Option<EncodedFrame>> {
+                let result = self.encoder.encode_d3d11(gpu, w, h);
+                if let Err(ref error) = result {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("requires a shared capture texture")
+                    );
+                    self.errors.fetch_add(1, Ordering::SeqCst);
+                }
+                result
+            }
+            fn encode(&mut self, _: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                unreachable!()
+            }
+            fn encode_format(
+                &mut self,
+                image: &super::RgbaFrame<'_>,
+                format: PixelFormat,
+            ) -> anyhow::Result<EncodedFrame> {
+                assert_eq!(format, PixelFormat::Bgra);
+                self.bytes.fetch_add(image.as_raw().len(), Ordering::SeqCst);
+                // Stop at the CPU encode boundary. Return the actual input for byte comparison.
+                Ok(EncodedFrame {
+                    bytes: image.as_raw().to_vec(),
+                    width: image.width(),
+                    height: image.height(),
+                })
+            }
+        }
+        let device = GpuDevice::create()?;
+        let mut gpu = GpuTexture::new(device.clone(), 1920, 1080)?;
+        Arc::get_mut(&mut gpu).unwrap().simulate_missing_handle();
+        for candidate in [false, true] {
+            let errors = Arc::new(AtomicUsize::new(0));
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let owner = NativeOwner::open_with(Admission::new(|| {}), "nvenc", NATIVE_TIMEOUT, {
+                let errors = errors.clone();
+                let bytes = bytes.clone();
+                move || {
+                    Ok(Box::new(Probe {
+                        encoder: test_encoder_shell(),
+                        errors,
+                        bytes,
+                    }))
+                }
+            })?;
+            let hardware = super::HARDWARE_BACKENDS
+                .iter()
+                .find(|h| h.id == "nvenc")
+                .unwrap();
+            let mut capture = super::CaptureEncoder {
+                recorder: None,
+                forwarder: None,
+                latest_frame: Arc::default(),
+                display_id: String::new(),
+                encoder: EncoderBackend {
+                    active: Some(super::ActiveEncoder {
+                        hardware: Some(hardware),
+                        encoder: Box::new(owner),
+                        needs_initial_idr: false,
+                    }),
+                    remaining_hardware: &[],
+                    preference: EncoderPreference::Auto,
+                    settings: TEST_SETTINGS,
+                    dimensions: (1920, 1080),
+                    network_constrained: false,
+                },
+                psnr: None,
+                resizer: super::resize::RgbaResizer::default(),
+                constant_mb_scratch: Vec::new(),
+                gpu_recovery: Default::default(),
+            };
+            let requested = if candidate {
+                capture.encoder.supports_gpu_capture()
+            } else {
+                capture
+                    .encoder
+                    .selected_hardware()
+                    .is_some_and(|h| h.id == "media-foundation")
+            };
+            assert_eq!(requested, candidate);
+            let mut scene = BenchScene::new(SceneKind::Gaming, 1920, 1080, 42);
+            for _ in 0..60 {
+                let mut pixels = scene.next_frame().to_vec();
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                if requested {
+                    let _guard = device.lock_context();
+                    unsafe {
+                        device.context().UpdateSubresource(
+                            gpu.texture(),
+                            0,
+                            None,
+                            pixels.as_ptr().cast(),
+                            1920 * 4,
+                            0,
+                        );
+                    }
+                }
+                let captured = super::CapturedFrame {
+                    frame: Frame::new(
+                        1920,
+                        1080,
+                        if requested {
+                            Vec::new()
+                        } else {
+                            pixels.clone()
+                        },
+                    ),
+                    native: None,
+                    content_dimensions: None,
+                    format: PixelFormat::Bgra,
+                    captured_at: Instant::now(),
+                    backend_changed: Some(true),
+                    emit_gen: 0,
+                    dirty_rects: None,
+                    gpu: requested.then(|| gpu.clone()),
+                    recycle: None,
+                };
+                let (result, _) = capture.encode_captured_frame(&captured, 1920, 1080)?;
+                assert!(pixels == result.bytes);
+                assert!(
+                    !capture
+                        .latest_frame
+                        .gpu_capture_disabled
+                        .load(Ordering::Acquire)
+                );
+            }
+            let attempts = errors.load(Ordering::SeqCst);
+            let fallback = capture
+                .latest_frame
+                .stats
+                .native_cpu_fallbacks
+                .load(Ordering::SeqCst);
+            println!(
+                "candidate={candidate}, failed direct attempts={attempts}, CPU fallbacks={fallback}, CPU input bytes={}, all 60 frames identical",
+                bytes.load(Ordering::SeqCst)
+            );
+            assert_eq!(attempts, if candidate { 60 } else { 0 });
+            assert_eq!(fallback, attempts as u64);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn nvenc_hardware_backend_enables_gpu_capture() {
         struct FakeD3d11Nvenc;
 

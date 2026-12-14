@@ -1,7 +1,7 @@
 name: Verify DXGI recycling and fallback
 on:
   push:
-    branches: [devin/prove-fallback]
+    branches: [devin/verify-nvenc-retry]
 permissions:
   contents: read
 jobs:

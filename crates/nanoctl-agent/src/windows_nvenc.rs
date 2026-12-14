@@ -482,7 +482,7 @@ impl FrameEncoder for WindowsNvencEncoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -585,7 +585,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_encoder_shell() -> WindowsNvencEncoder {
+    pub(crate) fn test_encoder_shell() -> WindowsNvencEncoder {
         WindowsNvencEncoder {
             codec: VideoCodec::Av1,
             h264_high: false,
