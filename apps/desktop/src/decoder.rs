@@ -1693,12 +1693,17 @@ pub(crate) fn avcc_into(
     scan.changed
 }
 
+// Avoid competing for VideoToolbox startup during the timed H.264 prewarm.
+#[cfg(test)]
+static DECODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod prewarm_tests {
     use super::*;
 
     #[test]
     fn warmup_fixtures_are_decodable_keyframes() {
+        let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         prewarm_h264_decoder().expect("H.264 warmup fixture should decode");
     }
 }
@@ -2355,50 +2360,37 @@ mod tests {
 
     #[test]
     fn svt_av1_encoder_output_decodes_through_videotoolbox() {
-        // The fixture is real SVT-AV1 encoder output captured from the host's
-        // media-bench (320x180 gaming scene, 12 temporal units, first is a
-        // keyframe). Hosts without AV1 GPUs encode through SVT-AV1 in
-        // production, so its exact output must decode in the client's
-        // VideoToolbox pipeline — synthetic OBU fixtures cannot prove that.
-        if !unsafe { VTIsHardwareDecodeSupported(AV1) } {
-            eprintln!("skipping: AV1 hardware decode unsupported on this machine");
-            return;
-        }
+        // Captured from media-bench, 320x180 gaming, 12 low-delay temporal units.
         let stream = include_bytes!("../assets/svt-av1-fixture.av1");
         let units = av1_temporal_units(stream);
-        assert_eq!(units.len(), 12, "fixture must split into 12 temporal units");
+        assert_eq!(units.len(), 12);
+        assert_eq!(
+            units.iter().map(|unit| unit.len()).sum::<usize>(),
+            stream.len()
+        );
+        let (info, _, _) = av1_configuration(units[0]).expect("SVT sequence header");
+        assert_eq!((info.width, info.height, info.bitdepth), (320, 180, 8));
+        let _guard = DECODE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !Codec::Av1.hardware() {
+            eprintln!("verified fixture only, AV1 hardware decode unsupported");
+            return;
+        }
+
         let (tx, rx) = mpsc::channel();
         let mut decoder = Decoder::new(Codec::Av1, tx);
-        decoder
-            .decode(units[0], true, 1)
-            .expect("keyframe submission must succeed");
-        let mut decoded = 0usize;
-        let mut errors = Vec::new();
-        for (index, unit) in units.iter().enumerate().skip(1) {
+        for (index, unit) in units.iter().enumerate() {
             decoder
-                .decode(unit, false, index as u32 + 1)
-                .expect("delta submission must succeed");
-            while let Ok(message) = rx.try_recv() {
-                match message {
-                    Ok(_) => decoded += 1,
-                    Err(error) => errors.push(error),
-                }
-            }
+                .decode(unit, index == 0, index as u32 + 1)
+                .unwrap_or_else(|error| panic!("submission {index} failed: {error}"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while decoded + errors.len() < units.len() && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Ok(_frame)) => decoded += 1,
-                Ok(Err(error)) => errors.push(error),
-                Err(_) => {}
-            }
+        for index in 0..units.len() {
+            let SendFrame(pixel) = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("missing output {index}: {error}"))
+                .unwrap_or_else(|error| panic!("decode {index} failed: {error}"));
+            assert_eq!((pixel.get_width(), pixel.get_height()), (320, 180));
         }
-        assert!(errors.is_empty(), "decode errors: {errors:?}");
-        assert_eq!(
-            decoded,
-            units.len(),
-            "every temporal unit should produce a decoded frame"
-        );
     }
 
     #[test]
