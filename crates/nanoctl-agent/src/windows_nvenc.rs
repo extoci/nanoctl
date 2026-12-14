@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -96,14 +96,14 @@ fn quality_level(mode: LatencyMode) -> u32 {
 }
 
 struct MappedUpload<'a> {
-    device: &'a GpuDevice,
+    context: &'a ID3D11DeviceContext,
     staging: &'a ID3D11Texture2D,
 }
 
 impl Drop for MappedUpload<'_> {
     fn drop(&mut self) {
         // Created only after Map succeeds, while the context lock is held.
-        unsafe { self.device.context().Unmap(self.staging, 0) };
+        unsafe { self.context.Unmap(self.staging, 0) };
     }
 }
 
@@ -301,50 +301,65 @@ impl WindowsNvencEncoder {
                 created
             }
         };
-        let rows = height as usize + height as usize / 2;
-        let row_bytes = width as usize;
         let _guard = session.encode_device.lock_context();
-        unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            session
-                .encode_device
-                .context()
-                .Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
-                .context("cannot map NV12 staging texture for NVENC")?;
-            let upload = MappedUpload {
-                device: &session.encode_device,
-                staging: &staging,
-            };
-            let pitch = mapped.RowPitch as usize;
-            let dst = mapped.pData as *mut u8;
-            if dst.is_null() || pitch < row_bytes {
-                bail!("NV12 staging texture has invalid row pitch");
-            }
-            let total_bytes = pitch
-                .checked_mul(rows)
-                .filter(|&size| size <= isize::MAX as usize)
-                .context("NV12 staging texture size overflows")?;
-            // A fresh write mapping may contain uninitialized pixels and padding.
-            // Initialize both planes before borrowing the allocation as bytes.
-            dst.write_bytes(0, total_bytes);
-            let dst_slice = slice::from_raw_parts_mut(dst, total_bytes);
-            crate::nv12::pixels_to_nv12_strided(
-                image.as_raw(),
-                width,
-                height,
-                format,
-                dst_slice,
-                pitch,
-            )?;
-            drop(upload);
-            session
-                .encode_device
-                .context()
-                .CopyResource(&session.nv12_texture, &staging);
-            session.encode_device.context().Flush();
-        }
-        Ok(())
+        upload_nv12_texture(
+            session.encode_device.context(),
+            &staging,
+            &session.nv12_texture,
+            image,
+            format,
+        )
     }
+}
+
+fn upload_nv12_texture(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    destination: &ID3D11Texture2D,
+    image: &RgbaFrame<'_>,
+    format: PixelFormat,
+) -> Result<()> {
+    let width = image.width();
+    let height = image.height();
+    let rows = height as usize + height as usize / 2;
+    let row_bytes = width as usize;
+    unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        staging.GetDesc(&mut desc);
+        if desc.Width != width || desc.Height != height || desc.Format != DXGI_FORMAT_NV12 {
+            bail!("invalid NV12 staging texture dimensions or format");
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+            .context("cannot map NV12 staging texture for NVENC")?;
+        let upload = MappedUpload { context, staging };
+        let pitch = mapped.RowPitch as usize;
+        let dst = mapped.pData as *mut u8;
+        if dst.is_null() || pitch < row_bytes {
+            bail!("NV12 staging texture has invalid row pitch");
+        }
+        let total_bytes = pitch
+            .checked_mul(rows)
+            .filter(|&size| size <= isize::MAX as usize)
+            .context("NV12 staging texture size overflows")?;
+        // A fresh write mapping may contain uninitialized pixels and padding.
+        // Initialize both planes before borrowing the allocation as bytes.
+        dst.write_bytes(0, total_bytes);
+        let dst_slice = slice::from_raw_parts_mut(dst, total_bytes);
+        crate::nv12::pixels_to_nv12_strided(
+            image.as_raw(),
+            width,
+            height,
+            format,
+            dst_slice,
+            pitch,
+        )?;
+        drop(upload);
+        context.CopyResource(destination, staging);
+        context.Flush();
+    }
+    Ok(())
 }
 
 impl FrameEncoder for WindowsNvencEncoder {
@@ -469,6 +484,84 @@ impl FrameEncoder for WindowsNvencEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the Windows D3D11 WARP driver with NV12 support"]
+    fn mapped_nv12_round_trip() -> Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::*;
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        let device = device.context("missing WARP device")?;
+        let context = context.context("missing WARP context")?;
+        for (width, height) in [(1920, 1080), (2562, 1442), (3840, 2160)] {
+            let texture = |usage, access| -> Result<ID3D11Texture2D> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: usage,
+                    CPUAccessFlags: access,
+                    ..Default::default()
+                };
+                let mut created = None;
+                unsafe {
+                    device.CreateTexture2D(&desc, None, Some(&mut created))?;
+                }
+                created.context("missing NV12 texture")
+            };
+            let write = texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE.0 as u32)?;
+            let surface = texture(D3D11_USAGE_DEFAULT, 0)?;
+            let read = texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32)?;
+            let w = width as usize;
+            let h = height as usize;
+            let mut scene = crate::bench_content::GamingScene::new(w, h, 1);
+            let mut expected = vec![0; w * h * 3 / 2];
+            for format in [PixelFormat::Rgba, PixelFormat::Bgra] {
+                let pixels = scene.next_frame();
+                let image = RgbaFrame::from_raw(width, height, pixels).unwrap();
+                crate::nv12::pixels_to_nv12_slice(pixels, width, height, format, &mut expected)?;
+                upload_nv12_texture(&context, &write, &surface, &image, format)?;
+                unsafe {
+                    context.CopyResource(&read, &surface);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                    let _mapping = MappedUpload {
+                        context: &context,
+                        staging: &read,
+                    };
+                    let pitch = mapped.RowPitch as usize;
+                    assert!(pitch >= w && !mapped.pData.is_null());
+                    for (y, row) in expected.chunks_exact(w).enumerate() {
+                        let actual =
+                            slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), w);
+                        assert!(actual == row, "NV12 mismatch in row {y}");
+                    }
+                    println!("Verified {width}x{height} {format:?} read pitch {pitch}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn test_encoder_shell() -> WindowsNvencEncoder {
         WindowsNvencEncoder {
