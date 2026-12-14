@@ -327,35 +327,31 @@ mod tests {
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features svt-av1 bitrate_retarget_cost -- --ignored --nocapture"]
     fn bitrate_retarget_cost() {
-        // Congestion control retargets bitrate mid-stream, and SVT-AV1 has no
-        // dynamic reconfiguration: every retarget is a full encoder teardown
-        // and recreate on the encode thread. This measures what that costs at
-        // realistic dimensions so the transport's adaptation policy can be
-        // weighed against real numbers instead of guesses.
+        // Measure the synchronous rebuild and the first keyframe separately.
+        // Generate input outside both timed sections.
         let (width, height) = (1920, 1080);
-        let mut encoder = match SvtAv1Encoder::new(15000, 60, (width, height)) {
-            Ok(encoder) => encoder,
-            Err(_) => return,
-        };
-        for frame in 0..10u32 {
-            let rgba = moving_frame(width, height, frame);
-            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
-            encoder.encode(&image).expect("warmup encode must succeed");
-        }
-        for target in [8000u32, 4000, 15000] {
-            let retarget_started = std::time::Instant::now();
+        let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
+        let mut encoder = SvtAv1Encoder::new(15000, 60, (width, height))
+            .expect("benchmark requires the SVT-AV1 runtime");
+        for target in [8000, 4000, 15000] {
+            for _ in 0..30 {
+                let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+                encoder.encode(&image).expect("warmup encode must succeed");
+            }
+            let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+            let retarget_started = Instant::now();
             encoder.set_bitrate(target).expect("retarget must succeed");
             let retarget_elapsed = retarget_started.elapsed();
-            let rgba = moving_frame(width, height, 11);
-            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
-            let first_started = std::time::Instant::now();
-            encoder
+            let first_started = Instant::now();
+            let encoded = encoder
                 .encode(&image)
                 .expect("post-retarget encode must succeed");
             let first_elapsed = first_started.elapsed();
+            let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
+            assert!(info.coded_keyframe, "missing keyframe at {target} kbps");
             eprintln!(
-                "retarget to {target} kbps: reinit {:?}, first post-retarget encode {:?}",
-                retarget_elapsed, first_elapsed
+                "retarget to {target} kbps: reinit {retarget_elapsed:?}, first encode {first_elapsed:?}, keyframe {} bytes",
+                encoded.bytes.len()
             );
         }
     }
