@@ -563,6 +563,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn unshareable_probe() -> Result<()> {
+        let device = GpuDevice::create()?;
+        let mut encoder = test_encoder_shell();
+        let mut gpu = GpuTexture::new(device.clone(), 1920, 1080)?;
+        Arc::get_mut(&mut gpu).unwrap().simulate_missing_handle();
+        let mut total = 0;
+        for _ in 0..60 {
+            assert!(encoder.supports_d3d11());
+            let error = encoder.encode_d3d11(&gpu, 1920, 1080).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires a shared capture texture")
+            );
+            total += device.read_texture(gpu.texture())?.len();
+        }
+        assert_eq!(total, 1920 * 1080 * 4 * 60);
+        println!("60 failed NVENC attempts, fallback copied {total} bytes");
+        Ok(())
+    }
+
     fn test_encoder_shell() -> WindowsNvencEncoder {
         WindowsNvencEncoder {
             codec: VideoCodec::Av1,

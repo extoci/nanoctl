@@ -1479,6 +1479,116 @@ mod tests {
     }
 
     #[test]
+    fn patch_moving_replay() {
+        use crate::bench_content::{BenchScene, SceneKind};
+        for (kind, w, h) in [
+            (SceneKind::Gaming, 1920, 1080),
+            (SceneKind::TextScroll, 1920, 1080),
+            (SceneKind::Gaming, 3840, 2160),
+        ] {
+            let mut scene = BenchScene::new(kind, w, h, 17);
+            let size = w * h * 4;
+            let mut expected = scene.next_frame().to_vec();
+            let mut current = expected.clone();
+            let mut history = PatchLog::new();
+            let mut pool = Vec::new();
+            let mut snapshots = std::collections::VecDeque::new();
+            let mut times = Vec::new();
+            let pitch = w * 4 + 64;
+            let mut padded = vec![0xaa; pitch * h];
+            for generation in 1..=36u64 {
+                let frame = scene.next_frame();
+                for (src, dst) in frame
+                    .chunks_exact(w * 4)
+                    .zip(padded.chunks_exact_mut(pitch))
+                {
+                    dst[..w * 4].copy_from_slice(src);
+                }
+                let left = if generation % 2 == 0 { 0 } else { w / 8 };
+                let top = (generation as usize * 11) % (h / 4);
+                let rects = [
+                    RECT {
+                        left: left as i32,
+                        right: (w - left) as i32,
+                        top: top as i32,
+                        bottom: (top + h / 2) as i32,
+                    },
+                    RECT {
+                        left: 21,
+                        top: 43,
+                        right: 199,
+                        bottom: 111,
+                    },
+                ];
+                snapshots.push_back((generation - 1, expected.clone()));
+                if snapshots.len() > 5 {
+                    snapshots.pop_front();
+                }
+                let start = Instant::now();
+                let mut entry = take_patch_entry(&mut pool);
+                entry.reserve_regions(&rects, w, h);
+                entry.emit_gen = generation;
+                for rect in rects {
+                    let bounds = CopyBounds {
+                        left: rect.left as usize,
+                        right: rect.right as usize,
+                        top: rect.top as usize,
+                        bottom: rect.bottom as usize,
+                    };
+                    let before = entry.bytes.len();
+                    copy_bgra_region(
+                        &padded,
+                        pitch,
+                        w,
+                        bounds,
+                        &mut current,
+                        Some(&mut entry.bytes),
+                    );
+                    entry.rects.push((rect, entry.bytes.len() - before));
+                }
+                push_patch_entry(&mut history, &mut pool, entry, size);
+                times.push(start.elapsed().as_micros());
+                for rect in rects {
+                    for row in rect.top..rect.bottom {
+                        let range = (row as usize * w + rect.left as usize) * 4
+                            ..(row as usize * w + rect.right as usize) * 4;
+                        expected[range.clone()].copy_from_slice(&frame[range]);
+                    }
+                }
+                assert!(expected == current);
+                let base = history.front().unwrap().emit_gen;
+                for (gen_id, data) in &snapshots {
+                    match select_recycled_buffer(
+                        vec![(*gen_id, data.clone())],
+                        size,
+                        base,
+                        generation,
+                    )
+                    .unwrap()
+                    {
+                        RecycledFrame::DirtyPatchable { buf_gen, mut buf } => {
+                            assert!(generation - buf_gen <= 4);
+                            replay_patch_log(w as u32, buf_gen, &history, &mut buf);
+                            assert!(buf == expected);
+                        }
+                        RecycledFrame::FullReuse(buf) => {
+                            assert!(generation - gen_id == 5 && buf == *data)
+                        }
+                    }
+                }
+            }
+            let mut warm = times[6..].to_vec();
+            warm.sort_unstable();
+            println!(
+                "Verified {kind:?} {w}x{h}, 36 updates incl. padded pitch, 4-generation replay and stale fallback, cold us {:?}, warm P50 {} P95 {}",
+                &times[..6],
+                warm[15],
+                warm[28]
+            );
+        }
+    }
+
+    #[test]
     fn growing_dirty_band_remains_reusable() {
         let mut entry = PatchEntry::default();
         let mut pool = Vec::new();

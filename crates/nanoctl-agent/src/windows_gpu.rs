@@ -809,6 +809,11 @@ impl GpuTexture {
         self.shared_handle.is_some()
     }
 
+    #[cfg(test)]
+    pub fn simulate_missing_handle(&mut self) {
+        self.shared_handle = None;
+    }
+
     fn texture_for_device(&self, target: &GpuDevice) -> Result<ID3D11Texture2D> {
         // Keep this check at the conversion boundary too. Native encoder work
         // must never take capture's immediate-context lock, even if a future

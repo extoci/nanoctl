@@ -1,0 +1,27 @@
+name: Verify DXGI recycling and fallback
+on:
+  push:
+    branches: [devin/prove-fallback]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.96.1
+      - name: Run pooled replay, cold starts and warm benchmarks
+        shell: bash
+        working-directory: crates/nanoctl-agent
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --features media,udp -- --test-threads=1 --nocapture patch_ growing_dirty recycled gpu_capture isolated_gpu
+          cargo test --release --locked --features media,udp benchmark_dxgi_patch_log_pooling -- --ignored --nocapture
+      - name: Exercise non-shareable inputs and device loss
+        working-directory: crates/nanoctl-agent
+        run: cargo test --release --locked --features media,udp -- --test-threads=1 --nocapture unshareable_probe gpu_direct_failure device_loss
