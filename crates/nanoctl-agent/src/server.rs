@@ -2298,7 +2298,31 @@ mod tests {
     #[cfg(feature = "udp")]
     #[tokio::test]
     async fn websocket_resume_migrates_control_without_tearing_down_udp_session() {
+        use crate::udp_transport::{PacketKind, decode_packet};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn receive_reply(
+            socket: &tokio::net::UdpSocket,
+            host: SocketAddr,
+            token: u64,
+            expected: PacketKind,
+        ) -> Vec<u8> {
+            // The socket also carries video. Keep a single deadline across
+            // datagrams and ignore traffic left over from earlier sessions.
+            let mut buf = [0_u8; 2048];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (n, source) = socket.recv_from(&mut buf).await.unwrap();
+                    let (header, payload) = decode_packet(&buf[..n]).unwrap();
+                    if source == host && header.kind == expected {
+                        assert_eq!(header.token, token);
+                        return payload.to_vec();
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {expected:?} from {host}"))
+        }
 
         async fn ws_connect(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2445,18 +2469,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut buf = [0_u8; 256];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
-            .await
-            .expect("HELLO_ACK")
-            .unwrap();
-        assert_eq!(
-            crate::udp_transport::decode_packet(&buf[..n])
-                .unwrap()
-                .0
-                .kind,
-            crate::udp_transport::PacketKind::HelloAck
-        );
+        receive_reply(&udp_client, udp_host, token, PacketKind::HelloAck).await;
 
         // 2. Drop the first WebSocket (simulating Wi-Fi -> 5G TCP break).
         drop(ws1);
@@ -2483,17 +2496,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
-            .await
-            .expect("PONG on preserved UDP session")
-            .unwrap();
-        assert_eq!(
-            crate::udp_transport::decode_packet(&buf[..n])
-                .unwrap()
-                .0
-                .kind,
-            crate::udp_transport::PacketKind::Pong
-        );
+        let pong = receive_reply(&udp_client, udp_host, token, PacketKind::Pong).await;
+        assert_eq!(pong, 42_u64.to_le_bytes());
 
         // 5. Wrong resume token falls back to a fresh hello session.
         let mut ws3 = ws_connect(addr, "/v1/connect?resume=0000000000000000").await;
@@ -2581,10 +2585,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), udp_client.recv_from(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+            receive_reply(
+                &udp_client,
+                udp_target,
+                prestart_token,
+                PacketKind::HelloAck,
+            )
+            .await;
             tokio::time::timeout(Duration::from_secs(5), async {
                 while state
                     .media_starts
