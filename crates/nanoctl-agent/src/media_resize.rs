@@ -1215,33 +1215,33 @@ mod tests {
         }
     }
 
+    fn half_downscale_gaming_frame(width: usize, height: usize, frame: usize) -> Vec<u8> {
+        let mut pixels = vec![0u8; width * height * 4];
+        let shift = (frame * 11) % width;
+        for y in 0..height {
+            let row = y * width * 4;
+            for x in 0..width {
+                let off = row + x * 4;
+                let sx = (x + shift) % width;
+                pixels[off] = ((sx * 255) / width) as u8;
+                pixels[off + 1] = ((y * 255) / height) as u8;
+                pixels[off + 2] = ((sx ^ y).wrapping_add(frame * 17)) as u8;
+                pixels[off + 3] = 255;
+            }
+        }
+        pixels
+    }
+
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features media media::resize::tests::benchmark_half_downscale_realistic -- --ignored --nocapture"]
     fn benchmark_half_downscale_realistic() {
-        fn gaming_frame(width: usize, height: usize, frame: usize) -> Vec<u8> {
-            let mut pixels = vec![0u8; width * height * 4];
-            let shift = (frame * 11) % width;
-            for y in 0..height {
-                let row = y * width * 4;
-                for x in 0..width {
-                    let off = row + x * 4;
-                    let sx = (x + shift) % width;
-                    pixels[off] = ((sx * 255) / width) as u8;
-                    pixels[off + 1] = ((y * 255) / height) as u8;
-                    pixels[off + 2] = ((sx ^ y).wrapping_add(frame * 17)) as u8;
-                    pixels[off + 3] = 255;
-                }
-            }
-            pixels
-        }
-
         for (label, sw, sh, tw, th) in [
             ("4K->1080p", 3840u32, 2160u32, 1920u32, 1080u32),
             ("1440p->720p", 2560, 1440, 1280, 720),
             ("1080p->540p", 1920, 1080, 960, 540),
         ] {
             let frames: Vec<_> = (0..8)
-                .map(|i| gaming_frame(sw as usize, sh as usize, i))
+                .map(|i| half_downscale_gaming_frame(sw as usize, sh as usize, i))
                 .collect();
 
             // Baseline: fast_image_resize with 4-thread parallel bands (prior path).
@@ -1316,13 +1316,16 @@ mod tests {
             ("1440p->1080p", 2560, 1440, 1920, 1080),
             ("1440p->720p", 2560, 1440, 1280, 720),
             ("1080p->540p", 1920, 1080, 960, 540),
+            ("1080p->360p", 1920, 1080, 640, 360),
+            ("1080p->480p", 1920, 1080, 854, 480),
+            ("4K->540p", 3840, 2160, 960, 540),
         ];
         let blocks = 6usize;
         let iters_per_block = 10usize;
 
         for (label, sw, sh, tw, th) in cases {
-            let src: Vec<u8> = (0..(sw as usize * sh as usize * 4))
-                .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+            let frames: Vec<_> = (0..8)
+                .map(|i| half_downscale_gaming_frame(sw as usize, sh as usize, i))
                 .collect();
 
             // Old: capped at 4 threads and only parallel when target_pixels >= 1280*720.
@@ -1340,25 +1343,20 @@ mod tests {
             let mut new_resizer = RgbaResizer::default();
 
             // Warmup & bit-exact check
-            for _ in 0..3 {
-                let a = old_resizer
-                    .resize_into(&src, sw, sh, tw, th)
-                    .unwrap()
-                    .to_vec();
-                let b = new_resizer
-                    .resize_into(&src, sw, sh, tw, th)
-                    .unwrap()
-                    .to_vec();
-                assert_eq!(a, b, "mismatch on {label}");
+            for src in &frames {
+                let a = old_resizer.resize_into(src, sw, sh, tw, th).unwrap();
+                let b = new_resizer.resize_into(src, sw, sh, tw, th).unwrap();
+                assert!(a == b, "mismatch on {label}");
             }
 
             let mut old_ms = Vec::with_capacity(blocks * iters_per_block);
             let mut new_ms = Vec::with_capacity(blocks * iters_per_block);
             for b in 0..blocks {
                 let run = |r: &mut RgbaResizer, out: &mut Vec<f64>| {
-                    for _ in 0..iters_per_block {
+                    for i in 0..iters_per_block {
+                        let src = &frames[(b * iters_per_block + i) % frames.len()];
                         let t0 = std::time::Instant::now();
-                        let slice = r.resize_into(&src, sw, sh, tw, th).unwrap();
+                        let slice = r.resize_into(src, sw, sh, tw, th).unwrap();
                         std::hint::black_box(slice);
                         out.push(t0.elapsed().as_secs_f64() * 1000.0);
                     }
