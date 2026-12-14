@@ -1569,7 +1569,13 @@ struct I420Frame {
     bytes: Vec<u8>,
 }
 
-const I420_PARALLEL_PIXEL_THRESHOLD: usize = 1_920 * 1_080;
+// The scrolling-frame benchmark supports a lower crossover on Apple Silicon.
+const I420_PARALLEL_PIXEL_THRESHOLD: usize =
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        960 * 540
+    } else {
+        1_920 * 1_080
+    };
 const I420_MAX_CONVERT_THREADS: usize = 4;
 static I420_BAND_POOL: OnceLock<I420BandPool> = OnceLock::new();
 
@@ -7174,7 +7180,10 @@ mod tests {
         let pool = super::I420_BAND_POOL.get_or_init(super::I420BandPool::new);
         println!("I420 conversion threads: {}", pool.workers + 1);
         for (label, width, height) in [
+            ("360p ", 640, 360),
+            ("540p ", 960, 540),
             ("720p ", 1_280_usize, 720_usize),
+            ("1200p", 1_600, 1_200),
             ("1080p", 1_920_usize, 1_080_usize),
             ("1440p", 2_560_usize, 1_440_usize),
             ("4K   ", 3_840_usize, 2_160_usize),
@@ -7198,7 +7207,9 @@ mod tests {
                             .unwrap();
                         std::hint::black_box(&single.bytes);
                     } else {
-                        parallel.read_pixels(&input, PixelFormat::Bgra).unwrap();
+                        // Measure the pool even below the current dispatch threshold.
+                        pool.convert(&input, &mut parallel, PixelFormat::Bgra)
+                            .unwrap();
                         std::hint::black_box(&parallel.bytes);
                     }
                     let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
