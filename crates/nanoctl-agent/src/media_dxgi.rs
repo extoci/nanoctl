@@ -40,12 +40,28 @@ const MAX_PATCH_LOG_LEN: usize = 4;
 #[derive(Default)]
 struct PatchEntry {
     emit_gen: u64,
-    /// `(clipped rect, byte length in `bytes`)` in order.
+    /// Each clipped rectangle and its byte count, in storage order.
     rects: Vec<(RECT, usize)>,
     bytes: Vec<u8>,
 }
 
 impl PatchEntry {
+    fn reserve_regions(&mut self, rects: &[RECT], width: usize, height: usize) {
+        let mut total_bytes = 0;
+        for rect in rects {
+            let left = (rect.left.max(0) as usize).min(width);
+            let right = (rect.right.max(0) as usize).min(width);
+            let top = (rect.top.max(0) as usize).min(height);
+            let bottom = (rect.bottom.max(0) as usize).min(height);
+            if left < right && top < bottom {
+                total_bytes += (right - left) * 4 * (bottom - top);
+            }
+        }
+        self.rects.reserve(rects.len());
+        // Doubling a large allocation can exceed the pool's one-frame limit.
+        self.bytes.reserve_exact(total_bytes);
+    }
+
     fn clear(&mut self) {
         self.emit_gen = 0;
         self.rects.clear();
@@ -493,13 +509,9 @@ impl Duplication {
                         .unwrap_or(self.emit_gen + 1);
                 }
                 None => {
-                    // A large-dirty emit breaks the logged run: buffers older
-                    // than this emit can no longer catch up. Recycle the
-                    // backing allocations so returning to windowed/scrolling
-                    // updates stays zero-allocation.
-                    while let Some(evicted) = self.patch_log.pop_front() {
-                        recycle_patch_entry(&mut self.patch_pool, evicted, frame_len);
-                    }
+                    // Release stale patches during full-screen motion.
+                    self.patch_log.clear();
+                    self.patch_pool.clear();
                     self.log_base = self.emit_gen + 1;
                 }
             }
@@ -686,18 +698,7 @@ impl Duplication {
         let width = self.width as usize;
         let height = self.height as usize;
         let rects = &self.dirty_rect_scratch[..rect_count];
-        let mut total_bytes = 0usize;
-        for rect in rects {
-            let left = (rect.left.max(0) as usize).min(width);
-            let right = (rect.right.max(0) as usize).min(width);
-            let top = (rect.top.max(0) as usize).min(height);
-            let bottom = (rect.bottom.max(0) as usize).min(height);
-            if left < right && top < bottom {
-                total_bytes = total_bytes.saturating_add((right - left) * 4 * (bottom - top));
-            }
-        }
-        entry.rects.reserve(rects.len());
-        entry.bytes.reserve(total_bytes);
+        entry.reserve_regions(rects, width, height);
         for rect in rects {
             let left = (rect.left.max(0) as usize).min(width);
             let right = (rect.right.max(0) as usize).min(width);
@@ -742,6 +743,9 @@ impl Duplication {
     ) -> Result<()> {
         let staging = self.ensure_staging()?;
         let rects = &self.dirty_rect_scratch[..rect_count];
+        if let Some(entry) = patch_entry.as_deref_mut() {
+            entry.reserve_regions(rects, self.width as usize, self.height as usize);
+        }
         unsafe {
             let _guard = self.device.lock_context();
             let context = self.device.context();
@@ -778,21 +782,6 @@ impl Duplication {
                 .saturating_mul(height.saturating_sub(1))
                 .saturating_add(width * 4);
             let src_slice = std::slice::from_raw_parts(src, src_len);
-            if let Some(entry) = patch_entry.as_deref_mut() {
-                let mut total_bytes = 0usize;
-                for rect in rects {
-                    let left = (rect.left.max(0) as usize).min(width);
-                    let right = (rect.right.max(0) as usize).min(width);
-                    let top = (rect.top.max(0) as usize).min(height);
-                    let bottom = (rect.bottom.max(0) as usize).min(height);
-                    if left < right && top < bottom {
-                        total_bytes =
-                            total_bytes.saturating_add((right - left) * 4 * (bottom - top));
-                    }
-                }
-                entry.rects.reserve(rects.len());
-                entry.bytes.reserve(total_bytes);
-            }
             for rect in rects {
                 let left = (rect.left.max(0) as usize).min(width);
                 let right = (rect.right.max(0) as usize).min(width);
@@ -1490,6 +1479,27 @@ mod tests {
     }
 
     #[test]
+    fn growing_dirty_band_remains_reusable() {
+        let mut entry = PatchEntry::default();
+        let mut pool = Vec::new();
+        for bottom in [60, 70] {
+            let rect = RECT {
+                left: -1,
+                top: 0,
+                right: 110,
+                bottom,
+            };
+            entry.reserve_regions(&[rect], 100, 100);
+            assert!(entry.bytes.capacity() >= bottom as usize * 400);
+            let buffer = entry.bytes.as_ptr();
+            recycle_patch_entry(&mut pool, entry, 40000);
+            assert_eq!(pool.len(), 1);
+            entry = take_patch_entry(&mut pool);
+            assert_eq!(buffer, entry.bytes.as_ptr());
+        }
+    }
+
+    #[test]
     fn patch_pool_recycles_backing_allocations_and_drops_oversized() {
         let frame_len = 1920 * 1080 * 4;
         let mut log = PatchLog::new();
@@ -1771,13 +1781,14 @@ mod tests {
             }
             drop(old_log);
 
-            // Candidate: pooled contiguous PatchEntry (0 per-frame VirtualAlloc/page faults)
+            // Candidate: pooled contiguous PatchEntry.
             let mut new_log = PatchLog::new();
             let mut pool = Vec::with_capacity(MAX_PATCH_LOG_LEN);
-            // Warm up 4 entries (steady state after first 4 frames of a session)
+            // Fill the log before the first eviction.
             for frame in 0..MAX_PATCH_LOG_LEN {
                 let mut entry = take_patch_entry(&mut pool);
                 entry.emit_gen = frame as u64 + 1;
+                entry.reserve_regions(rects, width, height);
                 for rect in rects {
                     let left = rect.left as usize;
                     let right = rect.right as usize;
@@ -1806,13 +1817,7 @@ mod tests {
                 let start = Instant::now();
                 let mut entry = take_patch_entry(&mut pool);
                 entry.emit_gen = (frame + MAX_PATCH_LOG_LEN) as u64 + 1;
-                let mut total_bytes = 0usize;
-                for rect in rects {
-                    total_bytes +=
-                        (rect.right - rect.left) as usize * 4 * (rect.bottom - rect.top) as usize;
-                }
-                entry.rects.reserve(rects.len());
-                entry.bytes.reserve(total_bytes);
+                entry.reserve_regions(rects, width, height);
                 for rect in rects {
                     let left = rect.left as usize;
                     let right = rect.right as usize;
