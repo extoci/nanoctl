@@ -459,6 +459,33 @@ struct ConnectTrace {
     started: Instant,
 }
 
+// A stalled stderr reader must never hold up video, input or link feedback.
+// Share a single bounded queue across reconnects and drop excess diagnostics.
+fn stream_stats_log() -> Option<&'static std::sync::mpsc::SyncSender<String>> {
+    use std::io::Write;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+
+    static LOG: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        if std::env::var("NANOCTL_STREAM_STATS").as_deref() != Ok("1") {
+            return None;
+        }
+        let (tx, rx) = sync_channel::<String>(16);
+        std::thread::Builder::new()
+            .name("stream-stats".into())
+            .spawn(move || {
+                for line in rx {
+                    if writeln!(std::io::stderr(), "{line}").is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
 impl ConnectTrace {
     fn new(session_id: u64) -> Self {
         Self {
@@ -1500,6 +1527,7 @@ async fn connect_once(
     // Keep retry waves separate after a stalled media loop.
     maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+    let stats_log = stream_stats_log();
 
     // Fresh sessions can use the negotiated connected keyframe. A resumed
     // viewer has a fresh decoder and must request an IDR immediately.
@@ -1792,8 +1820,6 @@ async fn connect_once(
 
                 let elapsed = last_stats.elapsed().as_secs_f64().max(0.001);
                 let fps = ((video.fed - last_fed) as f64 / elapsed).round() as usize;
-                let decoded_frames = decoder_output.lock().unwrap().frames;
-                let _ = decoded_frames;
                 let total_link_packets = received.saturating_add(lost);
                 let packet_loss_percent = if total_link_packets == 0 {
                     0.0
@@ -1802,15 +1828,28 @@ async fn connect_once(
                 };
                 let bitrate_kbps = ((udp_bytes_since_stats as f64 * 8.0) / elapsed / 1000.0).round() as u32;
                 udp_bytes_since_stats = 0;
-                let _ = events
-                    .send(Event::Stats(StreamStats {
-                        fps,
-                        bitrate_kbps,
-                        rtt_ms: rtt.current_ms(now),
-                        packet_loss_percent,
-                        codec: codec_id(codec),
-                    }))
-                    .await;
+                let stats = StreamStats {
+                    fps,
+                    bitrate_kbps,
+                    rtt_ms: rtt.current_ms(now),
+                    packet_loss_percent,
+                    codec: codec_id(codec),
+                };
+                if let Some(log) = stats_log {
+                    let decoded = decoder_output.lock().unwrap().frames;
+                    let _ = log.try_send(serde_json::json!({
+                        "type": "stream-stats",
+                        "sessionId": events.session_id,
+                        "codec": stats.codec,
+                        "fps": stats.fps,
+                        "bitrate_kbps": stats.bitrate_kbps,
+                        "rtt_ms": stats.rtt_ms,
+                        "packet_loss_percent": stats.packet_loss_percent,
+                        "fed_total": video.fed,
+                        "decoded_total": decoded,
+                    }).to_string());
+                }
+                let _ = events.send(Event::Stats(stats)).await;
                 last_fed = video.fed;
                 last_stats = now;
             }
