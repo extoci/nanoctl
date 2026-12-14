@@ -11,18 +11,21 @@ fn legacy_fragment_with_sent_ms(
 ) -> Vec<Bytes> {
     let parts = data.len().div_ceil(chunk).max(1) as u16;
     let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    let mut base_flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
     if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
-    }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
+        base_flags |= VIDEO_FLAG_FRAGMENTED;
     }
     let mut messages = Vec::with_capacity(usize::from(parts));
     for part in 0..parts {
         let start = usize::from(part) * chunk;
         let end = (start + chunk).min(data.len());
-        let mut header = 5 + usize::from(timestamped) * 8;
+        let include_timestamp = timestamped && (part == 0 || part + 1 == parts);
+        let flags = if include_timestamp {
+            base_flags | VIDEO_FLAG_TIMESTAMP
+        } else {
+            base_flags
+        };
+        let mut header = 5 + usize::from(include_timestamp) * 8;
         if parts > 1 {
             header += 4;
         }
@@ -33,7 +36,7 @@ fn legacy_fragment_with_sent_ms(
             msg.extend_from_slice(&part.to_le_bytes());
             msg.extend_from_slice(&parts.to_le_bytes());
         }
-        if timestamped {
+        if include_timestamp {
             msg.extend_from_slice(&sent_ms.to_le_bytes());
         }
         msg.extend_from_slice(&data[start..end]);
@@ -51,26 +54,33 @@ fn coalesced_fragment_with_sent_ms(
 ) -> Vec<Bytes> {
     let parts = data.len().div_ceil(chunk).max(1) as u16;
     let timestamped = is_keyframe || seq.is_multiple_of(16);
-    let mut flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    let mut base_flags = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
     if parts > 1 {
-        flags |= VIDEO_FLAG_FRAGMENTED;
+        base_flags |= VIDEO_FLAG_FRAGMENTED;
     }
-    if timestamped {
-        flags |= VIDEO_FLAG_TIMESTAMP;
-    }
-    let header_len = 5 + usize::from(parts > 1) * 4 + usize::from(timestamped) * 8;
-    let mut storage = bytes::BytesMut::with_capacity(usize::from(parts) * header_len + data.len());
+    let base_header = 5 + usize::from(parts > 1) * 4;
+    let mut storage = bytes::BytesMut::with_capacity(
+        usize::from(parts) * base_header
+            + usize::from(timestamped) * 8 * usize::from(parts.min(2))
+            + data.len(),
+    );
     let mut messages = Vec::with_capacity(usize::from(parts));
     for part in 0..parts {
         let start = usize::from(part) * chunk;
         let end = (start + chunk).min(data.len());
+        let include_timestamp = timestamped && (part == 0 || part + 1 == parts);
+        let flags = if include_timestamp {
+            base_flags | VIDEO_FLAG_TIMESTAMP
+        } else {
+            base_flags
+        };
         storage.extend_from_slice(&seq.to_le_bytes());
         storage.extend_from_slice(&[flags]);
         if parts > 1 {
             storage.extend_from_slice(&part.to_le_bytes());
             storage.extend_from_slice(&parts.to_le_bytes());
         }
-        if timestamped {
+        if include_timestamp {
             storage.extend_from_slice(&sent_ms.to_le_bytes());
         }
         storage.extend_from_slice(&data[start..end]);
@@ -142,6 +152,7 @@ fn video_fragmenter_matches_independent_wire_oracle_and_has_zero_steady_state_al
         (0_u32, false, 0_usize),
         (1, false, 10),
         (16, false, 10),
+        (16, false, 2 * UDP_VIDEO_CHUNK),
         (17, false, 2 * UDP_VIDEO_CHUNK),
         (32, true, 2 * UDP_VIDEO_CHUNK + 317),
         (32, true, 207_225),
@@ -186,7 +197,7 @@ fn video_fragmenter_matches_independent_wire_oracle_and_has_zero_steady_state_al
             assert_eq!(header.flags, u8::from(key));
             assert_eq!(header.token, 77);
             assert_eq!(message, expected[usize::from(part)].as_ref());
-            assert_eq!(chunk, &message[fragmenter.header_len()..]);
+            assert_eq!(chunk, &message[fragmenter.header_len_for_part(part)..]);
         }
         let after = crate::test_alloc::thread_allocation_snapshot();
         assert_eq!(
@@ -199,7 +210,7 @@ fn video_fragmenter_matches_independent_wire_oracle_and_has_zero_steady_state_al
 
 #[test]
 fn video_fragmenter_production_constructor_writes_one_fresh_timestamp_per_frame() {
-    let payload = vec![0x5a; UDP_VIDEO_CHUNK + 19];
+    let payload = vec![0x5a; 2 * UDP_VIDEO_CHUNK + 19];
     for (seq, is_keyframe, expect_timestamp) in
         [(1, false, false), (16, false, true), (17, true, true)]
     {
@@ -225,19 +236,30 @@ fn video_fragmenter_production_constructor_writes_one_fresh_timestamp_per_frame(
                         .unwrap(),
                 )
             };
+            assert_ne!(first[4] & VIDEO_FLAG_TIMESTAMP, 0);
             let first_timestamp = read_timestamp(&first);
-            assert_eq!(first_timestamp, read_timestamp(&last));
             let tolerance_ms = 1_000;
             assert!(
                 (before.saturating_sub(tolerance_ms)..=after.saturating_add(tolerance_ms))
                     .contains(&first_timestamp),
                 "timestamp {first_timestamp} outside constructor range {before}..={after}"
             );
+            assert_ne!(last[4] & VIDEO_FLAG_TIMESTAMP, 0);
+            assert_eq!(read_timestamp(&last), first_timestamp);
+            let mut middle = Vec::new();
+            fragmenter.write_part_into(1, &mut middle);
+            assert_eq!(middle[4] & VIDEO_FLAG_TIMESTAMP, 0);
+            let last_part = fragmenter.parts() - 1;
+            let tail_len = payload.len() - usize::from(last_part) * UDP_VIDEO_CHUNK;
+            assert_eq!(
+                last.len(),
+                fragmenter.header_len_for_part(last_part) + tail_len
+            );
         } else {
             assert_eq!(first[4] & VIDEO_FLAG_TIMESTAMP, 0);
             assert_eq!(
                 first.len(),
-                fragmenter.header_len() + payload.len().min(UDP_VIDEO_CHUNK)
+                fragmenter.header_len_for_part(0) + payload.len().min(UDP_VIDEO_CHUNK)
             );
         }
     }

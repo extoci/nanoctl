@@ -90,9 +90,6 @@ impl<'a> VideoFragmenter<'a> {
         if parts > 1 {
             flags |= VIDEO_FLAG_FRAGMENTED;
         }
-        if timestamped {
-            flags |= VIDEO_FLAG_TIMESTAMP;
-        }
         Self {
             seq,
             flags,
@@ -115,13 +112,26 @@ impl<'a> VideoFragmenter<'a> {
     }
 
     #[inline]
-    pub(crate) fn header_len(&self) -> usize {
-        5 + usize::from(self.parts > 1) * 4 + usize::from(self.timestamped) * 8
+    fn includes_timestamp(&self, part: u16) -> bool {
+        // iOS samples transit on receipt. Keep both the first sample and
+        // the final paced packet, even if the first packet needs repair.
+        self.timestamped && (part == 0 || part == self.parts - 1)
+    }
+
+    #[inline]
+    pub(crate) fn header_len_for_part(&self, part: u16) -> usize {
+        5 + usize::from(self.parts > 1) * 4 + usize::from(self.includes_timestamp(part)) * 8
     }
 
     #[inline]
     pub(crate) fn total_message_bytes(&self) -> usize {
-        usize::from(self.parts) * self.header_len() + self.data.len()
+        let base_header = 5 + usize::from(self.parts > 1) * 4;
+        let timestamps = if self.timestamped {
+            self.parts.min(2)
+        } else {
+            0
+        };
+        usize::from(self.parts) * base_header + usize::from(timestamps) * 8 + self.data.len()
     }
 
     #[inline]
@@ -138,13 +148,19 @@ impl<'a> VideoFragmenter<'a> {
 
     #[inline]
     fn append_part_into(&self, part: u16, chunk: &[u8], dst: &mut Vec<u8>) {
+        let include_timestamp = self.includes_timestamp(part);
+        let flags = if include_timestamp {
+            self.flags | VIDEO_FLAG_TIMESTAMP
+        } else {
+            self.flags
+        };
         dst.extend_from_slice(&self.seq.to_le_bytes());
-        dst.push(self.flags);
+        dst.push(flags);
         if self.parts > 1 {
             dst.extend_from_slice(&part.to_le_bytes());
             dst.extend_from_slice(&self.parts.to_le_bytes());
         }
-        if self.timestamped {
+        if include_timestamp {
             dst.extend_from_slice(&self.sent_ms.to_le_bytes());
         }
         dst.extend_from_slice(chunk);
@@ -156,7 +172,7 @@ impl<'a> VideoFragmenter<'a> {
             PacketKind::Video,
             self.flags & VIDEO_FLAG_KEYFRAME,
             token,
-            self.header_len() + chunk.len(),
+            self.header_len_for_part(part) + chunk.len(),
             dst,
         );
         self.append_part_into(part, chunk, dst);
