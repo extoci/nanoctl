@@ -429,14 +429,6 @@ fn range(n: usize) -> std::ops::Range<usize> {
     0..n
 }
 
-/// Scrolling code-editor scene: the desktop-productivity counterpart to the
-/// gaming scene. High-frequency text edges, smooth subpixel-ish scrolling,
-/// localized typing updates, a blinking cursor, and a light/dark theme cut
-/// halfway through mirror what remote desktop sessions actually carry when
-/// the user is scrolling through code or documents. Text content is the
-/// hardest common case for low-latency tuning: encoders tuned for gaming
-/// motion can smear sharp text edges, and quality regressions here do not
-/// show up in gaming-scene metrics.
 /// Selects the synthetic content family for a bench run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneKind {
@@ -477,6 +469,7 @@ impl BenchScene {
     }
 }
 
+/// Scrolling editor with sharp edges, local typing and periodic theme changes.
 pub struct TextScrollScene {
     width: usize,
     height: usize,
@@ -498,7 +491,7 @@ impl TextScrollScene {
             width,
             height,
             rng: Rng(seed.wrapping_add(77)),
-            frame: vec![0_u8; width * height * 4],
+            frame: vec![255_u8; width * height * 4],
             index: 0,
             scroll: 0.0,
             scroll_v: 1.4,
@@ -598,8 +591,12 @@ impl TextScrollScene {
         self.scroll_v = (self.scroll_v * 0.94).max(1.4);
         self.mouse_x += self.rng.range(-3.0, 3.0);
         self.mouse_y += self.rng.range(-2.0, 2.0);
-        self.mouse_x = self.mouse_x.clamp(0.0, self.width as f32 - 20.0);
-        self.mouse_y = self.mouse_y.clamp(0.0, self.height as f32 - 20.0);
+        self.mouse_x = self
+            .mouse_x
+            .clamp(0.0, self.width.saturating_sub(20) as f32);
+        self.mouse_y = self
+            .mouse_y
+            .clamp(0.0, self.height.saturating_sub(20) as f32);
 
         self.fill_rect(0, 0, self.width, self.height, bg);
         self.fill_rect(0, 0, 64, self.height, gutter_bg);
@@ -1074,6 +1071,16 @@ mod tests {
         let total = 320 * 180;
         assert!(changed > total / 4, "too little motion: {changed}/{total}");
         assert!(changed < total, "whole frame flickered: {changed}/{total}");
+    }
+
+    #[test]
+    fn text_scene_keeps_small_source_frames_opaque() {
+        let mut scene = TextScrollScene::new(16, 16, 1);
+        for _ in 0..241 {
+            let frame = scene.next_frame();
+            assert_eq!(frame.len(), 16 * 16 * 4);
+            assert!(frame.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        }
     }
 
     #[test]
