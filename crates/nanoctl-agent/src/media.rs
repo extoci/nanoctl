@@ -287,7 +287,7 @@ fn video_data_messages_with_chunk(
     let parts = fragmenter.parts();
     let mut storage = bytes::BytesMut::with_capacity(fragmenter.total_message_bytes());
     let mut messages = Vec::with_capacity(usize::from(parts));
-    let mut scratch = Vec::with_capacity(fragmenter.header_len() + chunk);
+    let mut scratch = Vec::with_capacity(fragmenter.header_len_for_part(0) + chunk);
     for part in 0..parts {
         fragmenter.write_part_into(part, &mut scratch);
         storage.extend_from_slice(&scratch);
@@ -6617,9 +6617,10 @@ mod tests {
         );
         assert_eq!(keyframe[0].len(), 17 + VIDEO_CHUNK);
         assert_eq!(keyframe[1][4], 3);
+        assert_eq!(keyframe[expected_parts - 1][4], 7);
         assert_eq!(
             keyframe[expected_parts - 1].len(),
-            9 + (100_000 - (expected_parts - 1) * VIDEO_CHUNK)
+            17 + (100_000 - (expected_parts - 1) * VIDEO_CHUNK)
         );
 
         let fragmented_delta = video_data_messages(33, false, &vec![8; 10_000]);

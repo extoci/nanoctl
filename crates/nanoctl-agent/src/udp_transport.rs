@@ -112,20 +112,26 @@ impl<'a> VideoFragmenter<'a> {
     }
 
     #[inline]
-    pub(crate) fn header_len_for_part(&self, part: u16) -> usize {
-        5 + usize::from(self.parts > 1) * 4 + usize::from(self.timestamped && part == 0) * 8
+    fn includes_timestamp(&self, part: u16) -> bool {
+        // iOS samples transit on receipt. Keep both the first sample and
+        // the final paced packet, even if the first packet needs repair.
+        self.timestamped && (part == 0 || part == self.parts - 1)
     }
 
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn header_len(&self) -> usize {
-        self.header_len_for_part(0)
+    pub(crate) fn header_len_for_part(&self, part: u16) -> usize {
+        5 + usize::from(self.parts > 1) * 4 + usize::from(self.includes_timestamp(part)) * 8
     }
 
     #[inline]
     pub(crate) fn total_message_bytes(&self) -> usize {
         let base_header = 5 + usize::from(self.parts > 1) * 4;
-        usize::from(self.parts) * base_header + usize::from(self.timestamped) * 8 + self.data.len()
+        let timestamps = if self.timestamped {
+            self.parts.min(2)
+        } else {
+            0
+        };
+        usize::from(self.parts) * base_header + usize::from(timestamps) * 8 + self.data.len()
     }
 
     #[inline]
@@ -142,7 +148,7 @@ impl<'a> VideoFragmenter<'a> {
 
     #[inline]
     fn append_part_into(&self, part: u16, chunk: &[u8], dst: &mut Vec<u8>) {
-        let include_timestamp = self.timestamped && part == 0;
+        let include_timestamp = self.includes_timestamp(part);
         let flags = if include_timestamp {
             self.flags | VIDEO_FLAG_TIMESTAMP
         } else {
