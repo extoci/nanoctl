@@ -425,7 +425,7 @@ enum Command {
         /// Write the concatenated encoded bitstream here for offline quality analysis.
         #[arg(long)]
         bitstream_out: Option<PathBuf>,
-        /// Stop after exactly this many generated frames instead of only the time limit.
+        /// Generate exactly this many frames, overriding --seconds.
         /// Fixed counts make quality comparisons across codecs frame-aligned.
         #[arg(long)]
         frames: Option<u64>,
@@ -922,9 +922,10 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "media-bench codec={} backend={} frames={} fps={:.2} bitrate_kbps={:.2} encode_p50_ms={:.2} encode_p95_ms={:.2} keyframes={}",
+                    "media-bench codec={} backend={} generated={} frames={} fps={:.2} bitrate_kbps={:.2} encode_p50_ms={:.2} encode_p95_ms={:.2} keyframes={}",
                     report.codec,
                     report.backend,
+                    report.generated_frames,
                     report.frames,
                     report.frames_per_second,
                     report.average_bitrate_kbps,

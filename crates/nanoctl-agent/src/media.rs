@@ -4957,6 +4957,8 @@ pub struct MediaBenchReport {
     pub requested_fps: u16,
     pub requested_bitrate_kbps: u32,
     pub elapsed_milliseconds: u128,
+    /// Includes input frames skipped by rate control.
+    pub generated_frames: u64,
     pub frames: u64,
     pub frames_per_second: f64,
     pub encoded_bytes: u64,
@@ -5000,8 +5002,20 @@ pub fn run_bench(
     if !(1..=600).contains(&seconds) {
         bail!("media bench duration must be between 1 and 600 seconds");
     }
-    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        bail!("media bench dimensions must be non-zero and even");
+    if width == 0
+        || height == 0
+        || width > 7680
+        || height > 4320
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        bail!("media bench dimensions must be non-zero, even and at most 7680x4320");
+    }
+    if max_frames == Some(0) {
+        bail!("media bench requires at least one frame");
+    }
+    if measure_psnr && codec != VideoCodec::H264 {
+        bail!("media bench PSNR requires H.264");
     }
     let fps = effective_max_fps(quality.max_fps);
     let stats = Arc::new(PipelineStats::default());
@@ -5044,7 +5058,10 @@ pub fn run_bench(
     let mut encode_micros: Vec<u64> = Vec::new();
     let mut generate_micros: Vec<u64> = Vec::new();
     let mut iterations = 0_u64;
-    while Instant::now() < deadline && max_frames.is_none_or(|max| iterations < max) {
+    while match max_frames {
+        Some(count) => iterations < count,
+        None => Instant::now() < deadline,
+    } {
         iterations += 1;
         let generate_started = Instant::now();
         let rgba = scene.next_frame().to_vec();
@@ -5080,9 +5097,15 @@ pub fn run_bench(
         if au_sizes.len() < MAX_TIMING_SAMPLES {
             au_sizes.push(frame.bytes.len() as u64);
         }
+        encoder.encoder.recycle_output_buffer(frame.bytes);
         frames += 1;
     }
     let elapsed = started.elapsed();
+    if frames == 0 {
+        bail!("media bench produced no encoded frames");
+    }
+    // The benchmark is unpaced. Skipped frames still advance the playback clock.
+    let playback_seconds = iterations as f64 / f64::from(fps);
     let elapsed_seconds = elapsed.as_secs_f64().max(f64::EPSILON);
     let backend = encoder.encoder.name();
     let psnr = encoder
@@ -5108,20 +5131,19 @@ pub fn run_bench(
         requested_fps: fps,
         requested_bitrate_kbps: quality.max_bitrate_kbps,
         elapsed_milliseconds: elapsed.as_millis(),
+        generated_frames: iterations,
         frames,
         frames_per_second: frames as f64 / elapsed_seconds,
         encoded_bytes,
-        average_bitrate_kbps: encoded_bytes as f64 * 8.0 / elapsed_seconds / 1_000.0,
+        average_bitrate_kbps: encoded_bytes as f64 * 8.0 / playback_seconds / 1_000.0,
         encode_p50_milliseconds: percentile_f64(&encode_ms, 0.50),
         encode_p95_milliseconds: percentile_f64(&encode_ms, 0.95),
         encode_p99_milliseconds: percentile_f64(&encode_ms, 0.99),
         generate_p50_milliseconds: percentile_f64(&generate_ms, 0.50),
         generate_max_milliseconds: generate_ms.iter().copied().fold(0.0, f64::max),
-        color_convert_mean_milliseconds: if frames > 0 {
-            encoder.color_convert_ns() as f64 / frames as f64 / 1_000_000.0
-        } else {
-            0.0
-        },
+        color_convert_mean_milliseconds: encoder.color_convert_ns() as f64
+            / iterations as f64
+            / 1_000_000.0,
         keyframes,
         au_p50_bytes: percentile_f64(
             &au_sizes.iter().map(|size| *size as f64).collect::<Vec<_>>(),

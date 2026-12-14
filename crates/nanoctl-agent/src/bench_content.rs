@@ -742,8 +742,8 @@ impl GamingScene {
         }
         // HUD: minimap top-left with moving enemy dots.
         let mm = 140;
-        for y in 20..20 + mm {
-            for x in 20..20 + mm {
+        for y in 20..(20 + mm).min(self.height) {
+            for x in 20..(20 + mm).min(self.width) {
                 let i = (y * self.width + x) * 4;
                 for c in 0..3 {
                     self.frame[i + c] = (self.frame[i + c] as u16 * 2 / 3 + 20) as u8;
