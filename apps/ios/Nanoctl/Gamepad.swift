@@ -4,18 +4,28 @@ import UIKit
 import os
 
 struct RepeatAnchorPolicy: Equatable {
-    static let delay: TimeInterval = 0.018
+    static let delay: TimeInterval = 0.005
+    private var finalRepeat: TimeInterval?
 
     private(set) var fireAt: TimeInterval?
 
     mutating func stateChanged(at now: TimeInterval) -> TimeInterval {
         let fireAt = now + Self.delay
         self.fireAt = fireAt
+        finalRepeat = now + 0.018
+        return fireAt
+    }
+
+    // Retain the original anchor for bursts that swallow the fast copy.
+    mutating func fired(at now: TimeInterval) -> TimeInterval? {
+        fireAt = finalRepeat.flatMap { $0 > now ? $0 : nil }
+        finalRepeat = nil
         return fireAt
     }
 
     mutating func cancel() {
         fireAt = nil
+        finalRepeat = nil
     }
 }
 
@@ -428,7 +438,6 @@ final class Gamepad {
     private var repeatAnchorPolicy = RepeatAnchorPolicy()
     private var lastSent: GamepadMessage?
     private var fullAt: TimeInterval?
-    private var heartbeatAt: TimeInterval?
     private var statusTimer: Timer?
     private(set) var statuses: [GamepadStatus] = []
     var onChange: (() -> Void)?
@@ -479,7 +488,8 @@ final class Gamepad {
         repeatAnchorPolicy.cancel()
         if active {
             // The host neutralizes pads after 750 ms without a report. The
-            // 50 ms timer supplies repeat, heartbeat, and refresh deadlines.
+            // 50 ms tick refreshes the actual state, so losing both a change
+            // and its fast repeat cannot leave a button held until the 2 s full.
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.send(force: true) }
             }
@@ -644,7 +654,6 @@ final class Gamepad {
         repeatAnchorPolicy.cancel()
         lastSent = nil
         fullAt = nil
-        heartbeatAt = nil
     }
 
     private func controlTransportClosed() {
@@ -657,11 +666,17 @@ final class Gamepad {
         resetState()
     }
 
-    private func scheduleRepeatAnchor(at now: TimeInterval) {
+    private func scheduleRepeatAnchor(at fireAt: TimeInterval) {
         repeatAnchor?.invalidate()
-        let fireAt = repeatAnchorPolicy.stateChanged(at: now)
-        let timer = Timer(timeInterval: max(0, fireAt - now), repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.send(repeatAnchor: true) }
+        let delay = max(0, fireAt - ProcessInfo.processInfo.systemUptime)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let next = self.repeatAnchorPolicy.fired(at: ProcessInfo.processInfo.systemUptime) {
+                    self.scheduleRepeatAnchor(at: next)
+                }
+                self.send(repeatAnchor: true)
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         repeatAnchor = timer
@@ -1065,33 +1080,22 @@ final class Gamepad {
             guard lastSent == nil else { return }
             if session.sendGamepad(message) {
                 lastSent = message
-                fullAt = Date.timeIntervalSinceReferenceDate
-                heartbeatAt = fullAt
+                fullAt = ProcessInfo.processInfo.systemUptime
             }
             return
         }
 
-        let now = Date.timeIntervalSinceReferenceDate
+        let now = ProcessInfo.processInfo.systemUptime
         let changed = message != lastSent
-        if changed { scheduleRepeatAnchor(at: now) }
+        if changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now)) }
         let needsFull = fullAt.map { now - $0 >= 2.0 } ?? true
-        let heartbeatDue = heartbeatAt.map { now - $0 >= 0.25 } ?? true
-        var sent = false
-        if changed || repeatAnchor || needsFull {
-            let sparse = !needsFull
-            sent = session.sendGamepad(message, sparse: sparse)
-            if sent {
-                if !sparse { fullAt = now }
-                heartbeatAt = now
-            } else {
-                // Rebase after a transport outage: a new host-side gamepad stream
-                // cannot use sparse state until it receives a full snapshot.
-                fullAt = nil
-            }
-        } else if force && heartbeatDue {
-            sent = session.sendGamepadHeartbeat()
-            if sent { heartbeatAt = now }
+        guard changed || repeatAnchor || needsFull || force else { return }
+        guard session.sendGamepad(message, sparse: !needsFull) else {
+            // A replacement host stream needs a full baseline before sparse state.
+            fullAt = nil
+            return
         }
-        if sent { lastSent = message }
+        if needsFull { fullAt = now }
+        lastSent = message
     }
 }

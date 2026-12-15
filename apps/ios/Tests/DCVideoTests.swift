@@ -27,6 +27,22 @@ final class DCVideoTests: XCTestCase {
         wait(for: [read], timeout: 1)
     }
 
+    func testAsyncStatsDrainLossOnceAndKeepCumulativeCounters() async {
+        let receiver = DCVideoReceiver()
+        defer { receiver.stop() }
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(message(2, keyframe: true))
+        let (status, link) = await receiver.collectStats()
+        XCTAssertEqual(status.stats.msgs, 2)
+        XCTAssertEqual(link.lost, 1)
+        XCTAssertEqual(link.frames, 2)
+        XCTAssertFalse(receiver.hasRecentLoss())
+        let (next, empty) = await receiver.collectStats()
+        XCTAssertEqual(next.stats.msgs, 2)
+        XCTAssertEqual(empty.frames, 0)
+        XCTAssertEqual(empty.lost, 0)
+    }
+
     func testLossSnapshotTracksCurrentStatsWindow() {
         let queue = DispatchQueue(label: "nanoctl.test.loss-window")
         let receiver = DCVideoReceiver(queue: queue)

@@ -216,20 +216,27 @@ final class DCVideoReceiver {
         }
     }
 
-    /// Rolling loss fraction plus the counters since the last call.
-    func takeLinkStats() -> (fractionLost: Double, transitMs: Double, frames: Int, lost: Int) {
-        var lost = 0
-        var received = 0
-        var transit = 0.0
-        queue.sync {
-            lost = self.lost
-            received = self.received
-            transit = stats.transitMs
-            self.lost = 0
-            self.received = 0
+    typealias LinkStats = (fractionLost: Double, transitMs: Double, frames: Int, lost: Int)
+
+    func collectStats() async -> (Status, LinkStats) {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: (self.status(), self.drainLinkStats()))
+            }
+        }
+    }
+
+    func takeLinkStats() -> LinkStats {
+        queue.sync { drainLinkStats() }
+    }
+
+    private func drainLinkStats() -> LinkStats {
+        defer {
+            lost = 0
+            received = 0
         }
         let total = lost + received
-        return (total > 0 ? Double(lost) / Double(total) : 0, transit, received, lost)
+        return (total > 0 ? Double(lost) / Double(total) : 0, stats.transitMs, received, lost)
     }
 
     /// Whether the current one-second stats window has observed a video
@@ -239,15 +246,17 @@ final class DCVideoReceiver {
     }
 
     func statusSnapshot() -> Status {
-        queue.sync {
-            Status(stats: stats, codec: codec, decoded: decoder?.decoded ?? 0,
-                   dropped: decoder?.dropped ?? 0, faulted: (decoder?.faults ?? 0) > 0,
-                   expectedSeq: expectedSeq, waitingForKey: waitingForKey,
-                   reorderedCount: reordered.count, pendingCount: pending.count,
-                   pendingBytes: pendingBytes,
-                   width: decodedWidth, height: decodedHeight,
-                   maintenanceScheduled: maintenanceTimer != nil)
-        }
+        queue.sync { status() }
+    }
+
+    private func status() -> Status {
+        Status(stats: stats, codec: codec, decoded: decoder?.decoded ?? 0,
+               dropped: decoder?.dropped ?? 0, faulted: (decoder?.faults ?? 0) > 0,
+               expectedSeq: expectedSeq, waitingForKey: waitingForKey,
+               reorderedCount: reordered.count, pendingCount: pending.count,
+               pendingBytes: pendingBytes,
+               width: decodedWidth, height: decodedHeight,
+               maintenanceScheduled: maintenanceTimer != nil)
     }
 
     private func cancelMaintenance() {

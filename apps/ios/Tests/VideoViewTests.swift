@@ -43,6 +43,15 @@ final class VideoViewTests: XCTestCase {
     }
 
     @MainActor
+    private func waitForRender(_ view: VideoView) {
+        // A resized Metal layer can need multiple drawable retries on the simulator.
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while view.lastPixel == -1 && ProcessInfo.processInfo.systemUptime < deadline {
+            drainMain(seconds: 0.01)
+        }
+    }
+
+    @MainActor
     func testShowSameMailboxDoesNotResetLastPixelOrReRender() {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
         let view = VideoView()
@@ -54,7 +63,7 @@ final class VideoViewTests: XCTestCase {
         let mailbox = PixelMailbox()
         view.show(pixels: mailbox)
         mailbox.put(makePixelBuffer())
-        drainMain()
+        waitForRender(view)
 
         let renderedNumber = view.lastPixel
         XCTAssertEqual(renderedNumber, 1)
@@ -74,14 +83,14 @@ final class VideoViewTests: XCTestCase {
         view.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
         view.setNeedsLayout()
         view.layoutIfNeeded()
-        drainMain()
+        waitForRender(view)
         XCTAssertEqual(view.lastPixel, renderedNumber)
 
         // Switching to a different mailbox resets lastPixel and renders from the new mailbox.
         let secondMailbox = PixelMailbox()
         secondMailbox.put(makePixelBuffer())
         view.show(pixels: secondMailbox)
-        drainMain()
+        waitForRender(view)
         XCTAssertEqual(view.lastPixel, 1)
     }
 

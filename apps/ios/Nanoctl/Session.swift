@@ -769,11 +769,6 @@ final class Session {
         }
     }
 
-    func sendGamepadHeartbeat() -> Bool {
-        guard gamepadAllowed else { return false }
-        return send(Data([11]), pointer: false, gamepad: true)
-    }
-
     @discardableResult
     func sendGamepadExtended(_ message: GamepadExtendedInput) -> Bool {
         guard gamepadAllowed, connection?.host?.capabilities.gamepadExtended == true,
@@ -1341,7 +1336,7 @@ final class Session {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self, let current, self.connection === current else { return }
-                self.collectStats(current)
+                await self.collectStats(current)
             }
         }
     }
@@ -1354,7 +1349,7 @@ final class Session {
     }
 
     /// Reports real UDP reception to the host without changing the codec for loss.
-    private func collectStats(_ current: Connection) {
+    private func collectStats(_ current: Connection) async {
         guard connection === current, let receiver = current.dcVideo, let udp = current.udp else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - current.dcStatsAt
@@ -1363,11 +1358,14 @@ final class Session {
             udp.sendRttReport()
             return
         }
-        let status = receiver.statusSnapshot()
+        // Controller callbacks also run on the main actor. Suspend while the
+        // video queue drains reassembly, FEC and decoder work.
+        let (status, link) = await receiver.collectStats()
+        guard !Task.isCancelled, connection === current, current.dcVideo === receiver else { return }
         recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
-        let (loss, transit, frames, lost) = receiver.takeLinkStats()
+        let (loss, transit, frames, lost) = link
         udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
         let bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
         let fps = Int((Double(frames) / elapsed).rounded())

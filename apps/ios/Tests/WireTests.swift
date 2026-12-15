@@ -204,9 +204,9 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(extensionData["leftTriggerPressed"] as? Bool, true)
     }
 
-    func testRepeatAnchorUsesShortOneShotAfterEachStateChange() {
-        XCTAssertGreaterThanOrEqual(RepeatAnchorPolicy.delay, 0.015)
-        XCTAssertLessThanOrEqual(RepeatAnchorPolicy.delay, 0.020)
+    func testRepeatAnchorPreservesShortBurstRecoveryAfterFastRetry() {
+        XCTAssertGreaterThan(RepeatAnchorPolicy.delay, 0)
+        XCTAssertLessThanOrEqual(RepeatAnchorPolicy.delay, 0.005)
         var policy = RepeatAnchorPolicy()
         XCTAssertNil(policy.fireAt)
         let first = policy.stateChanged(at: 100)
@@ -215,8 +215,14 @@ final class WireTests: XCTestCase {
         let second = policy.stateChanged(at: 100.01)
         XCTAssertEqual(second, 100.01 + RepeatAnchorPolicy.delay, accuracy: 0.000001)
         XCTAssertEqual(policy.fireAt, second)
+        XCTAssertEqual(policy.fired(at: second), 100.01 + 0.018)
+        XCTAssertNil(policy.fired(at: 100.028))
+        _ = policy.stateChanged(at: 101)
+        XCTAssertNil(policy.fired(at: 101.020))
+        _ = policy.stateChanged(at: 102)
         policy.cancel()
         XCTAssertNil(policy.fireAt)
+        XCTAssertNil(policy.fired(at: 102.005))
     }
 
     func testDualShockTouchpadClickSetsBinaryFlag() {
