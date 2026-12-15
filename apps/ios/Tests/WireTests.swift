@@ -2,6 +2,7 @@ import AVFoundation
 import CoreVideo
 import Foundation
 import XCTest
+import Network
 @testable import Nanoctl
 
 final class WireTests: XCTestCase {
@@ -449,6 +450,75 @@ final class WireTests: XCTestCase {
             DualSenseAdaptiveTriggerCommand.parse(block: [0x05]),
             .off
         )
+    }
+
+    func testUdpSendInputBypassesBlockedVideoReceiveQueue() throws {
+        let token: UInt64 = 0x1122_3344_5566_7788
+        let tokenHex = String(format: "%016llx", token)
+        let listenerQueue = DispatchQueue(label: "test.udp.listener", qos: .userInteractive)
+        let listener = try NWListener(using: .udp, on: .any)
+        let ready = expectation(description: "listener ready")
+        let inputReceived = expectation(description: "input arrived while video queue blocked")
+        let videoQueueBlocked = DispatchSemaphore(value: 0)
+        let unblockVideoQueue = DispatchSemaphore(value: 0)
+        let payload = Data([12, 1, 1, 1, 0x80, 0x20])
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: listenerQueue)
+            func pump() {
+                conn.receiveMessage { data, _, _, _ in
+                    if let data, let (header, body) = UdpWire.decode(data) {
+                        if header.kind == .hello {
+                            let ack = UdpWire.encode(kind: .helloAck, token: token)
+                            conn.send(content: ack, completion: .idempotent)
+                            // Send a video packet to occupy UdpTransport's serial receive queue.
+                            let video = UdpWire.encode(kind: .video, token: token, payload: Data([1, 2, 3, 4, 5]))
+                            conn.send(content: video, completion: .idempotent)
+                        } else if header.kind == .input {
+                            XCTAssertEqual(header.token, token)
+                            XCTAssertEqual(body, payload)
+                            inputReceived.fulfill()
+                            return
+                        }
+                    }
+                    pump()
+                }
+            }
+            pump()
+        }
+        listener.start(queue: listenerQueue)
+        defer { listener.cancel() }
+        wait(for: [ready], timeout: 3)
+        let port = Int(try XCTUnwrap(listener.port?.rawValue))
+
+        let transport = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: port, tokenHex: tokenHex))
+        let connected = expectation(description: "udp connected")
+        defer {
+            unblockVideoQueue.signal()
+            transport.stop()
+        }
+        transport.onConnected = { connected.fulfill() }
+        transport.onVideo = { _ in
+            videoQueueBlocked.signal()
+            // Keep the receive queue busy until the listener sees the packet.
+            _ = unblockVideoQueue.wait(timeout: .now() + 5)
+        }
+        transport.start()
+        wait(for: [connected], timeout: 3)
+        XCTAssertEqual(videoQueueBlocked.wait(timeout: .now() + 3), .success)
+
+        // Fire a sparse gamepad packet from an off-main input queue while
+        // nanoctl.udp.transport is completely blocked inside onVideo.
+        let sendStartNs = DispatchTime.now().uptimeNanoseconds
+        DispatchQueue.global(qos: .userInteractive).async {
+            transport.sendInput(payload)
+        }
+        wait(for: [inputReceived], timeout: 3)
+        let deliveryUs = (DispatchTime.now().uptimeNanoseconds - sendStartNs) / 1_000
+        print("[bench-ios-udp-input] delivery while video queue blocked: \(deliveryUs)us")
     }
 
 }

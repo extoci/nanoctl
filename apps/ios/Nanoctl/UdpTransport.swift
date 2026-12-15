@@ -276,6 +276,11 @@ final class UdpTransport {
     private var startedAtMs: UInt64 = 0
     private var lastReceivedAtMs: UInt64 = 0
     private let rttLock = NSLock()
+    // The receive queue publishes the active socket. Input can submit to
+    // Network.framework while that queue is busy processing video.
+    private let inputLock = NSLock()
+    private var inputConnection: NWConnection?
+    private var inputStopped = false
     private var latestPong: (sentMs: UInt64, receivedMs: UInt64, rttMs: Double)?
     private static let handshakeTimeoutMs: UInt64 = 6_000
     private static let rebindTimeoutMs: UInt64 = 4_000
@@ -355,6 +360,7 @@ final class UdpTransport {
         self.helloTimer = nil
 
         let previous = self.connection
+        inputLock.withLock { inputConnection = nil }
         previous.stateUpdateHandler = nil
         previous.betterPathUpdateHandler = nil
         previous.viabilityUpdateHandler = nil
@@ -366,6 +372,7 @@ final class UdpTransport {
         self.rebindStartedAtMs = now
         self.log.info("UDP socket rebinding (reason=\(reason), gen=\(gen))")
         self.attachAndStart(fresh, generation: gen, isRebind: true)
+        if connected { publishInputConnection() }
     }
 
     private func attachAndStart(_ conn: NWConnection, generation: UInt64, isRebind: Bool) {
@@ -409,6 +416,7 @@ final class UdpTransport {
     }
 
     func stop() {
+        stopInput()
         queue.async {
             guard !self.stopped else { return }
             self.stopped = true
@@ -431,7 +439,20 @@ final class UdpTransport {
         }
     }
 
-    // Owned by the transport queue, including the actual NWConnection handoff.
+    private func stopInput() {
+        inputLock.withLock {
+            inputStopped = true
+            inputConnection = nil
+        }
+    }
+
+    private func publishInputConnection() {
+        inputLock.withLock {
+            if !inputStopped { inputConnection = connection }
+        }
+    }
+
+    // Video samples belong to the receive queue. Input samples share inputLock.
     private var videoBytes = SampleWindow()
     private var gamepadBytes = SampleWindow()
     private var gamepadQueueUs = SampleWindow()
@@ -439,13 +460,13 @@ final class UdpTransport {
     func sendInput(_ data: Data) {
         let queuedNs = data.first == 12 ? DispatchTime.now().uptimeNanoseconds : nil
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        queue.async {
-            guard !self.stopped, self.connected else { return }
+        inputLock.withLock {
+            guard let inputConnection else { return }
             if let queuedNs {
-                self.gamepadQueueUs.add(Int((DispatchTime.now().uptimeNanoseconds - queuedNs) / 1_000))
-                self.gamepadBytes.add(packet.count)
+                gamepadQueueUs.add(Int((DispatchTime.now().uptimeNanoseconds - queuedNs) / 1_000))
+                gamepadBytes.add(packet.count)
             }
-            self.connection.send(content: packet, completion: .idempotent)
+            inputConnection.send(content: packet, completion: .idempotent)
         }
     }
 
@@ -485,9 +506,12 @@ final class UdpTransport {
         queue.async {
             guard !self.stopped, self.connected else { return }
             var sizes = "video+fec_datagram_bytes \(self.videoBytes.drain().summary)"
-            if self.gamepadBytes.count > 0 {
-                sizes += " gamepad_datagram_bytes \(self.gamepadBytes.drain().summary)"
-                sizes += " gamepad_queue_us \(self.gamepadQueueUs.drain().summary)"
+            let (bytes, queueUs) = self.inputLock.withLock {
+                (self.gamepadBytes.drain(), self.gamepadQueueUs.drain())
+            }
+            if bytes.count > 0 {
+                sizes += " gamepad_datagram_bytes \(bytes.summary)"
+                sizes += " gamepad_queue_us \(queueUs.summary)"
             }
             AppLog.shared.add(category: "udp", level: "info", message: sizes)
             let rtt = self.wireRttMs ?? 0
@@ -596,6 +620,7 @@ final class UdpTransport {
             helloTimer = nil
             if !connected {
                 connected = true
+                publishInputConnection()
                 startPingLoop()
                 let cb = onConnected
                 DispatchQueue.main.async { cb?() }
@@ -614,6 +639,7 @@ final class UdpTransport {
         case .helloAck:
             if !connected {
                 connected = true
+                publishInputConnection()
                 helloTimer?.cancel()
                 helloTimer = nil
                 startPingLoop()
@@ -690,6 +716,7 @@ final class UdpTransport {
             ])
         }
         stopped = true
+        stopInput()
         helloTimer?.cancel()
         helloTimer = nil
         pingTimer?.cancel()
