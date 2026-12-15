@@ -1199,7 +1199,7 @@ fn repair_access_unit_headers(
     fetch_mft_header: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Option<bool> {
     if codec == VideoCodec::Av1 {
-        let Ok(info) = crate::codec::inspect_av1_access_unit(bytes) else {
+        let Ok(info) = crate::codec::prepare_av1_access_unit(bytes) else {
             return Some(false);
         };
         if let Some(range) = info.sequence_header {
@@ -1223,7 +1223,7 @@ fn repair_access_unit_headers(
         }
         return Some(false);
     }
-    let coded_keyframe = crate::codec::is_coded_keyframe(codec, bytes);
+    let coded_keyframe = crate::codec::prepare_access_unit(codec, bytes);
     if coded_keyframe && !crate::codec::has_parameter_sets(codec, bytes) {
         if cached_header.is_none() {
             *cached_header = fetch_mft_header();
