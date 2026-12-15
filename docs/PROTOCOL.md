@@ -182,9 +182,10 @@ so a release cannot be discarded behind older pressed states.
 
 Slots are 0–3, buttons use XInput flags, triggers are unsigned 8-bit values, and axes are
 signed 16-bit values with positive Y up. The host presents slots with DualShock flags as
-DualShock 4 controllers and all other slots as Xbox 360 controllers. iOS sends changes immediately, repeats the latest state after 5 and 18 ms of quiet, and
-refreshes active pads over UDP every 50 ms. This repairs lost releases even during idle
-periods. Desktop uses 250 ms heartbeats. Both send reliable full snapshots at least
+DualShock 4 controllers and all other slots as Xbox 360 controllers. Both viewers send
+changes immediately and retry after 5 ms of quiet. A second retry follows at 16 ms
+on desktop and 18 ms on iOS. Both refresh active pads over UDP every 50 ms while
+idle to repair lost releases. Both send reliable full snapshots at least
 every 2 s during active input; after 750 ms without a report the host neutralizes the current
 pads. Sparse snapshots received before any full baseline are ignored without consuming their
 sequence, so a delayed reliable baseline can still reset the stream. Session

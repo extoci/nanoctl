@@ -561,6 +561,51 @@ fn is_sequenced_critical_input(bytes: &[u8], sequenced_wheel_input: bool) -> boo
         && !is_repeat_key_input(bytes)
 }
 
+const GAMEPAD_REPEAT_RETRY: Duration = Duration::from_millis(5);
+const GAMEPAD_FINAL_RETRY: Duration = Duration::from_millis(16);
+const GAMEPAD_ACTIVE_REFRESH: Duration = Duration::from_millis(50);
+const GAMEPAD_FULL_REFRESH: Duration = Duration::from_secs(2);
+
+struct GamepadRecoverySchedule {
+    next_full: Instant,
+    next_state: Instant,
+    final_retry: Option<Instant>,
+}
+
+impl GamepadRecoverySchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_full: now,
+            next_state: now,
+            final_retry: None,
+        }
+    }
+
+    fn next_deadline(&self) -> Instant {
+        self.next_state.min(self.next_full)
+    }
+
+    fn record_sparse_sent(&mut self, now: Instant, changed: bool) {
+        if changed {
+            self.next_state = now + GAMEPAD_REPEAT_RETRY;
+            self.final_retry = Some(now + GAMEPAD_FINAL_RETRY);
+        } else {
+            // Keep the previous 16 ms retry for outages that outlast the fast copy.
+            self.next_state = self
+                .final_retry
+                .take()
+                .filter(|at| *at > now)
+                .unwrap_or(now + GAMEPAD_ACTIVE_REFRESH);
+        }
+    }
+
+    fn record_full_sent(&mut self, now: Instant) {
+        self.next_full = now + GAMEPAD_FULL_REFRESH;
+        self.next_state = now + GAMEPAD_ACTIVE_REFRESH;
+        self.final_retry = None;
+    }
+}
+
 fn send_critical_input_retry_wave(
     retries: &mut VecDeque<(Vec<u8>, u8)>,
     mut send: impl FnMut(&[u8]),
@@ -1396,12 +1441,11 @@ async fn connect_once(
             let mut sequence = gamepad_sequence.load(Ordering::Relaxed);
             let mut last_snapshot: Option<Vec<u8>> = None;
             let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
-            let mut last_full_sent = Instant::now() - Duration::from_secs(3);
-            let mut last_heartbeat = Instant::now() - Duration::from_secs(1);
-            let mut repeat_sparse: Option<Instant> = None;
+            let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
             let mut tick = tokio::time::interval(Duration::from_millis(16));
             loop {
+                let wake_at = schedule.next_deadline();
                 tokio::select! {
                     _ = stop_gp.changed() => break,
                     Ok(feedback) = feedback_rx.recv() => {
@@ -1410,9 +1454,7 @@ async fn connect_once(
                     }
                     _ = tick.tick() => {}
                     Ok(()) = input_events.recv() => {}
-                    _ = tokio::time::sleep_until(
-                        repeat_sparse.unwrap_or_else(Instant::now).into()
-                    ), if repeat_sparse.is_some() => {}
+                    _ = tokio::time::sleep_until(wake_at.into()), if last_snapshot.is_some() => {}
                 }
                 {
                     let now = Instant::now();
@@ -1424,26 +1466,25 @@ async fn connect_once(
                     }
                     for motion in gamepads.drain_extended_motion(now) {
                         let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &motion);
-                        let _ = socket_gp.send(&pkt).await;
+                        let _ = send_udp_fast(&socket_gp, &pkt).await;
                     }
                     let next_seq = sequence.wrapping_add(1);
                     if let Some(report) = gamepads.full_snapshot(next_seq) {
                         let changed = last_snapshot
                             .as_ref()
                             .is_none_or(|prev| prev[2..] != report[2..]);
-                        let full_due = now.duration_since(last_full_sent) >= Duration::from_secs(2);
-                        let repeat_due = repeat_sparse.is_some_and(|deadline| now >= deadline);
-                        if changed || full_due || repeat_due {
+                        if changed || now >= schedule.next_deadline() {
                             sequence = next_seq;
                             gamepad_sequence.store(sequence, Ordering::Relaxed);
-                            let use_sparse = crate::gamepad::sparse_snapshot_for_update_into(
+                            // A changed slot mask requires a reliable full report. Omitted
+                            // slots in later sparse reports cannot release a removed pad.
+                            let sparse = crate::gamepad::sparse_snapshot_for_update_into(
                                 last_snapshot.as_deref(),
                                 &report,
-                                full_due,
+                                now >= schedule.next_full,
                                 &mut sparse_buf,
                             );
-                            last_heartbeat = now;
-                            if use_sparse {
+                            let sent = if sparse {
                                 let mut pkt = [0u8; 80];
                                 let len = encode_udp_packet_into_slice(
                                     UdpPacketKind::Input,
@@ -1452,49 +1493,27 @@ async fn connect_once(
                                     &sparse_buf,
                                     &mut pkt,
                                 );
-                                if send_udp_fast(&socket_gp, &pkt[..len]).await.is_ok() {
-                                    last_snapshot = Some(report);
-                                    // Repeat changed state after 16 ms. Input notifications must not
-                                    // consume the repeat early or reset its deadline.
-                                    repeat_sparse =
-                                        changed.then_some(now + Duration::from_millis(16));
-                                } else {
-                                    last_snapshot = Some(report.clone());
-                                    let message =
-                                        encode_websocket_control(report, binary_ws_input_gp);
-                                    if write_gp.lock().await.send(message).await.is_err() {
-                                        break;
-                                    }
-                                    last_full_sent = now;
-                                    repeat_sparse = None;
-                                }
+                                send_udp_fast(&socket_gp, &pkt[..len]).await.is_ok()
                             } else {
-                                last_snapshot = Some(report.clone());
-                                let message = encode_websocket_control(report, binary_ws_input_gp);
+                                false
+                            };
+                            if sent {
+                                schedule.record_sparse_sent(now, changed);
+                            } else {
+                                let message =
+                                    encode_websocket_control(report.clone(), binary_ws_input_gp);
                                 if write_gp.lock().await.send(message).await.is_err() {
                                     break;
                                 }
-                                last_full_sent = now;
-                                repeat_sparse = None;
+                                schedule.record_full_sent(now);
                             }
-                        } else if now.duration_since(last_heartbeat) >= Duration::from_millis(250) {
-                            last_heartbeat = now;
-                            let mut pkt = [0u8; 16];
-                            let len = encode_udp_packet_into_slice(
-                                UdpPacketKind::Input,
-                                0,
-                                token,
-                                &[11],
-                                &mut pkt,
-                            );
-                            let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
+                            last_snapshot = Some(report);
                         }
                     } else if last_snapshot.is_some() {
                         sequence = next_seq;
                         gamepad_sequence.store(sequence, Ordering::Relaxed);
                         last_snapshot = None;
-                        last_full_sent = now;
-                        repeat_sparse = None;
+                        schedule = GamepadRecoverySchedule::new(now);
                         let detach = [2u8, sequence, 0];
                         let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
                         if write_gp.lock().await.send(message).await.is_err() {
@@ -1712,20 +1731,15 @@ async fn connect_once(
                                 } else {
                                     (b, None)
                                 };
-                                // The ordered WebSocket copy stays primary so the
-                                // lossless path is unchanged. UDP is a speculative
-                                // copy that wins when reliable transport is delayed.
+                                // Give UDP a head start without delaying reliable delivery.
+                                if let Some(pkt) = &udp_copy {
+                                    let _ = socket.try_send(pkt);
+                                }
                                 let message = encode_websocket_control(payload, binary_ws_input);
                                 let reliable = write.lock().await.send(message).await;
                                 if let Some(pkt) = udp_copy {
-                                    // Send a best-effort second copy of this same sequence.
-                                    // Host deduplication prevents repeat application.
-                                    let _ = socket.send(&pkt).await;
-                                    let _ = socket.try_send(&pkt);
-                                    // Use one best-effort maintenance retry by default. When
-                                    // current video statistics contain loss, use up to four waves.
-                                    // Scheduling can delay the nominal 10 ms ticks.
-                                    // Keep at most 16 critical events pending.
+                                    // Preserve the second copy and bounded retry waves.
+                                    let _ = send_udp_fast(&socket, &pkt).await;
                                     if critical_input_retries.len() < 16 {
                                         let waves = if video.lost > 0 { 4 } else { 1 };
                                         critical_input_retries.push_back((pkt, waves));
@@ -5685,6 +5699,64 @@ mod tests {
         }
         assert_eq!(waves, vec![vec![1, 2], vec![1, 2], vec![1], vec![1]]);
         assert!(retries.is_empty());
+    }
+
+    #[test]
+    fn gamepad_recovery_deadlines_preserve_reliable_refresh() {
+        let start = Instant::now();
+        let mut schedule = GamepadRecoverySchedule::new(start);
+        assert_eq!(schedule.next_deadline(), start);
+        schedule.record_full_sent(start);
+        assert_eq!(schedule.next_deadline(), start + Duration::from_millis(50));
+        let change = start + Duration::from_millis(20);
+        schedule.record_sparse_sent(change, true);
+        assert_eq!(schedule.next_deadline(), change + Duration::from_millis(5));
+        schedule.record_sparse_sent(schedule.next_deadline(), false);
+        assert_eq!(schedule.next_deadline(), change + Duration::from_millis(16));
+        schedule.record_sparse_sent(schedule.next_deadline(), false);
+        assert_eq!(schedule.next_deadline(), change + Duration::from_millis(66));
+        schedule.record_sparse_sent(start + Duration::from_millis(1999), true);
+        assert_eq!(schedule.next_deadline(), start + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn benchmark_gamepad_drop_recovery_old_vs_new() {
+        // Evaluate every millisecond of a two-second baseline cycle. A reliable
+        // refresh can beat a retry if a release falls near the cycle boundary.
+        let start = Instant::now();
+        for (outage_ms, expected) in [(1, 5), (12, 16), (35, 66)] {
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            for offset in 1..2000 {
+                let mut schedule = GamepadRecoverySchedule::new(start);
+                schedule.record_full_sent(start);
+                let release = start + Duration::from_millis(offset);
+                schedule.record_sparse_sent(release, true);
+                let mut next = schedule.next_deadline();
+                while next < schedule.next_full && next < release + Duration::from_millis(outage_ms)
+                {
+                    schedule.record_sparse_sent(next, false);
+                    next = schedule.next_deadline();
+                }
+                let full = 2000 - offset;
+                let old_ms = if outage_ms <= 16 { full.min(16) } else { full };
+                let new_ms = next.duration_since(release).as_millis() as u64;
+                assert!(new_ms <= old_ms);
+                before.push(old_ms);
+                after.push(new_ms);
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            let mid = before.len() / 2;
+            eprintln!(
+                "outage={outage_ms}ms median={} -> {}ms max={} -> {}ms",
+                before[mid],
+                after[mid],
+                before.last().unwrap(),
+                after.last().unwrap()
+            );
+            assert_eq!(after[mid], expected);
+        }
     }
 
     #[test]
