@@ -786,7 +786,7 @@ struct FlightRecorderControlSection: View {
             snapshot = await FlightRecorder.shared.snapshot()
         }
         .sheet(item: $export) { item in
-            RecorderShareSheet(url: item.url)
+            DiagnosticsShareSheet(item: item.url)
                 .onDisappear {
                     Task { await FlightRecorder.shared.removeExport(item.url) }
                 }
@@ -817,11 +817,11 @@ private struct RecorderExport: Identifiable {
     var id: URL { url }
 }
 
-private struct RecorderShareSheet: UIViewControllerRepresentable {
-    let url: URL
+struct DiagnosticsShareSheet: UIViewControllerRepresentable {
+    let item: Any
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: [item], applicationActivities: nil)
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 #[cfg(any(feature = "media", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 pub(crate) const BINARY_SEQUENCED_INPUT: u8 = 20;
 #[cfg(feature = "media")]
@@ -79,6 +80,7 @@ pub(crate) static FAST_KEY_STATS: [AtomicU64; 11] = [
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum InputPacket {
     Inline5([u8; 5]),
+    Gamepad(Bytes, Instant),
     Bytes(Bytes),
 }
 
@@ -96,7 +98,7 @@ impl InputPacket {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline5(arr) => arr.as_slice(),
-            Self::Bytes(bytes) => bytes.as_ref(),
+            Self::Bytes(bytes) | Self::Gamepad(bytes, _) => bytes.as_ref(),
         }
     }
 
@@ -104,7 +106,7 @@ impl InputPacket {
     pub(crate) fn into_bytes(self) -> Bytes {
         match self {
             Self::Inline5(arr) => Bytes::copy_from_slice(&arr),
-            Self::Bytes(bytes) => bytes,
+            Self::Bytes(bytes) | Self::Gamepad(bytes, _) => bytes,
         }
     }
 }
@@ -221,14 +223,14 @@ impl PointerState {
 struct MotionSenders {
     pointer: Arc<PointerState>,
     wheel: tokio::sync::mpsc::Sender<Bytes>,
-    gamepad: tokio::sync::mpsc::Sender<Bytes>,
+    gamepad: tokio::sync::mpsc::Sender<InputPacket>,
     extended_gamepads: [tokio::sync::watch::Sender<LatestReport>; 16],
 }
 
 struct MotionReceivers {
     pointer: Arc<PointerState>,
     wheel: tokio::sync::mpsc::Receiver<Bytes>,
-    gamepad: tokio::sync::mpsc::Receiver<Bytes>,
+    gamepad: tokio::sync::mpsc::Receiver<InputPacket>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
     next_lane: usize,
 }
@@ -244,7 +246,7 @@ impl MotionReceivers {
             let report = match lane {
                 0 => self.wheel.try_recv().ok().map(InputPacket::Bytes),
                 1 => self.pointer.take_step(),
-                2 => self.gamepad.try_recv().ok().map(InputPacket::Bytes),
+                2 => self.gamepad.try_recv().ok(),
                 index => {
                     let receiver = &mut self.extended_gamepads[index - 3];
                     if receiver.has_changed().unwrap_or(false) {
@@ -349,7 +351,7 @@ impl InputReceiver {
                 enum Lane {
                     Pointer,
                     Wheel(Bytes),
-                    Gamepad(Bytes),
+                    Gamepad(InputPacket),
                     Extended(usize),
                 }
                 let [
@@ -399,7 +401,7 @@ impl InputReceiver {
                     }
                     Lane::Gamepad(report) => {
                         slots.next_lane = 3;
-                        return Some(InputPacket::Bytes(report));
+                        return Some(report);
                     }
                     Lane::Pointer => {
                         if let Some(packet) = slots.pointer.take_step() {
@@ -496,7 +498,11 @@ async fn admit_input_packet(sender: &InputSender, packet: InputPacket) -> InputA
             } else if is_gamepad_report(&packet) {
                 let depth = GAMEPAD_QUEUE_CAPACITY.saturating_sub(slots.gamepad.capacity()) as u32;
                 (
-                    slots.gamepad.send(packet.into_bytes()).await.is_ok(),
+                    slots
+                        .gamepad
+                        .send(InputPacket::Gamepad(packet.into_bytes(), Instant::now()))
+                        .await
+                        .is_ok(),
                     "gamepad",
                     depth,
                     false,
@@ -1025,6 +1031,59 @@ async fn dispatch_control(
     .await
 }
 
+/// One window per session's UDP gamepad queue. Dispatch includes the blocking
+/// pool handoff, controller lock and OS call. Never log report contents.
+#[cfg(feature = "media")]
+#[derive(Default)]
+struct GamepadTimings {
+    start: Option<Instant>,
+    count: u64,
+    errors: u64,
+    queue_us: u64,
+    max_queue_us: u64,
+    dispatch_us: u64,
+    max_dispatch_us: u64,
+    max_bytes: usize,
+}
+
+#[cfg(feature = "media")]
+impl GamepadTimings {
+    fn record(&mut self, queued: Instant, started: Instant, size: usize, failed: bool) {
+        let queue_us = started.duration_since(queued).as_micros() as u64;
+        let dispatch_us = started.elapsed().as_micros() as u64;
+        self.count += 1;
+        self.errors += u64::from(failed);
+        self.queue_us += queue_us;
+        self.max_queue_us = self.max_queue_us.max(queue_us);
+        self.dispatch_us += dispatch_us;
+        self.max_dispatch_us = self.max_dispatch_us.max(dispatch_us);
+        self.max_bytes = self.max_bytes.max(size);
+        if self.start.get_or_insert(queued).elapsed().as_secs() >= 2 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let window = std::mem::take(self);
+        // The normal diagnostic log writes to disk synchronously.
+        tokio::task::spawn_blocking(move || {
+            tracing::info!(
+                reports = window.count,
+                errors = window.errors,
+                max_payload_bytes = window.max_bytes,
+                avg_queue_us = window.queue_us / window.count,
+                max_queue_us = window.max_queue_us,
+                avg_dispatch_us = window.dispatch_us / window.count,
+                max_dispatch_us = window.max_dispatch_us,
+                "UDP gamepad timing"
+            );
+        });
+    }
+}
+
 #[cfg(feature = "media")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_input_worker(
@@ -1040,6 +1099,7 @@ fn spawn_input_worker(
     reliable_ordering: Option<Arc<ReliableOrdering>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut gamepad = GamepadTimings::default();
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -1100,6 +1160,11 @@ fn spawn_input_worker(
                     if *shutdown.borrow() {
                         break;
                     }
+                    let timing = match &bytes {
+                        InputPacket::Gamepad(data, queued) if data.first() != Some(&11) =>
+                            Some((*queued, Instant::now(), data.len())),
+                        _ => None,
+                    };
                     let result = dispatch_control(
                         input.clone(),
                         bytes,
@@ -1107,6 +1172,9 @@ fn spawn_input_worker(
                         input_revoked.clone(),
                     )
                     .await;
+                    if let Some((queued, started, size)) = timing {
+                        gamepad.record(queued, started, size, !matches!(result, Ok(Ok(_))));
+                    }
                     if let Some(ordering) = &reliable_ordering {
                         ordering.completed.fetch_add(1, Ordering::AcqRel);
                     }
@@ -1136,6 +1204,7 @@ fn spawn_input_worker(
         {
             input.revoke_gamepads();
         }
+        gamepad.flush();
     })
 }
 
@@ -1256,7 +1325,11 @@ mod tests {
             let mut receiver = InputReceiver::Motion(Box::new(receiver));
             // A sparse report with zero buttons releases the previously held pad.
             let release = Bytes::from_static(&[12, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            slots.gamepad.send(release.clone()).await.unwrap();
+            slots
+                .gamepad
+                .send(InputPacket::Gamepad(release.clone(), Instant::now()))
+                .await
+                .unwrap();
             let extended = Bytes::from_static(&[17, 3, 1]);
             slots.extended_gamepads[15]
                 .send(Some(extended.clone()))
@@ -2112,14 +2185,14 @@ mod tests {
         assert!(queues.sender.admit(&rel).await);
         match queues.motion.recv().await.unwrap() {
             InputPacket::Inline5(arr) => assert_eq!(arr, rel),
-            InputPacket::Bytes(_) => panic!("expected zero-alloc Inline5 for relative mouse"),
+            _ => panic!("expected zero-alloc Inline5 for relative mouse"),
         }
 
         let abs = [1u8, 0x00, 0x80, 0x00, 0x40];
         assert!(queues.sender.admit(&abs).await);
         match queues.motion.recv().await.unwrap() {
             InputPacket::Inline5(arr) => assert_eq!(arr, abs),
-            InputPacket::Bytes(_) => panic!("expected zero-alloc Inline5 for absolute mouse"),
+            _ => panic!("expected zero-alloc Inline5 for absolute mouse"),
         }
     }
 

@@ -57,6 +57,10 @@ final class VTDecoder {
 
     deinit { invalidate() }
 
+    func takeDecodeTimes() -> SampleWindow {
+        (av1Core?.callbackState ?? callbackState).takeDecodeTimes()
+    }
+
     /// Feeds one Annex-B access unit. `seq` drives presentation ordering and
     /// timestamps, mirroring the browser's `seq * 16_000` microseconds.
     func decode(_ au: Data, isKey: Bool, seq: UInt32) {
@@ -196,7 +200,7 @@ final class VTDecoder {
     }
 
     private func submitDecode(sample: CMSampleBuffer, seq: UInt32, isKey: Bool, auBytes: Int) -> OSStatus {
-        let submitMonoUs = FlightRecorder.isEnabled ? FlightRecorder.shared.monoUs() : 0
+        let submitNs = DispatchTime.now().uptimeNanoseconds
         let codecName = codec.rawValue
         let decodeGeneration = callbackState.beginFrame()
         guard let session else {
@@ -209,6 +213,7 @@ final class VTDecoder {
             infoFlagsOut: nil
         ) { [weak self] status, _, buffer, presentation, _ in
             guard let self else { return }
+            let decodeUs = Int((DispatchTime.now().uptimeNanoseconds - submitNs) / 1_000)
             self.callbackState.finishFrame(generation: decodeGeneration)
             // Ignore callbacks from invalidated sessions so their teardown
             // errors cannot poison a freshly recreated session.
@@ -228,11 +233,9 @@ final class VTDecoder {
             }
             guard let buffer else { return }
             let pts = presentation.isValid ? presentation.value : Int64(seq) * 16_000
-            guard self.callbackState.acceptPresentation(generation: decodeGeneration, pts: pts) else { return }
+            guard self.callbackState.acceptPresentation(generation: decodeGeneration, pts: pts, decodeUs: decodeUs) else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
             if FlightRecorder.isEnabled {
-                let doneMonoUs = FlightRecorder.shared.monoUs()
-                let decodeUs = doneMonoUs >= submitMonoUs ? doneMonoUs - submitMonoUs : 0
                 FlightRecorder.shared.record(cat: "video", event: "video.decode_complete", frameId: seq, fields: [
                     "codec": codecName,
                     "keyframe": isKey,
@@ -553,6 +556,11 @@ final class VTDecoderCallbackState {
     private var inflight = 0
     private var faultPending = false
     private var lastPresentedPts: Int64?
+    private var decodeTimes = SampleWindow()
+
+    func takeDecodeTimes() -> SampleWindow {
+        stateLock.withLock { decodeTimes.drain() }
+    }
 
     var inflightCount: Int { stateLock.withLock { inflight } }
 
@@ -576,13 +584,14 @@ final class VTDecoderCallbackState {
 
     /// Rejects out-of-order decode callbacks whose presentation timestamp is
     /// older than the latest frame already presented in this generation.
-    func acceptPresentation(generation: Int, pts: Int64) -> Bool {
+    func acceptPresentation(generation: Int, pts: Int64?, decodeUs: Int) -> Bool {
         stateLock.withLock {
             guard self.generation == generation else { return false }
-            if let last = lastPresentedPts, pts < last {
-                return false
+            if let pts {
+                if let last = lastPresentedPts, pts < last { return false }
+                lastPresentedPts = pts
             }
-            lastPresentedPts = pts
+            decodeTimes.add(decodeUs)
             return true
         }
     }

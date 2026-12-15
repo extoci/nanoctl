@@ -34,6 +34,7 @@ final class DCVideoReceiver {
         let width: Int
         let height: Int
         let maintenanceScheduled: Bool
+        var decodeTimes = SampleWindow()
     }
 
     // Match the browser viewer: unordered SCTP reorders neighboring access
@@ -221,7 +222,9 @@ final class DCVideoReceiver {
     func collectStats() async -> (Status, LinkStats) {
         await withCheckedContinuation { continuation in
             queue.async {
-                continuation.resume(returning: (self.status(), self.drainLinkStats()))
+                var status = self.status()
+                status.decodeTimes = self.decoder?.takeDecodeTimes() ?? SampleWindow()
+                continuation.resume(returning: (status, self.drainLinkStats()))
             }
         }
     }

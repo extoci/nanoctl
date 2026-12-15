@@ -155,8 +155,6 @@ final class Session {
     private(set) var selectedAudioOutput: String?
     private(set) var selectedDisplayId: String?
     private(set) var statsLine = ""
-    private var lastLoggedGaps = -1
-    private var lastLoggedKf = -1
     let pixelMailbox = PixelMailbox()
 
     var codecPreference: CodecPreference = {
@@ -177,6 +175,7 @@ final class Session {
     private var viewportHeight: Int?
     private var lastSentDisplayMaxFps: Int?
     private var sceneObservers: [NSObjectProtocol] = []
+    private var gamepadSamples = GamepadSamples()
     private var gamepadSequence: UInt8 = 0
     private var criticalInputSequencer = CriticalInputSequencer()
     private var criticalInputRetries = CriticalInputRetryQueue()
@@ -349,6 +348,16 @@ final class Session {
                                    for: endpoint.base.absoluteString)
     }
 
+    /// The last endpoint survives disconnect. Fetch only on explicit export.
+    func debugReport(controllers: [GamepadStatus]) async -> DebugReport {
+        gamepadSamples.flush()
+        let devices = controllers.map {
+            "Controller \($0.slot) \($0.recognition) → \($0.hostDevice) · \($0.batteryLabel) · \($0.capabilities.joined(separator: ", "))"
+        }
+        let client = ([BuildInfo.versionLine, state] + devices + [AppLog.shared.text()]).joined(separator: "\n")
+        return await DebugReport.collect(client: client, base: endpoint?.base, network: network)
+    }
+
     func start(_ endpoint: HostEndpoint) {
         self.endpoint = endpoint
         restoreStreamSettings(for: endpoint)
@@ -490,8 +499,6 @@ final class Session {
         gamepadSequence = 0
         criticalInputSequencer = CriticalInputSequencer()
         statsLine = ""
-        lastLoggedGaps = -1
-        lastLoggedKf = -1
         onChange?()
         timeout?.cancel()
         timeout = Task { [weak self, weak current] in
@@ -693,6 +700,7 @@ final class Session {
     }
 
     private func teardown() {
+        gamepadSamples.flush()
         criticalInputRetryTask?.cancel()
         criticalInputRetryTask = nil
         criticalInputRetries.removeAll()
@@ -738,7 +746,9 @@ final class Session {
             return false
         }
         guard let data = wire else { return false }
-        guard send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty) else { return false }
+        let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
+        gamepadSamples.record(report, sequence: gamepadSequence, bytes: data.count, sparse: sparse, accepted: accepted)
+        guard accepted else { return false }
         gamepadSequence &+= 1
         return true
     }
@@ -1365,7 +1375,7 @@ final class Session {
         recoverUdpVideo(current, event: .decodedFrames(status.decoded))
         markMediaLive(current, decodedFrames: status.decoded)
         let wire = status.stats
-        let (loss, transit, frames, lost) = link
+        let (loss, _, frames, lost) = link
         udp.sendLinkStats(received: UInt32(clamping: frames), lost: UInt32(clamping: lost))
         let bitrateKbps = Int((Double(wire.bytes - current.dcStatsBytes) * 8 / elapsed / 1000).rounded())
         let fps = Int((Double(frames) / elapsed).rounded())
@@ -1378,11 +1388,11 @@ final class Session {
         if status.width > 0, status.height > 0 { diagnostics.resolution = "\(status.width)×\(status.height)" }
         statsLine = diagnostics.overlayText
         onChange?()
-        if loss > 0.01 || wire.gaps != lastLoggedGaps || wire.kfRequests != lastLoggedKf {
-            lastLoggedGaps = wire.gaps
-            lastLoggedKf = wire.kfRequests
-            sessionLog.info("UDP link: loss \(String(format: "%.1f", loss * 100))% gaps \(wire.gaps) kf \(wire.kfRequests) fed \(wire.fed) decoded \(status.decoded) transit \(String(format: "%.0f", transit))ms")
-        }
+        gamepadSamples.flush()
+        let stream = statsLine.replacingOccurrences(of: "\n", with: " · ")
+        AppLog.shared.add(category: "video", level: "info", message:
+            "\(stream) window_ms=\(Int(elapsed * 1000)) lost=\(lost) gaps=\(wire.gaps) kf=\(wire.kfRequests) " +
+            "fec_recovered=\(wire.fecRecovered) fed=\(wire.fed) decoded=\(status.decoded) decode_us \(status.decodeTimes.summary)")
         let messagesDelta = wire.msgs - current.lastVideoMessages
         let fedDelta = wire.fed - current.lastVideoFed
         let decodedDelta = status.decoded - current.lastVideoDecoded

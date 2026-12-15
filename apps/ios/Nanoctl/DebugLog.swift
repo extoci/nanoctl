@@ -79,10 +79,44 @@ struct AppLogger: Sendable {
     func error(_ message: String) { forward(.error, "error", message) }
 }
 
+struct DebugReport: Identifiable {
+    let id = UUID()
+    let client: String
+    let host: String
+    var failure: String? = nil
+
+    var text: String {
+        "# nanoctl iOS client\n\(client)\n\n# Host\n\(failure ?? host)\n"
+    }
+
+    static func collect(client: String, base: URL?, network: URLSession) async -> DebugReport {
+        func unavailable(_ reason: String) -> DebugReport {
+            DebugReport(client: client, host: "", failure: "Host unavailable (\(reason))")
+        }
+        guard let base else { return unavailable("no recent connection") }
+        let request = URLRequest(url: base.appending(path: "v1/debug"), timeoutInterval: 5)
+        do {
+            let (data, response) = try await network.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return unavailable("invalid response") }
+            guard http.statusCode == 200 else { return unavailable("HTTP \(http.statusCode)") }
+            guard let host = String(data: data, encoding: .utf8), host.hasPrefix("# nanoctl debug report") else {
+                return unavailable("invalid report")
+            }
+            return DebugReport(client: client, host: host)
+        } catch {
+            return unavailable((error as? URLError)?.code == .timedOut ? "timeout" : "connection failed")
+        }
+    }
+}
+
 // MARK: - Viewer
 
 struct DebugLogView: View {
+    let desktop: Desktop
     @State private var text = ""
+    @State private var exportTask: Task<Void, Never>?
+    @State private var share: DebugReport?
+    @State private var result: String?
     @State private var copied = false
     @State private var resetCopyTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
@@ -91,6 +125,11 @@ struct DebugLogView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 FlightRecorderControlSection()
+                Text(result ?? "Copy or share iOS and host logs together. Reports may include names and IP addresses.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -117,24 +156,15 @@ struct DebugLogView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !text.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = exportText()
-                            NanoHaptics.notify(.success)
-                            copied = true
-                            resetCopyTask?.cancel()
-                            resetCopyTask = Task {
-                                try? await Task.sleep(for: .seconds(2))
-                                guard !Task.isCancelled else { return }
-                                copied = false
-                            }
-                        } label: {
+                    if exportTask != nil {
+                        ProgressView().accessibilityLabel("Collecting debug logs")
+                    } else {
+                        Button { export(copy: true) } label: {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                 .contentTransition(.symbolEffect(.replace))
                         }
                         .accessibilityLabel(copied ? "Copied debug logs" : "Copy debug logs")
-
-                        ShareLink(item: exportText()) {
+                        Button { export(copy: false) } label: {
                             Image(systemName: "square.and.arrow.up")
                         }
                         .accessibilityLabel("Share debug logs")
@@ -143,11 +173,38 @@ struct DebugLogView: View {
             }
         }
         .presentationDragIndicator(.visible)
+        .sheet(item: $share) { DiagnosticsShareSheet(item: $0.text) }
         .onAppear { text = AppLog.shared.text() }
-        .onDisappear { resetCopyTask?.cancel() }
+        .onDisappear {
+            exportTask?.cancel()
+            resetCopyTask?.cancel()
+        }
     }
 
-    private func exportText() -> String {
-        "\(BuildInfo.versionLine)\n\n\(text)\n"
+    private func export(copy: Bool) {
+        resetCopyTask?.cancel()
+        copied = false
+        result = "Collecting iOS and host logs…"
+        exportTask = Task {
+            defer { exportTask = nil }
+            let report = await desktop.session.debugReport(controllers: desktop.gamepad.statuses)
+            guard !Task.isCancelled else { return }
+            let contents = report.failure.map { "iOS logs only. \($0)" } ?? "iOS and host logs"
+            if copy {
+                UIPasteboard.general.string = report.text
+                NanoHaptics.notify(.success)
+                copied = true
+                result = "Copied \(contents)"
+            } else {
+                result = contents
+                share = report
+            }
+            resetCopyTask = Task {
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                copied = false
+                result = nil
+            }
+        }
     }
 }

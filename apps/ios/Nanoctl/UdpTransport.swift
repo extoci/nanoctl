@@ -431,10 +431,20 @@ final class UdpTransport {
         }
     }
 
+    // Owned by the transport queue, including the actual NWConnection handoff.
+    private var videoBytes = SampleWindow()
+    private var gamepadBytes = SampleWindow()
+    private var gamepadQueueUs = SampleWindow()
+
     func sendInput(_ data: Data) {
+        let queuedNs = data.first == 12 ? DispatchTime.now().uptimeNanoseconds : nil
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
         queue.async {
             guard !self.stopped, self.connected else { return }
+            if let queuedNs {
+                self.gamepadQueueUs.add(Int((DispatchTime.now().uptimeNanoseconds - queuedNs) / 1_000))
+                self.gamepadBytes.add(packet.count)
+            }
             self.connection.send(content: packet, completion: .idempotent)
         }
     }
@@ -474,6 +484,12 @@ final class UdpTransport {
     func sendLinkStats(received: UInt32, lost: UInt32) {
         queue.async {
             guard !self.stopped, self.connected else { return }
+            var sizes = "video+fec_datagram_bytes \(self.videoBytes.drain().summary)"
+            if self.gamepadBytes.count > 0 {
+                sizes += " gamepad_datagram_bytes \(self.gamepadBytes.drain().summary)"
+                sizes += " gamepad_queue_us \(self.gamepadQueueUs.drain().summary)"
+            }
+            AppLog.shared.add(category: "udp", level: "info", message: sizes)
             let rtt = self.wireRttMs ?? 0
             if FlightRecorder.isEnabled {
                 FlightRecorder.shared.record(cat: "udp", event: "udp.link_stats_tx", fields: [
@@ -632,6 +648,7 @@ final class UdpTransport {
                 }
             }
         case .video, .videoFec:
+            videoBytes.add(data.count)
             onVideo?(payload)
         case .audio:
             // Audio payload: [u32 seq LE][u32 ts LE][opus bytes]

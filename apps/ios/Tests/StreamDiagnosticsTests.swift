@@ -43,4 +43,58 @@ final class StreamDiagnosticsTests: XCTestCase {
         XCTAssertEqual(StreamDiagnostics.bitrateLabel(kbps: 999), "999 kbps")
         XCTAssertEqual(StreamDiagnostics.bitrateLabel(kbps: 1000), "1.0 Mbps")
     }
+
+    func testGamepadWindowSamplesLatestChangeAndCountsUnchangedAndRejectedReports() throws {
+        var samples = GamepadSamples()
+        let held = GamepadMessage(pads: [[0, 4096, 1, 2, 3, 4, 5, 6]])
+        let release = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]])
+        XCTAssertNil(samples.summary)
+        samples.record(held, sequence: 254, bytes: 16, sparse: false, accepted: true)
+        samples.record(release, sequence: 255, bytes: 4, sparse: true, accepted: true)
+        samples.record(release, sequence: 0, bytes: 4, sparse: true, accepted: true)
+        samples.record(held, sequence: 1, bytes: 15, sparse: true, accepted: false)
+        let line = try XCTUnwrap(samples.summary)
+        XCTAssertTrue(line.contains("n=3 avg=8 max=16 full=1 unchanged=1 rejected=1"))
+        XCTAssertTrue(line.contains("sample_seq=255"))
+        XCTAssertTrue(line.contains("\(release.pads)"))
+    }
+
+    func testDebugExportIncludesHostAndPreservesClientWhenAccessIsDenied() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DebugHostStub.self]
+        let network = URLSession(configuration: configuration)
+        defer { network.invalidateAndCancel() }
+        let combined = await DebugReport.collect(client: "phone data", base: URL(string: "https://host.test"), network: network)
+        XCTAssertNil(combined.failure)
+        XCTAssertTrue(combined.text.contains("phone data"))
+        XCTAssertTrue(combined.text.contains("host data"))
+
+        let denied = await DebugReport.collect(client: "phone data", base: URL(string: "https://denied.test"), network: network)
+        XCTAssertTrue(denied.text.contains("phone data"))
+        XCTAssertTrue(denied.text.contains("HTTP 403"))
+        XCTAssertFalse(denied.text.contains("host data"))
+
+        let local = await DebugReport.collect(client: "phone data", base: nil, network: network)
+        XCTAssertTrue(local.text.contains("phone data"))
+        XCTAssertTrue(local.text.contains("no recent connection"))
+    }
+}
+
+private final class DebugHostStub: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.path == "/v1/debug", request.httpMethod == "GET",
+              let response = HTTPURLResponse(url: url, statusCode: url.host == "host.test" ? 200 : 403,
+                                             httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("# nanoctl debug report\nhost data".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

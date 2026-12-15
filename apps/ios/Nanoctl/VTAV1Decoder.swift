@@ -166,7 +166,7 @@ final class VTAV1CoreDecoder {
     }
 
     private func submitDecode(sample: CMSampleBuffer, isKey: Bool, auBytes: Int) -> OSStatus {
-        let submitMonoUs = FlightRecorder.isEnabled ? FlightRecorder.shared.monoUs() : 0
+        let submitNs = DispatchTime.now().uptimeNanoseconds
         let decodeGeneration = callbackState.beginFrame()
         guard let session else {
             callbackState.finishFrame(generation: decodeGeneration)
@@ -179,6 +179,7 @@ final class VTAV1CoreDecoder {
             infoFlagsOut: nil
         ) { [weak self] status, _, imageBuffer, presentation, _ in
             guard let self else { return }
+            let decodeUs = Int((DispatchTime.now().uptimeNanoseconds - submitNs) / 1_000)
             self.callbackState.finishFrame(generation: decodeGeneration)
             guard self.callbackState.isCurrentGeneration(decodeGeneration) else { return }
             guard status == noErr else {
@@ -191,16 +192,13 @@ final class VTAV1CoreDecoder {
                 return
             }
             guard let imageBuffer else { return }
-            if presentation.isValid,
-               !self.callbackState.acceptPresentation(generation: decodeGeneration, pts: presentation.value) {
-                return
-            }
+            let pts = presentation.isValid ? presentation.value : nil
+            guard self.callbackState.acceptPresentation(generation: decodeGeneration, pts: pts, decodeUs: decodeUs) else { return }
             self.stateLock.withLock { self.decodedCount += 1 }
             if FlightRecorder.isEnabled {
-                let done = FlightRecorder.shared.monoUs()
                 FlightRecorder.shared.record(cat: "video", event: "video.decode_complete", fields: [
                     "codec": "av1", "keyframe": isKey, "bytes": auBytes,
-                    "decode_us": done >= submitMonoUs ? done - submitMonoUs : 0,
+                    "decode_us": decodeUs,
                     "width": CVPixelBufferGetWidth(imageBuffer), "height": CVPixelBufferGetHeight(imageBuffer),
                 ])
             }

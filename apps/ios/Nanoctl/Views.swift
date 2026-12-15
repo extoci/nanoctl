@@ -239,7 +239,7 @@ struct ConnectView: View {
             }
         }
         .sheet(isPresented: $showLogs) {
-            DebugLogView()
+            DebugLogView(desktop: desktop)
         }
         .onAppear { desktop.refreshHosts() }
         .animation(.smooth(duration: 0.28), value: model.discoveredHosts)
@@ -475,7 +475,7 @@ struct SessionView: View {
             desktop.restoreInputFocus()
             poke()
         }) {
-            DebugLogView()
+            DebugLogView(desktop: desktop)
         }
         .sheet(isPresented: $showControllers) {
             GamepadSheet(statuses: model.gamepads, notice: model.gamepadNotice) { slot, emulation in
