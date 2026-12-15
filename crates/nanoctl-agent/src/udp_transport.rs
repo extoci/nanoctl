@@ -2810,6 +2810,10 @@ impl UdpHostSession {
         // Match the reliable control lane's key repeats, idle release and gamepad liveness.
         #[cfg(feature = "media")]
         if let Some(input_ctrl) = input.clone() {
+            let shared_gamepads = input_ctrl
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .shared_gamepads();
             let revoked = controls.revoked.clone();
             let mut stop = shutdown_rx.clone();
             let outgoing = outgoing.clone();
@@ -2822,23 +2826,19 @@ impl UdpHostSession {
                     tokio::select! {
                         _ = stop.changed() => break,
                         _ = tick.tick() => {
-                            let feedbacks = {
-                                let mut guard = match input_ctrl.try_lock() {
-                                    Ok(guard) => guard,
-                                    Err(std::sync::TryLockError::WouldBlock) => {
-                                        #[cfg(test)]
-                                        input_maintenance_contended.store(true, Ordering::Release);
-                                        // The controller may be in an OS input call.
-                                        // Retry next tick without blocking socket progress.
-                                        continue;
-                                    }
-                                    Err(error) => panic!("input controller lock poisoned: {error}"),
-                                };
-                                if revoked.load(Ordering::Acquire) { break; }
-                                guard.pump_key_repeats(Instant::now());
-                                guard.release_if_idle(Duration::from_secs(2), Duration::from_millis(750));
-                                guard.take_gamepad_feedback()
-                            };
+                            if revoked.load(Ordering::Acquire) { break; }
+                            match input_ctrl.try_lock() {
+                                Ok(mut guard) => {
+                                    guard.pump_key_repeats(Instant::now());
+                                    guard.release_keys_if_idle(Duration::from_secs(2));
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    #[cfg(test)]
+                                    input_maintenance_contended.store(true, Ordering::Release);
+                                }
+                                Err(error) => panic!("input controller lock poisoned: {error}"),
+                            }
+                            let feedbacks = shared_gamepads.try_maintain(Duration::from_millis(750));
                             for feedback in feedbacks {
                                 if transient_feedback_lane(&feedback).is_some() {
                                     let _ = feedback_sink.send_gamepad_feedback(&feedback).await;

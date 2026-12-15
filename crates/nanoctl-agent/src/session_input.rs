@@ -611,10 +611,313 @@ fn start_input_workers_with(
 
 /// Input queues and OS workers for native UDP sessions.
 #[cfg(feature = "media")]
+const GAMEPAD_INLINE_CAP: usize = 80;
+
+#[cfg(feature = "media")]
+#[derive(Clone)]
+enum InlineGamepadPacket {
+    Inline {
+        data: [u8; GAMEPAD_INLINE_CAP],
+        len: u8,
+    },
+    Heap(Bytes),
+}
+
+#[cfg(feature = "media")]
+impl InlineGamepadPacket {
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= GAMEPAD_INLINE_CAP {
+            let mut data = [0u8; GAMEPAD_INLINE_CAP];
+            data[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                data,
+                len: bytes.len() as u8,
+            }
+        } else {
+            Self::Heap(Bytes::copy_from_slice(bytes))
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { data, len } => &data[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(feature = "media")]
+fn is_gamepad_wire_message(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(2 | 11 | 12 | 15 | 16 | 17 | 18))
+}
+
+#[cfg(feature = "media")]
+struct GamepadMailbox {
+    ordered: std::collections::VecDeque<QueuedGamepad>,
+    // Project the receiver's sequence after all ordered reports drain.
+    latest_sequence: Option<u8>,
+    extended_motion: [Option<QueuedGamepad>; 16],
+    next_extended: usize,
+    prefer_extended: bool,
+    shutdown: bool,
+}
+
+#[cfg(feature = "media")]
+struct QueuedGamepad {
+    packet: InlineGamepadPacket,
+    lane: crate::input::InputLane,
+    queued: Instant,
+    // Receiver's sequence immediately before this run of updates.
+    previous_sequence: Option<u8>,
+    _space: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+#[cfg(feature = "media")]
+impl QueuedGamepad {
+    fn sparse_motion(&self) -> Option<crate::gamepad::Snapshot> {
+        let [12, report @ ..] = self.packet.as_slice() else {
+            return None;
+        };
+        if !matches!(self.lane, crate::input::InputLane::PointerMotion) {
+            return None;
+        }
+        crate::gamepad::Snapshot::parse_binary(report, true).ok()
+    }
+}
+
+#[cfg(feature = "media")]
+impl GamepadMailbox {
+    fn new() -> Self {
+        Self {
+            ordered: std::collections::VecDeque::with_capacity(GAMEPAD_QUEUE_CAPACITY),
+            latest_sequence: None,
+            extended_motion: std::array::from_fn(|_| None),
+            next_extended: 0,
+            prefer_extended: false,
+            shutdown: false,
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<QueuedGamepad> {
+        if self.prefer_extended || self.ordered.is_empty() {
+            for offset in 0..self.extended_motion.len() {
+                let idx = (self.next_extended + offset) % self.extended_motion.len();
+                if let Some(pkt) = self.extended_motion[idx].take() {
+                    self.next_extended = (idx + 1) % self.extended_motion.len();
+                    self.prefer_extended = false;
+                    return Some(pkt);
+                }
+            }
+        }
+        self.prefer_extended = true;
+        self.ordered.pop_front()
+    }
+
+    fn enqueue(&mut self, mut item: QueuedGamepad, extended: Option<usize>) -> bool {
+        if let Some(index) = extended {
+            return self.extended_motion[index].replace(item).is_some();
+        }
+        let bytes = item.packet.as_slice();
+        if matches!(bytes.first(), Some(2 | 12))
+            && let Ok(snapshot) =
+                crate::gamepad::Snapshot::parse_binary(&bytes[1..], bytes[0] == 12)
+        {
+            let sequence = bytes[1];
+            // Sparse packets before a full baseline do not advance the receiver.
+            // Delayed full reports still repair omitted slots, even when older.
+            let advances = self
+                .latest_sequence
+                .map_or(bytes[0] == 2, |last| sequence.wrapping_sub(last) as i8 > 0);
+            if advances {
+                item.previous_sequence = self.latest_sequence.replace(sequence);
+            }
+            if bytes[0] == 12
+                && matches!(item.lane, crate::input::InputLane::PointerMotion)
+                && let Some(back) = self.ordered.back_mut()
+                && let Some(previous) = back.previous_sequence
+                && let Some(prior) = back.sparse_motion()
+                && prior.is_analog_only_update(&snapshot)
+            {
+                if !advances {
+                    return true;
+                }
+                // The receiver must still see a forward step if we omit the
+                // queued packet. Preserve intermediate anchors across loss.
+                if sequence.wrapping_sub(previous) <= 64 {
+                    back.packet = item.packet;
+                    back.queued = item.queued;
+                    return true;
+                }
+            }
+        }
+        self.ordered.push_back(item);
+        false
+    }
+}
+
+#[cfg(feature = "media")]
+#[derive(Clone)]
+pub(crate) struct GamepadSender {
+    shared: Arc<(std::sync::Mutex<GamepadMailbox>, std::sync::Condvar)>,
+    space: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(feature = "media")]
+impl GamepadSender {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                std::sync::Mutex::new(GamepadMailbox::new()),
+                std::sync::Condvar::new(),
+            )),
+            space: Arc::new(tokio::sync::Semaphore::new(GAMEPAD_QUEUE_CAPACITY)),
+        }
+    }
+
+    async fn push(&self, bytes: &[u8], reliable: bool) -> bool {
+        let queued = Instant::now();
+        let extended = if reliable {
+            None
+        } else {
+            extended_gamepad_lane_index(bytes)
+        };
+        // Backpressure preserves button edges, detaches and touch transitions.
+        // Replaceable sensor samples have independent bounded slots.
+        let space = if extended.is_none() {
+            let Ok(permit) = self.space.clone().acquire_owned().await else {
+                return false;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let item = QueuedGamepad {
+            packet: InlineGamepadPacket::from_slice(bytes),
+            lane: if reliable {
+                crate::input::InputLane::Reliable
+            } else {
+                crate::input::InputLane::PointerMotion
+            },
+            queued,
+            previous_sequence: None,
+            _space: space,
+        };
+        let (lock, condvar) = &*self.shared;
+        let Ok(mut mailbox) = lock.lock() else {
+            return false;
+        };
+        if mailbox.shutdown {
+            return false;
+        }
+        let coalesced = mailbox.enqueue(item, extended);
+        let depth = if extended.is_some() {
+            1
+        } else {
+            mailbox.ordered.len() as u32
+        };
+        drop(mailbox);
+        condvar.notify_one();
+        if crate::flight_recorder::enabled() {
+            let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: "gamepad",
+                kind,
+                opcode,
+                byte_len: bytes.len() as u32,
+                queue_depth: depth,
+                coalesced,
+                dropped: false,
+                redacted,
+            });
+        }
+        true
+    }
+
+    fn shutdown(&self) {
+        self.space.close();
+        let (lock, condvar) = &*self.shared;
+        if let Ok(mut mailbox) = lock.lock() {
+            mailbox.shutdown = true;
+            condvar.notify_all();
+        }
+    }
+}
+
+#[cfg(feature = "media")]
+fn spawn_gamepad_lane(
+    gamepads: crate::gamepad::SharedGamepads,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    revoked: Arc<AtomicBool>,
+) -> Option<(GamepadSender, tokio::task::JoinHandle<()>)> {
+    let sender = GamepadSender::new();
+    let worker_shared = sender.shared.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let worker_gamepads = gamepads.clone();
+    let worker_revoked = revoked.clone();
+    let thread = std::thread::Builder::new()
+        .name("nanoctl-gamepad".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            let mut timings = GamepadTimings::default();
+            let (lock, condvar) = &*worker_shared;
+            loop {
+                let item = {
+                    let mut mailbox = match lock.lock() {
+                        Ok(guard) => guard,
+                        Err(error) => error.into_inner(),
+                    };
+                    loop {
+                        if mailbox.shutdown {
+                            drop(mailbox);
+                            timings.flush();
+                            return;
+                        }
+                        if let Some(next) = mailbox.pop_next() {
+                            break next;
+                        }
+                        mailbox = match condvar.wait(mailbox) {
+                            Ok(guard) => guard,
+                            Err(error) => error.into_inner(),
+                        };
+                    }
+                };
+                if worker_revoked.load(Ordering::Acquire) {
+                    continue;
+                }
+                let started = Instant::now();
+                let bytes = item.packet.as_slice();
+                let result = worker_gamepads.dispatch_bytes(bytes, item.lane);
+                timings.record(item.queued, started, bytes.len(), result.is_err());
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "gamepad message rejected");
+                }
+            }
+        });
+    let Ok(handle) = thread else {
+        tracing::warn!("dedicated gamepad thread failed to start; using motion worker");
+        return None;
+    };
+    let stop_sender = sender.clone();
+    let watcher = tokio::spawn(async move {
+        if !*shutdown.borrow() {
+            let _ = shutdown.changed().await;
+        }
+        stop_sender.shutdown();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+            gamepads.revoke();
+        })
+        .await;
+    });
+    Some((sender, watcher))
+}
+
+#[cfg(feature = "media")]
 #[derive(Clone)]
 pub(crate) struct SessionInput {
     reliable: InputSender,
     motion: InputSender,
+    gamepad: Option<GamepadSender>,
     input: Arc<std::sync::Mutex<crate::input::InputController>>,
     sequenced_next: Arc<std::sync::atomic::AtomicU32>,
     revoked: Arc<AtomicBool>,
@@ -633,13 +936,14 @@ impl SessionInput {
         let reliable = ReliableInputSender::new(reliable);
         let reliable_ordering = reliable.ordering.clone();
         let (motion, motion_receiver) = motion_channel();
-        let sequenced_next = input
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .sequenced_next_shared();
+        let (sequenced_next, shared_gamepads) = {
+            let guard = input.lock().unwrap_or_else(|error| error.into_inner());
+            (guard.sequenced_next_shared(), guard.shared_gamepads())
+        };
         let worker_input = input.clone();
         let worker_revoked = revoked.clone();
-        let tasks = start_input_workers(move || {
+        let worker_shutdown = shutdown.clone();
+        let mut tasks = start_input_workers(move || {
             vec![
                 spawn_input_worker(
                     InputReceiver::Reliable(receiver),
@@ -647,7 +951,7 @@ impl SessionInput {
                     crate::input::InputLane::Reliable,
                     Some(display),
                     Some(feedback),
-                    shutdown.clone(),
+                    worker_shutdown.clone(),
                     worker_revoked.clone(),
                     Some(reliable_ordering),
                 ),
@@ -657,16 +961,25 @@ impl SessionInput {
                     crate::input::InputLane::PointerMotion,
                     None,
                     None,
-                    shutdown,
+                    worker_shutdown,
                     worker_revoked,
                     None,
                 ),
             ]
         });
+        let gamepad = if let Some((sender, watcher)) =
+            spawn_gamepad_lane(shared_gamepads, shutdown, revoked.clone())
+        {
+            tasks.push(watcher);
+            Some(sender)
+        } else {
+            None
+        };
         (
             Self {
                 reliable: InputSender::Reliable(reliable),
                 motion: InputSender::Motion(Box::new(motion)),
+                gamepad,
                 input,
                 sequenced_next,
                 revoked,
@@ -757,6 +1070,15 @@ impl SessionInput {
     }
 
     pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
+        if let Some(gamepad) = &self.gamepad
+            && is_gamepad_wire_message(&bytes)
+        {
+            if self.revoked.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = gamepad.push(&bytes, reliable).await;
+            return;
+        }
         let sender = if reliable {
             &self.reliable
         } else {
@@ -769,6 +1091,7 @@ impl SessionInput {
         UdpInputSender {
             reliable: self.reliable.clone(),
             motion: self.motion.clone(),
+            gamepad: self.gamepad.clone(),
             sequenced_next: self.sequenced_next.clone(),
             revoked: self.revoked.clone(),
         }
@@ -782,6 +1105,8 @@ impl SessionInput {
 pub(crate) struct UdpInputSender {
     reliable: InputSender,
     motion: InputSender,
+    #[cfg(feature = "media")]
+    gamepad: Option<GamepadSender>,
     sequenced_next: Arc<AtomicU32>,
     revoked: Arc<AtomicBool>,
 }
@@ -815,6 +1140,12 @@ impl UdpInputSender {
         // Keys, clicks, releases, wheel steps and touch transitions are events.
         let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
             || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
+        #[cfg(feature = "media")]
+        if let Some(gamepad) = &self.gamepad
+            && is_gamepad_wire_message(bytes)
+        {
+            return gamepad.push(bytes, !motion).await;
+        }
         let sender = if motion { &self.motion } else { &self.reliable };
         admit_input_packet(sender, InputPacket::from_slice(bytes)).await == InputAdmission::Accepted
     }
@@ -836,6 +1167,8 @@ impl TestUdpQueues {
             sender: UdpInputSender {
                 reliable: InputSender::Reliable(ReliableInputSender::new(reliable)),
                 motion: InputSender::Motion(Box::new(motion)),
+                #[cfg(feature = "media")]
+                gamepad: None,
                 sequenced_next: Arc::new(AtomicU32::new(0)),
                 revoked: Arc::new(AtomicBool::new(false)),
             },
@@ -1227,6 +1560,7 @@ mod tests {
         let session = SessionInput {
             reliable: InputSender::Reliable(reliable.clone()),
             motion: InputSender::Motion(Box::new(motion)),
+            gamepad: None,
             input: input.clone(),
             sequenced_next: sequenced_next.clone(),
             revoked: Arc::new(AtomicBool::new(false)),
@@ -2236,5 +2570,340 @@ mod tests {
             "[agent-1000hz-pointer] {EVENTS} 1000Hz relative mouse events: heap_bytes={old_ms:.3}ms inline5_zero_alloc={new_ms:.3}ms speedup={:.2}x (100k -> 0 heap allocs)",
             old_ms / new_ms.max(1e-6),
         );
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_gamepad_dispatch_latency -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_gamepad_dispatch_latency() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        fn sparse_pad(seq: u8, buttons: u16, lx: i16) -> Vec<u8> {
+            let mut pkt = vec![12u8, seq, 0x01]; // kind=12 sparse, seq, slot 0
+            let mut fields = 0u8;
+            if buttons != 0 {
+                fields |= 1;
+            }
+            if lx != 0 {
+                fields |= 8;
+            }
+            pkt.push(fields);
+            if buttons != 0 {
+                let mut v = u32::from(buttons);
+                while v >= 0x80 {
+                    pkt.push((v as u8 & 0x7f) | 0x80);
+                    v >>= 7;
+                }
+                pkt.push(v as u8);
+            }
+            if lx != 0 {
+                pkt.extend_from_slice(&lx.to_le_bytes());
+            }
+            pkt
+        }
+
+        fn percentile_us(samples: &mut [u64], pct: f64) -> u64 {
+            samples.sort_unstable();
+            let idx = ((samples.len() as f64 - 1.0) * pct).round() as usize;
+            samples[idx.min(samples.len() - 1)]
+        }
+
+        let input = Arc::new(Mutex::new(crate::input::InputController::new().unwrap()));
+        let (tx_done, mut rx_done) = tokio::sync::mpsc::unbounded_channel::<(u16, i16, Instant)>();
+        let stall_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stall_us_cb = stall_us.clone();
+        input.lock().unwrap().install_test_gamepad_sink(
+            0,
+            Arc::new(move |buttons, lx| {
+                let sleep = stall_us_cb.load(Ordering::Relaxed);
+                if sleep > 0 {
+                    std::thread::sleep(Duration::from_micros(sleep));
+                }
+                let _ = tx_done.send((buttons, lx, Instant::now()));
+            }),
+        );
+
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) =
+            SessionInput::start(input.clone(), display, fb_rx, shutdown_rx, revoked);
+        let udp = session.udp_sender();
+
+        // Warmup with a full baseline
+        let mut full = [0u8; 16];
+        full[0] = 2;
+        full[1] = 1;
+        full[2] = 0x01;
+        assert!(udp.admit(&full).await);
+        let _ = rx_done.recv().await.unwrap();
+
+        // 1. Uncontended 500-event latency (admit -> backend update)
+        let mut seq = 2u8;
+        let mut uncontended_us = Vec::with_capacity(500);
+        for i in 0..500u16 {
+            let btn = if i % 2 == 0 { 0x1000 } else { 0 };
+            let pkt = sparse_pad(seq, btn, i as i16);
+            seq = seq.wrapping_add(1);
+            let t0 = Instant::now();
+            assert!(udp.admit(&pkt).await);
+            let (_, _, t1) = rx_done.recv().await.unwrap();
+            uncontended_us.push(t1.saturating_duration_since(t0).as_micros() as u64);
+        }
+        let u_p50 = percentile_us(&mut uncontended_us, 0.50);
+        let u_p95 = percentile_us(&mut uncontended_us, 0.95);
+        let u_max = *uncontended_us.last().unwrap();
+
+        // 2. Contended: hold Mutex<InputController> for 15ms while sending 10 gamepad presses
+        let input_hold = input.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = input_hold.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+        });
+        std::thread::sleep(Duration::from_millis(2)); // ensure lock is held
+        let mut contended_us = Vec::with_capacity(10);
+        for i in 0..10u16 {
+            let btn = if i % 2 == 0 { 0x2000 } else { 0 };
+            let pkt = sparse_pad(seq, btn, (1000 + i) as i16);
+            seq = seq.wrapping_add(1);
+            let t0 = Instant::now();
+            assert!(udp.admit(&pkt).await);
+            let (_, _, t1) = rx_done.recv().await.unwrap();
+            contended_us.push(t1.saturating_duration_since(t0).as_micros() as u64);
+        }
+        holder.join().unwrap();
+        let c_p50 = percentile_us(&mut contended_us, 0.50);
+        let c_max = *contended_us.last().unwrap();
+
+        // 3. ViGEmBus 2ms hiccup + 20 analog stick updates + press + release
+        stall_us.store(2_000, Ordering::Relaxed);
+        let trigger = sparse_pad(seq, 0, 2000);
+        seq = seq.wrapping_add(1);
+        assert!(udp.admit(&trigger).await);
+        // Immediately fire 20 analog-only stick moves (same buttons=0), then press(0x1000), then release(0)
+        for i in 1..=20i16 {
+            let pkt = sparse_pad(seq, 0, 2000 + i);
+            seq = seq.wrapping_add(1);
+            assert!(udp.admit(&pkt).await);
+        }
+        let press = sparse_pad(seq, 0x1000, 2021);
+        seq = seq.wrapping_add(1);
+        assert!(udp.admit(&press).await);
+        let release = sparse_pad(seq, 0, 2022);
+        let t_rel = Instant::now();
+        assert!(udp.admit(&release).await);
+
+        let mut total_updates = 0usize;
+        let mut saw_press = false;
+        let mut release_latency_us = 0u64;
+        while let Some((btn, lx, t1)) = rx_done.recv().await {
+            total_updates += 1;
+            if btn == 0x1000 {
+                saw_press = true;
+            }
+            if lx == 2022 {
+                release_latency_us = t1.saturating_duration_since(t_rel).as_micros() as u64;
+                break;
+            }
+        }
+        assert!(saw_press, "button press edge must never be coalesced away");
+
+        let _ = shutdown_tx.send(true);
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        eprintln!(
+            "[bench-gamepad] uncontended: p50={u_p50}us p95={u_p95}us max={u_max}us | contended(15ms InputController lock): p50={c_p50}us max={c_max}us | 2ms-stall+20-analog+press+release: updates={total_updates} release_lat={release_latency_us}us"
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn dedicated_gamepad_lane_dispatches_while_input_controller_locked() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let input = Arc::new(Mutex::new(crate::input::InputController::new().unwrap()));
+        let (tx_done, mut rx_done) = tokio::sync::mpsc::unbounded_channel::<(u16, i16)>();
+        input.lock().unwrap().install_test_gamepad_sink(
+            0,
+            Arc::new(move |buttons, lx| {
+                let _ = tx_done.send((buttons, lx));
+            }),
+        );
+
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) =
+            SessionInput::start(input.clone(), display, fb_rx, shutdown_rx, revoked);
+        let udp = session.udp_sender();
+
+        // Hold Mutex<InputController> on another OS thread for the entire gamepad dispatch.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let hold_input = input.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = hold_input.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let mut full = [0u8; 16];
+        full[0] = 2;
+        full[1] = 1;
+        full[2] = 0x01;
+        full[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
+        assert!(udp.admit(&full).await);
+        let (buttons, _) = tokio::time::timeout(Duration::from_secs(1), rx_done.recv())
+            .await
+            .expect("gamepad must not block on Mutex<InputController>")
+            .unwrap();
+        assert_eq!(buttons, 0x1000);
+        let _ = unlock_tx.send(());
+        holder.join().unwrap();
+
+        let _ = shutdown_tx.send(true);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn gamepad_mailbox_coalesces_analog_only_and_preserves_button_edges_and_ds4_flags() {
+        let sender = GamepadSender::new();
+        let sparse = |seq: u8, buttons: u16, lx: i16, ds4_flags: Option<u8>| {
+            let mut pkt = vec![12u8, seq, 0x01];
+            let mut fields = 0u8;
+            if buttons != 0 {
+                fields |= 1;
+            }
+            if lx != 0 {
+                fields |= 8;
+            }
+            if ds4_flags.is_some() {
+                fields |= 128;
+            }
+            pkt.push(fields);
+            if buttons != 0 {
+                let mut v = u32::from(buttons);
+                while v >= 0x80 {
+                    pkt.push((v as u8 & 0x7f) | 0x80);
+                    v >>= 7;
+                }
+                pkt.push(v as u8);
+            }
+            if lx != 0 {
+                pkt.extend_from_slice(&lx.to_le_bytes());
+            }
+            if let Some(flags) = ds4_flags {
+                pkt.push(flags);
+            }
+            pkt
+        };
+
+        // 3 analog-only stick updates coalesce into 1 latest frame.
+        assert!(sender.push(&[2, 0, 0], true).await);
+        sender.shared.0.lock().unwrap().pop_next().unwrap();
+        assert!(sender.push(&sparse(1, 0, 100, None), false).await);
+        assert!(sender.push(&sparse(2, 0, 200, None), false).await);
+        assert!(sender.push(&sparse(3, 0, 300, None), false).await);
+        // Button press, DualSense touchpad/PS flag edge, and release all stay distinct.
+        assert!(sender.push(&sparse(4, 0x1000, 300, None), false).await);
+        assert!(
+            sender
+                .push(&sparse(5, 0x1000, 300, Some(0x01)), false)
+                .await
+        );
+        assert!(sender.push(&sparse(6, 0, 300, None), false).await);
+        // A delayed pre-press packet must not displace the queued release.
+        assert!(sender.push(&sparse(3, 0, 300, None), false).await);
+
+        let mut mailbox = sender.shared.0.lock().unwrap();
+        let mut seqs = Vec::new();
+        while let Some(item) = mailbox.pop_next() {
+            seqs.push(item.packet.as_slice()[1]);
+        }
+        assert_eq!(seqs, vec![3, 4, 5, 6]);
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn gamepad_mailbox_preserves_order_and_wakes_blocked_senders_on_shutdown() {
+        let sender = GamepadSender::new();
+        for seq in 0..GAMEPAD_QUEUE_CAPACITY as u8 {
+            assert!(sender.push(&[2, seq, 0], true).await);
+        }
+        let pending = sender.push(&[12, 32, 1, 0], false);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
+                .await
+                .is_err()
+        );
+        let first = sender.shared.0.lock().unwrap().pop_next().unwrap();
+        assert_eq!(first.packet.as_slice(), &[2, 0, 0]);
+        drop(first);
+        assert!(pending.await);
+        let blocked = sender.push(&[2, 33, 0], true);
+        tokio::pin!(blocked);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut blocked)
+                .await
+                .is_err()
+        );
+        sender.shutdown();
+        assert!(!blocked.await);
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn gamepad_mailbox_keeps_release_after_loss_at_sequence_boundary() {
+        let sender = GamepadSender::new();
+        let pads = crate::gamepad::SharedGamepads::default();
+        let (tx, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        pads.install_test_sink(0, Arc::new(move |buttons, _| tx.send(buttons).unwrap()));
+
+        let mut press = [0u8; 16];
+        press[0] = 2;
+        press[2] = 1;
+        press[4] = 0x10;
+        assert!(sender.push(&press, true).await);
+        // After losing 1..126, release 127 is still newer than the press.
+        // The retry at 128 is only valid once 127 has been dispatched.
+        for seq in [127, 128] {
+            assert!(sender.push(&[12, seq, 1, 0], false).await);
+        }
+        let mut mailbox = sender.shared.0.lock().unwrap();
+        while let Some(item) = mailbox.pop_next() {
+            pads.dispatch_bytes(item.packet.as_slice(), item.lane)
+                .unwrap();
+        }
+        assert_eq!(reports.try_recv(), Ok(0x1000));
+        assert_eq!(reports.try_recv(), Ok(0));
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn gamepad_mailbox_preserves_sequence_progress_across_wrap() {
+        let sender = GamepadSender::new();
+        assert!(sender.push(&[2, 249, 0], true).await);
+        sender.shared.0.lock().unwrap().pop_next().unwrap();
+        for seq in 250..550u16 {
+            assert!(sender.push(&[12, seq as u8, 1, 0], false).await);
+        }
+        let mut mailbox = sender.shared.0.lock().unwrap();
+        let mut last = 249u8;
+        while let Some(item) = mailbox.pop_next() {
+            let seq = item.packet.as_slice()[1];
+            assert!((1..=64).contains(&seq.wrapping_sub(last)));
+            last = seq;
+        }
+        assert_eq!(last, 549u16 as u8);
     }
 }

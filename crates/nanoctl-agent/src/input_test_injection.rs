@@ -93,7 +93,6 @@ impl InputController {
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
-            gamepads_revoked: false,
             stateless_input_injection: Arc::new(std::sync::Mutex::new(())),
             #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,

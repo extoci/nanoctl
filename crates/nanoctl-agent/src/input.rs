@@ -490,8 +490,7 @@ pub struct InputController {
     held_buttons: HashSet<Button>,
     sequenced: crate::sequenced_input::SequencedInputState,
     last_physical_input: Instant,
-    gamepads: crate::gamepad::Gamepads,
-    gamepads_revoked: bool,
+    gamepads: crate::gamepad::SharedGamepads,
     // Always lock the controller before this mutex. Revocation uses that order
     // to wait for stateless motion already inside SendInput.
     #[cfg(any(target_os = "windows", test))]
@@ -919,7 +918,6 @@ impl InputController {
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
-            gamepads_revoked: false,
             #[cfg(any(target_os = "windows", test))]
             stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
             #[cfg(not(target_os = "windows"))]
@@ -988,13 +986,15 @@ impl InputController {
         self.stateless_input_injection.clone()
     }
 
+    pub(crate) fn shared_gamepads(&self) -> crate::gamepad::SharedGamepads {
+        self.gamepads.clone()
+    }
+
     /// Record liveness for input whose injection carries no controller state.
     /// The caller still performs the actual OS input after dropping the lock.
     #[cfg(any(all(target_os = "windows", feature = "media"), test))]
     pub(crate) fn note_stateless_physical_input(&mut self) {
-        if !self.gamepads_revoked {
-            self.gamepads.heartbeat();
-        }
+        self.gamepads.note_liveness();
         self.last_physical_input = Instant::now();
     }
 
@@ -1068,13 +1068,11 @@ impl InputController {
             }
             (_, InputLane::Reliable) => {}
         }
-        if !self.gamepads_revoked {
-            // Any well-formed viewer input packet proves the reverse path is
-            // alive exactly like a gamepad heartbeat. Sharing that liveness
-            // lets clients skip redundant heartbeat datagrams while keys,
-            // text, pointer buttons, or control traffic are already flowing.
-            self.gamepads.heartbeat();
-        }
+        // Any well-formed viewer input packet proves the reverse path is
+        // alive exactly like a gamepad heartbeat. Sharing that liveness
+        // lock-free lets clients skip redundant heartbeat datagrams while keys,
+        // text, pointer buttons, or control traffic are already flowing.
+        self.gamepads.note_liveness();
         if !matches!(
             &message,
             ControlMessage::Ping
@@ -1124,21 +1122,15 @@ impl InputController {
             }
             ControlMessage::Ping => Ok(None),
             ControlMessage::Gamepad(snapshot) => {
-                if !self.gamepads_revoked {
-                    self.gamepads.update(snapshot)?;
-                }
+                self.gamepads.update(snapshot)?;
                 Ok(None)
             }
             ControlMessage::GamepadHeartbeat => {
-                if !self.gamepads_revoked {
-                    self.gamepads.heartbeat();
-                }
+                self.gamepads.heartbeat();
                 Ok(None)
             }
             ControlMessage::GamepadExtended(message) => {
-                if !self.gamepads_revoked {
-                    self.gamepads.update_extended(message)?;
-                }
+                self.gamepads.update_extended(message)?;
                 Ok(None)
             }
             ControlMessage::Display { display_id } => {
@@ -1384,8 +1376,7 @@ impl InputController {
         self.revoke_gamepads();
     }
 
-    pub fn release_if_idle(&mut self, timeout: Duration, gamepad_timeout: Duration) {
-        self.gamepads.neutralize_if_idle(gamepad_timeout);
+    pub fn release_keys_if_idle(&mut self, timeout: Duration) {
         if self.last_physical_input.elapsed() >= timeout
             && (!self.held_keys.is_empty() || !self.held_buttons.is_empty())
         {
@@ -1393,16 +1384,23 @@ impl InputController {
         }
     }
 
-    pub fn take_gamepad_feedback(&mut self) -> Vec<crate::gamepad_wire::FeedbackMessage> {
-        if self.gamepads_revoked {
-            return Vec::new();
-        }
-        self.gamepads.take_feedback()
+    #[cfg(test)]
+    pub fn release_if_idle(&mut self, timeout: Duration, gamepad_timeout: Duration) {
+        self.gamepads.neutralize_if_idle(gamepad_timeout);
+        self.release_keys_if_idle(timeout);
+    }
+
+    #[cfg(all(feature = "media", test))]
+    pub(crate) fn install_test_gamepad_sink(
+        &mut self,
+        slot: usize,
+        on_update: std::sync::Arc<dyn Fn(u16, i16) + Send + Sync>,
+    ) {
+        self.gamepads.install_test_sink(slot, on_update);
     }
 
     pub fn revoke_gamepads(&mut self) {
-        self.gamepads_revoked = true;
-        self.gamepads = Default::default();
+        self.gamepads.revoke();
     }
 }
 

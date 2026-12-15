@@ -79,6 +79,20 @@ struct WirePad(usize, u16, u8, u8, i16, i16, i16, i16);
 pub struct Snapshot([Option<PadReport>; MAX_PADS], bool, u8);
 
 impl Snapshot {
+    /// Returns true when both snapshots carry the same framing (sparse vs full),
+    /// active slots, digital button masks, and DualShock flags — meaning only
+    /// analog sticks or triggers changed and an older queued frame can be
+    /// overwritten in place without losing any button edge.
+    #[cfg(feature = "media")]
+    pub(crate) fn is_analog_only_update(&self, next: &Self) -> bool {
+        self.1 == next.1
+            && self.0.iter().zip(&next.0).all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.state.0 == b.state.0 && a.ds4 == b.ds4,
+                _ => false,
+            })
+    }
+
     /// Parses wire-v3 gamepad state: u8 sequence, u4 slot mask, then 13 bytes
     /// for each masked slot in ascending order — u16 buttons, u8 LT/RT,
     /// i16 LX/LY/RX/RY, and u8 DualShock flags. In sparse reports masked slots
@@ -329,7 +343,31 @@ pub struct Gamepads {
 
 #[cfg(feature = "media")]
 impl Gamepads {
+    #[cfg(test)]
+    pub(crate) fn install_test_sink(
+        &mut self,
+        slot: usize,
+        on_update: std::sync::Arc<dyn Fn(u16, i16) + Send + Sync>,
+    ) {
+        struct TestSinkPad(std::sync::Arc<dyn Fn(u16, i16) + Send + Sync>);
+        impl GamepadBackend for TestSinkPad {
+            fn update(&mut self, report: PadReport) -> Result<UpdateStatus> {
+                (self.0)(report.state.0, report.state.3);
+                Ok(UpdateStatus::Applied)
+            }
+        }
+        self.pads[slot] = Some(Pad {
+            kind: PadKind::Xbox360,
+            target: Box::new(TestSinkPad(on_update)),
+            last: None,
+        });
+    }
+
     pub fn update(&mut self, snapshot: Snapshot) -> Result<()> {
+        #[cfg(test)]
+        if self.pads.iter().any(Option::is_some) {
+            return self.update_with_availability(snapshot, || true);
+        }
         self.update_with_availability(snapshot, available)
     }
 
@@ -635,6 +673,177 @@ impl Gamepads {
         {
             self.neutralize();
         }
+    }
+}
+
+#[cfg(feature = "media")]
+#[derive(Default)]
+struct GamepadState {
+    gamepads: Gamepads,
+    revoked: bool,
+}
+
+/// Independent lock + lock-free liveness timestamp for gamepad state so
+/// ViGEmBus driver calls never contend with mouse/keyboard `InputController`.
+#[cfg(feature = "media")]
+#[derive(Clone)]
+pub(crate) struct SharedGamepads {
+    state: std::sync::Arc<std::sync::Mutex<GamepadState>>,
+    origin: Instant,
+    liveness_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "media")]
+impl Default for SharedGamepads {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(GamepadState::default())),
+            origin: Instant::now(),
+            liveness_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+#[cfg(feature = "media")]
+impl SharedGamepads {
+    /// Lock-free liveness update called by non-gamepad input paths so mouse and
+    /// keyboard traffic never blocks on ViGEmBus driver I/O.
+    pub(crate) fn note_liveness(&self) {
+        let ms = (Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis() as u64)
+            .saturating_add(1);
+        self.liveness_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn recent_liveness(&self, timeout: Duration) -> bool {
+        let recorded = self.liveness_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if recorded == 0 {
+            return false;
+        }
+        let now_ms = Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis() as u64;
+        now_ms.saturating_sub(recorded - 1) < timeout.as_millis() as u64
+    }
+
+    pub(crate) fn update(&self, snapshot: Snapshot) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gamepad controller lock poisoned"))?;
+        if !state.revoked {
+            state.gamepads.update(snapshot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn heartbeat(&self) {
+        self.note_liveness();
+        if let Ok(mut state) = self.state.try_lock()
+            && !state.revoked
+        {
+            state.gamepads.heartbeat();
+        }
+    }
+
+    pub(crate) fn update_extended(&self, message: crate::gamepad_wire::InputMessage) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gamepad controller lock poisoned"))?;
+        if !state.revoked {
+            state.gamepads.update_extended(message)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_bytes(&self, bytes: &[u8], lane: crate::input::InputLane) -> Result<()> {
+        match bytes.first().copied() {
+            Some(2 | 12) => {
+                let snapshot = Snapshot::parse_binary(&bytes[1..], bytes[0] == 12)
+                    .map_err(anyhow::Error::msg)?;
+                self.note_liveness();
+                self.update(snapshot)
+            }
+            Some(11) => {
+                if bytes.len() != 1 {
+                    anyhow::bail!("invalid binary gamepad heartbeat length");
+                }
+                self.heartbeat();
+                Ok(())
+            }
+            Some(
+                crate::gamepad_wire::GAMEPAD_ARRIVAL_KIND
+                | crate::gamepad_wire::GAMEPAD_TOUCH_KIND
+                | crate::gamepad_wire::GAMEPAD_MOTION_KIND
+                | crate::gamepad_wire::GAMEPAD_BATTERY_KIND,
+            ) => {
+                let message =
+                    crate::gamepad_wire::parse_input(bytes).map_err(anyhow::Error::msg)?;
+                if matches!(lane, crate::input::InputLane::PointerMotion)
+                    && !matches!(
+                        message,
+                        crate::gamepad_wire::InputMessage::Touch {
+                            event: crate::gamepad_wire::TouchEvent::Move,
+                            ..
+                        } | crate::gamepad_wire::InputMessage::Motion { .. }
+                    )
+                {
+                    anyhow::bail!(
+                        "only pointer motion and gamepad reports are accepted on the pointer channel"
+                    );
+                }
+                self.note_liveness();
+                self.update_extended(message)
+            }
+            _ => anyhow::bail!("packet is not a gamepad wire message"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn neutralize_if_idle(&self, timeout: Duration) {
+        if self.recent_liveness(timeout) {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock()
+            && !state.revoked
+        {
+            state.gamepads.neutralize_if_idle(timeout);
+        }
+    }
+
+    /// Non-blocking maintenance tick used by the 10 ms transport timer so
+    /// driver I/O never stalls key repeats or socket progress.
+    pub(crate) fn try_maintain(&self, timeout: Duration) -> Vec<FeedbackMessage> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Vec::new();
+        };
+        if state.revoked {
+            return Vec::new();
+        }
+        if !self.recent_liveness(timeout) {
+            state.gamepads.neutralize_if_idle(timeout);
+        }
+        state.gamepads.take_feedback()
+    }
+
+    pub(crate) fn revoke(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.revoked = true;
+            state.gamepads = Gamepads::default();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_sink(
+        &self,
+        slot: usize,
+        on_update: std::sync::Arc<dyn Fn(u16, i16) + Send + Sync>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.gamepads.install_test_sink(slot, on_update);
     }
 }
 
