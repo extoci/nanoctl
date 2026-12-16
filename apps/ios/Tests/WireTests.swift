@@ -572,6 +572,11 @@ final class WireTests: XCTestCase {
         )
         XCTAssertEqual(touchDirect, touchLegacy)
         XCTAssertEqual(touchDirect.count, 18)
+
+        XCTAssertTrue(Session.usesDirectUdpWheel(relative: false, sequencedWheelInput: false))
+        XCTAssertTrue(Session.usesDirectUdpWheel(relative: false, sequencedWheelInput: true))
+        XCTAssertTrue(Session.usesDirectUdpWheel(relative: true, sequencedWheelInput: false))
+        XCTAssertFalse(Session.usesDirectUdpWheel(relative: true, sequencedWheelInput: true))
     }
 
 }

@@ -861,6 +861,10 @@ final class Session {
         _ = send(data, pointer: true)
     }
 
+    nonisolated static func usesDirectUdpWheel(relative: Bool, sequencedWheelInput: Bool) -> Bool {
+        !(relative && sequencedWheelInput)
+    }
+
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,
                      deltaX: Double = 0, deltaY: Double = 0, relative: Bool = false) {
         if action == "move" {
@@ -874,15 +878,18 @@ final class Session {
             _ = send(data, pointer: true)
             return
         }
-        let data: Data
         if action == "wheel" {
-            data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
-        } else {
-            guard action == "down" || action == "up",
-                  let encoded = MouseInput.encodeButton(down: action == "down", button: button,
-                                                        x: x, y: y, relative: relative) else { return }
-            data = encoded
+            let data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
+            let directUdp = Self.usesDirectUdpWheel(
+                relative: relative,
+                sequencedWheelInput: connection?.host?.capabilities.sequencedWheelInput == true
+            )
+            _ = send(data, pointer: directUdp)
+            return
         }
+        guard action == "down" || action == "up",
+              let data = MouseInput.encodeButton(down: action == "down", button: button,
+                                                 x: x, y: y, relative: relative) else { return }
         _ = send(data, pointer: false)
     }
 
