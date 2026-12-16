@@ -6,18 +6,76 @@ import OSLog
 import UIKit
 import VideoToolbox
 
-/// Thread-safe holder for the currently active direct-UDP transport so
-/// off-MainActor input bridges (e.g. `.userInteractive` `GCMouse` callbacks)
-/// always observe reconnects, control-WS recovery pauses, and disconnects.
+/// Thread-safe holder for the currently active direct-UDP transport and
+/// gamepad readiness/sequence state so off-MainActor input bridges
+/// (`.userInteractive` `GCMouse` and `GCController` callbacks) always observe
+/// reconnects, control-WS recovery pauses, and disconnects without hopping to
+/// `MainActor`.
 final class DirectUdpTransportSlot: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<UdpTransport?>(initialState: nil)
-
-    var current: UdpTransport? {
-        lock.withLock { $0 }
+    private struct State {
+        var udp: UdpTransport?
+        var gamepadAllowed = false
+        var gamepadExtended = false
+        var gamepadSequence: UInt8 = 0
     }
 
-    func set(_ udp: UdpTransport?) {
-        lock.withLock { $0 = udp }
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var current: UdpTransport? {
+        lock.withLock { $0.udp }
+    }
+
+    func set(_ udp: UdpTransport?, gamepadAllowed: Bool = false, gamepadExtended: Bool = false) {
+        lock.withLock {
+            $0.udp = udp
+            $0.gamepadAllowed = gamepadAllowed
+            $0.gamepadExtended = gamepadExtended
+        }
+    }
+
+    func resetGamepadSequence() {
+        lock.withLock { $0.gamepadSequence = 0 }
+    }
+
+    func currentGamepadSequence() -> UInt8 {
+        lock.withLock { $0.gamepadSequence }
+    }
+
+    func advanceGamepadSequence() {
+        lock.withLock { $0.gamepadSequence &+= 1 }
+    }
+
+    /// Sends a sparse gamepad report straight over UDP from a `.userInteractive`
+    /// controller queue, sharing the monotonic sequence counter with `Session`.
+    func sendSparseGamepad(_ report: GamepadMessage) -> Bool {
+        guard !report.pads.isEmpty else { return false }
+        let target: (UdpTransport, UInt8)? = lock.withLock { state in
+            guard let udp = state.udp, state.gamepadAllowed else { return nil }
+            let seq = state.gamepadSequence
+            state.gamepadSequence &+= 1
+            return (udp, seq)
+        }
+        guard let (udp, seq) = target, let data = report.sparseBinary(sequence: seq) else {
+            return false
+        }
+        udp.sendInput(data)
+        return true
+    }
+
+    /// Sends a DualSense/DualShock IMU sample straight over UDP from a
+    /// `.userInteractive` controller queue without hopping to `MainActor`.
+    func sendGamepadMotion(slot: UInt8, sensor: GamepadSensor,
+                           timestampUs: UInt32, x: Float, y: Float, z: Float) -> Bool {
+        guard GamepadExtendedWire.validSlot(slot), x.isFinite, y.isFinite, z.isFinite else {
+            return false
+        }
+        let udp: UdpTransport? = lock.withLock { state in
+            guard state.gamepadAllowed, state.gamepadExtended else { return nil }
+            return state.udp
+        }
+        guard let udp else { return false }
+        udp.sendGamepadMotion(slot: slot, sensor: sensor, timestampUs: timestampUs, x: x, y: y, z: z)
+        return true
     }
 }
 
@@ -195,7 +253,6 @@ final class Session {
     private var lastSentDisplayMaxFps: Int?
     private var sceneObservers: [NSObjectProtocol] = []
     private var gamepadSamples = GamepadSamples()
-    private var gamepadSequence: UInt8 = 0
     private var criticalInputSequencer = CriticalInputSequencer()
     private var criticalInputRetries = CriticalInputRetryQueue()
     private var criticalInputRetryTask: Task<Void, Never>?
@@ -516,7 +573,7 @@ final class Session {
         selectedAudioOutput = nil
         selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
-        gamepadSequence = 0
+        directUdpSlot.resetGamepadSequence()
         criticalInputSequencer = CriticalInputSequencer()
         statsLine = ""
         onChange?()
@@ -766,12 +823,13 @@ final class Session {
             if !report.pads.isEmpty { refreshGamepadAvailability() }
             return false
         }
-        let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
+        let sequence = directUdpSlot.currentGamepadSequence()
+        let wire = sparse ? report.sparseBinary(sequence: sequence) : report.binary(sequence: sequence)
         guard let data = wire else { return false }
         let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
-        gamepadSamples.record(report, sequence: gamepadSequence, bytes: data.count, sparse: sparse, accepted: accepted)
+        gamepadSamples.record(report, sequence: sequence, bytes: data.count, sparse: sparse, accepted: accepted)
         guard accepted else { return false }
-        gamepadSequence &+= 1
+        directUdpSlot.advanceGamepadSequence()
         return true
     }
 
@@ -792,6 +850,7 @@ final class Session {
                 let host = try JSONDecoder().decode(HostInfo.self, from: data)
                 guard host.capabilities.gamepad == true else { return }
                 current.host = host
+                self.syncDirectUdpSlot()
                 sessionLog.info("host gamepad forwarding is now available")
                 self.onChange?()
             } catch {
@@ -871,7 +930,11 @@ final class Session {
     }
 
     private func syncDirectUdpSlot() {
-        directUdpSlot.set(activeUdpTransport)
+        directUdpSlot.set(
+            activeUdpTransport,
+            gamepadAllowed: gamepadAllowed,
+            gamepadExtended: connection?.host?.capabilities.gamepadExtended == true
+        )
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
