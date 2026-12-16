@@ -1172,7 +1172,7 @@ async fn session(
                         if let Some(udp) = &udp_session {
                             #[cfg(test)]
                             let started = std::time::Instant::now();
-                            udp.handle_reliable_control(&bytes).await;
+                            udp.handle_reliable_control_bytes(bytes).await;
                             #[cfg(test)]
                             record_ws_input_timing(&WS_BINARY_CONTROL_TIMING, ws_received_us, 0, 0, started.elapsed().as_nanos() as u64);
                         }

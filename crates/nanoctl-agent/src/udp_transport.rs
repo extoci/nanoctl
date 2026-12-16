@@ -3278,6 +3278,13 @@ impl UdpHostSession {
         let _ = bytes;
     }
 
+    pub async fn handle_reliable_control_bytes(&self, bytes: Bytes) {
+        #[cfg(feature = "media")]
+        self.controls.handle_owned(bytes).await;
+        #[cfg(not(feature = "media"))]
+        let _ = bytes;
+    }
+
     #[cfg(feature = "media")]
     pub fn video_stream(&self) -> Arc<VideoStream> {
         self.video_stream.clone()
@@ -3386,52 +3393,76 @@ struct UdpControls {
 
 #[cfg(feature = "media")]
 impl UdpControls {
-    async fn handle(&self, bytes: &[u8], reliable: bool) {
+    fn try_handle_inline(&self, bytes: &[u8], reliable: bool) -> bool {
         if self.revoked.load(Ordering::Acquire) {
-            return;
+            return true;
         }
         if reliable {
             if let Some(enabled) = crate::session_input::parse_audio_enabled(bytes) {
                 self.audio_enabled.send_replace(enabled);
-                return;
+                return true;
             }
             if let Some(limits) = crate::adaptive::ViewerLimits::parse(bytes) {
                 self.viewer_limits.send_replace(limits);
-                return;
+                return true;
             }
             if let Some(content) = crate::clipboard::parse(bytes) {
                 if let Some(backend) = &self.clipboard {
                     backend.set(content);
                 }
-                return;
+                return true;
             }
         }
         if let Some(input) = &self.input {
             if input.is_duplicate_sequenced_input(bytes) {
-                return;
+                return true;
             }
-            if reliable && input.try_fast_reliable_input(bytes) {
-                return;
+            if (reliable
+                || bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT))
+                && input.try_fast_reliable_input(bytes)
+            {
+                return true;
             }
-            if !reliable && input.try_fast_pointer_motion(bytes) {
-                return;
+            if input.try_fast_pointer_motion(bytes) {
+                return true;
             }
-            if !reliable && input.try_fast_gamepad(bytes).is_some() {
-                return;
+            if input.try_fast_gamepad(bytes).is_some() {
+                return true;
             }
+            false
+        } else {
+            if reliable && bytes.first() == Some(&10) {
+                // Display selection also belongs to view-only sessions.
+                if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())
+                    && bytes.get(1).copied().map(usize::from) == Some(display.len())
+                    && !display.is_empty()
+                {
+                    self.display_selection.send_replace(display.to_owned());
+                }
+            }
+            true
+        }
+    }
+
+    async fn handle(&self, bytes: &[u8], reliable: bool) {
+        if self.try_handle_inline(bytes, reliable) {
+            return;
+        }
+        if let Some(input) = &self.input {
             if reliable {
                 input.send(Bytes::copy_from_slice(bytes), true).await;
             } else {
                 input.send_udp(bytes).await;
             }
-        } else if reliable && bytes.first() == Some(&10) {
-            // Display selection also belongs to view-only sessions.
-            if let Ok(display) = std::str::from_utf8(bytes.get(2..).unwrap_or_default())
-                && bytes.get(1).copied().map(usize::from) == Some(display.len())
-                && !display.is_empty()
-            {
-                self.display_selection.send_replace(display.to_owned());
-            }
+        }
+    }
+
+    async fn handle_owned(&self, bytes: Bytes) {
+        if self.try_handle_inline(&bytes, true) {
+            return;
+        }
+        if let Some(input) = &self.input {
+            input.send(bytes, true).await;
         }
     }
 }
