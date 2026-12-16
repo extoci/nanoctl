@@ -456,8 +456,9 @@ impl VtSession {
         };
         self.set_number(unsafe { ffi::kVTCompressionPropertyKey_Quality }, quality)?;
         let window_seconds = data_rate_window_seconds();
-        let window_bytes =
-            CFNumber::from_f64(rate_control_bitrate(codec, bitrate_kbps) * 125.0 * window_seconds);
+        let window_bytes = CFNumber::from_f64(
+            rate_control_bitrate(codec, bitrate_kbps) * 125.0 * window_seconds * data_rate_headroom(),
+        );
         let seconds = CFNumber::from_f64(window_seconds);
         let limits = CFArray::from_values(&[&window_bytes, &seconds]);
         // SAFETY: key and CFArray value are valid for this call.
@@ -564,7 +565,7 @@ impl VtSession {
         )?;
         let window_seconds = data_rate_window_seconds();
         let window_bytes = CFNumber::from_f64(
-            rate_control_bitrate(self.codec, target_kbps) * 125.0 * window_seconds,
+            rate_control_bitrate(self.codec, target_kbps) * 125.0 * window_seconds * data_rate_headroom(),
         );
         let seconds = CFNumber::from_f64(window_seconds);
         let limits = CFArray::from_values(&[&window_bytes, &seconds]);
@@ -708,6 +709,17 @@ fn data_rate_window_seconds() -> f64 {
     // around keyframes and scene changes. At low bitrates this intentionally drops some
     // frames during a downward bitrate transition rather than exceeding the network cap.
     1.0
+}
+
+fn data_rate_headroom() -> f64 {
+    // The hard window must sit above the mean rate, not at it: a cap exactly at
+    // the average clips keyframe and overshoot seconds while undershoot seconds
+    // can never compensate, and VideoToolbox then delivers a machine-consistent
+    // half of the target (measured 0.49-0.51x across bitrates on the loopback
+    // harness). Doubling the window budget still hard-bounds a one-second burst
+    // to twice the mean — the transport pacer time-spreads the wire emission
+    // inside its own frame budgets — but no longer taxes every ordinary second.
+    2.0
 }
 
 fn encoder_specification() -> ffi::CFDictionaryRef {
