@@ -428,6 +428,29 @@ mod mac_send {
         Ok(())
     }
 
+    const WHEEL_CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+
+    pub(super) fn wheel_cursor_matches(x: i32, y: i32) -> bool {
+        let now = std::time::Instant::now();
+        if let Some(mut cached) = CURSOR_CACHE.get()
+            && cached.x == f64::from(x)
+            && cached.y == f64::from(y)
+            && now.saturating_duration_since(cached.synced_at) < WHEEL_CURSOR_MATCH_TTL
+        {
+            cached.synced_at = now;
+            CURSOR_CACHE.set(Some(cached));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn move_abs_for_wheel(x: i32, y: i32, state: MacPointerState) -> Result<()> {
+        if wheel_cursor_matches(x, y) {
+            return Ok(());
+        }
+        move_abs(x, y, state)
+    }
+
     pub(super) fn move_abs(x: i32, y: i32, state: MacPointerState) -> Result<()> {
         let event = absolute_event(x, y, state)?;
         record_absolute_cursor(x, y);
@@ -752,6 +775,21 @@ mod mac_send {
         }
 
         #[test]
+        fn wheel_cursor_matches_skips_redundant_warp_on_stationary_scroll() {
+            CURSOR_CACHE.set(None);
+            assert!(!wheel_cursor_matches(400, 300));
+            record_absolute_cursor(400, 300);
+            assert!(wheel_cursor_matches(400, 300));
+            assert!(!wheel_cursor_matches(401, 300));
+            CURSOR_CACHE.set(Some(CachedCursor {
+                x: 400.0,
+                y: 300.0,
+                synced_at: std::time::Instant::now() - std::time::Duration::from_millis(60),
+            }));
+            assert!(!wheel_cursor_matches(400, 300));
+        }
+
+        #[test]
         fn button_event_uses_cached_cursor_and_preserves_modifiers() {
             #[link(name = "CoreGraphics", kind = "framework")]
             unsafe extern "C" {
@@ -1018,8 +1056,12 @@ mod win_send {
         refreshed: std::time::Instant,
     }
 
+    const WHEEL_CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+
     thread_local! {
         static VIRTUAL_SCREEN: std::cell::Cell<Option<VirtualScreenCache>> =
+            const { std::cell::Cell::new(None) };
+        static LAST_ABS_CURSOR: std::cell::Cell<Option<(i32, i32, std::time::Instant)>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -1061,7 +1103,29 @@ mod win_send {
             0,
             nx,
             ny,
-        ))
+        ))?;
+        LAST_ABS_CURSOR.with(|cell| cell.set(Some((x, y, std::time::Instant::now()))));
+        Ok(())
+    }
+
+    pub fn move_abs_for_wheel(x: i32, y: i32) -> Result<()> {
+        let now = std::time::Instant::now();
+        let matched = LAST_ABS_CURSOR.with(|cell| {
+            if let Some((cx, cy, at)) = cell.get()
+                && cx == x
+                && cy == y
+                && now.saturating_duration_since(at) < WHEEL_CURSOR_MATCH_TTL
+            {
+                cell.set(Some((x, y, now)));
+                true
+            } else {
+                false
+            }
+        });
+        if matched {
+            return Ok(());
+        }
+        move_abs(x, y)
     }
 
     /// Direct mouse button press/release via `SendInput`, bypassing `enigo`.
@@ -1986,7 +2050,7 @@ impl InputController {
                 // Legacy wheel packets position the cursor first. Game mouse
                 // packets scroll at its current position without warping it.
                 if !at_current {
-                    self.move_to(x, y)?;
+                    self.move_to_for_wheel(x, y)?;
                 }
                 self.wheel_xy(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0))?;
             }
@@ -2035,6 +2099,26 @@ impl InputController {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
+        }
+    }
+
+    fn move_to_for_wheel(&mut self, x: i32, y: i32) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::MoveTo(x, y));
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_send::move_abs_for_wheel(x, y)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            mac_send::move_abs_for_wheel(x, y, self.mac_pointer_state)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            self.move_to(x, y)
         }
     }
 
