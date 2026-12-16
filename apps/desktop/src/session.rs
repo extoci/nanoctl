@@ -256,19 +256,34 @@ impl DirectUdpSlot {
             return false;
         }
         let sock = socket2::SockRef::from(&*target.socket);
+        Self::send_packet_on(&sock, target.token, bytes)
+    }
+
+    pub(crate) fn try_send_raw_udp(&self, bytes: &[u8]) -> bool {
+        let Ok(guard) = self.target.read() else {
+            return false;
+        };
+        let Some(target) = guard.as_ref() else {
+            return false;
+        };
+        let sock = socket2::SockRef::from(&*target.socket);
+        Self::send_packet_on(&sock, target.token, bytes)
+    }
+
+    fn send_packet_on(sock: &socket2::SockRef<'_>, token: u64, bytes: &[u8]) -> bool {
         let total = UDP_HEADER_LEN + bytes.len();
         if total <= 128 {
             let mut pkt = [0u8; 128];
             let len = encode_udp_packet_into_slice(
                 UdpPacketKind::Input,
                 0,
-                target.token,
+                token,
                 bytes,
                 &mut pkt,
             );
             sock.send(&pkt[..len]).is_ok()
         } else {
-            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, target.token, bytes);
+            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, bytes);
             sock.send(&pkt).is_ok()
         }
     }
@@ -359,12 +374,23 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn send_input(&self, b: Vec<u8>) {
+        if self.commands.is_closed() {
+            return;
+        }
         match self.direct_udp.dispatch_input(&b) {
             DirectUdpDispatch::Sent => {}
             DirectUdpDispatch::PreSequenced { token, payload } => {
-                let _ = self
+                if let Err(async_channel::TrySendError::Full(Command::PreSequencedInput {
+                    payload,
+                    ..
+                })) = self
                     .commands
-                    .try_send(Command::PreSequencedInput { token, payload });
+                    .try_send(Command::PreSequencedInput { token, payload })
+                {
+                    // Reliable backup channel is saturated; fire a redundant UDP
+                    // copy of the same sequence (host deduplicates by sequence).
+                    let _ = self.direct_udp.try_send_raw_udp(&payload);
+                }
             }
             DirectUdpDispatch::Fallback => {
                 let _ = self.commands.try_send(Command::Input(b));
@@ -372,12 +398,23 @@ impl SessionHandle {
         }
     }
     pub fn send_input_slice(&self, b: &[u8]) {
+        if self.commands.is_closed() {
+            return;
+        }
         match self.direct_udp.dispatch_input(b) {
             DirectUdpDispatch::Sent => {}
             DirectUdpDispatch::PreSequenced { token, payload } => {
-                let _ = self
+                if let Err(async_channel::TrySendError::Full(Command::PreSequencedInput {
+                    payload,
+                    ..
+                })) = self
                     .commands
-                    .try_send(Command::PreSequencedInput { token, payload });
+                    .try_send(Command::PreSequencedInput { token, payload })
+                {
+                    // Reliable backup channel is saturated; fire a redundant UDP
+                    // copy of the same sequence (host deduplicates by sequence).
+                    let _ = self.direct_udp.try_send_raw_udp(&payload);
+                }
             }
             DirectUdpDispatch::Fallback => {
                 let _ = self.commands.try_send(Command::Input(b.to_vec()));
@@ -9021,6 +9058,58 @@ mod tests {
         drop(guard);
         handle.send_input(rel.clone());
         assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == rel));
+    }
+
+    #[tokio::test]
+    async fn presequenced_input_handles_closed_and_full_command_channel() {
+        let host_rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let viewer_tx = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        viewer_tx.connect(host_addr).await.unwrap();
+
+        let (cmd_tx, cmd_rx) = async_channel::bounded(1);
+        let direct_udp = DirectUdpSlot::default();
+        let seq = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let _guard = direct_udp.install(DirectUdpTarget {
+            socket: viewer_tx,
+            token: 0xfeed_face_cafe_beef,
+            sequenced_input: true,
+            sequenced_wheel_input: true,
+            critical_input_sequence: seq,
+        });
+        let handle = SessionHandle {
+            session_id: 1,
+            commands: cmd_tx,
+            wants: Arc::new(AtomicBool::new(true)),
+            direct_udp,
+        };
+
+        // Fill the 1-slot command channel so the next PreSequencedInput gets Full.
+        handle.send_input(vec![9, 1]);
+        let click = crate::protocol::encode_pointer_button(true, 0, 0.5, 0.5);
+        handle.send_input_slice(&click);
+
+        // Must receive TWO identical sequenced UDP copies (head-start + full-channel fallback).
+        let mut buf1 = [0u8; 64];
+        let n1 = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf2 = [0u8; 64];
+        let n2 = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf1[..n1], &buf2[..n2]);
+        let (_, p1) = decode_udp_packet(&buf1[..n1]).unwrap();
+        assert_eq!(p1[0], 20);
+        assert_eq!(u32::from_le_bytes(p1[1..5].try_into().unwrap()), 1);
+
+        // Closed command channel must not emit any UDP packet.
+        drop(cmd_rx);
+        handle.send_input_slice(&click);
+        let res = tokio::time::timeout(Duration::from_millis(30), host_rx.recv(&mut buf1)).await;
+        assert!(res.is_err(), "closed session must not send UDP input");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
