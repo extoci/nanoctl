@@ -435,7 +435,7 @@ final class Gamepad {
     /// connecting or disconnecting; slot identity matters because Windows sees
     /// these as independent virtual gamepads.
     private var controllers: [GCController?] = Array(repeating: nil, count: 4)
-    private var runtimes: [Int: SlotRuntime] = [:]
+    private var runtimes = Array(repeating: SlotRuntime(), count: 4)
     private var emulationOverrides = Array(repeating: GamepadEmulation.auto, count: 4)
     private var haptics: [String: HapticLane] = [:]
     private var keepalive: Timer?
@@ -506,14 +506,14 @@ final class Gamepad {
             release()
             stopAllHaptics()
             stopMotionSensors()
-            runtimes.removeAll()
+            runtimes = Array(repeating: SlotRuntime(), count: 4)
         }
     }
 
     func setEmulation(_ emulation: GamepadEmulation, slot: Int) {
         guard (1...4).contains(slot), emulationOverrides[slot - 1] != emulation else { return }
         emulationOverrides[slot - 1] = emulation
-        runtimes[slot - 1]?.arrival = nil
+        runtimes[slot - 1].arrival = nil
         publishStatuses()
         send(force: true)
     }
@@ -543,7 +543,7 @@ final class Gamepad {
             guard let controller, !retained.contains(ObjectIdentifier(controller)) else { continue }
             endTouches(slot: slot)
             stopHaptics(slot: slot)
-            runtimes.removeValue(forKey: slot)
+            runtimes[slot] = SlotRuntime()
             controller.extendedGamepad?.valueChangedHandler = nil
             controller.motion?.valueChangedHandler = nil
             if controller.motion?.sensorsRequireManualActivation == true {
@@ -552,13 +552,14 @@ final class Gamepad {
         }
         controllers = next
         publishStatuses()
-        for controller in controllers.compactMap({ $0 }) {
+        for (slot, controller) in controllers.enumerated() {
+            guard let controller else { continue }
             controller.handlerQueue = .main
             controller.extendedGamepad?.valueChangedHandler = { [weak self] _, _ in
                 MainActor.assumeIsolated { self?.send() }
             }
             controller.motion?.valueChangedHandler = { [weak self] motion in
-                MainActor.assumeIsolated { self?.motionChanged(motion) }
+                MainActor.assumeIsolated { self?.motionChanged(slot: slot, motion: motion) }
             }
         }
 
@@ -667,7 +668,7 @@ final class Gamepad {
         // Arrival, battery, touch, motion-rate, and sparse-baseline state all
         // belong to the closed peer connection. The replacement host peer has
         // never seen them, even when the same physical controller is still present.
-        runtimes.removeAll()
+        runtimes = Array(repeating: SlotRuntime(), count: 4)
         resetState()
     }
 
@@ -708,14 +709,12 @@ final class Gamepad {
             let kind = controllerKind(controller, pad: pad)
             let signature = ArrivalSignature(kind: kind, emulation: effectiveEmulation(kind: kind, slot: slot),
                                              capabilities: capabilities(controller, pad: pad))
-            var runtime = runtimes[slot] ?? SlotRuntime()
-            guard runtime.arrival != signature else { continue }
+            guard runtimes[slot].arrival != signature else { continue }
             if session.sendGamepadExtended(.arrival(slot: UInt8(slot), controllerKind: kind,
                                                     emulation: signature.emulation,
                                                     capabilities: signature.capabilities)) {
-                runtime.arrival = signature
-                runtime.batteryKey = nil
-                runtimes[slot] = runtime
+                runtimes[slot].arrival = signature
+                runtimes[slot].batteryKey = nil
                 sendBattery(slot: slot, controller: controller)
             }
         }
@@ -735,11 +734,9 @@ final class Gamepad {
     private func sendBattery(slot: Int, controller: GCController) {
         guard let battery = controller.battery else { return }
         let wire = batteryWire(battery)
-        var runtime = runtimes[slot] ?? SlotRuntime()
-        guard runtime.batteryKey != wire else { return }
+        guard runtimes[slot].batteryKey != wire else { return }
         if session.sendGamepadExtended(.battery(slot: UInt8(slot), state: wire.state, percent: wire.percent)) {
-            runtime.batteryKey = wire
-            runtimes[slot] = runtime
+            runtimes[slot].batteryKey = wire
         }
     }
 
@@ -749,10 +746,10 @@ final class Gamepad {
         }
     }
 
-    private func syncTouchPointer(slot: Int, pointer: Int, input: GCControllerDirectionPad, runtime: inout SlotRuntime) {
+    private func syncTouchPointer(slot: Int, pointer: Int, input: GCControllerDirectionPad) {
         let next = GamepadTouchMapper.contact(x: input.xAxis.value, y: input.yAxis.value)
             .map { TouchContact(x: $0.x, y: $0.y) }
-        let previous = runtime.touches[pointer]
+        let previous = runtimes[slot].touches[pointer]
         guard next != previous else { return }
         let event: GamepadTouchEvent
         let x: UInt16
@@ -769,8 +766,7 @@ final class Gamepad {
         }
         if session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer),
                                                event: event, x: x, y: y)) {
-            runtime.touches[pointer] = next
-            runtimes[slot] = runtime
+            runtimes[slot].touches[pointer] = next
         }
     }
 
@@ -778,21 +774,18 @@ final class Gamepad {
         for (slot, controller) in controllers.enumerated() {
             guard let controller, let pad = controller.extendedGamepad,
                   let (primary, secondary) = touchpads(pad) else { continue }
-            var runtime = runtimes[slot] ?? SlotRuntime()
-            syncTouchPointer(slot: slot, pointer: 0, input: primary, runtime: &runtime)
-            syncTouchPointer(slot: slot, pointer: 1, input: secondary, runtime: &runtime)
+            syncTouchPointer(slot: slot, pointer: 0, input: primary)
+            syncTouchPointer(slot: slot, pointer: 1, input: secondary)
         }
     }
 
     private func endTouches(slot: Int) {
-        guard var runtime = runtimes[slot] else { return }
         for pointer in 0..<2 {
-            guard let contact = runtime.touches[pointer] else { continue }
+            guard let contact = runtimes[slot].touches[pointer] else { continue }
             _ = session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer), event: .up,
                                                    x: contact.x, y: contact.y))
-            runtime.touches[pointer] = nil
+            runtimes[slot].touches[pointer] = nil
         }
-        runtimes[slot] = runtime
     }
 
     private func releaseTouches() {
@@ -807,35 +800,35 @@ final class Gamepad {
         }
     }
 
-    private func motionChanged(_ motion: GCMotion) {
-        guard active, let slot = controllers.firstIndex(where: { $0?.motion === motion }) else { return }
-        var runtime = runtimes[slot] ?? SlotRuntime()
-        let now = Date.timeIntervalSinceReferenceDate
-        let timestampUs = UInt32((ProcessInfo.processInfo.systemUptime * 1_000_000)
+    private func motionChanged(slot: Int, motion: GCMotion) {
+        guard active else { return }
+        let gyroRate = runtimes[slot].gyroRate
+        let accelRate = runtimes[slot].accelRate
+        guard gyroRate > 0 || accelRate > 0 else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let gyroDue = gyroRate > 0 && runtimes[slot].gyroSentAt.map { uptime - $0 >= 1 / TimeInterval(gyroRate) } ?? true
+        let accelDue = accelRate > 0 && runtimes[slot].accelSentAt.map { uptime - $0 >= 1 / TimeInterval(accelRate) } ?? true
+        guard gyroDue || accelDue else { return }
+        let timestampUs = UInt32((uptime * 1_000_000)
             .truncatingRemainder(dividingBy: 4_294_967_296))
 
-        func due(_ rate: UInt16, _ last: TimeInterval?) -> Bool {
-            rate > 0 && last.map { now - $0 >= 1 / TimeInterval(rate) } ?? true
-        }
-
-        if due(runtime.gyroRate, runtime.gyroSentAt) {
+        if gyroDue {
             if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
                                                    x: Float(motion.rotationRate.x), y: Float(motion.rotationRate.y),
                                                    z: Float(motion.rotationRate.z))) {
-                runtime.gyroSentAt = now
+                runtimes[slot].gyroSentAt = uptime
             }
         }
-        if due(runtime.accelRate, runtime.accelSentAt) {
+        if accelDue {
             // DualShock accelerometers measure proper acceleration, so gravity
             // remains part of the raw vector rather than using userAcceleration alone.
             if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
                                                    x: Float(motion.userAcceleration.x + motion.gravity.x),
                                                    y: Float(motion.userAcceleration.y + motion.gravity.y),
                                                    z: Float(motion.userAcceleration.z + motion.gravity.z))) {
-                runtime.accelSentAt = now
+                runtimes[slot].accelSentAt = uptime
             }
         }
-        runtimes[slot] = runtime
     }
 
     private func hapticLane(slot: Int, controller: GCController, locality: GCHapticsLocality) -> HapticLane? {
@@ -873,9 +866,7 @@ final class Gamepad {
             hapticLane(slot: slot, controller: controller, locality: locality)?
                 .update(intensity: intensity, sharpness: sharpness)
         }
-        var runtime = runtimes[slot] ?? SlotRuntime()
-        runtime.rumbleDeadline = plan.intensity > 0 ? Date.timeIntervalSinceReferenceDate + plan.stopAfter : nil
-        runtimes[slot] = runtime
+        runtimes[slot].rumbleDeadline = plan.intensity > 0 ? Date.timeIntervalSinceReferenceDate + plan.stopAfter : nil
     }
 
     private func playTriggerRumble(slot: Int, left: UInt16, right: UInt16) {
@@ -890,9 +881,7 @@ final class Gamepad {
             hapticLane(slot: slot, controller: controller, locality: locality)?
                 .update(intensity: Float(right) / 65535, sharpness: 0.5)
         }
-        var runtime = runtimes[slot] ?? SlotRuntime()
-        runtime.triggerRumbleDeadline = left == 0 && right == 0 ? nil : Date.timeIntervalSinceReferenceDate + 0.75
-        runtimes[slot] = runtime
+        runtimes[slot].triggerRumbleDeadline = left == 0 && right == 0 ? nil : Date.timeIntervalSinceReferenceDate + 0.75
     }
 
     private func stopHaptics(slot: Int) {
@@ -901,26 +890,26 @@ final class Gamepad {
             haptics[key]?.stop()
             haptics.removeValue(forKey: key)
         }
-        runtimes[slot]?.rumbleDeadline = nil
-        runtimes[slot]?.triggerRumbleDeadline = nil
+        runtimes[slot].rumbleDeadline = nil
+        runtimes[slot].triggerRumbleDeadline = nil
     }
 
     private func stopAllHaptics() {
         for lane in haptics.values { lane.stop() }
         haptics.removeAll()
-        for slot in Array(runtimes.keys) {
-            runtimes[slot]?.rumbleDeadline = nil
-            runtimes[slot]?.triggerRumbleDeadline = nil
+        for slot in 0..<4 {
+            runtimes[slot].rumbleDeadline = nil
+            runtimes[slot].triggerRumbleDeadline = nil
         }
     }
 
     private func enforceFeedbackDeadlines() {
         let now = Date.timeIntervalSinceReferenceDate
-        for slot in Array(runtimes.keys) {
-            if runtimes[slot]?.rumbleDeadline.map({ now >= $0 }) == true {
+        for slot in 0..<4 {
+            if runtimes[slot].rumbleDeadline.map({ now >= $0 }) == true {
                 playRumble(slot: slot, lowFrequency: 0, highFrequency: 0, durationMs: 0)
             }
-            if runtimes[slot]?.triggerRumbleDeadline.map({ now >= $0 }) == true {
+            if runtimes[slot].triggerRumbleDeadline.map({ now >= $0 }) == true {
                 playTriggerRumble(slot: slot, left: 0, right: 0)
             }
         }
@@ -953,18 +942,16 @@ final class Gamepad {
         case let .led(_, red, green, blue):
             controllers[slot]?.light?.color = GCColor(red: Float(red) / 255, green: Float(green) / 255, blue: Float(blue) / 255)
         case let .sensorRate(_, sensor, rateHz):
-            var runtime = runtimes[slot] ?? SlotRuntime()
             switch sensor {
             case .gyro:
-                runtime.gyroRate = rateHz
-                if rateHz == 0 { runtime.gyroSentAt = nil }
+                runtimes[slot].gyroRate = rateHz
+                if rateHz == 0 { runtimes[slot].gyroSentAt = nil }
             case .accel:
-                runtime.accelRate = rateHz
-                if rateHz == 0 { runtime.accelSentAt = nil }
+                runtimes[slot].accelRate = rateHz
+                if rateHz == 0 { runtimes[slot].accelSentAt = nil }
             }
-            runtimes[slot] = runtime
             if let motion = controllers[slot]?.motion, motion.sensorsRequireManualActivation {
-                motion.sensorsActive = runtime.gyroRate > 0 || runtime.accelRate > 0
+                motion.sensorsActive = runtimes[slot].gyroRate > 0 || runtimes[slot].accelRate > 0
             }
         case let .adaptiveTriggers(_, payload):
             applyAdaptiveTriggers(slot: slot, payload: payload)
@@ -1020,11 +1007,9 @@ final class Gamepad {
             hapticLane(slot: slot, controller: controller, locality: locality)?
                 .update(intensity: intensity, sharpness: sharpness)
         }
-        var runtime = runtimes[slot] ?? SlotRuntime()
-        runtime.rumbleDeadline = (envelope.leftIntensity > 0.01 || envelope.rightIntensity > 0.01)
+        runtimes[slot].rumbleDeadline = (envelope.leftIntensity > 0.01 || envelope.rightIntensity > 0.01)
             ? Date.timeIntervalSinceReferenceDate + 0.15
             : nil
-        runtimes[slot] = runtime
     }
 
     private func feedbackSlot(_ feedback: GamepadFeedbackMessage) -> UInt8 {
