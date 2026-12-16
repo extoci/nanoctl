@@ -138,10 +138,16 @@ pub(crate) fn spawn_on_socket(
             }
             let reliable =
                 bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT);
-            if reliable && input.try_fast_reliable_input(bytes) {
+            if reliable
+                && (input.try_fast_reliable_input(bytes)
+                    || input.try_fast_positioned_input(bytes, true))
+            {
                 return true;
             }
-            if !reliable && input.try_fast_pointer_motion(bytes) {
+            if !reliable
+                && (input.try_fast_pointer_motion(bytes)
+                    || input.try_fast_positioned_input(bytes, false))
+            {
                 return true;
             }
             if !reliable && let Some(accepted) = input.try_fast_gamepad(bytes) {

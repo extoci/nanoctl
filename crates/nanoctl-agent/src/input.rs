@@ -1841,7 +1841,8 @@ impl InputController {
         // alive exactly like a gamepad heartbeat. Sharing that liveness
         // lock-free lets clients skip redundant heartbeat datagrams while keys,
         // text, pointer buttons, or control traffic are already flowing.
-        self.gamepads.note_liveness();
+        let now = Instant::now();
+        self.gamepads.note_liveness_at(now);
         if !matches!(
             &message,
             ControlMessage::Ping
@@ -1850,7 +1851,7 @@ impl InputController {
                 | ControlMessage::GamepadHeartbeat
                 | ControlMessage::Unsupported
         ) {
-            self.last_physical_input = Instant::now();
+            self.last_physical_input = now;
         }
         match message {
             ControlMessage::Pointer {

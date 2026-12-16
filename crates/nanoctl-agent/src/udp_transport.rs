@@ -3417,10 +3417,12 @@ impl UdpControls {
             if input.is_duplicate_sequenced_input(bytes) {
                 return true;
             }
-            if (reliable
-                || bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT))
-                && input.try_fast_reliable_input(bytes)
-            {
+            let allow_reliable = reliable
+                || bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT);
+            if allow_reliable && input.try_fast_reliable_input(bytes) {
+                return true;
+            }
+            if input.try_fast_positioned_input(bytes, allow_reliable) {
                 return true;
             }
             if input.try_fast_pointer_motion(bytes) {

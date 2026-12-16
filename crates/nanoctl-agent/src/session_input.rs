@@ -1177,6 +1177,61 @@ impl SessionInput {
         true
     }
 
+    /// Synchronously dispatch positioned mouse clicks and scroll wheel events
+    /// (both sequenced and unsequenced direct UDP wheel) when neither the
+    /// reliable lane nor the pointer/wheel motion lanes have queued work ahead
+    /// of them. Avoids the `~27–72us` async worker wakeup on every normal
+    /// desktop/iOS click and trackpad scroll.
+    pub(crate) fn try_fast_positioned_input(&self, bytes: &[u8], allow_button: bool) -> bool {
+        if !is_fast_positioned_input(bytes, allow_button) {
+            return false;
+        }
+        let InputSender::Reliable(reliable) = &self.reliable else {
+            return false;
+        };
+        let InputSender::Motion(motion) = &self.motion else {
+            return false;
+        };
+        if !reliable.is_idle()
+            || self.revoked.load(Ordering::Acquire)
+            || !motion.pointer.is_empty()
+            || motion.wheel.capacity() != motion.wheel.max_capacity()
+        {
+            return false;
+        }
+        let Ok(mut input) = self.input.try_lock() else {
+            return false;
+        };
+        if !reliable.is_idle()
+            || self.revoked.load(Ordering::Acquire)
+            || !motion.pointer.is_empty()
+            || motion.wheel.capacity() != motion.wheel.max_capacity()
+            || !input.can_dispatch_inline(bytes)
+        {
+            return false;
+        }
+        if crate::flight_recorder::enabled() {
+            let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: "reliable",
+                kind,
+                opcode,
+                byte_len: bytes.len() as u32,
+                queue_depth: 0,
+                coalesced: false,
+                dropped: false,
+                redacted,
+            });
+        }
+        if let Err(error) = dispatch_locked(&mut input, bytes, crate::input::InputLane::Reliable) {
+            tracing::warn!(error = %error, "positioned control message rejected");
+            if error.downcast_ref::<enigo::InputError>().is_some() {
+                tracing::warn!("host OS blocked remote input");
+            }
+        }
+        true
+    }
+
     /// Synchronously admit an uncontended UDP gamepad or IMU packet straight into
     /// the dedicated `GamepadMailbox` without entering `runtime.block_on` or
     /// `tokio::select!`. Returns `None` if not a gamepad packet, dedicated gamepad
@@ -1497,6 +1552,36 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && critical[1] & 0x40 != 0
         && critical[1] & 0x3c == 0
         && (critical[1] & 0x03) <= 2
+}
+
+fn is_fast_positioned_input(bytes: &[u8], allow_button: bool) -> bool {
+    let inner = if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
+        if bytes.len() < 6 || bytes[5] == BINARY_SEQUENCED_INPUT {
+            return false;
+        }
+        &bytes[5..]
+    } else {
+        bytes
+    };
+    if inner.first().copied() == Some(4) {
+        if inner.len() < 6 {
+            return false;
+        }
+        let x_len = usize::from(inner[5] & 0x0f);
+        let y_len = usize::from(inner[5] >> 4);
+        if x_len > 8 || y_len > 8 {
+            return false;
+        }
+        let payload_len = 6 + x_len + y_len;
+        return inner.len() == payload_len
+            || (inner.len() == payload_len + 1 && inner[payload_len] == 0x40);
+    }
+    allow_button
+        && inner.len() == 6
+        && inner[0] == 3
+        && inner[1] & 0x40 == 0
+        && inner[1] & 0x3c == 0
+        && (inner[1] & 0x03) <= 2
 }
 
 /// Sequenced kinds that are a few SendInput calls at most: button, wheel,
@@ -3636,6 +3721,128 @@ mod tests {
         eprintln!(
             "[bench-sync-gamepad-admit] 1000Hz gamepad+IMU on dedicated OS thread (ABBA N={EVENTS}): old(block_on+select)={old_mean:.1}ns/ev new(try_fast_gamepad)={new_mean:.1}ns/ev speedup={:.2}x",
             old_mean / new_mean.max(0.1),
+        );
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn fast_positioned_input_dispatches_clicks_and_wheel_inline_and_respects_gates() {
+        let click_down = [3u8, 0x00, 0x00, 0x80, 0x00, 0x80];
+        let click_up = [3u8, 0x80, 0x00, 0x80, 0x00, 0x80];
+        // Positioned wheel: x=0.5, y=0.5, x_len=0, y_len=1, dy=12
+        let wheel_pos = [4u8, 0x00, 0x80, 0x00, 0x80, 0x10, 12];
+        // Unsequenced clicks must be rejected when allow_button == false
+        assert!(!is_fast_positioned_input(&click_down, false));
+        assert!(is_fast_positioned_input(&click_down, true));
+        assert!(is_fast_positioned_input(&click_up, true));
+        // Unsequenced wheel is allowed on direct UDP (allow_button == false)
+        assert!(is_fast_positioned_input(&wheel_pos, false));
+
+        let injected = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let injected_cb = injected.clone();
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |ev| {
+                injected_cb.lock().unwrap().push(format!("{ev:?}"));
+            })),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) =
+            SessionInput::start(input, display, fb_rx, shutdown_rx, revoked.clone());
+
+        assert!(session.try_fast_positioned_input(&click_down, true));
+        assert!(session.try_fast_positioned_input(&click_up, true));
+        assert!(session.try_fast_positioned_input(&wheel_pos, false));
+        assert!(!session.try_fast_positioned_input(&click_down, false));
+        assert!(injected.lock().unwrap().len() >= 3);
+
+        // Revocation must gate inline positioned dispatch
+        revoked.store(true, Ordering::Release);
+        assert!(!session.try_fast_positioned_input(&wheel_pos, false));
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual latency benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp bench_fast_positioned_click_and_wheel -- --ignored --nocapture"]
+    async fn bench_fast_positioned_click_and_wheel() {
+        use std::time::Duration;
+
+        let done_tx_slot = Arc::new(std::sync::Mutex::new(
+            None::<std::sync::mpsc::SyncSender<Instant>>,
+        ));
+        let slot_cb = done_tx_slot.clone();
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |ev| {
+                if matches!(ev, crate::input::test_injection::Event::Wheel(_, _))
+                    && let Some(tx) = slot_cb.lock().unwrap().as_ref()
+                {
+                    let _ = tx.try_send(Instant::now());
+                }
+            })),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) = SessionInput::start(input, display, fb_rx, shutdown_rx, revoked);
+
+        let wheel_pos = [4u8, 0x00, 0x80, 0x00, 0x80, 0x10, 12];
+        const SAMPLES: usize = 400;
+        let mut old_us = Vec::with_capacity(SAMPLES);
+        let mut new_us = Vec::with_capacity(SAMPLES);
+
+        for i in 0..SAMPLES {
+            // Old path: send_udp -> motion_worker wakeup
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *done_tx_slot.lock().unwrap() = Some(tx);
+            let t0 = Instant::now();
+            assert!(session.send_udp(&wheel_pos).await, "old sample {i}");
+            let t1 = rx.recv_timeout(Duration::from_secs(2)).expect("old wheel");
+            old_us.push(t1.saturating_duration_since(t0).as_nanos() as f64 / 1000.0);
+
+            // New path: inline try_fast_positioned_input
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *done_tx_slot.lock().unwrap() = Some(tx);
+            let t0 = Instant::now();
+            assert!(
+                session.try_fast_positioned_input(&wheel_pos, false),
+                "new sample {i}"
+            );
+            let t1 = rx.recv_timeout(Duration::from_secs(2)).expect("new wheel");
+            new_us.push(t1.saturating_duration_since(t0).as_nanos() as f64 / 1000.0);
+        }
+
+        let pct = |v: &mut Vec<f64>, p: f64| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((v.len() as f64 * p) as usize).min(v.len() - 1);
+            v[idx]
+        };
+        let old_p50 = pct(&mut old_us, 0.50);
+        let old_p95 = pct(&mut old_us, 0.95);
+        let old_p99 = pct(&mut old_us, 0.99);
+        let old_max = *old_us.last().unwrap();
+        let new_p50 = pct(&mut new_us, 0.50);
+        let new_p95 = pct(&mut new_us, 0.95);
+        let new_p99 = pct(&mut new_us, 0.99);
+        let new_max = *new_us.last().unwrap();
+        eprintln!(
+            "[bench-fast-positioned] Desktop trackpad scroll arrival->inject (N={SAMPLES}):\n  OLD (send_udp -> worker wakeup):          p50={old_p50:.2}us p95={old_p95:.2}us p99={old_p99:.2}us max={old_max:.2}us\n  NEW (try_fast_positioned_input inline):   p50={new_p50:.2}us p95={new_p95:.2}us p99={new_p99:.2}us max={new_max:.2}us\n  speedup: p50={:.1}x p95={:.1}x",
+            old_p50 / new_p50.max(0.01),
+            old_p95 / new_p95.max(0.01),
         );
 
         let _ = shutdown_tx.send(true);
