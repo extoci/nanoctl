@@ -194,17 +194,64 @@ mod mac_send {
         state.event_type_and_button()
     }
 
-    fn relative_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
-        let current = unsafe {
+    const CURSOR_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(8);
+
+    #[derive(Clone, Copy)]
+    struct CachedCursor {
+        x: f64,
+        y: f64,
+        synced_at: std::time::Instant,
+    }
+
+    thread_local! {
+        static CURSOR_CACHE: std::cell::Cell<Option<CachedCursor>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn query_windowserver_cursor() -> Result<CGPoint> {
+        unsafe {
             let ev = CGEventCreate(std::ptr::null());
             anyhow::ensure!(!ev.is_null(), "CGEventCreate returned null");
             let event = OwnedEvent(ev);
-            CGEventGetLocation(event.0)
-        };
+            Ok(CGEventGetLocation(event.0))
+        }
+    }
+
+    fn next_relative_target(dx: i32, dy: i32) -> Result<CGPoint> {
+        let now = std::time::Instant::now();
+        if let Some(mut cached) = CURSOR_CACHE.get()
+            && now.saturating_duration_since(cached.synced_at) < CURSOR_CACHE_TTL
+        {
+            cached.x += f64::from(dx);
+            cached.y += f64::from(dy);
+            CURSOR_CACHE.set(Some(cached));
+            return Ok(CGPoint {
+                x: cached.x,
+                y: cached.y,
+            });
+        }
+        let current = query_windowserver_cursor()?;
         let target = CGPoint {
             x: current.x + f64::from(dx),
             y: current.y + f64::from(dy),
         };
+        CURSOR_CACHE.set(Some(CachedCursor {
+            x: target.x,
+            y: target.y,
+            synced_at: now,
+        }));
+        Ok(target)
+    }
+
+    fn record_absolute_cursor(x: i32, y: i32) {
+        CURSOR_CACHE.set(Some(CachedCursor {
+            x: f64::from(x),
+            y: f64::from(y),
+            synced_at: std::time::Instant::now(),
+        }));
+    }
+
+    fn relative_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
+        let target = next_relative_target(dx, dy)?;
         let (event_type, button) = state.event_type_and_button();
         let event = unsafe {
             let ev = EVENT_SOURCE
@@ -249,6 +296,7 @@ mod mac_send {
 
     pub(super) fn move_abs(x: i32, y: i32, state: MacPointerState) -> Result<()> {
         let event = absolute_event(x, y, state)?;
+        record_absolute_cursor(x, y);
         unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
         Ok(())
     }
@@ -394,6 +442,83 @@ mod mac_send {
             println!(
                 "macos pointer state lookup (N={N}, 4 held keys + LMB drag): old_hashset={old_ns:.2}ns/ev new_bitmask={new_ns:.2}ns/ev ({:.1}x faster), CGEventCreateMouseEvent(abs)={abs_us:.2}us/ev",
                 old_ns / new_ns.max(0.01)
+            );
+        }
+
+        #[test]
+        fn relative_cursor_cache_accumulates_deltas_and_resets_from_absolute() {
+            record_absolute_cursor(500, 300);
+            let p1 = next_relative_target(12, -7).unwrap();
+            assert_eq!((p1.x, p1.y), (512.0, 293.0));
+            let p2 = next_relative_target(-2, 10).unwrap();
+            assert_eq!((p2.x, p2.y), (510.0, 303.0));
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_relative_event_cursor_cache -- --ignored --nocapture --test-threads=1"]
+        fn benchmark_macos_relative_event_cursor_cache() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            const N: usize = 20_000;
+            let state = MacPointerState::default();
+            let mut old_us = Vec::new();
+            let mut new_us = Vec::new();
+
+            for is_new in [false, true, true, false] {
+                record_absolute_cursor(960, 540);
+                let t0 = Instant::now();
+                for i in 0..N {
+                    let dx = if i % 2 == 0 { 2 } else { -2 };
+                    let dy = if i % 3 == 0 { 1 } else { -1 };
+                    if is_new {
+                        // Simulate 1000Hz stream with 1 WindowServer sync every 8 events (8ms TTL).
+                        if i % 8 == 0 {
+                            CURSOR_CACHE.set(None);
+                        }
+                        let ev = relative_event(dx, dy, state).unwrap();
+                        black_box(ev.0);
+                    } else {
+                        let current = query_windowserver_cursor().unwrap();
+                        let target = CGPoint {
+                            x: current.x + f64::from(dx),
+                            y: current.y + f64::from(dy),
+                        };
+                        let (event_type, button) = state.event_type_and_button();
+                        let ev = unsafe {
+                            let raw = EVENT_SOURCE.with(|source| {
+                                CGEventCreateMouseEvent(source.0, event_type, target, button)
+                            });
+                            let owned = OwnedEvent(raw);
+                            CGEventSetIntegerValueField(
+                                owned.0,
+                                K_CG_MOUSE_EVENT_DELTA_X,
+                                i64::from(dx),
+                            );
+                            CGEventSetIntegerValueField(
+                                owned.0,
+                                K_CG_MOUSE_EVENT_DELTA_Y,
+                                i64::from(dy),
+                            );
+                            CGEventSetFlags(owned.0, state.flags());
+                            owned
+                        };
+                        black_box(ev.0);
+                    }
+                }
+                let per_ev_us = t0.elapsed().as_nanos() as f64 / (N as f64 * 1000.0);
+                if is_new {
+                    new_us.push(per_ev_us);
+                } else {
+                    old_us.push(per_ev_us);
+                }
+            }
+
+            let old_mean = old_us.iter().sum::<f64>() / old_us.len() as f64;
+            let new_mean = new_us.iter().sum::<f64>() / new_us.len() as f64;
+            eprintln!(
+                "[bench-macos-rel-cursor-cache] 1000Hz relative CGEvent build (ABBA N={N}, 8ms TTL = 1/8 IPC sync): old(CGEventCreate(NULL) every ev)={old_mean:.2}us/ev new(cached cursor)={new_mean:.2}us/ev speedup={:.2}x",
+                old_mean / new_mean.max(0.01),
             );
         }
     }
