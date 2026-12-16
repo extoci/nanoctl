@@ -210,6 +210,14 @@ impl PointerState {
         }
         Some(report)
     }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    fn is_empty(&self) -> bool {
+        let Ok(pending) = self.pending.try_lock() else {
+            return false;
+        };
+        pending.pending_absolute.is_none() && pending.pending_relative == (0, 0)
+    }
 }
 
 /// The pointer lane keeps the latest absolute report while summing relative
@@ -1139,6 +1147,109 @@ impl SessionInput {
             FAST_KEY_STATS[bucket].fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Dispatch relative or absolute pointer motion directly in the already-awake
+    /// UDP receiver task when the pointer slot, reliable lane, and injection fence
+    /// are all idle and uncontended. Avoids the `PointerState` mutex + cross-thread
+    /// `motion_worker` Tokio wakeup (~18-25 us) while preserving strict ordering
+    /// with queued pointer motion, reliable clicks/keys, display changes, and
+    /// revocation.
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub(crate) fn try_fast_pointer_motion(&self, bytes: &[u8]) -> bool {
+        enum FastMotion {
+            Relative(i32, i32),
+            Absolute(f64, f64),
+        }
+        let motion_kind = if let Some((dx, dy)) = parse_relative_pointer_delta(bytes) {
+            FastMotion::Relative(dx, dy)
+        } else if let Some((nx, ny)) = parse_absolute_pointer_position(bytes) {
+            FastMotion::Absolute(nx, ny)
+        } else {
+            return false;
+        };
+        let InputSender::Motion(motion) = &self.motion else {
+            return false;
+        };
+        let InputSender::Reliable(reliable) = &self.reliable else {
+            return false;
+        };
+        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) || !motion.pointer.is_empty()
+        {
+            return false;
+        }
+        let Ok(mut input) = self.input.try_lock() else {
+            return false;
+        };
+        let stateless_input = input.stateless_input_injection();
+        let Ok(_stateless_guard) = stateless_input.try_lock() else {
+            return false;
+        };
+        if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) || !motion.pointer.is_empty()
+        {
+            return false;
+        }
+        input.note_stateless_physical_input();
+        #[cfg(target_os = "macos")]
+        let mac_state = input.mac_pointer_state();
+        let abs_target = match motion_kind {
+            FastMotion::Absolute(nx, ny) => Some(input.absolute_motion_target(nx, ny)),
+            FastMotion::Relative(_, _) => None,
+        };
+        #[cfg(test)]
+        let mock = input.mock_injection();
+        drop(input);
+        if crate::flight_recorder::enabled() {
+            let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
+            crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
+                lane: "pointer_motion",
+                kind,
+                opcode,
+                byte_len: bytes.len() as u32,
+                queue_depth: 0,
+                coalesced: false,
+                dropped: false,
+                redacted,
+            });
+        }
+        match motion_kind {
+            FastMotion::Relative(dx, dy) => {
+                #[cfg(test)]
+                if let Some(mock) = mock {
+                    mock(crate::input::test_injection::Event::MoveBy(dx, dy));
+                    return true;
+                }
+                #[cfg(target_os = "windows")]
+                let result = crate::input::inject_relative_motion(dx, dy);
+                #[cfg(target_os = "macos")]
+                let result = crate::input::inject_macos_relative_motion(dx, dy, mac_state);
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "fast relative pointer motion rejected");
+                }
+                true
+            }
+            FastMotion::Absolute(_, _) => {
+                let (x, y) = abs_target.unwrap();
+                #[cfg(test)]
+                if let Some(mock) = mock {
+                    mock(crate::input::test_injection::Event::MoveTo(x, y));
+                    return true;
+                }
+                #[cfg(target_os = "windows")]
+                let result = crate::input::inject_absolute_motion(x, y);
+                #[cfg(target_os = "macos")]
+                let result = crate::input::inject_macos_absolute_motion(x, y, mac_state);
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "fast absolute pointer motion rejected");
+                }
+                true
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", test)))]
+    pub(crate) fn try_fast_pointer_motion(&self, _bytes: &[u8]) -> bool {
+        false
     }
 
     pub(crate) async fn send(&self, bytes: Bytes, reliable: bool) {
@@ -3270,5 +3381,143 @@ mod tests {
             old_mean / new_mean.max(1e-6),
             new_mean - old_mean,
         );
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_pointer_motion_dispatches_inline_and_respects_pending_motion_reliable_and_revocation()
+     {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |event| {
+                recorded.lock().unwrap().push(event);
+            })),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) =
+            SessionInput::start(input.clone(), display, fb_rx, shutdown_rx, revoked.clone());
+
+        let rel = [14u8, 5, 0, 0xfd, 0xff]; // dx=5, dy=-3
+        let abs = [1u8, 0x00, 0x80, 0x00, 0x80];
+        assert!(session.try_fast_pointer_motion(&rel));
+        assert!(session.try_fast_pointer_motion(&abs));
+        {
+            let got = events.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0], crate::input::test_injection::Event::MoveBy(5, -3));
+            assert!(matches!(
+                got[1],
+                crate::input::test_injection::Event::MoveTo(_, _)
+            ));
+        }
+
+        // Contended controller lock falls back without blocking.
+        {
+            let _guard = input.lock().unwrap();
+            assert!(!session.try_fast_pointer_motion(&rel));
+        }
+
+        // Contended stateless injection fence falls back without blocking.
+        {
+            let fence = input.lock().unwrap().stateless_input_injection();
+            let _guard = fence.lock().unwrap();
+            assert!(!session.try_fast_pointer_motion(&rel));
+        }
+
+        // Revocation rejects fast pointer motion immediately.
+        revoked.store(true, Ordering::Release);
+        assert!(!session.try_fast_pointer_motion(&rel));
+        assert!(!session.try_fast_pointer_motion(&abs));
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_fast_pointer_motion_inline_vs_worker_wakeup -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_fast_pointer_motion_inline_vs_worker_wakeup() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::Duration;
+
+        let delivered_at = Arc::new(AtomicU64::new(0));
+        let delivered_notify = Arc::new(tokio::sync::Notify::new());
+        let epoch = Instant::now();
+
+        let d_at = delivered_at.clone();
+        let d_notify = delivered_notify.clone();
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |_| {
+                d_at.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                d_notify.notify_one();
+            })),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) = SessionInput::start(input, display, fb_rx, shutdown_rx, revoked);
+
+        const SAMPLES: usize = 500;
+        let rel = [14u8, 3, 0, 0xfe, 0xff];
+
+        for _ in 0..20 {
+            assert!(session.try_fast_pointer_motion(&rel));
+            let _ = delivered_notify.notified().await;
+        }
+
+        let mut old_ns = Vec::with_capacity(SAMPLES);
+        let mut new_ns = Vec::with_capacity(SAMPLES);
+
+        for i in 0..SAMPLES {
+            // Pace at ~1000Hz (1ms between packets) so worker goes idle like real gaming input.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+
+            // Old path: send_udp -> PointerState -> Notify -> motion_worker wakeup -> inject
+            let t0 = epoch.elapsed().as_nanos() as u64;
+            session.send_udp(&rel).await;
+            delivered_notify.notified().await;
+            let t1 = delivered_at.load(Ordering::Acquire);
+            old_ns.push(t1.saturating_sub(t0));
+
+            tokio::time::sleep(Duration::from_millis(1)).await;
+
+            // New path: try_fast_pointer_motion -> inline lock-free inject in socket task
+            let t0 = epoch.elapsed().as_nanos() as u64;
+            assert!(session.try_fast_pointer_motion(&rel), "sample {i}");
+            let t1 = delivered_at.load(Ordering::Acquire);
+            new_ns.push(t1.saturating_sub(t0));
+            delivered_notify.notified().await;
+        }
+
+        old_ns.sort_unstable();
+        new_ns.sort_unstable();
+        let pct = |v: &[u64], p: usize| v[(v.len() * p / 100).min(v.len() - 1)] as f64 / 1000.0;
+        eprintln!(
+            "[bench-fast-pointer] 1000Hz mouse arrival->inject (N={SAMPLES}):\n  OLD (send_udp -> motion_worker wakeup): p50={:.2}us p95={:.2}us p99={:.2}us max={:.2}us\n  NEW (try_fast_pointer_motion inline):   p50={:.2}us p95={:.2}us p99={:.2}us max={:.2}us\n  speedup: p50={:.1}x p95={:.1}x",
+            pct(&old_ns, 50),
+            pct(&old_ns, 95),
+            pct(&old_ns, 99),
+            *old_ns.last().unwrap() as f64 / 1000.0,
+            pct(&new_ns, 50),
+            pct(&new_ns, 95),
+            pct(&new_ns, 99),
+            *new_ns.last().unwrap() as f64 / 1000.0,
+            pct(&old_ns, 50) / pct(&new_ns, 50).max(0.01),
+            pct(&old_ns, 95) / pct(&new_ns, 95).max(0.01),
+        );
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
     }
 }
