@@ -906,11 +906,10 @@ fn run_worker(
                     ) {
                         continue;
                     }
-                    let state = gilrs_to_state(gid, &pad);
                     if count < controllers.len() {
-                        controllers[count].copy_from(&state);
+                        fill_gilrs_state(gid, &pad, &mut controllers[count]);
                     } else {
-                        controllers.push(state);
+                        controllers.push(gilrs_to_state(gid, &pad));
                     }
                     count += 1;
                 }
@@ -1064,6 +1063,90 @@ fn trigger_value(button: Option<f32>, z_axis: Option<f32>, pressed: bool) -> u8 
         return (((z + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     if pressed { 255 } else { 0 }
+}
+
+/// Updates an existing `ControllerState` in-place from a `gilrs::Gamepad`,
+/// reusing its `id` and `name` heap buffers so 1000Hz Xbox/generic controller
+/// polling performs zero steady-state heap allocations.
+fn fill_gilrs_state(id: gilrs::GamepadId, pad: &Gamepad<'_>, dst: &mut ControllerState) {
+    use std::fmt::Write as _;
+
+    let kind = match pad.product_id() {
+        Some(pid) if pad.vendor_id() == Some(SONY_VID) => SonyModel::from_product_id(pid)
+            .map(ControllerKind::from_sony)
+            .unwrap_or(ControllerKind::Generic),
+        _ => ControllerKind::Generic,
+    };
+    let (battery_percent, charging) = match pad.power_info() {
+        gilrs::PowerInfo::Discharging(pct) => (Some(pct), false),
+        gilrs::PowerInfo::Charging(pct) => (Some(pct), true),
+        gilrs::PowerInfo::Charged => (Some(100), true),
+        gilrs::PowerInfo::Wired => (Some(100), true),
+        gilrs::PowerInfo::Unknown => (None, false),
+    };
+    let l2_analog = gilrs_trigger(pad, Button::LeftTrigger2, Axis::LeftZ);
+    let r2_analog = gilrs_trigger(pad, Button::RightTrigger2, Axis::RightZ);
+
+    dst.id.clear();
+    let _ = write!(&mut dst.id, "gilrs:{id:?}");
+    dst.name.clear();
+    dst.name.push_str(pad.name());
+    dst.kind = kind;
+    dst.colorway = DualSenseColorway::MIDNIGHT_BLACK;
+    dst.serial = None;
+    dst.transport = None;
+    dst.has_hid_output = false;
+    dst.has_adaptive_triggers = false;
+    dst.has_touchpad = false;
+    dst.has_imu = false;
+    dst.buttons = ButtonState {
+        cross: pad.is_pressed(Button::South),
+        circle: pad.is_pressed(Button::East),
+        square: pad.is_pressed(Button::West),
+        triangle: pad.is_pressed(Button::North),
+        dpad_up: pad.is_pressed(Button::DPadUp),
+        dpad_down: pad.is_pressed(Button::DPadDown),
+        dpad_left: pad.is_pressed(Button::DPadLeft),
+        dpad_right: pad.is_pressed(Button::DPadRight),
+        l1: pad.is_pressed(Button::LeftTrigger),
+        r1: pad.is_pressed(Button::RightTrigger),
+        l2: pad.is_pressed(Button::LeftTrigger2) || l2_analog > 20,
+        r2: pad.is_pressed(Button::RightTrigger2) || r2_analog > 20,
+        l3: pad.is_pressed(Button::LeftThumb),
+        r3: pad.is_pressed(Button::RightThumb),
+        create: pad.is_pressed(Button::Select),
+        options: pad.is_pressed(Button::Start),
+        ps: pad.is_pressed(Button::Mode),
+        touchpad: false,
+        mute: false,
+    };
+    dst.left_stick = [
+        pad.value(Axis::LeftStickX).clamp(-1.0, 1.0),
+        pad.value(Axis::LeftStickY).clamp(-1.0, 1.0),
+    ];
+    dst.right_stick = [
+        pad.value(Axis::RightStickX).clamp(-1.0, 1.0),
+        pad.value(Axis::RightStickY).clamp(-1.0, 1.0),
+    ];
+    dst.l2_analog = l2_analog;
+    dst.r2_analog = r2_analog;
+    dst.touches = [TouchPoint::default(); 2];
+    dst.imu = ImuState::default();
+    dst.battery_percent = battery_percent;
+    dst.charging = charging;
+    dst.poll_hz = 125;
+    dst.output = DualSenseOutput {
+        rumble_left: 0,
+        rumble_right: 0,
+        lightbar_rgb: [0x00, 0x66, 0xff],
+        lightbar_brightness: LightbarBrightness::High,
+        player_leds: 0x04,
+        mute_led: MuteLedMode::Off,
+        left_trigger: TriggerEffect::Off,
+        right_trigger: TriggerEffect::Off,
+    };
+    dst.rainbow = false;
+    dst.last_error = None;
 }
 
 fn gilrs_to_state(id: gilrs::GamepadId, pad: &Gamepad<'_>) -> ControllerState {
