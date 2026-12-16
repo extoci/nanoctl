@@ -85,10 +85,17 @@ impl Drop for PointerLock {
 pub(crate) struct DeltaAccumulator {
     delta: std::sync::Mutex<(f64, f64)>,
     wake: std::sync::Condvar,
+    direct_udp: std::sync::RwLock<Option<crate::session::DirectUdpSlot>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl DeltaAccumulator {
+    pub(crate) fn set_direct_udp(&self, slot: Option<crate::session::DirectUdpSlot>) {
+        if let Ok(mut guard) = self.direct_udp.write() {
+            *guard = slot;
+        }
+    }
+
     pub(crate) fn add(&self, dx: f64, dy: f64) {
         if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
             return;
@@ -97,7 +104,24 @@ impl DeltaAccumulator {
             let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
             delta.0 += dx;
             delta.1 += dy;
-            (delta.0 as i32) != 0 || (delta.1 as i32) != 0
+            let ix = delta.0 as i32;
+            let iy = delta.1 as i32;
+            if ix != 0 || iy != 0 {
+                if let (Ok(sx), Ok(sy)) = (i16::try_from(ix), i16::try_from(iy))
+                    && let Ok(guard) = self.direct_udp.read()
+                    && let Some(slot) = guard.as_ref()
+                    && let Some(bytes) = crate::protocol::encode_pointer_relative_array(sx, sy)
+                    && slot.try_send(&bytes)
+                {
+                    delta.0 -= f64::from(ix);
+                    delta.1 -= f64::from(iy);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
         };
         if should_wake {
             self.wake.notify_one();

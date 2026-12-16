@@ -176,7 +176,7 @@ pub(crate) struct DirectUdpSlot {
     target: Arc<std::sync::RwLock<Option<DirectUdpTarget>>>,
 }
 
-struct DirectUdpGuard {
+pub(crate) struct DirectUdpGuard {
     slot: DirectUdpSlot,
 }
 
@@ -192,6 +192,17 @@ impl DirectUdpSlot {
             *guard = Some(target);
         }
         DirectUdpGuard { slot: self.clone() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_for_test(&self, socket: Arc<UdpSocket>, token: u64) -> DirectUdpGuard {
+        self.install(DirectUdpTarget {
+            socket,
+            token,
+            sequenced_input: true,
+            sequenced_wheel_input: true,
+            critical_input_sequence: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        })
     }
 
     pub(crate) fn clear(&self) {
@@ -301,6 +312,10 @@ impl SessionHandle {
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
         self.direct_udp.try_send(bytes)
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(crate) fn direct_udp_slot(&self) -> DirectUdpSlot {
+        self.direct_udp.clone()
     }
     pub fn send_control(&self, s: String) {
         let _ = self.commands.try_send(Command::ControlJson(s));

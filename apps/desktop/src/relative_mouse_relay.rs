@@ -14,6 +14,7 @@ pub(crate) struct RelativeMouseRelay {
 
 impl RelativeMouseRelay {
     pub(crate) fn start(deltas: Arc<DeltaAccumulator>, session: SessionHandle) -> Option<Self> {
+        deltas.set_direct_udp(Some(session.direct_udp_slot()));
         let (stop, stopped) = async_channel::bounded::<()>(1);
         let worker_deltas = deltas.clone();
         let worker = std::thread::Builder::new()
@@ -72,6 +73,7 @@ impl RelativeMouseRelay {
 
 impl Drop for RelativeMouseRelay {
     fn drop(&mut self) {
+        self.deltas.set_direct_udp(None);
         self.stop.close();
         self.deltas.wake_waiter();
         // Cancellation wakes queue admission, receipt, and accumulator waits.
@@ -256,6 +258,109 @@ mod tests {
         eprintln!(
             "[relative-mouse] {events} 1000Hz events: total={elapsed_ms:.3}ms avg={:.2}us/event (0 steady-state allocs/event)",
             elapsed_ms * 1_000.0 / events as f64
+        );
+    }
+
+    #[test]
+    fn inline_direct_udp_bypasses_relay_thread_and_preserves_subpixel_remainder() {
+        let host_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_rx
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let client_tx = crate::rt().block_on(async {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.connect(host_addr).await.unwrap();
+            Arc::new(s)
+        });
+        let (session, receiver) = setup(16);
+        let direct_udp = session.direct_udp_slot();
+        let _guard = direct_udp.install_for_test(client_tx, 0x1122_3344_5566_7788);
+        let deltas = Arc::new(DeltaAccumulator::default());
+        // Attach direct UDP WITHOUT starting the relay worker thread at all:
+        // packets must still arrive immediately over UDP with subpixel remainder preserved.
+        deltas.set_direct_udp(Some(direct_udp));
+
+        deltas.add(0.6, -0.4);
+        assert!(host_rx.set_nonblocking(true).is_ok());
+        let mut buf = [0u8; 64];
+        assert!(host_rx.recv(&mut buf).is_err());
+
+        assert!(host_rx.set_nonblocking(false).is_ok());
+        deltas.add(0.7, -0.8); // totals: (1.3, -1.2) -> sends (1, -1), keeps (0.3, -0.2)
+        let n = host_rx.recv(&mut buf).unwrap();
+        let payload = &buf[n - 5..n];
+        assert_eq!(payload[0], 14);
+        assert_eq!(i16::from_le_bytes([payload[1], payload[2]]), 1);
+        assert_eq!(i16::from_le_bytes([payload[3], payload[4]]), -1);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_inline_direct_udp_vs_relay_thread_wakeup -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_inline_direct_udp_vs_relay_thread_wakeup() {
+        const EVENTS: usize = 300;
+        let host_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let client_tx = crate::rt().block_on(async {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.connect(host_addr).await.unwrap();
+            Arc::new(s)
+        });
+        let (session, _receiver) = setup(1024);
+        let direct_udp = session.direct_udp_slot();
+        let _guard = direct_udp.install_for_test(client_tx, 0xdead_beef_cafe_1234);
+
+        let mut old_us = Vec::with_capacity(EVENTS * 2);
+        let mut new_us = Vec::with_capacity(EVENTS * 2);
+        let mut buf = [0u8; 64];
+
+        for is_new in [false, true, true, false] {
+            let deltas = Arc::new(DeltaAccumulator::default());
+            let _relay = RelativeMouseRelay::start(deltas.clone(), session.clone()).unwrap();
+            if !is_new {
+                // Force old path: condvar wakes the RelativeMouseRelay worker thread,
+                // which then calls session.try_send_direct_udp(&bytes).
+                deltas.set_direct_udp(None);
+            }
+            // Warmup
+            for _ in 0..20 {
+                deltas.add(3.0, -2.0);
+                let _ = host_rx.recv(&mut buf).unwrap();
+            }
+            for _ in 0..EVENTS {
+                let t0 = Instant::now();
+                deltas.add(4.0, -3.0);
+                let _ = host_rx.recv(&mut buf).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                if is_new {
+                    new_us.push(us);
+                } else {
+                    old_us.push(us);
+                }
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+
+        old_us.sort_by(f64::total_cmp);
+        new_us.sort_by(f64::total_cmp);
+        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
+        eprintln!(
+            "[bench-inline-relative-udp] 1000Hz relative mouse -> host UDP recv (ABBA N={}): old(relay-thread-wakeup) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | new(inline-direct-udp) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | P50 speedup={:.2}x P95 speedup={:.2}x",
+            old_us.len(),
+            p(&old_us, 50),
+            p(&old_us, 95),
+            p(&old_us, 99),
+            old_us[old_us.len() - 1],
+            p(&new_us, 50),
+            p(&new_us, 95),
+            p(&new_us, 99),
+            new_us[new_us.len() - 1],
+            p(&old_us, 50) / p(&new_us, 50).max(0.01),
+            p(&old_us, 95) / p(&new_us, 95).max(0.01),
         );
     }
 }
