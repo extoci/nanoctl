@@ -647,26 +647,23 @@ final class UdpTransport {
     }
 
     func sendInputDuplicate(_ data: Data) {
+        guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        let conn: NWConnection? = inputLock.withLock { inputConnection }
-        guard let conn else { return }
         conn.send(content: packet, completion: .idempotent)
         conn.send(content: packet, completion: .idempotent)
     }
 
     func sendInput(_ data: Data) {
-        let isGamepad = data.first == 12 || data.first == 13
-        let queuedNs = isGamepad ? DispatchTime.now().uptimeNanoseconds : nil
+        guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        let conn: NWConnection? = inputLock.withLock {
-            guard let inputConnection else { return nil }
-            if let queuedNs {
-                gamepadQueueUs.add(Int((DispatchTime.now().uptimeNanoseconds - queuedNs) / 1_000))
-                gamepadBytes.add(packet.count)
+        conn.send(content: packet, completion: .idempotent)
+        if data.first == 12 || data.first == 13 {
+            let count = packet.count
+            inputLock.withLock {
+                gamepadQueueUs.add(0)
+                gamepadBytes.add(count)
             }
-            return inputConnection
         }
-        conn?.send(content: packet, completion: .idempotent)
     }
 
     func sendKeyframeRequest() {
