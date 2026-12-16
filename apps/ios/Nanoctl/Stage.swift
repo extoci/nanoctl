@@ -9,20 +9,20 @@ final class DirectRelativeMouseBridge: @unchecked Sendable {
     private struct State {
         var enabled = false
         var sensitivity: Double = 1.0
-        var udp: UdpTransport?
+        var udpSlot: DirectUdpTransportSlot?
         var accumulator = RelativeMouseAccumulator()
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    func configure(enabled: Bool, sensitivity: Double, udp: UdpTransport?) {
+    func configure(enabled: Bool, sensitivity: Double, udpSlot: DirectUdpTransportSlot?) {
         lock.withLock { state in
             if !enabled && state.enabled {
                 state.accumulator.reset()
             }
             state.enabled = enabled
             state.sensitivity = sensitivity
-            state.udp = udp
+            state.udpSlot = udpSlot
         }
     }
 
@@ -50,7 +50,7 @@ final class DirectRelativeMouseBridge: @unchecked Sendable {
             case fallback
         }
         let result: LockedResult = lock.withLock { state in
-            guard state.enabled, let udp = state.udp else { return .fallback }
+            guard state.enabled, let udp = state.udpSlot?.current else { return .fallback }
             guard let delta = state.accumulator.add(
                 rawDeltaX: rawDeltaX,
                 rawDeltaY: rawDeltaY,
@@ -186,7 +186,7 @@ final class Stage: UIView {
         bridge.configure(
             enabled: true,
             sensitivity: pointerSensitivity,
-            udp: desktop?.session.activeUdpTransport
+            udpSlot: desktop?.session.directUdpSlot
         )
         mouse.handlerQueue = gcMouseQueue
         input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
@@ -216,7 +216,7 @@ final class Stage: UIView {
     }
 
     private func detachGCMouse() {
-        relativeBridge.configure(enabled: false, sensitivity: pointerSensitivity, udp: nil)
+        relativeBridge.configure(enabled: false, sensitivity: pointerSensitivity, udpSlot: nil)
         if let input = attachedMouse?.mouseInput {
             input.mouseMovedHandler = nil
             input.leftButton.pressedChangedHandler = nil

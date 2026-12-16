@@ -200,4 +200,45 @@ final class MouseInputTests: XCTestCase {
         ))
         XCTAssertTrue(events.isEmpty)
     }
+
+    func testDirectRelativeMouseBridgeTracksUdpTransportSlotAcrossReconnect() throws {
+        let slot = DirectUdpTransportSlot()
+        let bridge = DirectRelativeMouseBridge()
+        bridge.configure(enabled: true, sensitivity: 1.0, udpSlot: slot)
+
+        // Before UDP connects, bridge falls back instead of dropping or sending on nil.
+        if case .fallback = bridge.consume(rawDeltaX: 4, rawDeltaY: -2) {
+        } else {
+            XCTFail("expected fallback when UDP slot is nil")
+        }
+
+        // First UDP transport connects.
+        let first = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: 9, tokenHex: "0000000000001111"))
+        slot.set(first)
+        if case .send(let udp, let dx, let dy) = bridge.consume(rawDeltaX: 4, rawDeltaY: -2) {
+            XCTAssertTrue(udp === first)
+            XCTAssertEqual(dx, 4)
+            XCTAssertEqual(dy, 2)
+        } else {
+            XCTFail("expected direct send on first UDP transport")
+        }
+
+        // Disconnect / control-WS recovery clears slot.
+        slot.set(nil)
+        if case .fallback = bridge.consume(rawDeltaX: 3, rawDeltaY: 1) {
+        } else {
+            XCTFail("expected fallback after slot cleared")
+        }
+
+        // Reconnect installs a fresh UDP transport without re-calling configure().
+        let second = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: 9, tokenHex: "0000000000002222"))
+        slot.set(second)
+        if case .send(let udp, let dx, let dy) = bridge.consume(rawDeltaX: -5, rawDeltaY: 3) {
+            XCTAssertTrue(udp === second)
+            XCTAssertEqual(dx, -5)
+            XCTAssertEqual(dy, -3)
+        } else {
+            XCTFail("expected direct send on reconnected UDP transport")
+        }
+    }
 }

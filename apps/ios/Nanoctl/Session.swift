@@ -1,9 +1,25 @@
 import AVFAudio
 import Foundation
 import Network
+import os
 import OSLog
 import UIKit
 import VideoToolbox
+
+/// Thread-safe holder for the currently active direct-UDP transport so
+/// off-MainActor input bridges (e.g. `.userInteractive` `GCMouse` callbacks)
+/// always observe reconnects, control-WS recovery pauses, and disconnects.
+final class DirectUdpTransportSlot: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<UdpTransport?>(initialState: nil)
+
+    var current: UdpTransport? {
+        lock.withLock { $0 }
+    }
+
+    func set(_ udp: UdpTransport?) {
+        lock.withLock { $0 = udp }
+    }
+}
 
 private let sessionLog = AppLogger(subsystem: "ai.nanoctl.viewer", category: "session")
 
@@ -127,7 +143,10 @@ struct CriticalInputRetryQueue {
 @MainActor
 final class Session {
     private let network: URLSession
-    private var connection: Connection?
+    private var connection: Connection? {
+        didSet { syncDirectUdpSlot() }
+    }
+    nonisolated let directUdpSlot = DirectUdpTransportSlot()
     private var task: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -526,6 +545,7 @@ final class Session {
         let nowMs = UdpTransport.monotonicNowMs()
         if !current.resumePolicy.isRecovering {
             current.resumePolicy.begin(nowMs: nowMs)
+            syncDirectUdpSlot()
             // Retire the old receiver before the host can send `end: replaced`.
             // The receive guard also rejects callbacks already queued on MainActor.
             task?.cancel()
@@ -597,6 +617,7 @@ final class Session {
             current.lastProgress = Date()
             current.sentDisplayQualityCap = false
             onControlOpen(current)
+            syncDirectUdpSlot()
             onChange?()
             sessionLog.notice("control WebSocket resumed without media teardown")
             return current
@@ -847,6 +868,10 @@ final class Session {
     var activeUdpTransport: UdpTransport? {
         guard inputReady, connection?.udpConnected == true else { return nil }
         return connection?.udp
+    }
+
+    private func syncDirectUdpSlot() {
+        directUdpSlot.set(activeUdpTransport)
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
@@ -1333,6 +1358,7 @@ final class Session {
         udp.onConnected = { [weak self, weak current] in
             guard let self, let current, self.connection === current else { return }
             current.udpConnected = true
+            self.syncDirectUdpSlot()
             self.timeout?.cancel()
             self.reconnectAttempts = 0
             self.transport = .udp
