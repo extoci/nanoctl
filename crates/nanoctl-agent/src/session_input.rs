@@ -1014,6 +1014,8 @@ pub(crate) struct SessionInput {
     motion: InputSender,
     gamepad: Option<GamepadSender>,
     input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    stateless_input_injection: Arc<std::sync::Mutex<()>>,
     sequenced_next: Arc<std::sync::atomic::AtomicU32>,
     revoked: Arc<AtomicBool>,
 }
@@ -1034,6 +1036,11 @@ impl SessionInput {
             let guard = input.lock().unwrap_or_else(|error| error.into_inner());
             (guard.sequenced_next_shared(), guard.shared_gamepads())
         };
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
+        let stateless_input_injection = input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stateless_input_injection();
         let (gamepad, gamepad_watcher) = if let Some((sender, watcher)) =
             spawn_gamepad_lane(shared_gamepads, shutdown.clone(), revoked.clone())
         {
@@ -1080,6 +1087,8 @@ impl SessionInput {
                 motion: InputSender::Motion(Box::new(motion)),
                 gamepad,
                 input,
+                #[cfg(any(target_os = "windows", target_os = "macos", test))]
+                stateless_input_injection,
                 sequenced_next,
                 revoked,
             },
@@ -1218,8 +1227,7 @@ impl SessionInput {
         let Ok(mut input) = self.input.try_lock() else {
             return false;
         };
-        let stateless_input = input.stateless_input_injection();
-        let Ok(_stateless_guard) = stateless_input.try_lock() else {
+        let Ok(_stateless_guard) = self.stateless_input_injection.try_lock() else {
             return false;
         };
         if !reliable.is_idle() || self.revoked.load(Ordering::Acquire) || !motion.pointer.is_empty()
@@ -1823,11 +1831,13 @@ mod tests {
         let (sender, mut reliable_receiver) = tokio::sync::mpsc::channel(1);
         let reliable = ReliableInputSender::new(sender);
         let (motion, receiver) = motion_channel();
+        let stateless_input_injection = input.lock().unwrap().stateless_input_injection();
         let session = SessionInput {
             reliable: InputSender::Reliable(reliable.clone()),
             motion: InputSender::Motion(Box::new(motion)),
             gamepad: None,
             input: input.clone(),
+            stateless_input_injection,
             sequenced_next: sequenced_next.clone(),
             revoked: Arc::new(AtomicBool::new(false)),
         };
@@ -3182,11 +3192,13 @@ mod tests {
         let sequenced_next = input.lock().unwrap().sequenced_next_shared();
         let (reliable_tx, mut reliable_rx) = tokio::sync::mpsc::channel(8);
         let (motion_tx, motion_rx) = motion_channel();
+        let stateless_input_injection = input.lock().unwrap().stateless_input_injection();
         let session = SessionInput {
             reliable: InputSender::Reliable(ReliableInputSender::new(reliable_tx)),
             motion: InputSender::Motion(Box::new(motion_tx)),
             gamepad: None,
             input,
+            stateless_input_injection,
             sequenced_next,
             revoked: Arc::new(AtomicBool::new(false)),
         };
@@ -3223,11 +3235,13 @@ mod tests {
         let (reliable_tx, _reliable_rx) =
             tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
         let (motion_tx, motion_rx) = motion_channel();
+        let stateless_input_injection = input.lock().unwrap().stateless_input_injection();
         let session = SessionInput {
             reliable: InputSender::Reliable(ReliableInputSender::new(reliable_tx)),
             motion: InputSender::Motion(Box::new(motion_tx)),
             gamepad: Some(GamepadSender::new()),
             input,
+            stateless_input_injection,
             sequenced_next,
             revoked: Arc::new(AtomicBool::new(false)),
         };

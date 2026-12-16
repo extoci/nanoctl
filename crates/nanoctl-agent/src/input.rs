@@ -917,6 +917,12 @@ mod win_send {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const KEYEVENTF_SCANCODE: u32 = 0x0008;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
@@ -1001,12 +1007,52 @@ mod win_send {
         }
     }
 
-    /// Absolute move across the whole virtual desktop (all monitors).
-    pub fn move_abs(x: i32, y: i32) -> Result<()> {
+    const VIRTUAL_SCREEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    #[derive(Clone, Copy)]
+    struct VirtualScreenCache {
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+        refreshed: std::time::Instant,
+    }
+
+    thread_local! {
+        static VIRTUAL_SCREEN: std::cell::Cell<Option<VirtualScreenCache>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn virtual_screen_metrics() -> (i32, i32, i32, i32) {
+        let now = std::time::Instant::now();
+        if let Some(cached) = VIRTUAL_SCREEN.with(|cell| cell.get())
+            && now.saturating_duration_since(cached.refreshed) < VIRTUAL_SCREEN_CACHE_TTL
+            && cached.vw > 1
+            && cached.vh > 1
+        {
+            return (cached.vx, cached.vy, cached.vw, cached.vh);
+        }
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
         let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
         let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        if vw > 1 && vh > 1 {
+            VIRTUAL_SCREEN.with(|cell| {
+                cell.set(Some(VirtualScreenCache {
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    refreshed: now,
+                }));
+            });
+        }
+        (vx, vy, vw, vh)
+    }
+
+    /// Absolute move across the whole virtual desktop (all monitors).
+    pub fn move_abs(x: i32, y: i32) -> Result<()> {
+        let (vx, vy, vw, vh) = virtual_screen_metrics();
         anyhow::ensure!(vw > 1 && vh > 1, "virtual screen metrics unavailable");
         let nx = virtual_normalized(x - vx, vw);
         let ny = virtual_normalized(y - vy, vh);
@@ -1016,6 +1062,20 @@ mod win_send {
             nx,
             ny,
         ))
+    }
+
+    /// Direct mouse button press/release via `SendInput`, bypassing `enigo`.
+    pub fn button(button: enigo::Button, press: bool) -> Result<()> {
+        let flags = match (button, press) {
+            (enigo::Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (enigo::Button::Left, false) => MOUSEEVENTF_LEFTUP,
+            (enigo::Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (enigo::Button::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (enigo::Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (enigo::Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            _ => anyhow::bail!("unsupported Windows mouse button"),
+        };
+        send(&event(flags, 0, 0, 0))
     }
 
     /// Relative mouse motion in desktop pixels, used by pointer-lock/game mouse mode.
@@ -1671,8 +1731,9 @@ impl InputController {
         test
     ))]
     pub(crate) fn note_stateless_physical_input(&mut self) {
-        self.gamepads.note_liveness();
-        self.last_physical_input = Instant::now();
+        let now = Instant::now();
+        self.gamepads.note_liveness_at(now);
+        self.last_physical_input = now;
     }
 
     /// Convert a normalized absolute-motion packet with the currently selected
@@ -1928,7 +1989,11 @@ impl InputController {
                 self.mac_pointer_state,
             )
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            win_send::button(button, matches!(direction, Direction::Press))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             Ok(self.enigo.button(button, direction)?)
         }
@@ -2143,7 +2208,11 @@ impl InputController {
             {
                 let _ = mac_send::button(button, false, self.mac_pointer_state);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                let _ = win_send::button(button, false);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let _ = self.enigo.button(button, Direction::Release);
             }

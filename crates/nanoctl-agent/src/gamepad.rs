@@ -709,10 +709,11 @@ impl SharedGamepads {
     /// Lock-free liveness update called by non-gamepad input paths so mouse and
     /// keyboard traffic never blocks on ViGEmBus driver I/O.
     pub(crate) fn note_liveness(&self) {
-        let ms = (Instant::now()
-            .saturating_duration_since(self.origin)
-            .as_millis() as u64)
-            .saturating_add(1);
+        self.note_liveness_at(Instant::now());
+    }
+
+    pub(crate) fn note_liveness_at(&self, now: Instant) {
+        let ms = (now.saturating_duration_since(self.origin).as_millis() as u64).saturating_add(1);
         self.liveness_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
