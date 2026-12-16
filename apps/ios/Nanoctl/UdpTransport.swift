@@ -305,9 +305,9 @@ final class UdpTransport {
         return Double(delta)
     }
 
-    private static func makeParameters() -> NWParameters {
+    static func makeParameters() -> NWParameters {
         let params = NWParameters.udp
-        params.serviceClass = .interactiveVideo
+        params.serviceClass = .interactiveVoice
         return params
     }
 
@@ -458,16 +458,18 @@ final class UdpTransport {
     private var gamepadQueueUs = SampleWindow()
 
     func sendInput(_ data: Data) {
-        let queuedNs = data.first == 12 ? DispatchTime.now().uptimeNanoseconds : nil
+        let isGamepad = data.first == 12 || data.first == 13
+        let queuedNs = isGamepad ? DispatchTime.now().uptimeNanoseconds : nil
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        inputLock.withLock {
-            guard let inputConnection else { return }
+        let conn: NWConnection? = inputLock.withLock {
+            guard let inputConnection else { return nil }
             if let queuedNs {
                 gamepadQueueUs.add(Int((DispatchTime.now().uptimeNanoseconds - queuedNs) / 1_000))
                 gamepadBytes.add(packet.count)
             }
-            inputConnection.send(content: packet, completion: .idempotent)
+            return inputConnection
         }
+        conn?.send(content: packet, completion: .idempotent)
     }
 
     func sendKeyframeRequest() {

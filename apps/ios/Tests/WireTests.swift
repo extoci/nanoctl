@@ -521,4 +521,8 @@ final class WireTests: XCTestCase {
         print("[bench-ios-udp-input] delivery while video queue blocked: \(deliveryUs)us")
     }
 
+    func testUdpTransportParametersUseInteractiveVoiceServiceClass() {
+        XCTAssertEqual(UdpTransport.makeParameters().serviceClass, .interactiveVoice)
+    }
+
 }
