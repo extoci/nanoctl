@@ -672,14 +672,16 @@ final class Gamepad {
         resetState()
     }
 
-    private func scheduleRepeatAnchor(at fireAt: TimeInterval) {
+    private func scheduleRepeatAnchor(at fireAt: TimeInterval, now: TimeInterval? = nil) {
         repeatAnchor?.invalidate()
-        let delay = max(0, fireAt - ProcessInfo.processInfo.systemUptime)
+        let current = now ?? ProcessInfo.processInfo.systemUptime
+        let delay = max(0, fireAt - current)
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let next = self.repeatAnchorPolicy.fired(at: ProcessInfo.processInfo.systemUptime) {
-                    self.scheduleRepeatAnchor(at: next)
+                let firedAt = ProcessInfo.processInfo.systemUptime
+                if let next = self.repeatAnchorPolicy.fired(at: firedAt) {
+                    self.scheduleRepeatAnchor(at: next, now: firedAt)
                 }
                 self.send(repeatAnchor: true)
             }
@@ -1047,19 +1049,19 @@ final class Gamepad {
 
     private func currentMessage() -> GamepadMessage {
         var pads: [[Int]] = []
+        pads.reserveCapacity(1)
         var sony: [GamepadMessage.DualShock4] = []
         for (slot, controller) in controllers.enumerated() {
             guard let pad = controller?.extendedGamepad else { continue }
             pads.append(report(pad, slot: slot))
-            var touchpadPressed = false
             if let dualSense = pad as? GCDualSenseGamepad {
-                touchpadPressed = dualSense.touchpadButton.isPressed
-            } else if let dualShock = pad as? GCDualShockGamepad {
-                touchpadPressed = dualShock.touchpadButton.isPressed
-            }
-            if pad is GCDualSenseGamepad || pad is GCDualShockGamepad {
                 sony.append(.init(slot: slot, leftTriggerPressed: pad.leftTrigger.isPressed,
-                                  rightTriggerPressed: pad.rightTrigger.isPressed, touchpadPressed: touchpadPressed))
+                                  rightTriggerPressed: pad.rightTrigger.isPressed,
+                                  touchpadPressed: dualSense.touchpadButton.isPressed))
+            } else if let dualShock = pad as? GCDualShockGamepad {
+                sony.append(.init(slot: slot, leftTriggerPressed: pad.leftTrigger.isPressed,
+                                  rightTriggerPressed: pad.rightTrigger.isPressed,
+                                  touchpadPressed: dualShock.touchpadButton.isPressed))
             }
         }
         var message = GamepadMessage(pads: pads)
@@ -1088,7 +1090,6 @@ final class Gamepad {
 
         let now = ProcessInfo.processInfo.systemUptime
         let changed = message != lastSent
-        if changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now)) }
         let needsFull = fullAt.map { now - $0 >= 2.0 } ?? true
         if changed || repeatAnchor || needsFull || force {
             if session.sendGamepad(message, sparse: !needsFull) {
@@ -1099,6 +1100,7 @@ final class Gamepad {
                 fullAt = nil
             }
         }
+        if changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now), now: now) }
         syncTouches()
     }
 }
