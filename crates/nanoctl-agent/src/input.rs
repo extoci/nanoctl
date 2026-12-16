@@ -1161,20 +1161,15 @@ mod win_send {
         if scans.is_empty() {
             return Ok(());
         }
-        let inputs = key_repeat_events(scans);
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr() as *const std::ffi::c_void,
-                std::mem::size_of::<KeyboardInput>() as i32,
-            )
-        };
-        if sent as usize != inputs.len() {
-            return Err(
-                enigo::InputError::Simulate("SendInput rejected the key repeat batch").into(),
-            );
+        if scans.len() <= 16 {
+            let mut stack = [key_event(0, true); 16];
+            for (dst, &scan) in stack.iter_mut().zip(scans.iter()) {
+                *dst = key_event(scan, true);
+            }
+            return send_batch(&stack[..scans.len()]);
         }
-        Ok(())
+        let inputs = key_repeat_events(scans);
+        send_batch(&inputs)
     }
 
     fn virtual_normalized(offset: i32, extent: i32) -> i32 {
@@ -1872,7 +1867,7 @@ impl InputController {
                 key,
                 repeat,
             } => {
-                self.keyboard(action, &code, &key, repeat)?;
+                self.keyboard(action, &code, &key, repeat, now)?;
                 Ok(None)
             }
             ControlMessage::Release => {
@@ -2123,7 +2118,14 @@ impl InputController {
         Ok(())
     }
 
-    fn keyboard(&mut self, action: KeyAction, code: &str, value: &str, repeat: bool) -> Result<()> {
+    fn keyboard(
+        &mut self,
+        action: KeyAction,
+        code: &str,
+        value: &str,
+        repeat: bool,
+        now: Instant,
+    ) -> Result<()> {
         if code.len() > 64 || value.len() > 32 {
             anyhow::bail!("key identifier is too long");
         }
@@ -2146,8 +2148,7 @@ impl InputController {
                 )?;
                 self.held_keys.insert(key);
                 if repeatable_injected_key(key) {
-                    self.repeat_keys
-                        .insert(key, Instant::now() + KEY_REPEAT_DELAY);
+                    self.repeat_keys.insert(key, now + KEY_REPEAT_DELAY);
                 }
             }
             KeyAction::Up => {
@@ -2173,12 +2174,19 @@ impl InputController {
     /// is still held.
     pub(crate) fn pump_key_repeats(&mut self, now: Instant) {
         #[cfg(target_os = "windows")]
-        let mut repeat_scans = Vec::new();
+        let mut repeat_scans = [0u16; 16];
+        #[cfg(target_os = "windows")]
+        let mut repeat_len = 0usize;
         for (key, due) in &mut self.repeat_keys {
             if key_repeat_due(due, now) {
                 #[cfg(target_os = "windows")]
                 if let InjectedKey::ScanCode(scan) = key {
-                    repeat_scans.push(*scan);
+                    if repeat_len == repeat_scans.len() {
+                        let _ = win_send::key_repeat_batch(&repeat_scans);
+                        repeat_len = 0;
+                    }
+                    repeat_scans[repeat_len] = *scan;
+                    repeat_len += 1;
                     continue;
                 }
                 let _ = inject_key(
@@ -2191,7 +2199,7 @@ impl InputController {
             }
         }
         #[cfg(target_os = "windows")]
-        match repeat_scans.as_slice() {
+        match &repeat_scans[..repeat_len] {
             [] => {}
             [scan] => {
                 let _ = win_send::key(*scan, true);
