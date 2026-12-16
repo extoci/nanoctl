@@ -38,9 +38,15 @@ mod mac_send {
         y: f64,
     }
 
+    pub const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    pub const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    pub const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    pub const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
     pub const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     pub const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     pub const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    pub const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    pub const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     pub const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 
     pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
@@ -250,6 +256,57 @@ mod mac_send {
         }));
     }
 
+    fn cached_cursor() -> Result<CGPoint> {
+        let now = std::time::Instant::now();
+        if let Some(cached) = CURSOR_CACHE.get()
+            && now.saturating_duration_since(cached.synced_at) < CURSOR_CACHE_TTL
+        {
+            return Ok(CGPoint {
+                x: cached.x,
+                y: cached.y,
+            });
+        }
+        let current = query_windowserver_cursor()?;
+        CURSOR_CACHE.set(Some(CachedCursor {
+            x: current.x,
+            y: current.y,
+            synced_at: now,
+        }));
+        Ok(current)
+    }
+
+    fn button_event_type(button: Button, press: bool) -> (u32, u32) {
+        match (button, press) {
+            (Button::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
+            (Button::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
+            (Button::Right, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
+            (Button::Right, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
+            (_, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
+            (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
+        }
+    }
+
+    fn button_event(button: Button, press: bool, state: MacPointerState) -> Result<OwnedEvent> {
+        let target = cached_cursor()?;
+        let (event_type, cg_button) = button_event_type(button, press);
+        let event = unsafe {
+            let ev = EVENT_SOURCE
+                .with(|source| CGEventCreateMouseEvent(source.0, event_type, target, cg_button));
+            anyhow::ensure!(!ev.is_null(), "CGEventCreateMouseEvent returned null");
+            OwnedEvent(ev)
+        };
+        unsafe {
+            CGEventSetFlags(event.0, state.flags());
+        }
+        Ok(event)
+    }
+
+    pub(super) fn button(button: Button, press: bool, state: MacPointerState) -> Result<()> {
+        let event = button_event(button, press, state)?;
+        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
+        Ok(())
+    }
+
     fn relative_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
         let target = next_relative_target(dx, dy)?;
         let (event_type, button) = state.event_type_and_button();
@@ -452,6 +509,86 @@ mod mac_send {
             assert_eq!((p1.x, p1.y), (512.0, 293.0));
             let p2 = next_relative_target(-2, 10).unwrap();
             assert_eq!((p2.x, p2.y), (510.0, 303.0));
+        }
+
+        #[test]
+        fn button_event_uses_cached_cursor_and_preserves_modifiers() {
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGEventGetType(event: *const c_void) -> u32;
+            }
+            record_absolute_cursor(640, 360);
+            let cached = cached_cursor().unwrap();
+            assert_eq!((cached.x, cached.y), (640.0, 360.0));
+            let mut state = MacPointerState::default();
+            state.set_key(
+                super::super::injected_key("ShiftLeft", "Shift").unwrap(),
+                true,
+            );
+            for (btn, press, expected_type) in [
+                (Button::Left, true, K_CG_EVENT_LEFT_MOUSE_DOWN),
+                (Button::Left, false, K_CG_EVENT_LEFT_MOUSE_UP),
+                (Button::Right, true, K_CG_EVENT_RIGHT_MOUSE_DOWN),
+                (Button::Right, false, K_CG_EVENT_RIGHT_MOUSE_UP),
+                (Button::Middle, true, K_CG_EVENT_OTHER_MOUSE_DOWN),
+                (Button::Middle, false, K_CG_EVENT_OTHER_MOUSE_UP),
+            ] {
+                let ev = button_event(btn, press, state).unwrap();
+                assert_eq!(unsafe { CGEventGetType(ev.0) }, expected_type);
+                assert_eq!(
+                    unsafe { CGEventGetFlags(ev.0) },
+                    K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_NON_COALESCED
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_click_event_construction -- --ignored --nocapture --test-threads=1"]
+        fn benchmark_macos_click_event_construction() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            const N: usize = 20_000;
+            let state = MacPointerState::default();
+            let mut old_us = Vec::new();
+            let mut new_us = Vec::new();
+
+            for is_new in [false, true, true, false] {
+                record_absolute_cursor(960, 540);
+                let t0 = Instant::now();
+                for i in 0..N {
+                    let press = i % 2 == 0;
+                    if is_new {
+                        let ev = button_event(Button::Left, press, state).unwrap();
+                        black_box(ev.0);
+                    } else {
+                        let loc = query_windowserver_cursor().unwrap();
+                        let (event_type, cg_button) = button_event_type(Button::Left, press);
+                        let ev = unsafe {
+                            let raw = EVENT_SOURCE.with(|source| {
+                                CGEventCreateMouseEvent(source.0, event_type, loc, cg_button)
+                            });
+                            OwnedEvent(raw)
+                        };
+                        unsafe {
+                            CGEventSetFlags(ev.0, state.flags());
+                        }
+                        black_box(ev.0);
+                    }
+                }
+                let us = t0.elapsed().as_nanos() as f64 / (N as f64 * 1000.0);
+                if is_new {
+                    new_us.push(us);
+                } else {
+                    old_us.push(us);
+                }
+            }
+            let old_avg = old_us.iter().sum::<f64>() / old_us.len() as f64;
+            let new_avg = new_us.iter().sum::<f64>() / new_us.len() as f64;
+            eprintln!(
+                "[bench-macos-click] CGEvent click construction (ABBA N={N}): old(CGEventCreate(NULL)+click)={old_avg:.2}us/ev new(cached-cursor+direct)={new_avg:.2}us/ev speedup={:.2}x",
+                old_avg / new_avg.max(0.001)
+            );
         }
 
         #[test]
@@ -1508,7 +1645,7 @@ impl InputController {
                     self.move_to(x, y)?;
                 }
                 let button = map_button(button)?;
-                self.enigo.button(button, Direction::Press)?;
+                self.press_button(button, Direction::Press)?;
                 self.held_buttons.insert(button);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_button(button, true);
@@ -1521,7 +1658,7 @@ impl InputController {
                 self.held_buttons.remove(&button);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_button(button, false);
-                self.enigo.button(button, Direction::Release)?;
+                self.press_button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
                 // Legacy wheel packets position the cursor first. Game mouse
@@ -1534,6 +1671,26 @@ impl InputController {
             }
         }
         Ok(())
+    }
+
+    fn press_button(&mut self, button: Button, direction: Direction) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::Button(button, direction));
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            mac_send::button(
+                button,
+                matches!(direction, Direction::Press),
+                self.mac_pointer_state,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(self.enigo.button(button, direction)?)
+        }
     }
 
     fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
@@ -1687,7 +1844,19 @@ impl InputController {
             let _ = inject_key(&mut self.enigo, key, Direction::Release);
         }
         for button in self.held_buttons.drain() {
-            let _ = self.enigo.button(button, Direction::Release);
+            #[cfg(test)]
+            if let Some(mock) = self.enigo.mock() {
+                mock(test_injection::Event::Button(button, Direction::Release));
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = mac_send::button(button, false, self.mac_pointer_state);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = self.enigo.button(button, Direction::Release);
+            }
         }
     }
 
