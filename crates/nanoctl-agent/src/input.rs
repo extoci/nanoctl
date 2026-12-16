@@ -1548,6 +1548,40 @@ pub(crate) mod test_injection;
 #[cfg(test)]
 use test_injection::InputInjector;
 
+#[derive(Clone, Copy, Default)]
+struct HeldButtons(u8);
+
+impl HeldButtons {
+    const LEFT: u8 = 1 << 0;
+    const RIGHT: u8 = 1 << 1;
+    const MIDDLE: u8 = 1 << 2;
+
+    fn bit(button: Button) -> u8 {
+        match button {
+            Button::Left => Self::LEFT,
+            Button::Right => Self::RIGHT,
+            Button::Middle => Self::MIDDLE,
+            _ => 0,
+        }
+    }
+
+    fn insert(&mut self, button: Button) {
+        self.0 |= Self::bit(button);
+    }
+
+    fn remove(&mut self, button: Button) {
+        self.0 &= !Self::bit(button);
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn take_mask(&mut self) -> u8 {
+        std::mem::take(&mut self.0)
+    }
+}
+
 pub struct InputController {
     enigo: InputInjector,
     origin_x: i32,
@@ -1556,7 +1590,7 @@ pub struct InputController {
     height: u32,
     held_keys: HashSet<InjectedKey>,
     repeat_keys: HashMap<InjectedKey, Instant>,
-    held_buttons: HashSet<Button>,
+    held_buttons: HeldButtons,
     sequenced: crate::sequenced_input::SequencedInputState,
     last_physical_input: Instant,
     gamepads: crate::gamepad::SharedGamepads,
@@ -1985,7 +2019,7 @@ impl InputController {
             height: monitor.height()?,
             held_keys: HashSet::new(),
             repeat_keys: HashMap::new(),
-            held_buttons: HashSet::new(),
+            held_buttons: HeldButtons::default(),
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
@@ -2301,7 +2335,7 @@ impl InputController {
                     self.move_to_if_needed(x, y)?;
                 }
                 let button = map_button(button)?;
-                self.held_buttons.remove(&button);
+                self.held_buttons.remove(button);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_button(button, false);
                 self.press_button(button, Direction::Release)?;
@@ -2581,7 +2615,15 @@ impl InputController {
                 self.mac_pointer_state,
             );
         }
-        for button in self.held_buttons.drain() {
+        let held_mask = self.held_buttons.take_mask();
+        for (bit, button) in [
+            (HeldButtons::LEFT, Button::Left),
+            (HeldButtons::RIGHT, Button::Right),
+            (HeldButtons::MIDDLE, Button::Middle),
+        ] {
+            if held_mask & bit == 0 {
+                continue;
+            }
             #[cfg(test)]
             if let Some(mock) = self.enigo.mock() {
                 mock(test_injection::Event::Button(button, Direction::Release));
@@ -2608,8 +2650,8 @@ impl InputController {
     }
 
     pub fn release_keys_if_idle(&mut self, timeout: Duration) {
-        if self.last_physical_input.elapsed() >= timeout
-            && (!self.held_keys.is_empty() || !self.held_buttons.is_empty())
+        if (!self.held_keys.is_empty() || !self.held_buttons.is_empty())
+            && self.last_physical_input.elapsed() >= timeout
         {
             self.release_all();
         }

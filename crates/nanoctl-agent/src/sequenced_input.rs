@@ -29,6 +29,9 @@ impl SequencedInputState {
         if !predicate(payload) {
             return false;
         }
+        if self.pending.is_empty() {
+            return true;
+        }
         let mut next = sequence.wrapping_add(1);
         while let Some(payload) = self.pending.get(&next) {
             if !predicate(payload) {
@@ -69,6 +72,9 @@ impl SequencedInputState {
     }
 
     pub(crate) fn take_ready(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
         self.pending.remove(&self.next)
     }
 
@@ -78,8 +84,11 @@ impl SequencedInputState {
         if sequence < self.next {
             return false;
         }
-        self.pending.retain(|&pending, _| pending > sequence);
+        if !self.pending.is_empty() {
+            self.pending.retain(|&pending, _| pending > sequence);
+        }
         self.next = sequence;
+        self.next_shared.store(self.next, Ordering::Release);
         true
     }
 }
@@ -112,6 +121,7 @@ mod tests {
         apply(&mut state, 3, &[5, 4, 7], &mut applied);
         assert!(applied.is_empty());
         assert!(state.recover(2));
+        assert_eq!(state.next_shared.load(Ordering::Acquire), 2);
         apply(&mut state, 2, &[7], &mut applied);
         assert_eq!(applied, [vec![7], vec![5, 4, 7]]);
         assert_eq!(state.next_shared.load(Ordering::Acquire), 4);

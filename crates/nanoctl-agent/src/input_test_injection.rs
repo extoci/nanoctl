@@ -90,7 +90,7 @@ impl InputController {
             height: 1080,
             held_keys: HashSet::new(),
             repeat_keys: HashMap::new(),
-            held_buttons: HashSet::new(),
+            held_buttons: HeldButtons::default(),
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
