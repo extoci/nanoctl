@@ -114,6 +114,54 @@ pub struct ControllerState {
     pub last_error: Option<String>,
 }
 
+fn clone_opt_string_into(src: &Option<String>, dst: &mut Option<String>) {
+    match (src, dst) {
+        (Some(s), Some(d)) => d.clone_from(s),
+        (Some(s), dst_slot @ None) => *dst_slot = Some(s.clone()),
+        (None, dst_slot) => *dst_slot = None,
+    }
+}
+
+impl ControllerState {
+    fn copy_from(&mut self, src: &Self) {
+        self.id.clone_from(&src.id);
+        self.name.clone_from(&src.name);
+        self.kind = src.kind;
+        self.colorway = src.colorway;
+        clone_opt_string_into(&src.serial, &mut self.serial);
+        self.transport = src.transport;
+        self.has_hid_output = src.has_hid_output;
+        self.has_adaptive_triggers = src.has_adaptive_triggers;
+        self.has_touchpad = src.has_touchpad;
+        self.has_imu = src.has_imu;
+        self.buttons = src.buttons;
+        self.left_stick = src.left_stick;
+        self.right_stick = src.right_stick;
+        self.l2_analog = src.l2_analog;
+        self.r2_analog = src.r2_analog;
+        self.touches = src.touches;
+        self.imu = src.imu;
+        self.battery_percent = src.battery_percent;
+        self.charging = src.charging;
+        self.poll_hz = src.poll_hz;
+        self.output = src.output;
+        self.rainbow = src.rainbow;
+        clone_opt_string_into(&src.last_error, &mut self.last_error);
+    }
+}
+
+fn sync_controllers_vec(src: &[ControllerState], dst: &mut Vec<ControllerState>) {
+    let common = src.len().min(dst.len());
+    for (d, s) in dst[..common].iter_mut().zip(&src[..common]) {
+        d.copy_from(s);
+    }
+    if src.len() > common {
+        dst.extend(src[common..].iter().cloned());
+    } else {
+        dst.truncate(src.len());
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ControllerSnapshot {
     pub controllers: Vec<ControllerState>,
@@ -469,11 +517,18 @@ fn run_worker(
     let mut opened_sony_models: Vec<SonyModel> = Vec::new();
     let mut buf = [0u8; 128];
     let mut latest_buf = [0u8; 128];
+    let mut controllers: Vec<ControllerState> = Vec::new();
+    let mut initialized = false;
+    let mut has_controllers = false;
 
     loop {
+        let mut state_dirty = !initialized;
+        initialized = true;
+
         // 1. Drain commands
         let mut should_shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
+            state_dirty = true;
             match cmd {
                 ControllerCommand::HostFeedback { id, feedback } => {
                     if let Some(dev) = sony_devices.get_mut(&id) {
@@ -619,6 +674,7 @@ fn run_worker(
         // 2. Periodically scan for new Sony HID devices
         if last_scan.elapsed() >= Duration::from_secs(2) {
             last_scan = Instant::now();
+            state_dirty = true;
             if hid_api.is_none() {
                 hid_api = new_hid_api();
             }
@@ -770,6 +826,7 @@ fn run_worker(
                     dev.calibration.as_ref(),
                 )
             {
+                state_dirty = true;
                 dev.transport = parsed.transport;
                 dev.state.transport = Some(parsed.transport);
                 dev.state.buttons = parsed.buttons;
@@ -786,69 +843,94 @@ fn run_worker(
             }
             let elapsed = now.duration_since(dev.window_start);
             if elapsed >= Duration::from_millis(500) {
+                state_dirty = true;
                 let secs = elapsed.as_secs_f32().max(0.001);
                 dev.state.poll_hz = (dev.reports_in_window as f32 / secs).round() as u32;
                 dev.reports_in_window = 0;
                 dev.window_start = now;
             }
             if dev.pulses.expire(&mut dev.state.output, now) {
+                state_dirty = true;
                 dev.write_output();
             }
             if dev.state.rainbow
                 && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
             {
+                state_dirty = true;
                 dev.last_rainbow_write = now;
                 dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
                 dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
                 dev.write_output();
             }
         }
-        for id in dead_ids.drain(..) {
-            sony_devices.remove(&id);
+        if !dead_ids.is_empty() {
+            state_dirty = true;
+            for id in dead_ids.drain(..) {
+                sony_devices.remove(&id);
+            }
         }
 
         // 4. Poll generic controllers via gilrs (deduplicating Sony HID devices by model)
-        let mut controllers: Vec<ControllerState> = Vec::with_capacity(sony_devices.len());
-        opened_sony_models.clear();
-        for dev in sony_devices.values() {
-            controllers.push(dev.state.clone());
-            opened_sony_models.push(dev.model);
-        }
-
         if let Some(g) = gilrs.as_mut() {
-            while g.next_event().is_some() {}
-            for (gid, pad) in g.gamepads() {
-                if !pad.is_connected() {
-                    continue;
-                }
-                if should_skip_gilrs_pad(
-                    &opened_sony_models,
-                    pad.vendor_id(),
-                    pad.product_id(),
-                    pad.name(),
-                ) {
-                    continue;
-                }
-                controllers.push(gilrs_to_state(gid, &pad));
+            while g.next_event().is_some() {
+                state_dirty = true;
             }
         }
-        sort_controllers(&mut controllers);
 
-        // Only wake sessions for input-relevant state transitions. Output
-        // feedback, battery bookkeeping, and poll-rate metadata change in the
-        // same worker loop but must not make every session reserialize input.
-        let input_changed = update_input_signature(&controllers, &mut last_input_signature);
-
-        let has_controllers = !controllers.is_empty();
-        if let Ok(mut guard) = snapshot.lock() {
-            guard.controllers = controllers;
-            guard.hid_available = hid_api.is_some();
-            if guard.hid_error != hid_error {
-                guard.hid_error = hid_error.clone();
+        if state_dirty {
+            let mut count = 0usize;
+            opened_sony_models.clear();
+            for dev in sony_devices.values() {
+                if count < controllers.len() {
+                    controllers[count].copy_from(&dev.state);
+                } else {
+                    controllers.push(dev.state.clone());
+                }
+                count += 1;
+                opened_sony_models.push(dev.model);
             }
-        }
-        if input_changed {
-            let _ = input_tx.try_send(());
+
+            if let Some(g) = gilrs.as_mut() {
+                for (gid, pad) in g.gamepads() {
+                    if !pad.is_connected() {
+                        continue;
+                    }
+                    if should_skip_gilrs_pad(
+                        &opened_sony_models,
+                        pad.vendor_id(),
+                        pad.product_id(),
+                        pad.name(),
+                    ) {
+                        continue;
+                    }
+                    let state = gilrs_to_state(gid, &pad);
+                    if count < controllers.len() {
+                        controllers[count].copy_from(&state);
+                    } else {
+                        controllers.push(state);
+                    }
+                    count += 1;
+                }
+            }
+            controllers.truncate(count);
+            sort_controllers(&mut controllers);
+
+            // Only wake sessions for input-relevant state transitions. Output
+            // feedback, battery bookkeeping, and poll-rate metadata change in the
+            // same worker loop but must not make every session reserialize input.
+            let input_changed = update_input_signature(&controllers, &mut last_input_signature);
+
+            has_controllers = !controllers.is_empty();
+            if let Ok(mut guard) = snapshot.lock() {
+                sync_controllers_vec(&controllers, &mut guard.controllers);
+                guard.hid_available = hid_api.is_some();
+                if guard.hid_error != hid_error {
+                    guard.hid_error = hid_error.clone();
+                }
+            }
+            if input_changed {
+                let _ = input_tx.try_send(());
+            }
         }
 
         thread::sleep(poll_sleep_duration(has_controllers));
@@ -1825,6 +1907,98 @@ mod tests {
             *new.last().unwrap() as f64 / 1000.0,
             pct(&old, 50) / pct(&new, 50).max(1.0),
             pct(&old, 95) / pct(&new, 95).max(1.0),
+        );
+    }
+
+    #[test]
+    fn sync_controllers_vec_reuses_string_and_vec_allocations() {
+        let mut src = vec![preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        )];
+        src[0].serial = Some("F123456789ABCDEF".into());
+        let mut dst = Vec::new();
+        sync_controllers_vec(&src, &mut dst);
+
+        let vec_ptr = dst.as_ptr();
+        let id_ptr = dst[0].id.as_ptr();
+        let name_ptr = dst[0].name.as_ptr();
+        let serial_ptr = dst[0].serial.as_ref().unwrap().as_ptr();
+
+        src[0].left_stick = [0.75, -0.5];
+        src[0].l2_analog = 200;
+        sync_controllers_vec(&src, &mut dst);
+
+        assert_eq!(dst.as_ptr(), vec_ptr, "Vec buffer must be reused in-place");
+        assert_eq!(dst[0].id.as_ptr(), id_ptr, "id String must be reused");
+        assert_eq!(dst[0].name.as_ptr(), name_ptr, "name String must be reused");
+        assert_eq!(
+            dst[0].serial.as_ref().unwrap().as_ptr(),
+            serial_ptr,
+            "serial String must be reused"
+        );
+        assert_eq!(dst[0].left_stick, [0.75, -0.5]);
+        assert_eq!(dst[0].l2_analog, 200);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_controller_hub_snapshot_sync_zero_alloc -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_controller_hub_snapshot_sync_zero_alloc() {
+        const TICKS: usize = 100_000;
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.serial = Some("F123456789ABCDEF".into());
+        let snapshot = Mutex::new(ControllerSnapshot::default());
+        let mut scratch = Vec::new();
+        let mut old_ns = Vec::new();
+        let mut new_ns = Vec::new();
+
+        for is_new in [false, true, true, false] {
+            let t0 = Instant::now();
+            for i in 0..TICKS {
+                // Realistic 1000Hz DualSense poll with 250Hz USB/BT report arrival (1 dirty tick per 4 polls).
+                let dirty = i % 4 == 0;
+                if dirty {
+                    pad.left_stick[0] = ((i % 200) as f32 - 100.0) / 100.0;
+                }
+                if is_new {
+                    if dirty {
+                        if scratch.is_empty() {
+                            scratch.push(pad.clone());
+                        } else {
+                            scratch[0].copy_from(&pad);
+                        }
+                        if let Ok(mut guard) = snapshot.lock() {
+                            sync_controllers_vec(&scratch, &mut guard.controllers);
+                        }
+                    }
+                } else {
+                    let mut controllers = Vec::with_capacity(1);
+                    controllers.push(pad.clone());
+                    if let Ok(mut guard) = snapshot.lock() {
+                        guard.controllers = controllers;
+                    }
+                }
+            }
+            let per_tick = t0.elapsed().as_nanos() as f64 / TICKS as f64;
+            if is_new {
+                new_ns.push(per_tick);
+            } else {
+                old_ns.push(per_tick);
+            }
+        }
+
+        let old_mean = old_ns.iter().sum::<f64>() / old_ns.len() as f64;
+        let new_mean = new_ns.iter().sum::<f64>() / new_ns.len() as f64;
+        eprintln!(
+            "[bench-controller-hub-sync] 1000Hz poll / 250Hz DualSense reports (ABBA N={TICKS}): old(alloc+unconditional-lock)={old_mean:.1}ns/tick new(dirty-track+zero-alloc)={new_mean:.1}ns/tick speedup={:.2}x",
+            old_mean / new_mean.max(0.1),
         );
     }
 }
