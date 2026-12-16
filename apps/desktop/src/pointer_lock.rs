@@ -55,7 +55,7 @@ impl PointerLock {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn shared_deltas(&self) -> Option<std::sync::Arc<DeltaAccumulator>> {
         self.capture.as_ref().map(|capture| capture.shared_deltas())
     }
@@ -116,7 +116,7 @@ impl DeltaAccumulator {
         self.take(&mut delta)
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn wait_and_drain(
         &self,
         timeout: std::time::Duration,
@@ -142,7 +142,7 @@ impl DeltaAccumulator {
         }
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn wake_waiter(&self) {
         // Pair notification with the predicate check so shutdown cannot be
         // missed between checking the stop flag and entering the condvar wait.
@@ -225,6 +225,10 @@ mod macos {
                 display,
                 _main_thread: main_thread,
             })
+        }
+
+        pub fn shared_deltas(&self) -> Arc<DeltaAccumulator> {
+            self.deltas.clone()
         }
 
         pub fn drain(&self) -> (i32, i32) {

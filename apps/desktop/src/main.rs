@@ -49,9 +49,9 @@ mod dualsense;
 mod gamepad;
 mod pointer_lock;
 mod protocol;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod relative_mouse_relay;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use relative_mouse_relay::RelativeMouseRelay;
 mod session;
 mod theme;
@@ -111,7 +111,7 @@ struct AppView {
     keys: RemoteKeys,
     mouse_buttons: RemoteMouseButtons,
     pointer_lock: pointer_lock::PointerLock,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     relative_mouse_relay: Option<RelativeMouseRelay>,
     _activation_subscription: Subscription,
     last_input: Instant,
@@ -2807,7 +2807,7 @@ impl AppView {
             self.controls = false;
             self.pointer_lock.lock();
             if self.pointer_lock.is_active() {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
                     self.relative_mouse_relay = self
                         .pointer_lock
@@ -2821,7 +2821,7 @@ impl AppView {
         cx.notify();
     }
     fn unlock_pointer_lock(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.relative_mouse_relay = None;
         }
@@ -2836,7 +2836,7 @@ impl AppView {
         if !self.pointer_lock.is_active() {
             return;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             if self.relative_mouse_relay.is_some() {
                 return;
@@ -3520,7 +3520,7 @@ fn main() {
                         keys: RemoteKeys::default(),
                         mouse_buttons: RemoteMouseButtons::default(),
                         pointer_lock: pointer_lock::PointerLock::new(),
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         relative_mouse_relay: None,
                         _activation_subscription: cx.observe_window_activation(
                             window,

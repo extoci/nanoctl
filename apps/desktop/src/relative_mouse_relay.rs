@@ -1,7 +1,7 @@
 use crate::{
     pointer_lock::DeltaAccumulator,
     protocol::encode_pointer_relative_array,
-    session::{Command, DirectUdpSlot, RelativeInputReceipt, SessionHandle},
+    session::{Command, RelativeInputReceipt, SessionHandle},
 };
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 use tokio::sync::Notify;
@@ -85,6 +85,7 @@ impl Drop for RelativeMouseRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::DirectUdpSlot;
     use std::{sync::atomic::AtomicBool, time::Instant};
 
     fn setup(capacity: usize) -> (SessionHandle, async_channel::Receiver<Command>) {

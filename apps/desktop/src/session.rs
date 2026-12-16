@@ -126,18 +126,18 @@ impl SessionEvents {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 #[derive(Debug)]
 pub struct RelativeInputReceipt(Arc<tokio::sync::Notify>);
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl RelativeInputReceipt {
     pub(crate) fn new(notify: Arc<tokio::sync::Notify>) -> Self {
         Self(notify)
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl Drop for RelativeInputReceipt {
     fn drop(&mut self) {
         self.0.notify_one();
@@ -147,7 +147,7 @@ impl Drop for RelativeInputReceipt {
 #[derive(Debug)]
 pub enum Command {
     Input(Vec<u8>),
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     RelativeInput {
         bytes: [u8; 5],
         processed: RelativeInputReceipt,
@@ -238,7 +238,7 @@ impl SessionHandle {
         }
         let _ = self.commands.try_send(Command::Input(b));
     }
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
         self.direct_udp.try_send(bytes)
     }
@@ -1897,7 +1897,7 @@ async fn connect_once_with_direct_udp(
                             }
                         }
                     }
-                    #[cfg(any(target_os = "windows", test))]
+                    #[cfg(any(target_os = "macos", target_os = "windows", test))]
                     Ok(Command::RelativeInput { bytes, processed }) => {
                         let mut pkt = [0u8; 32];
                         let len = encode_udp_packet_into_slice(
