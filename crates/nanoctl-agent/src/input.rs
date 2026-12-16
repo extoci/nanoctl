@@ -1083,15 +1083,38 @@ mod win_send {
         send(&event(MOUSEEVENTF_MOVE, 0, dx, dy))
     }
 
-    /// One wheel event in raw wheel-delta units (120 = one notch).
-    pub fn wheel(units: i32, horizontal: bool) -> Result<()> {
-        let (flags, data) = if horizontal {
-            (MOUSEEVENTF_HWHEEL, units)
-        } else {
-            // Positive mouseData scrolls up; viewer deltas are down-positive.
-            (MOUSEEVENTF_WHEEL, -units)
+    fn send_batch<T>(inputs: &[T]) -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr() as *const std::ffi::c_void,
+                std::mem::size_of::<T>() as i32,
+            )
         };
-        send(&event(flags, data, 0, 0))
+        if sent as usize != inputs.len() {
+            return Err(enigo::InputError::Simulate("SendInput rejected the input event").into());
+        }
+        Ok(())
+    }
+
+    /// Coalesced 2-axis wheel injection in one `SendInput` syscall when both
+    /// horizontal and vertical trackpad deltas are non-zero.
+    pub fn wheel_xy(units_x: i32, units_y: i32) -> Result<()> {
+        match (units_x != 0, units_y != 0) {
+            (false, false) => Ok(()),
+            (true, false) => send(&event(MOUSEEVENTF_HWHEEL, units_x, 0, 0)),
+            (false, true) => send(&event(MOUSEEVENTF_WHEEL, -units_y, 0, 0)),
+            (true, true) => {
+                let batch = [
+                    event(MOUSEEVENTF_HWHEEL, units_x, 0, 0),
+                    event(MOUSEEVENTF_WHEEL, -units_y, 0, 0),
+                ];
+                send_batch(&batch)
+            }
+        }
     }
 
     /// Scan-set-1 extended-key marker used internally before SendInput.
@@ -2064,38 +2087,37 @@ impl InputController {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let ux = wheel_units(delta_x);
+            let uy = wheel_units(delta_y);
+            if ux != 0 || uy != 0 {
+                win_send::wheel_xy(ux, uy)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             self.wheel(delta_x, Axis::Horizontal)?;
             self.wheel(delta_y, Axis::Vertical)
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn wheel(&mut self, pixels: f64, axis: Axis) -> Result<()> {
         #[cfg(test)]
         if let Some(mock) = self.enigo.mock() {
             mock(test_injection::Event::Wheel(pixels, axis));
             return Ok(());
         }
-        #[cfg(target_os = "windows")]
-        {
-            let units = wheel_units(pixels);
-            if units != 0 {
-                win_send::wheel(units, matches!(axis, Axis::Horizontal))?;
-            }
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let remainder = if matches!(axis, Axis::Horizontal) {
-                &mut self.scroll_remainder_x
-            } else {
-                &mut self.scroll_remainder_y
-            };
-            let notches = accrued_notches(remainder, pixels);
-            if notches != 0 {
-                self.enigo.scroll(notches, axis)?;
-            }
+        let remainder = if matches!(axis, Axis::Horizontal) {
+            &mut self.scroll_remainder_x
+        } else {
+            &mut self.scroll_remainder_y
+        };
+        let notches = accrued_notches(remainder, pixels);
+        if notches != 0 {
+            self.enigo.scroll(notches, axis)?;
         }
         Ok(())
     }
