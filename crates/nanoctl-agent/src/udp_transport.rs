@@ -3397,6 +3397,9 @@ impl UdpControls {
             if !reliable && input.try_fast_pointer_motion(bytes) {
                 return;
             }
+            if !reliable && input.try_fast_gamepad(bytes).is_some() {
+                return;
+            }
             if reliable {
                 input.send(Bytes::copy_from_slice(bytes), true).await;
             } else {

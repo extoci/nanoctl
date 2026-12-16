@@ -102,6 +102,9 @@ pub(crate) fn spawn_on_socket(
             if !reliable && input.try_fast_pointer_motion(bytes) {
                 return true;
             }
+            if !reliable && let Some(accepted) = input.try_fast_gamepad(bytes) {
+                return accepted;
+            }
             runtime.block_on(async {
                 tokio::select! {
                     biased;

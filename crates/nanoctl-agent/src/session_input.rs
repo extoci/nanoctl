@@ -834,29 +834,14 @@ impl GamepadSender {
         }
     }
 
-    async fn push(&self, bytes: &[u8], reliable: bool) -> bool {
-        let queued = Instant::now();
-        let extended = if reliable {
-            None
-        } else {
-            extended_gamepad_lane_index(bytes)
-        };
-        // Backpressure preserves button edges, detaches and touch transitions.
-        // Replaceable sensor samples have independent bounded slots.
-        let space = if extended.is_none() {
-            let permit = match self.space.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    let Ok(permit) = self.space.clone().acquire_owned().await else {
-                        return false;
-                    };
-                    permit
-                }
-            };
-            Some(permit)
-        } else {
-            None
-        };
+    fn push_with_permit(
+        &self,
+        bytes: &[u8],
+        reliable: bool,
+        extended: Option<usize>,
+        space: Option<tokio::sync::OwnedSemaphorePermit>,
+        queued: Instant,
+    ) -> bool {
         let snapshot = if extended.is_none() && matches!(bytes.first(), Some(2 | 12)) {
             crate::gamepad::Snapshot::parse_binary(&bytes[1..], bytes[0] == 12).ok()
         } else {
@@ -903,6 +888,38 @@ impl GamepadSender {
             });
         }
         true
+    }
+
+    fn try_push_sync(&self, bytes: &[u8], reliable: bool) -> Option<bool> {
+        let queued = Instant::now();
+        let extended = if reliable {
+            None
+        } else {
+            extended_gamepad_lane_index(bytes)
+        };
+        // Backpressure preserves button edges, detaches and touch transitions.
+        // Replaceable sensor samples have independent bounded slots.
+        let space = if extended.is_none() {
+            match self.space.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(tokio::sync::TryAcquireError::Closed) => return Some(false),
+                Err(tokio::sync::TryAcquireError::NoPermits) => return None,
+            }
+        } else {
+            None
+        };
+        Some(self.push_with_permit(bytes, reliable, extended, space, queued))
+    }
+
+    async fn push(&self, bytes: &[u8], reliable: bool) -> bool {
+        if let Some(accepted) = self.try_push_sync(bytes, reliable) {
+            return accepted;
+        }
+        let queued = Instant::now();
+        let Ok(permit) = self.space.clone().acquire_owned().await else {
+            return false;
+        };
+        self.push_with_permit(bytes, reliable, None, Some(permit), queued)
     }
 
     fn shutdown(&self) {
@@ -1147,6 +1164,24 @@ impl SessionInput {
             FAST_KEY_STATS[bucket].fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Synchronously admit an uncontended UDP gamepad or IMU packet straight into
+    /// the dedicated `GamepadMailbox` without entering `runtime.block_on` or
+    /// `tokio::select!`. Returns `None` if not a gamepad packet, dedicated gamepad
+    /// thread is inactive, or the bounded queue requires async backpressure.
+    #[cfg(feature = "media")]
+    pub(crate) fn try_fast_gamepad(&self, bytes: &[u8]) -> Option<bool> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Some(false);
+        }
+        let gamepad = self.gamepad.as_ref()?;
+        if !is_gamepad_wire_message(bytes) {
+            return None;
+        }
+        let motion = matches!(bytes.first(), Some(2 | 12 | 17))
+            || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
+        gamepad.try_push_sync(bytes, !motion)
     }
 
     /// Dispatch relative or absolute pointer motion directly in the already-awake
@@ -3513,6 +3548,78 @@ mod tests {
             *new_ns.last().unwrap() as f64 / 1000.0,
             pct(&old_ns, 50) / pct(&new_ns, 50).max(0.01),
             pct(&old_ns, 95) / pct(&new_ns, 95).max(0.01),
+        );
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_sync_gamepad_admission_vs_block_on -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_sync_gamepad_admission_vs_block_on() {
+        const EVENTS: usize = 20_000;
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(|_| {})),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) =
+            SessionInput::start(input, display, fb_rx, shutdown_rx.clone(), revoked);
+
+        let runtime = tokio::runtime::Handle::current();
+        let session_bg = session.clone();
+        let (old_mean, new_mean) = tokio::task::spawn_blocking(move || {
+            let mut cancel = shutdown_rx;
+            let mut old_ns = Vec::new();
+            let mut new_ns = Vec::new();
+            // Alternating sparse gamepad stick report (kind 12) and DualSense IMU gyro sample (kind 17).
+            let mut sparse = [12u8, 0, 1, 0x04, 0x10, 0x20];
+            let imu = [17u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+            for is_new in [false, true, true, false] {
+                let t0 = Instant::now();
+                let mut accepted = 0usize;
+                for i in 0..EVENTS {
+                    sparse[1] = (i & 0xff) as u8;
+                    let pkt: &[u8] = if i % 2 == 0 { &sparse } else { &imu };
+                    let ok = if is_new {
+                        session_bg.try_fast_gamepad(pkt).unwrap_or(false)
+                    } else {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.changed() => false,
+                                res = session_bg.send_udp(pkt) => res,
+                            }
+                        })
+                    };
+                    accepted += usize::from(ok);
+                }
+                std::hint::black_box(accepted);
+                let per_ev = t0.elapsed().as_nanos() as f64 / EVENTS as f64;
+                if is_new {
+                    new_ns.push(per_ev);
+                } else {
+                    old_ns.push(per_ev);
+                }
+            }
+            (
+                old_ns.iter().sum::<f64>() / old_ns.len() as f64,
+                new_ns.iter().sum::<f64>() / new_ns.len() as f64,
+            )
+        })
+        .await
+        .unwrap();
+
+        eprintln!(
+            "[bench-sync-gamepad-admit] 1000Hz gamepad+IMU on dedicated OS thread (ABBA N={EVENTS}): old(block_on+select)={old_mean:.1}ns/ev new(try_fast_gamepad)={new_mean:.1}ns/ev speedup={:.2}x",
+            old_mean / new_mean.max(0.1),
         );
 
         let _ = shutdown_tx.send(true);
