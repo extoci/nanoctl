@@ -692,14 +692,14 @@ final class Gamepad {
         resetState()
     }
 
-    private func touchpads(_ pad: GCExtendedGamepad) -> [GCControllerDirectionPad?] {
+    private func touchpads(_ pad: GCExtendedGamepad) -> (GCControllerDirectionPad, GCControllerDirectionPad)? {
         if let dualSense = pad as? GCDualSenseGamepad {
-            return [dualSense.touchpadPrimary, dualSense.touchpadSecondary]
+            return (dualSense.touchpadPrimary, dualSense.touchpadSecondary)
         }
         if let dualShock = pad as? GCDualShockGamepad {
-            return [dualShock.touchpadPrimary, dualShock.touchpadSecondary]
+            return (dualShock.touchpadPrimary, dualShock.touchpadSecondary)
         }
-        return [nil, nil]
+        return nil
     }
 
     private func sendArrivals() {
@@ -749,36 +749,38 @@ final class Gamepad {
         }
     }
 
+    private func syncTouchPointer(slot: Int, pointer: Int, input: GCControllerDirectionPad, runtime: inout SlotRuntime) {
+        let next = GamepadTouchMapper.contact(x: input.xAxis.value, y: input.yAxis.value)
+            .map { TouchContact(x: $0.x, y: $0.y) }
+        let previous = runtime.touches[pointer]
+        guard next != previous else { return }
+        let event: GamepadTouchEvent
+        let x: UInt16
+        let y: UInt16
+        switch (previous, next) {
+        case (nil, let contact?):
+            event = .down; x = contact.x; y = contact.y
+        case (_?, nil):
+            event = .up; x = previous?.x ?? 0; y = previous?.y ?? 0
+        case (_?, let contact?):
+            event = .move; x = contact.x; y = contact.y
+        default:
+            return
+        }
+        if session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer),
+                                               event: event, x: x, y: y)) {
+            runtime.touches[pointer] = next
+            runtimes[slot] = runtime
+        }
+    }
+
     private func syncTouches() {
         for (slot, controller) in controllers.enumerated() {
-            guard let controller, let pad = controller.extendedGamepad else { continue }
-            let inputs = touchpads(pad)
+            guard let controller, let pad = controller.extendedGamepad,
+                  let (primary, secondary) = touchpads(pad) else { continue }
             var runtime = runtimes[slot] ?? SlotRuntime()
-            for pointer in 0..<2 {
-                guard let input = inputs[pointer] else { continue }
-                let next = GamepadTouchMapper.contact(x: input.xAxis.value, y: input.yAxis.value)
-                    .map { TouchContact(x: $0.x, y: $0.y) }
-                let previous = runtime.touches[pointer]
-                guard next != previous else { continue }
-                let event: GamepadTouchEvent
-                let x: UInt16
-                let y: UInt16
-                switch (previous, next) {
-                case (nil, let contact?):
-                    event = .down; x = contact.x; y = contact.y
-                case (_?, nil):
-                    event = .up; x = previous?.x ?? 0; y = previous?.y ?? 0
-                case (_?, let contact?):
-                    event = .move; x = contact.x; y = contact.y
-                default:
-                    continue
-                }
-                if session.sendGamepadExtended(.touch(slot: UInt8(slot), pointer: UInt8(pointer),
-                                                       event: event, x: x, y: y)) {
-                    runtime.touches[pointer] = next
-                    runtimes[slot] = runtime
-                }
-            }
+            syncTouchPointer(slot: slot, pointer: 0, input: primary, runtime: &runtime)
+            syncTouchPointer(slot: slot, pointer: 1, input: secondary, runtime: &runtime)
         }
     }
 
@@ -1082,10 +1084,11 @@ final class Gamepad {
 
     private func send(force: Bool = false, repeatAnchor: Bool = false) {
         guard active else { return }
-        enforceFeedbackDeadlines()
-        sendArrivals()
-        syncBatteries()
-        syncTouches()
+        if force {
+            enforceFeedbackDeadlines()
+            sendArrivals()
+            syncBatteries()
+        }
         let message = currentMessage()
         if message.pads.isEmpty {
             // A full empty report is the host-side detach for every slot. Send
@@ -1102,13 +1105,15 @@ final class Gamepad {
         let changed = message != lastSent
         if changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now)) }
         let needsFull = fullAt.map { now - $0 >= 2.0 } ?? true
-        guard changed || repeatAnchor || needsFull || force else { return }
-        guard session.sendGamepad(message, sparse: !needsFull) else {
-            // A replacement host stream needs a full baseline before sparse state.
-            fullAt = nil
-            return
+        if changed || repeatAnchor || needsFull || force {
+            if session.sendGamepad(message, sparse: !needsFull) {
+                if needsFull { fullAt = now }
+                lastSent = message
+            } else {
+                // A replacement host stream needs a full baseline before sparse state.
+                fullAt = nil
+            }
         }
-        if needsFull { fullAt = now }
-        lastSent = message
+        syncTouches()
     }
 }
