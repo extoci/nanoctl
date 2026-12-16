@@ -60,16 +60,17 @@ impl SessionGamepads {
         }
     }
 
-    /// Collects the full gamepad snapshot, due IMU motion packets, and any
-    /// changed reliable extended messages in a single snapshot lock + slot sync,
-    /// reusing caller buffers to avoid per-tick heap allocations on the 1000Hz
-    /// gamepad path.
+    /// Collects the full gamepad snapshot, due IMU motion packets, touchpad
+    /// move packets, and any changed reliable extended messages in a single
+    /// snapshot lock + slot sync, reusing caller buffers to avoid per-tick
+    /// heap allocations on the 1000Hz gamepad path.
     pub fn collect_tick(
         &mut self,
         now: Instant,
         sequence: u8,
         report_buf: &mut Vec<u8>,
         motion_buf: &mut Vec<[u8; 19]>,
+        touch_move_buf: &mut Vec<[u8; 8]>,
         reliable_buf: &mut Vec<Vec<u8>>,
     ) -> bool {
         let timestamp_us = now.duration_since(self.started_at).as_micros() as u32;
@@ -77,10 +78,17 @@ impl SessionGamepads {
         let runtimes = &mut self.runtimes;
         report_buf.clear();
         motion_buf.clear();
+        touch_move_buf.clear();
         reliable_buf.clear();
         self.hub.with_controllers(|controllers| {
             sync_slots(slots, runtimes, controllers);
-            drain_extended_reliable_into(slots, runtimes, controllers, reliable_buf);
+            drain_extended_reliable_into(
+                slots,
+                runtimes,
+                controllers,
+                touch_move_buf,
+                reliable_buf,
+            );
             drain_extended_motion_into(slots, runtimes, controllers, now, timestamp_us, motion_buf);
             encode_full_snapshot_into(slots, controllers, sequence, report_buf)
         })
@@ -212,13 +220,15 @@ fn battery_wire(pad: &ControllerState) -> Option<(u8, u8)> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn drain_extended_reliable_for_slots(
     slots: &[Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
     controllers: &[ControllerState],
 ) -> Vec<Vec<u8>> {
+    let mut touch_moves = Vec::new();
     let mut out = Vec::new();
-    drain_extended_reliable_into(slots, runtimes, controllers, &mut out);
+    drain_extended_reliable_into(slots, runtimes, controllers, &mut touch_moves, &mut out);
     out
 }
 
@@ -226,6 +236,7 @@ fn drain_extended_reliable_into(
     slots: &[Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
     controllers: &[ControllerState],
+    touch_moves: &mut Vec<[u8; 8]>,
     out: &mut Vec<Vec<u8>>,
 ) {
     for (slot, id) in slots.iter().enumerate() {
@@ -269,7 +280,7 @@ fn drain_extended_reliable_into(
                 runtime.touches[pointer] = next;
                 let xb = x.to_le_bytes();
                 let yb = y.to_le_bytes();
-                out.push(vec![
+                let msg = [
                     GAMEPAD_TOUCH_KIND,
                     slot_u8,
                     pointer as u8,
@@ -278,7 +289,15 @@ fn drain_extended_reliable_into(
                     xb[1],
                     yb[0],
                     yb[1],
-                ]);
+                ];
+                if event == 1 {
+                    // Touch::Move is replaceable motion and belongs on UDP
+                    // (matching the agent's InputLane::PointerMotion routing)
+                    // with zero heap allocation per 1000Hz touchpad sample.
+                    touch_moves.push(msg);
+                } else {
+                    out.push(msg.to_vec());
+                }
             }
         }
         if let Some(battery) = battery_wire(pad)
@@ -893,6 +912,37 @@ mod tests {
                 .is_empty()
         );
 
+        // Touch::Move routes to the zero-alloc UDP touch_moves buffer, while
+        // Touch::Up stays on the reliable buffer.
+        pad.touches[0].x = 1200;
+        let mut touch_moves = Vec::new();
+        let mut reliable_after_move = Vec::new();
+        drain_extended_reliable_into(
+            &slots,
+            &mut runtimes,
+            std::slice::from_ref(&pad),
+            &mut touch_moves,
+            &mut reliable_after_move,
+        );
+        assert_eq!(touch_moves.len(), 1);
+        assert_eq!(touch_moves[0][0], GAMEPAD_TOUCH_KIND);
+        assert_eq!(touch_moves[0][3], 1); // Move
+        assert!(reliable_after_move.is_empty());
+
+        pad.touches[0].active = false;
+        touch_moves.clear();
+        drain_extended_reliable_into(
+            &slots,
+            &mut runtimes,
+            std::slice::from_ref(&pad),
+            &mut touch_moves,
+            &mut reliable_after_move,
+        );
+        assert!(touch_moves.is_empty());
+        assert_eq!(reliable_after_move.len(), 1);
+        assert_eq!(reliable_after_move[0][0], GAMEPAD_TOUCH_KIND);
+        assert_eq!(reliable_after_move[0][3], 2); // Up
+
         // Motion is gated on host sensor-rate feedback.
         let now = Instant::now();
         assert!(
@@ -969,10 +1019,12 @@ mod tests {
                     motion_buf.clear();
                     reliable_buf.clear();
                     sync_slots(&mut slots, &mut runtimes, &controllers);
+                    let mut touch_move_buf = Vec::new();
                     drain_extended_reliable_into(
                         &slots,
                         &mut runtimes,
                         &controllers,
+                        &mut touch_move_buf,
                         &mut reliable_buf,
                     );
                     drain_extended_motion_into(

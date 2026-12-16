@@ -1763,6 +1763,7 @@ async fn connect_once_with_direct_udp(
             let mut report_buf: Vec<u8> = Vec::with_capacity(64);
             let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
             let mut motion_buf: Vec<[u8; 19]> = Vec::with_capacity(8);
+            let mut touch_move_buf: Vec<[u8; 8]> = Vec::with_capacity(4);
             let mut reliable_buf: Vec<Vec<u8>> = Vec::with_capacity(8);
             let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
@@ -1787,11 +1788,12 @@ async fn connect_once_with_direct_udp(
                         next_seq,
                         &mut report_buf,
                         &mut motion_buf,
+                        &mut touch_move_buf,
                         &mut reliable_buf,
                     );
-                    // Send latency-critical UDP gamepad & IMU motion packets FIRST
-                    // before acquiring the shared WebSocket writer lock for reliable
-                    // extended metadata (arrival/battery/touch) or full-snapshot sync.
+                    // Send latency-critical UDP gamepad, IMU motion, and touchpad
+                    // move packets FIRST before acquiring the shared WebSocket
+                    // writer lock for reliable extended metadata or full-snapshot sync.
                     let mut send_full_ws = false;
                     if has_report {
                         let changed =
@@ -1835,6 +1837,17 @@ async fn connect_once_with_direct_udp(
                             0,
                             token,
                             motion,
+                            &mut pkt,
+                        );
+                        let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
+                    }
+                    for touch_move in &touch_move_buf {
+                        let mut pkt = [0u8; 32];
+                        let len = encode_udp_packet_into_slice(
+                            UdpPacketKind::Input,
+                            0,
+                            token,
+                            touch_move,
                             &mut pkt,
                         );
                         let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
