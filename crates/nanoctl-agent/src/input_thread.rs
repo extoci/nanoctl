@@ -9,6 +9,48 @@ use std::time::{Duration, Instant};
 use crate::udp_transport::{PacketKind, decode_packet};
 
 const MAX_SPIN_US: u64 = 10_000;
+const INPUT_RECV_BUF_TIERS: [usize; 3] = [1024 * 1024, 512 * 1024, 256 * 1024];
+/// DSCP EF (46 << 2 = 0xB8): Expedited Forwarding / WMM AC_VO.
+#[cfg(not(target_os = "windows"))]
+const INPUT_UDP_DSCP_EF_TOS: u32 = 0xB8;
+/// Check `Instant::now()` once every 32 WouldBlock polls during active spin to
+/// avoid back-to-back clock reads without materially extending the spin window.
+const SPIN_CLOCK_CHECK_STRIDE: u32 = 32;
+
+fn tune_input_socket(socket: &UdpSocket, ipv4: bool) {
+    let sock = socket2::SockRef::from(socket);
+    for size in INPUT_RECV_BUF_TIERS {
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if ipv4 {
+            let _ = sock.set_tos_v4(INPUT_UDP_DSCP_EF_TOS);
+        } else {
+            let _ = sock.set_tclass_v6(INPUT_UDP_DSCP_EF_TOS);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+        let service_type = NET_SERVICE_TYPE_VO;
+        unsafe {
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service_type).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let _ = ipv4;
+}
 
 fn config(port: &str, spin_us: Option<&str>) -> Option<(u16, Duration)> {
     let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
@@ -153,6 +195,7 @@ fn spawn_receiver(
 ) -> std::io::Result<InputReceiverThread> {
     let address = socket.local_addr()?;
     let bind_ip = address.ip();
+    tune_input_socket(&socket, bind_ip.is_ipv4());
     let wake_ip = if bind_ip.is_unspecified() {
         if bind_ip.is_ipv4() {
             "127.0.0.1"
@@ -185,8 +228,21 @@ fn spawn_receiver(
             let spin_enabled = !capped_spin.is_zero();
             let mut hot_until = Instant::now();
             let mut blocking = false;
+            let mut spinning = false;
+            let mut spin_polls: u32 = 0;
             while !thread_stop.stopped.load(Ordering::Acquire) {
-                let should_block = !spin_enabled || Instant::now() >= hot_until;
+                let should_block = if !spin_enabled || !spinning {
+                    true
+                } else if spin_polls.is_multiple_of(SPIN_CLOCK_CHECK_STRIDE) {
+                    if Instant::now() >= hot_until {
+                        spinning = false;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if blocking != should_block {
                     if socket.set_nonblocking(!should_block).is_err() {
                         break;
@@ -203,9 +259,12 @@ fn spawn_receiver(
                         }) && spin_enabled
                         {
                             hot_until = Instant::now() + capped_spin;
+                            spinning = true;
+                            spin_polls = 1;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        spin_polls = spin_polls.wrapping_add(1);
                         std::hint::spin_loop();
                     }
                     // An ICMP reply to an earlier HelloAck/Pong can surface
@@ -838,5 +897,35 @@ mod tests {
             p(&old_us, 95) / p(&new_us, 95).max(0.1),
             old_us[old_us.len() - 1] / new_us[new_us.len() - 1].max(0.1),
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn tune_input_socket_sets_dscp_ef_and_macos_vo_service_type() {
+        let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tune_input_socket(&v4, true);
+        let sock4 = socket2::SockRef::from(&v4);
+        assert_eq!(sock4.tos_v4().unwrap(), INPUT_UDP_DSCP_EF_TOS);
+        assert!(sock4.recv_buffer_size().unwrap() >= 256 * 1024);
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    v4.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    SO_NET_SERVICE_TYPE,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(val, NET_SERVICE_TYPE_VO);
+        }
     }
 }
