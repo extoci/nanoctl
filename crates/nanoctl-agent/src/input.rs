@@ -428,14 +428,14 @@ mod mac_send {
         Ok(())
     }
 
-    const WHEEL_CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+    const CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
 
-    pub(super) fn wheel_cursor_matches(x: i32, y: i32) -> bool {
+    pub(super) fn cursor_matches(x: i32, y: i32) -> bool {
         let now = std::time::Instant::now();
         if let Some(mut cached) = CURSOR_CACHE.get()
             && cached.x == f64::from(x)
             && cached.y == f64::from(y)
-            && now.saturating_duration_since(cached.synced_at) < WHEEL_CURSOR_MATCH_TTL
+            && now.saturating_duration_since(cached.synced_at) < CURSOR_MATCH_TTL
         {
             cached.synced_at = now;
             CURSOR_CACHE.set(Some(cached));
@@ -444,8 +444,8 @@ mod mac_send {
         false
     }
 
-    pub(super) fn move_abs_for_wheel(x: i32, y: i32, state: MacPointerState) -> Result<()> {
-        if wheel_cursor_matches(x, y) {
+    pub(super) fn move_abs_if_needed(x: i32, y: i32, state: MacPointerState) -> Result<()> {
+        if cursor_matches(x, y) {
             return Ok(());
         }
         move_abs(x, y, state)
@@ -775,18 +775,18 @@ mod mac_send {
         }
 
         #[test]
-        fn wheel_cursor_matches_skips_redundant_warp_on_stationary_scroll() {
+        fn cursor_matches_skips_redundant_warp_on_stationary_scroll_and_click() {
             CURSOR_CACHE.set(None);
-            assert!(!wheel_cursor_matches(400, 300));
+            assert!(!cursor_matches(400, 300));
             record_absolute_cursor(400, 300);
-            assert!(wheel_cursor_matches(400, 300));
-            assert!(!wheel_cursor_matches(401, 300));
+            assert!(cursor_matches(400, 300));
+            assert!(!cursor_matches(401, 300));
             CURSOR_CACHE.set(Some(CachedCursor {
                 x: 400.0,
                 y: 300.0,
                 synced_at: std::time::Instant::now() - std::time::Duration::from_millis(60),
             }));
-            assert!(!wheel_cursor_matches(400, 300));
+            assert!(!cursor_matches(400, 300));
         }
 
         #[test]
@@ -1056,7 +1056,7 @@ mod win_send {
         refreshed: std::time::Instant,
     }
 
-    const WHEEL_CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
+    const CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
 
     thread_local! {
         static VIRTUAL_SCREEN: std::cell::Cell<Option<VirtualScreenCache>> =
@@ -1108,13 +1108,13 @@ mod win_send {
         Ok(())
     }
 
-    pub fn move_abs_for_wheel(x: i32, y: i32) -> Result<()> {
+    pub fn move_abs_if_needed(x: i32, y: i32) -> Result<()> {
         let now = std::time::Instant::now();
         let matched = LAST_ABS_CURSOR.with(|cell| {
             if let Some((cx, cy, at)) = cell.get()
                 && cx == x
                 && cy == y
-                && now.saturating_duration_since(at) < WHEEL_CURSOR_MATCH_TTL
+                && now.saturating_duration_since(at) < CURSOR_MATCH_TTL
             {
                 cell.set(Some((x, y, now)));
                 true
@@ -1144,6 +1144,7 @@ mod win_send {
 
     /// Relative mouse motion in desktop pixels, used by pointer-lock/game mouse mode.
     pub fn move_rel(dx: i32, dy: i32) -> Result<()> {
+        LAST_ABS_CURSOR.with(|cell| cell.set(None));
         send(&event(MOUSEEVENTF_MOVE, 0, dx, dy))
     }
 
@@ -2028,7 +2029,7 @@ impl InputController {
             }
             PointerAction::Down => {
                 if !at_current {
-                    self.move_to(x, y)?;
+                    self.move_to_if_needed(x, y)?;
                 }
                 let button = map_button(button)?;
                 self.press_button(button, Direction::Press)?;
@@ -2038,7 +2039,7 @@ impl InputController {
             }
             PointerAction::Up => {
                 if !at_current {
-                    self.move_to(x, y)?;
+                    self.move_to_if_needed(x, y)?;
                 }
                 let button = map_button(button)?;
                 self.held_buttons.remove(&button);
@@ -2050,7 +2051,7 @@ impl InputController {
                 // Legacy wheel packets position the cursor first. Game mouse
                 // packets scroll at its current position without warping it.
                 if !at_current {
-                    self.move_to_for_wheel(x, y)?;
+                    self.move_to_if_needed(x, y)?;
                 }
                 self.wheel_xy(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0))?;
             }
@@ -2102,7 +2103,7 @@ impl InputController {
         }
     }
 
-    fn move_to_for_wheel(&mut self, x: i32, y: i32) -> Result<()> {
+    fn move_to_if_needed(&mut self, x: i32, y: i32) -> Result<()> {
         #[cfg(test)]
         if let Some(mock) = self.enigo.mock() {
             mock(test_injection::Event::MoveTo(x, y));
@@ -2110,11 +2111,11 @@ impl InputController {
         }
         #[cfg(target_os = "windows")]
         {
-            win_send::move_abs_for_wheel(x, y)
+            win_send::move_abs_if_needed(x, y)
         }
         #[cfg(target_os = "macos")]
         {
-            mac_send::move_abs_for_wheel(x, y, self.mac_pointer_state)
+            mac_send::move_abs_if_needed(x, y, self.mac_pointer_state)
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
