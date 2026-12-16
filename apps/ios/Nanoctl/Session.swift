@@ -37,18 +37,21 @@ final class DirectUdpTransportSlot: @unchecked Sendable {
         lock.withLock { $0.gamepadSequence = 0 }
     }
 
-    func currentGamepadSequence() -> UInt8 {
-        lock.withLock { $0.gamepadSequence }
-    }
-
-    func advanceGamepadSequence() {
-        lock.withLock { $0.gamepadSequence &+= 1 }
+    /// Atomically reserves and advances the shared monotonic gamepad sequence
+    /// number so MainActor full/fallback sends and off-main sparse UDP sends
+    /// can never assign the same sequence to two reports.
+    func reserveGamepadSequence() -> UInt8 {
+        lock.withLock { state in
+            let seq = state.gamepadSequence
+            state.gamepadSequence &+= 1
+            return seq
+        }
     }
 
     /// Sends a sparse gamepad report straight over UDP from a `.userInteractive`
     /// controller queue, sharing the monotonic sequence counter with `Session`.
     func sendSparseGamepad(_ report: GamepadMessage) -> Bool {
-        guard !report.pads.isEmpty else { return false }
+        guard !report.pads.isEmpty, report.pads.count <= 4 else { return false }
         let target: (UdpTransport, UInt8)? = lock.withLock { state in
             guard let udp = state.udp, state.gamepadAllowed else { return nil }
             let seq = state.gamepadSequence
@@ -823,14 +826,13 @@ final class Session {
             if !report.pads.isEmpty { refreshGamepadAvailability() }
             return false
         }
-        let sequence = directUdpSlot.currentGamepadSequence()
+        guard inputReady else { return false }
+        let sequence = directUdpSlot.reserveGamepadSequence()
         let wire = sparse ? report.sparseBinary(sequence: sequence) : report.binary(sequence: sequence)
         guard let data = wire else { return false }
         let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
         gamepadSamples.record(report, sequence: sequence, bytes: data.count, sparse: sparse, accepted: accepted)
-        guard accepted else { return false }
-        directUdpSlot.advanceGamepadSequence()
-        return true
+        return accepted
     }
 
     /// A locally paired controller can precede host driver readiness. Retry

@@ -354,16 +354,35 @@ final class DirectGamepadBridgeTests: XCTestCase {
 
     func testDirectUdpSlotSharesGamepadSequenceAndGatesReadiness() {
         let slot = DirectUdpTransportSlot()
-        XCTAssertEqual(slot.currentGamepadSequence(), 0)
-        slot.advanceGamepadSequence()
-        XCTAssertEqual(slot.currentGamepadSequence(), 1)
+        XCTAssertEqual(slot.reserveGamepadSequence(), 0)
+        XCTAssertEqual(slot.reserveGamepadSequence(), 1)
         slot.resetGamepadSequence()
-        XCTAssertEqual(slot.currentGamepadSequence(), 0)
 
         let report = GamepadMessage(pads: [[0, 0x1000, 0, 0, 0, 0, 0, 0]])
         // No active UDP transport -> returns false and does not advance sequence.
         XCTAssertFalse(slot.sendSparseGamepad(report))
-        XCTAssertEqual(slot.currentGamepadSequence(), 0)
+        XCTAssertEqual(slot.reserveGamepadSequence(), 0)
         XCTAssertFalse(slot.sendGamepadMotion(slot: 0, sensor: .gyro, timestampUs: 100, x: 1, y: 2, z: 3))
+    }
+
+    func testAtomicSequenceReservationPreventsMainAndDirectQueueCollisions() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: 9, tokenHex: "0102030405060708"))
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
+
+        let neutral = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]])
+        var collisions = 0
+        for _ in 0..<256 {
+            let mainSeq = slot.reserveGamepadSequence()
+            XCTAssertTrue(slot.sendSparseGamepad(neutral))
+            let nextMainSeq = slot.reserveGamepadSequence()
+            let directSeq = nextMainSeq &- 1
+            if directSeq == mainSeq {
+                collisions += 1
+            }
+            XCTAssertEqual(directSeq, mainSeq &+ 1)
+        }
+        XCTAssertEqual(collisions, 0)
     }
 }
