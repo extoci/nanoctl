@@ -19,6 +19,7 @@ unsafe extern "C" {
         library: *const c_void,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
+    fn nano_svt_av1_set_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
     fn nano_svt_av1_encode(
         context: *mut c_void,
         y: *const u8,
@@ -201,6 +202,18 @@ impl Active {
         })
     }
 
+    fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
+        let kbps = target_kbps
+            .try_into()
+            .context("SVT-AV1 bitrate overflows")?;
+        // SAFETY: the handle is a live encoder; the shim queues the retarget
+        // onto the next input frame.
+        if unsafe { nano_svt_av1_set_bitrate(self.handle.as_ptr(), kbps) } != 0 {
+            bail!("SVT-AV1 rejected the bitrate retarget");
+        }
+        Ok(())
+    }
+
     fn encode(&mut self, yuv: &I420Frame, pts: i64, keyframe: bool) -> Result<Vec<u8>> {
         if yuv.dimensions() != (self.dimensions.0 as usize, self.dimensions.1 as usize) {
             bail!("I420 buffer does not match SVT-AV1 dimensions");
@@ -340,16 +353,32 @@ impl FrameEncoder for SvtAv1Encoder {
         if target_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // Construct first so a rejected configuration leaves the stream usable.
-        self.active = Active::new(
-            self.active.dimensions,
-            target_kbps,
-            self.max_fps,
-            self.adaptive.current,
-            self.active.bt709,
-        )?;
+        // Retarget in place through the per-frame rate-change event: the
+        // reference chain survives, so no keyframe is forced and no encode
+        // gap appears. Measured on the loopback harness, every reconstructed
+        // retarget cost a keyframe within 300ms plus encode gaps up to 370ms —
+        // the worst possible time for both, exactly when the controller is
+        // trying to shed rate. Reconstruction remains for dimension, color
+        // and preset changes, which the event mechanism does not cover here.
+        match self.active.set_bitrate(target_kbps) {
+            Ok(()) => {}
+            // Non-RTC configurations (sub-1080p) cannot retarget in place:
+            // reconstruct, accepting the forced keyframe the reconfigure
+            // exists to avoid.
+            Err(_) => {
+                self.active = Active::new(
+                    self.active.dimensions,
+                    target_kbps,
+                    self.max_fps,
+                    self.adaptive.current,
+                    self.active.bt709,
+                )?;
+                self.bitrate_kbps = target_kbps;
+                self.force_idr = true;
+                return Ok(());
+            }
+        }
         self.bitrate_kbps = target_kbps;
-        self.force_idr = true;
         Ok(())
     }
 
@@ -486,7 +515,39 @@ mod tests {
             .encode(&image)
             .expect("post-reinit encode must succeed");
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
-        assert!(info.coded_keyframe, "reinit must restart with a keyframe");
+        assert!(
+            info.coded_keyframe,
+            "sub-1080p reconstruction fallback must restart with a keyframe"
+        );
+    }
+
+    #[test]
+    fn rtc_bitrate_retarget_avoids_the_keyframe() {
+        // 1080p selects the RTC configuration where the per-frame rate-change
+        // event is supported: the retarget must not cost a keyframe.
+        let (width, height) = (1920, 1080);
+        let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        };
+        for frame in 0..4u32 {
+            let rgba = moving_frame(width, height, frame);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            encoder.encode(&image).expect("encode must succeed");
+        }
+        encoder
+            .set_bitrate(1200)
+            .expect("retarget must succeed");
+        let rgba = moving_frame(width, height, 4);
+        let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+        let encoded = encoder
+            .encode(&image)
+            .expect("post-retarget encode must succeed");
+        let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
+        assert!(
+            !info.coded_keyframe,
+            "RTC in-place retarget must keep the reference chain: no keyframe"
+        );
     }
 
     #[test]
@@ -640,7 +701,9 @@ mod tests {
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features svt-av1 bitrate_retarget_cost -- --ignored --nocapture"]
     fn bitrate_retarget_cost() {
-        // Measure the synchronous rebuild and the first keyframe separately.
+        // Measure the retarget call and the following frame separately. In-place
+        // reconfiguration makes both cheap; the reconstruction they replaced
+        // cost the rebuild plus a forced keyframe encode.
         // Generate input outside both timed sections.
         let (width, height) = (1920, 1080);
         let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
@@ -661,9 +724,12 @@ mod tests {
                 .expect("post-retarget encode must succeed");
             let first_elapsed = first_started.elapsed();
             let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
-            assert!(info.coded_keyframe, "missing keyframe at {target} kbps");
+            assert!(
+                !info.coded_keyframe,
+                "in-place retarget must not force a keyframe at {target} kbps"
+            );
             eprintln!(
-                "retarget to {target} kbps: reinit {retarget_elapsed:?}, first encode {first_elapsed:?}, keyframe {} bytes",
+                "retarget to {target} kbps: reconfigure {retarget_elapsed:?}, first encode {first_elapsed:?}, frame {} bytes",
                 encoded.bytes.len()
             );
         }

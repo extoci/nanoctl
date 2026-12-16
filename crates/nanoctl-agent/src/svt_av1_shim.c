@@ -49,6 +49,13 @@ typedef struct {
     uint8_t *output;
     size_t output_capacity;
     int width, height, kbps, fps, preset;
+    int rtc;
+    /* Bitrate retarget queued by nano_svt_av1_set_bitrate: attached to the next
+       input as a RATE_CHANGE_EVENT private-data node so the rate control
+       follows without reconstructing the encoder or forcing a keyframe. */
+    int pending_kbps;
+    SvtAv1RateInfo rate_info;
+    EbPrivDataNode rate_node;
 } NanoSvtAv1;
 
 #define RESOLVE(field, name)                                                   \
@@ -128,6 +135,7 @@ static int configure(NanoSvtAv1 *context, int realtime) {
     int tune = env_int("NANOCTL_SVT_AV1_TUNE", -1);
     if (tune >= 0) c->tune = (uint8_t)tune;
     c->rtc = realtime != 0;
+    context->rtc = realtime != 0;
     /* Rate-control latency shaping: the VBV buffer bounds how many milliseconds
        of bits the encoder may bank or borrow. Large defaults let keyframes and
        hard scenes spike far above the link budget; interactive streaming wants
@@ -263,6 +271,18 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
     context->input.pic_type = EB_AV1_INTER_PICTURE;
     if (keyframe) context->input.pic_type = EB_AV1_KEY_PICTURE;
     context->input.flags = 0;
+    context->input.p_app_private = NULL;
+    if (context->pending_kbps > 0) {
+        context->rate_info.seq_qp = 0;
+        context->rate_info.target_bit_rate = (uint32_t)context->pending_kbps * 1000;
+        context->rate_node.node_type = RATE_CHANGE_EVENT;
+        context->rate_node.data = &context->rate_info;
+        context->rate_node.size = sizeof(context->rate_info);
+        context->rate_node.next = NULL;
+        context->input.p_app_private = &context->rate_node;
+        context->kbps = context->pending_kbps;
+        context->pending_kbps = 0;
+    }
     if (context->send_picture(context->handle, &context->input) != EB_ErrorNone) return -2;
 
     EbBufferHeaderType *packet = NULL;
@@ -288,4 +308,17 @@ int nano_svt_av1_encode(NanoSvtAv1 *context, const uint8_t *y, const uint8_t *u,
     context->release_out_buffer(&packet);
     *bytes = context->output;
     return (int)length;
+}
+
+/* Queues a bitrate retarget for the next input frame. The rate change rides
+   the documented RATE_CHANGE_EVENT private-data mechanism, so the reference
+   chain survives: no encoder reconstruction, no forced keyframe, no encode
+   gap. Returns 0 on success. */
+int nano_svt_av1_set_bitrate(NanoSvtAv1 *context, int kbps) {
+    if (!context || kbps <= 0) return -1;
+    /* The library errors out of a rate-change event unless the encoder runs
+       RTC low-delay CBR; callers fall back to reconstruction then. */
+    if (!context->rtc) return -2;
+    context->pending_kbps = kbps;
+    return 0;
 }
