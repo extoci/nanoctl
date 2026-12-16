@@ -3401,6 +3401,11 @@ impl UdpControls {
         if self.revoked.load(Ordering::Acquire) {
             return true;
         }
+        if let Some(input) = &self.input
+            && input.is_duplicate_sequenced_input(bytes)
+        {
+            return true;
+        }
         if reliable {
             if let Some(enabled) = crate::session_input::parse_audio_enabled(bytes) {
                 self.audio_enabled.send_replace(enabled);
@@ -3418,9 +3423,6 @@ impl UdpControls {
             }
         }
         if let Some(input) = &self.input {
-            if input.is_duplicate_sequenced_input(bytes) {
-                return true;
-            }
             let allow_reliable = reliable
                 || bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT);
             if allow_reliable && input.try_fast_reliable_input(bytes) {

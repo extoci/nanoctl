@@ -20,7 +20,12 @@ pub fn backend() -> Option<Backend> {
 }
 
 pub fn parse(bytes: &[u8]) -> Option<String> {
-    if bytes.len() >= crate::session_input::MAX_CONTROL_MESSAGE_BYTES {
+    if bytes.len() >= crate::session_input::MAX_CONTROL_MESSAGE_BYTES
+        || !matches!(
+            bytes.first().copied(),
+            Some(b'{' | b' ' | b'\t' | b'\r' | b'\n')
+        )
+    {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;

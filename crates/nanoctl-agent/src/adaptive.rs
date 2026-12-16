@@ -75,7 +75,11 @@ impl ViewerLimits {
             #[serde(flatten)]
             limits: ViewerLimits,
         }
-        if !data.windows(9).any(|window| window == b"\"quality\"") {
+        if !matches!(
+            data.first().copied(),
+            Some(b'{' | b' ' | b'\t' | b'\r' | b'\n')
+        ) || !data.windows(9).any(|window| window == b"\"quality\"")
+        {
             return None;
         }
         let envelope: Envelope = serde_json::from_slice(data).ok()?;
