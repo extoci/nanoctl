@@ -215,8 +215,8 @@ final class TouchGestures {
                 let sensitivity = CGFloat(pointerSensitivity)
                 cursor = CGPoint(x: clamp(cursor.x + (sample.x - previous.x) / area.width * gain * sensitivity),
                                  y: clamp(cursor.y + (sample.y - previous.y) / area.height * gain * sensitivity))
-                onCursor?(cursor)
                 emit("move")
+                onCursor?(cursor)
             }
             return
         }
@@ -348,8 +348,8 @@ final class TouchGestures {
     private func locate(_ point: CGPoint) {
         guard let area = geometry(), area.width > 0, area.height > 0 else { return }
         cursor = CGPoint(x: clamp((point.x - area.minX) / area.width), y: clamp((point.y - area.minY) / area.height))
-        onCursor?(cursor)
         emit("move")
+        onCursor?(cursor)
     }
 
     private func emit(_ action: String, _ button: Int = 0) {

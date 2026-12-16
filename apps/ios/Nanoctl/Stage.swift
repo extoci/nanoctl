@@ -344,11 +344,13 @@ final class Stage: UIView {
         surface.mouseGeometry = { [weak self] in self?.inputGeometry() }
         surface.sendMouse = { [weak self] event in
             guard let self else { return }
-            self.mouseActive = true
-            self.gestures.cursor = CGPoint(x: event.x, y: event.y)
-            self.placeCursor()
             self.desktop?.session.sendPointer(x: event.x, y: event.y, action: event.action, button: event.button,
                                               deltaX: event.deltaX, deltaY: event.deltaY)
+            self.gestures.cursor = CGPoint(x: event.x, y: event.y)
+            if !self.mouseActive {
+                self.mouseActive = true
+                self.placeCursor()
+            }
         }
         gestures.onCursor = { [weak self] _ in self?.placeCursor() }
         gestures.onContact = { [weak self] contacting in self?.setCursorContact(contacting) }
@@ -516,9 +518,10 @@ final class Stage: UIView {
     }
 
     private func placeCursor() {
-        cursor.isHidden = mouseMode == .game || mouseActive || gestures.mode != .trackpad || external
+        let hidden = mouseMode == .game || mouseActive || gestures.mode != .trackpad || external
             || desktop?.hasVideo != true || desktop?.session.inputReady != true
-        guard !cursor.isHidden, let area = inputGeometry() else { return }
+        if cursor.isHidden != hidden { cursor.isHidden = hidden }
+        guard !hidden, let area = inputGeometry() else { return }
         cursor.center = surface.convert(CGPoint(x: area.minX + gestures.cursor.x * area.width,
                                                 y: area.minY + gestures.cursor.y * area.height), to: self)
     }
