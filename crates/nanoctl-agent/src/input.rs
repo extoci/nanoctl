@@ -55,6 +55,8 @@ mod mac_send {
     pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     pub const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
@@ -299,20 +301,111 @@ mod mac_send {
         Ok(current)
     }
 
-    fn button_event_type(button: Button, press: bool) -> (u32, u32) {
+    const DOUBLE_CLICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+    const DOUBLE_CLICK_MAX_DISTANCE_SQ: f64 = 25.0; // 5px radius
+
+    #[derive(Clone, Copy)]
+    struct ClickEntry {
+        count: i64,
+        last_press_at: Option<std::time::Instant>,
+        x: f64,
+        y: f64,
+    }
+
+    impl ClickEntry {
+        const EMPTY: Self = Self {
+            count: 1,
+            last_press_at: None,
+            x: 0.0,
+            y: 0.0,
+        };
+    }
+
+    struct ClickTracker {
+        entries: [ClickEntry; 3],
+    }
+
+    impl ClickTracker {
+        const fn new() -> Self {
+            Self {
+                entries: [ClickEntry::EMPTY; 3],
+            }
+        }
+
+        fn next(
+            &mut self,
+            button: Button,
+            press: bool,
+            target: CGPoint,
+            now: std::time::Instant,
+        ) -> i64 {
+            let entry = &mut self.entries[click_slot(button)];
+            if press {
+                let within_time = entry
+                    .last_press_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < DOUBLE_CLICK_INTERVAL);
+                let dx = target.x - entry.x;
+                let dy = target.y - entry.y;
+                let within_distance = dx * dx + dy * dy <= DOUBLE_CLICK_MAX_DISTANCE_SQ;
+                entry.count = if within_time && within_distance {
+                    entry.count.saturating_add(1)
+                } else {
+                    1
+                };
+                entry.last_press_at = Some(now);
+                entry.x = target.x;
+                entry.y = target.y;
+            }
+            entry.count
+        }
+    }
+
+    static CLICK_TRACKER: std::sync::Mutex<ClickTracker> =
+        std::sync::Mutex::new(ClickTracker::new());
+
+    fn click_slot(button: Button) -> usize {
+        match button {
+            Button::Left => 0,
+            Button::Right => 1,
+            _ => 2,
+        }
+    }
+
+    fn next_click_state(
+        button: Button,
+        press: bool,
+        target: CGPoint,
+        now: std::time::Instant,
+    ) -> i64 {
+        let mut tracker = CLICK_TRACKER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        tracker.next(button, press, target, now)
+    }
+
+    fn button_event_type(button: Button, press: bool) -> (u32, u32, Option<i64>) {
         match (button, press) {
-            (Button::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
-            (Button::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
-            (Button::Right, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
-            (Button::Right, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
-            (_, true) => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
-            (_, false) => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
+            (Button::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT, None),
+            (Button::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, None),
+            (Button::Right, true) => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT, None),
+            (Button::Right, false) => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT, None),
+            (_, true) => (
+                K_CG_EVENT_OTHER_MOUSE_DOWN,
+                K_CG_MOUSE_BUTTON_CENTER,
+                Some(2),
+            ),
+            (_, false) => (
+                K_CG_EVENT_OTHER_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_CENTER,
+                Some(2),
+            ),
         }
     }
 
     fn button_event(button: Button, press: bool, state: MacPointerState) -> Result<OwnedEvent> {
         let target = cached_cursor()?;
-        let (event_type, cg_button) = button_event_type(button, press);
+        let click_state = next_click_state(button, press, target, std::time::Instant::now());
+        let (event_type, cg_button, button_number) = button_event_type(button, press);
         let event = unsafe {
             let ev = EVENT_SOURCE
                 .with(|source| CGEventCreateMouseEvent(source.0, event_type, target, cg_button));
@@ -320,6 +413,10 @@ mod mac_send {
             OwnedEvent(ev)
         };
         unsafe {
+            if let Some(button_number) = button_number {
+                CGEventSetIntegerValueField(event.0, K_CG_MOUSE_EVENT_BUTTON_NUMBER, button_number);
+            }
+            CGEventSetIntegerValueField(event.0, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
             CGEventSetFlags(event.0, state.flags());
         }
         Ok(event)
@@ -492,6 +589,55 @@ mod mac_send {
                 flags & K_CG_EVENT_FLAG_COMMAND,
                 0,
                 "Command flag must be preserved for Cmd+Scroll"
+            );
+        }
+
+        #[test]
+        fn button_event_tracks_double_and_triple_click_state_and_middle_button_number() {
+            let mut tracker = ClickTracker::new();
+            let t0 = std::time::Instant::now();
+            let p = CGPoint { x: 200.0, y: 300.0 };
+
+            assert_eq!(tracker.next(Button::Left, true, p, t0), 1);
+            assert_eq!(
+                tracker.next(Button::Left, false, p, t0 + std::time::Duration::from_millis(20)),
+                1
+            );
+            assert_eq!(
+                tracker.next(Button::Left, true, p, t0 + std::time::Duration::from_millis(120)),
+                2
+            );
+            assert_eq!(
+                tracker.next(Button::Left, false, p, t0 + std::time::Duration::from_millis(140)),
+                2
+            );
+            assert_eq!(
+                tracker.next(Button::Left, true, p, t0 + std::time::Duration::from_millis(240)),
+                3
+            );
+            // Moving beyond 5px resets click count to 1.
+            let far = CGPoint { x: 240.0, y: 300.0 };
+            assert_eq!(
+                tracker.next(Button::Left, true, far, t0 + std::time::Duration::from_millis(260)),
+                1
+            );
+            // Exceeding the 500ms double-click interval resets click count to 1.
+            assert_eq!(
+                tracker.next(Button::Left, true, far, t0 + std::time::Duration::from_millis(900)),
+                1
+            );
+
+            // CGEvent carries both click state (>= 1) and middle button number (2).
+            record_absolute_cursor(200, 300);
+            let state = MacPointerState::default();
+            let left = button_event(Button::Left, true, state).unwrap();
+            assert!(
+                unsafe { CGEventGetIntegerValueField(left.0, K_CG_MOUSE_EVENT_CLICK_STATE) } >= 1
+            );
+            let mid = button_event(Button::Middle, true, state).unwrap();
+            assert_eq!(
+                unsafe { CGEventGetIntegerValueField(mid.0, K_CG_MOUSE_EVENT_BUTTON_NUMBER) },
+                2
             );
         }
 
@@ -841,7 +987,7 @@ mod mac_send {
                         black_box(ev.0);
                     } else {
                         let loc = query_windowserver_cursor().unwrap();
-                        let (event_type, cg_button) = button_event_type(Button::Left, press);
+                        let (event_type, cg_button, _) = button_event_type(Button::Left, press);
                         let ev = unsafe {
                             let raw = EVENT_SOURCE.with(|source| {
                                 CGEventCreateMouseEvent(source.0, event_type, loc, cg_button)
