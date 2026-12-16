@@ -1248,6 +1248,9 @@ impl SessionInput {
         if !is_gamepad_wire_message(bytes) {
             return None;
         }
+        if !crate::input::valid_udp_input(bytes) {
+            return Some(false);
+        }
         let motion = matches!(bytes.first(), Some(2 | 12 | 17))
             || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
         gamepad.try_push_sync(bytes, !motion)
@@ -3773,6 +3776,34 @@ mod tests {
         // Revocation must gate inline positioned dispatch
         revoked.store(true, Ordering::Release);
         assert!(!session.try_fast_positioned_input(&wheel_pos, false));
+
+        let _ = shutdown_tx.send(true);
+        drop(session);
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn try_fast_gamepad_rejects_malformed_packets() {
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(|_| {})),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (session, tasks) = SessionInput::start(input, display, fb_rx, shutdown_rx, revoked);
+
+        // Truncated/malformed gamepad packets must be rejected (Some(false)), never enqueued.
+        if session.gamepad.is_some() {
+            assert_eq!(session.try_fast_gamepad(&[2]), Some(false));
+            assert_eq!(session.try_fast_gamepad(&[16]), Some(false));
+            assert_eq!(session.try_fast_gamepad(&[17, 0]), Some(false));
+        }
+        // Non-gamepad packets must return None so other lanes handle them.
+        assert_eq!(session.try_fast_gamepad(&[14, 1, 0, 1, 0]), None);
 
         let _ = shutdown_tx.send(true);
         drop(session);
