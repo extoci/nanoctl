@@ -715,12 +715,9 @@ pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
 }
 #[inline]
 fn compact_f64_stack(value: f64) -> ([u8; 8], usize) {
-    let b = value.to_be_bytes();
-    let mut len = 8;
-    while len > 0 && b[len - 1] == 0 {
-        len -= 1;
-    }
-    (b, len)
+    let bits = value.to_bits();
+    let len = 8 - (bits.trailing_zeros() as usize / 8);
+    (bits.to_be_bytes(), len)
 }
 #[inline]
 pub fn encode_wheel_stack(x: f64, y: f64, dx: f64, dy: f64) -> ([u8; 24], usize) {
@@ -1165,5 +1162,31 @@ mod tests {
             "[desktop-zero-alloc-encode] N={N} pointer+wheel pairs: old_vec={old_ns:.1}ns/pair new_stack={new_ns:.1}ns/pair ({:.1}x faster, 7 allocs -> 0 allocs)",
             old_ns / new_ns.max(0.01),
         );
+    }
+
+    #[test]
+    fn compact_f64_stack_matches_byte_strip_for_edge_cases() {
+        for value in [
+            0.0_f64,
+            -0.0_f64,
+            1.0,
+            -120.0,
+            0.5,
+            -12.5,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            std::f64::consts::PI,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let expected_bytes = value.to_be_bytes();
+            let mut expected_len = 8;
+            while expected_len > 0 && expected_bytes[expected_len - 1] == 0 {
+                expected_len -= 1;
+            }
+            let (got_bytes, got_len) = compact_f64_stack(value);
+            assert_eq!(got_bytes, expected_bytes);
+            assert_eq!(got_len, expected_len, "mismatch for {value:?}");
+        }
     }
 }
