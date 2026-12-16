@@ -3397,7 +3397,7 @@ impl UdpControls {
             if reliable {
                 input.send(Bytes::copy_from_slice(bytes), true).await;
             } else {
-                input.udp_sender().send(bytes).await;
+                input.send_udp(bytes).await;
             }
         } else if reliable && bytes.first() == Some(&10) {
             // Display selection also belongs to view-only sessions.

@@ -1087,6 +1087,21 @@ impl SessionInput {
         let _ = admit_input_message(sender, bytes).await;
     }
 
+    pub(crate) async fn send_udp(&self, bytes: &[u8]) -> bool {
+        if !crate::input::valid_udp_input(bytes) {
+            return false;
+        }
+        admit_udp_bytes(
+            &self.reliable,
+            &self.motion,
+            self.gamepad.as_ref(),
+            &self.sequenced_next,
+            &self.revoked,
+            bytes,
+        )
+        .await
+    }
+
     pub(crate) fn udp_sender(&self) -> UdpInputSender {
         UdpInputSender {
             reliable: self.reliable.clone(),
@@ -1121,6 +1136,32 @@ fn is_duplicate_sequenced_input(bytes: &[u8], next: &AtomicU32) -> bool {
 }
 
 #[cfg(any(feature = "media", test))]
+async fn admit_udp_bytes(
+    reliable: &InputSender,
+    motion_sender: &InputSender,
+    #[cfg(feature = "media")] gamepad: Option<&GamepadSender>,
+    sequenced_next: &AtomicU32,
+    revoked: &AtomicBool,
+    bytes: &[u8],
+) -> bool {
+    if revoked.load(Ordering::Acquire) || is_duplicate_sequenced_input(bytes, sequenced_next) {
+        return false;
+    }
+    // Only replaceable motion and bounded gamepad reports use this lane.
+    // Keys, clicks, releases, wheel steps and touch transitions are events.
+    let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
+        || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
+    #[cfg(feature = "media")]
+    if let Some(gamepad) = gamepad
+        && is_gamepad_wire_message(bytes)
+    {
+        return gamepad.push(bytes, !motion).await;
+    }
+    let sender = if motion { motion_sender } else { reliable };
+    admit_input_packet(sender, InputPacket::from_slice(bytes)).await == InputAdmission::Accepted
+}
+
+#[cfg(any(feature = "media", test))]
 impl UdpInputSender {
     #[cfg(feature = "media")]
     pub(crate) async fn send(&self, bytes: &[u8]) -> bool {
@@ -1131,23 +1172,16 @@ impl UdpInputSender {
     }
 
     pub(crate) async fn admit(&self, bytes: &[u8]) -> bool {
-        if self.revoked.load(Ordering::Acquire)
-            || is_duplicate_sequenced_input(bytes, &self.sequenced_next)
-        {
-            return false;
-        }
-        // Only replaceable motion and bounded gamepad reports use this lane.
-        // Keys, clicks, releases, wheel steps and touch transitions are events.
-        let motion = matches!(bytes.first(), Some(1 | 2 | 11 | 12 | 14 | 17))
-            || (bytes.first() == Some(&16) && bytes.get(3) == Some(&1));
-        #[cfg(feature = "media")]
-        if let Some(gamepad) = &self.gamepad
-            && is_gamepad_wire_message(bytes)
-        {
-            return gamepad.push(bytes, !motion).await;
-        }
-        let sender = if motion { &self.motion } else { &self.reliable };
-        admit_input_packet(sender, InputPacket::from_slice(bytes)).await == InputAdmission::Accepted
+        admit_udp_bytes(
+            &self.reliable,
+            &self.motion,
+            #[cfg(feature = "media")]
+            self.gamepad.as_ref(),
+            &self.sequenced_next,
+            &self.revoked,
+            bytes,
+        )
+        .await
     }
 }
 
@@ -2905,5 +2939,95 @@ mod tests {
             last = seq;
         }
         assert_eq!(last, 549u16 as u8);
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    async fn send_udp_matches_udp_sender_routing_and_validation() {
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::new().unwrap(),
+        ));
+        let sequenced_next = input.lock().unwrap().sequenced_next_shared();
+        let (reliable_tx, mut reliable_rx) = tokio::sync::mpsc::channel(8);
+        let (motion_tx, motion_rx) = motion_channel();
+        let session = SessionInput {
+            reliable: InputSender::Reliable(ReliableInputSender::new(reliable_tx)),
+            motion: InputSender::Motion(Box::new(motion_tx)),
+            gamepad: None,
+            input,
+            sequenced_next,
+            revoked: Arc::new(AtomicBool::new(false)),
+        };
+        let mut motion_rx = InputReceiver::Motion(Box::new(motion_rx));
+
+        // Invalid/truncated UDP input must be rejected.
+        assert!(!session.send_udp(&[0]).await);
+        assert!(!session.send_udp(&[14, 1, 0]).await);
+        // Valid relative pointer motion routes to the motion lane.
+        assert!(session.send_udp(&[14, 5, 0, 0xfb, 0xff]).await);
+        assert_eq!(
+            motion_rx.recv().await.unwrap().as_slice(),
+            &[14, 5, 0, 0xfb, 0xff]
+        );
+        // Valid reliable UDP input (release-all) routes to the reliable lane.
+        assert!(session.send_udp(&[7]).await);
+        assert_eq!(reliable_rx.recv().await.unwrap().as_ref(), &[7]);
+        // Revoked session rejects further UDP input.
+        session.revoked.store(true, Ordering::Release);
+        assert!(!session.send_udp(&[14, 1, 0, 0, 0]).await);
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_udp_input_admission_no_clone -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_udp_input_admission_no_clone() {
+        const EVENTS: usize = 100_000;
+        let rel = [14u8, 3, 0, 0xfe, 0xff];
+
+        let input = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::new().unwrap(),
+        ));
+        let sequenced_next = input.lock().unwrap().sequenced_next_shared();
+        let (reliable_tx, _reliable_rx) =
+            tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
+        let (motion_tx, motion_rx) = motion_channel();
+        let session = SessionInput {
+            reliable: InputSender::Reliable(ReliableInputSender::new(reliable_tx)),
+            motion: InputSender::Motion(Box::new(motion_tx)),
+            gamepad: Some(GamepadSender::new()),
+            input,
+            sequenced_next,
+            revoked: Arc::new(AtomicBool::new(false)),
+        };
+
+        // ABBA interleaved blocks: A = old `session.udp_sender().send(bytes)`, B = new `session.send_udp(bytes)`.
+        let mut a_ns = Vec::new();
+        let mut b_ns = Vec::new();
+        for is_b in [false, true, true, false, false, true, true, false] {
+            let start = Instant::now();
+            for _ in 0..EVENTS {
+                let ok = if is_b {
+                    session.send_udp(&rel).await
+                } else {
+                    session.udp_sender().send(&rel).await
+                };
+                assert!(ok);
+                let step = motion_rx.pointer.take_step().unwrap();
+                std::hint::black_box(step);
+            }
+            let ns_per_event = start.elapsed().as_nanos() as f64 / EVENTS as f64;
+            if is_b {
+                b_ns.push(ns_per_event);
+            } else {
+                a_ns.push(ns_per_event);
+            }
+        }
+        let a_mean = a_ns.iter().sum::<f64>() / a_ns.len() as f64;
+        let b_mean = b_ns.iter().sum::<f64>() / b_ns.len() as f64;
+        eprintln!(
+            "[bench-udp-admit] {EVENTS}x4 ABBA 1000Hz pointer admission: old(udp_sender().send)={a_mean:.1}ns/event new(send_udp)={b_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
+            a_mean / b_mean.max(1e-6),
+            b_mean - a_mean,
+        );
     }
 }
