@@ -122,11 +122,12 @@ enum MouseInput {
         guard clampedX != 0 || clampedY != 0 else { return nil }
         let ux = UInt16(bitPattern: clampedX)
         let uy = UInt16(bitPattern: clampedY)
-        return Data([
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8) = (
             binaryPointerRelativeKind,
             UInt8(ux & 0xff), UInt8(ux >> 8),
-            UInt8(uy & 0xff), UInt8(uy >> 8),
-        ])
+            UInt8(uy & 0xff), UInt8(uy >> 8)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
     }
 
     /// Encodes wire v3 kind `3` pointer button down/up. Setting `relative: true`
@@ -137,39 +138,48 @@ enum MouseInput {
         let flags = UInt8(down ? 0 : 0x80) | (relative ? relativeButtonFlag : 0) | UInt8(button)
         let xu = relative ? 0 : UInt16((min(1, max(0, x)) * 65535).rounded())
         let yu = relative ? 0 : UInt16((min(1, max(0, y)) * 65535).rounded())
-        return Data([
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
             binaryPointerButtonKind,
             flags,
             UInt8(xu & 0xff), UInt8(xu >> 8),
-            UInt8(yu & 0xff), UInt8(yu >> 8),
-        ])
+            UInt8(yu & 0xff), UInt8(yu >> 8)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
     }
 
     /// Kind `4` keeps the legacy position and compact f64 layout. An optional
     /// trailing flags byte selects scrolling at the current cursor position.
+    /// Encodes into a single stack buffer (max 23 bytes) with zero intermediate
+    /// `[UInt8]` arrays or `Data` reallocations.
     static func encodeWheel(x: Double, y: Double, deltaX: Double, deltaY: Double,
                             relative: Bool = false) -> Data {
         let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
         let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
-        let xBytes = compactF64Bytes(deltaX)
-        let yBytes = compactF64Bytes(deltaY)
-        var data = Data([
-            4,
-            UInt8(xu & 0xff), UInt8(xu >> 8),
-            UInt8(yu & 0xff), UInt8(yu >> 8),
-            UInt8(xBytes.count | (yBytes.count << 4)),
-        ])
-        data.append(contentsOf: xBytes)
-        data.append(contentsOf: yBytes)
-        if relative { data.append(relativeButtonFlag) }
-        return data
-    }
-
-    private static func compactF64Bytes(_ value: Double) -> [UInt8] {
-        var bytes = stride(from: 56, through: 0, by: -8).map {
-            UInt8((value.bitPattern >> UInt64($0)) & 0xff)
+        let xBits = deltaX.bitPattern
+        let yBits = deltaY.bitPattern
+        let xLen = xBits == 0 ? 0 : (8 - xBits.trailingZeroBitCount / 8)
+        let yLen = yBits == 0 ? 0 : (8 - yBits.trailingZeroBitCount / 8)
+        let total = 6 + xLen + yLen + (relative ? 1 : 0)
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: total) { buf in
+            buf[0] = 4
+            buf[1] = UInt8(xu & 0xff)
+            buf[2] = UInt8(xu >> 8)
+            buf[3] = UInt8(yu & 0xff)
+            buf[4] = UInt8(yu >> 8)
+            buf[5] = UInt8(xLen | (yLen << 4))
+            var offset = 6
+            for i in 0..<xLen {
+                buf[offset] = UInt8((xBits >> UInt64(56 - i * 8)) & 0xff)
+                offset += 1
+            }
+            for i in 0..<yLen {
+                buf[offset] = UInt8((yBits >> UInt64(56 - i * 8)) & 0xff)
+                offset += 1
+            }
+            if relative {
+                buf[offset] = relativeButtonFlag
+            }
+            return Data(bytes: buf.baseAddress!, count: total)
         }
-        while bytes.last == 0 { bytes.removeLast() }
-        return bytes
     }
 }
