@@ -1627,10 +1627,10 @@ pub(crate) fn dispatch_locked(
 
 #[cfg(feature = "media")]
 async fn dispatch_control(
-    input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    input: &Arc<std::sync::Mutex<crate::input::InputController>>,
     bytes: impl Into<InputPacket>,
     lane: crate::input::InputLane,
-    input_revoked: Arc<AtomicBool>,
+    input_revoked: &Arc<AtomicBool>,
 ) -> Result<anyhow::Result<Option<String>>, tokio::task::JoinError> {
     let bytes = bytes.into();
     // SendInput is a short nonblocking user32 call on Windows. Keeping these
@@ -1718,6 +1718,8 @@ async fn dispatch_control(
         }
         return Ok(dispatch_locked(&mut input, &bytes, lane));
     }
+    let input = Arc::clone(input);
+    let input_revoked = Arc::clone(input_revoked);
     tokio::task::spawn_blocking(move || {
         let mut input = input
             .lock()
@@ -1807,7 +1809,7 @@ fn spawn_input_worker(
                         Some(receiver) => receiver.changed().await.ok(),
                         None => std::future::pending::<Option<()>>().await,
                     }
-                } => {
+                }, if display_selection_feedback.is_some() => {
                     let Some(()) = feedback else {
                         display_selection_feedback = None;
                         continue;
@@ -1865,10 +1867,10 @@ fn spawn_input_worker(
                         _ => None,
                     };
                     let result = dispatch_control(
-                        input.clone(),
+                        &input,
                         bytes,
                         lane,
-                        input_revoked.clone(),
+                        &input_revoked,
                     )
                     .await;
                     if let Some((queued, started, size)) = timing {
@@ -2117,10 +2119,10 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(dispatch_control(
-                    moving,
+                    &moving,
                     packet,
                     crate::input::InputLane::PointerMotion,
-                    Arc::new(AtomicBool::new(false)),
+                    &Arc::new(AtomicBool::new(false)),
                 ))
                 .unwrap()
                 .unwrap();
@@ -2221,10 +2223,10 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(dispatch_control(
-                    moving,
+                    &moving,
                     Bytes::from_static(&[14, 1, 0, 0, 0]),
                     crate::input::InputLane::PointerMotion,
-                    worker_revoked,
+                    &worker_revoked,
                 ))
                 .unwrap()
                 .unwrap();
