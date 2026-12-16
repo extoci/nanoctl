@@ -211,6 +211,40 @@ impl DirectUdpSlot {
         }
     }
 
+    #[inline]
+    pub(crate) fn try_send_relative(&self, dx: i16, dy: i16) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let Ok(guard) = self.target.read() else {
+            return false;
+        };
+        let Some(target) = guard.as_ref() else {
+            return false;
+        };
+        let tok = target.token.to_le_bytes();
+        let x = dx.to_le_bytes();
+        let y = dy.to_le_bytes();
+        let pkt = [
+            (UDP_PROTO_VERSION << 6) | (UdpPacketKind::Input as u8 & 0x3F),
+            0,
+            tok[0],
+            tok[1],
+            tok[2],
+            tok[3],
+            tok[4],
+            tok[5],
+            tok[6],
+            tok[7],
+            14,
+            x[0],
+            x[1],
+            y[0],
+            y[1],
+        ];
+        socket2::SockRef::from(&*target.socket).send(&pkt).is_ok()
+    }
+
     pub(crate) fn try_send(&self, bytes: &[u8]) -> bool {
         let Ok(guard) = self.target.read() else {
             return false;

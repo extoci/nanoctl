@@ -85,21 +85,29 @@ impl Drop for PointerLock {
 pub(crate) struct DeltaAccumulator {
     delta: std::sync::Mutex<(f64, f64)>,
     wake: std::sync::Condvar,
+    has_direct_udp: std::sync::atomic::AtomicBool,
     direct_udp: std::sync::RwLock<Option<crate::session::DirectUdpSlot>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl DeltaAccumulator {
     pub(crate) fn set_direct_udp(&self, slot: Option<crate::session::DirectUdpSlot>) {
+        let installed = slot.is_some();
         if let Ok(mut guard) = self.direct_udp.write() {
             *guard = slot;
         }
+        self.has_direct_udp
+            .store(installed, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn add(&self, dx: f64, dy: f64) {
         if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
             return;
         }
+        let fast_udp = self
+            .has_direct_udp
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut inline_delta: Option<(i16, i16)> = None;
         let should_wake = {
             let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
             delta.0 += dx;
@@ -107,14 +115,10 @@ impl DeltaAccumulator {
             let ix = delta.0 as i32;
             let iy = delta.1 as i32;
             if ix != 0 || iy != 0 {
-                if let (Ok(sx), Ok(sy)) = (i16::try_from(ix), i16::try_from(iy))
-                    && let Ok(guard) = self.direct_udp.read()
-                    && let Some(slot) = guard.as_ref()
-                    && let Some(bytes) = crate::protocol::encode_pointer_relative_array(sx, sy)
-                    && slot.try_send(&bytes)
-                {
+                if fast_udp && let (Ok(sx), Ok(sy)) = (i16::try_from(ix), i16::try_from(iy)) {
                     delta.0 -= f64::from(ix);
                     delta.1 -= f64::from(iy);
+                    inline_delta = Some((sx, sy));
                     false
                 } else {
                     true
@@ -123,6 +127,23 @@ impl DeltaAccumulator {
                 false
             }
         };
+        if let Some((sx, sy)) = inline_delta {
+            let sent = self
+                .direct_udp
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|slot| slot.try_send_relative(sx, sy)))
+                .unwrap_or(false);
+            if !sent {
+                {
+                    let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
+                    delta.0 += f64::from(sx);
+                    delta.1 += f64::from(sy);
+                }
+                self.wake.notify_one();
+            }
+            return;
+        }
         if should_wake {
             self.wake.notify_one();
         }
