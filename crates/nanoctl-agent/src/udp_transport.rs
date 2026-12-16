@@ -2529,11 +2529,30 @@ fn tune_udp_socket(socket: &socket2::Socket, bind_ip: IpAddr) {
 
 #[cfg(unix)]
 fn set_udp_traffic_class(socket: &socket2::Socket, bind_ip: IpAddr) -> bool {
-    if bind_ip.is_ipv4() {
+    let dscp_ok = if bind_ip.is_ipv4() {
         socket.set_tos_v4(UDP_DSCP_CS4_TOS).is_ok()
     } else {
         socket.set_tclass_v6(UDP_DSCP_CS4_TOS).is_ok()
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI (Interactive Video) maps
+        // outbound media + gamepad feedback/haptics to the Wi-Fi WMM AC_VI TX queue.
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VI: libc::c_int = 3;
+        let service_type = NET_SERVICE_TYPE_VI;
+        unsafe {
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service_type).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
+    dscp_ok
 }
 
 #[cfg(not(unix))]
@@ -3420,6 +3439,36 @@ impl UdpControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tune_udp_socket_sets_dscp_cs4_and_macos_vi_service_type() {
+        use std::os::fd::AsRawFd;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VI: libc::c_int = 3;
+
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        tune_udp_socket(&socket, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(socket.tos_v4().unwrap(), UDP_DSCP_CS4_TOS);
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw mut val).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(val, NET_SERVICE_TYPE_VI);
+    }
 
     #[cfg(feature = "media")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
