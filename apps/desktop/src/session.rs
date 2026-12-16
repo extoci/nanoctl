@@ -1081,13 +1081,45 @@ fn udp_hello_tick_due(tick: u32) -> bool {
 }
 
 const UDP_RECV_BUF_TIERS: [usize; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+/// DSCP EF (46 << 2 = 0xB8): Expedited Forwarding / WMM AC_VO so viewer->host
+/// 1000Hz pointer, keyboard, and gamepad datagrams skip Wi-Fi Best Effort queues.
+#[cfg(not(target_os = "windows"))]
+const UDP_INPUT_DSCP_EF_TOS: u32 = 0xB8;
 
-fn tune_udp_socket(socket: &socket2::Socket) {
+fn tune_udp_socket(socket: &socket2::Socket, ipv4: bool) {
     for size in UDP_RECV_BUF_TIERS {
         if socket.set_recv_buffer_size(size).is_ok() {
             break;
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if ipv4 {
+            let _ = socket.set_tos_v4(UDP_INPUT_DSCP_EF_TOS);
+        } else {
+            let _ = socket.set_tclass_v6(UDP_INPUT_DSCP_EF_TOS);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // Apple sys/socket.h: SO_NET_SERVICE_TYPE (0x1116) = NET_SERVICE_TYPE_VO (4)
+        // routes outbound UDP input datagrams into the WMM AC_VO hardware TX queue.
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+        let service_type = NET_SERVICE_TYPE_VO;
+        unsafe {
+            let _ = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service_type).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let _ = ipv4;
 }
 
 async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
@@ -1107,7 +1139,7 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     socket
         .set_nonblocking(true)
         .context("Failed to configure nonblocking UDP socket")?;
-    tune_udp_socket(&socket);
+    tune_udp_socket(&socket, local.is_ipv4());
     socket
         .bind(&local.into())
         .context("Failed to bind local UDP socket")?;
@@ -9105,5 +9137,49 @@ mod tests {
             new_us[new_us.len() - 1],
             p(&old_us, 95) / p(&new_us, 95).max(0.1),
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn tune_udp_socket_marks_dscp_ef_and_macos_vo_service_type() {
+        let v4 = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        tune_udp_socket(&v4, true);
+        assert_eq!(v4.tos_v4().unwrap(), UDP_INPUT_DSCP_EF_TOS);
+
+        let v6 = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        tune_udp_socket(&v6, false);
+        assert_eq!(v6.tclass_v6().unwrap(), UDP_INPUT_DSCP_EF_TOS);
+
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            const NET_SERVICE_TYPE_VO: libc::c_int = 4;
+            for sock in [&v4, &v6] {
+                let mut val: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        sock.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        SO_NET_SERVICE_TYPE,
+                        (&raw mut val).cast::<libc::c_void>(),
+                        &raw mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(val, NET_SERVICE_TYPE_VO);
+            }
+        }
     }
 }
