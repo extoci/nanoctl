@@ -26,7 +26,7 @@ impl InputInjector {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub(super) fn button(
         &mut self,
         button: Button,
