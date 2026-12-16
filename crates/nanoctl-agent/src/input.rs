@@ -2599,13 +2599,15 @@ impl InputController {
         if code.len() > 64 || value.len() > 32 {
             anyhow::bail!("key identifier is too long");
         }
+        // Typematic repeats are generated locally while the key remains
+        // held. A repeat datagram is only a clock tick and is ignored.
+        if matches!(action, KeyAction::Down) && repeat {
+            return Ok(());
+        }
         let Some(key) = injected_key(code, value) else {
             return Ok(());
         };
         match action {
-            // Typematic repeats are generated locally while the key remains
-            // held. A repeat datagram is only a clock tick and is ignored.
-            KeyAction::Down if repeat => {}
             KeyAction::Down if !self.held_keys.contains(&key) => {
                 #[cfg(target_os = "macos")]
                 let next_mac_state = {
@@ -2651,6 +2653,9 @@ impl InputController {
     /// watchdog calls this frequently; it is a no-op unless a repeatable key
     /// is still held.
     pub(crate) fn pump_key_repeats(&mut self, now: Instant) {
+        if self.repeat_keys.is_empty() {
+            return;
+        }
         #[cfg(target_os = "windows")]
         let mut repeat_scans = [0u16; 16];
         #[cfg(target_os = "windows")]
