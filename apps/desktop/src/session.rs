@@ -147,6 +147,10 @@ impl Drop for RelativeInputReceipt {
 #[derive(Debug)]
 pub enum Command {
     Input(Vec<u8>),
+    PreSequencedInput {
+        token: u64,
+        payload: Vec<u8>,
+    },
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     RelativeInput {
         bytes: [u8; 5],
@@ -162,7 +166,9 @@ pub enum Command {
 pub(crate) struct DirectUdpTarget {
     socket: Arc<UdpSocket>,
     token: u64,
+    sequenced_input: bool,
     sequenced_wheel_input: bool,
+    critical_input_sequence: Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[derive(Clone, Default)]
@@ -221,6 +227,42 @@ impl DirectUdpSlot {
             sock.send(&pkt).is_ok()
         }
     }
+
+    pub(crate) fn try_send_sequenced(&self, bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
+        let Ok(guard) = self.target.read() else {
+            return None;
+        };
+        let target = guard.as_ref()?;
+        if !target.sequenced_input
+            || !is_sequenced_critical_input(bytes, target.sequenced_wheel_input)
+        {
+            return None;
+        }
+        let seq = target
+            .critical_input_sequence
+            .fetch_add(1, Ordering::Relaxed);
+        let mut sequenced = Vec::with_capacity(bytes.len() + 5);
+        sequenced.push(20);
+        sequenced.extend_from_slice(&seq.to_le_bytes());
+        sequenced.extend_from_slice(bytes);
+        let sock = socket2::SockRef::from(&*target.socket);
+        let total = UDP_HEADER_LEN + sequenced.len();
+        if total <= 128 {
+            let mut pkt = [0u8; 128];
+            let len = encode_udp_packet_into_slice(
+                UdpPacketKind::Input,
+                0,
+                target.token,
+                &sequenced,
+                &mut pkt,
+            );
+            let _ = sock.send(&pkt[..len]);
+        } else {
+            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, target.token, &sequenced);
+            let _ = sock.send(&pkt);
+        }
+        Some((target.token, sequenced))
+    }
 }
 
 #[derive(Clone)]
@@ -236,10 +278,22 @@ impl SessionHandle {
         if self.direct_udp.try_send(&b) {
             return;
         }
+        if let Some((token, payload)) = self.direct_udp.try_send_sequenced(&b) {
+            let _ = self
+                .commands
+                .try_send(Command::PreSequencedInput { token, payload });
+            return;
+        }
         let _ = self.commands.try_send(Command::Input(b));
     }
     pub fn send_input_slice(&self, b: &[u8]) {
         if self.direct_udp.try_send(b) {
+            return;
+        }
+        if let Some((token, payload)) = self.direct_udp.try_send_sequenced(b) {
+            let _ = self
+                .commands
+                .try_send(Command::PreSequencedInput { token, payload });
             return;
         }
         let _ = self.commands.try_send(Command::Input(b.to_vec()));
@@ -297,7 +351,7 @@ struct ResumeState {
     token: Option<String>,
     host: Option<HostInfo>,
     gamepad_sequence: Arc<AtomicU8>,
-    critical_input_sequence: u32,
+    critical_input_sequence: Arc<std::sync::atomic::AtomicU32>,
 }
 
 const UDP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1275,7 +1329,7 @@ async fn connect_once_with_direct_udp(
         } => {
             resume.token = None;
             resume.gamepad_sequence.store(0, Ordering::Relaxed);
-            resume.critical_input_sequence = 0;
+            resume.critical_input_sequence.store(0, Ordering::Relaxed);
             resume.host = Some(host.clone());
             let ready = udp.map(|udp| {
                 (
@@ -1435,9 +1489,11 @@ async fn connect_once_with_direct_udp(
         // It consumes a sequence, so new speculative UDP input cannot pass
         // the release, and late old UDP input stays below the host boundary.
         // Reserve before awaiting: cancellation may leave the write buffered.
+        let seq = resume
+            .critical_input_sequence
+            .fetch_add(1, Ordering::Relaxed);
         let mut marker = vec![21];
-        marker.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
-        resume.critical_input_sequence = resume.critical_input_sequence.wrapping_add(1);
+        marker.extend_from_slice(&seq.to_le_bytes());
         write
             .lock()
             .await
@@ -1517,7 +1573,9 @@ async fn connect_once_with_direct_udp(
     let _direct_udp_guard = direct_udp.install(DirectUdpTarget {
         socket: socket.clone(),
         token,
+        sequenced_input,
         sequenced_wheel_input,
+        critical_input_sequence: resume.critical_input_sequence.clone(),
     });
 
     let _ = events.send(Event::Progress("Media")).await;
@@ -1868,11 +1926,13 @@ async fn connect_once_with_direct_udp(
                                 }
                             } else {
                                 let (payload, udp_copy) = if sequenced_input && is_sequenced_critical_input(&b, sequenced_wheel_input) {
+                                    let seq = resume
+                                        .critical_input_sequence
+                                        .fetch_add(1, Ordering::Relaxed);
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
                                     sequenced.push(20);
-                                    sequenced.extend_from_slice(&resume.critical_input_sequence.to_le_bytes());
+                                    sequenced.extend_from_slice(&seq.to_le_bytes());
                                     sequenced.extend_from_slice(&b);
-                                    resume.critical_input_sequence = resume.critical_input_sequence.wrapping_add(1);
                                     let pkt = encode_udp_packet(
                                         UdpPacketKind::Input,
                                         0,
@@ -1901,6 +1961,52 @@ async fn connect_once_with_direct_udp(
                                     break Err(error.into());
                                 }
                             }
+                        }
+                    }
+                    Ok(Command::PreSequencedInput { token: cmd_token, payload }) => {
+                        let (payload, udp_copy) = if cmd_token == token {
+                            let pkt = encode_udp_packet(
+                                UdpPacketKind::Input,
+                                0,
+                                token,
+                                &payload,
+                            );
+                            (payload, Some(pkt))
+                        } else if payload.len() > 5 {
+                            let inner = &payload[5..];
+                            if sequenced_input && is_sequenced_critical_input(inner, sequenced_wheel_input) {
+                                let seq = resume
+                                    .critical_input_sequence
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let mut sequenced = Vec::with_capacity(inner.len() + 5);
+                                sequenced.push(20);
+                                sequenced.extend_from_slice(&seq.to_le_bytes());
+                                sequenced.extend_from_slice(inner);
+                                let pkt = encode_udp_packet(
+                                    UdpPacketKind::Input,
+                                    0,
+                                    token,
+                                    &sequenced,
+                                );
+                                let _ = socket.try_send(&pkt);
+                                (sequenced, Some(pkt))
+                            } else {
+                                (inner.to_vec(), None)
+                            }
+                        } else {
+                            continue;
+                        };
+                        let message = encode_websocket_control(payload, binary_ws_input);
+                        let reliable = write.lock().await.send(message).await;
+                        if let Some(pkt) = udp_copy {
+                            let _ = send_udp_fast(&socket, &pkt).await;
+                            if critical_input_retries.len() < 16 {
+                                let waves = if video.lost > 0 { 4 } else { 1 };
+                                critical_input_retries.push_back((pkt, waves));
+                            }
+                        }
+                        if let Err(error) = reliable {
+                            break Err(error.into());
                         }
                     }
                     #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -4652,7 +4758,7 @@ mod tests {
             token: Some(format!("{TOKEN:016x}")),
             host: Some(host),
             gamepad_sequence: Arc::new(AtomicU8::new(47)),
-            critical_input_sequence: 0,
+            critical_input_sequence: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         let mut failed = FailedCodecs::default();
         if failed_codec {
@@ -5138,7 +5244,7 @@ mod tests {
         let mut resume = ResumeState {
             token: Some(format!("{TOKEN:016x}")),
             host: Some(host),
-            critical_input_sequence: 47,
+            critical_input_sequence: Arc::new(std::sync::atomic::AtomicU32::new(47)),
             ..Default::default()
         };
         let endpoint = Endpoint::parse(&format!("http://{addr}"), true).unwrap();
@@ -5171,7 +5277,7 @@ mod tests {
             }
         }
         assert_eq!(
-            resume.critical_input_sequence, 48,
+            resume.critical_input_sequence.load(Ordering::Relaxed), 48,
             "a possibly buffered marker retains its sequence on cancellation"
         );
         assert!(
@@ -8701,10 +8807,13 @@ mod tests {
             direct_udp: direct_udp.clone(),
         };
 
+        let seq = Arc::new(std::sync::atomic::AtomicU32::new(10));
         let guard = direct_udp.install(DirectUdpTarget {
             socket: client_tx,
             token: 0x1234_5678_9abc_def0,
+            sequenced_input: true,
             sequenced_wheel_input: true,
+            critical_input_sequence: seq.clone(),
         });
 
         // Relative mouse motion bypasses the command channel and lands directly on UDP.
@@ -8721,12 +8830,29 @@ mod tests {
         assert_eq!(hdr.token, 0x1234_5678_9abc_def0);
         assert_eq!(payload, rel.as_slice());
 
-        // Reliable key / release-all / sequenced wheel must still route through the command channel.
-        handle.send_input(vec![7]);
-        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == [7]));
+        // Non-sequenced reliable control (e.g. audio toggle) still routes solely through Command::Input.
+        handle.send_input(vec![9, 1]);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == [9, 1]));
+
+        // Sequenced critical input (wheel / key / click / release) sends its UDP head-start
+        // immediately off-loop AND queues PreSequencedInput for reliable WebSocket backup.
         let wheel = crate::protocol::encode_wheel_relative(0.0, 120.0);
         handle.send_input(wheel.clone());
-        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == wheel));
+        let n = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr, udp_payload) = decode_udp_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, UdpPacketKind::Input);
+        assert_eq!(udp_payload[0], 20);
+        assert_eq!(u32::from_le_bytes(udp_payload[1..5].try_into().unwrap()), 10);
+        assert_eq!(&udp_payload[5..], wheel.as_slice());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::PreSequencedInput { token: 0x1234_5678_9abc_def0, payload })
+                if payload == udp_payload
+        ));
+        assert_eq!(seq.load(Ordering::Relaxed), 11);
 
         // Dropping the guard clears the direct target so future motion falls back to commands.
         drop(guard);
@@ -8790,7 +8916,9 @@ mod tests {
                 direct_udp.install(DirectUdpTarget {
                     socket: client_tx.clone(),
                     token,
+                    sequenced_input: true,
                     sequenced_wheel_input: true,
+                    critical_input_sequence: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 })
             });
             for i in 0..EVENTS {
@@ -8816,6 +8944,114 @@ mod tests {
         let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
         eprintln!(
             "[bench-desktop-direct-udp] 1000Hz mouse under 120fps/2ms decode load: old(session-loop) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | new(direct-udp) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | P95 speedup={:.1}x",
+            p(&old_us, 50),
+            p(&old_us, 95),
+            p(&old_us, 99),
+            old_us[old_us.len() - 1],
+            p(&new_us, 50),
+            p(&new_us, 95),
+            p(&new_us, 99),
+            new_us[new_us.len() - 1],
+            p(&old_us, 95) / p(&new_us, 95).max(0.1),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_offloop_sequenced_key_click_under_video_decode_load -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_offloop_sequenced_key_click_under_video_decode_load() {
+        const EVENTS: usize = 200;
+        let host_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let client_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        client_tx.connect(host_addr).await.unwrap();
+        let token = 0xfeed_face_cafe_beefu64;
+
+        let (commands, cmd_rx) = async_channel::bounded::<Command>(1024);
+        let direct_udp = DirectUdpSlot::default();
+        let handle = SessionHandle {
+            session_id: 1,
+            commands,
+            wants: Arc::new(AtomicBool::new(true)),
+            direct_udp: direct_udp.clone(),
+        };
+
+        let loop_sock = client_tx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = stop.clone();
+        let session_loop = tokio::spawn(async move {
+            let mut frame_tick = tokio::time::interval(Duration::from_micros(8_333));
+            let mut seq = 0u32;
+            while !stop_loop.load(Ordering::Relaxed) {
+                tokio::select! {
+                    _ = frame_tick.tick() => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Ok(Command::Input(b)) => {
+                                let mut sequenced = Vec::with_capacity(b.len() + 5);
+                                sequenced.push(20);
+                                sequenced.extend_from_slice(&seq.to_le_bytes());
+                                sequenced.extend_from_slice(&b);
+                                seq = seq.wrapping_add(1);
+                                let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &sequenced);
+                                let _ = loop_sock.send(&pkt).await;
+                            }
+                            Ok(Command::PreSequencedInput { .. }) => {
+                                // Reliable WebSocket backup runs asynchronously; UDP head-start already landed.
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let key_down = crate::protocol::encode_key(true, false, "KeyW", "w").unwrap();
+        let click = crate::protocol::encode_pointer_button_relative(true, 0);
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        let mut buf = [0u8; 128];
+        for is_new in [false, true, true, false] {
+            let _guard = is_new.then(|| {
+                direct_udp.install(DirectUdpTarget {
+                    socket: client_tx.clone(),
+                    token,
+                    sequenced_input: true,
+                    sequenced_wheel_input: true,
+                    critical_input_sequence: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                })
+            });
+            for i in 0..EVENTS {
+                let payload = if i % 2 == 0 {
+                    key_down.clone()
+                } else {
+                    click.clone()
+                };
+                let t0 = Instant::now();
+                handle.send_input(payload);
+                let _ = host_rx.recv(&mut buf).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                if is_new {
+                    new_us.push(us);
+                } else {
+                    old_us.push(us);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.commands.send(Command::Disconnect).await;
+        let _ = session_loop.await;
+
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
+        eprintln!(
+            "[bench-desktop-sequenced-udp] key+click under 120fps/2ms decode load: old(session-loop) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | new(off-loop-udp) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | P95 speedup={:.1}x",
             p(&old_us, 50),
             p(&old_us, 95),
             p(&old_us, 99),
