@@ -220,7 +220,7 @@ impl UdpPacer {
     // 60fps frame) and the latency-critical head of a keyframe, while bounding
     // the worst transient queue a congestion-detection miss can create.
     const FRAME_BURST_CAP: f64 = (48 * 1024) as f64;
-    const CONGESTION_MEMORY: Duration = Duration::from_secs(4);
+    const CONGESTION_MEMORY: Duration = Duration::from_secs(3);
     const CLEAN_FEEDBACK_FRESHNESS: Duration = Duration::from_secs(2);
 
     fn new(now: Instant) -> Self {
@@ -281,6 +281,20 @@ impl UdpPacer {
         self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
+    /// Isolated single-packet Wi-Fi RF drops (<0.5% loss) without RTT inflation
+    /// should not lock out line-rate frame bursting; multi-packet loss or >=0.5%
+    /// loss still triggers congestion spreading immediately.
+    fn is_congestive_loss(received: u32, lost: u32) -> bool {
+        if lost == 0 {
+            return false;
+        }
+        if lost >= 2 {
+            return true;
+        }
+        let total = u64::from(received) + u64::from(lost);
+        u64::from(lost) * 200 >= total
+    }
+
     /// Updates the congestion estimate from the viewer's feedback. Loss or an
     /// RTT inflated well above its observed floor means the link is saturated
     /// and frames must keep spreading; a clean report proves the feedback loop
@@ -300,7 +314,7 @@ impl UdpPacer {
             }
             _ => false,
         };
-        if lost > 0 || inflated {
+        if Self::is_congestive_loss(received, lost) || inflated {
             self.congested_until = Some(now + Self::CONGESTION_MEMORY);
             self.clean_until = None;
         } else if received > 0 && self.congested_until.is_none_or(|until| now >= until) {
@@ -4008,6 +4022,40 @@ mod tests {
             spread > Duration::from_millis(5),
             "RTT inflation must restore spreading, got {spread:?}"
         );
+    }
+
+    #[test]
+    fn isolated_single_packet_rf_drop_keeps_line_rate_bursting() {
+        let mut now = Instant::now();
+        let mut pacer = UdpPacer::new(now);
+        let frame_bytes = 41_667usize;
+        simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
+        now += Duration::from_millis(16);
+        pacer.note_link_stats(300, 0, 8, now);
+        now += Duration::from_millis(16);
+        assert!(simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now) < Duration::from_millis(1));
+
+        // 1 isolated Wi-Fi RF drop out of 301 packets (0.33%) with normal RTT
+        // must not stall frame bursting for seconds.
+        now += Duration::from_millis(16);
+        pacer.note_link_stats(300, 1, 8, now);
+        now += Duration::from_millis(16);
+        let burst = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
+        assert!(
+            burst < Duration::from_millis(1),
+            "isolated 0.33% RF drop without RTT inflation should keep bursting, got {burst:?}"
+        );
+
+        // Multi-packet loss still triggers congestion spreading immediately.
+        now += Duration::from_millis(16);
+        pacer.note_link_stats(500, 2, 8, now);
+        now += Duration::from_millis(16);
+        let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
+        assert!(
+            spread > Duration::from_millis(5),
+            "multi-packet loss must restore spreading, got {spread:?}"
+        );
+        assert_eq!(UdpPacer::CONGESTION_MEMORY, Duration::from_secs(3));
     }
 
     #[test]
