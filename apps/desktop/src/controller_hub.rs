@@ -392,7 +392,10 @@ impl ControllerHub {
         let snap_clone = Arc::clone(&snapshot);
         let worker = thread::Builder::new()
             .name("nanoctl-controller-hub".into())
-            .spawn(move || run_worker(snap_clone, cmd_rx, input_tx))
+            .spawn(move || {
+                crate::relative_mouse_relay::elevate_input_thread_priority();
+                run_worker(snap_clone, cmd_rx, input_tx)
+            })
             .ok();
         Self {
             snapshot,
