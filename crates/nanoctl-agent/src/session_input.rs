@@ -702,6 +702,7 @@ struct GamepadMailbox {
     // Project the receiver's sequence after all ordered reports drain.
     latest_sequence: Option<u8>,
     extended_motion: [Option<QueuedGamepad>; 16],
+    extended_mask: u16,
     next_extended: usize,
     prefer_extended: bool,
     shutdown: bool,
@@ -710,6 +711,7 @@ struct GamepadMailbox {
 #[cfg(feature = "media")]
 struct QueuedGamepad {
     packet: InlineGamepadPacket,
+    snapshot: Option<crate::gamepad::Snapshot>,
     lane: crate::input::InputLane,
     queued: Instant,
     // Receiver's sequence immediately before this run of updates.
@@ -719,14 +721,13 @@ struct QueuedGamepad {
 
 #[cfg(feature = "media")]
 impl QueuedGamepad {
-    fn sparse_motion(&self) -> Option<crate::gamepad::Snapshot> {
-        let [12, report @ ..] = self.packet.as_slice() else {
-            return None;
-        };
-        if !matches!(self.lane, crate::input::InputLane::PointerMotion) {
+    fn sparse_motion(&self) -> Option<&crate::gamepad::Snapshot> {
+        if self.packet.as_slice().first() != Some(&12)
+            || !matches!(self.lane, crate::input::InputLane::PointerMotion)
+        {
             return None;
         }
-        crate::gamepad::Snapshot::parse_binary(report, true).ok()
+        self.snapshot.as_ref()
     }
 }
 
@@ -737,6 +738,7 @@ impl GamepadMailbox {
             ordered: std::collections::VecDeque::with_capacity(GAMEPAD_QUEUE_CAPACITY),
             latest_sequence: None,
             extended_motion: std::array::from_fn(|_| None),
+            extended_mask: 0,
             next_extended: 0,
             prefer_extended: false,
             shutdown: false,
@@ -744,10 +746,13 @@ impl GamepadMailbox {
     }
 
     fn pop_next(&mut self) -> Option<QueuedGamepad> {
-        if self.prefer_extended || self.ordered.is_empty() {
+        if self.extended_mask != 0 && (self.prefer_extended || self.ordered.is_empty()) {
             for offset in 0..self.extended_motion.len() {
                 let idx = (self.next_extended + offset) % self.extended_motion.len();
-                if let Some(pkt) = self.extended_motion[idx].take() {
+                if (self.extended_mask & (1u16 << idx)) != 0
+                    && let Some(pkt) = self.extended_motion[idx].take()
+                {
+                    self.extended_mask &= !(1u16 << idx);
                     self.next_extended = (idx + 1) % self.extended_motion.len();
                     self.prefer_extended = false;
                     return Some(pkt);
@@ -760,13 +765,11 @@ impl GamepadMailbox {
 
     fn enqueue(&mut self, mut item: QueuedGamepad, extended: Option<usize>) -> bool {
         if let Some(index) = extended {
+            self.extended_mask |= 1u16 << index;
             return self.extended_motion[index].replace(item).is_some();
         }
         let bytes = item.packet.as_slice();
-        if matches!(bytes.first(), Some(2 | 12))
-            && let Ok(snapshot) =
-                crate::gamepad::Snapshot::parse_binary(&bytes[1..], bytes[0] == 12)
-        {
+        if let Some(snapshot) = &item.snapshot {
             let sequence = bytes[1];
             // Sparse packets before a full baseline do not advance the receiver.
             // Delayed full reports still repair omitted slots, even when older.
@@ -781,7 +784,7 @@ impl GamepadMailbox {
                 && let Some(back) = self.ordered.back_mut()
                 && let Some(previous) = back.previous_sequence
                 && let Some(prior) = back.sparse_motion()
-                && prior.is_analog_only_update(&snapshot)
+                && prior.is_analog_only_update(snapshot)
             {
                 if !advances {
                     return true;
@@ -790,6 +793,7 @@ impl GamepadMailbox {
                 // queued packet. Preserve intermediate anchors across loss.
                 if sequence.wrapping_sub(previous) <= 64 {
                     back.packet = item.packet;
+                    back.snapshot = item.snapshot;
                     back.queued = item.queued;
                     return true;
                 }
@@ -829,15 +833,27 @@ impl GamepadSender {
         // Backpressure preserves button edges, detaches and touch transitions.
         // Replaceable sensor samples have independent bounded slots.
         let space = if extended.is_none() {
-            let Ok(permit) = self.space.clone().acquire_owned().await else {
-                return false;
+            let permit = match self.space.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let Ok(permit) = self.space.clone().acquire_owned().await else {
+                        return false;
+                    };
+                    permit
+                }
             };
             Some(permit)
         } else {
             None
         };
+        let snapshot = if extended.is_none() && matches!(bytes.first(), Some(2 | 12)) {
+            crate::gamepad::Snapshot::parse_binary(&bytes[1..], bytes[0] == 12).ok()
+        } else {
+            None
+        };
         let item = QueuedGamepad {
             packet: InlineGamepadPacket::from_slice(bytes),
+            snapshot,
             lane: if reliable {
                 crate::input::InputLane::Reliable
             } else {
@@ -930,9 +946,13 @@ fn spawn_gamepad_lane(
                     continue;
                 }
                 let started = Instant::now();
-                let bytes = item.packet.as_slice();
-                let result = worker_gamepads.dispatch_bytes(bytes, item.lane);
-                timings.record(item.queued, started, bytes.len(), result.is_err());
+                let byte_len = item.packet.as_slice().len();
+                let result = if let Some(snapshot) = item.snapshot {
+                    worker_gamepads.dispatch_snapshot(snapshot)
+                } else {
+                    worker_gamepads.dispatch_bytes(item.packet.as_slice(), item.lane)
+                };
+                timings.record(item.queued, started, byte_len, result.is_err());
                 if let Err(error) = result {
                     tracing::warn!(error = %error, "gamepad message rejected");
                 }
@@ -3178,6 +3198,63 @@ mod tests {
             "[bench-motion-recv-wake] {WAKE_EVENTS}x4 ABBA idle-wakeup select! pointer recv: old(19-lane)={wake_old_mean:.1}ns/event new(2-lane)={wake_new_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
             wake_old_mean / wake_new_mean.max(1e-6),
             wake_new_mean - wake_old_mean,
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_gamepad_mailbox_preparse_and_mask -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_gamepad_mailbox_preparse_and_mask() {
+        const EVENTS: usize = 50_000;
+        // Realistic 1000Hz sparse gamepad packet (kind 12, seq, slot0 active, lx+ly+rt fields).
+        let mut packets = Vec::with_capacity(256);
+        for seq in 0u8..=255 {
+            let lx = ((i16::from(seq) + 1).wrapping_mul(127)).to_le_bytes();
+            let ly = ((i16::from(seq) + 1).wrapping_mul(-93)).to_le_bytes();
+            // Sparse report: kind(12), seq, slot_mask(0x01), fields(rt=4|lx=8|ly=16), rt(1), lx(2), ly(2)
+            packets.push([12u8, seq, 0x01, 4 | 8 | 16, 128, lx[0], lx[1], ly[0], ly[1]]);
+        }
+
+        // Measure enqueue + pop + parse cost: old path parsed in enqueue AND in dispatch_bytes AND scanned 16 extended slots on every pop.
+        let mut old_ns = Vec::new();
+        let mut new_ns = Vec::new();
+        for is_new in [false, true, true, false, false, true, true, false] {
+            let sender = GamepadSender::new();
+            let (lock, _) = &*sender.shared;
+            let start = Instant::now();
+            for i in 0..EVENTS {
+                let bytes = &packets[i & 255];
+                assert!(sender.push(bytes, false).await);
+                let item = lock.lock().unwrap().pop_next().unwrap();
+                if is_new {
+                    let snap = item.snapshot.unwrap();
+                    std::hint::black_box(snap);
+                } else {
+                    // Simulate legacy extra parse in dispatch_bytes + 16-slot extended scan.
+                    let snap =
+                        crate::gamepad::Snapshot::parse_binary(&item.packet.as_slice()[1..], true)
+                            .unwrap();
+                    let mailbox = lock.lock().unwrap();
+                    let mut found = false;
+                    for slot in &mailbox.extended_motion {
+                        found |= slot.is_some();
+                    }
+                    std::hint::black_box((snap, found));
+                }
+            }
+            let ns = start.elapsed().as_nanos() as f64 / EVENTS as f64;
+            if is_new {
+                new_ns.push(ns);
+            } else {
+                old_ns.push(ns);
+            }
+        }
+        let old_mean = old_ns.iter().sum::<f64>() / old_ns.len() as f64;
+        let new_mean = new_ns.iter().sum::<f64>() / new_ns.len() as f64;
+        eprintln!(
+            "[bench-gamepad-mailbox] {EVENTS}x4 ABBA 1000Hz gamepad push+pop+parse: old(reparse+16scan)={old_mean:.1}ns/event new(preparse+u16mask)={new_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
+            old_mean / new_mean.max(1e-6),
+            new_mean - old_mean,
         );
     }
 }

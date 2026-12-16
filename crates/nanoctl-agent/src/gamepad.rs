@@ -759,6 +759,11 @@ impl SharedGamepads {
         Ok(())
     }
 
+    pub(crate) fn dispatch_snapshot(&self, snapshot: Snapshot) -> Result<()> {
+        self.note_liveness();
+        self.update(snapshot)
+    }
+
     pub(crate) fn dispatch_bytes(&self, bytes: &[u8], lane: crate::input::InputLane) -> Result<()> {
         match bytes.first().copied() {
             Some(2 | 12) => {
