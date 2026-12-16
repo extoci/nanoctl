@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-#[cfg(any(feature = "media", test))]
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 #[cfg(feature = "udp")]
