@@ -828,6 +828,11 @@ final class Session {
         send(Data([7]))
     }
 
+    var activeUdpTransport: UdpTransport? {
+        guard inputReady, connection?.udpConnected == true else { return nil }
+        return connection?.udp
+    }
+
     func sendRelativePointerMove(dx: Int, dy: Int) {
         let clampedX = Int16(min(Int(Int16.max), max(Int(Int16.min), dx)))
         let clampedY = Int16(min(Int(Int16.max), max(Int(Int16.min), dy)))
@@ -1064,8 +1069,7 @@ final class Session {
             if let sequenced = packet.speculative {
                 // Send a best-effort second copy of this same sequence.
                 // Host deduplication prevents repeat application.
-                udp.sendInput(sequenced)
-                udp.sendInput(sequenced)
+                udp.sendInputDuplicate(sequenced)
                 if let current = connection {
                     let waves = current.dcVideo?.hasRecentLoss() == true ? 4 : 1
                     scheduleCriticalInputRetry(sequenced, current: current, waves: waves)

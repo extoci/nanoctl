@@ -1,5 +1,77 @@
 import GameController
+import os
 import UIKit
+
+/// Lock-protected off-MainActor bridge for 1000Hz `GCMouse` relative motion so
+/// deltas dispatch directly over UDP from a `.userInteractive` queue without
+/// waiting behind SwiftUI layout or Metal presentation on the main thread.
+final class DirectRelativeMouseBridge: @unchecked Sendable {
+    private struct State {
+        var enabled = false
+        var sensitivity: Double = 1.0
+        var udp: UdpTransport?
+        var accumulator = RelativeMouseAccumulator()
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func configure(enabled: Bool, sensitivity: Double, udp: UdpTransport?) {
+        lock.withLock { state in
+            if !enabled && state.enabled {
+                state.accumulator.reset()
+            }
+            state.enabled = enabled
+            state.sensitivity = sensitivity
+            state.udp = udp
+        }
+    }
+
+    func setSensitivity(_ sensitivity: Double) {
+        lock.withLock { $0.sensitivity = sensitivity }
+    }
+
+    func reset() {
+        lock.withLock { $0.accumulator.reset() }
+    }
+
+    enum ConsumeResult {
+        case send(UdpTransport, Int16, Int16)
+        case absorbed
+        case fallback
+    }
+
+    /// Accumulates a raw `GCMouse` delta and returns the UDP transport + clamped
+    /// integer delta ready to send outside the lock, `.absorbed` for subpixel
+    /// accumulation, or `.fallback` if inactive / no UDP transport.
+    func consume(rawDeltaX: Double, rawDeltaY: Double) -> ConsumeResult {
+        enum LockedResult {
+            case send(UdpTransport, Int, Int)
+            case absorbed
+            case fallback
+        }
+        let result: LockedResult = lock.withLock { state in
+            guard state.enabled, let udp = state.udp else { return .fallback }
+            guard let delta = state.accumulator.add(
+                rawDeltaX: rawDeltaX,
+                rawDeltaY: rawDeltaY,
+                invertY: true,
+                sensitivity: state.sensitivity
+            ) else { return .absorbed }
+            return .send(udp, delta.dx, delta.dy)
+        }
+        switch result {
+        case .fallback:
+            return .fallback
+        case .absorbed:
+            return .absorbed
+        case .send(let udp, let dx, let dy):
+            let clampedX = Int16(min(Int(Int16.max), max(Int(Int16.min), dx)))
+            let clampedY = Int16(min(Int(Int16.max), max(Int(Int16.min), dy)))
+            guard clampedX != 0 || clampedY != 0 else { return .absorbed }
+            return .send(udp, clampedX, clampedY)
+        }
+    }
+}
 
 /// Edge-to-edge video plus the raw touch surface and trackpad cursor. Owned
 /// by `Desktop` so SwiftUI re-renders never recreate the Metal view.
@@ -18,6 +90,8 @@ final class Stage: UIView {
     private var mouseConnectObserver: NSObjectProtocol?
     private var mouseDisconnectObserver: NSObjectProtocol?
     private var attachedMouse: GCMouse?
+    private let gcMouseQueue = DispatchQueue(label: "nanoctl.gc-mouse", qos: .userInteractive)
+    private let relativeBridge = DirectRelativeMouseBridge()
     private var relativeAccumulator = RelativeMouseAccumulator()
     private var heldRelativeButtons = Set<Int>()
     var onPointerLockChange: ((Bool) -> Void)?
@@ -56,6 +130,7 @@ final class Stage: UIView {
         get { gestures.pointerSensitivity }
         set {
             gestures.pointerSensitivity = newValue
+            relativeBridge.setSensitivity(newValue)
             UserDefaults.standard.set(newValue, forKey: "inputPointerSensitivity")
         }
     }
@@ -107,27 +182,41 @@ final class Stage: UIView {
             return
         }
         attachedMouse = mouse
-        mouse.handlerQueue = .main
+        let bridge = relativeBridge
+        bridge.configure(
+            enabled: true,
+            sensitivity: pointerSensitivity,
+            udp: desktop?.session.activeUdpTransport
+        )
+        mouse.handlerQueue = gcMouseQueue
         input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
-            MainActor.assumeIsolated {
-                self?.handleRelativeMouseMove(rawDeltaX: Double(deltaX), rawDeltaY: Double(deltaY))
+            switch bridge.consume(rawDeltaX: Double(deltaX), rawDeltaY: Double(deltaY)) {
+            case .send(let udp, let dx, let dy):
+                udp.sendRelativeMove(dx: dx, dy: dy)
+            case .absorbed:
+                break
+            case .fallback:
+                DispatchQueue.main.async {
+                    self?.handleRelativeMouseMove(rawDeltaX: Double(deltaX), rawDeltaY: Double(deltaY))
+                }
             }
         }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            MainActor.assumeIsolated { self?.handleRelativeMouseButton(0, pressed: pressed) }
+            DispatchQueue.main.async { self?.handleRelativeMouseButton(0, pressed: pressed) }
         }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            MainActor.assumeIsolated { self?.handleRelativeMouseButton(2, pressed: pressed) }
+            DispatchQueue.main.async { self?.handleRelativeMouseButton(2, pressed: pressed) }
         }
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            MainActor.assumeIsolated { self?.handleRelativeMouseButton(1, pressed: pressed) }
+            DispatchQueue.main.async { self?.handleRelativeMouseButton(1, pressed: pressed) }
         }
         input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
-            MainActor.assumeIsolated { self?.handleRelativeMouseScroll(deltaX: xValue, deltaY: yValue) }
+            DispatchQueue.main.async { self?.handleRelativeMouseScroll(deltaX: xValue, deltaY: yValue) }
         }
     }
 
     private func detachGCMouse() {
+        relativeBridge.configure(enabled: false, sensitivity: pointerSensitivity, udp: nil)
         if let input = attachedMouse?.mouseInput {
             input.mouseMovedHandler = nil
             input.leftButton.pressedChangedHandler = nil

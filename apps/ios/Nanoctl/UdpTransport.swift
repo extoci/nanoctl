@@ -519,6 +519,14 @@ final class UdpTransport {
         conn.send(content: packet, completion: .idempotent)
     }
 
+    func sendInputDuplicate(_ data: Data) {
+        let packet = UdpWire.encode(kind: .input, token: token, payload: data)
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn else { return }
+        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: packet, completion: .idempotent)
+    }
+
     func sendInput(_ data: Data) {
         let isGamepad = data.first == 12 || data.first == 13
         let queuedNs = isGamepad ? DispatchTime.now().uptimeNanoseconds : nil
