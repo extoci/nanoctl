@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::display::Monitor;
 use anyhow::{Context, Result};
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
 use enigo::Axis;
 use enigo::{Button, Direction, Enigo, Key, Keyboard, Settings};
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
