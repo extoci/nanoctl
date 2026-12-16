@@ -237,10 +237,15 @@ private struct ArrivalSignature: Equatable {
     let capabilities: UInt16
 }
 
+private struct BatteryKey: Equatable {
+    let state: GamepadBatteryState
+    let percent: UInt8
+}
+
 private struct SlotRuntime {
     var touches: [TouchContact?] = [nil, nil]
     var arrival: ArrivalSignature?
-    var batteryKey: String?
+    var batteryKey: BatteryKey?
     var gyroRate: UInt16 = 0
     var accelRate: UInt16 = 0
     var gyroSentAt: TimeInterval?
@@ -716,7 +721,7 @@ final class Gamepad {
         }
     }
 
-    private func batteryWire(_ battery: GCDeviceBattery) -> (state: GamepadBatteryState, percent: UInt8, key: String) {
+    private func batteryWire(_ battery: GCDeviceBattery) -> BatteryKey {
         let state: GamepadBatteryState = switch battery.batteryState {
         case .charging: .charging
         case .full: .full
@@ -724,16 +729,16 @@ final class Gamepad {
         default: .unknown
         }
         let percent = battery.batteryLevel >= 0 ? UInt8((min(1, battery.batteryLevel) * 100).rounded()) : 255
-        return (state, percent, "\(state.rawValue):\(percent)")
+        return BatteryKey(state: state, percent: percent)
     }
 
     private func sendBattery(slot: Int, controller: GCController) {
         guard let battery = controller.battery else { return }
         let wire = batteryWire(battery)
         var runtime = runtimes[slot] ?? SlotRuntime()
-        guard runtime.batteryKey != wire.key else { return }
+        guard runtime.batteryKey != wire else { return }
         if session.sendGamepadExtended(.battery(slot: UInt8(slot), state: wire.state, percent: wire.percent)) {
-            runtime.batteryKey = wire.key
+            runtime.batteryKey = wire
             runtimes[slot] = runtime
         }
     }
@@ -1032,14 +1037,22 @@ final class Gamepad {
     }
 
     private func report(_ pad: GCExtendedGamepad, slot: Int) -> [Int] {
-        let digital: [(GCControllerButtonInput?, Int)] = [
-            (pad.buttonA, 0x1000), (pad.buttonB, 0x2000), (pad.buttonX, 0x4000), (pad.buttonY, 0x8000),
-            (pad.leftShoulder, 0x0100), (pad.rightShoulder, 0x0200),
-            (pad.buttonOptions, 0x0020), (pad.buttonMenu, 0x0010), (pad.buttonHome, 0x0400),
-            (pad.leftThumbstickButton, 0x0040), (pad.rightThumbstickButton, 0x0080),
-            (pad.dpad.up, 0x0001), (pad.dpad.down, 0x0002), (pad.dpad.left, 0x0004), (pad.dpad.right, 0x0008),
-        ]
-        let mask = digital.reduce(0) { $0 | ($1.0?.isPressed == true ? $1.1 : 0) }
+        var mask = 0
+        if pad.buttonA.isPressed { mask |= 0x1000 }
+        if pad.buttonB.isPressed { mask |= 0x2000 }
+        if pad.buttonX.isPressed { mask |= 0x4000 }
+        if pad.buttonY.isPressed { mask |= 0x8000 }
+        if pad.leftShoulder.isPressed { mask |= 0x0100 }
+        if pad.rightShoulder.isPressed { mask |= 0x0200 }
+        if pad.buttonOptions?.isPressed == true { mask |= 0x0020 }
+        if pad.buttonMenu.isPressed { mask |= 0x0010 }
+        if pad.buttonHome?.isPressed == true { mask |= 0x0400 }
+        if pad.leftThumbstickButton?.isPressed == true { mask |= 0x0040 }
+        if pad.rightThumbstickButton?.isPressed == true { mask |= 0x0080 }
+        if pad.dpad.up.isPressed { mask |= 0x0001 }
+        if pad.dpad.down.isPressed { mask |= 0x0002 }
+        if pad.dpad.left.isPressed { mask |= 0x0004 }
+        if pad.dpad.right.isPressed { mask |= 0x0008 }
         return [slot, mask, GamepadMessage.trigger(pad.leftTrigger.value), GamepadMessage.trigger(pad.rightTrigger.value),
                 GamepadMessage.axis(pad.leftThumbstick.xAxis.value), GamepadMessage.axis(pad.leftThumbstick.yAxis.value),
                 GamepadMessage.axis(pad.rightThumbstick.xAxis.value), GamepadMessage.axis(pad.rightThumbstick.yAxis.value)]

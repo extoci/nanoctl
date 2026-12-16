@@ -587,35 +587,80 @@ struct GamepadMessage: Encodable, Equatable {
     let pads: [[Int]]
     var dualShock4: [DualShock4]? = nil
 
+    @inline(__always)
+    private func dualShock4Flags(slot: Int) -> UInt8? {
+        guard let list = dualShock4 else { return nil }
+        for item in list.reversed() where item.slot == slot {
+            var flags: UInt8 = 1
+            if item.leftTriggerPressed { flags |= 2 }
+            if item.rightTriggerPressed { flags |= 4 }
+            if item.touchpadPressed { flags |= 8 }
+            return flags
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private func slotIndices() -> (mask: UInt8, s0: Int, s1: Int, s2: Int, s3: Int)? {
+        guard pads.count <= 4 else { return nil }
+        var mask: UInt8 = 0
+        var s0 = -1, s1 = -1, s2 = -1, s3 = -1
+        for (idx, pad) in pads.enumerated() {
+            guard pad.count == 8 else { return nil }
+            let slot = pad[0]
+            guard (0...3).contains(slot) else { return nil }
+            let bit = UInt8(1 << slot)
+            guard mask & bit == 0 else { return nil }
+            mask |= bit
+            switch slot {
+            case 0: s0 = idx
+            case 1: s1 = idx
+            case 2: s2 = idx
+            default: s3 = idx
+            }
+        }
+        return (mask, s0, s1, s2, s3)
+    }
+
     /// Binary input v3 full gamepad report (`2, sequence, slot mask, then
     /// 13 bytes per masked slot`), matching the viewer and the agent.
     func binary(sequence: UInt8) -> Data? {
-        guard pads.count <= 4, pads.allSatisfy({ $0.count == 8 }) else { return nil }
-        let sony = Dictionary((dualShock4 ?? []).map { ($0.slot, $0) }, uniquingKeysWith: { $1 })
-        var mask: UInt8 = 0
-        for pad in pads {
-            guard (0...3).contains(pad[0]), mask & UInt8(1 << pad[0]) == 0 else { return nil }
-            mask |= UInt8(1 << pad[0])
-        }
-        var data = Data([2, sequence, mask])
-        for pad in pads.sorted(by: { $0[0] < $1[0] }) {
+        guard let slots = slotIndices() else { return nil }
+        var data = Data(capacity: 3 + pads.count * 13)
+        data.append(2)
+        data.append(sequence)
+        data.append(slots.mask)
+        let ordered = (slots.s0, slots.s1, slots.s2, slots.s3)
+        for slot in 0..<4 {
+            let idx = switch slot {
+            case 0: ordered.0
+            case 1: ordered.1
+            case 2: ordered.2
+            default: ordered.3
+            }
+            guard idx >= 0 else { continue }
+            let pad = pads[idx]
             guard let buttons = UInt16(exactly: pad[1]),
-                  let left = UInt8(exactly: pad[2]), let right = UInt8(exactly: pad[3]) else { return nil }
-            var axes = [UInt16]()
-            for value in pad[4...] {
-                guard let axis = Int16(exactly: value) else { return nil }
-                axes.append(UInt16(bitPattern: axis))
-            }
-            var flags: UInt8 = 0
-            if let ds4 = sony[pad[0]] {
-                flags = 1
-                if ds4.leftTriggerPressed { flags |= 2 }
-                if ds4.rightTriggerPressed { flags |= 4 }
-                if ds4.touchpadPressed { flags |= 8 }
-            }
-            data.append(contentsOf: [UInt8(buttons & 0xff), UInt8(buttons >> 8), left, right])
-            for axis in axes { data.append(contentsOf: [UInt8(axis & 0xff), UInt8(axis >> 8)]) }
-            data.append(flags)
+                  let left = UInt8(exactly: pad[2]), let right = UInt8(exactly: pad[3]),
+                  let ax0 = Int16(exactly: pad[4]), let ax1 = Int16(exactly: pad[5]),
+                  let ax2 = Int16(exactly: pad[6]), let ax3 = Int16(exactly: pad[7]) else { return nil }
+            let u0 = UInt16(bitPattern: ax0)
+            let u1 = UInt16(bitPattern: ax1)
+            let u2 = UInt16(bitPattern: ax2)
+            let u3 = UInt16(bitPattern: ax3)
+            data.append(UInt8(buttons & 0xff))
+            data.append(UInt8(buttons >> 8))
+            data.append(left)
+            data.append(right)
+            data.append(UInt8(u0 & 0xff))
+            data.append(UInt8(u0 >> 8))
+            data.append(UInt8(u1 & 0xff))
+            data.append(UInt8(u1 >> 8))
+            data.append(UInt8(u2 & 0xff))
+            data.append(UInt8(u2 >> 8))
+            data.append(UInt8(u3 & 0xff))
+            data.append(UInt8(u3 >> 8))
+            data.append(dualShock4Flags(slot: slot) ?? 0)
         }
         return data
     }
@@ -623,29 +668,39 @@ struct GamepadMessage: Encodable, Equatable {
     /// Sparse input v3 gamepad report (`12, sequence, slot mask, then field-masked
     /// slots`). Zero-valued fields are omitted but each slot remains absolute state.
     func sparseBinary(sequence: UInt8) -> Data? {
-        guard pads.count <= 4, pads.allSatisfy({ $0.count == 8 }) else { return nil }
-        let sony = Dictionary((dualShock4 ?? []).map { ($0.slot, $0) }, uniquingKeysWith: { $1 })
-        var mask: UInt8 = 0
-        for pad in pads {
-            guard (0...3).contains(pad[0]), mask & UInt8(1 << pad[0]) == 0 else { return nil }
-            mask |= UInt8(1 << pad[0])
-        }
-        var data = Data([12, sequence, mask])
-        for pad in pads.sorted(by: { $0[0] < $1[0] }) {
-            guard let buttons = UInt16(exactly: pad[1]),
-                  let left = UInt8(exactly: pad[2]), let right = UInt8(exactly: pad[3]) else { return nil }
-            var axes = [UInt16]()
-            for value in pad[4...] {
-                guard let axis = Int16(exactly: value) else { return nil }
-                axes.append(UInt16(bitPattern: axis))
+        guard let slots = slotIndices() else { return nil }
+        var data = Data(capacity: 3 + pads.count * 15)
+        data.append(12)
+        data.append(sequence)
+        data.append(slots.mask)
+        let ordered = (slots.s0, slots.s1, slots.s2, slots.s3)
+        for slot in 0..<4 {
+            let idx = switch slot {
+            case 0: ordered.0
+            case 1: ordered.1
+            case 2: ordered.2
+            default: ordered.3
             }
-            let ds4 = sony[pad[0]]
+            guard idx >= 0 else { continue }
+            let pad = pads[idx]
+            guard let buttons = UInt16(exactly: pad[1]),
+                  let left = UInt8(exactly: pad[2]), let right = UInt8(exactly: pad[3]),
+                  let ax0 = Int16(exactly: pad[4]), let ax1 = Int16(exactly: pad[5]),
+                  let ax2 = Int16(exactly: pad[6]), let ax3 = Int16(exactly: pad[7]) else { return nil }
+            let u0 = UInt16(bitPattern: ax0)
+            let u1 = UInt16(bitPattern: ax1)
+            let u2 = UInt16(bitPattern: ax2)
+            let u3 = UInt16(bitPattern: ax3)
+            let ds4Flags = dualShock4Flags(slot: slot)
             var fields: UInt8 = 0
             if buttons != 0 { fields |= 1 }
             if left != 0 { fields |= 2 }
             if right != 0 { fields |= 4 }
-            for (bit, axis) in axes.enumerated() where axis != 0 { fields |= UInt8(8 << bit) }
-            if ds4 != nil { fields |= 128 }
+            if u0 != 0 { fields |= 8 }
+            if u1 != 0 { fields |= 16 }
+            if u2 != 0 { fields |= 32 }
+            if u3 != 0 { fields |= 64 }
+            if ds4Flags != nil { fields |= 128 }
             data.append(fields)
             if buttons != 0 {
                 var compact = buttons
@@ -657,16 +712,11 @@ struct GamepadMessage: Encodable, Equatable {
             }
             if left != 0 { data.append(left) }
             if right != 0 { data.append(right) }
-            for axis in axes where axis != 0 {
-                data.append(contentsOf: [UInt8(axis & 0xff), UInt8(axis >> 8)])
-            }
-            if let ds4 {
-                var flags: UInt8 = 1
-                if ds4.leftTriggerPressed { flags |= 2 }
-                if ds4.rightTriggerPressed { flags |= 4 }
-                if ds4.touchpadPressed { flags |= 8 }
-                data.append(flags)
-            }
+            if u0 != 0 { data.append(UInt8(u0 & 0xff)); data.append(UInt8(u0 >> 8)) }
+            if u1 != 0 { data.append(UInt8(u1 & 0xff)); data.append(UInt8(u1 >> 8)) }
+            if u2 != 0 { data.append(UInt8(u2 & 0xff)); data.append(UInt8(u2 >> 8)) }
+            if u3 != 0 { data.append(UInt8(u3 & 0xff)); data.append(UInt8(u3 >> 8)) }
+            if let ds4Flags { data.append(ds4Flags) }
         }
         return data
     }
