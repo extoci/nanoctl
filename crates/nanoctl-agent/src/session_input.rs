@@ -211,7 +211,10 @@ impl PointerState {
         Some(report)
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    #[cfg(any(
+        all(feature = "media", any(target_os = "windows", target_os = "macos")),
+        test
+    ))]
     fn is_empty(&self) -> bool {
         let Ok(pending) = self.pending.try_lock() else {
             return false;
