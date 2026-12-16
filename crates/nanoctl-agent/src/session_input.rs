@@ -233,12 +233,27 @@ struct MotionReceivers {
     gamepad: tokio::sync::mpsc::Receiver<InputPacket>,
     extended_gamepads: [tokio::sync::watch::Receiver<LatestReport>; 16],
     next_lane: usize,
+    pointer_wheel_only: bool,
 }
 
 const MOTION_LANE_COUNT: usize = 19;
 
 impl MotionReceivers {
     fn take_ready_report(&mut self) -> Option<InputPacket> {
+        if self.pointer_wheel_only {
+            for offset in 0..2 {
+                let lane = (self.next_lane + offset) % 2;
+                let report = match lane {
+                    0 => self.wheel.try_recv().ok().map(InputPacket::Bytes),
+                    _ => self.pointer.take_step(),
+                };
+                if report.is_some() {
+                    self.next_lane = (lane + 1) % 2;
+                    return report;
+                }
+            }
+            return None;
+        }
         // Start after the last served lane. Even continuously ready pointer
         // and wheel producers cannot postpone a queued gamepad release.
         for offset in 0..MOTION_LANE_COUNT {
@@ -269,7 +284,12 @@ fn extended_lane(slot: usize, sublane: usize) -> usize {
     slot * 4 + sublane
 }
 
+#[cfg(test)]
 fn motion_channel() -> (MotionSenders, MotionReceivers) {
+    motion_channel_with_gamepads(true)
+}
+
+fn motion_channel_with_gamepads(include_gamepads: bool) -> (MotionSenders, MotionReceivers) {
     let pointer = Arc::new(PointerState::new());
     let (wheel, wheel_receiver) = tokio::sync::mpsc::channel(WHEEL_QUEUE_CAPACITY);
     let (gamepad, gamepad_receiver) = tokio::sync::mpsc::channel(GAMEPAD_QUEUE_CAPACITY);
@@ -292,6 +312,7 @@ fn motion_channel() -> (MotionSenders, MotionReceivers) {
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
             next_lane: 0,
+            pointer_wheel_only: !include_gamepads,
         },
     )
 }
@@ -347,6 +368,30 @@ impl InputReceiver {
             Self::Motion(slots) => loop {
                 if let Some(report) = slots.take_ready_report() {
                     return Some(report);
+                }
+                if slots.pointer_wheel_only {
+                    enum PointerWheelLane {
+                        Pointer,
+                        Wheel(Bytes),
+                    }
+                    let lane = tokio::select! {
+                        biased;
+                        report = slots.wheel.recv() => report.map(PointerWheelLane::Wheel),
+                        () = slots.pointer.notify.notified() => Some(PointerWheelLane::Pointer),
+                    }?;
+                    match lane {
+                        PointerWheelLane::Wheel(report) => {
+                            slots.next_lane = 1;
+                            return Some(InputPacket::Bytes(report));
+                        }
+                        PointerWheelLane::Pointer => {
+                            if let Some(packet) = slots.pointer.take_step() {
+                                slots.next_lane = 0;
+                                return Some(packet);
+                            }
+                        }
+                    }
+                    continue;
                 }
                 enum Lane {
                     Pointer,
@@ -935,11 +980,20 @@ impl SessionInput {
         let (reliable, receiver) = tokio::sync::mpsc::channel(RELIABLE_CONTROL_QUEUE_CAPACITY);
         let reliable = ReliableInputSender::new(reliable);
         let reliable_ordering = reliable.ordering.clone();
-        let (motion, motion_receiver) = motion_channel();
         let (sequenced_next, shared_gamepads) = {
             let guard = input.lock().unwrap_or_else(|error| error.into_inner());
             (guard.sequenced_next_shared(), guard.shared_gamepads())
         };
+        let (gamepad, gamepad_watcher) = if let Some((sender, watcher)) =
+            spawn_gamepad_lane(shared_gamepads, shutdown.clone(), revoked.clone())
+        {
+            (Some(sender), Some(watcher))
+        } else {
+            (None, None)
+        };
+        // When the dedicated gamepad thread is running, all gamepad packets
+        // route directly to `GamepadSender` and never touch the motion worker.
+        let (motion, motion_receiver) = motion_channel_with_gamepads(gamepad.is_none());
         let worker_input = input.clone();
         let worker_revoked = revoked.clone();
         let worker_shutdown = shutdown.clone();
@@ -967,14 +1021,9 @@ impl SessionInput {
                 ),
             ]
         });
-        let gamepad = if let Some((sender, watcher)) =
-            spawn_gamepad_lane(shared_gamepads, shutdown, revoked.clone())
-        {
+        if let Some(watcher) = gamepad_watcher {
             tasks.push(watcher);
-            Some(sender)
-        } else {
-            None
-        };
+        }
         (
             Self {
                 reliable: InputSender::Reliable(reliable),
@@ -3028,6 +3077,107 @@ mod tests {
             "[bench-udp-admit] {EVENTS}x4 ABBA 1000Hz pointer admission: old(udp_sender().send)={a_mean:.1}ns/event new(send_udp)={b_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
             a_mean / b_mean.max(1e-6),
             b_mean - a_mean,
+        );
+    }
+
+    #[tokio::test]
+    async fn pointer_wheel_only_motion_receiver_alternates_fairly_and_closes_cleanly() {
+        let (tx, rx) = motion_channel_with_gamepads(false);
+        let mut receiver = InputReceiver::Motion(Box::new(rx));
+
+        tx.pointer.push_relative(3, -2);
+        tx.wheel
+            .send(Bytes::from_static(&[4, 0, 1, 0, 0]))
+            .await
+            .unwrap();
+        let first = receiver.recv().await.unwrap();
+        let second = receiver.recv().await.unwrap();
+        assert_eq!(first.as_slice()[0], 4);
+        assert_eq!(second.as_slice(), &[14, 3, 0, 0xfe, 0xff]);
+
+        // Idle wakeup through the 2-lane select path.
+        let producer = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                tokio::task::yield_now().await;
+                tx.pointer.push_relative(7, 4);
+            }
+        });
+        let woken = receiver.recv().await.unwrap();
+        assert_eq!(woken.as_slice(), &[14, 7, 0, 4, 0]);
+        producer.await.unwrap();
+
+        // Dropping senders closes the receiver cleanly.
+        drop(tx);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media benchmark_motion_recv_2lane_vs_19lane -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_motion_recv_2lane_vs_19lane() {
+        const BURST_EVENTS: usize = 200_000;
+        const WAKE_EVENTS: usize = 20_000;
+
+        // 1. Burst/ready receive (take_ready_report): 19-lane scan vs 2-lane scan.
+        let mut burst_old = Vec::new();
+        let mut burst_new = Vec::new();
+        for is_new in [false, true, true, false, false, true, true, false] {
+            let (tx, rx) = motion_channel_with_gamepads(!is_new);
+            let mut receiver = InputReceiver::Motion(Box::new(rx));
+            let start = Instant::now();
+            for _ in 0..BURST_EVENTS {
+                tx.pointer.push_relative(2, -1);
+                let pkt = receiver.recv().await.unwrap();
+                std::hint::black_box(pkt);
+            }
+            let ns = start.elapsed().as_nanos() as f64 / BURST_EVENTS as f64;
+            if is_new {
+                burst_new.push(ns);
+            } else {
+                burst_old.push(ns);
+            }
+        }
+        let burst_old_mean = burst_old.iter().sum::<f64>() / burst_old.len() as f64;
+        let burst_new_mean = burst_new.iter().sum::<f64>() / burst_new.len() as f64;
+        eprintln!(
+            "[bench-motion-recv-burst] {BURST_EVENTS}x4 ABBA ready pointer recv: old(19-lane)={burst_old_mean:.1}ns/event new(2-lane)={burst_new_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
+            burst_old_mean / burst_new_mean.max(1e-6),
+            burst_new_mean - burst_old_mean,
+        );
+
+        // 2. Idle-wakeup async receive (cross-task ping-pong, forcing select! registration + drop on every event).
+        let mut wake_old = Vec::new();
+        let mut wake_new = Vec::new();
+        for is_new in [false, true, true, false, false, true, true, false] {
+            let (tx, rx) = motion_channel_with_gamepads(!is_new);
+            let mut receiver = InputReceiver::Motion(Box::new(rx));
+            let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<()>(1);
+            let producer = tokio::spawn(async move {
+                for _ in 0..WAKE_EVENTS {
+                    let _ = ack_rx.recv().await;
+                    tx.pointer.push_relative(2, -1);
+                }
+            });
+            let start = Instant::now();
+            for _ in 0..WAKE_EVENTS {
+                ack_tx.send(()).await.unwrap();
+                let pkt = receiver.recv().await.unwrap();
+                std::hint::black_box(pkt);
+            }
+            let ns = start.elapsed().as_nanos() as f64 / WAKE_EVENTS as f64;
+            producer.await.unwrap();
+            if is_new {
+                wake_new.push(ns);
+            } else {
+                wake_old.push(ns);
+            }
+        }
+        let wake_old_mean = wake_old.iter().sum::<f64>() / wake_old.len() as f64;
+        let wake_new_mean = wake_new.iter().sum::<f64>() / wake_new.len() as f64;
+        eprintln!(
+            "[bench-motion-recv-wake] {WAKE_EVENTS}x4 ABBA idle-wakeup select! pointer recv: old(19-lane)={wake_old_mean:.1}ns/event new(2-lane)={wake_new_mean:.1}ns/event speedup={:.2}x (delta={:+.1}ns/event)",
+            wake_old_mean / wake_new_mean.max(1e-6),
+            wake_new_mean - wake_old_mean,
         );
     }
 }
