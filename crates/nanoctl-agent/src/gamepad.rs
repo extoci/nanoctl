@@ -363,18 +363,33 @@ impl Gamepads {
         });
     }
 
+    #[cfg(test)]
     pub fn update(&mut self, snapshot: Snapshot) -> Result<()> {
-        #[cfg(test)]
-        if self.pads.iter().any(Option::is_some) {
-            return self.update_with_availability(snapshot, || true);
-        }
-        self.update_with_availability(snapshot, available)
+        self.update_at(snapshot, Instant::now())
     }
 
+    pub(crate) fn update_at(&mut self, snapshot: Snapshot, now: Instant) -> Result<()> {
+        #[cfg(test)]
+        if self.pads.iter().any(Option::is_some) {
+            return self.update_with_availability_at(snapshot, || true, now);
+        }
+        self.update_with_availability_at(snapshot, available, now)
+    }
+
+    #[cfg(test)]
     fn update_with_availability(
         &mut self,
         snapshot: Snapshot,
         backend_available: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.update_with_availability_at(snapshot, backend_available, Instant::now())
+    }
+
+    fn update_with_availability_at(
+        &mut self,
+        snapshot: Snapshot,
+        backend_available: impl FnOnce() -> bool,
+        now: Instant,
     ) -> Result<()> {
         let sparse = snapshot.1;
         // Unwrap against the latest global state, which advances with sparse
@@ -417,7 +432,7 @@ impl Gamepads {
             }
             applies
         });
-        self.last_snapshot = Some(Instant::now());
+        self.last_snapshot = Some(now);
         let kinds = std::array::from_fn::<_, MAX_PADS, _>(|slot| {
             snapshot.0[slot].map(|report| self.extended[slot].effective_kind(report.kind()))
         });
@@ -730,12 +745,16 @@ impl SharedGamepads {
     }
 
     pub(crate) fn update(&self, snapshot: Snapshot) -> Result<()> {
+        self.update_at(snapshot, Instant::now())
+    }
+
+    pub(crate) fn update_at(&self, snapshot: Snapshot, now: Instant) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("gamepad controller lock poisoned"))?;
         if !state.revoked {
-            state.gamepads.update(snapshot)?;
+            state.gamepads.update_at(snapshot, now)?;
         }
         Ok(())
     }
@@ -760,18 +779,23 @@ impl SharedGamepads {
         Ok(())
     }
 
-    pub(crate) fn dispatch_snapshot(&self, snapshot: Snapshot) -> Result<()> {
-        self.note_liveness();
-        self.update(snapshot)
+    pub(crate) fn dispatch_snapshot_at(&self, snapshot: Snapshot, now: Instant) -> Result<()> {
+        self.note_liveness_at(now);
+        self.update_at(snapshot, now)
     }
 
-    pub(crate) fn dispatch_bytes(&self, bytes: &[u8], lane: crate::input::InputLane) -> Result<()> {
+    pub(crate) fn dispatch_bytes_at(
+        &self,
+        bytes: &[u8],
+        lane: crate::input::InputLane,
+        now: Instant,
+    ) -> Result<()> {
         match bytes.first().copied() {
             Some(2 | 12) => {
                 let snapshot = Snapshot::parse_binary(&bytes[1..], bytes[0] == 12)
                     .map_err(anyhow::Error::msg)?;
-                self.note_liveness();
-                self.update(snapshot)
+                self.note_liveness_at(now);
+                self.update_at(snapshot, now)
             }
             Some(11) => {
                 if bytes.len() != 1 {
@@ -801,7 +825,7 @@ impl SharedGamepads {
                         "only pointer motion and gamepad reports are accepted on the pointer channel"
                     );
                 }
-                self.note_liveness();
+                self.note_liveness_at(now);
                 self.update_extended(message)
             }
             _ => anyhow::bail!("packet is not a gamepad wire message"),

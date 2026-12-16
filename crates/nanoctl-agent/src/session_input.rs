@@ -866,6 +866,7 @@ impl GamepadSender {
         if mailbox.shutdown {
             return false;
         }
+        let was_empty = mailbox.ordered.is_empty() && mailbox.extended_mask == 0;
         let coalesced = mailbox.enqueue(item, extended);
         let depth = if extended.is_some() {
             1
@@ -873,7 +874,9 @@ impl GamepadSender {
             mailbox.ordered.len() as u32
         };
         drop(mailbox);
-        condvar.notify_one();
+        if was_empty {
+            condvar.notify_one();
+        }
         if crate::flight_recorder::enabled() {
             let (kind, opcode, redacted) = crate::flight_recorder::classify_input_bytes(bytes);
             crate::flight_recorder::record_input_event(crate::flight_recorder::InputEventMeta {
@@ -978,9 +981,9 @@ fn spawn_gamepad_lane(
                 let started = Instant::now();
                 let byte_len = item.packet.as_slice().len();
                 let result = if let Some(snapshot) = item.snapshot {
-                    worker_gamepads.dispatch_snapshot(snapshot)
+                    worker_gamepads.dispatch_snapshot_at(snapshot, started)
                 } else {
-                    worker_gamepads.dispatch_bytes(item.packet.as_slice(), item.lane)
+                    worker_gamepads.dispatch_bytes_at(item.packet.as_slice(), item.lane, started)
                 };
                 timings.record(item.queued, started, byte_len, result.is_err());
                 if let Err(error) = result {
@@ -3242,7 +3245,7 @@ mod tests {
         }
         let mut mailbox = sender.shared.0.lock().unwrap();
         while let Some(item) = mailbox.pop_next() {
-            pads.dispatch_bytes(item.packet.as_slice(), item.lane)
+            pads.dispatch_bytes_at(item.packet.as_slice(), item.lane, Instant::now())
                 .unwrap();
         }
         assert_eq!(reports.try_recv(), Ok(0x1000));
