@@ -272,41 +272,80 @@ impl DirectUdpSlot {
             sock.send(&pkt).is_ok()
         }
     }
+}
 
-    pub(crate) fn try_send_sequenced(&self, bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
+pub(crate) enum DirectUdpDispatch {
+    Sent,
+    PreSequenced { token: u64, payload: Vec<u8> },
+    Fallback,
+}
+
+impl DirectUdpSlot {
+    pub(crate) fn dispatch_input(&self, bytes: &[u8]) -> DirectUdpDispatch {
         let Ok(guard) = self.target.read() else {
-            return None;
+            return DirectUdpDispatch::Fallback;
         };
-        let target = guard.as_ref()?;
+        let Some(target) = guard.as_ref() else {
+            return DirectUdpDispatch::Fallback;
+        };
+        let sock = socket2::SockRef::from(&*target.socket);
+        if uses_direct_udp_input(bytes, target.sequenced_wheel_input) {
+            let total = UDP_HEADER_LEN + bytes.len();
+            let ok = if total <= 128 {
+                let mut pkt = [0u8; 128];
+                let len = encode_udp_packet_into_slice(
+                    UdpPacketKind::Input,
+                    0,
+                    target.token,
+                    bytes,
+                    &mut pkt,
+                );
+                sock.send(&pkt[..len]).is_ok()
+            } else {
+                let pkt = encode_udp_packet(UdpPacketKind::Input, 0, target.token, bytes);
+                sock.send(&pkt).is_ok()
+            };
+            return if ok {
+                DirectUdpDispatch::Sent
+            } else {
+                DirectUdpDispatch::Fallback
+            };
+        }
         if !target.sequenced_input
             || !is_sequenced_critical_input(bytes, target.sequenced_wheel_input)
         {
-            return None;
+            return DirectUdpDispatch::Fallback;
         }
         let seq = target
             .critical_input_sequence
             .fetch_add(1, Ordering::Relaxed);
-        let mut sequenced = Vec::with_capacity(bytes.len() + 5);
-        sequenced.push(20);
-        sequenced.extend_from_slice(&seq.to_le_bytes());
-        sequenced.extend_from_slice(bytes);
-        let sock = socket2::SockRef::from(&*target.socket);
-        let total = UDP_HEADER_LEN + sequenced.len();
-        if total <= 128 {
+        let seq_len = 5 + bytes.len();
+        let total = UDP_HEADER_LEN + seq_len;
+        let payload = if total <= 128 {
+            // Encode UDP header + sequenced prefix + payload directly onto the stack and
+            // fire the UDP head-start BEFORE allocating the Vec<u8> for the reliable backup.
             let mut pkt = [0u8; 128];
-            let len = encode_udp_packet_into_slice(
-                UdpPacketKind::Input,
-                0,
-                target.token,
-                &sequenced,
-                &mut pkt,
-            );
-            let _ = sock.send(&pkt[..len]);
+            pkt[0] = (UDP_PROTO_VERSION << 6) | (UdpPacketKind::Input as u8 & 0x3F);
+            pkt[1] = 0;
+            pkt[2..10].copy_from_slice(&target.token.to_le_bytes());
+            pkt[10] = 20;
+            pkt[11..15].copy_from_slice(&seq.to_le_bytes());
+            pkt[15..total].copy_from_slice(bytes);
+            let _ = sock.send(&pkt[..total]);
+            pkt[UDP_HEADER_LEN..total].to_vec()
         } else {
+            let mut sequenced = Vec::with_capacity(seq_len);
+            sequenced.push(20);
+            sequenced.extend_from_slice(&seq.to_le_bytes());
+            sequenced.extend_from_slice(bytes);
             let pkt = encode_udp_packet(UdpPacketKind::Input, 0, target.token, &sequenced);
             let _ = sock.send(&pkt);
+            sequenced
+        };
+        DirectUdpDispatch::PreSequenced {
+            token: target.token,
+            payload,
         }
-        Some((target.token, sequenced))
     }
 }
 
@@ -320,28 +359,30 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn send_input(&self, b: Vec<u8>) {
-        if self.direct_udp.try_send(&b) {
-            return;
+        match self.direct_udp.dispatch_input(&b) {
+            DirectUdpDispatch::Sent => {}
+            DirectUdpDispatch::PreSequenced { token, payload } => {
+                let _ = self
+                    .commands
+                    .try_send(Command::PreSequencedInput { token, payload });
+            }
+            DirectUdpDispatch::Fallback => {
+                let _ = self.commands.try_send(Command::Input(b));
+            }
         }
-        if let Some((token, payload)) = self.direct_udp.try_send_sequenced(&b) {
-            let _ = self
-                .commands
-                .try_send(Command::PreSequencedInput { token, payload });
-            return;
-        }
-        let _ = self.commands.try_send(Command::Input(b));
     }
     pub fn send_input_slice(&self, b: &[u8]) {
-        if self.direct_udp.try_send(b) {
-            return;
+        match self.direct_udp.dispatch_input(b) {
+            DirectUdpDispatch::Sent => {}
+            DirectUdpDispatch::PreSequenced { token, payload } => {
+                let _ = self
+                    .commands
+                    .try_send(Command::PreSequencedInput { token, payload });
+            }
+            DirectUdpDispatch::Fallback => {
+                let _ = self.commands.try_send(Command::Input(b.to_vec()));
+            }
         }
-        if let Some((token, payload)) = self.direct_udp.try_send_sequenced(b) {
-            let _ = self
-                .commands
-                .try_send(Command::PreSequencedInput { token, payload });
-            return;
-        }
-        let _ = self.commands.try_send(Command::Input(b.to_vec()));
     }
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
