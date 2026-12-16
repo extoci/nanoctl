@@ -606,15 +606,37 @@ pub fn encode_key(down: bool, repeat: bool, code: &str, key: &str) -> Option<Vec
     if key.is_empty() || code.len() > 255 || key.len() > 255 {
         return None;
     }
-    let mut out = vec![
-        13,
-        (!down as u8) | ((repeat as u8) << 1),
-        code.len() as u8,
-        key.len() as u8,
-    ];
+    let mut out = Vec::with_capacity(4 + code.len() + key.len());
+    out.push(13);
+    out.push((!down as u8) | ((repeat as u8) << 1));
+    out.push(code.len() as u8);
+    out.push(key.len() as u8);
     out.extend_from_slice(code);
     out.extend_from_slice(key);
     Some(out)
+}
+
+#[inline]
+pub fn encode_key_stack(
+    down: bool,
+    repeat: bool,
+    code: &str,
+    key: &str,
+) -> Option<([u8; 64], usize)> {
+    let code = code.as_bytes();
+    let key = key.as_bytes();
+    let total = 4 + code.len() + key.len();
+    if key.is_empty() || code.len() > 255 || key.len() > 255 || total > 64 {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    out[0] = 13;
+    out[1] = (!down as u8) | ((repeat as u8) << 1);
+    out[2] = code.len() as u8;
+    out[3] = key.len() as u8;
+    out[4..4 + code.len()].copy_from_slice(code);
+    out[4 + code.len()..total].copy_from_slice(key);
+    Some((out, total))
 }
 pub fn encode_release() -> Vec<u8> {
     vec![7]
@@ -657,9 +679,10 @@ pub fn encode_pointer_relative_array(dx: i16, dy: i16) -> Option<[u8; 5]> {
 pub fn encode_pointer_relative(dx: i16, dy: i16) -> Option<Vec<u8>> {
     encode_pointer_relative_array(dx, dy).map(|a| a.to_vec())
 }
-pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> {
+#[inline]
+pub fn encode_pointer_button_array(down: bool, button: u8, x: f64, y: f64) -> [u8; 6] {
     let p = pos_le_bytes(x, y);
-    vec![
+    [
         3,
         if down { 0 } else { 0x80 } | (button & 0x03),
         p[0],
@@ -668,8 +691,15 @@ pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> 
         p[3],
     ]
 }
-pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
-    vec![
+
+#[cfg(test)]
+pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> {
+    encode_pointer_button_array(down, button, x, y).to_vec()
+}
+
+#[inline]
+pub fn encode_pointer_button_relative_array(down: bool, button: u8) -> [u8; 6] {
+    [
         3,
         if down { 0 } else { 0x80 } | 0x40 | (button & 0x03),
         0,
@@ -677,6 +707,11 @@ pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
         0,
         0,
     ]
+}
+
+#[cfg(test)]
+pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
+    encode_pointer_button_relative_array(down, button).to_vec()
 }
 #[inline]
 fn compact_f64_stack(value: f64) -> ([u8; 8], usize) {

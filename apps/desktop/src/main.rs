@@ -2909,7 +2909,11 @@ impl AppView {
                 key = "Control";
                 code = "ControlLeft";
             }
-            if let Some(bytes) = encode_key(is, false, code, key) {
+            if let Some((buf, len)) = encode_key_stack(is, false, code, key) {
+                if let Some(session) = &self.session {
+                    session.send_input_slice(&buf[..len]);
+                }
+            } else if let Some(bytes) = encode_key(is, false, code, key) {
                 if let Some(session) = &self.session {
                     session.send_input(bytes)
                 }
@@ -2920,10 +2924,12 @@ impl AppView {
     fn mouse(&mut self, e: &MouseDownEvent, button: u8) {
         if let Some(session) = &self.session {
             if self.pointer_lock.is_active() {
-                session.send_input(self.mouse_buttons.press_relative(button));
+                let bytes = self.mouse_buttons.press_relative(button);
+                session.send_input_slice(&bytes);
             } else {
                 let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-                session.send_input(self.mouse_buttons.press(button, x, y));
+                let bytes = self.mouse_buttons.press(button, x, y);
+                session.send_input_slice(&bytes);
             }
         }
     }
@@ -2936,7 +2942,7 @@ impl AppView {
         };
         if let Some(bytes) = bytes {
             if let Some(session) = &self.session {
-                session.send_input(bytes);
+                session.send_input_slice(&bytes);
             }
         }
     }
@@ -3547,8 +3553,10 @@ fn main() {
                     });
                     view.update(cx, |_, cx| {
                         cx.on_app_quit(|this: &mut AppView, cx| {
-                            let session_commands =
-                                this.session.as_ref().map(|session| session.commands.clone());
+                            let session_commands = this
+                                .session
+                                .as_ref()
+                                .map(|session| session.commands.clone());
                             this.disconnect_session(cx);
                             this.controllers.close(cx, None);
                             if let Some(mut child) = this.agent_child.take() {
@@ -3667,13 +3675,9 @@ impl RemoteKeys {
             if repeat {
                 // The host synthesizes typematic input locally. Keep a one-second
                 // hold-alive without queuing every OS repeat ahead of real input.
-                if self
-                    .repeat_sent_at
-                    .get(&physical_code)
-                    .is_some_and(|sent| {
-                        now.duration_since(*sent) < std::time::Duration::from_secs(1)
-                    })
-                {
+                if self.repeat_sent_at.get(&physical_code).is_some_and(|sent| {
+                    now.duration_since(*sent) < std::time::Duration::from_secs(1)
+                }) {
                     return None;
                 }
                 self.repeat_sent_at.insert(physical_code, now);
@@ -3713,24 +3717,24 @@ impl RemoteKeys {
 struct RemoteMouseButtons([bool; 3]);
 
 impl RemoteMouseButtons {
-    fn press(&mut self, button: u8, x: f64, y: f64) -> Vec<u8> {
+    fn press(&mut self, button: u8, x: f64, y: f64) -> [u8; 6] {
         self.0[button as usize] = true;
-        encode_pointer_button(true, button, x, y)
+        encode_pointer_button_array(true, button, x, y)
     }
 
-    fn press_relative(&mut self, button: u8) -> Vec<u8> {
+    fn press_relative(&mut self, button: u8) -> [u8; 6] {
         self.0[button as usize] = true;
-        encode_pointer_button_relative(true, button)
+        encode_pointer_button_relative_array(true, button)
     }
 
-    fn release(&mut self, button: u8, x: f64, y: f64) -> Option<Vec<u8>> {
+    fn release(&mut self, button: u8, x: f64, y: f64) -> Option<[u8; 6]> {
         std::mem::take(&mut self.0[button as usize])
-            .then(|| encode_pointer_button(false, button, x, y))
+            .then(|| encode_pointer_button_array(false, button, x, y))
     }
 
-    fn release_relative(&mut self, button: u8) -> Option<Vec<u8>> {
+    fn release_relative(&mut self, button: u8) -> Option<[u8; 6]> {
         std::mem::take(&mut self.0[button as usize])
-            .then(|| encode_pointer_button_relative(false, button))
+            .then(|| encode_pointer_button_relative_array(false, button))
     }
 
     fn clear(&mut self) {
@@ -4089,11 +4093,11 @@ mod input_tests {
         for button in 0..3 {
             assert_eq!(buttons.release_relative(button), None);
             assert_eq!(
-                buttons.press_relative(button),
-                encode_pointer_button_relative(true, button)
+                buttons.press_relative(button).as_slice(),
+                encode_pointer_button_relative(true, button).as_slice()
             );
             assert_eq!(
-                buttons.release_relative(button),
+                buttons.release_relative(button).map(|b| b.to_vec()),
                 Some(encode_pointer_button_relative(false, button))
             );
             assert_eq!(buttons.release_relative(button), None);
