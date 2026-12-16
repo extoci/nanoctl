@@ -29,11 +29,21 @@ struct RemoteKey: Equatable {
             self.init(code: extended.code, value: extended.value)
             return
         }
-        let character = [characters, charactersIgnoringModifiers].first { candidate in
-            candidate.count == 1 && candidate.unicodeScalars.first.map { !CharacterSet.controlCharacters.contains($0) } == true
+        let character: String?
+        if Self.isPrintableSingleChar(characters) {
+            character = characters
+        } else if Self.isPrintableSingleChar(charactersIgnoringModifiers) {
+            character = charactersIgnoringModifiers
+        } else {
+            character = nil
         }
         guard let character else { return nil }
         self.init(code: Self.physicalCodes[keyCode] ?? "", value: character)
+    }
+
+    private static func isPrintableSingleChar(_ candidate: String) -> Bool {
+        candidate.count == 1
+            && candidate.unicodeScalars.first.map { !CharacterSet.controlCharacters.contains($0) } == true
     }
 
     private static let namedKeys: [UIKeyboardHIDUsage: (code: String, value: String, id: UInt8)] = [
@@ -116,17 +126,30 @@ struct RemoteKey: Equatable {
     func binary(down: Bool, repeating: Bool) -> Data? {
         let flags = (down ? 0 : 1) | (repeating ? 2 : 0)
         if let named {
-            return Data([5, UInt8(flags | 4), named])
+            var buf: (UInt8, UInt8, UInt8) = (5, UInt8(flags | 4), named)
+            return withUnsafeBytes(of: &buf) { Data($0) }
         }
-        let valueBytes = Array(value.utf8)
-        guard !valueBytes.isEmpty, valueBytes.count <= 32 else { return nil }
+        let valueUtf8 = value.utf8
+        let valueLen = valueUtf8.count
+        guard valueLen > 0, valueLen <= 32 else { return nil }
         if !code.isEmpty {
-            let codeBytes = Array(code.utf8)
-            guard codeBytes.count <= 32 else { return nil }
-            return Data([13, UInt8(flags), UInt8(codeBytes.count), UInt8(valueBytes.count)]
-                + codeBytes + valueBytes)
+            let codeUtf8 = code.utf8
+            let codeLen = codeUtf8.count
+            guard codeLen <= 32 else { return nil }
+            var data = Data(capacity: 4 + codeLen + valueLen)
+            data.append(13)
+            data.append(UInt8(flags))
+            data.append(UInt8(codeLen))
+            data.append(UInt8(valueLen))
+            data.append(contentsOf: codeUtf8)
+            data.append(contentsOf: valueUtf8)
+            return data
         }
-        return Data([5, UInt8(flags)] + valueBytes)
+        var data = Data(capacity: 2 + valueLen)
+        data.append(5)
+        data.append(UInt8(flags))
+        data.append(contentsOf: valueUtf8)
+        return data
     }
 }
 
