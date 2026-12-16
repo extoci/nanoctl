@@ -2790,7 +2790,7 @@ impl UdpHostSession {
 
         #[cfg(feature = "media")]
         let input_thread = controls.input.as_ref().and_then(|input| {
-            crate::input_thread::spawn(bind_ip, token, input.udp_sender(), shutdown_rx.clone())
+            crate::input_thread::spawn(bind_ip, token, input.clone(), shutdown_rx.clone())
         });
 
         #[cfg(feature = "media")]
@@ -3444,7 +3444,7 @@ mod tests {
             dedicated_socket,
             session.token,
             Duration::ZERO,
-            session.controls.input.as_ref().unwrap().udp_sender(),
+            session.controls.input.as_ref().unwrap().clone(),
             session.shutdown.subscribe(),
         )
         .unwrap();

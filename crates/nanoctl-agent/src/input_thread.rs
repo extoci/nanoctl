@@ -64,7 +64,7 @@ impl Drop for InputReceiverThread {
 pub(crate) fn spawn(
     bind_ip: IpAddr,
     token: u64,
-    input: crate::session_input::UdpInputSender,
+    input: crate::session_input::SessionInput,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Option<InputReceiverThread> {
     let (port, spin) = env_config()?;
@@ -77,7 +77,7 @@ pub(crate) fn spawn_on_socket(
     socket: UdpSocket,
     token: u64,
     spin: Duration,
-    input: crate::session_input::UdpInputSender,
+    input: crate::session_input::SessionInput,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<InputReceiverThread> {
     let runtime = tokio::runtime::Handle::current();
@@ -88,14 +88,25 @@ pub(crate) fn spawn_on_socket(
         shutdown,
         UdpSocket::recv_from,
         move |bytes, cancel| {
+            if *cancel.borrow() {
+                return false;
+            }
+            if !crate::input::valid_udp_input(bytes) || input.is_duplicate_sequenced_input(bytes) {
+                return false;
+            }
+            let reliable =
+                bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT);
+            if reliable && input.try_fast_reliable_input(bytes) {
+                return true;
+            }
+            if !reliable && input.try_fast_pointer_motion(bytes) {
+                return true;
+            }
             runtime.block_on(async {
-                if *cancel.borrow() {
-                    return false;
-                }
                 tokio::select! {
                     biased;
                     _ = cancel.changed() => false,
-                    accepted = input.send(bytes) => accepted,
+                    accepted = input.send_udp(bytes) => accepted,
                 }
             })
         },
@@ -537,5 +548,126 @@ mod tests {
         );
         assert_eq!(config("1234", Some("0")), Some((1234, Duration::ZERO)));
         assert!(config("0", None).is_none());
+    }
+
+    #[cfg(feature = "media")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_input_thread_sync_fast_path_vs_block_on -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_input_thread_sync_fast_path_vs_block_on() {
+        use std::sync::atomic::AtomicU64;
+
+        const EVENTS: usize = 300;
+        let injected = Arc::new(AtomicU64::new(0));
+        let counter = injected.clone();
+        let controller = Arc::new(std::sync::Mutex::new(
+            crate::input::InputController::with_mock_injection(Arc::new(move |_| {
+                counter.fetch_add(1, Ordering::Release);
+            })),
+        ));
+        let (display, _) = tokio::sync::watch::channel(String::new());
+        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
+        let (session_stop_tx, session_stop_rx) = tokio::sync::watch::channel(false);
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (input, tasks) = crate::session_input::SessionInput::start(
+            controller,
+            display,
+            fb_rx,
+            session_stop_rx,
+            revoked,
+        );
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut old_us = Vec::with_capacity(EVENTS * 2);
+        let mut new_us = Vec::with_capacity(EVENTS * 2);
+
+        // ABBA: false = old (runtime.block_on + send_udp), true = new (spawn_on_socket sync fast path)
+        for is_new in [false, true, true, false] {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let server_addr = server.local_addr().unwrap();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let _receiver = if is_new {
+                spawn_on_socket(
+                    server,
+                    TOKEN,
+                    Duration::from_micros(200),
+                    input.clone(),
+                    stop_rx,
+                )
+                .unwrap()
+            } else {
+                let runtime = tokio::runtime::Handle::current();
+                let udp_input = input.clone();
+                spawn_receiver(
+                    server,
+                    TOKEN,
+                    Duration::from_micros(200),
+                    stop_rx,
+                    UdpSocket::recv_from,
+                    move |bytes, cancel| {
+                        runtime.block_on(async {
+                            if *cancel.borrow() {
+                                return false;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel.changed() => false,
+                                accepted = udp_input.send_udp(bytes) => accepted,
+                            }
+                        })
+                    },
+                )
+                .unwrap()
+            };
+
+            let pkt = encode_packet(PacketKind::Input, 0, TOKEN, &[14, 3, 0, 1, 0]);
+            // Warmup
+            for _ in 0..20 {
+                let target = injected.load(Ordering::Acquire) + 1;
+                client.send_to(&pkt, server_addr).unwrap();
+                while injected.load(Ordering::Acquire) < target {
+                    std::hint::spin_loop();
+                }
+            }
+
+            for _ in 0..EVENTS {
+                let target = injected.load(Ordering::Acquire) + 1;
+                let t0 = Instant::now();
+                client.send_to(&pkt, server_addr).unwrap();
+                while injected.load(Ordering::Acquire) < target {
+                    std::hint::spin_loop();
+                }
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                if is_new {
+                    new_us.push(us);
+                } else {
+                    old_us.push(us);
+                }
+                // Simulate 1000Hz gaming mouse cadence so workers go idle between packets.
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            let _ = stop_tx.send(true);
+        }
+        let _ = session_stop_tx.send(true);
+        for task in tasks {
+            task.abort();
+        }
+
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
+        eprintln!(
+            "[bench-input-thread-sync] 1000Hz UDP send_to -> inject (ABBA N={}): old(block_on+worker) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | new(sync-fast-path) P50={:.2}us P95={:.2}us P99={:.2}us max={:.2}us | P50 speedup={:.2}x P95 speedup={:.2}x",
+            old_us.len(),
+            p(&old_us, 50),
+            p(&old_us, 95),
+            p(&old_us, 99),
+            old_us[old_us.len() - 1],
+            p(&new_us, 50),
+            p(&new_us, 95),
+            p(&new_us, 99),
+            new_us[new_us.len() - 1],
+            p(&old_us, 50) / p(&new_us, 50).max(0.01),
+            p(&old_us, 95) / p(&new_us, 95).max(0.01),
+        );
     }
 }

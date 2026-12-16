@@ -1285,6 +1285,7 @@ impl SessionInput {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) fn udp_sender(&self) -> UdpInputSender {
         UdpInputSender {
             reliable: self.reliable.clone(),
@@ -1298,7 +1299,7 @@ impl SessionInput {
 
 /// Both UDP sockets admit through these same bounded production queues.
 /// Admission never waits for the OS controller lock or dispatches around a worker.
-#[cfg(any(feature = "media", test))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct UdpInputSender {
     reliable: InputSender,
@@ -1344,7 +1345,7 @@ async fn admit_udp_bytes(
     admit_input_packet(sender, InputPacket::from_slice(bytes)).await == InputAdmission::Accepted
 }
 
-#[cfg(any(feature = "media", test))]
+#[cfg(test)]
 impl UdpInputSender {
     #[cfg(feature = "media")]
     pub(crate) async fn send(&self, bytes: &[u8]) -> bool {
