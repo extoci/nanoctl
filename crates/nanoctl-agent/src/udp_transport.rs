@@ -2942,15 +2942,15 @@ impl UdpHostSession {
                     };
                     let mut next = Some(first);
                     let mut processed = 0usize;
+                    let mut any_valid = false;
                     while let Some((len, from)) = next {
                         if let Some((hdr, payload)) = decode_packet(&buf[..len])
                             && hdr.token == token
-                            && (crate::tailnet::is_tailnet_ip(from.ip())
+                            && (cached_peer == Some(from)
+                                || crate::tailnet::is_tailnet_ip(from.ip())
                                 || (bind_ip.is_loopback() && from.ip().is_loopback()))
                         {
-                            let elapsed_ms =
-                                started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                            last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
+                            any_valid = true;
 
                             // Update peer address seamlessly on initial HELLO or client roam.
                             // Fast path compares the task-local cached peer with zero lock traffic.
@@ -3164,6 +3164,11 @@ impl UdpHostSession {
                                 break;
                             }
                         }
+                    }
+                    if any_valid {
+                        let elapsed_ms =
+                            started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        last_activity_ms.store(elapsed_ms.max(1), Ordering::Release);
                     }
                 }
             }));
