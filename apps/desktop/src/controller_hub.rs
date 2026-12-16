@@ -839,6 +839,7 @@ fn run_worker(
         // same worker loop but must not make every session reserialize input.
         let input_changed = update_input_signature(&controllers, &mut last_input_signature);
 
+        let has_controllers = !controllers.is_empty();
         if let Ok(mut guard) = snapshot.lock() {
             guard.controllers = controllers;
             guard.hid_available = hid_api.is_some();
@@ -850,7 +851,18 @@ fn run_worker(
             let _ = input_tx.try_send(());
         }
 
-        thread::sleep(Duration::from_millis(4));
+        thread::sleep(poll_sleep_duration(has_controllers));
+    }
+}
+
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+
+fn poll_sleep_duration(has_controllers: bool) -> Duration {
+    if has_controllers {
+        ACTIVE_POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
     }
 }
 
@@ -1748,6 +1760,71 @@ mod tests {
         eprintln!(
             "[controller-hub-250hz] {TICKS} 250Hz ticks (2 DualSense): old_alloc={old_ms:.3}ms new_zero_alloc={new_ms:.3}ms speedup={:.2}x (200k -> 0 steady-state allocs)",
             old_ms / new_ms.max(1e-6),
+        );
+    }
+
+    #[test]
+    fn poll_sleep_duration_switches_to_1000hz_when_controllers_are_connected() {
+        assert_eq!(poll_sleep_duration(false), Duration::from_millis(4));
+        assert_eq!(poll_sleep_duration(true), Duration::from_millis(1));
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_controller_hub_poll_latency -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_controller_hub_poll_latency() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        // Measure realistic input-edge detection latency (hardware report arrival -> hub wake)
+        // for 4ms (250Hz) vs 1ms (1000Hz) polling intervals.
+        fn measure(interval: Duration, samples: usize) -> Vec<u64> {
+            let epoch = Instant::now();
+            let stop = Arc::new(AtomicBool::new(false));
+            let pending = Arc::new(AtomicBool::new(false));
+            let produced_ns = Arc::new(AtomicU64::new(0));
+            let (tx, rx) = std::sync::mpsc::channel::<u64>();
+
+            let stop_w = stop.clone();
+            let pending_w = pending.clone();
+            let produced_w = produced_ns.clone();
+            let worker = thread::spawn(move || {
+                while !stop_w.load(Ordering::Acquire) {
+                    if pending_w.swap(false, Ordering::AcqRel) {
+                        let t0 = produced_w.load(Ordering::Acquire);
+                        let t1 = epoch.elapsed().as_nanos() as u64;
+                        let _ = tx.send(t1.saturating_sub(t0));
+                    }
+                    thread::sleep(interval);
+                }
+            });
+
+            let mut latencies = Vec::with_capacity(samples);
+            for i in 0..samples {
+                // Stagger arrival phase across the polling interval to simulate unsynchronized USB/BT input.
+                let jitter_us = ((i * 173) % 900) as u64 + 100;
+                thread::sleep(Duration::from_micros(jitter_us));
+                produced_ns.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                pending.store(true, Ordering::Release);
+                latencies.push(rx.recv().unwrap());
+            }
+            stop.store(true, Ordering::Release);
+            let _ = worker.join();
+            latencies.sort_unstable();
+            latencies
+        }
+
+        let old = measure(IDLE_POLL_INTERVAL, 100);
+        let new = measure(ACTIVE_POLL_INTERVAL, 100);
+        let pct = |v: &[u64], p: usize| v[(v.len() * p / 100).min(v.len() - 1)] as f64 / 1000.0;
+        eprintln!(
+            "[controller-hub-poll-latency] N=100 unsynchronized controller input edges:\n  OLD (4ms / 250Hz): p50={:.1}us p95={:.1}us max={:.1}us\n  NEW (1ms / 1000Hz): p50={:.1}us p95={:.1}us max={:.1}us\n  speedup: p50={:.2}x p95={:.2}x",
+            pct(&old, 50),
+            pct(&old, 95),
+            *old.last().unwrap() as f64 / 1000.0,
+            pct(&new, 50),
+            pct(&new, 95),
+            *new.last().unwrap() as f64 / 1000.0,
+            pct(&old, 50) / pct(&new, 50).max(1.0),
+            pct(&old, 95) / pct(&new, 95).max(1.0),
         );
     }
 }
