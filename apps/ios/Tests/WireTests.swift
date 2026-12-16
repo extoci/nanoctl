@@ -353,6 +353,19 @@ final class WireTests: XCTestCase {
         let motion = GamepadExtendedInput.motion(slot: 3, sensor: .gyro, timestampUs: 1_000_000, x: 1.5, y: -2.5, z: 0.25)
         XCTAssertEqual(GamepadExtendedWire.encodeInput(motion), data("11030040420f000000c03f000020c00000803e"))
         XCTAssertEqual(GamepadExtendedWire.decodeInput(data("11030040420f000000c03f000020c00000803e")), motion)
+        let motionDatagram = UdpTransport.encodeGamepadMotionDatagram(
+            token: 0x0102_0304_0506_0708,
+            slot: 3,
+            sensor: .gyro,
+            timestampUs: 1_000_000,
+            x: 1.5,
+            y: -2.5,
+            z: 0.25
+        )
+        XCTAssertEqual(
+            motionDatagram,
+            UdpWire.encode(kind: .input, token: 0x0102_0304_0506_0708, payload: data("11030040420f000000c03f000020c00000803e"))
+        )
         let battery = GamepadExtendedInput.battery(slot: 0, state: .charging, percent: 82)
         XCTAssertEqual(GamepadExtendedWire.encodeInput(battery), data("12000252"))
         XCTAssertEqual(GamepadExtendedWire.decodeInput(data("12000252")), battery)

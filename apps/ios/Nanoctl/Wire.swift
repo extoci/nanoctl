@@ -431,7 +431,7 @@ enum GamepadExtendedWire {
     static let feedbackKind: UInt8 = 19
     static let maxFeedbackPayload = 64
 
-    private static func validSlot(_ slot: UInt8) -> Bool { slot <= 3 }
+    static func validSlot(_ slot: UInt8) -> Bool { slot <= 3 }
     private static func validBatteryPercent(_ percent: UInt8) -> Bool { percent <= 100 || percent == 255 }
 
     private static func appendU16(_ value: UInt16, to data: inout Data) {
@@ -472,7 +472,10 @@ enum GamepadExtendedWire {
                          UInt8(x & 0xff), UInt8(x >> 8), UInt8(y & 0xff), UInt8(y >> 8)])
         case let .motion(slot, sensor, timestampUs, x, y, z):
             guard validSlot(slot), x.isFinite, y.isFinite, z.isFinite else { return nil }
-            var data = Data([motionKind, slot, sensor.wireValue])
+            var data = Data(capacity: 19)
+            data.append(motionKind)
+            data.append(slot)
+            data.append(sensor.wireValue)
             appendU32(timestampUs, to: &data)
             appendF32(x, to: &data)
             appendF32(y, to: &data)

@@ -519,6 +519,83 @@ final class UdpTransport {
         conn.send(content: packet, completion: .idempotent)
     }
 
+    /// Encodes a complete 29-byte UDP input datagram for DualSense/DualShock
+    /// IMU gyro/accel samples (10-byte UDP header + 19-byte extended motion
+    /// payload) in a single stack buffer, eliminating 5 intermediate `Data`
+    /// reallocations on 250Hz-500Hz motion callbacks.
+    static func encodeGamepadMotionDatagram(
+        token: UInt64,
+        slot: UInt8,
+        sensor: GamepadSensor,
+        timestampUs: UInt32,
+        x: Float32,
+        y: Float32,
+        z: Float32
+    ) -> Data {
+        let le = token.littleEndian
+        let ts = timestampUs.littleEndian
+        let bx = x.bitPattern.littleEndian
+        let by = y.bitPattern.littleEndian
+        let bz = z.bitPattern.littleEndian
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F),
+            0,
+            UInt8(truncatingIfNeeded: le),
+            UInt8(truncatingIfNeeded: le >> 8),
+            UInt8(truncatingIfNeeded: le >> 16),
+            UInt8(truncatingIfNeeded: le >> 24),
+            UInt8(truncatingIfNeeded: le >> 32),
+            UInt8(truncatingIfNeeded: le >> 40),
+            UInt8(truncatingIfNeeded: le >> 48),
+            UInt8(truncatingIfNeeded: le >> 56),
+            GamepadExtendedWire.motionKind,
+            slot,
+            sensor.wireValue,
+            UInt8(truncatingIfNeeded: ts),
+            UInt8(truncatingIfNeeded: ts >> 8),
+            UInt8(truncatingIfNeeded: ts >> 16),
+            UInt8(truncatingIfNeeded: ts >> 24),
+            UInt8(truncatingIfNeeded: bx),
+            UInt8(truncatingIfNeeded: bx >> 8),
+            UInt8(truncatingIfNeeded: bx >> 16),
+            UInt8(truncatingIfNeeded: bx >> 24),
+            UInt8(truncatingIfNeeded: by),
+            UInt8(truncatingIfNeeded: by >> 8),
+            UInt8(truncatingIfNeeded: by >> 16),
+            UInt8(truncatingIfNeeded: by >> 24),
+            UInt8(truncatingIfNeeded: bz),
+            UInt8(truncatingIfNeeded: bz >> 8),
+            UInt8(truncatingIfNeeded: bz >> 16),
+            UInt8(truncatingIfNeeded: bz >> 24)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
+    }
+
+    func sendGamepadMotion(
+        slot: UInt8,
+        sensor: GamepadSensor,
+        timestampUs: UInt32,
+        x: Float32,
+        y: Float32,
+        z: Float32
+    ) {
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn else { return }
+        let packet = Self.encodeGamepadMotionDatagram(
+            token: token,
+            slot: slot,
+            sensor: sensor,
+            timestampUs: timestampUs,
+            x: x,
+            y: y,
+            z: z
+        )
+        conn.send(content: packet, completion: .idempotent)
+    }
+
     func sendInputDuplicate(_ data: Data) {
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
         let conn: NWConnection? = inputLock.withLock { inputConnection }

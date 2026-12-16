@@ -294,6 +294,7 @@ final class Session {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.networkServiceType = .responsiveData
         network = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
         FlightRecorder.installLifecycleObserversOnce()
         let center = NotificationCenter.default
@@ -740,11 +741,11 @@ final class Session {
         // Sparse reports self-repair individual slots and use the bounded-loss
         // gamepad lane. Full reports are the sparse baseline, so they stay
         // reliable even when they carry pads.
-        let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
         guard gamepadAllowed else {
             if !report.pads.isEmpty { refreshGamepadAvailability() }
             return false
         }
+        let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
         guard let data = wire else { return false }
         let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
         gamepadSamples.record(report, sequence: gamepadSequence, bytes: data.count, sparse: sparse, accepted: accepted)
@@ -781,8 +782,15 @@ final class Session {
 
     @discardableResult
     func sendGamepadExtended(_ message: GamepadExtendedInput) -> Bool {
-        guard gamepadAllowed, connection?.host?.capabilities.gamepadExtended == true,
-              let data = GamepadExtendedWire.encodeInput(message) else { return false }
+        guard gamepadAllowed, connection?.host?.capabilities.gamepadExtended == true else { return false }
+        if case let .motion(slot, sensor, timestampUs, x, y, z) = message {
+            guard GamepadExtendedWire.validSlot(slot), x.isFinite, y.isFinite, z.isFinite else { return false }
+            if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+                udp.sendGamepadMotion(slot: slot, sensor: sensor, timestampUs: timestampUs, x: x, y: y, z: z)
+                return true
+            }
+        }
+        guard let data = GamepadExtendedWire.encodeInput(message) else { return false }
         let lossy: Bool
         switch message {
         case .touch: lossy = false
