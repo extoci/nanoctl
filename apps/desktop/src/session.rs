@@ -238,6 +238,12 @@ impl SessionHandle {
         }
         let _ = self.commands.try_send(Command::Input(b));
     }
+    pub fn send_input_slice(&self, b: &[u8]) {
+        if self.direct_udp.try_send(b) {
+            return;
+        }
+        let _ = self.commands.try_send(Command::Input(b.to_vec()));
+    }
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
         self.direct_udp.try_send(bytes)

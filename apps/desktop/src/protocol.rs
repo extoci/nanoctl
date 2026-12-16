@@ -626,12 +626,25 @@ pub fn encode_display(id: &str) -> Option<Vec<u8>> {
     let b = id.as_bytes();
     (b.len() <= 255).then(|| [vec![10, b.len() as u8], b.to_vec()].concat())
 }
-pub fn encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
-    let mut out = vec![1];
-    put_pos(&mut out, x, y);
-    out
+#[inline]
+fn pos_le_bytes(x: f64, y: f64) -> [u8; 4] {
+    let ux = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let uy = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let xb = ux.to_le_bytes();
+    let yb = uy.to_le_bytes();
+    [xb[0], xb[1], yb[0], yb[1]]
 }
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+
+#[inline]
+pub fn encode_pointer_move_array(x: f64, y: f64) -> [u8; 5] {
+    let p = pos_le_bytes(x, y);
+    [1, p[0], p[1], p[2], p[3]]
+}
+
+#[cfg(test)]
+pub fn encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
+    encode_pointer_move_array(x, y).to_vec()
+}
 pub fn encode_pointer_relative_array(dx: i16, dy: i16) -> Option<[u8; 5]> {
     if dx == 0 && dy == 0 {
         return None;
@@ -640,18 +653,20 @@ pub fn encode_pointer_relative_array(dx: i16, dy: i16) -> Option<[u8; 5]> {
     let y = dy.to_le_bytes();
     Some([14, x[0], x[1], y[0], y[1]])
 }
+#[cfg(test)]
 pub fn encode_pointer_relative(dx: i16, dy: i16) -> Option<Vec<u8>> {
-    if dx == 0 && dy == 0 {
-        return None;
-    }
-    let x = dx.to_le_bytes();
-    let y = dy.to_le_bytes();
-    Some(vec![14, x[0], x[1], y[0], y[1]])
+    encode_pointer_relative_array(dx, dy).map(|a| a.to_vec())
 }
 pub fn encode_pointer_button(down: bool, button: u8, x: f64, y: f64) -> Vec<u8> {
-    let mut out = vec![3, if down { 0 } else { 0x80 } | (button & 0x03)];
-    put_pos(&mut out, x, y);
-    out
+    let p = pos_le_bytes(x, y);
+    vec![
+        3,
+        if down { 0 } else { 0x80 } | (button & 0x03),
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+    ]
 }
 pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
     vec![
@@ -663,34 +678,45 @@ pub fn encode_pointer_button_relative(down: bool, button: u8) -> Vec<u8> {
         0,
     ]
 }
-fn put_pos(out: &mut Vec<u8>, x: f64, y: f64) {
-    for v in [x, y] {
-        let u = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        out.extend_from_slice(&u.to_le_bytes())
+#[inline]
+fn compact_f64_stack(value: f64) -> ([u8; 8], usize) {
+    let b = value.to_be_bytes();
+    let mut len = 8;
+    while len > 0 && b[len - 1] == 0 {
+        len -= 1;
     }
+    (b, len)
 }
-fn compact_f64(value: f64) -> Vec<u8> {
-    let mut b = value.to_be_bytes().to_vec();
-    while b.last() == Some(&0) {
-        b.pop();
-    }
-    b
+#[inline]
+pub fn encode_wheel_stack(x: f64, y: f64, dx: f64, dy: f64) -> ([u8; 24], usize) {
+    let (xb, xlen) = compact_f64_stack(dx);
+    let (yb, ylen) = compact_f64_stack(dy);
+    let p = pos_le_bytes(x, y);
+    let mut out = [0u8; 24];
+    out[0] = 4;
+    out[1..5].copy_from_slice(&p);
+    out[5] = (xlen | (ylen << 4)) as u8;
+    out[6..6 + xlen].copy_from_slice(&xb[..xlen]);
+    let y_start = 6 + xlen;
+    out[y_start..y_start + ylen].copy_from_slice(&yb[..ylen]);
+    (out, y_start + ylen)
 }
-pub fn encode_wheel(x: f64, y: f64, dx: f64, dy: f64) -> Vec<u8> {
-    let xb = compact_f64(dx);
-    let yb = compact_f64(dy);
-    let mut out = vec![4];
-    put_pos(&mut out, x, y);
-    out.push((xb.len() | (yb.len() << 4)) as u8);
-    out.extend(xb);
-    out.extend(yb);
-    out
-}
-pub fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
-    let mut out = encode_wheel(0.0, 0.0, dx, dy);
+#[inline]
+pub fn encode_wheel_relative_stack(dx: f64, dy: f64) -> ([u8; 24], usize) {
+    let (mut out, len) = encode_wheel_stack(0.0, 0.0, dx, dy);
     // Wire v3 bit 6 scrolls at the host's current cursor position.
-    out.push(0x40);
-    out
+    out[len] = 0x40;
+    (out, len + 1)
+}
+#[cfg(test)]
+pub fn encode_wheel(x: f64, y: f64, dx: f64, dy: f64) -> Vec<u8> {
+    let (buf, len) = encode_wheel_stack(x, y, dx, dy);
+    buf[..len].to_vec()
+}
+#[cfg(test)]
+pub fn encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+    let (buf, len) = encode_wheel_relative_stack(dx, dy);
+    buf[..len].to_vec()
 }
 
 pub fn encode_quality(
@@ -1019,6 +1045,90 @@ mod tests {
                 green: 0,
                 blue: 128,
             })
+        );
+    }
+
+    #[test]
+    fn stack_pointer_and_wheel_encoders_match_wire_format() {
+        let pm = encode_pointer_move_array(0.5, 1.0);
+        assert_eq!(pm[0], 1);
+        assert_eq!(u16::from_le_bytes([pm[1], pm[2]]), 32768);
+        assert_eq!(u16::from_le_bytes([pm[3], pm[4]]), 65535);
+
+        let (wbuf, wlen) = encode_wheel_stack(0.25, 0.75, -12.5, 120.0);
+        assert_eq!(wbuf[0], 4);
+        assert!(wlen >= 6 && wlen <= 22);
+
+        let (rbuf, rlen) = encode_wheel_relative_stack(-12.5, 120.0);
+        assert_eq!(rbuf[0], 4);
+        assert_eq!(rbuf[rlen - 1], 0x40);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_zero_alloc_pointer_and_wheel_encoding -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_zero_alloc_pointer_and_wheel_encoding() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn old_encode_pointer_move(x: f64, y: f64) -> Vec<u8> {
+            let mut out = vec![1];
+            for v in [x, y] {
+                let u = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        fn old_compact_f64(value: f64) -> Vec<u8> {
+            let mut b = value.to_be_bytes().to_vec();
+            while b.last() == Some(&0) {
+                b.pop();
+            }
+            b
+        }
+        fn old_encode_wheel_relative(dx: f64, dy: f64) -> Vec<u8> {
+            let xb = old_compact_f64(dx);
+            let yb = old_compact_f64(dy);
+            let mut out = vec![4];
+            for v in [0.0f64, 0.0f64] {
+                let u = (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.push((xb.len() | (yb.len() << 4)) as u8);
+            out.extend(xb);
+            out.extend(yb);
+            out.push(0x40);
+            out
+        }
+
+        const N: usize = 200_000;
+
+        let t0 = Instant::now();
+        let mut s0 = 0usize;
+        for i in 0..N {
+            let x = (i & 1023) as f64 / 1023.0;
+            let y = ((i * 3) & 1023) as f64 / 1023.0;
+            let pm = old_encode_pointer_move(black_box(x), black_box(y));
+            let wh = old_encode_wheel_relative(black_box(-12.5), black_box(120.0));
+            s0 = s0.wrapping_add(pm.len() + wh.len());
+        }
+        let old_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+        black_box(s0);
+
+        let t1 = Instant::now();
+        let mut s1 = 0usize;
+        for i in 0..N {
+            let x = (i & 1023) as f64 / 1023.0;
+            let y = ((i * 3) & 1023) as f64 / 1023.0;
+            let pm = encode_pointer_move_array(black_box(x), black_box(y));
+            let (wh, wlen) = encode_wheel_relative_stack(black_box(-12.5), black_box(120.0));
+            s1 = s1.wrapping_add(pm.len() + wlen + usize::from(wh[0]));
+        }
+        let new_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+        black_box(s1);
+
+        eprintln!(
+            "[desktop-zero-alloc-encode] N={N} pointer+wheel pairs: old_vec={old_ns:.1}ns/pair new_stack={new_ns:.1}ns/pair ({:.1}x faster, 7 allocs -> 0 allocs)",
+            old_ns / new_ns.max(0.01),
         );
     }
 }

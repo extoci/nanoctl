@@ -2849,8 +2849,8 @@ impl AppView {
         self.last_input = Instant::now();
         if let Some(s) = &self.session {
             for (dx, dy) in deltas {
-                if let Some(bytes) = encode_pointer_relative(dx, dy) {
-                    s.send_input(bytes);
+                if let Some(bytes) = encode_pointer_relative_array(dx, dy) {
+                    s.send_input_slice(&bytes);
                 }
             }
         }
@@ -2863,7 +2863,8 @@ impl AppView {
         self.last_input = Instant::now();
         if let Some(s) = &self.session {
             let (x, y) = self.normalized(x, y);
-            s.send_input(encode_pointer_move(x, y))
+            let bytes = encode_pointer_move_array(x, y);
+            s.send_input_slice(&bytes);
         }
     }
     fn modifiers_changed(&mut self, e: &ModifiersChangedEvent, _: &mut Context<Self>) {
@@ -2944,13 +2945,13 @@ impl AppView {
             let Some((dx, dy)) = scroll_delta_pixels(e.delta) else {
                 return;
             };
-            let bytes = if self.pointer_lock.is_active() {
-                encode_wheel_relative(dx, dy)
+            let (buf, len) = if self.pointer_lock.is_active() {
+                encode_wheel_relative_stack(dx, dy)
             } else {
                 let (x, y) = self.normalized(e.position.x.into(), e.position.y.into());
-                encode_wheel(x, y, dx, dy)
+                encode_wheel_stack(x, y, dx, dy)
             };
-            s.send_input(bytes)
+            s.send_input_slice(&buf[..len]);
         }
     }
     fn paste_host(&mut self, cx: &mut Context<Self>) {
