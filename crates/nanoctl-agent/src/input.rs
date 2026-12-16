@@ -75,6 +75,11 @@ mod mac_send {
             mouse_cursor_position: CGPoint,
             mouse_button: u32,
         ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
@@ -136,12 +141,20 @@ mod mac_send {
 
         #[inline]
         fn modifier_bit(key: InjectedKey) -> u64 {
-            // map_key maps both sides of each browser modifier to these keys.
+            // map_key and macos_virtual_keycode both map modifier keys to these masks.
             match key {
-                InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
-                InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
-                InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
-                InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
+                InjectedKey::Mapped(Key::Shift) | InjectedKey::MacKeyCode(0x38 | 0x3C) => {
+                    K_CG_EVENT_FLAG_SHIFT
+                }
+                InjectedKey::Mapped(Key::Control) | InjectedKey::MacKeyCode(0x3B | 0x3E) => {
+                    K_CG_EVENT_FLAG_CONTROL
+                }
+                InjectedKey::Mapped(Key::Alt) | InjectedKey::MacKeyCode(0x3A | 0x3D) => {
+                    K_CG_EVENT_FLAG_ALTERNATE
+                }
+                InjectedKey::Mapped(Key::Meta) | InjectedKey::MacKeyCode(0x37 | 0x36) => {
+                    K_CG_EVENT_FLAG_COMMAND
+                }
                 _ => 0,
             }
         }
@@ -303,6 +316,25 @@ mod mac_send {
 
     pub(super) fn button(button: Button, press: bool, state: MacPointerState) -> Result<()> {
         let event = button_event(button, press, state)?;
+        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
+        Ok(())
+    }
+
+    fn key_event(keycode: u16, press: bool, state: MacPointerState) -> Result<OwnedEvent> {
+        let event = unsafe {
+            let ev =
+                EVENT_SOURCE.with(|source| CGEventCreateKeyboardEvent(source.0, keycode, press));
+            anyhow::ensure!(!ev.is_null(), "CGEventCreateKeyboardEvent returned null");
+            OwnedEvent(ev)
+        };
+        unsafe {
+            CGEventSetFlags(event.0, state.flags());
+        }
+        Ok(event)
+    }
+
+    pub(super) fn key(keycode: u16, press: bool, state: MacPointerState) -> Result<()> {
+        let event = key_event(keycode, press, state)?;
         unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
         Ok(())
     }
@@ -509,6 +541,109 @@ mod mac_send {
             assert_eq!((p1.x, p1.y), (512.0, 293.0));
             let p2 = next_relative_target(-2, 10).unwrap();
             assert_eq!((p2.x, p2.y), (510.0, 303.0));
+        }
+
+        #[test]
+        fn key_event_maps_physical_codes_and_preserves_modifiers() {
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
+            }
+            const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+            let mut state = MacPointerState::default();
+            let shift = super::super::injected_key("ShiftLeft", "Shift").unwrap();
+            assert_eq!(shift, InjectedKey::MacKeyCode(0x38));
+            state.set_key(shift, true);
+
+            let key_w = super::super::injected_key("KeyW", "w").unwrap();
+            assert_eq!(key_w, InjectedKey::MacKeyCode(0x0D));
+            let key_w_compact = super::super::injected_key("", "w").unwrap();
+            assert_eq!(key_w_compact, InjectedKey::MacKeyCode(0x0D));
+
+            let ev = key_event(0x0D, true, state).unwrap();
+            assert_eq!(
+                unsafe { CGEventGetIntegerValueField(ev.0, K_CG_KEYBOARD_EVENT_KEYCODE) },
+                0x0D
+            );
+            assert_eq!(
+                unsafe { CGEventGetFlags(ev.0) },
+                K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_NON_COALESCED
+            );
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_key_event_vs_enigo_tis_scan -- --ignored --nocapture --test-threads=1"]
+        fn benchmark_macos_key_event_vs_enigo_tis_scan() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            // Reproduce enigo-0.6.1's macOS Key::Unicode -> CGKeyCode lookup cost:
+            // TryFrom<Key> calls get_layoutdependent_keycode which scans 0..128 x 2
+            // via TISCopyCurrentKeyboardInputSource + UCKeyTranslate on every keypress.
+            #[link(name = "Carbon", kind = "framework")]
+            unsafe extern "C" {
+                fn TISCopyCurrentKeyboardInputSource() -> *const c_void;
+                fn TISGetInputSourceProperty(
+                    input_source: *const c_void,
+                    property_key: *const c_void,
+                ) -> *const c_void;
+                static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+            }
+
+            fn enigo_tis_scan_old() -> u16 {
+                let mut found = 0u16;
+                for keycode in 0..128u16 {
+                    for _mod_pass in 0..2 {
+                        let src = unsafe { TISCopyCurrentKeyboardInputSource() };
+                        if !src.is_null() {
+                            let layout = unsafe {
+                                TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData)
+                            };
+                            black_box(layout);
+                            unsafe { CFRelease(src) };
+                        }
+                        if keycode == 0x0D {
+                            found = keycode;
+                        }
+                    }
+                }
+                found
+            }
+
+            const N_OLD: usize = 200;
+            const N_NEW: usize = 20_000;
+            let state = MacPointerState::default();
+            let mut old_us = Vec::new();
+            let mut new_us = Vec::new();
+
+            for is_new in [false, true, true, false] {
+                if is_new {
+                    let t0 = Instant::now();
+                    for i in 0..N_NEW {
+                        let press = i % 2 == 0;
+                        let kc =
+                            super::super::macos_virtual_keycode(black_box("KeyW"), "w").unwrap();
+                        let ev = key_event(kc, press, state).unwrap();
+                        black_box(ev.0);
+                    }
+                    new_us.push(t0.elapsed().as_nanos() as f64 / (N_NEW as f64 * 1000.0));
+                } else {
+                    let t0 = Instant::now();
+                    for i in 0..N_OLD {
+                        let press = i % 2 == 0;
+                        let kc = enigo_tis_scan_old();
+                        let ev = key_event(kc, press, state).unwrap();
+                        black_box(ev.0);
+                    }
+                    old_us.push(t0.elapsed().as_nanos() as f64 / (N_OLD as f64 * 1000.0));
+                }
+            }
+            let old_avg = old_us.iter().sum::<f64>() / old_us.len() as f64;
+            let new_avg = new_us.iter().sum::<f64>() / new_us.len() as f64;
+            eprintln!(
+                "[bench-macos-key] macOS KeyW event construction (ABBA): old(enigo-256x-TIS-scan)={old_avg:.2}us/ev new(O(1)-CGKeyCode+CGEvent)={new_avg:.2}us/ev speedup={:.1}x",
+                old_avg / new_avg.max(0.0001)
+            );
         }
 
         #[test]
@@ -893,6 +1028,8 @@ enum InjectedKey {
     Mapped(Key),
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ScanCode(u16),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MacKeyCode(u16),
 }
 
 #[cfg(not(test))]
@@ -1781,10 +1918,16 @@ impl InputController {
             // held. A repeat datagram is only a clock tick and is ignored.
             KeyAction::Down if repeat => {}
             KeyAction::Down if !self.held_keys.contains(&key) => {
-                inject_key(&mut self.enigo, key, Direction::Press)?;
-                self.held_keys.insert(key);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_key(key, true);
+                inject_key(
+                    &mut self.enigo,
+                    key,
+                    Direction::Press,
+                    #[cfg(target_os = "macos")]
+                    self.mac_pointer_state,
+                )?;
+                self.held_keys.insert(key);
                 if repeatable_injected_key(key) {
                     self.repeat_keys
                         .insert(key, Instant::now() + KEY_REPEAT_DELAY);
@@ -1795,7 +1938,13 @@ impl InputController {
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_key(key, false);
                 self.repeat_keys.remove(&key);
-                inject_key(&mut self.enigo, key, Direction::Release)?;
+                inject_key(
+                    &mut self.enigo,
+                    key,
+                    Direction::Release,
+                    #[cfg(target_os = "macos")]
+                    self.mac_pointer_state,
+                )?;
             }
             KeyAction::Down => {}
         }
@@ -1815,7 +1964,13 @@ impl InputController {
                     repeat_scans.push(*scan);
                     continue;
                 }
-                let _ = inject_key(&mut self.enigo, *key, Direction::Press);
+                let _ = inject_key(
+                    &mut self.enigo,
+                    *key,
+                    Direction::Press,
+                    #[cfg(target_os = "macos")]
+                    self.mac_pointer_state,
+                );
             }
         }
         #[cfg(target_os = "windows")]
@@ -1841,7 +1996,13 @@ impl InputController {
         #[cfg(target_os = "macos")]
         self.mac_pointer_state.clear();
         for key in self.held_keys.drain() {
-            let _ = inject_key(&mut self.enigo, key, Direction::Release);
+            let _ = inject_key(
+                &mut self.enigo,
+                key,
+                Direction::Release,
+                #[cfg(target_os = "macos")]
+                self.mac_pointer_state,
+            );
         }
         for button in self.held_buttons.drain() {
             #[cfg(test)]
@@ -2015,7 +2176,25 @@ fn scan_key(_scan: u16, _direction: Direction) -> Result<()> {
     unreachable!("scan-code keys are only selected on Windows")
 }
 
-fn inject_key(enigo: &mut InputInjector, key: InjectedKey, direction: Direction) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn mac_key(keycode: u16, direction: Direction, state: mac_send::MacPointerState) -> Result<()> {
+    match direction {
+        Direction::Press => mac_send::key(keycode, true, state)?,
+        Direction::Release => mac_send::key(keycode, false, state)?,
+        Direction::Click => {
+            mac_send::key(keycode, true, state)?;
+            mac_send::key(keycode, false, state)?;
+        }
+    }
+    Ok(())
+}
+
+fn inject_key(
+    enigo: &mut InputInjector,
+    key: InjectedKey,
+    direction: Direction,
+    #[cfg(target_os = "macos")] mac_state: mac_send::MacPointerState,
+) -> Result<()> {
     #[cfg(test)]
     if let Some(mock) = enigo.mock() {
         mock(test_injection::Event::Key(direction));
@@ -2024,14 +2203,180 @@ fn inject_key(enigo: &mut InputInjector, key: InjectedKey, direction: Direction)
     match key {
         InjectedKey::Mapped(key) => enigo.key(key, direction)?,
         InjectedKey::ScanCode(scan) => scan_key(scan, direction)?,
+        #[cfg(target_os = "macos")]
+        InjectedKey::MacKeyCode(keycode) => mac_key(keycode, direction, mac_state)?,
+        #[cfg(not(target_os = "macos"))]
+        InjectedKey::MacKeyCode(_) => unreachable!("macOS keycodes are only selected on macOS"),
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_virtual_keycode(code: &str, value: &str) -> Option<u16> {
+    // Apple HIToolbox/Events.h kVK_* hardware virtual keycodes.
+    match code {
+        "KeyA" => Some(0x00),
+        "KeyS" => Some(0x01),
+        "KeyD" => Some(0x02),
+        "KeyF" => Some(0x03),
+        "KeyH" => Some(0x04),
+        "KeyG" => Some(0x05),
+        "KeyZ" => Some(0x06),
+        "KeyX" => Some(0x07),
+        "KeyC" => Some(0x08),
+        "KeyV" => Some(0x09),
+        "KeyB" => Some(0x0B),
+        "KeyQ" => Some(0x0C),
+        "KeyW" => Some(0x0D),
+        "KeyE" => Some(0x0E),
+        "KeyR" => Some(0x0F),
+        "KeyY" => Some(0x10),
+        "KeyT" => Some(0x11),
+        "Digit1" => Some(0x12),
+        "Digit2" => Some(0x13),
+        "Digit3" => Some(0x14),
+        "Digit4" => Some(0x15),
+        "Digit6" => Some(0x16),
+        "Digit5" => Some(0x17),
+        "Equal" => Some(0x18),
+        "Digit9" => Some(0x19),
+        "Digit7" => Some(0x1A),
+        "Minus" => Some(0x1B),
+        "Digit8" => Some(0x1C),
+        "Digit0" => Some(0x1D),
+        "BracketRight" => Some(0x1E),
+        "KeyO" => Some(0x1F),
+        "KeyU" => Some(0x20),
+        "BracketLeft" => Some(0x21),
+        "KeyI" => Some(0x22),
+        "KeyP" => Some(0x23),
+        "Enter" => Some(0x24),
+        "KeyL" => Some(0x25),
+        "KeyJ" => Some(0x26),
+        "Quote" => Some(0x27),
+        "KeyK" => Some(0x28),
+        "Semicolon" => Some(0x29),
+        "Backslash" => Some(0x2A),
+        "Comma" => Some(0x2B),
+        "Slash" => Some(0x2C),
+        "KeyN" => Some(0x2D),
+        "KeyM" => Some(0x2E),
+        "Period" => Some(0x2F),
+        "Tab" => Some(0x30),
+        "Space" => Some(0x31),
+        "Backquote" => Some(0x32),
+        "Backspace" => Some(0x33),
+        "Escape" => Some(0x35),
+        "MetaRight" => Some(0x36),
+        "MetaLeft" | "Meta" => Some(0x37),
+        "ShiftLeft" | "Shift" => Some(0x38),
+        "CapsLock" => Some(0x39),
+        "AltLeft" | "Alt" => Some(0x3A),
+        "ControlLeft" | "Control" => Some(0x3B),
+        "ShiftRight" => Some(0x3C),
+        "AltRight" => Some(0x3D),
+        "ControlRight" => Some(0x3E),
+        "NumpadDecimal" => Some(0x41),
+        "NumpadMultiply" => Some(0x43),
+        "NumpadAdd" => Some(0x45),
+        "NumpadDivide" => Some(0x4B),
+        "NumpadEnter" => Some(0x4C),
+        "NumpadSubtract" => Some(0x4E),
+        "NumpadEqual" => Some(0x51),
+        "Numpad0" => Some(0x52),
+        "Numpad1" => Some(0x53),
+        "Numpad2" => Some(0x54),
+        "Numpad3" => Some(0x55),
+        "Numpad4" => Some(0x56),
+        "Numpad5" => Some(0x57),
+        "Numpad6" => Some(0x58),
+        "Numpad7" => Some(0x59),
+        "Numpad8" => Some(0x5B),
+        "Numpad9" => Some(0x5C),
+        "F5" => Some(0x60),
+        "F6" => Some(0x61),
+        "F7" => Some(0x62),
+        "F3" => Some(0x63),
+        "F8" => Some(0x64),
+        "F9" => Some(0x65),
+        "F11" => Some(0x67),
+        "F10" => Some(0x6D),
+        "F12" => Some(0x6F),
+        "Home" => Some(0x73),
+        "PageUp" => Some(0x74),
+        "Delete" => Some(0x75),
+        "F4" => Some(0x76),
+        "End" => Some(0x77),
+        "F2" => Some(0x78),
+        "PageDown" => Some(0x79),
+        "F1" => Some(0x7A),
+        "ArrowLeft" => Some(0x7B),
+        "ArrowRight" => Some(0x7C),
+        "ArrowDown" => Some(0x7D),
+        "ArrowUp" => Some(0x7E),
+        "" => match value {
+            "a" => Some(0x00),
+            "s" => Some(0x01),
+            "d" => Some(0x02),
+            "f" => Some(0x03),
+            "h" => Some(0x04),
+            "g" => Some(0x05),
+            "z" => Some(0x06),
+            "x" => Some(0x07),
+            "c" => Some(0x08),
+            "v" => Some(0x09),
+            "b" => Some(0x0B),
+            "q" => Some(0x0C),
+            "w" => Some(0x0D),
+            "e" => Some(0x0E),
+            "r" => Some(0x0F),
+            "y" => Some(0x10),
+            "t" => Some(0x11),
+            "1" => Some(0x12),
+            "2" => Some(0x13),
+            "3" => Some(0x14),
+            "4" => Some(0x15),
+            "6" => Some(0x16),
+            "5" => Some(0x17),
+            "=" => Some(0x18),
+            "9" => Some(0x19),
+            "7" => Some(0x1A),
+            "-" => Some(0x1B),
+            "8" => Some(0x1C),
+            "0" => Some(0x1D),
+            "]" => Some(0x1E),
+            "o" => Some(0x1F),
+            "u" => Some(0x20),
+            "[" => Some(0x21),
+            "i" => Some(0x22),
+            "p" => Some(0x23),
+            "l" => Some(0x25),
+            "j" => Some(0x26),
+            "'" => Some(0x27),
+            "k" => Some(0x28),
+            ";" => Some(0x29),
+            "\\" => Some(0x2A),
+            "," => Some(0x2B),
+            "/" => Some(0x2C),
+            "n" => Some(0x2D),
+            "m" => Some(0x2E),
+            "." => Some(0x2F),
+            " " => Some(0x31),
+            "`" => Some(0x32),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn injected_key(code: &str, value: &str) -> Option<InjectedKey> {
     #[cfg(target_os = "windows")]
     if let Some(scan) = windows_scan_code(code) {
         return Some(InjectedKey::ScanCode(scan));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(keycode) = macos_virtual_keycode(code, value) {
+        return Some(InjectedKey::MacKeyCode(keycode));
     }
     map_key(code, value).map(InjectedKey::Mapped)
 }
@@ -2043,6 +2388,7 @@ fn repeatable_injected_key(key: InjectedKey) -> bool {
             scan,
             0x1d | 0x2a | 0x36 | 0x38 | 0x3a | 0x45 | 0xe01d | 0xe038 | 0xe05b | 0xe05c
         ),
+        InjectedKey::MacKeyCode(kc) => !matches!(kc, 0x36..=0x3E),
     }
 }
 
