@@ -326,7 +326,10 @@ fn parse_relative_pointer_delta(bytes: &[u8]) -> Option<(i32, i32)> {
     (dx != 0 || dy != 0).then_some((i32::from(dx), i32::from(dy)))
 }
 
-#[cfg(all(any(target_os = "windows", test), feature = "media"))]
+#[cfg(all(
+    any(target_os = "windows", target_os = "macos", test),
+    feature = "media"
+))]
 fn parse_absolute_pointer_position(bytes: &[u8]) -> Option<(f64, f64)> {
     if bytes.len() != 5 || bytes[0] != 1 {
         return None;
@@ -1386,7 +1389,7 @@ async fn dispatch_control(
     // a blocking-pool scheduling delay for every mouse move, click, and key.
     // If the controller is contended, fall back to the old blocking dispatch
     // rather than risking input reordering or blocking a runtime worker.
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     if matches!(lane, crate::input::InputLane::PointerMotion)
         && let Some((dx, dy)) = parse_relative_pointer_delta(&bytes)
         && let Ok(mut input) = input.try_lock()
@@ -1396,6 +1399,8 @@ async fn dispatch_control(
         }
         let stateless_input = input.stateless_input_injection();
         input.note_stateless_physical_input();
+        #[cfg(target_os = "macos")]
+        let mac_state = input.mac_pointer_state();
         let _stateless_guard = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1415,8 +1420,10 @@ async fn dispatch_control(
         }
         #[cfg(target_os = "windows")]
         return Ok(crate::input::inject_relative_motion(dx, dy).map(|()| None));
+        #[cfg(target_os = "macos")]
+        return Ok(crate::input::inject_macos_relative_motion(dx, dy, mac_state).map(|()| None));
     }
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     if matches!(lane, crate::input::InputLane::PointerMotion)
         && let Some((nx, ny)) = parse_absolute_pointer_position(&bytes)
         && let Ok(mut input) = input.try_lock()
@@ -1427,6 +1434,8 @@ async fn dispatch_control(
         let target = input.absolute_motion_target(nx, ny);
         let stateless_input = input.stateless_input_injection();
         input.note_stateless_physical_input();
+        #[cfg(target_os = "macos")]
+        let mac_state = input.mac_pointer_state();
         let _stateless_guard = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1445,6 +1454,11 @@ async fn dispatch_control(
         }
         #[cfg(target_os = "windows")]
         return Ok(crate::input::inject_absolute_motion(target.0, target.1).map(|()| None));
+        #[cfg(target_os = "macos")]
+        return Ok(
+            crate::input::inject_macos_absolute_motion(target.0, target.1, mac_state)
+                .map(|()| None),
+        );
     }
     if is_low_latency_input(&bytes)
         && let Ok(mut input) = input.try_lock()

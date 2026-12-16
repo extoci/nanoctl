@@ -57,7 +57,7 @@ impl InputInjector {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub(super) fn move_mouse(
         &mut self,
         x: i32,
@@ -94,6 +94,8 @@ impl InputController {
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
             stateless_input_injection: Arc::new(std::sync::Mutex::new(())),
+            #[cfg(target_os = "macos")]
+            mac_pointer_state: mac_send::MacPointerState::default(),
             #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
             #[cfg(not(target_os = "windows"))]

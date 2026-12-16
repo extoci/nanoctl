@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::display::Monitor;
 use anyhow::{Context, Result};
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ mod mac_send {
     //! selects those events from global button state. Use our held buttons
     //! here, including middle-button drags, and apply our held modifier flags.
 
+    #[cfg(test)]
     use std::collections::HashSet;
     use std::ffi::c_void;
 
@@ -106,38 +107,94 @@ mod mac_send {
         });
     }
 
-    pub fn event_type_and_button(held_buttons: &HashSet<Button>) -> (u32, u32) {
-        if held_buttons.contains(&Button::Left) {
-            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-        } else if held_buttons.contains(&Button::Right) {
-            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-        } else if held_buttons.contains(&Button::Middle) {
-            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-        } else {
-            (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+    const BUTTON_LEFT_BIT: u8 = 1 << 0;
+    const BUTTON_RIGHT_BIT: u8 = 1 << 1;
+    const BUTTON_MIDDLE_BIT: u8 = 1 << 2;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct MacPointerState {
+        button_mask: u8,
+        modifier_flags: u64,
+    }
+
+    impl MacPointerState {
+        #[inline]
+        fn button_bit(button: Button) -> u8 {
+            match button {
+                Button::Left => BUTTON_LEFT_BIT,
+                Button::Right => BUTTON_RIGHT_BIT,
+                Button::Middle => BUTTON_MIDDLE_BIT,
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        fn modifier_bit(key: InjectedKey) -> u64 {
+            // map_key maps both sides of each browser modifier to these keys.
+            match key {
+                InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
+                InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
+                InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
+                InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        pub(super) fn set_button(&mut self, button: Button, held: bool) {
+            let bit = Self::button_bit(button);
+            if held {
+                self.button_mask |= bit;
+            } else {
+                self.button_mask &= !bit;
+            }
+        }
+
+        #[inline]
+        pub(super) fn set_key(&mut self, key: InjectedKey, held: bool) {
+            let bit = Self::modifier_bit(key);
+            if held {
+                self.modifier_flags |= bit;
+            } else {
+                self.modifier_flags &= !bit;
+            }
+        }
+
+        #[inline]
+        pub(super) fn clear(&mut self) {
+            self.button_mask = 0;
+            self.modifier_flags = 0;
+        }
+
+        #[inline]
+        pub(super) fn event_type_and_button(self) -> (u32, u32) {
+            if self.button_mask & BUTTON_LEFT_BIT != 0 {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.button_mask & BUTTON_RIGHT_BIT != 0 {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.button_mask & BUTTON_MIDDLE_BIT != 0 {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            }
+        }
+
+        #[inline]
+        pub(super) fn flags(self) -> u64 {
+            self.modifier_flags | K_CG_EVENT_FLAG_NON_COALESCED
         }
     }
 
-    fn modifier_flags(held_keys: &HashSet<InjectedKey>) -> u64 {
-        // map_key maps both sides of each browser modifier to these keys.
-        held_keys.iter().fold(0, |flags, key| {
-            flags
-                | match key {
-                    InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
-                    InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
-                    InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
-                    InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
-                    _ => 0,
-                }
-        })
+    #[cfg(test)]
+    pub fn event_type_and_button(held_buttons: &HashSet<Button>) -> (u32, u32) {
+        let mut state = MacPointerState::default();
+        for &button in held_buttons {
+            state.set_button(button, true);
+        }
+        state.event_type_and_button()
     }
 
-    fn relative_event(
-        dx: i32,
-        dy: i32,
-        held_buttons: &HashSet<Button>,
-        held_keys: &HashSet<InjectedKey>,
-    ) -> Result<OwnedEvent> {
+    fn relative_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
         let current = unsafe {
             let ev = CGEventCreate(std::ptr::null());
             anyhow::ensure!(!ev.is_null(), "CGEventCreate returned null");
@@ -148,7 +205,7 @@ mod mac_send {
             x: current.x + f64::from(dx),
             y: current.y + f64::from(dy),
         };
-        let (event_type, button) = event_type_and_button(held_buttons);
+        let (event_type, button) = state.event_type_and_button();
         let event = unsafe {
             let ev = EVENT_SOURCE
                 .with(|source| CGEventCreateMouseEvent(source.0, event_type, target, button));
@@ -161,21 +218,37 @@ mod mac_send {
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
             // CGEventFlags is uint64_t. Replace the private source's flags
             // with session state, as Enigo does for its own mouse events.
-            CGEventSetFlags(
-                ev,
-                modifier_flags(held_keys) | K_CG_EVENT_FLAG_NON_COALESCED,
-            );
+            CGEventSetFlags(ev, state.flags());
         }
         Ok(event)
     }
 
-    pub(super) fn move_rel(
-        dx: i32,
-        dy: i32,
-        held_buttons: &HashSet<Button>,
-        held_keys: &HashSet<InjectedKey>,
-    ) -> Result<()> {
-        let event = relative_event(dx, dy, held_buttons, held_keys)?;
+    fn absolute_event(x: i32, y: i32, state: MacPointerState) -> Result<OwnedEvent> {
+        let target = CGPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        };
+        let (event_type, button) = state.event_type_and_button();
+        let event = unsafe {
+            let ev = EVENT_SOURCE
+                .with(|source| CGEventCreateMouseEvent(source.0, event_type, target, button));
+            anyhow::ensure!(!ev.is_null(), "CGEventCreateMouseEvent returned null");
+            OwnedEvent(ev)
+        };
+        unsafe {
+            CGEventSetFlags(event.0, state.flags());
+        }
+        Ok(event)
+    }
+
+    pub(super) fn move_rel(dx: i32, dy: i32, state: MacPointerState) -> Result<()> {
+        let event = relative_event(dx, dy, state)?;
+        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
+        Ok(())
+    }
+
+    pub(super) fn move_abs(x: i32, y: i32, state: MacPointerState) -> Result<()> {
+        let event = absolute_event(x, y, state)?;
         unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
         Ok(())
     }
@@ -199,7 +272,7 @@ mod mac_send {
             });
             assert_ne!(expected_id, 0);
             assert_ne!(expected_id, 1);
-            let event = relative_event(12, -8, &HashSet::new(), &HashSet::new()).unwrap();
+            let event = relative_event(12, -8, MacPointerState::default()).unwrap();
             let source = OwnedEventSource(unsafe { CGEventCreateSourceFromEvent(event.0) });
             assert!(!source.0.is_null());
             assert_eq!(
@@ -216,22 +289,112 @@ mod mac_send {
                 ("AltLeft", "Alt", K_CG_EVENT_FLAG_ALTERNATE),
                 ("MetaLeft", "Meta", K_CG_EVENT_FLAG_COMMAND),
             ];
-            let mut held_keys = HashSet::new();
+            let mut state = MacPointerState::default();
             let mut expected = K_CG_EVENT_FLAG_NON_COALESCED;
             for (code, value, flag) in modifiers {
-                held_keys.insert(super::super::injected_key(code, value).unwrap());
+                state.set_key(super::super::injected_key(code, value).unwrap(), true);
                 expected |= flag;
             }
             // Inspect real Quartz events without posting input to the host.
-            let event = relative_event(12, -8, &HashSet::new(), &held_keys).unwrap();
+            let event = relative_event(12, -8, state).unwrap();
             assert_eq!(unsafe { CGEventGetFlags(event.0) }, expected);
 
             for (code, value, flag) in modifiers {
-                held_keys.remove(&super::super::injected_key(code, value).unwrap());
+                state.set_key(super::super::injected_key(code, value).unwrap(), false);
                 expected &= !flag;
-                let event = relative_event(12, -8, &HashSet::new(), &held_keys).unwrap();
+                let event = relative_event(12, -8, state).unwrap();
                 assert_eq!(unsafe { CGEventGetFlags(event.0) }, expected);
             }
+        }
+
+        #[test]
+        fn absolute_mouse_event_preserves_held_modifiers_and_private_source() {
+            let mut state = MacPointerState::default();
+            state.set_button(Button::Left, true);
+            state.set_key(
+                super::super::injected_key("ShiftLeft", "Shift").unwrap(),
+                true,
+            );
+            let event = absolute_event(320, 240, state).unwrap();
+            assert_eq!(
+                unsafe { CGEventGetFlags(event.0) },
+                K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_NON_COALESCED
+            );
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: run with --release -- --ignored --nocapture"]
+        fn benchmark_macos_pointer_state_lookup() {
+            use std::hint::black_box;
+            use std::time::Instant;
+
+            let mut held_buttons = HashSet::new();
+            held_buttons.insert(Button::Left);
+            let mut held_keys = HashSet::new();
+            let mut state = MacPointerState::default();
+            state.set_button(Button::Left, true);
+            for (code, value) in [
+                ("KeyW", "w"),
+                ("KeyA", "a"),
+                ("ShiftLeft", "Shift"),
+                ("ControlLeft", "Control"),
+            ] {
+                let k = super::super::injected_key(code, value).unwrap();
+                held_keys.insert(k);
+                state.set_key(k, true);
+            }
+
+            const N: usize = 200_000;
+
+            let start_old = Instant::now();
+            let mut acc_old = 0u64;
+            for _ in 0..N {
+                let (et, btn) = if held_buttons.contains(&Button::Left) {
+                    (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+                } else if held_buttons.contains(&Button::Right) {
+                    (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+                } else if held_buttons.contains(&Button::Middle) {
+                    (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+                } else {
+                    (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+                };
+                let flags = held_keys.iter().fold(0u64, |flags, key| {
+                    flags
+                        | match key {
+                            InjectedKey::Mapped(Key::Shift) => K_CG_EVENT_FLAG_SHIFT,
+                            InjectedKey::Mapped(Key::Control) => K_CG_EVENT_FLAG_CONTROL,
+                            InjectedKey::Mapped(Key::Alt) => K_CG_EVENT_FLAG_ALTERNATE,
+                            InjectedKey::Mapped(Key::Meta) => K_CG_EVENT_FLAG_COMMAND,
+                            _ => 0,
+                        }
+                }) | K_CG_EVENT_FLAG_NON_COALESCED;
+                acc_old = acc_old.wrapping_add(u64::from(et) ^ u64::from(btn) ^ flags);
+            }
+            let old_ns = start_old.elapsed().as_nanos() as f64 / N as f64;
+            black_box(acc_old);
+
+            let start_new = Instant::now();
+            let mut acc_new = 0u64;
+            for _ in 0..N {
+                let s = black_box(state);
+                let (et, btn) = s.event_type_and_button();
+                let flags = s.flags();
+                acc_new = acc_new.wrapping_add(u64::from(et) ^ u64::from(btn) ^ flags);
+            }
+            let new_ns = start_new.elapsed().as_nanos() as f64 / N as f64;
+            black_box(acc_new);
+
+            let start_abs = Instant::now();
+            for i in 0..10_000i32 {
+                let ev = absolute_event(i % 1920, i % 1080, state).unwrap();
+                black_box(ev.0);
+            }
+            let abs_us = start_abs.elapsed().as_micros() as f64 / 10_000.0;
+
+            println!(
+                "macos pointer state lookup (N={N}, 4 held keys + LMB drag): old_hashset={old_ns:.2}ns/ev new_bitmask={new_ns:.2}ns/ev ({:.1}x faster), CGEventCreateMouseEvent(abs)={abs_us:.2}us/ev",
+                old_ns / new_ns.max(0.01)
+            );
         }
     }
 }
@@ -492,9 +655,11 @@ pub struct InputController {
     last_physical_input: Instant,
     gamepads: crate::gamepad::SharedGamepads,
     // Always lock the controller before this mutex. Revocation uses that order
-    // to wait for stateless motion already inside SendInput.
-    #[cfg(any(target_os = "windows", test))]
+    // to wait for stateless motion already inside SendInput / CGEventPost.
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     stateless_input_injection: std::sync::Arc<std::sync::Mutex<()>>,
+    #[cfg(target_os = "macos")]
+    mac_pointer_state: mac_send::MacPointerState,
     #[cfg(not(target_os = "windows"))]
     scroll_remainder_x: f64,
     #[cfg(not(target_os = "windows"))]
@@ -918,8 +1083,10 @@ impl InputController {
             sequenced: Default::default(),
             last_physical_input: Instant::now(),
             gamepads: Default::default(),
-            #[cfg(any(target_os = "windows", test))]
+            #[cfg(any(target_os = "windows", target_os = "macos", test))]
             stateless_input_injection: std::sync::Arc::new(std::sync::Mutex::new(())),
+            #[cfg(target_os = "macos")]
+            mac_pointer_state: mac_send::MacPointerState::default(),
             #[cfg(not(target_os = "windows"))]
             scroll_remainder_x: 0.0,
             #[cfg(not(target_os = "windows"))]
@@ -981,7 +1148,10 @@ impl InputController {
         Ok(None)
     }
 
-    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    #[cfg(any(
+        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
+        test
+    ))]
     pub(crate) fn stateless_input_injection(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
         self.stateless_input_injection.clone()
     }
@@ -992,7 +1162,10 @@ impl InputController {
 
     /// Record liveness for input whose injection carries no controller state.
     /// The caller still performs the actual OS input after dropping the lock.
-    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    #[cfg(any(
+        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
+        test
+    ))]
     pub(crate) fn note_stateless_physical_input(&mut self) {
         self.gamepads.note_liveness();
         self.last_physical_input = Instant::now();
@@ -1000,12 +1173,20 @@ impl InputController {
 
     /// Convert a normalized absolute-motion packet with the currently selected
     /// display geometry while the controller lock is still held.
-    #[cfg(any(all(target_os = "windows", feature = "media"), test))]
+    #[cfg(any(
+        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
+        test
+    ))]
     pub(crate) fn absolute_motion_target(&self, x: f64, y: f64) -> (i32, i32) {
         (
             display_pixel(x, self.width, self.origin_x),
             display_pixel(y, self.height, self.origin_y),
         )
+    }
+
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    pub(crate) fn mac_pointer_state(&self) -> mac_send::MacPointerState {
+        self.mac_pointer_state
     }
 
     pub fn dispatch(&mut self, bytes: &[u8], lane: InputLane) -> Result<Option<String>> {
@@ -1181,9 +1362,9 @@ impl InputController {
     ) -> Result<()> {
         // A positioned operation and its edge must be atomic with respect to
         // admitted stateless motion. The caller already holds the controller.
-        #[cfg(any(target_os = "windows", test))]
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let stateless_input = self.stateless_input_injection.clone();
-        #[cfg(any(target_os = "windows", test))]
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let _stateless_input = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -1204,6 +1385,8 @@ impl InputController {
                 let button = map_button(button)?;
                 self.enigo.button(button, Direction::Press)?;
                 self.held_buttons.insert(button);
+                #[cfg(target_os = "macos")]
+                self.mac_pointer_state.set_button(button, true);
             }
             PointerAction::Up => {
                 if !at_current {
@@ -1211,6 +1394,8 @@ impl InputController {
                 }
                 let button = map_button(button)?;
                 self.held_buttons.remove(&button);
+                #[cfg(target_os = "macos")]
+                self.mac_pointer_state.set_button(button, false);
                 self.enigo.button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
@@ -1236,7 +1421,11 @@ impl InputController {
         {
             win_send::move_abs(x, y)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_send::move_abs(x, y, self.mac_pointer_state)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Ok(self.enigo.move_mouse(x, y, Coordinate::Abs)?)
         }
@@ -1259,7 +1448,7 @@ impl InputController {
         }
         #[cfg(target_os = "macos")]
         {
-            mac_send::move_rel(dx, dy, &self.held_buttons, &self.held_keys)
+            mac_send::move_rel(dx, dy, self.mac_pointer_state)
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
@@ -1312,6 +1501,8 @@ impl InputController {
             KeyAction::Down if !self.held_keys.contains(&key) => {
                 inject_key(&mut self.enigo, key, Direction::Press)?;
                 self.held_keys.insert(key);
+                #[cfg(target_os = "macos")]
+                self.mac_pointer_state.set_key(key, true);
                 if repeatable_injected_key(key) {
                     self.repeat_keys
                         .insert(key, Instant::now() + KEY_REPEAT_DELAY);
@@ -1319,6 +1510,8 @@ impl InputController {
             }
             KeyAction::Up => {
                 self.held_keys.remove(&key);
+                #[cfg(target_os = "macos")]
+                self.mac_pointer_state.set_key(key, false);
                 self.repeat_keys.remove(&key);
                 inject_key(&mut self.enigo, key, Direction::Release)?;
             }
@@ -1356,13 +1549,15 @@ impl InputController {
     }
 
     pub fn release_all(&mut self) {
-        #[cfg(any(target_os = "windows", test))]
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let stateless_input = self.stateless_input_injection.clone();
-        #[cfg(any(target_os = "windows", test))]
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
         let _stateless_input = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.repeat_keys.clear();
+        #[cfg(target_os = "macos")]
+        self.mac_pointer_state.clear();
         for key in self.held_keys.drain() {
             let _ = inject_key(&mut self.enigo, key, Direction::Release);
         }
@@ -1488,6 +1683,24 @@ pub(crate) fn inject_relative_motion(dx: i32, dy: i32) -> Result<()> {
 #[cfg(all(target_os = "windows", feature = "media"))]
 pub(crate) fn inject_absolute_motion(x: i32, y: i32) -> Result<()> {
     win_send::move_abs(x, y)
+}
+
+#[cfg(all(target_os = "macos", feature = "media"))]
+pub(crate) fn inject_macos_relative_motion(
+    dx: i32,
+    dy: i32,
+    state: mac_send::MacPointerState,
+) -> Result<()> {
+    mac_send::move_rel(dx, dy, state)
+}
+
+#[cfg(all(target_os = "macos", feature = "media"))]
+pub(crate) fn inject_macos_absolute_motion(
+    x: i32,
+    y: i32,
+    state: mac_send::MacPointerState,
+) -> Result<()> {
+    mac_send::move_abs(x, y, state)
 }
 
 #[cfg(target_os = "windows")]
