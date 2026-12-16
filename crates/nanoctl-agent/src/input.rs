@@ -235,8 +235,20 @@ mod mac_send {
         synced_at: std::time::Instant,
     }
 
-    thread_local! {
-        static CURSOR_CACHE: std::cell::Cell<Option<CachedCursor>> = const { std::cell::Cell::new(None) };
+    static CURSOR_CACHE: std::sync::Mutex<Option<CachedCursor>> = std::sync::Mutex::new(None);
+
+    #[inline]
+    fn get_cached_cursor() -> Option<CachedCursor> {
+        *CURSOR_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[inline]
+    fn set_cached_cursor(value: Option<CachedCursor>) {
+        *CURSOR_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = value;
     }
 
     fn query_windowserver_cursor() -> Result<CGPoint> {
@@ -250,23 +262,28 @@ mod mac_send {
 
     fn next_relative_target(dx: i32, dy: i32) -> Result<CGPoint> {
         let now = std::time::Instant::now();
-        if let Some(mut cached) = CURSOR_CACHE.get()
-            && now.saturating_duration_since(cached.synced_at) < CURSOR_CACHE_TTL
         {
-            cached.x += f64::from(dx);
-            cached.y += f64::from(dy);
-            CURSOR_CACHE.set(Some(cached));
-            return Ok(CGPoint {
-                x: cached.x,
-                y: cached.y,
-            });
+            let mut guard = CURSOR_CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(mut cached) = *guard
+                && now.saturating_duration_since(cached.synced_at) < CURSOR_CACHE_TTL
+            {
+                cached.x += f64::from(dx);
+                cached.y += f64::from(dy);
+                *guard = Some(cached);
+                return Ok(CGPoint {
+                    x: cached.x,
+                    y: cached.y,
+                });
+            }
         }
         let current = query_windowserver_cursor()?;
         let target = CGPoint {
             x: current.x + f64::from(dx),
             y: current.y + f64::from(dy),
         };
-        CURSOR_CACHE.set(Some(CachedCursor {
+        set_cached_cursor(Some(CachedCursor {
             x: target.x,
             y: target.y,
             synced_at: now,
@@ -275,7 +292,7 @@ mod mac_send {
     }
 
     fn record_absolute_cursor(x: i32, y: i32) {
-        CURSOR_CACHE.set(Some(CachedCursor {
+        set_cached_cursor(Some(CachedCursor {
             x: f64::from(x),
             y: f64::from(y),
             synced_at: std::time::Instant::now(),
@@ -284,7 +301,7 @@ mod mac_send {
 
     fn cached_cursor() -> Result<CGPoint> {
         let now = std::time::Instant::now();
-        if let Some(cached) = CURSOR_CACHE.get()
+        if let Some(cached) = get_cached_cursor()
             && now.saturating_duration_since(cached.synced_at) < CURSOR_CACHE_TTL
         {
             return Ok(CGPoint {
@@ -293,7 +310,7 @@ mod mac_send {
             });
         }
         let current = query_windowserver_cursor()?;
-        CURSOR_CACHE.set(Some(CachedCursor {
+        set_cached_cursor(Some(CachedCursor {
             x: current.x,
             y: current.y,
             synced_at: now,
@@ -529,13 +546,16 @@ mod mac_send {
 
     pub(super) fn cursor_matches(x: i32, y: i32) -> bool {
         let now = std::time::Instant::now();
-        if let Some(mut cached) = CURSOR_CACHE.get()
+        let mut guard = CURSOR_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(mut cached) = *guard
             && cached.x == f64::from(x)
             && cached.y == f64::from(y)
             && now.saturating_duration_since(cached.synced_at) < CURSOR_MATCH_TTL
         {
             cached.synced_at = now;
-            CURSOR_CACHE.set(Some(cached));
+            *guard = Some(cached);
             return true;
         }
         false
@@ -810,6 +830,7 @@ mod mac_send {
 
         #[test]
         fn relative_cursor_cache_accumulates_deltas_and_resets_from_absolute() {
+            let _guard = CURSOR_TEST_LOCK.lock().unwrap();
             record_absolute_cursor(500, 300);
             let p1 = next_relative_target(12, -7).unwrap();
             assert_eq!((p1.x, p1.y), (512.0, 293.0));
@@ -920,14 +941,17 @@ mod mac_send {
             );
         }
 
+        static CURSOR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         #[test]
         fn cursor_matches_skips_redundant_warp_on_stationary_scroll_and_click() {
-            CURSOR_CACHE.set(None);
+            let _guard = CURSOR_TEST_LOCK.lock().unwrap();
+            set_cached_cursor(None);
             assert!(!cursor_matches(400, 300));
             record_absolute_cursor(400, 300);
             assert!(cursor_matches(400, 300));
             assert!(!cursor_matches(401, 300));
-            CURSOR_CACHE.set(Some(CachedCursor {
+            set_cached_cursor(Some(CachedCursor {
                 x: 400.0,
                 y: 300.0,
                 synced_at: std::time::Instant::now() - std::time::Duration::from_millis(60),
@@ -936,7 +960,22 @@ mod mac_send {
         }
 
         #[test]
+        fn cursor_cache_is_shared_across_threads() {
+            let _guard = CURSOR_TEST_LOCK.lock().unwrap();
+            set_cached_cursor(None);
+            std::thread::spawn(|| {
+                record_absolute_cursor(777, 444);
+            })
+            .join()
+            .unwrap();
+            let seen = cached_cursor().unwrap();
+            assert_eq!((seen.x, seen.y), (777.0, 444.0));
+            assert!(cursor_matches(777, 444));
+        }
+
+        #[test]
         fn button_event_uses_cached_cursor_and_preserves_modifiers() {
+            let _guard = CURSOR_TEST_LOCK.lock().unwrap();
             #[link(name = "CoreGraphics", kind = "framework")]
             unsafe extern "C" {
                 fn CGEventGetType(event: *const c_void) -> u32;
@@ -1035,7 +1074,7 @@ mod mac_send {
                     if is_new {
                         // Simulate 1000Hz stream with 1 WindowServer sync every 8 events (8ms TTL).
                         if i % 8 == 0 {
-                            CURSOR_CACHE.set(None);
+                            set_cached_cursor(None);
                         }
                         let ev = relative_event(dx, dy, state).unwrap();
                         black_box(ev.0);
