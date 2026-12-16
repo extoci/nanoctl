@@ -1023,146 +1023,9 @@ async fn session(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let reason = loop {
         tokio::select! {
+            biased;
             _ = stop.changed() => { break stop.borrow().clone(); }
-            Some(req) = resume_rx.recv() => {
-                #[cfg(feature = "udp")]
-                let mut req = req;
-                #[cfg(feature = "udp")]
-                if let Some(udp) = &udp_session
-                    && udp.matches_token(&req.token)
-                    && !udp.connection_failed()
-                    && send(&mut req.socket, udp.ready_payload("udp-resumed")).await.is_ok()
-                {
-                    // A switch can finish while control is detached. Replay the latest
-                    // capture result after udp-resumed so the checkmark catches up.
-                    let update = display_updates.as_mut().and_then(|updates| updates.borrow_and_update().clone());
-                    if let Some(message) = update.and_then(|update| update.message(reports_display_selection)) {
-                        let _ = send(&mut req.socket, message).await;
-                    }
-                    socket = Some(req.socket);
-                    let _ = req.reply.send(Ok(()));
-                    tracing::info!(
-                        target: "nanoctl::status",
-                        roams = udp.roam_count(),
-                        "Viewer control WebSocket resumed without media teardown"
-                    );
-                    continue;
-                }
-                let _ = req.reply.send(Err(req.socket));
-            }
-            prestart_connected = async {
-                #[cfg(all(feature = "media", feature = "udp"))]
-                {
-                    let Some(state_rx) = prestart_connection.as_mut() else {
-                        return std::future::pending::<bool>().await;
-                    };
-                    loop {
-                        if *state_rx.borrow() == crate::udp_transport::ConnectionState::Connected {
-                            return true;
-                        }
-                        if state_rx.changed().await.is_err() {
-                            return false;
-                        }
-                    }
-                }
-                #[cfg(not(all(feature = "media", feature = "udp")))]
-                std::future::pending::<bool>().await
-            } => {
-                #[cfg(all(feature = "media", feature = "udp"))]
-                {
-                    if prestart_connected
-                        && gate_prestart_media
-                        && media.is_none()
-                        && let Some(udp) = &udp_session
-                    {
-                        display_updates = Some(udp.display_selection_feedback_sender().subscribe());
-                        media = Some(spawn_session_media(udp, &state));
-                    }
-                    gate_prestart_media = false;
-                    prestart_connection = None;
-                }
-                #[cfg(not(all(feature = "media", feature = "udp")))]
-                let _ = prestart_connected;
-            }
-            update = async {
-                let Some(updates) = display_updates.as_mut() else {
-                    return std::future::pending::<Option<DisplaySelectionResult>>().await;
-                };
-                updates.changed().await.ok()?;
-                updates.borrow_and_update().clone()
-            } => {
-                let Some(update) = update else {
-                    display_updates = None;
-                    continue;
-                };
-                // Older viewers reject unknown message types. Only reply after opt-in.
-                if let Some(message) = update.message(reports_display_selection)
-                    && let Some(ws) = socket.as_mut()
-                    && send(ws, message).await.is_err()
-                {
-                    socket = None;
-                }
-            }
-            message = messages.recv() => {
-                if let Some(message) = message
-                    && let Some(ws) = socket.as_mut()
-                    && send(ws, message).await.is_err()
-                {
-                    #[cfg(feature = "udp")]
-                    if udp_session.is_some() {
-                        socket = None;
-                        tracing::info!(target: "nanoctl::status", "Control WebSocket detached; keeping UDP session alive for resume");
-                        continue;
-                    }
-                    break "disconnected".into();
-                }
-            }
-            _ = tick.tick() => {
-                #[cfg(all(feature = "media", target_os = "windows"))]
-                if let Some(selection) = &mut audio_selection {
-                    selection.refresh(crate::audio::outputs());
-                    let message = audio_output_state(selection, &audio_output);
-                    if reports_audio_outputs
-                        && last_audio_message.as_ref() != Some(&message)
-                        && let Some(ws) = socket.as_mut()
-                    {
-                        if send(ws, message.clone()).await.is_err() {
-                            if udp_session.is_some() {
-                                socket = None;
-                                continue;
-                            }
-                            break "disconnected".into();
-                        }
-                        last_audio_message = Some(message);
-                    }
-                }
-                #[cfg(feature = "media")]
-                if media.as_ref().is_some_and(|media| media.is_finished()) {
-                    let delivery = media.as_ref().and_then(|pipeline| *pipeline.stats.video_delivery.lock().unwrap());
-                    if let Some(finished) = media.take() && let Err(error) = finished.finish().await {
-                        if crate::media::is_video_delivery_unavailable(&error) { break "media-failed".into(); }
-                        tracing::warn!(%error, "media pipeline failed");
-                    }
-                    let restart_allowed = media_budget.record_failure(delivery);
-                    crate::flight_recorder::record_json(
-                        "system",
-                        "system.media_restart_budget",
-                        json!({
-                            "allowed": restart_allowed,
-                            "hadDelivery": delivery.is_some(),
-                        }),
-                    );
-                    if !restart_allowed { break "media-failed".into(); }
-                    if let Some(udp) = &udp_session {
-                        media = Some(spawn_session_media(udp, &state));
-                    }
-                }
-                #[cfg(feature = "udp")]
-                if let Some(udp) = &udp_session && udp.connection_failed() {
-                    break "connection-failed".into();
-                }
-            }
-            message = recv_ws(&mut socket) => {
+            message = recv_ws(&mut socket), if socket.is_some() => {
                 #[cfg(test)]
                 let ws_received_us = crate::input_timing::mono_us();
                 let text = match message {
@@ -1351,6 +1214,144 @@ async fn session(
                 #[cfg(feature = "udp")]
                 if udp_session.is_some() { break "invalid-message".into(); }
                 break "invalid-message".into();
+            }
+            Some(req) = resume_rx.recv() => {
+                #[cfg(feature = "udp")]
+                let mut req = req;
+                #[cfg(feature = "udp")]
+                if let Some(udp) = &udp_session
+                    && udp.matches_token(&req.token)
+                    && !udp.connection_failed()
+                    && send(&mut req.socket, udp.ready_payload("udp-resumed")).await.is_ok()
+                {
+                    // A switch can finish while control is detached. Replay the latest
+                    // capture result after udp-resumed so the checkmark catches up.
+                    let update = display_updates.as_mut().and_then(|updates| updates.borrow_and_update().clone());
+                    if let Some(message) = update.and_then(|update| update.message(reports_display_selection)) {
+                        let _ = send(&mut req.socket, message).await;
+                    }
+                    socket = Some(req.socket);
+                    let _ = req.reply.send(Ok(()));
+                    tracing::info!(
+                        target: "nanoctl::status",
+                        roams = udp.roam_count(),
+                        "Viewer control WebSocket resumed without media teardown"
+                    );
+                    continue;
+                }
+                let _ = req.reply.send(Err(req.socket));
+            }
+            prestart_connected = async {
+                #[cfg(all(feature = "media", feature = "udp"))]
+                {
+                    let Some(state_rx) = prestart_connection.as_mut() else {
+                        return std::future::pending::<bool>().await;
+                    };
+                    loop {
+                        if *state_rx.borrow() == crate::udp_transport::ConnectionState::Connected {
+                            return true;
+                        }
+                        if state_rx.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(all(feature = "media", feature = "udp")))]
+                std::future::pending::<bool>().await
+            } => {
+                #[cfg(all(feature = "media", feature = "udp"))]
+                {
+                    if prestart_connected
+                        && gate_prestart_media
+                        && media.is_none()
+                        && let Some(udp) = &udp_session
+                    {
+                        display_updates = Some(udp.display_selection_feedback_sender().subscribe());
+                        media = Some(spawn_session_media(udp, &state));
+                    }
+                    gate_prestart_media = false;
+                    prestart_connection = None;
+                }
+                #[cfg(not(all(feature = "media", feature = "udp")))]
+                let _ = prestart_connected;
+            }
+            update = async {
+                let Some(updates) = display_updates.as_mut() else {
+                    return std::future::pending::<Option<DisplaySelectionResult>>().await;
+                };
+                updates.changed().await.ok()?;
+                updates.borrow_and_update().clone()
+            }, if display_updates.is_some() => {
+                let Some(update) = update else {
+                    display_updates = None;
+                    continue;
+                };
+                // Older viewers reject unknown message types. Only reply after opt-in.
+                if let Some(message) = update.message(reports_display_selection)
+                    && let Some(ws) = socket.as_mut()
+                    && send(ws, message).await.is_err()
+                {
+                    socket = None;
+                }
+            }
+            message = messages.recv() => {
+                if let Some(message) = message
+                    && let Some(ws) = socket.as_mut()
+                    && send(ws, message).await.is_err()
+                {
+                    #[cfg(feature = "udp")]
+                    if udp_session.is_some() {
+                        socket = None;
+                        tracing::info!(target: "nanoctl::status", "Control WebSocket detached; keeping UDP session alive for resume");
+                        continue;
+                    }
+                    break "disconnected".into();
+                }
+            }
+            _ = tick.tick() => {
+                #[cfg(all(feature = "media", target_os = "windows"))]
+                if let Some(selection) = &mut audio_selection {
+                    selection.refresh(crate::audio::outputs());
+                    let message = audio_output_state(selection, &audio_output);
+                    if reports_audio_outputs
+                        && last_audio_message.as_ref() != Some(&message)
+                        && let Some(ws) = socket.as_mut()
+                    {
+                        if send(ws, message.clone()).await.is_err() {
+                            if udp_session.is_some() {
+                                socket = None;
+                                continue;
+                            }
+                            break "disconnected".into();
+                        }
+                        last_audio_message = Some(message);
+                    }
+                }
+                #[cfg(feature = "media")]
+                if media.as_ref().is_some_and(|media| media.is_finished()) {
+                    let delivery = media.as_ref().and_then(|pipeline| *pipeline.stats.video_delivery.lock().unwrap());
+                    if let Some(finished) = media.take() && let Err(error) = finished.finish().await {
+                        if crate::media::is_video_delivery_unavailable(&error) { break "media-failed".into(); }
+                        tracing::warn!(%error, "media pipeline failed");
+                    }
+                    let restart_allowed = media_budget.record_failure(delivery);
+                    crate::flight_recorder::record_json(
+                        "system",
+                        "system.media_restart_budget",
+                        json!({
+                            "allowed": restart_allowed,
+                            "hadDelivery": delivery.is_some(),
+                        }),
+                    );
+                    if !restart_allowed { break "media-failed".into(); }
+                    if let Some(udp) = &udp_session {
+                        media = Some(spawn_session_media(udp, &state));
+                    }
+                }
+                #[cfg(feature = "udp")]
+                if let Some(udp) = &udp_session && udp.connection_failed() {
+                    break "connection-failed".into();
+                }
             }
         }
     };
