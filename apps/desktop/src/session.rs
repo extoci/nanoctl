@@ -159,15 +159,88 @@ pub enum Command {
 }
 
 #[derive(Clone)]
+pub(crate) struct DirectUdpTarget {
+    socket: Arc<UdpSocket>,
+    token: u64,
+    sequenced_wheel_input: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectUdpSlot {
+    target: Arc<std::sync::RwLock<Option<DirectUdpTarget>>>,
+}
+
+struct DirectUdpGuard {
+    slot: DirectUdpSlot,
+}
+
+impl Drop for DirectUdpGuard {
+    fn drop(&mut self) {
+        self.slot.clear();
+    }
+}
+
+impl DirectUdpSlot {
+    fn install(&self, target: DirectUdpTarget) -> DirectUdpGuard {
+        if let Ok(mut guard) = self.target.write() {
+            *guard = Some(target);
+        }
+        DirectUdpGuard { slot: self.clone() }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.target.write() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn try_send(&self, bytes: &[u8]) -> bool {
+        let Ok(guard) = self.target.read() else {
+            return false;
+        };
+        let Some(target) = guard.as_ref() else {
+            return false;
+        };
+        if !uses_direct_udp_input(bytes, target.sequenced_wheel_input) {
+            return false;
+        }
+        let sock = socket2::SockRef::from(&*target.socket);
+        let total = UDP_HEADER_LEN + bytes.len();
+        if total <= 128 {
+            let mut pkt = [0u8; 128];
+            let len = encode_udp_packet_into_slice(
+                UdpPacketKind::Input,
+                0,
+                target.token,
+                bytes,
+                &mut pkt,
+            );
+            sock.send(&pkt[..len]).is_ok()
+        } else {
+            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, target.token, bytes);
+            sock.send(&pkt).is_ok()
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct SessionHandle {
     pub session_id: u64,
     pub commands: Sender<Command>,
     pub wants: Arc<AtomicBool>,
+    pub(crate) direct_udp: DirectUdpSlot,
 }
 
 impl SessionHandle {
     pub fn send_input(&self, b: Vec<u8>) {
+        if self.direct_udp.try_send(&b) {
+            return;
+        }
         let _ = self.commands.try_send(Command::Input(b));
+    }
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
+        self.direct_udp.try_send(bytes)
     }
     pub fn send_control(&self, s: String) {
         let _ = self.commands.try_send(Command::ControlJson(s));
@@ -180,6 +253,7 @@ impl SessionHandle {
     }
     pub fn disconnect(&self) {
         self.wants.store(false, Ordering::SeqCst);
+        self.direct_udp.clear();
         let _ = self.commands.try_send(Command::Input(vec![7]));
         let _ = self.commands.try_send(Command::Disconnect);
     }
@@ -198,14 +272,16 @@ pub async fn run(
     };
     let (tx, rx) = async_channel::bounded(1024);
     let wants = Arc::new(AtomicBool::new(true));
+    let direct_udp = DirectUdpSlot::default();
     let h = SessionHandle {
         session_id,
         commands: tx,
         wants: wants.clone(),
+        direct_udp: direct_udp.clone(),
     };
     let out = h.clone();
     tokio::spawn(async move {
-        connect_loop(endpoint, events, settings, rx, wants).await;
+        connect_loop_with_direct_udp(endpoint, events, settings, rx, wants, direct_udp).await;
     });
     out
 }
@@ -238,12 +314,32 @@ async fn signaling_stage<T>(
         .map_err(|_| anyhow!("Timed out waiting for {stage}"))
 }
 
+#[cfg(test)]
 async fn connect_loop(
     endpoint: Endpoint,
     events: SessionEvents,
     settings: HostSettings,
     commands: Receiver<Command>,
     wants: Arc<AtomicBool>,
+) {
+    connect_loop_with_direct_udp(
+        endpoint,
+        events,
+        settings,
+        commands,
+        wants,
+        DirectUdpSlot::default(),
+    )
+    .await;
+}
+
+async fn connect_loop_with_direct_udp(
+    endpoint: Endpoint,
+    events: SessionEvents,
+    settings: HostSettings,
+    commands: Receiver<Command>,
+    wants: Arc<AtomicBool>,
+    direct_udp: DirectUdpSlot,
 ) {
     #[cfg(target_os = "macos")]
     crate::decoder::spawn_decoder_prewarm();
@@ -257,11 +353,12 @@ async fn connect_loop(
         generation += 1;
         let mut gamepad_task = SessionTask(None);
         let result = {
-            let connection = connect_once(
+            let connection = connect_once_with_direct_udp(
                 &endpoint,
                 &events,
                 &settings,
                 &commands,
+                &direct_udp,
                 &mut gamepad_task,
                 &mut failed_codecs,
                 &mut resume,
@@ -1028,11 +1125,43 @@ async fn connect_tcp_fastest(host: &str, port: u16) -> Result<TcpStream> {
     connect_tcp_addresses(addrs).await
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn connect_once(
     endpoint: &Endpoint,
     events: &SessionEvents,
     settings: &HostSettings,
     commands: &Receiver<Command>,
+    gamepad_task: &mut SessionTask,
+    failed_codecs: &mut FailedCodecs,
+    resume: &mut ResumeState,
+    generation: u64,
+    signaling_timeout: Duration,
+    udp_handshake_timeout: Duration,
+) -> Result<String> {
+    connect_once_with_direct_udp(
+        endpoint,
+        events,
+        settings,
+        commands,
+        &DirectUdpSlot::default(),
+        gamepad_task,
+        failed_codecs,
+        resume,
+        generation,
+        signaling_timeout,
+        udp_handshake_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_once_with_direct_udp(
+    endpoint: &Endpoint,
+    events: &SessionEvents,
+    settings: &HostSettings,
+    commands: &Receiver<Command>,
+    direct_udp: &DirectUdpSlot,
     gamepad_task: &mut SessionTask,
     failed_codecs: &mut FailedCodecs,
     resume: &mut ResumeState,
@@ -1379,6 +1508,11 @@ async fn connect_once(
 
     trace.mark("udp_hello_ack");
     resume.token = Some(token_hex.clone());
+    let _direct_udp_guard = direct_udp.install(DirectUdpTarget {
+        socket: socket.clone(),
+        token,
+        sequenced_wheel_input,
+    });
 
     let _ = events.send(Event::Progress("Media")).await;
     let _ = events.send(Event::InputReady).await;
@@ -1712,8 +1846,20 @@ async fn connect_once(
                                 }
                             }
                             if uses_direct_udp_input(&b, sequenced_wheel_input) {
-                                let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
-                                let _ = socket.send(&pkt).await;
+                                if UDP_HEADER_LEN + b.len() <= 128 {
+                                    let mut pkt = [0u8; 128];
+                                    let len = encode_udp_packet_into_slice(
+                                        UdpPacketKind::Input,
+                                        0,
+                                        token,
+                                        &b,
+                                        &mut pkt,
+                                    );
+                                    let _ = send_udp_fast(&socket, &pkt[..len]).await;
+                                } else {
+                                    let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
+                                    let _ = send_udp_fast(&socket, &pkt).await;
+                                }
                             } else {
                                 let (payload, udp_copy) = if sequenced_input && is_sequenced_critical_input(&b, sequenced_wheel_input) {
                                     let mut sequenced = Vec::with_capacity(b.len() + 5);
@@ -1753,8 +1899,15 @@ async fn connect_once(
                     }
                     #[cfg(any(target_os = "windows", test))]
                     Ok(Command::RelativeInput { bytes, processed }) => {
-                        let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &bytes);
-                        let _ = socket.send(&pkt).await;
+                        let mut pkt = [0u8; 32];
+                        let len = encode_udp_packet_into_slice(
+                            UdpPacketKind::Input,
+                            0,
+                            token,
+                            &bytes,
+                            &mut pkt,
+                        );
+                        let _ = send_udp_fast(&socket, &pkt[..len]).await;
                         // Hold the receipt through transport admission. The relay can
                         // enqueue only one motion command until this sender is dropped.
                         drop(processed);
@@ -8524,5 +8677,148 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_slot_bypasses_command_channel_and_preserves_reliable_routing() {
+        let host_rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let client_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        client_tx.connect(host_addr).await.unwrap();
+
+        let (commands, cmd_rx) = async_channel::bounded(16);
+        let direct_udp = DirectUdpSlot::default();
+        let handle = SessionHandle {
+            session_id: 1,
+            commands,
+            wants: Arc::new(AtomicBool::new(true)),
+            direct_udp: direct_udp.clone(),
+        };
+
+        let guard = direct_udp.install(DirectUdpTarget {
+            socket: client_tx,
+            token: 0x1234_5678_9abc_def0,
+            sequenced_wheel_input: true,
+        });
+
+        // Relative mouse motion bypasses the command channel and lands directly on UDP.
+        let rel = vec![14u8, 5, 0, 0xfb, 0xff];
+        handle.send_input(rel.clone());
+        assert!(cmd_rx.try_recv().is_err());
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(1), host_rx.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr, payload) = decode_udp_packet(&buf[..n]).unwrap();
+        assert_eq!(hdr.kind, UdpPacketKind::Input);
+        assert_eq!(hdr.token, 0x1234_5678_9abc_def0);
+        assert_eq!(payload, rel.as_slice());
+
+        // Reliable key / release-all / sequenced wheel must still route through the command channel.
+        handle.send_input(vec![7]);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == [7]));
+        let wheel = crate::protocol::encode_wheel_relative(0.0, 120.0);
+        handle.send_input(wheel.clone());
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == wheel));
+
+        // Dropping the guard clears the direct target so future motion falls back to commands.
+        drop(guard);
+        handle.send_input(rel.clone());
+        assert!(matches!(cmd_rx.try_recv(), Ok(Command::Input(b)) if b == rel));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_direct_udp_input_under_video_decode_load -- --ignored --nocapture --test-threads=1"]
+    async fn benchmark_direct_udp_input_under_video_decode_load() {
+        const EVENTS: usize = 200;
+        // Receive on a separate std::net::UdpSocket (representing the remote host, independent
+        // of the viewer's Tokio runtime) so we measure true viewer-send -> host-recv latency.
+        let host_rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        host_rx
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let host_addr = host_rx.local_addr().unwrap();
+        let client_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        client_tx.connect(host_addr).await.unwrap();
+        let token = 0xfeed_face_cafe_beefu64;
+
+        let (commands, cmd_rx) = async_channel::bounded::<Command>(1024);
+        let direct_udp = DirectUdpSlot::default();
+        let handle = SessionHandle {
+            session_id: 1,
+            commands,
+            wants: Arc::new(AtomicBool::new(true)),
+            direct_udp: direct_udp.clone(),
+        };
+
+        // Simulate the session video/decode select! loop with 120fps (8.3ms) frames where
+        // each frame decode occupies the session task for ~2ms.
+        let loop_sock = client_tx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = stop.clone();
+        let session_loop = tokio::spawn(async move {
+            let mut frame_tick = tokio::time::interval(Duration::from_micros(8_333));
+            while !stop_loop.load(Ordering::Relaxed) {
+                tokio::select! {
+                    _ = frame_tick.tick() => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    cmd = cmd_rx.recv() => {
+                        if let Ok(Command::Input(b)) = cmd {
+                            let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &b);
+                            let _ = loop_sock.send(&pkt).await;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+        let mut buf = [0u8; 64];
+        for is_new in [false, true, true, false] {
+            let _guard = is_new.then(|| {
+                direct_udp.install(DirectUdpTarget {
+                    socket: client_tx.clone(),
+                    token,
+                    sequenced_wheel_input: true,
+                })
+            });
+            for i in 0..EVENTS {
+                let rel = vec![14u8, (i & 0x7f) as u8, 0, 1, 0];
+                let t0 = Instant::now();
+                handle.send_input(rel);
+                let _ = host_rx.recv(&mut buf).unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                if is_new {
+                    new_us.push(us);
+                } else {
+                    old_us.push(us);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.commands.send(Command::Disconnect).await;
+        let _ = session_loop.await;
+
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
+        eprintln!(
+            "[bench-desktop-direct-udp] 1000Hz mouse under 120fps/2ms decode load: old(session-loop) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | new(direct-udp) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | P95 speedup={:.1}x",
+            p(&old_us, 50),
+            p(&old_us, 95),
+            p(&old_us, 99),
+            old_us[old_us.len() - 1],
+            p(&new_us, 50),
+            p(&new_us, 95),
+            p(&new_us, 99),
+            new_us[new_us.len() - 1],
+            p(&old_us, 95) / p(&new_us, 95).max(0.1),
+        );
     }
 }

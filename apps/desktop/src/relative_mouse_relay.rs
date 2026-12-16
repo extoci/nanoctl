@@ -1,7 +1,7 @@
 use crate::{
     pointer_lock::DeltaAccumulator,
     protocol::encode_pointer_relative_array,
-    session::{Command, RelativeInputReceipt, SessionHandle},
+    session::{Command, DirectUdpSlot, RelativeInputReceipt, SessionHandle},
 };
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
 use tokio::sync::Notify;
@@ -27,6 +27,11 @@ impl RelativeMouseRelay {
                         let sx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                         let sy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                         let bytes = encode_pointer_relative_array(sx, sy).unwrap();
+                        if session.try_send_direct_udp(&bytes) {
+                            dx -= i32::from(sx);
+                            dy -= i32::from(sy);
+                            continue;
+                        }
                         let processed = RelativeInputReceipt::new(Arc::clone(&receipt_notify));
                         let command = Command::RelativeInput { bytes, processed };
                         let sent = crate::rt().block_on(async {
@@ -89,6 +94,7 @@ mod tests {
                 session_id: 1,
                 commands,
                 wants: Arc::new(AtomicBool::new(true)),
+                direct_udp: DirectUdpSlot::default(),
             },
             receiver,
         )
