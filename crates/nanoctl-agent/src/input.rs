@@ -135,9 +135,30 @@ mod mac_send {
     const BUTTON_RIGHT_BIT: u8 = 1 << 1;
     const BUTTON_MIDDLE_BIT: u8 = 1 << 2;
 
+    const MOD_SHIFT_LEFT: u16 = 1 << 0;
+    const MOD_SHIFT_RIGHT: u16 = 1 << 1;
+    const MOD_SHIFT_GENERIC: u16 = 1 << 2;
+    const MOD_SHIFT_MASK: u16 = MOD_SHIFT_LEFT | MOD_SHIFT_RIGHT | MOD_SHIFT_GENERIC;
+
+    const MOD_CTRL_LEFT: u16 = 1 << 3;
+    const MOD_CTRL_RIGHT: u16 = 1 << 4;
+    const MOD_CTRL_GENERIC: u16 = 1 << 5;
+    const MOD_CTRL_MASK: u16 = MOD_CTRL_LEFT | MOD_CTRL_RIGHT | MOD_CTRL_GENERIC;
+
+    const MOD_ALT_LEFT: u16 = 1 << 6;
+    const MOD_ALT_RIGHT: u16 = 1 << 7;
+    const MOD_ALT_GENERIC: u16 = 1 << 8;
+    const MOD_ALT_MASK: u16 = MOD_ALT_LEFT | MOD_ALT_RIGHT | MOD_ALT_GENERIC;
+
+    const MOD_META_LEFT: u16 = 1 << 9;
+    const MOD_META_RIGHT: u16 = 1 << 10;
+    const MOD_META_GENERIC: u16 = 1 << 11;
+    const MOD_META_MASK: u16 = MOD_META_LEFT | MOD_META_RIGHT | MOD_META_GENERIC;
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct MacPointerState {
         button_mask: u8,
+        modifier_mask: u16,
         modifier_flags: u64,
     }
 
@@ -153,23 +174,40 @@ mod mac_send {
         }
 
         #[inline]
-        fn modifier_bit(key: InjectedKey) -> u64 {
-            // map_key and macos_virtual_keycode both map modifier keys to these masks.
+        fn modifier_key_bit(key: InjectedKey) -> u16 {
             match key {
-                InjectedKey::Mapped(Key::Shift) | InjectedKey::MacKeyCode(0x38 | 0x3C) => {
-                    K_CG_EVENT_FLAG_SHIFT
-                }
-                InjectedKey::Mapped(Key::Control) | InjectedKey::MacKeyCode(0x3B | 0x3E) => {
-                    K_CG_EVENT_FLAG_CONTROL
-                }
-                InjectedKey::Mapped(Key::Alt) | InjectedKey::MacKeyCode(0x3A | 0x3D) => {
-                    K_CG_EVENT_FLAG_ALTERNATE
-                }
-                InjectedKey::Mapped(Key::Meta) | InjectedKey::MacKeyCode(0x37 | 0x36) => {
-                    K_CG_EVENT_FLAG_COMMAND
-                }
+                InjectedKey::MacKeyCode(0x38) => MOD_SHIFT_LEFT,
+                InjectedKey::MacKeyCode(0x3C) => MOD_SHIFT_RIGHT,
+                InjectedKey::Mapped(Key::Shift) => MOD_SHIFT_GENERIC,
+                InjectedKey::MacKeyCode(0x3B) => MOD_CTRL_LEFT,
+                InjectedKey::MacKeyCode(0x3E) => MOD_CTRL_RIGHT,
+                InjectedKey::Mapped(Key::Control) => MOD_CTRL_GENERIC,
+                InjectedKey::MacKeyCode(0x3A) => MOD_ALT_LEFT,
+                InjectedKey::MacKeyCode(0x3D) => MOD_ALT_RIGHT,
+                InjectedKey::Mapped(Key::Alt) => MOD_ALT_GENERIC,
+                InjectedKey::MacKeyCode(0x37) => MOD_META_LEFT,
+                InjectedKey::MacKeyCode(0x36) => MOD_META_RIGHT,
+                InjectedKey::Mapped(Key::Meta) => MOD_META_GENERIC,
                 _ => 0,
             }
+        }
+
+        #[inline]
+        fn flags_for_mask(mask: u16) -> u64 {
+            let mut flags = 0u64;
+            if mask & MOD_SHIFT_MASK != 0 {
+                flags |= K_CG_EVENT_FLAG_SHIFT;
+            }
+            if mask & MOD_CTRL_MASK != 0 {
+                flags |= K_CG_EVENT_FLAG_CONTROL;
+            }
+            if mask & MOD_ALT_MASK != 0 {
+                flags |= K_CG_EVENT_FLAG_ALTERNATE;
+            }
+            if mask & MOD_META_MASK != 0 {
+                flags |= K_CG_EVENT_FLAG_COMMAND;
+            }
+            flags
         }
 
         #[inline]
@@ -184,17 +222,22 @@ mod mac_send {
 
         #[inline]
         pub(super) fn set_key(&mut self, key: InjectedKey, held: bool) {
-            let bit = Self::modifier_bit(key);
-            if held {
-                self.modifier_flags |= bit;
-            } else {
-                self.modifier_flags &= !bit;
+            let bit = Self::modifier_key_bit(key);
+            if bit == 0 {
+                return;
             }
+            if held {
+                self.modifier_mask |= bit;
+            } else {
+                self.modifier_mask &= !bit;
+            }
+            self.modifier_flags = Self::flags_for_mask(self.modifier_mask);
         }
 
         #[inline]
         pub(super) fn clear(&mut self) {
             self.button_mask = 0;
+            self.modifier_mask = 0;
             self.modifier_flags = 0;
         }
 
@@ -1002,6 +1045,29 @@ mod mac_send {
                     unsafe { CGEventGetFlags(ev.0) },
                     K_CG_EVENT_FLAG_SHIFT | K_CG_EVENT_FLAG_NON_COALESCED
                 );
+            }
+        }
+
+        #[test]
+        fn mac_pointer_state_tracks_left_and_right_modifiers_independently() {
+            for (left, right, flag) in [
+                (0x38u16, 0x3Cu16, K_CG_EVENT_FLAG_SHIFT),
+                (0x3B, 0x3E, K_CG_EVENT_FLAG_CONTROL),
+                (0x3A, 0x3D, K_CG_EVENT_FLAG_ALTERNATE),
+                (0x37, 0x36, K_CG_EVENT_FLAG_COMMAND),
+            ] {
+                let mut state = MacPointerState::default();
+                state.set_key(InjectedKey::MacKeyCode(left), true);
+                state.set_key(InjectedKey::MacKeyCode(right), true);
+                assert_ne!(state.flags() & flag, 0);
+
+                // Releasing Left while Right is still held must keep the flag active.
+                state.set_key(InjectedKey::MacKeyCode(left), false);
+                assert_ne!(state.flags() & flag, 0);
+
+                // Releasing Right clears the flag.
+                state.set_key(InjectedKey::MacKeyCode(right), false);
+                assert_eq!(state.flags() & flag, 0);
             }
         }
 
@@ -2416,14 +2482,22 @@ impl InputController {
             KeyAction::Down if repeat => {}
             KeyAction::Down if !self.held_keys.contains(&key) => {
                 #[cfg(target_os = "macos")]
-                self.mac_pointer_state.set_key(key, true);
+                let next_mac_state = {
+                    let mut state = self.mac_pointer_state;
+                    state.set_key(key, true);
+                    state
+                };
                 inject_key(
                     &mut self.enigo,
                     key,
                     Direction::Press,
                     #[cfg(target_os = "macos")]
-                    self.mac_pointer_state,
+                    next_mac_state,
                 )?;
+                #[cfg(target_os = "macos")]
+                {
+                    self.mac_pointer_state = next_mac_state;
+                }
                 self.held_keys.insert(key);
                 if repeatable_injected_key(key) {
                     self.repeat_keys.insert(key, now + KEY_REPEAT_DELAY);
