@@ -646,6 +646,70 @@ final class UdpTransport {
         conn.send(content: packet, completion: .idempotent)
     }
 
+    /// Single-buffer UDP wheel datagram (10-byte UDP header + 6..23-byte wheel
+    /// payload) built on the stack with zero intermediate `Data` allocations.
+    static func encodeWheelDatagram(
+        token: UInt64,
+        x: Double,
+        y: Double,
+        deltaX: Double,
+        deltaY: Double,
+        relative: Bool = false
+    ) -> Data {
+        let t = token.littleEndian
+        let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
+        let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
+        let xBits = deltaX.bitPattern
+        let yBits = deltaY.bitPattern
+        let xLen = xBits == 0 ? 0 : (8 - xBits.trailingZeroBitCount / 8)
+        let yLen = yBits == 0 ? 0 : (8 - yBits.trailingZeroBitCount / 8)
+        let total = 16 + xLen + yLen + (relative ? 1 : 0)
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: total) { buf in
+            buf[0] = (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F)
+            buf[1] = 0
+            buf[2] = UInt8(truncatingIfNeeded: t)
+            buf[3] = UInt8(truncatingIfNeeded: t >> 8)
+            buf[4] = UInt8(truncatingIfNeeded: t >> 16)
+            buf[5] = UInt8(truncatingIfNeeded: t >> 24)
+            buf[6] = UInt8(truncatingIfNeeded: t >> 32)
+            buf[7] = UInt8(truncatingIfNeeded: t >> 40)
+            buf[8] = UInt8(truncatingIfNeeded: t >> 48)
+            buf[9] = UInt8(truncatingIfNeeded: t >> 56)
+            buf[10] = 4
+            buf[11] = UInt8(xu & 0xff)
+            buf[12] = UInt8(xu >> 8)
+            buf[13] = UInt8(yu & 0xff)
+            buf[14] = UInt8(yu >> 8)
+            buf[15] = UInt8(xLen | (yLen << 4))
+            var offset = 16
+            for i in 0..<xLen {
+                buf[offset] = UInt8((xBits >> UInt64(56 - i * 8)) & 0xff)
+                offset += 1
+            }
+            for i in 0..<yLen {
+                buf[offset] = UInt8((yBits >> UInt64(56 - i * 8)) & 0xff)
+                offset += 1
+            }
+            if relative {
+                buf[offset] = 0x40
+            }
+            return Data(bytes: buf.baseAddress!, count: total)
+        }
+    }
+
+    func sendWheel(x: Double, y: Double, deltaX: Double, deltaY: Double, relative: Bool = false) {
+        guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
+        let packet = Self.encodeWheelDatagram(
+            token: token,
+            x: x,
+            y: y,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            relative: relative
+        )
+        conn.send(content: packet, completion: .idempotent)
+    }
+
     func sendInputDuplicate(_ data: Data) {
         guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)

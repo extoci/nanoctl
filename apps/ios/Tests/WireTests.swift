@@ -577,6 +577,36 @@ final class WireTests: XCTestCase {
         XCTAssertTrue(Session.usesDirectUdpWheel(relative: false, sequencedWheelInput: true))
         XCTAssertTrue(Session.usesDirectUdpWheel(relative: true, sequencedWheelInput: false))
         XCTAssertFalse(Session.usesDirectUdpWheel(relative: true, sequencedWheelInput: true))
+
+        let wheelDirect = UdpTransport.encodeWheelDatagram(
+            token: token,
+            x: 0.4,
+            y: 0.6,
+            deltaX: -12.5,
+            deltaY: 120.0,
+            relative: false
+        )
+        let wheelLegacy = UdpWire.encode(
+            kind: .input,
+            token: token,
+            payload: MouseInput.encodeWheel(x: 0.4, y: 0.6, deltaX: -12.5, deltaY: 120.0, relative: false)
+        )
+        XCTAssertEqual(wheelDirect, wheelLegacy)
+
+        let relWheelDirect = UdpTransport.encodeWheelDatagram(
+            token: token,
+            x: 0,
+            y: 0,
+            deltaX: 0,
+            deltaY: -120.0,
+            relative: true
+        )
+        let relWheelLegacy = UdpWire.encode(
+            kind: .input,
+            token: token,
+            payload: MouseInput.encodeWheel(x: 0, y: 0, deltaX: 0, deltaY: -120.0, relative: true)
+        )
+        XCTAssertEqual(relWheelDirect, relWheelLegacy)
     }
 
 }

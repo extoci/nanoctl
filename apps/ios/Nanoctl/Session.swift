@@ -879,11 +879,15 @@ final class Session {
             return
         }
         if action == "wheel" {
-            let data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
             let directUdp = Self.usesDirectUdpWheel(
                 relative: relative,
                 sequencedWheelInput: connection?.host?.capabilities.sequencedWheelInput == true
             )
+            if directUdp, inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+                udp.sendWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
+                return
+            }
+            let data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
             _ = send(data, pointer: directUdp)
             return
         }
