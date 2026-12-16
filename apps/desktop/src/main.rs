@@ -3679,8 +3679,11 @@ impl EncodedKey {
 
 #[derive(Default)]
 struct RemoteKeys {
-    pressed: std::collections::BTreeMap<String, (String, String)>,
-    repeat_sent_at: std::collections::BTreeMap<String, Instant>,
+    pressed: std::collections::BTreeMap<
+        std::borrow::Cow<'static, str>,
+        (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>),
+    >,
+    repeat_sent_at: std::collections::BTreeMap<std::borrow::Cow<'static, str>, Instant>,
 }
 
 impl RemoteKeys {
@@ -3746,31 +3749,36 @@ impl RemoteKeys {
         now: Option<Instant>,
     ) -> Option<EncodedKey> {
         let physical_code = dom_key_code(raw_key);
-        if let Some((code, key)) = self.pressed.get(&physical_code) {
+        if let Some((code, key)) = self.pressed.get(physical_code) {
             if repeat {
                 let now = now.unwrap_or_else(Instant::now);
                 // The host synthesizes typematic input locally. Keep a one-second
                 // hold-alive without queuing every OS repeat ahead of real input.
-                if self.repeat_sent_at.get(&physical_code).is_some_and(|sent| {
+                if self.repeat_sent_at.get(physical_code).is_some_and(|sent| {
                     now.duration_since(*sent) < std::time::Duration::from_secs(1)
                 }) {
                     return None;
                 }
-                self.repeat_sent_at.insert(physical_code, now);
+                self.repeat_sent_at
+                    .insert(dom_key_code_cow(raw_key), now);
             }
             return EncodedKey::encode(true, repeat, code, key);
         }
         let (code, key) = map_key_for_host(raw_key, key_char, windows_host, command_to_control);
         let bytes = EncodedKey::encode(true, repeat, &code, &key)?;
-        self.repeat_sent_at.remove(&physical_code);
-        self.pressed.insert(physical_code, (code, key));
+        if !self.repeat_sent_at.is_empty() {
+            self.repeat_sent_at.remove(physical_code);
+        }
+        self.pressed.insert(dom_key_code_cow(raw_key), (code, key));
         Some(bytes)
     }
 
     fn release_encoded(&mut self, raw_key: &str) -> Option<EncodedKey> {
         let physical_code = dom_key_code(raw_key);
-        self.repeat_sent_at.remove(&physical_code);
-        let (code, key) = self.pressed.remove(&physical_code)?;
+        if !self.repeat_sent_at.is_empty() {
+            self.repeat_sent_at.remove(physical_code);
+        }
+        let (code, key) = self.pressed.remove(physical_code)?;
         EncodedKey::encode(false, false, &code, &key)
     }
 
@@ -3866,77 +3874,110 @@ fn sanitize_pasted_address(text: &str) -> String {
         .unwrap_or_default()
 }
 
-fn dom_key_code(key: &str) -> String {
-    match key {
-        "space" => "Space".into(),
-        "enter" => "Enter".into(),
-        "tab" => "Tab".into(),
-        "backspace" => "Backspace".into(),
-        "escape" => "Escape".into(),
-        "delete" => "Delete".into(),
-        "insert" => "Insert".into(),
-        "home" => "Home".into(),
-        "end" => "End".into(),
-        "pageup" => "PageUp".into(),
-        "pagedown" => "PageDown".into(),
-        "capslock" => "CapsLock".into(),
-        "left" => "ArrowLeft".into(),
-        "right" => "ArrowRight".into(),
-        "up" => "ArrowUp".into(),
-        "down" => "ArrowDown".into(),
-        "cmd" | "super" => "MetaLeft".into(),
-        "ctrl" => "ControlLeft".into(),
-        "alt" => "AltLeft".into(),
-        "shift" => "ShiftLeft".into(),
-        "!" => "Digit1".into(),
-        "@" => "Digit2".into(),
-        "#" => "Digit3".into(),
-        "$" => "Digit4".into(),
-        "%" => "Digit5".into(),
-        "^" => "Digit6".into(),
-        "&" => "Digit7".into(),
-        "*" => "Digit8".into(),
-        "(" => "Digit9".into(),
-        ")" => "Digit0".into(),
-        "-" | "_" => "Minus".into(),
-        "=" | "+" => "Equal".into(),
-        "[" | "{" => "BracketLeft".into(),
-        "]" | "}" => "BracketRight".into(),
-        "\\" | "|" => "Backslash".into(),
-        ";" | ":" => "Semicolon".into(),
-        "'" | "\"" => "Quote".into(),
-        "`" | "~" => "Backquote".into(),
-        "," | "<" => "Comma".into(),
-        "." | ">" => "Period".into(),
-        "/" | "?" => "Slash".into(),
-        "f1" => "F1".into(),
-        "f2" => "F2".into(),
-        "f3" => "F3".into(),
-        "f4" => "F4".into(),
-        "f5" => "F5".into(),
-        "f6" => "F6".into(),
-        "f7" => "F7".into(),
-        "f8" => "F8".into(),
-        "f9" => "F9".into(),
-        "f10" => "F10".into(),
-        "f11" => "F11".into(),
-        "f12" => "F12".into(),
+const DOM_LETTER_CODES: [&str; 26] = [
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL",
+    "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+    "KeyY", "KeyZ",
+];
+const DOM_DIGIT_CODES: [&str; 10] = [
+    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8",
+    "Digit9",
+];
+const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+fn static_dom_key_code(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "space" => "Space",
+        "enter" => "Enter",
+        "tab" => "Tab",
+        "backspace" => "Backspace",
+        "escape" => "Escape",
+        "delete" => "Delete",
+        "insert" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "capslock" => "CapsLock",
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "cmd" | "super" => "MetaLeft",
+        "ctrl" => "ControlLeft",
+        "alt" => "AltLeft",
+        "shift" => "ShiftLeft",
+        "!" => "Digit1",
+        "@" => "Digit2",
+        "#" => "Digit3",
+        "$" => "Digit4",
+        "%" => "Digit5",
+        "^" => "Digit6",
+        "&" => "Digit7",
+        "*" => "Digit8",
+        "(" => "Digit9",
+        ")" => "Digit0",
+        "-" | "_" => "Minus",
+        "=" | "+" => "Equal",
+        "[" | "{" => "BracketLeft",
+        "]" | "}" => "BracketRight",
+        "\\" | "|" => "Backslash",
+        ";" | ":" => "Semicolon",
+        "'" | "\"" => "Quote",
+        "`" | "~" => "Backquote",
+        "," | "<" => "Comma",
+        "." | ">" => "Period",
+        "/" | "?" => "Slash",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
         x if x.len() == 1 => {
-            let c = x.chars().next().unwrap();
-            if c.is_ascii_alphabetic() {
-                format!("Key{}", c.to_ascii_uppercase())
-            } else if c.is_ascii_digit() {
-                format!("Digit{c}")
+            let b = x.as_bytes()[0];
+            if b.is_ascii_alphabetic() {
+                DOM_LETTER_CODES[usize::from(b.to_ascii_uppercase() - b'A')]
+            } else if b.is_ascii_digit() {
+                DOM_DIGIT_CODES[usize::from(b - b'0')]
             } else {
-                x.into()
+                return None;
             }
         }
-        x => x.into(),
+        _ => return None,
+    })
+}
+
+fn dom_key_code(key: &str) -> &str {
+    static_dom_key_code(key).unwrap_or(key)
+}
+
+fn dom_key_code_cow(key: &str) -> std::borrow::Cow<'static, str> {
+    match static_dom_key_code(key) {
+        Some(code) => std::borrow::Cow::Borrowed(code),
+        None => std::borrow::Cow::Owned(key.to_string()),
     }
 }
 
-fn dom_key_name(s: &str) -> &str {
-    match s {
+fn key_str_cow(s: &str) -> std::borrow::Cow<'static, str> {
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        if (0x20..=0x7e).contains(&b) {
+            let idx = usize::from(b - 0x20);
+            return std::borrow::Cow::Borrowed(&PRINTABLE_ASCII[idx..idx + 1]);
+        }
+    }
+    std::borrow::Cow::Owned(s.to_string())
+}
+
+fn static_dom_key_name(s: &str) -> Option<&'static str> {
+    Some(match s {
         "cmd" | "super" => "Meta",
         "ctrl" => "Control",
         "alt" => "Alt",
@@ -3969,8 +4010,8 @@ fn dom_key_name(s: &str) -> &str {
         "f10" => "F10",
         "f11" => "F11",
         "f12" => "F12",
-        x => x,
-    }
+        _ => return None,
+    })
 }
 
 fn map_key_for_host(
@@ -3978,14 +4019,21 @@ fn map_key_for_host(
     key_char: Option<&str>,
     windows_host: bool,
     command_to_control: bool,
-) -> (String, String) {
+) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>) {
     if matches!(raw_key, "cmd" | "super") && windows_host && command_to_control {
-        return ("ControlLeft".into(), "Control".into());
+        return (
+            std::borrow::Cow::Borrowed("ControlLeft"),
+            std::borrow::Cow::Borrowed("Control"),
+        );
     }
-    let key = key_char
-        .map(str::to_string)
-        .unwrap_or_else(|| dom_key_name(raw_key).to_string());
-    let code = dom_key_code(raw_key);
+    let key = match key_char {
+        Some(ch) => key_str_cow(ch),
+        None => match static_dom_key_name(raw_key) {
+            Some(name) => std::borrow::Cow::Borrowed(name),
+            None => key_str_cow(raw_key),
+        },
+    };
+    let code = dom_key_code_cow(raw_key);
     (code, key)
 }
 
