@@ -4,6 +4,14 @@ const TIERS: [f64; 3] = [1.0, 0.75, 0.5];
 const DOWN_FRAMES: u16 = 90;
 const UP_FRAMES: u16 = 600;
 const COOLDOWN: Duration = Duration::from_secs(4);
+/// A down-scale within this window after an up-scale means the machine sat
+/// exactly on the tier boundary: fixed thresholds cannot settle there, so
+/// each failed probe doubles the evidence the next one needs.
+const OSCILLATION_WINDOW: Duration = Duration::from_secs(30);
+/// Sustained stability at any tier decays the backoff so genuinely lighter
+/// content is re-probed eventually.
+const BACKOFF_DECAY: Duration = Duration::from_secs(120);
+const MAX_UP_BACKOFF: u16 = 16;
 
 /// Reduce resolution only when sustained processing cost exceeds the live frame interval.
 /// Recovery requires spare capacity for the larger frame and lasts much longer.
@@ -14,6 +22,9 @@ pub(super) struct ResolutionScaler {
     cooldown_until: Option<Instant>,
     fps: u16,
     cost_ema: Option<f64>,
+    up_backoff: u16,
+    last_up: Option<Instant>,
+    last_transition: Option<Instant>,
 }
 
 impl ResolutionScaler {
@@ -25,6 +36,9 @@ impl ResolutionScaler {
             cooldown_until: None,
             fps,
             cost_ema: None,
+            up_backoff: 1,
+            last_up: None,
+            last_transition: None,
         }
     }
 
@@ -56,6 +70,14 @@ impl ResolutionScaler {
     }
 
     pub(super) fn observe(&mut self, cost: Duration) {
+        if self.up_backoff > 1
+            && self
+                .last_transition
+                .is_some_and(|at| at.elapsed() > BACKOFF_DECAY)
+        {
+            self.up_backoff /= 2;
+            self.last_transition = Some(Instant::now());
+        }
         if self
             .cooldown_until
             .is_some_and(|until| Instant::now() < until)
@@ -68,6 +90,7 @@ impl ResolutionScaler {
             .map_or(cost, |previous| previous * 0.95 + cost * 0.05);
         self.cost_ema = Some(ema);
         let budget = 1.0 / f64::from(self.fps.max(1));
+        let now = Instant::now();
         if ema > budget && self.tier + 1 < TIERS.len() {
             self.under_frames = 0;
             self.over_frames += 1;
@@ -75,18 +98,24 @@ impl ResolutionScaler {
                 return;
             }
             self.tier += 1;
+            if self.last_up.is_some_and(|at| at.elapsed() < OSCILLATION_WINDOW) {
+                self.up_backoff = (self.up_backoff.saturating_mul(2)).min(MAX_UP_BACKOFF);
+            }
+            self.last_up = None;
         } else if ema < budget * 0.4 && self.tier > 0 {
             self.over_frames = 0;
-            self.under_frames += 1;
-            if self.under_frames < UP_FRAMES {
+            self.under_frames = self.under_frames.saturating_add(1);
+            if u32::from(self.under_frames) < u32::from(UP_FRAMES) * u32::from(self.up_backoff) {
                 return;
             }
             self.tier -= 1;
+            self.last_up = Some(now);
         } else {
             self.over_frames = 0;
             self.under_frames = 0;
             return;
         }
+        self.last_transition = Some(now);
         self.reset_samples();
         self.cooldown_until = Some(Instant::now() + COOLDOWN);
         tracing::info!(
@@ -162,6 +191,63 @@ mod tests {
             scaler.observe(frame / 4);
         }
         assert_eq!(scaler.scale(), 1.0);
+    }
+
+
+    #[test]
+    fn resolution_scaler_backoff_damps_boundary_oscillation() {
+        let mut scaler = ResolutionScaler::new(60);
+        let frame = Duration::from_millis(20);
+        // Drive down, clear the cooldown, then recover up: first probe is cheap.
+        for _ in 0..DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        scaler.cooldown_until = None;
+        for _ in 0..UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+        // The boundary machine overloads again right after the probe.
+        scaler.cooldown_until = None;
+        for _ in 0..DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        assert_eq!(scaler.up_backoff, 2);
+        // The next up-probe must survive twice the evidence window.
+        scaler.cooldown_until = None;
+        for _ in 0..UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        for _ in 0..UP_FRAMES {
+            scaler.observe(frame / 4);
+        }
+        assert_eq!(scaler.scale(), 1.0);
+    }
+
+    #[test]
+    fn resolution_scaler_backoff_decays_after_sustained_stability() {
+        let mut scaler = ResolutionScaler::new(60);
+        scaler.up_backoff = 8;
+        scaler.last_transition = Some(Instant::now() - BACKOFF_DECAY - Duration::from_secs(1));
+        scaler.observe(Duration::from_millis(5));
+        assert_eq!(scaler.up_backoff, 4);
+        // The decay restarted the stability clock: no further decay right away.
+        scaler.observe(Duration::from_millis(5));
+        assert_eq!(scaler.up_backoff, 4);
+    }
+
+    #[test]
+    fn resolution_scaler_first_overload_does_not_trigger_backoff() {
+        let mut scaler = ResolutionScaler::new(60);
+        let frame = Duration::from_millis(20);
+        for _ in 0..DOWN_FRAMES {
+            scaler.observe(frame);
+        }
+        assert_eq!(scaler.scale(), 0.75);
+        assert_eq!(scaler.up_backoff, 1);
     }
 
     #[test]

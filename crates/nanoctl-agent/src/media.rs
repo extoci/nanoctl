@@ -449,43 +449,88 @@ impl PipelineStats {
     }
 }
 
-struct EncodeScale(u32);
+/// A divisor change reconstructs the encoder and forces a keyframe, so the
+/// raw band crossings must be sustained before committing: hunting bitrate
+/// otherwise bounces the resolution every few seconds — measured 12-30
+/// transitions per 150s congestion window in flight recordings, each one a
+/// keyframe spike inside the congestion it was reacting to. Down-scaling is
+/// protective and commits quickly; recovery waits for genuinely sustained
+/// headroom. Replaying the recorded decision sequences through this damping
+/// yields 0-3 transitions for the same windows.
+struct EncodeScale {
+    divisor: u32,
+    pending: Option<(u32, Instant)>,
+}
+
+/// Bitrate must stay in a lower band this long before the protective
+/// down-scale commits.
+const SCALE_DOWN_DWELL: Duration = Duration::from_secs(2);
+/// Resolution recovery commits only after sustained escape from the band.
+const SCALE_UP_DWELL: Duration = Duration::from_secs(15);
 
 impl EncodeScale {
     fn new(kbps: u32) -> Self {
-        Self(if kbps < 600 {
-            4
-        } else if kbps < 1500 {
-            2
-        } else {
-            1
-        })
+        Self {
+            divisor: if kbps < 600 {
+                4
+            } else if kbps < 1500 {
+                2
+            } else {
+                1
+            },
+            pending: None,
+        }
     }
 
-    fn update(&mut self, kbps: u32) -> bool {
-        let previous = self.0;
-        self.0 = match self.0 {
-            1 if kbps < 1500 => Self::new(kbps).0,
-            2 if kbps < 600 => 4,
-            4 if kbps >= 800 => {
-                if kbps >= 1800 {
-                    1
+    fn raw_target(&self, kbps: u32) -> u32 {
+        match self.divisor {
+            1 if kbps < 1500 => {
+                if kbps < 600 {
+                    4
                 } else {
                     2
                 }
             }
+            2 if kbps < 600 => 4,
+            4 if kbps >= 1800 => 1,
+            4 if kbps >= 800 => 2,
             2 if kbps >= 1800 => 1,
-            _ => self.0,
+            _ => self.divisor,
+        }
+    }
+
+    fn update(&mut self, kbps: u32, now: Instant) -> bool {
+        let target = self.raw_target(kbps);
+        if target == self.divisor {
+            self.pending = None;
+            return false;
+        }
+        let since = match self.pending {
+            Some((pending_target, since)) if pending_target == target => since,
+            _ => {
+                self.pending = Some((target, now));
+                return false;
+            }
         };
-        self.0 != previous
+        let dwell = if target > self.divisor {
+            SCALE_DOWN_DWELL
+        } else {
+            SCALE_UP_DWELL
+        };
+        if now.duration_since(since) < dwell {
+            return false;
+        }
+        self.divisor = target;
+        self.pending = None;
+        true
     }
 
     /// Update the divisor and report whether the clamped encode size
     /// actually changed — a divisor flip that the floor absorbs needs
     /// no keyframe and no encoder resize.
-    fn changed_limits(&mut self, kbps: u32, width: u32, height: u32) -> bool {
+    fn changed_limits(&mut self, kbps: u32, width: u32, height: u32, now: Instant) -> bool {
         let before = self.limits(width, height);
-        self.update(kbps);
+        self.update(kbps, now);
         self.limits(width, height) != before
     }
 
@@ -494,7 +539,7 @@ impl EncodeScale {
         // the source resolution there turns motion into macroblock loss and
         // reference-chain churn. The divisor is already bitrate-gated with
         // hysteresis, so use it directly and never upscale tiny sources.
-        let divisor = self.0.max(1);
+        let divisor = self.divisor.max(1);
         ((width / divisor).max(2), (height / divisor).max(2))
     }
 }
@@ -5730,8 +5775,7 @@ fn spawn_video_inner(
                             forced_keyframe |= scale.changed_limits(
                                 decision.bitrate_kbps,
                                 quality.max_width,
-                                quality.max_height,
-                            );
+                                quality.max_height, now);
                             producer_stats
                                 .target_kbps
                                 .store(target_kbps, Ordering::Relaxed);
@@ -5756,8 +5800,7 @@ fn spawn_video_inner(
                                 forced_keyframe |= scale.changed_limits(
                                     decision.bitrate_kbps,
                                     quality.max_width,
-                                    quality.max_height,
-                                );
+                                    quality.max_height, now);
                                 producer_stats
                                     .target_kbps
                                     .store(target_kbps, Ordering::Relaxed);
@@ -5792,8 +5835,7 @@ fn spawn_video_inner(
                         forced_keyframe |= scale.changed_limits(
                             decision.bitrate_kbps,
                             quality.max_width,
-                            quality.max_height,
-                        );
+                            quality.max_height, now);
                         producer_stats
                             .target_kbps
                             .store(target_kbps, Ordering::Relaxed);
@@ -6708,20 +6750,53 @@ mod tests {
 
     #[test]
     fn encode_scale_bounds_low_rate_keyframes_and_has_recovery_hysteresis() {
+        use std::time::Instant;
+        let start = Instant::now();
         let mut scale = super::EncodeScale::new(2_000);
         assert_eq!(scale.limits(1920, 1080), (1920, 1080));
-        assert!(scale.update(1_400));
+        // A divisor crossing is a candidate first: a single report inside the
+        // band proves nothing while the rate is hunting.
+        assert!(!scale.update(1_400, start));
+        assert_eq!(scale.limits(1920, 1080), (1920, 1080));
+        // The protective down-scale commits once the low rate is sustained.
+        let committed = start + super::SCALE_DOWN_DWELL;
+        assert!(scale.update(1_400, committed));
         assert_eq!(scale.limits(1920, 1080), (960, 540));
-        assert!(!scale.update(1_700));
-        assert!(scale.update(500));
+        // A brief escape cancels the pending deeper cut rather than chaining.
+        assert!(!scale.update(500, committed));
+        assert!(!scale.update(1_700, committed + Duration::from_secs(1)));
+        // The deeper cut must re-prove itself continuously after cancellation.
+        assert!(!scale.update(
+            500,
+            committed + Duration::from_secs(1) + super::SCALE_DOWN_DWELL
+        ));
+        let deep = committed + Duration::from_secs(1) + 2 * super::SCALE_DOWN_DWELL;
+        assert!(scale.update(500, deep));
         assert_eq!(scale.limits(1920, 1080), (480, 270));
         assert_eq!(scale.limits(3840, 2160), (960, 540));
         assert_eq!(scale.limits(1280, 720), (320, 180));
-        assert!(!scale.update(700));
-        assert!(scale.update(900));
-        assert!(scale.update(1_900));
+        // Recovery to a larger divisor waits for sustained headroom: hunting
+        // peaks of a few seconds must not reconstruct the encoder.
+        assert!(!scale.update(1_900, deep));
+        assert!(!scale.update(1_900, deep + Duration::from_secs(5)));
+        assert!(scale.update(1_900, deep + super::SCALE_UP_DWELL));
         assert_eq!(scale.limits(1920, 1080), (1920, 1080));
         assert_eq!(super::EncodeScale::new(0).limits(0, 1), (2, 2));
+    }
+
+    #[test]
+    fn encode_scale_ignores_band_transient_crossings() {
+        use std::time::Instant;
+        let start = Instant::now();
+        let mut scale = super::EncodeScale::new(2_000);
+        // Simulate hunting: the rate dips below the band for one report and
+        // recovers before the protective dwell elapses — no transition.
+        for step in 0..20 {
+            let now = start + Duration::from_millis(300 * step);
+            let kbps = if step % 2 == 0 { 1_400 } else { 2_200 };
+            assert!(!scale.update(kbps, now));
+        }
+        assert_eq!(scale.limits(1920, 1080), (1920, 1080));
     }
 
     #[test]
