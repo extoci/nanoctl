@@ -1092,7 +1092,7 @@ mod tests {
 
         let (wbuf, wlen) = encode_wheel_stack(0.25, 0.75, -12.5, 120.0);
         assert_eq!(wbuf[0], 4);
-        assert!(wlen >= 6 && wlen <= 22);
+        assert!((6..=22).contains(&wlen));
 
         let (rbuf, rlen) = encode_wheel_relative_stack(-12.5, 120.0);
         assert_eq!(rbuf[0], 4);
