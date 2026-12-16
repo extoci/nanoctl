@@ -116,6 +116,33 @@ pub(crate) fn spawn_on_socket(
     )
 }
 
+/// Elevate a dedicated real-time input OS thread (`nanoctl-input-recv`,
+/// `nanoctl-gamepad`) so video encoding/capture CPU bursts do not preempt
+/// input admission or demote it onto Apple Silicon efficiency cores.
+pub(crate) fn elevate_input_thread_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+    }
+}
+
 fn spawn_receiver(
     socket: UdpSocket,
     token: u64,
@@ -150,13 +177,16 @@ fn spawn_receiver(
     let thread = std::thread::Builder::new()
         .name("nanoctl-input-recv".into())
         .spawn(move || {
+            elevate_input_thread_priority();
             // Queue admission has no OS dispatch and never waits on the input
             // controller. A full queue waits here, with shutdown cancellation.
             let mut buf = vec![0_u8; 64 * 1024];
+            let capped_spin = spin.min(Duration::from_micros(MAX_SPIN_US));
+            let spin_enabled = !capped_spin.is_zero();
             let mut hot_until = Instant::now();
             let mut blocking = false;
             while !thread_stop.stopped.load(Ordering::Acquire) {
-                let should_block = Instant::now() >= hot_until;
+                let should_block = !spin_enabled || Instant::now() >= hot_until;
                 if blocking != should_block {
                     if socket.set_nonblocking(!should_block).is_err() {
                         break;
@@ -170,9 +200,9 @@ fn spawn_receiver(
                         }
                         if process_packet(&socket, token, bind_ip, &buf[..len], from, |payload| {
                             admit(payload, &mut cancelled)
-                        }) {
-                            hot_until =
-                                Instant::now() + spin.min(Duration::from_micros(MAX_SPIN_US));
+                        }) && spin_enabled
+                        {
+                            hot_until = Instant::now() + capped_spin;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -671,6 +701,142 @@ mod tests {
             new_us[new_us.len() - 1],
             p(&old_us, 50) / p(&new_us, 50).max(0.01),
             p(&old_us, 95) / p(&new_us, 95).max(0.01),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn elevate_input_thread_priority_sets_user_interactive_qos() {
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe extern "C" {
+            fn pthread_self() -> *mut std::ffi::c_void;
+            fn pthread_get_qos_class_np(
+                pthread: *mut std::ffi::c_void,
+                qos_class: *mut u32,
+                relative_priority: *mut i32,
+            ) -> i32;
+        }
+        let qos = std::thread::spawn(|| {
+            elevate_input_thread_priority();
+            let mut class = 0u32;
+            let mut rel = 0i32;
+            let rc = unsafe { pthread_get_qos_class_np(pthread_self(), &mut class, &mut rel) };
+            assert_eq!(rc, 0);
+            class
+        })
+        .join()
+        .unwrap();
+        assert_eq!(qos, QOS_CLASS_USER_INTERACTIVE);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_input_thread_qos_under_encode_cpu_load -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_input_thread_qos_under_encode_cpu_load() {
+        use std::sync::atomic::AtomicU64;
+
+        const QOS_CLASS_DEFAULT: u32 = 0x15;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+
+        // Saturate CPU cores to simulate concurrent 120fps AV1/HEVC encoding load.
+        let load_stop = Arc::new(AtomicBool::new(false));
+        let n_burners = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let burners: Vec<_> = (0..n_burners)
+            .map(|seed| {
+                let stop = load_stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = (seed as u64).wrapping_add(1);
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..4096 {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        }
+                        std::hint::black_box(x);
+                    }
+                })
+            })
+            .collect();
+
+        let epoch = Instant::now();
+        let mut old_us = Vec::new();
+        let mut new_us = Vec::new();
+
+        for elevated in [false, true, true, false] {
+            let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx_addr = rx_sock.local_addr().unwrap();
+            let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let done_ns = Arc::new(AtomicU64::new(0));
+            let done_ns_w = done_ns.clone();
+            let seq = Arc::new(AtomicU64::new(0));
+            let seq_w = seq.clone();
+            let worker_stop = Arc::new(AtomicBool::new(false));
+            let worker_stop_w = worker_stop.clone();
+
+            let worker = std::thread::spawn(move || {
+                if elevated {
+                    elevate_input_thread_priority();
+                } else {
+                    unsafe {
+                        let _ = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+                    }
+                }
+                let mut buf = [0u8; 64];
+                while !worker_stop_w.load(Ordering::Acquire) {
+                    if let Ok((n, _)) = rx_sock.recv_from(&mut buf)
+                        && n == 8
+                    {
+                        let id = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                        done_ns_w.store(epoch.elapsed().as_nanos() as u64, Ordering::Release);
+                        seq_w.store(id, Ordering::Release);
+                    }
+                }
+            });
+
+            std::thread::sleep(Duration::from_millis(10));
+            for i in 1..=250u64 {
+                std::thread::sleep(Duration::from_millis(1));
+                let t0 = epoch.elapsed().as_nanos() as u64;
+                tx_sock.send_to(&i.to_le_bytes(), rx_addr).unwrap();
+                while seq.load(Ordering::Acquire) < i {
+                    std::hint::spin_loop();
+                }
+                let dt_us = done_ns.load(Ordering::Acquire).saturating_sub(t0) as f64 / 1000.0;
+                if elevated {
+                    new_us.push(dt_us);
+                } else {
+                    old_us.push(dt_us);
+                }
+            }
+
+            worker_stop.store(true, Ordering::Release);
+            let _ = tx_sock.send_to(&[0u8; 1], rx_addr);
+            let _ = worker.join();
+        }
+
+        load_stop.store(true, Ordering::Release);
+        for b in burners {
+            let _ = b.join();
+        }
+
+        old_us.sort_by(|a, b| a.total_cmp(b));
+        new_us.sort_by(|a, b| a.total_cmp(b));
+        let p = |v: &[f64], pct: usize| v[(v.len() * pct / 100).min(v.len() - 1)];
+        eprintln!(
+            "[bench-input-thread-qos] 1000Hz UDP wakeup under {n_burners}-core encode CPU saturation (ABBA N={}): old(default-QoS) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | new(USER_INTERACTIVE) P50={:.1}us P95={:.1}us P99={:.1}us max={:.1}us | P95 speedup={:.2}x max speedup={:.2}x",
+            old_us.len(),
+            p(&old_us, 50),
+            p(&old_us, 95),
+            p(&old_us, 99),
+            old_us[old_us.len() - 1],
+            p(&new_us, 50),
+            p(&new_us, 95),
+            p(&new_us, 99),
+            new_us[new_us.len() - 1],
+            p(&old_us, 95) / p(&new_us, 95).max(0.1),
+            old_us[old_us.len() - 1] / new_us[new_us.len() - 1].max(0.1),
         );
     }
 }

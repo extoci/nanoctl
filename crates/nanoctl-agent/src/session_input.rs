@@ -946,6 +946,8 @@ fn spawn_gamepad_lane(
     let thread = std::thread::Builder::new()
         .name("nanoctl-gamepad".into())
         .spawn(move || {
+            #[cfg(feature = "udp")]
+            crate::input_thread::elevate_input_thread_priority();
             let _runtime = runtime.enter();
             let mut timings = GamepadTimings::default();
             let (lock, condvar) = &*worker_shared;
