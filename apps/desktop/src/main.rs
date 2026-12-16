@@ -2737,7 +2737,7 @@ impl AppView {
             .host
             .as_ref()
             .is_some_and(|h| h.platform.as_deref() == Some("windows"));
-        if let Some(b) = self.keys.press(
+        if let Some(b) = self.keys.press_encoded(
             &e.keystroke.key,
             e.keystroke.key_char.as_deref(),
             windows_host,
@@ -2745,14 +2745,14 @@ impl AppView {
             e.is_held,
         ) {
             if let Some(s) = &self.session {
-                s.send_input(b)
+                s.send_input_slice(b.as_slice());
             }
         }
     }
     fn key_up(&mut self, e: &gpui::KeyUpEvent, _: &mut Context<Self>) {
-        if let Some(b) = self.keys.release(&e.keystroke.key) {
+        if let Some(b) = self.keys.release_encoded(&e.keystroke.key) {
             if let Some(s) = &self.session {
-                s.send_input(b)
+                s.send_input_slice(b.as_slice());
             }
         }
     }
@@ -3636,6 +3636,38 @@ fn session_shortcut_press(event: &KeyDownEvent) -> Option<SessionShortcutPress> 
     })
 }
 
+enum EncodedKey {
+    Stack([u8; 64], usize),
+    Heap(Vec<u8>),
+}
+
+impl EncodedKey {
+    #[inline]
+    fn encode(down: bool, repeat: bool, code: &str, key: &str) -> Option<Self> {
+        if let Some((buf, len)) = encode_key_stack(down, repeat, code, key) {
+            Some(Self::Stack(buf, len))
+        } else {
+            encode_key(down, repeat, code, key).map(Self::Heap)
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Stack(buf, len) => buf[..len].to_vec(),
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RemoteKeys {
     pressed: std::collections::BTreeMap<String, (String, String)>,
@@ -3643,6 +3675,25 @@ struct RemoteKeys {
 }
 
 impl RemoteKeys {
+    fn press_encoded(
+        &mut self,
+        raw_key: &str,
+        key_char: Option<&str>,
+        windows_host: bool,
+        command_to_control: bool,
+        repeat: bool,
+    ) -> Option<EncodedKey> {
+        self.press_encoded_at(
+            raw_key,
+            key_char,
+            windows_host,
+            command_to_control,
+            repeat,
+            repeat.then(Instant::now),
+        )
+    }
+
+    #[cfg(test)]
     fn press(
         &mut self,
         raw_key: &str,
@@ -3651,16 +3702,11 @@ impl RemoteKeys {
         command_to_control: bool,
         repeat: bool,
     ) -> Option<Vec<u8>> {
-        self.press_at(
-            raw_key,
-            key_char,
-            windows_host,
-            command_to_control,
-            repeat,
-            Instant::now(),
-        )
+        self.press_encoded(raw_key, key_char, windows_host, command_to_control, repeat)
+            .map(EncodedKey::into_vec)
     }
 
+    #[cfg(test)]
     fn press_at(
         &mut self,
         raw_key: &str,
@@ -3670,9 +3716,30 @@ impl RemoteKeys {
         repeat: bool,
         now: Instant,
     ) -> Option<Vec<u8>> {
+        self.press_encoded_at(
+            raw_key,
+            key_char,
+            windows_host,
+            command_to_control,
+            repeat,
+            Some(now),
+        )
+        .map(EncodedKey::into_vec)
+    }
+
+    fn press_encoded_at(
+        &mut self,
+        raw_key: &str,
+        key_char: Option<&str>,
+        windows_host: bool,
+        command_to_control: bool,
+        repeat: bool,
+        now: Option<Instant>,
+    ) -> Option<EncodedKey> {
         let physical_code = dom_key_code(raw_key);
         if let Some((code, key)) = self.pressed.get(&physical_code) {
             if repeat {
+                let now = now.unwrap_or_else(Instant::now);
                 // The host synthesizes typematic input locally. Keep a one-second
                 // hold-alive without queuing every OS repeat ahead of real input.
                 if self.repeat_sent_at.get(&physical_code).is_some_and(|sent| {
@@ -3682,20 +3749,25 @@ impl RemoteKeys {
                 }
                 self.repeat_sent_at.insert(physical_code, now);
             }
-            return encode_key(true, repeat, code, key);
+            return EncodedKey::encode(true, repeat, code, key);
         }
         let (code, key) = map_key_for_host(raw_key, key_char, windows_host, command_to_control);
-        let bytes = encode_key(true, repeat, &code, &key)?;
+        let bytes = EncodedKey::encode(true, repeat, &code, &key)?;
         self.repeat_sent_at.remove(&physical_code);
         self.pressed.insert(physical_code, (code, key));
         Some(bytes)
     }
 
-    fn release(&mut self, raw_key: &str) -> Option<Vec<u8>> {
+    fn release_encoded(&mut self, raw_key: &str) -> Option<EncodedKey> {
         let physical_code = dom_key_code(raw_key);
         self.repeat_sent_at.remove(&physical_code);
         let (code, key) = self.pressed.remove(&physical_code)?;
-        encode_key(false, false, &code, &key)
+        EncodedKey::encode(false, false, &code, &key)
+    }
+
+    #[cfg(test)]
+    fn release(&mut self, raw_key: &str) -> Option<Vec<u8>> {
+        self.release_encoded(raw_key).map(EncodedKey::into_vec)
     }
 
     fn release_all(&mut self) -> Vec<Vec<u8>> {
