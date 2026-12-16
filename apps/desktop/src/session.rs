@@ -1637,8 +1637,11 @@ async fn connect_once_with_direct_udp(
         SessionTask(Some(tokio::spawn(async move {
             let mut gamepads = crate::gamepad::SessionGamepads::new();
             let mut sequence = gamepad_sequence.load(Ordering::Relaxed);
-            let mut last_snapshot: Option<Vec<u8>> = None;
+            let mut last_snapshot: Vec<u8> = Vec::with_capacity(64);
+            let mut report_buf: Vec<u8> = Vec::with_capacity(64);
             let mut sparse_buf: Vec<u8> = Vec::with_capacity(64);
+            let mut motion_buf: Vec<[u8; 19]> = Vec::with_capacity(8);
+            let mut reliable_buf: Vec<Vec<u8>> = Vec::with_capacity(8);
             let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
             let mut tick = tokio::time::interval(Duration::from_millis(16));
@@ -1652,33 +1655,33 @@ async fn connect_once_with_direct_udp(
                     }
                     _ = tick.tick() => {}
                     Ok(()) = input_events.recv() => {}
-                    _ = tokio::time::sleep_until(wake_at.into()), if last_snapshot.is_some() => {}
+                    _ = tokio::time::sleep_until(wake_at.into()), if !last_snapshot.is_empty() => {}
                 }
                 {
                     let now = Instant::now();
-                    for extended in gamepads.drain_extended_reliable() {
-                        let message = encode_websocket_control(extended, binary_ws_input_gp);
-                        if write_gp.lock().await.send(message).await.is_err() {
-                            break;
-                        }
-                    }
-                    for motion in gamepads.drain_extended_motion(now) {
-                        let pkt = encode_udp_packet(UdpPacketKind::Input, 0, token, &motion);
-                        let _ = send_udp_fast(&socket_gp, &pkt).await;
-                    }
                     let next_seq = sequence.wrapping_add(1);
-                    if let Some(report) = gamepads.full_snapshot(next_seq) {
-                        let changed = last_snapshot
-                            .as_ref()
-                            .is_none_or(|prev| prev[2..] != report[2..]);
+                    let has_report = gamepads.collect_tick(
+                        now,
+                        next_seq,
+                        &mut report_buf,
+                        &mut motion_buf,
+                        &mut reliable_buf,
+                    );
+                    // Send latency-critical UDP gamepad & IMU motion packets FIRST
+                    // before acquiring the shared WebSocket writer lock for reliable
+                    // extended metadata (arrival/battery/touch) or full-snapshot sync.
+                    let mut send_full_ws = false;
+                    if has_report {
+                        let changed =
+                            last_snapshot.is_empty() || last_snapshot[2..] != report_buf[2..];
                         if changed || now >= schedule.next_deadline() {
                             sequence = next_seq;
                             gamepad_sequence.store(sequence, Ordering::Relaxed);
-                            // A changed slot mask requires a reliable full report. Omitted
-                            // slots in later sparse reports cannot release a removed pad.
+                            let prev =
+                                (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
                             let sparse = crate::gamepad::sparse_snapshot_for_update_into(
-                                last_snapshot.as_deref(),
-                                &report,
+                                prev,
+                                &report_buf,
                                 now >= schedule.next_full,
                                 &mut sparse_buf,
                             );
@@ -1697,20 +1700,41 @@ async fn connect_once_with_direct_udp(
                             };
                             if sent {
                                 schedule.record_sparse_sent(now, changed);
+                                std::mem::swap(&mut last_snapshot, &mut report_buf);
                             } else {
-                                let message =
-                                    encode_websocket_control(report.clone(), binary_ws_input_gp);
-                                if write_gp.lock().await.send(message).await.is_err() {
-                                    break;
-                                }
-                                schedule.record_full_sent(now);
+                                send_full_ws = true;
                             }
-                            last_snapshot = Some(report);
                         }
-                    } else if last_snapshot.is_some() {
+                    }
+                    for motion in &motion_buf {
+                        let mut pkt = [0u8; 64];
+                        let len = encode_udp_packet_into_slice(
+                            UdpPacketKind::Input,
+                            0,
+                            token,
+                            motion,
+                            &mut pkt,
+                        );
+                        let _ = send_udp_fast(&socket_gp, &pkt[..len]).await;
+                    }
+                    for extended in reliable_buf.drain(..) {
+                        let message = encode_websocket_control(extended, binary_ws_input_gp);
+                        if write_gp.lock().await.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                    if send_full_ws {
+                        let message =
+                            encode_websocket_control(report_buf.clone(), binary_ws_input_gp);
+                        if write_gp.lock().await.send(message).await.is_err() {
+                            break;
+                        }
+                        schedule.record_full_sent(now);
+                        std::mem::swap(&mut last_snapshot, &mut report_buf);
+                    } else if !has_report && !last_snapshot.is_empty() {
                         sequence = next_seq;
                         gamepad_sequence.store(sequence, Ordering::Relaxed);
-                        last_snapshot = None;
+                        last_snapshot.clear();
                         schedule = GamepadRecoverySchedule::new(now);
                         let detach = [2u8, sequence, 0];
                         let message = encode_websocket_control(detach.to_vec(), binary_ws_input_gp);
@@ -5277,7 +5301,8 @@ mod tests {
             }
         }
         assert_eq!(
-            resume.critical_input_sequence.load(Ordering::Relaxed), 48,
+            resume.critical_input_sequence.load(Ordering::Relaxed),
+            48,
             "a possibly buffered marker retains its sequence on cancellation"
         );
         assert!(
@@ -8845,7 +8870,10 @@ mod tests {
         let (hdr, udp_payload) = decode_udp_packet(&buf[..n]).unwrap();
         assert_eq!(hdr.kind, UdpPacketKind::Input);
         assert_eq!(udp_payload[0], 20);
-        assert_eq!(u32::from_le_bytes(udp_payload[1..5].try_into().unwrap()), 10);
+        assert_eq!(
+            u32::from_le_bytes(udp_payload[1..5].try_into().unwrap()),
+            10
+        );
         assert_eq!(&udp_payload[5..], wheel.as_slice());
         assert!(matches!(
             cmd_rx.try_recv(),

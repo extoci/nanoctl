@@ -60,35 +60,29 @@ impl SessionGamepads {
         }
     }
 
-    pub fn full_snapshot(&mut self, sequence: u8) -> Option<Vec<u8>> {
-        let slots = &mut self.slots;
-        let runtimes = &mut self.runtimes;
-        self.hub.with_controllers(|controllers| {
-            sync_slots(slots, runtimes, controllers);
-            encode_full_snapshot(slots, controllers, sequence)
-        })
-    }
-
-    /// Emits reliable extended gamepad messages (arrival, touch, battery) for
-    /// any slot whose metadata or touch contacts changed since the last drain.
-    pub fn drain_extended_reliable(&mut self) -> Vec<Vec<u8>> {
-        let slots = &mut self.slots;
-        let runtimes = &mut self.runtimes;
-        self.hub.with_controllers(|controllers| {
-            sync_slots(slots, runtimes, controllers);
-            drain_extended_reliable_for_slots(slots, runtimes, controllers)
-        })
-    }
-
-    /// Emits high-rate gyro/accelerometer samples for slots whose host-requested
-    /// sensor rate is non-zero and due at `now`.
-    pub fn drain_extended_motion(&mut self, now: Instant) -> Vec<Vec<u8>> {
+    /// Collects the full gamepad snapshot, due IMU motion packets, and any
+    /// changed reliable extended messages in a single snapshot lock + slot sync,
+    /// reusing caller buffers to avoid per-tick heap allocations on the 1000Hz
+    /// gamepad path.
+    pub fn collect_tick(
+        &mut self,
+        now: Instant,
+        sequence: u8,
+        report_buf: &mut Vec<u8>,
+        motion_buf: &mut Vec<[u8; 19]>,
+        reliable_buf: &mut Vec<Vec<u8>>,
+    ) -> bool {
         let timestamp_us = now.duration_since(self.started_at).as_micros() as u32;
         let slots = &mut self.slots;
         let runtimes = &mut self.runtimes;
+        report_buf.clear();
+        motion_buf.clear();
+        reliable_buf.clear();
         self.hub.with_controllers(|controllers| {
             sync_slots(slots, runtimes, controllers);
-            drain_extended_motion_for_slots(slots, runtimes, controllers, now, timestamp_us)
+            drain_extended_reliable_into(slots, runtimes, controllers, reliable_buf);
+            drain_extended_motion_into(slots, runtimes, controllers, now, timestamp_us, motion_buf);
+            encode_full_snapshot_into(slots, controllers, sequence, report_buf)
         })
     }
 
@@ -139,6 +133,26 @@ impl SessionGamepads {
     }
 }
 
+fn encode_full_snapshot_into(
+    slots: &[Option<String>; 4],
+    controllers: &[ControllerState],
+    sequence: u8,
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    out.reserve(3 + controllers.len().min(4) * 13);
+    out.extend_from_slice(&[2, sequence, 0]);
+    for (slot, id) in slots.iter().enumerate() {
+        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+            continue;
+        };
+        out[2] |= 1 << slot;
+        append_record(out, pad);
+    }
+    out[2] != 0
+}
+
+#[cfg(test)]
 fn encode_full_snapshot(
     slots: &mut [Option<String>; 4],
     controllers: &[ControllerState],
@@ -146,15 +160,7 @@ fn encode_full_snapshot(
 ) -> Option<Vec<u8>> {
     update_slots(slots, controllers);
     let mut out = Vec::with_capacity(3 + controllers.len().min(4) * 13);
-    out.extend_from_slice(&[2, sequence, 0]);
-    for (slot, id) in slots.iter().enumerate() {
-        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
-            continue;
-        };
-        out[2] |= 1 << slot;
-        append_record(&mut out, pad);
-    }
-    (out[2] != 0).then_some(out)
+    encode_full_snapshot_into(slots, controllers, sequence, &mut out).then_some(out)
 }
 
 fn arrival_signature(pad: &ControllerState) -> ArrivalSignature {
@@ -205,12 +211,23 @@ fn battery_wire(pad: &ControllerState) -> Option<(u8, u8)> {
     Some((state, percent))
 }
 
+#[cfg(test)]
 fn drain_extended_reliable_for_slots(
     slots: &[Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
     controllers: &[ControllerState],
 ) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
+    drain_extended_reliable_into(slots, runtimes, controllers, &mut out);
+    out
+}
+
+fn drain_extended_reliable_into(
+    slots: &[Option<String>; 4],
+    runtimes: &mut [SlotRuntime; 4],
+    controllers: &[ControllerState],
+    out: &mut Vec<Vec<u8>>,
+) {
     for (slot, id) in slots.iter().enumerate() {
         let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
             continue;
@@ -271,9 +288,9 @@ fn drain_extended_reliable_for_slots(
             out.push(vec![GAMEPAD_BATTERY_KIND, slot_u8, battery.0, battery.1]);
         }
     }
-    out
 }
 
+#[cfg(test)]
 fn drain_extended_motion_for_slots(
     slots: &[Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
@@ -281,7 +298,19 @@ fn drain_extended_motion_for_slots(
     now: Instant,
     timestamp_us: u32,
 ) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut fixed = Vec::new();
+    drain_extended_motion_into(slots, runtimes, controllers, now, timestamp_us, &mut fixed);
+    fixed.into_iter().map(|m| m.to_vec()).collect()
+}
+
+fn drain_extended_motion_into(
+    slots: &[Option<String>; 4],
+    runtimes: &mut [SlotRuntime; 4],
+    controllers: &[ControllerState],
+    now: Instant,
+    timestamp_us: u32,
+    out: &mut Vec<[u8; 19]>,
+) {
     for (slot, id) in slots.iter().enumerate() {
         let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
             continue;
@@ -297,32 +326,36 @@ fn drain_extended_motion_for_slots(
                     now.duration_since(prev).as_secs_f64() >= 1.0 / f64::from(rate_hz)
                 })
         };
+        let ts = timestamp_us.to_le_bytes();
         if due(runtime.gyro_rate_hz, runtime.last_gyro_sent)
             && pad.imu.gyro.iter().all(|v| v.is_finite())
         {
             runtime.last_gyro_sent = Some(now);
-            let mut msg = Vec::with_capacity(19);
-            msg.extend_from_slice(&[GAMEPAD_MOTION_KIND, slot_u8, 0]);
-            msg.extend_from_slice(&timestamp_us.to_le_bytes());
-            for v in pad.imu.gyro {
-                msg.extend_from_slice(&v.to_le_bytes());
-            }
+            let mut msg = [0u8; 19];
+            msg[0] = GAMEPAD_MOTION_KIND;
+            msg[1] = slot_u8;
+            msg[2] = 0;
+            msg[3..7].copy_from_slice(&ts);
+            msg[7..11].copy_from_slice(&pad.imu.gyro[0].to_le_bytes());
+            msg[11..15].copy_from_slice(&pad.imu.gyro[1].to_le_bytes());
+            msg[15..19].copy_from_slice(&pad.imu.gyro[2].to_le_bytes());
             out.push(msg);
         }
         if due(runtime.accel_rate_hz, runtime.last_accel_sent)
             && pad.imu.accel.iter().all(|v| v.is_finite())
         {
             runtime.last_accel_sent = Some(now);
-            let mut msg = Vec::with_capacity(19);
-            msg.extend_from_slice(&[GAMEPAD_MOTION_KIND, slot_u8, 1]);
-            msg.extend_from_slice(&timestamp_us.to_le_bytes());
-            for v in pad.imu.accel {
-                msg.extend_from_slice(&v.to_le_bytes());
-            }
+            let mut msg = [0u8; 19];
+            msg[0] = GAMEPAD_MOTION_KIND;
+            msg[1] = slot_u8;
+            msg[2] = 1;
+            msg[3..7].copy_from_slice(&ts);
+            msg[7..11].copy_from_slice(&pad.imu.accel[0].to_le_bytes());
+            msg[11..15].copy_from_slice(&pad.imu.accel[1].to_le_bytes());
+            msg[15..19].copy_from_slice(&pad.imu.accel[2].to_le_bytes());
             out.push(msg);
         }
     }
-    out
 }
 
 /// Clears per-slot extended state whenever a slot's controller changes.
@@ -886,5 +919,120 @@ mod tests {
         assert_eq!(motion[0][2], 0);
         assert_eq!(motion[1][0], GAMEPAD_MOTION_KIND);
         assert_eq!(motion[1][2], 1);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark: cargo test --release --manifest-path apps/desktop/Cargo.toml benchmark_gamepad_single_pass_zero_alloc_tick -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_gamepad_single_pass_zero_alloc_tick() {
+        use std::hint::black_box;
+        use std::time::Duration;
+
+        let mut pad = preview_dualsense_state(
+            0.0,
+            DualSenseOutput::default(),
+            false,
+            DualSenseColorway::MIDNIGHT_BLACK,
+        );
+        pad.id = "sony-0".into();
+        pad.has_imu = true;
+        pad.imu.gyro = [0.12, -0.34, 0.56];
+        pad.imu.accel = [0.01, 0.98, -0.02];
+        let controllers = [pad];
+
+        const TICKS: usize = 50_000;
+        let base = Instant::now();
+        let mut old_ns = Vec::new();
+        let mut new_ns = Vec::new();
+
+        for is_new in [false, true, true, false] {
+            let mut slots: [Option<String>; 4] = Default::default();
+            let mut runtimes: [SlotRuntime; 4] = Default::default();
+            sync_slots(&mut slots, &mut runtimes, &controllers);
+            // Warm up arrival/battery so steady-state mirrors 1000Hz gameplay with 1000Hz IMU.
+            let _ = drain_extended_reliable_for_slots(&slots, &mut runtimes, &controllers);
+            runtimes[0].gyro_rate_hz = 1000;
+            runtimes[0].accel_rate_hz = 1000;
+
+            let mut report_buf = Vec::with_capacity(64);
+            let mut sparse_buf = Vec::with_capacity(64);
+            let mut motion_buf = Vec::with_capacity(8);
+            let mut reliable_buf = Vec::with_capacity(8);
+            let mut last_snapshot = Vec::with_capacity(64);
+
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..TICKS {
+                let now = base + Duration::from_millis(i as u64 + 1);
+                let seq = (i & 0xff) as u8;
+                if is_new {
+                    report_buf.clear();
+                    motion_buf.clear();
+                    reliable_buf.clear();
+                    sync_slots(&mut slots, &mut runtimes, &controllers);
+                    drain_extended_reliable_into(
+                        &slots,
+                        &mut runtimes,
+                        &controllers,
+                        &mut reliable_buf,
+                    );
+                    drain_extended_motion_into(
+                        &slots,
+                        &mut runtimes,
+                        &controllers,
+                        now,
+                        i as u32 * 1000,
+                        &mut motion_buf,
+                    );
+                    if encode_full_snapshot_into(&slots, &controllers, seq, &mut report_buf) {
+                        let prev = (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
+                        if sparse_snapshot_for_update_into(
+                            prev,
+                            &report_buf,
+                            false,
+                            &mut sparse_buf,
+                        ) {
+                            acc = acc.wrapping_add(sparse_buf.len());
+                        }
+                        std::mem::swap(&mut last_snapshot, &mut report_buf);
+                    }
+                    acc = acc.wrapping_add(motion_buf.len() + reliable_buf.len());
+                } else {
+                    sync_slots(&mut slots, &mut runtimes, &controllers);
+                    let rel =
+                        drain_extended_reliable_for_slots(&slots, &mut runtimes, &controllers);
+                    sync_slots(&mut slots, &mut runtimes, &controllers);
+                    let mot = drain_extended_motion_for_slots(
+                        &slots,
+                        &mut runtimes,
+                        &controllers,
+                        now,
+                        i as u32 * 1000,
+                    );
+                    sync_slots(&mut slots, &mut runtimes, &controllers);
+                    if let Some(report) = encode_full_snapshot(&mut slots, &controllers, seq) {
+                        let prev = (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
+                        if sparse_snapshot_for_update_into(prev, &report, false, &mut sparse_buf) {
+                            acc = acc.wrapping_add(sparse_buf.len());
+                        }
+                        last_snapshot = report;
+                    }
+                    acc = acc.wrapping_add(mot.len() + rel.len());
+                }
+            }
+            black_box(acc);
+            let ns_per_tick = t0.elapsed().as_nanos() as f64 / TICKS as f64;
+            if is_new {
+                new_ns.push(ns_per_tick);
+            } else {
+                old_ns.push(ns_per_tick);
+            }
+        }
+
+        let old_mean = old_ns.iter().sum::<f64>() / old_ns.len() as f64;
+        let new_mean = new_ns.iter().sum::<f64>() / new_ns.len() as f64;
+        eprintln!(
+            "[bench-desktop-gamepad-tick] 1000Hz DualSense + IMU tick (ABBA N={TICKS}): old(3-pass+alloc)={old_mean:.1}ns/tick new(1-pass+zero-alloc)={new_mean:.1}ns/tick speedup={:.2}x",
+            old_mean / new_mean.max(0.1),
+        );
     }
 }
