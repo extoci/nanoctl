@@ -525,4 +525,25 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(UdpTransport.makeParameters().serviceClass, .interactiveVoice)
     }
 
+    func testDirectPointerAndRelativeMoveDatagramsMatchWireEncoding() {
+        let token: UInt64 = 0x0123_4567_89AB_CDEF
+        let absDirect = UdpTransport.encodePointerMoveDatagram(token: token, x: 0.25, y: 0.75)
+        let xu = UInt16((0.25 * 65535.0).rounded())
+        let yu = UInt16((0.75 * 65535.0).rounded())
+        let absLegacy = UdpWire.encode(
+            kind: .input,
+            token: token,
+            payload: Data([1, UInt8(xu & 0xff), UInt8(xu >> 8), UInt8(yu & 0xff), UInt8(yu >> 8)])
+        )
+        XCTAssertEqual(absDirect, absLegacy)
+
+        let relDirect = UdpTransport.encodeRelativeMoveDatagram(token: token, dx: -17, dy: 42)
+        let relLegacy = UdpWire.encode(
+            kind: .input,
+            token: token,
+            payload: MouseInput.encodeRelativeMove(dx: -17, dy: 42)!
+        )
+        XCTAssertEqual(relDirect, relLegacy)
+    }
+
 }

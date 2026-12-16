@@ -795,7 +795,10 @@ final class Session {
     private func appendPosition(_ data: inout Data, x: Double, y: Double) {
         let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
         let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
-        data.append(contentsOf: [UInt8(xu & 0xff), UInt8(xu >> 8), UInt8(yu & 0xff), UInt8(yu >> 8)])
+        data.append(UInt8(xu & 0xff))
+        data.append(UInt8(xu >> 8))
+        data.append(UInt8(yu & 0xff))
+        data.append(UInt8(yu >> 8))
     }
 
     @discardableResult
@@ -826,17 +829,32 @@ final class Session {
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
+        let clampedX = Int16(min(Int(Int16.max), max(Int(Int16.min), dx)))
+        let clampedY = Int16(min(Int(Int16.max), max(Int(Int16.min), dy)))
+        guard clampedX != 0 || clampedY != 0 else { return }
+        if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+            udp.sendRelativeMove(dx: clampedX, dy: clampedY)
+            return
+        }
         guard let data = MouseInput.encodeRelativeMove(dx: dx, dy: dy) else { return }
         _ = send(data, pointer: true)
     }
 
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,
                      deltaX: Double = 0, deltaY: Double = 0, relative: Bool = false) {
-        var data = Data()
         if action == "move" {
-            data.append(contentsOf: [1])
+            if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+                udp.sendPointerMove(x: x, y: y)
+                return
+            }
+            var data = Data(capacity: 5)
+            data.append(1)
             appendPosition(&data, x: x, y: y)
-        } else if action == "wheel" {
+            _ = send(data, pointer: true)
+            return
+        }
+        let data: Data
+        if action == "wheel" {
             data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
         } else {
             guard action == "down" || action == "up",
@@ -844,7 +862,7 @@ final class Session {
                                                         x: x, y: y, relative: relative) else { return }
             data = encoded
         }
-        _ = send(data, pointer: action == "move")
+        _ = send(data, pointer: false)
     }
 
     static func defaultDisplayId(in displays: [DisplayInfo]) -> String? {

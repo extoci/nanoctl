@@ -457,6 +457,68 @@ final class UdpTransport {
     private var gamepadBytes = SampleWindow()
     private var gamepadQueueUs = SampleWindow()
 
+    @inline(__always)
+    static func encodePointerMoveDatagram(token: UInt64, x: Double, y: Double) -> Data {
+        let xu = UInt16((min(1, max(0, x)) * 65535).rounded())
+        let yu = UInt16((min(1, max(0, y)) * 65535).rounded())
+        let le = token.littleEndian
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F),
+            0,
+            UInt8(truncatingIfNeeded: le),
+            UInt8(truncatingIfNeeded: le >> 8),
+            UInt8(truncatingIfNeeded: le >> 16),
+            UInt8(truncatingIfNeeded: le >> 24),
+            UInt8(truncatingIfNeeded: le >> 32),
+            UInt8(truncatingIfNeeded: le >> 40),
+            UInt8(truncatingIfNeeded: le >> 48),
+            UInt8(truncatingIfNeeded: le >> 56),
+            1,
+            UInt8(xu & 0xff), UInt8(xu >> 8),
+            UInt8(yu & 0xff), UInt8(yu >> 8)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
+    }
+
+    @inline(__always)
+    static func encodeRelativeMoveDatagram(token: UInt64, dx: Int16, dy: Int16) -> Data {
+        let ux = UInt16(bitPattern: dx)
+        let uy = UInt16(bitPattern: dy)
+        let le = token.littleEndian
+        var buf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F),
+            0,
+            UInt8(truncatingIfNeeded: le),
+            UInt8(truncatingIfNeeded: le >> 8),
+            UInt8(truncatingIfNeeded: le >> 16),
+            UInt8(truncatingIfNeeded: le >> 24),
+            UInt8(truncatingIfNeeded: le >> 32),
+            UInt8(truncatingIfNeeded: le >> 40),
+            UInt8(truncatingIfNeeded: le >> 48),
+            UInt8(truncatingIfNeeded: le >> 56),
+            14,
+            UInt8(ux & 0xff), UInt8(ux >> 8),
+            UInt8(uy & 0xff), UInt8(uy >> 8)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
+    }
+
+    func sendPointerMove(x: Double, y: Double) {
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn else { return }
+        let packet = Self.encodePointerMoveDatagram(token: token, x: x, y: y)
+        conn.send(content: packet, completion: .idempotent)
+    }
+
+    func sendRelativeMove(dx: Int16, dy: Int16) {
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn else { return }
+        let packet = Self.encodeRelativeMoveDatagram(token: token, dx: dx, dy: dy)
+        conn.send(content: packet, completion: .idempotent)
+    }
+
     func sendInput(_ data: Data) {
         let isGamepad = data.first == 12 || data.first == 13
         let queuedNs = isGamepad ? DispatchTime.now().uptimeNanoseconds : nil
