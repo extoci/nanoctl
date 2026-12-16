@@ -339,3 +339,31 @@ private final class FakeHapticPlayer: HapticPlayerControlling {
         }
     }
 }
+
+final class DirectGamepadBridgeTests: XCTestCase {
+    func testBridgeUsesDedicatedUserInteractiveQueueAndGatesInactive() {
+        let slot = DirectUdpTransportSlot()
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        XCTAssertEqual(bridge.queue.qos, .userInteractive)
+        XCTAssertEqual(bridge.handlePadChanged(now: 10), .ignored)
+
+        bridge.setActive(true)
+        // Without any controller or full baseline, falls back to MainActor send.
+        XCTAssertEqual(bridge.handlePadChanged(now: 10), .fallbackToMain)
+    }
+
+    func testDirectUdpSlotSharesGamepadSequenceAndGatesReadiness() {
+        let slot = DirectUdpTransportSlot()
+        XCTAssertEqual(slot.currentGamepadSequence(), 0)
+        slot.advanceGamepadSequence()
+        XCTAssertEqual(slot.currentGamepadSequence(), 1)
+        slot.resetGamepadSequence()
+        XCTAssertEqual(slot.currentGamepadSequence(), 0)
+
+        let report = GamepadMessage(pads: [[0, 0x1000, 0, 0, 0, 0, 0, 0]])
+        // No active UDP transport -> returns false and does not advance sequence.
+        XCTAssertFalse(slot.sendSparseGamepad(report))
+        XCTAssertEqual(slot.currentGamepadSequence(), 0)
+        XCTAssertFalse(slot.sendGamepadMotion(slot: 0, sensor: .gyro, timestampUs: 100, x: 1, y: 2, z: 3))
+    }
+}
