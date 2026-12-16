@@ -1560,6 +1560,7 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && (critical[1] & 0x03) <= 2
 }
 
+#[cfg(any(feature = "media", test))]
 fn is_fast_positioned_input(bytes: &[u8], allow_button: bool) -> bool {
     let inner = if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
         if bytes.len() < 6 || bytes[5] == BINARY_SEQUENCED_INPUT {
@@ -3763,6 +3764,8 @@ mod tests {
         let revoked = Arc::new(AtomicBool::new(false));
         let (session, tasks) =
             SessionInput::start(input, display, fb_rx, shutdown_rx, revoked.clone());
+        // Let spawned workers park on their channels so try_lock() is uncontended.
+        tokio::task::yield_now().await;
 
         assert!(session.try_fast_positioned_input(&click_down, true));
         assert!(session.try_fast_positioned_input(&click_up, true));
