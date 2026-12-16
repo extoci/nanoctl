@@ -295,9 +295,7 @@ impl Render for AppView {
                 .relative()
                 .bg(rgb(theme::STREAM_BG))
                 .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, _| {
-                    this.controls = true;
-                    this.controls_touched = Instant::now();
-                    this.pointer(f32::from(e.position.x), f32::from(e.position.y))
+                    this.pointer_with_hud(f32::from(e.position.x), f32::from(e.position.y));
                 }))
                 // Locked clicks belong to the host, even over local HUD buttons.
                 .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
@@ -316,25 +314,31 @@ impl Render for AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.more_open = false;
                         this.mouse(e, 0);
-                        cx.notify();
+                        if this.more_open {
+                            this.more_open = false;
+                            cx.notify();
+                        }
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.more_open = false;
                         this.mouse(e, 1);
-                        cx.notify();
+                        if this.more_open {
+                            this.more_open = false;
+                            cx.notify();
+                        }
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.more_open = false;
                         this.mouse(e, 2);
-                        cx.notify();
+                        if this.more_open {
+                            this.more_open = false;
+                            cx.notify();
+                        }
                     }),
                 )
                 // Release forwarded buttons before controls can stop the bubble phase.
@@ -2855,17 +2859,22 @@ impl AppView {
             }
         }
     }
-    fn pointer(&mut self, x: f32, y: f32) {
+    fn pointer_with_hud(&mut self, x: f32, y: f32) {
         if self.pointer_lock.is_active() {
             self.flush_relative_mouse();
+            self.controls = true;
+            self.controls_touched = Instant::now();
             return;
         }
-        self.last_input = Instant::now();
         if let Some(s) = &self.session {
             let (x, y) = self.normalized(x, y);
             let bytes = encode_pointer_move_array(x, y);
             s.send_input_slice(&bytes);
         }
+        let now = Instant::now();
+        self.last_input = now;
+        self.controls = true;
+        self.controls_touched = now;
     }
     fn modifiers_changed(&mut self, e: &ModifiersChangedEvent, _: &mut Context<Self>) {
         let capslock = capslock_changed(&mut self.capslock, e);
