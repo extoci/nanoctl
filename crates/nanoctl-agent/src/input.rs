@@ -1243,10 +1243,11 @@ mod win_send {
 
     const CURSOR_MATCH_TTL: std::time::Duration = std::time::Duration::from_millis(50);
 
+    static LAST_ABS_CURSOR: std::sync::Mutex<Option<(i32, i32, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+
     thread_local! {
         static VIRTUAL_SCREEN: std::cell::Cell<Option<VirtualScreenCache>> =
-            const { std::cell::Cell::new(None) };
-        static LAST_ABS_CURSOR: std::cell::Cell<Option<(i32, i32, std::time::Instant)>> =
             const { std::cell::Cell::new(None) };
     }
 
@@ -1289,24 +1290,29 @@ mod win_send {
             nx,
             ny,
         ))?;
-        LAST_ABS_CURSOR.with(|cell| cell.set(Some((x, y, std::time::Instant::now()))));
+        *LAST_ABS_CURSOR
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((x, y, std::time::Instant::now()));
         Ok(())
     }
 
     pub fn move_abs_if_needed(x: i32, y: i32) -> Result<()> {
         let now = std::time::Instant::now();
-        let matched = LAST_ABS_CURSOR.with(|cell| {
-            if let Some((cx, cy, at)) = cell.get()
+        let matched = {
+            let mut guard = LAST_ABS_CURSOR
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((cx, cy, at)) = *guard
                 && cx == x
                 && cy == y
                 && now.saturating_duration_since(at) < CURSOR_MATCH_TTL
             {
-                cell.set(Some((x, y, now)));
+                *guard = Some((x, y, now));
                 true
             } else {
                 false
             }
-        });
+        };
         if matched {
             return Ok(());
         }
@@ -1329,7 +1335,9 @@ mod win_send {
 
     /// Relative mouse motion in desktop pixels, used by pointer-lock/game mouse mode.
     pub fn move_rel(dx: i32, dy: i32) -> Result<()> {
-        LAST_ABS_CURSOR.with(|cell| cell.set(None));
+        *LAST_ABS_CURSOR
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         send(&event(MOUSEEVENTF_MOVE, 0, dx, dy))
     }
 
