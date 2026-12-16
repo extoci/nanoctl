@@ -1344,59 +1344,104 @@ mod win_send {
         (vx, vy, vw, vh)
     }
 
-    /// Absolute move across the whole virtual desktop (all monitors).
-    pub fn move_abs(x: i32, y: i32) -> Result<()> {
+    fn move_abs_event(x: i32, y: i32) -> Result<Input> {
         let (vx, vy, vw, vh) = virtual_screen_metrics();
         anyhow::ensure!(vw > 1 && vh > 1, "virtual screen metrics unavailable");
         let nx = virtual_normalized(x - vx, vw);
         let ny = virtual_normalized(y - vy, vh);
-        send(&event(
+        Ok(event(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             0,
             nx,
             ny,
-        ))?;
+        ))
+    }
+
+    fn record_abs_cursor(x: i32, y: i32) {
         *LAST_ABS_CURSOR
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some((x, y, std::time::Instant::now()));
-        Ok(())
     }
 
-    pub fn move_abs_if_needed(x: i32, y: i32) -> Result<()> {
+    fn cursor_matches_and_refresh(x: i32, y: i32) -> bool {
         let now = std::time::Instant::now();
-        let matched = {
-            let mut guard = LAST_ABS_CURSOR
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some((cx, cy, at)) = *guard
-                && cx == x
-                && cy == y
-                && now.saturating_duration_since(at) < CURSOR_MATCH_TTL
-            {
-                *guard = Some((x, y, now));
-                true
-            } else {
-                false
-            }
-        };
-        if matched {
-            return Ok(());
+        let mut guard = LAST_ABS_CURSOR
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cx, cy, at)) = *guard
+            && cx == x
+            && cy == y
+            && now.saturating_duration_since(at) < CURSOR_MATCH_TTL
+        {
+            *guard = Some((x, y, now));
+            true
+        } else {
+            false
         }
-        move_abs(x, y)
+    }
+
+    fn button_flags(button: enigo::Button, press: bool) -> Result<u32> {
+        match (button, press) {
+            (enigo::Button::Left, true) => Ok(MOUSEEVENTF_LEFTDOWN),
+            (enigo::Button::Left, false) => Ok(MOUSEEVENTF_LEFTUP),
+            (enigo::Button::Right, true) => Ok(MOUSEEVENTF_RIGHTDOWN),
+            (enigo::Button::Right, false) => Ok(MOUSEEVENTF_RIGHTUP),
+            (enigo::Button::Middle, true) => Ok(MOUSEEVENTF_MIDDLEDOWN),
+            (enigo::Button::Middle, false) => Ok(MOUSEEVENTF_MIDDLEUP),
+            _ => anyhow::bail!("unsupported Windows mouse button"),
+        }
+    }
+
+    /// Absolute move across the whole virtual desktop (all monitors).
+    pub fn move_abs(x: i32, y: i32) -> Result<()> {
+        let mv = move_abs_event(x, y)?;
+        send(&mv)?;
+        record_abs_cursor(x, y);
+        Ok(())
     }
 
     /// Direct mouse button press/release via `SendInput`, bypassing `enigo`.
     pub fn button(button: enigo::Button, press: bool) -> Result<()> {
-        let flags = match (button, press) {
-            (enigo::Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
-            (enigo::Button::Left, false) => MOUSEEVENTF_LEFTUP,
-            (enigo::Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-            (enigo::Button::Right, false) => MOUSEEVENTF_RIGHTUP,
-            (enigo::Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-            (enigo::Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-            _ => anyhow::bail!("unsupported Windows mouse button"),
-        };
+        let flags = button_flags(button, press)?;
         send(&event(flags, 0, 0, 0))
+    }
+
+    /// Positioned mouse click in one atomic `SendInput` syscall: skips the
+    /// cursor warp when `LAST_ABS_CURSOR` already matches `(x, y)`, otherwise
+    /// submits `[MOVE_ABS, BUTTON]` in a single kernel transition.
+    pub fn move_abs_and_button(x: i32, y: i32, button: enigo::Button, press: bool) -> Result<()> {
+        let flags = button_flags(button, press)?;
+        let btn = event(flags, 0, 0, 0);
+        if cursor_matches_and_refresh(x, y) {
+            return send(&btn);
+        }
+        let batch = [move_abs_event(x, y)?, btn];
+        send_batch(&batch)?;
+        record_abs_cursor(x, y);
+        Ok(())
+    }
+
+    /// Positioned 1- or 2-axis wheel scroll in one atomic `SendInput` syscall:
+    /// skips the cursor warp when `LAST_ABS_CURSOR` already matches `(x, y)`,
+    /// otherwise submits `[MOVE_ABS, WHEEL(s)]` in a single kernel transition.
+    pub fn move_abs_and_wheel_xy(x: i32, y: i32, units_x: i32, units_y: i32) -> Result<()> {
+        if cursor_matches_and_refresh(x, y) {
+            return wheel_xy(units_x, units_y);
+        }
+        let mv = move_abs_event(x, y)?;
+        let mut batch = [mv, mv, mv];
+        let mut len = 1;
+        if units_x != 0 {
+            batch[len] = event(MOUSEEVENTF_HWHEEL, units_x, 0, 0);
+            len += 1;
+        }
+        if units_y != 0 {
+            batch[len] = event(MOUSEEVENTF_WHEEL, -units_y, 0, 0);
+            len += 1;
+        }
+        send_batch(&batch[..len])?;
+        record_abs_cursor(x, y);
+        Ok(())
     }
 
     /// Relative mouse motion in desktop pixels, used by pointer-lock/game mouse mode.
@@ -2321,32 +2366,39 @@ impl InputController {
                 }
             }
             PointerAction::Down => {
-                if !at_current {
-                    self.move_to_if_needed(x, y)?;
-                }
                 let button = map_button(button)?;
-                self.press_button(button, Direction::Press)?;
+                if at_current {
+                    self.press_button(button, Direction::Press)?;
+                } else {
+                    self.press_button_at(x, y, button, Direction::Press)?;
+                }
                 self.held_buttons.insert(button);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_button(button, true);
             }
             PointerAction::Up => {
-                if !at_current {
-                    self.move_to_if_needed(x, y)?;
-                }
                 let button = map_button(button)?;
+                if at_current {
+                    self.press_button(button, Direction::Release)?;
+                } else {
+                    self.press_button_at(x, y, button, Direction::Release)?;
+                }
+                // The final positioned move is still part of the drag. Keep the
+                // button held until release succeeds so cleanup can retry it.
                 self.held_buttons.remove(button);
                 #[cfg(target_os = "macos")]
                 self.mac_pointer_state.set_button(button, false);
-                self.press_button(button, Direction::Release)?;
             }
             PointerAction::Wheel => {
                 // Legacy wheel packets position the cursor first. Game mouse
                 // packets scroll at its current position without warping it.
-                if !at_current {
-                    self.move_to_if_needed(x, y)?;
+                let dx = delta_x.unwrap_or(0.0);
+                let dy = delta_y.unwrap_or(0.0);
+                if at_current {
+                    self.wheel_xy(dx, dy)?;
+                } else {
+                    self.wheel_xy_at(x, y, dx, dy)?;
                 }
-                self.wheel_xy(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0))?;
             }
         }
         Ok(())
@@ -2396,15 +2448,55 @@ impl InputController {
         }
     }
 
+    fn press_button_at(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: Button,
+        direction: Direction,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::MoveTo(x, y));
+            mock(test_injection::Event::Button(button, direction));
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_send::move_abs_and_button(x, y, button, matches!(direction, Direction::Press))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.move_to_if_needed(x, y)?;
+            self.press_button(button, direction)
+        }
+    }
+
+    fn wheel_xy_at(&mut self, x: i32, y: i32, delta_x: f64, delta_y: f64) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::MoveTo(x, y));
+            mock(test_injection::Event::Wheel(delta_x, Axis::Horizontal));
+            mock(test_injection::Event::Wheel(delta_y, Axis::Vertical));
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_send::move_abs_and_wheel_xy(x, y, wheel_units(delta_x), wheel_units(delta_y))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.move_to_if_needed(x, y)?;
+            self.wheel_xy(delta_x, delta_y)
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
     fn move_to_if_needed(&mut self, x: i32, y: i32) -> Result<()> {
         #[cfg(test)]
         if let Some(mock) = self.enigo.mock() {
             mock(test_injection::Event::MoveTo(x, y));
             return Ok(());
-        }
-        #[cfg(target_os = "windows")]
-        {
-            win_send::move_abs_if_needed(x, y)
         }
         #[cfg(target_os = "macos")]
         {

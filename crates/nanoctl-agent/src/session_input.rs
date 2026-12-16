@@ -3527,9 +3527,29 @@ mod tests {
         );
     }
 
+    // Live workers briefly lock the pending pointer slot even on startup.
+    // Hold both receivers idle so only the test introduces contention.
     #[cfg(feature = "media")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn fast_pointer_motion_dispatches_inline_and_respects_pending_motion_reliable_and_revocation()
+    fn idle_session(
+        input: Arc<std::sync::Mutex<crate::input::InputController>>,
+    ) -> (SessionInput, InputReceiver, InputReceiver) {
+        let queues = TestUdpQueues::new();
+        let controller = input.lock().unwrap();
+        let session = SessionInput {
+            reliable: queues.sender.reliable,
+            motion: queues.sender.motion,
+            gamepad: None,
+            stateless_input_injection: controller.stateless_input_injection(),
+            sequenced_next: controller.sequenced_next_shared(),
+            input: input.clone(),
+            revoked: queues.sender.revoked,
+        };
+        (session, queues.reliable, queues.motion)
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn fast_pointer_motion_dispatches_inline_and_respects_pending_motion_reliable_and_revocation()
      {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = events.clone();
@@ -3538,12 +3558,7 @@ mod tests {
                 recorded.lock().unwrap().push(event);
             })),
         ));
-        let (display, _) = tokio::sync::watch::channel(String::new());
-        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let revoked = Arc::new(AtomicBool::new(false));
-        let (session, tasks) =
-            SessionInput::start(input.clone(), display, fb_rx, shutdown_rx, revoked.clone());
+        let (session, _reliable, _motion) = idle_session(input.clone());
 
         let rel = [14u8, 5, 0, 0xfd, 0xff]; // dx=5, dy=-3
         let abs = [1u8, 0x00, 0x80, 0x00, 0x80];
@@ -3573,15 +3588,9 @@ mod tests {
         }
 
         // Revocation rejects fast pointer motion immediately.
-        revoked.store(true, Ordering::Release);
+        session.revoked.store(true, Ordering::Release);
         assert!(!session.try_fast_pointer_motion(&rel));
         assert!(!session.try_fast_pointer_motion(&abs));
-
-        let _ = shutdown_tx.send(true);
-        drop(session);
-        for task in tasks {
-            let _ = task.await;
-        }
     }
 
     #[cfg(feature = "media")]
@@ -3738,8 +3747,8 @@ mod tests {
     }
 
     #[cfg(feature = "media")]
-    #[tokio::test]
-    async fn fast_positioned_input_dispatches_clicks_and_wheel_inline_and_respects_gates() {
+    #[test]
+    fn fast_positioned_input_dispatches_clicks_and_wheel_inline_and_respects_gates() {
         let click_down = [3u8, 0x00, 0x00, 0x80, 0x00, 0x80];
         let click_up = [3u8, 0x80, 0x00, 0x80, 0x00, 0x80];
         // Positioned wheel: x=0.5, y=0.5, x_len=0, y_len=1, dy=12
@@ -3758,14 +3767,7 @@ mod tests {
                 injected_cb.lock().unwrap().push(format!("{ev:?}"));
             })),
         ));
-        let (display, _) = tokio::sync::watch::channel(String::new());
-        let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let revoked = Arc::new(AtomicBool::new(false));
-        let (session, tasks) =
-            SessionInput::start(input, display, fb_rx, shutdown_rx, revoked.clone());
-        // Let spawned workers park on their channels so try_lock() is uncontended.
-        tokio::task::yield_now().await;
+        let (session, _reliable, _motion) = idle_session(input.clone());
 
         assert!(session.try_fast_positioned_input(&click_down, true));
         assert!(session.try_fast_positioned_input(&click_up, true));
@@ -3774,14 +3776,8 @@ mod tests {
         assert!(injected.lock().unwrap().len() >= 3);
 
         // Revocation must gate inline positioned dispatch
-        revoked.store(true, Ordering::Release);
+        session.revoked.store(true, Ordering::Release);
         assert!(!session.try_fast_positioned_input(&wheel_pos, false));
-
-        let _ = shutdown_tx.send(true);
-        drop(session);
-        for task in tasks {
-            let _ = task.await;
-        }
     }
 
     #[cfg(feature = "media")]
@@ -3835,6 +3831,7 @@ mod tests {
         let (_fb_tx, fb_rx) = tokio::sync::watch::channel(None);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let revoked = Arc::new(AtomicBool::new(false));
+        let (inline, _reliable, _motion) = idle_session(input.clone());
         let (session, tasks) = SessionInput::start(input, display, fb_rx, shutdown_rx, revoked);
 
         let wheel_pos = [4u8, 0x00, 0x80, 0x00, 0x80, 0x10, 12];
@@ -3851,12 +3848,15 @@ mod tests {
             let t1 = rx.recv_timeout(Duration::from_secs(2)).expect("old wheel");
             old_us.push(t1.saturating_duration_since(t0).as_nanos() as f64 / 1000.0);
 
+            // The mock signals from inside dispatch. Wait for both wheel
+            // axes and the controller lock before installing the next sink.
+            drop(inline.input.lock().unwrap());
             // New path: inline try_fast_positioned_input
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             *done_tx_slot.lock().unwrap() = Some(tx);
             let t0 = Instant::now();
             assert!(
-                session.try_fast_positioned_input(&wheel_pos, false),
+                inline.try_fast_positioned_input(&wheel_pos, false),
                 "new sample {i}"
             );
             let t1 = rx.recv_timeout(Duration::from_secs(2)).expect("new wheel");
