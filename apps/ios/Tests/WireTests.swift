@@ -557,6 +557,21 @@ final class WireTests: XCTestCase {
             payload: MouseInput.encodeRelativeMove(dx: -17, dy: 42)!
         )
         XCTAssertEqual(relDirect, relLegacy)
+
+        let touchDirect = UdpTransport.encodeGamepadTouchMoveDatagram(
+            token: token,
+            slot: 1,
+            pointer: 0,
+            x: 0x1234,
+            y: 0x5678
+        )
+        let touchLegacy = UdpWire.encode(
+            kind: .input,
+            token: token,
+            payload: GamepadExtendedWire.encodeInput(.touch(slot: 1, pointer: 0, event: .move, x: 0x1234, y: 0x5678))!
+        )
+        XCTAssertEqual(touchDirect, touchLegacy)
+        XCTAssertEqual(touchDirect.count, 18)
     }
 
 }

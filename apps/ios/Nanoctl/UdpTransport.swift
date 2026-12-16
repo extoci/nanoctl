@@ -596,6 +596,56 @@ final class UdpTransport {
         conn.send(content: packet, completion: .idempotent)
     }
 
+    /// Encodes a DualSense touchpad move directly into one 18-byte UDP
+    /// datagram (10-byte UDP header + 8-byte touch payload), avoiding
+    /// intermediate Data allocations and TCP/WebSocket framing.
+    static func encodeGamepadTouchMoveDatagram(
+        token: UInt64,
+        slot: UInt8,
+        pointer: UInt8,
+        x: UInt16,
+        y: UInt16
+    ) -> Data {
+        let t = token.littleEndian
+        var buf: (
+            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+        ) = (
+            (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F),
+            0,
+            UInt8(truncatingIfNeeded: t),
+            UInt8(truncatingIfNeeded: t >> 8),
+            UInt8(truncatingIfNeeded: t >> 16),
+            UInt8(truncatingIfNeeded: t >> 24),
+            UInt8(truncatingIfNeeded: t >> 32),
+            UInt8(truncatingIfNeeded: t >> 40),
+            UInt8(truncatingIfNeeded: t >> 48),
+            UInt8(truncatingIfNeeded: t >> 56),
+            GamepadExtendedWire.touchKind,
+            slot,
+            pointer,
+            GamepadTouchEvent.move.wireValue,
+            UInt8(x & 0xff),
+            UInt8(x >> 8),
+            UInt8(y & 0xff),
+            UInt8(y >> 8)
+        )
+        return withUnsafeBytes(of: &buf) { Data($0) }
+    }
+
+    func sendGamepadTouchMove(slot: UInt8, pointer: UInt8, x: UInt16, y: UInt16) {
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn else { return }
+        let packet = Self.encodeGamepadTouchMoveDatagram(
+            token: token,
+            slot: slot,
+            pointer: pointer,
+            x: x,
+            y: y
+        )
+        conn.send(content: packet, completion: .idempotent)
+    }
+
     func sendInputDuplicate(_ data: Data) {
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
         let conn: NWConnection? = inputLock.withLock { inputConnection }

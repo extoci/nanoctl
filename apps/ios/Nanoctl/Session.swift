@@ -790,9 +790,17 @@ final class Session {
                 return true
             }
         }
+        if case let .touch(slot, pointer, .move, x, y) = message {
+            guard GamepadExtendedWire.validSlot(slot), pointer <= 1 else { return false }
+            if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+                udp.sendGamepadTouchMove(slot: slot, pointer: pointer, x: x, y: y)
+                return true
+            }
+        }
         guard let data = GamepadExtendedWire.encodeInput(message) else { return false }
         let lossy: Bool
         switch message {
+        case .touch(_, _, .move, _, _): lossy = true
         case .touch: lossy = false
         case .motion: lossy = true
         default: lossy = false
