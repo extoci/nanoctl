@@ -211,10 +211,7 @@ impl PointerState {
         Some(report)
     }
 
-    #[cfg(any(
-        all(feature = "media", any(target_os = "windows", target_os = "macos")),
-        test
-    ))]
+    #[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test)))]
     fn is_empty(&self) -> bool {
         let Ok(pending) = self.pending.try_lock() else {
             return false;
@@ -1560,7 +1557,7 @@ fn is_fast_reliable_input(bytes: &[u8]) -> bool {
         && (critical[1] & 0x03) <= 2
 }
 
-#[cfg(any(feature = "media", test))]
+#[cfg(feature = "media")]
 fn is_fast_positioned_input(bytes: &[u8], allow_button: bool) -> bool {
     let inner = if bytes.first().copied() == Some(BINARY_SEQUENCED_INPUT) {
         if bytes.len() < 6 || bytes[5] == BINARY_SEQUENCED_INPUT {
