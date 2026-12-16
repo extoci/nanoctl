@@ -1560,12 +1560,17 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                 let service = app.into_make_service_with_connect_info::<SocketAddr>();
                 let result: io::Result<()> = async {
                     if let Some(tls) = tls {
-                        axum_server::from_tcp_rustls(listener, tls)?
+                        axum_server::from_tcp(listener)?
+                            .acceptor(
+                                axum_server::tls_rustls::RustlsAcceptor::new(tls)
+                                    .acceptor(axum_server::accept::NoDelayAcceptor::new()),
+                            )
                             .handle(handle)
                             .serve(service)
                             .await
                     } else {
                         axum_server::from_tcp(listener)?
+                            .acceptor(axum_server::accept::NoDelayAcceptor::new())
                             .handle(handle)
                             .serve(service)
                             .await
