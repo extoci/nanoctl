@@ -71,7 +71,7 @@ impl InputInjector {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     pub(super) fn scroll(&mut self, length: i32, axis: Axis) -> enigo::InputResult<()> {
         match self {
             Self::Native(enigo) => enigo.scroll(length, axis),

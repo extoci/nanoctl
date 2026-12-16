@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use crate::display::Monitor;
 use anyhow::{Context, Result};
+#[cfg(any(not(target_os = "macos"), test))]
+use enigo::Axis;
+use enigo::{Button, Direction, Enigo, Key, Keyboard, Settings};
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-use enigo::Coordinate;
-use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Coordinate, Mouse};
 use serde::Deserialize;
 
 #[cfg(target_os = "linux")]
@@ -58,6 +60,7 @@ mod mac_send {
 
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
     const K_CG_EVENT_FLAG_NON_COALESCED: u64 = 0x0000_0100;
     const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
     const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
@@ -79,6 +82,14 @@ mod mac_send {
             source: *const c_void,
             virtual_key: u16,
             key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
         ) -> *mut c_void;
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
@@ -339,6 +350,40 @@ mod mac_send {
         Ok(())
     }
 
+    fn scroll_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
+        let wheel_count = if dx != 0 { 2 } else { 1 };
+        let event = unsafe {
+            let ev = EVENT_SOURCE.with(|source| {
+                CGEventCreateScrollWheelEvent2(
+                    source.0,
+                    K_CG_SCROLL_EVENT_UNIT_LINE,
+                    wheel_count,
+                    -dy,
+                    -dx,
+                    0,
+                )
+            });
+            anyhow::ensure!(
+                !ev.is_null(),
+                "CGEventCreateScrollWheelEvent2 returned null"
+            );
+            OwnedEvent(ev)
+        };
+        unsafe {
+            CGEventSetFlags(event.0, state.flags());
+        }
+        Ok(event)
+    }
+
+    pub(super) fn scroll(dx: i32, dy: i32, state: MacPointerState) -> Result<()> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let event = scroll_event(dx, dy, state)?;
+        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.0) };
+        Ok(())
+    }
+
     fn relative_event(dx: i32, dy: i32, state: MacPointerState) -> Result<OwnedEvent> {
         let target = next_relative_target(dx, dy)?;
         let (event_type, button) = state.event_type_and_button();
@@ -397,8 +442,68 @@ mod mac_send {
         #[link(name = "CoreGraphics", kind = "framework")]
         unsafe extern "C" {
             fn CGEventGetFlags(event: *const c_void) -> u64;
+            fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
             fn CGEventCreateSourceFromEvent(event: *const c_void) -> *mut c_void;
             fn CGEventSourceGetSourceStateID(source: *const c_void) -> i32;
+        }
+
+        #[test]
+        fn macos_direct_scroll_event_coalesces_axes_and_preserves_modifiers() {
+            const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
+            const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
+
+            let mut state = MacPointerState::default();
+            state.set_key(InjectedKey::MacKeyCode(0x37), true); // MetaLeft / Cmd
+            let ev = scroll_event(2, -3, state).unwrap();
+            let flags = unsafe { CGEventGetFlags(ev.0) };
+            let axis1 =
+                unsafe { CGEventGetIntegerValueField(ev.0, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1) };
+            let axis2 =
+                unsafe { CGEventGetIntegerValueField(ev.0, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2) };
+            assert_eq!(axis1, 3, "vertical delta is negated to match enigo/Quartz");
+            assert_eq!(
+                axis2, -2,
+                "horizontal delta is negated to match enigo/Quartz"
+            );
+            assert_ne!(
+                flags & K_CG_EVENT_FLAG_COMMAND,
+                0,
+                "Command flag must be preserved for Cmd+Scroll"
+            );
+        }
+
+        #[test]
+        #[ignore = "timing benchmark: cargo test --release --manifest-path crates/nanoctl-agent/Cargo.toml --features media,udp benchmark_macos_direct_scroll_vs_enigo_two_axis -- --ignored --nocapture --test-threads=1"]
+        fn benchmark_macos_direct_scroll_vs_enigo_two_axis() {
+            use std::hint::black_box;
+            const ITERS: usize = 50_000;
+            let state = MacPointerState::default();
+
+            let _ = scroll_event(1, 1, state).unwrap();
+
+            let t0 = std::time::Instant::now();
+            for i in 0..ITERS {
+                let d = if i & 1 == 0 { 1 } else { -1 };
+                let ev_h = scroll_event(d, 0, state).unwrap();
+                let ev_v = scroll_event(0, d, state).unwrap();
+                black_box((ev_h.0, ev_v.0));
+            }
+            let old_ns = t0.elapsed().as_nanos() as f64;
+
+            let t1 = std::time::Instant::now();
+            for i in 0..ITERS {
+                let d = if i & 1 == 0 { 1 } else { -1 };
+                let ev = scroll_event(d, d, state).unwrap();
+                black_box(ev.0);
+            }
+            let new_ns = t1.elapsed().as_nanos() as f64;
+
+            let old_us = old_ns / (ITERS as f64 * 1_000.0);
+            let new_us = new_ns / (ITERS as f64 * 1_000.0);
+            println!(
+                "[bench-macos-direct-scroll] {ITERS} diagonal scrolls: old_2x_cgevent={old_us:.3}us/ev new_1x_coalesced={new_us:.3}us/ev speedup={:.2}x",
+                old_us / new_us
+            );
         }
 
         #[test]
@@ -1803,8 +1908,7 @@ impl InputController {
                 if !at_current {
                     self.move_to(x, y)?;
                 }
-                self.wheel(delta_x.unwrap_or(0.0), Axis::Horizontal)?;
-                self.wheel(delta_y.unwrap_or(0.0), Axis::Vertical)?;
+                self.wheel_xy(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0))?;
             }
         }
         Ok(())
@@ -1877,7 +1981,32 @@ impl InputController {
 
     /// Wheel deltas arrive in pixels. On Windows they are sent as raw wheel
     /// units so precision-trackpad deltas accumulate like real hardware
-    /// input; elsewhere whole notches are emitted once enough pixels accrue.
+    /// input; on macOS both axes coalesce into one direct
+    /// `CGEventCreateScrollWheelEvent2` with current modifier flags.
+    fn wheel_xy(&mut self, delta_x: f64, delta_y: f64) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mock) = self.enigo.mock() {
+            mock(test_injection::Event::Wheel(delta_x, Axis::Horizontal));
+            mock(test_injection::Event::Wheel(delta_y, Axis::Vertical));
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dx = accrued_notches(&mut self.scroll_remainder_x, delta_x);
+            let dy = accrued_notches(&mut self.scroll_remainder_y, delta_y);
+            if dx != 0 || dy != 0 {
+                mac_send::scroll(dx, dy, self.mac_pointer_state)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.wheel(delta_x, Axis::Horizontal)?;
+            self.wheel(delta_y, Axis::Vertical)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn wheel(&mut self, pixels: f64, axis: Axis) -> Result<()> {
         #[cfg(test)]
         if let Some(mock) = self.enigo.mock() {
@@ -1891,7 +2020,7 @@ impl InputController {
                 win_send::wheel(units, matches!(axis, Axis::Horizontal))?;
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let remainder = if matches!(axis, Axis::Horizontal) {
                 &mut self.scroll_remainder_x
