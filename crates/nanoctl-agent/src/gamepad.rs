@@ -531,12 +531,18 @@ impl Gamepads {
                 y,
                 ..
             } => {
-                if state.capabilities() & CAPABILITY_TOUCHPAD != 0 {
-                    state.touches[usize::from(pointer)] = match event {
-                        crate::gamepad_wire::TouchEvent::Up => None,
-                        _ => Some((x, y)),
-                    };
+                if state.capabilities() & CAPABILITY_TOUCHPAD == 0 {
+                    return Ok(());
                 }
+                let next = match event {
+                    crate::gamepad_wire::TouchEvent::Up => None,
+                    _ => Some((x, y)),
+                };
+                let touch = &mut state.touches[usize::from(pointer)];
+                if *touch == next {
+                    return Ok(());
+                }
+                *touch = next;
             }
             InputMessage::Motion {
                 sensor,
@@ -564,16 +570,18 @@ impl Gamepads {
                 {
                     state.accel = Some((timestamp_us, x, y, z));
                 }
-                _ => {}
+                _ => return Ok(()),
             },
             InputMessage::Battery {
                 state: battery_state,
                 percent,
                 ..
             } => {
-                if state.capabilities() & CAPABILITY_BATTERY != 0 {
-                    state.battery = Some((battery_state, percent));
+                let next = Some((battery_state, percent));
+                if state.capabilities() & CAPABILITY_BATTERY == 0 || state.battery == next {
+                    return Ok(());
                 }
+                state.battery = next;
             }
         }
         if let Some(pad) = &mut self.pads[slot] {
