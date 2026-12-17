@@ -2185,10 +2185,15 @@ async fn connect_once_with_direct_udp(
                         } else {
                             continue;
                         };
+                        // A busy WebSocket writer should not delay a ready UDP
+                        // backup. Keep the asynchronous fallback on backpressure.
+                        let sent = udp_copy.as_ref().is_some_and(|pkt| socket.try_send(pkt).is_ok());
                         let message = encode_websocket_control(payload, binary_ws_input);
                         let reliable = write.lock().await.send(message).await;
                         if let Some(pkt) = udp_copy {
-                            let _ = send_udp_fast(&socket, &pkt).await;
+                            if !sent {
+                                let _ = send_udp_fast(&socket, &pkt).await;
+                            }
                             if critical_input_retries.len() < 16 {
                                 let waves = if video.lost > 0 { 4 } else { 1 };
                                 critical_input_retries.push_back((pkt, waves));
