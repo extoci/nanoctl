@@ -1739,14 +1739,16 @@ pub(crate) fn is_binary_input_message(bytes: &[u8]) -> bool {
         .is_some_and(|kind| (BINARY_POINTER_MOVE..=BINARY_GAMEPAD_EXTENDED_MAX).contains(kind))
 }
 
-/// Validate with the same parser as OS dispatch before granting receiver spin.
+/// Validate with the same rules as `parse_binary_control` before granting
+/// receiver spin, without constructing `ControlMessage`, `Snapshot`, `f64`
+/// divisions, or heap-allocated `anyhow::Error`s on the 1000Hz-8000Hz hot path.
 pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
     let payload = if bytes.first() == Some(&crate::session_input::BINARY_SEQUENCED_INPUT) {
         let Some(inner) = bytes.get(5..) else {
             return false;
         };
         // Match dispatch_sequenced's critical whitelist, then validate the
-        // complete inner packet with the same parser as unwrapped input.
+        // complete inner packet with the same rules as unwrapped input.
         if !matches!(inner.first(), Some(3 | 4 | 5 | 6 | 7 | 13)) {
             return false;
         }
@@ -1754,7 +1756,88 @@ pub(crate) fn valid_udp_input(bytes: &[u8]) -> bool {
     } else {
         bytes
     };
-    matches!(parse_binary_control(payload), Ok(message) if !matches!(message, ControlMessage::Unsupported))
+    let Some(&kind) = payload.first() else {
+        return false;
+    };
+    match kind {
+        BINARY_POINTER_MOVE => payload.len() == 5,
+        BINARY_POINTER_RELATIVE => {
+            payload.len() == 5 && (payload[1] | payload[2] | payload[3] | payload[4]) != 0
+        }
+        BINARY_POINTER_BUTTON => {
+            payload.len() == 6 && (payload[1] & 0x03) <= 2 && (payload[1] & 0x3c) == 0
+        }
+        BINARY_POINTER_WHEEL => {
+            payload.len() >= 6 && {
+                let x_len = usize::from(payload[5] & 0x0f);
+                let y_len = usize::from(payload[5] >> 4);
+                let payload_len = 6 + x_len + y_len;
+                x_len <= 8
+                    && y_len <= 8
+                    && (payload.len() == payload_len
+                        || (payload.len() == payload_len + 1 && payload[payload_len] & !0x40 == 0))
+            }
+        }
+        BINARY_KEY => {
+            payload.len() >= 2 && {
+                let flags = payload[1];
+                if flags & !7 != 0 {
+                    false
+                } else if flags & BINARY_KEY_NAMED != 0 {
+                    payload.len() == 3 && binary_named_key(payload[2]).is_some()
+                } else {
+                    payload.len() > 2
+                        && payload.len() <= 34
+                        && std::str::from_utf8(&payload[2..]).is_ok()
+                }
+            }
+        }
+        BINARY_KEY_EX => {
+            payload.len() >= 4 && {
+                let flags = payload[1];
+                let code_len = usize::from(payload[2]);
+                let key_len = usize::from(payload[3]);
+                flags & !3 == 0
+                    && key_len != 0
+                    && payload.len() == 4 + code_len + key_len
+                    && std::str::from_utf8(&payload[4..4 + code_len]).is_ok()
+                    && std::str::from_utf8(&payload[4 + code_len..]).is_ok()
+            }
+        }
+        BINARY_TEXT => {
+            payload.len() >= 3 && {
+                let len = usize::from(u16::from_le_bytes([payload[1], payload[2]]));
+                payload.len() == 3 + len && std::str::from_utf8(&payload[3..]).is_ok()
+            }
+        }
+        BINARY_RELEASE | BINARY_GAMEPAD_HEARTBEAT | BINARY_PING => payload.len() == 1,
+        BINARY_GAMEPAD => {
+            payload.len() >= 3 && {
+                let mask = payload[2];
+                let count = mask.count_ones() as usize;
+                mask & !0x0f == 0
+                    && payload.len() - 3 == count * 13
+                    && (0..count).all(|i| payload[3 + i * 13 + 12] & !0x0f == 0)
+            }
+        }
+        BINARY_GAMEPAD_SPARSE => {
+            crate::gamepad::Snapshot::parse_binary(&payload[1..], true).is_ok()
+        }
+        crate::gamepad_wire::GAMEPAD_ARRIVAL_KIND
+        | crate::gamepad_wire::GAMEPAD_TOUCH_KIND
+        | crate::gamepad_wire::GAMEPAD_MOTION_KIND
+        | crate::gamepad_wire::GAMEPAD_BATTERY_KIND => {
+            crate::gamepad_wire::parse_input(payload).is_ok()
+        }
+        BINARY_DISPLAY => {
+            payload.len() >= 2 && {
+                let len = usize::from(payload[1]);
+                payload.len() == 2 + len && std::str::from_utf8(&payload[2..]).is_ok()
+            }
+        }
+        BINARY_AUDIO => false,
+        _ => false,
+    }
 }
 
 fn binary_named_key(id: u8) -> Option<&'static str> {
@@ -3706,6 +3789,60 @@ mod tests {
         }
         assert!(!valid_udp_input(&[20, 0, 0, 0, 0]));
         assert!(!valid_udp_input(&[21, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn valid_udp_input_matches_parse_binary_control_across_opcodes() {
+        let mut full_pad = vec![BINARY_GAMEPAD, 1, 0x01];
+        full_pad.extend_from_slice(&[0; 13]);
+        let mut full_pad_bad_ds4 = full_pad.clone();
+        full_pad_bad_ds4[15] = 0x10;
+        let cases: &[&[u8]] = &[
+            &[],
+            &[BINARY_POINTER_MOVE, 1, 2, 3, 4],
+            &[BINARY_POINTER_MOVE, 1, 2, 3],
+            &[BINARY_POINTER_RELATIVE, 1, 0, 0, 0],
+            &[BINARY_POINTER_RELATIVE, 0, 0, 0, 0],
+            &[BINARY_POINTER_BUTTON, 0, 1, 2, 3, 4],
+            &[BINARY_POINTER_BUTTON, 0x03, 1, 2, 3, 4],
+            &[BINARY_POINTER_BUTTON, 0x04, 1, 2, 3, 4],
+            &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0],
+            &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0, 0x40],
+            &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0, 0x01],
+            &[BINARY_POINTER_WHEEL, 0, 0, 0, 0, 0x90],
+            &[BINARY_KEY, 0, b'a'],
+            &[BINARY_KEY, BINARY_KEY_NAMED, 1],
+            &[BINARY_KEY, BINARY_KEY_NAMED, 99],
+            &[BINARY_KEY, 0, 0xff],
+            &[BINARY_KEY_EX, 0, 4, 1, b'K', b'e', b'y', b'A', b'a'],
+            &[BINARY_KEY_EX, 0, 0, 0],
+            &[BINARY_TEXT, 2, 0, b'h', b'i'],
+            &[BINARY_TEXT, 2, 0, 0xff, 0xfe],
+            &[BINARY_RELEASE],
+            &[BINARY_RELEASE, 0],
+            &full_pad,
+            &full_pad_bad_ds4,
+            &[BINARY_GAMEPAD, 1, 0x10],
+            &[BINARY_AUDIO, 1],
+            &[BINARY_GAMEPAD_HEARTBEAT],
+            &[BINARY_PING],
+            &[BINARY_DISPLAY, 2, b'd', b'1'],
+            &[BINARY_DISPLAY, 2, 0xff, 0xfe],
+            &[BINARY_GAMEPAD_SPARSE, 1, 0],
+            &[BINARY_GAMEPAD_SPARSE, 1, 1, 0],
+            &[255],
+        ];
+        for bytes in cases {
+            let expected = matches!(
+                parse_binary_control(bytes),
+                Ok(message) if !matches!(message, ControlMessage::Unsupported)
+            );
+            assert_eq!(
+                valid_udp_input(bytes),
+                expected,
+                "parity mismatch for {bytes:?}"
+            );
+        }
     }
 
     #[test]
