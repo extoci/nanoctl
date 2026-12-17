@@ -734,4 +734,111 @@ mod tests {
             );
         }
     }
+
+    #[ignore = "timing benchmark: cargo test --release --features svt-av1 retarget_frequency_ratio -- --ignored --nocapture"]
+    #[test]
+    fn retarget_frequency_ratio() {
+        let envu32 = |name, default| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let (width, height) = (envu32("RT_W", 1920), envu32("RT_H", 1080));
+        let low = envu32("RT_LOW", 8000);
+        let high = envu32("RT_HIGH", 3200);
+        let drop_mod = envu32("RT_DROP_MOD", 0); // if N>0, skip every Nth frame (encode clock keeps time)
+        let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
+        let mut encoder = SvtAv1Encoder::new(15000, 60, (width, height))
+            .expect("benchmark requires the SVT-AV1 runtime");
+        let mut total_bytes = 0usize;
+        let mut weighted_target_kbits = 0f64;
+        let mut target = low;
+        for frame in 0..300u32 {
+            if frame > 0 && frame % 15 == 0 {
+                target = if target == low { high } else { low };
+                encoder.set_bitrate(target).expect("retarget must succeed");
+            }
+            if drop_mod > 0 && frame % drop_mod == 0 {
+                // A dropped capture never reaches the encoder; the bit budget
+                // for it is simply unspent, exactly like the live pacer.
+                weighted_target_kbits += f64::from(target) / 60.0;
+                continue;
+            }
+            // When compensation is enabled, the retarget presented to the
+            // encoder is scaled by the frame-drop ratio: the library rations
+            // bits per encoded frame at bandwidth/configured-fps, so reaching
+            // the per-second target at half the frame rate needs double the
+            // configured bandwidth.
+            let compensate = std::env::var("RT_COMPENSATE").as_deref() == Ok("1");
+            let cap = std::env::var("RT_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(drop_mod);
+            let presented = if compensate && drop_mod > 0 {
+                target * cap.min(drop_mod)
+            } else {
+                target
+            };
+            if presented != target || frame == 0 {
+                encoder.set_bitrate(presented).expect("compensated retarget must succeed");
+            }
+            let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+            let encoded = encoder.encode(&image).expect("encode must succeed");
+            total_bytes += encoded.bytes.len();
+            weighted_target_kbits += f64::from(target) / 60.0;
+        }
+        let delivered_kbits = total_bytes as f64 * 8.0 / 1000.0;
+        eprintln!(
+            "continuous-retarget ratio {}x{} low={} high={} drop_mod={}: delivered {:.0} vs target {:.0} = {:.2}",
+            width, height, low, high, drop_mod,
+            delivered_kbits,
+            weighted_target_kbits,
+            delivered_kbits / weighted_target_kbits
+        );
+    }
+
+    #[ignore = "quality benchmark: cargo test --release --features svt-av1 rtc_quality_dump -- --ignored --nocapture"]
+    #[test]
+    fn rtc_quality_dump() {
+        let (width, height) = (1600u32, 1200u32);
+        let frames = 90u32;
+        let dump = std::env::var("RT_DUMP").unwrap_or_else(|_| "/tmp/rtcq".into());
+        std::fs::create_dir_all(&dump).unwrap();
+        let mut scene_src = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
+        let raw: Vec<Vec<u8>> = (0..frames).map(|_| scene_src.next_frame().to_vec()).collect();
+        let mut out = std::fs::File::create(format!("{dump}/source.rgba")).unwrap();
+        use std::io::Write;
+        for f in &raw { out.write_all(f).unwrap(); }
+        drop(out);
+        for (kbps, rtc, preset) in [(10000u32, 0u32, 8u32), (10000, 1, 8), (25000, 0, 8), (25000, 1, 8)] {
+            {
+                // SAFETY: single-threaded ignored benchmark; no other thread reads these.
+                unsafe {
+                    std::env::set_var("NANOCTL_SVT_AV1_RTC", if rtc == 1 { "1" } else { "0" });
+                    std::env::set_var("NANOCTL_SVT_AV1_PRESET", preset.to_string());
+                    std::env::remove_var("NANOCTL_SVT_AV1_ADAPTIVE");
+                }
+                let mut encoder = SvtAv1Encoder::new(kbps, 60, (width, height))
+                    .expect("benchmark requires the SVT-AV1 runtime");
+                let mut ivf = std::fs::File::create(format!("{dump}/rtc{rtc}p{preset}-{kbps}.ivf")).unwrap();
+                let mut hdr = Vec::new();
+                hdr.extend_from_slice(b"DKIF");
+                hdr.extend_from_slice(&0u16.to_le_bytes());
+                hdr.extend_from_slice(&32u16.to_le_bytes());
+                hdr.extend_from_slice(b"AV01");
+                hdr.extend_from_slice(&(width as u16).to_le_bytes());
+                hdr.extend_from_slice(&(height as u16).to_le_bytes());
+                hdr.extend_from_slice(&60u32.to_le_bytes());
+                hdr.extend_from_slice(&1u32.to_le_bytes());
+                hdr.extend_from_slice(&frames.to_le_bytes());
+                hdr.extend_from_slice(&0u32.to_le_bytes());
+                ivf.write_all(&hdr).unwrap();
+                let started = std::time::Instant::now();
+                for (i, frame) in raw.iter().enumerate() {
+                    let image = RgbaFrame::from_raw(width, height, frame.as_slice()).unwrap();
+                    let encoded = encoder.encode(&image).expect("encode must succeed");
+                    ivf.write_all(&(encoded.bytes.len() as u32).to_le_bytes()).unwrap();
+                    ivf.write_all(&(i as u64).to_le_bytes()).unwrap();
+                    ivf.write_all(&encoded.bytes).unwrap();
+                }
+                let per_frame = started.elapsed() / frames;
+                eprintln!("dumped rtc{rtc}p{preset}-{kbps}.ivf encode_mean {per_frame:?}");
+            }
+        }
+    }
 }
