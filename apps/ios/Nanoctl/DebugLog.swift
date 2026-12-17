@@ -29,19 +29,38 @@ final class AppLog: @unchecked Sendable {
 
     private let lock = NSLock()
     private var ring: [Entry] = []
+    private var oldest = 0
     private let capacity = 2_000
+    // Keep a small history of important events once periodic samples push
+    // them out of the recent log. Every entry here predates the whole ring.
+    private var earlierEvents: [Entry] = []
+    private let eventCapacity = 128
 
     func add(category: String, level: String, message: String) {
         lock.lock()
-        if ring.count >= capacity { ring.removeFirst(ring.count - capacity + 1) }
-        ring.append(Entry(date: Date(), category: category, level: level, message: message))
-        lock.unlock()
+        defer { lock.unlock() }
+        let entry = Entry(date: Date(), category: category, level: level, message: message)
+        guard ring.count == capacity else {
+            ring.append(entry)
+            return
+        }
+        let evicted = ring[oldest]
+        if evicted.category == "session" || evicted.level == "warning" || evicted.level == "error" {
+            if earlierEvents.count == eventCapacity { earlierEvents.removeFirst() }
+            earlierEvents.append(evicted)
+        }
+        ring[oldest] = entry
+        oldest = (oldest + 1) % capacity
     }
 
     func entries() -> [Entry] {
         lock.lock()
         defer { lock.unlock() }
-        return ring
+        var snapshot = earlierEvents
+        snapshot.reserveCapacity(earlierEvents.count + ring.count)
+        snapshot.append(contentsOf: ring[oldest...])
+        snapshot.append(contentsOf: ring[..<oldest])
+        return snapshot
     }
 
     func text() -> String {

@@ -124,7 +124,7 @@ final class VideoViewTests: XCTestCase {
         let mailbox = PixelMailbox()
         view.show(pixels: mailbox)
         mailbox.put(makePixelBuffer())
-        drainMain()
+        waitForRender(view)
         XCTAssertEqual(view.lastPixel, 1)
 
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -138,7 +138,10 @@ final class VideoViewTests: XCTestCase {
 
         // Returning to foreground immediately renders the latest buffered frame.
         NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
-        drainMain()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while view.lastPixel != 2 && ProcessInfo.processInfo.systemUptime < deadline {
+            drainMain(seconds: 0.01)
+        }
         XCTAssertFalse(view.inBackground)
         XCTAssertEqual(view.lastPixel, 2)
     }

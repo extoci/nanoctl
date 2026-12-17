@@ -2,6 +2,26 @@ import XCTest
 @testable import Nanoctl
 
 final class StreamDiagnosticsTests: XCTestCase {
+    func testLogPreservesSessionContextAcrossMultipleWraps() {
+        let log = AppLog()
+        log.add(category: "session", level: "info", message: "connected")
+        log.add(category: "udp", level: "warning", message: "repair")
+        log.add(category: "decoder", level: "error", message: "fault")
+        for index in 0..<4_025 {
+            log.add(category: "video", level: "info", message: String(index))
+        }
+        let recent = (2_025..<4_025).map { String($0) }
+        XCTAssertEqual(log.entries().map(\.message), ["connected", "repair", "fault"] + recent)
+    }
+
+    func testLogBoundsOlderEventsAndNeverDuplicatesRecentOnes() {
+        let log = AppLog()
+        for index in 0..<2_200 {
+            log.add(category: "udp", level: "warning", message: String(index))
+        }
+        XCTAssertEqual(log.entries().map(\.message), (72..<2_200).map { String($0) })
+    }
+
     func testOverlaySeparatesVideoNetworkAndDecoderFacts() {
         let diagnostics = StreamDiagnostics(
             transport: "DC",
