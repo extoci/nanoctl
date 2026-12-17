@@ -130,28 +130,33 @@ pub(crate) fn spawn_on_socket(
         shutdown,
         UdpSocket::recv_from,
         move |bytes, cancel| {
-            if *cancel.borrow() {
-                return false;
-            }
-            if !crate::input::valid_udp_input(bytes) || input.is_duplicate_sequenced_input(bytes) {
+            if !crate::input::valid_udp_input(bytes) {
                 return false;
             }
             let reliable =
                 bytes.first().copied() == Some(crate::session_input::BINARY_SEQUENCED_INPUT);
-            if reliable
-                && (input.try_fast_reliable_input(bytes)
-                    || input.try_fast_positioned_input(bytes, true))
-            {
-                return true;
+            if reliable {
+                if input.is_duplicate_sequenced_input(bytes) {
+                    return false;
+                }
+                if input.try_fast_reliable_input(bytes)
+                    || input.try_fast_positioned_input(bytes, true)
+                {
+                    return true;
+                }
+            } else {
+                if input.try_fast_pointer_motion(bytes) {
+                    return true;
+                }
+                if let Some(accepted) = input.try_fast_gamepad(bytes) {
+                    return accepted;
+                }
+                if input.try_fast_positioned_input(bytes, false) {
+                    return true;
+                }
             }
-            if !reliable
-                && (input.try_fast_pointer_motion(bytes)
-                    || input.try_fast_positioned_input(bytes, false))
-            {
-                return true;
-            }
-            if !reliable && let Some(accepted) = input.try_fast_gamepad(bytes) {
-                return accepted;
+            if *cancel.borrow() {
+                return false;
             }
             runtime.block_on(async {
                 tokio::select! {

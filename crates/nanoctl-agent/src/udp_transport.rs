@@ -3428,16 +3428,13 @@ impl UdpControls {
             if allow_reliable && input.try_fast_reliable_input(bytes) {
                 return true;
             }
-            if input.try_fast_positioned_input(bytes, allow_reliable) {
-                return true;
-            }
             if input.try_fast_pointer_motion(bytes) {
                 return true;
             }
             if input.try_fast_gamepad(bytes).is_some() {
                 return true;
             }
-            false
+            input.try_fast_positioned_input(bytes, allow_reliable)
         } else {
             if reliable && bytes.first() == Some(&10) {
                 // Display selection also belongs to view-only sessions.
