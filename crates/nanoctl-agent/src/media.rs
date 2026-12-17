@@ -6792,7 +6792,7 @@ mod tests {
         let mut event_idx = 0usize;
         for tick in 0..(total_secs * 60) {
             let now = start + Duration::from_millis(tick as u64 * 1000 / 60);
-            let sec = tick as u32 / 60;
+            let sec = tick / 60;
             while event_idx < decisions.len() && decisions[event_idx].0 <= sec {
                 let kbps = decisions[event_idx].1;
                 if kbps != current_kbps {
