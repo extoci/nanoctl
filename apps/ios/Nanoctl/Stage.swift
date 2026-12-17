@@ -580,20 +580,22 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    private func samples(_ touches: Set<UITouch>) -> [TouchSample] {
-        touches.map { touch in
-            let point = touch.location(in: self)
-            return TouchSample(id: ObjectIdentifier(touch).hashValue, x: point.x, y: point.y, t: touch.timestamp * 1000)
-        }
+    private func sample(_ touch: UITouch) -> TouchSample {
+        let point = touch.location(in: self)
+        return TouchSample(id: ObjectIdentifier(touch).hashValue, x: point.x, y: point.y, t: touch.timestamp * 1000)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if handleMouseButtonEvent(down: true, touches: touches, event: event) { return }
         onTouchInput?()
-        let touchSamples = samples(touches)
-        touchSamples.forEach { gestures?.down($0) }
-        if gestures?.mode == .direct, gestures?.relativeMode != true {
-            touchSamples.forEach { ripple(at: CGPoint(x: $0.x, y: $0.y)) }
+        let showRipple = gestures?.mode == .direct && gestures?.relativeMode != true
+        for touch in touches {
+            gestures?.down(sample(touch))
+        }
+        if showRipple {
+            for touch in touches {
+                ripple(at: touch.location(in: self))
+            }
         }
     }
 
@@ -620,12 +622,16 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
             updateMousePosition(mouse.location(in: self))
             return
         }
-        samples(touches).forEach { gestures?.move($0) }
+        for touch in touches {
+            gestures?.move(sample(touch))
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         if handleMouseButtonEvent(down: false, touches: touches, event: event) { return }
-        samples(touches).forEach { gestures?.up($0) }
+        for touch in touches {
+            gestures?.up(sample(touch))
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
