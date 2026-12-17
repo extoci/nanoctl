@@ -55,12 +55,12 @@ impl RelativeMouseRelay {
                     while dx != 0 || dy != 0 {
                         let sx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                         let sy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                        let bytes = encode_pointer_relative_array(sx, sy).unwrap();
-                        if session.try_send_direct_udp(&bytes) {
+                        if session.try_send_relative_direct_udp(sx, sy) {
                             dx -= i32::from(sx);
                             dy -= i32::from(sy);
                             continue;
                         }
+                        let bytes = encode_pointer_relative_array(sx, sy).unwrap();
                         let processed = RelativeInputReceipt::new(Arc::clone(&receipt_notify));
                         let command = Command::RelativeInput { bytes, processed };
                         let sent = crate::rt().block_on(async {
@@ -351,7 +351,7 @@ mod tests {
             let _relay = RelativeMouseRelay::start(deltas.clone(), session.clone()).unwrap();
             if !is_new {
                 // Force old path: condvar wakes the RelativeMouseRelay worker thread,
-                // which then calls session.try_send_direct_udp(&bytes).
+                // which then calls session.try_send_relative_direct_udp.
                 deltas.set_direct_udp(None);
             }
             // Warmup

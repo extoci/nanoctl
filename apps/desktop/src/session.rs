@@ -245,20 +245,6 @@ impl DirectUdpSlot {
         socket2::SockRef::from(&*target.socket).send(&pkt).is_ok()
     }
 
-    pub(crate) fn try_send(&self, bytes: &[u8]) -> bool {
-        let Ok(guard) = self.target.read() else {
-            return false;
-        };
-        let Some(target) = guard.as_ref() else {
-            return false;
-        };
-        if !uses_direct_udp_input(bytes, target.sequenced_wheel_input) {
-            return false;
-        }
-        let sock = socket2::SockRef::from(&*target.socket);
-        Self::send_packet_on(&sock, target.token, bytes)
-    }
-
     pub(crate) fn try_send_raw_udp(&self, bytes: &[u8]) -> bool {
         let Ok(guard) = self.target.read() else {
             return false;
@@ -422,8 +408,8 @@ impl SessionHandle {
         }
     }
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
-    pub(crate) fn try_send_direct_udp(&self, bytes: &[u8]) -> bool {
-        self.direct_udp.try_send(bytes)
+    pub(crate) fn try_send_relative_direct_udp(&self, dx: i16, dy: i16) -> bool {
+        self.direct_udp.try_send_relative(dx, dy)
     }
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub(crate) fn direct_udp_slot(&self) -> DirectUdpSlot {
