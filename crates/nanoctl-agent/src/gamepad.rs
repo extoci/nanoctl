@@ -587,6 +587,10 @@ impl Gamepads {
         for pad in self.pads.iter_mut().flatten() {
             feedback.extend(pad.target.poll_feedback());
         }
+        let has_renewals = self.feedback_renewals.iter().flatten().any(Option::is_some);
+        if feedback.is_empty() && !has_renewals {
+            return feedback;
+        }
         let now = Instant::now();
         for message in &feedback {
             let (slot, family, continuous) = match message {
@@ -972,8 +976,11 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                     .wait_ready()
                     .context("ViGEmBus Xbox 360 wait_ready")?;
                 let feedback = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let feedback_pending =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 if let Ok(notification) = target.request_notification() {
                     let feedback = std::sync::Arc::clone(&feedback);
+                    let feedback_pending = std::sync::Arc::clone(&feedback_pending);
                     let slot = _slot as u8;
                     std::mem::drop(notification.spawn_thread(move |_, data| {
                         let mut pending = feedback.lock().unwrap();
@@ -986,9 +993,14 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                             high_frequency: u16::from(data.small_motor) * 257,
                             duration_ms: 0,
                         });
+                        feedback_pending.store(true, std::sync::atomic::Ordering::Release);
                     }));
                 }
-                Ok(Box::new(Xbox360Backend { target, feedback }))
+                Ok(Box::new(Xbox360Backend {
+                    target,
+                    feedback,
+                    feedback_pending,
+                }))
             }
             PadKind::DualShock4 | PadKind::DualSense => {
                 let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
@@ -1025,6 +1037,7 @@ fn map_vigem_update(result: Result<(), vigem_client::Error>) -> Result<UpdateSta
 struct Xbox360Backend {
     target: vigem_client::Xbox360Wired<vigem_client::Client>,
     feedback: std::sync::Arc<std::sync::Mutex<Vec<FeedbackMessage>>>,
+    feedback_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(all(feature = "media", target_os = "windows"))]
@@ -1043,7 +1056,16 @@ impl GamepadBackend for Xbox360Backend {
     }
 
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
-        std::mem::take(&mut *self.feedback.lock().unwrap())
+        if !self
+            .feedback_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Vec::new();
+        }
+        let mut pending = self.feedback.lock().unwrap();
+        self.feedback_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *pending)
     }
 }
 
