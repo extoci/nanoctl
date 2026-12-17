@@ -1250,6 +1250,45 @@ async fn bind_udp_for_target(target: SocketAddr) -> Result<UdpSocket> {
     Ok(socket)
 }
 
+/// DSCP AF41 (0x22 << 2 = 0x88) for reliable control WebSocket TCP frames
+/// (sequenced key/click backups, text, gamepad feedback).
+#[cfg(not(target_os = "windows"))]
+const CONTROL_TCP_DSCP_AF41_TOS: u32 = 0x88;
+
+fn tune_control_tcp_socket(stream: &TcpStream) {
+    stream.set_nodelay(true).ok();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sock = socket2::SockRef::from(stream);
+        if let Ok(local) = stream.local_addr() {
+            if local.is_ipv4() {
+                let _ = sock.set_tos_v4(CONTROL_TCP_DSCP_AF41_TOS);
+            } else {
+                let _ = sock.set_tclass_v6(CONTROL_TCP_DSCP_AF41_TOS);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // Apple sys/socket.h: SO_NET_SERVICE_TYPE (0x1116) = NET_SERVICE_TYPE_RD (8)
+        // matches iOS URLRequest.networkServiceType = .responsiveData so reliable
+        // WebSocket key/click backups & rumble feedback avoid Best-Effort Wi-Fi queues.
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_RD: libc::c_int = 8;
+        let service_type = NET_SERVICE_TYPE_RD;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service_type).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 async fn connect_websocket<R: IntoClientRequest + Unpin>(
     request: R,
     scheme: &str,
@@ -1262,7 +1301,7 @@ async fn connect_websocket<R: IntoClientRequest + Unpin>(
     let socket = connect_tcp_fastest(host, port)
         .await
         .context("Could not reach the host")?;
-    socket.set_nodelay(true).ok();
+    tune_control_tcp_socket(&socket);
     let connector = if let Some(config) = tls_config {
         Connector::Rustls(
             config
@@ -9355,6 +9394,41 @@ mod tests {
                 assert_eq!(rc, 0);
                 assert_eq!(val, NET_SERVICE_TYPE_VO);
             }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn tune_control_tcp_socket_sets_nodelay_dscp_af41_and_macos_responsive_data() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        tune_control_tcp_socket(&client);
+        assert!(client.nodelay().unwrap());
+        assert_eq!(
+            socket2::SockRef::from(&client).tos_v4().unwrap(),
+            CONTROL_TCP_DSCP_AF41_TOS
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            const NET_SERVICE_TYPE_RD: libc::c_int = 8;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    SO_NET_SERVICE_TYPE,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(val, NET_SERVICE_TYPE_RD);
         }
     }
 }
