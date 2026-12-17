@@ -268,10 +268,16 @@ final class Session {
         }
         return nil
     }
+    private var readyConnection: Connection? {
+        guard let current = connection,
+              !current.resumePolicy.isRecovering,
+              current.host?.canControl == true,
+              current.udpConnected else { return nil }
+        return current
+    }
+
     var inputReady: Bool {
-        connection?.resumePolicy.isRecovering == false &&
-        connection?.host?.canControl == true &&
-        (connection?.udpConnected == true)
+        readyConnection != nil
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -875,15 +881,11 @@ final class Session {
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
+        guard let udp = readyConnection?.udp else { return }
         let clampedX = Int16(min(Int(Int16.max), max(Int(Int16.min), dx)))
         let clampedY = Int16(min(Int(Int16.max), max(Int(Int16.min), dy)))
         guard clampedX != 0 || clampedY != 0 else { return }
-        if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
-            udp.sendRelativeMove(dx: clampedX, dy: clampedY)
-            return
-        }
-        guard let data = MouseInput.encodeRelativeMove(dx: dx, dy: dy) else { return }
-        _ = send(data, pointer: true)
+        udp.sendRelativeMove(dx: clampedX, dy: clampedY)
     }
 
     nonisolated static func usesDirectUdpWheel(relative: Bool, sequencedWheelInput: Bool) -> Bool {
@@ -892,28 +894,26 @@ final class Session {
 
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,
                      deltaX: Double = 0, deltaY: Double = 0, relative: Bool = false) {
+        guard let current = readyConnection else { return }
         if action == "move" {
-            if inputReady, let udp = connection?.udp, connection?.udpConnected == true {
+            if let udp = current.udp {
                 udp.sendPointerMove(x: x, y: y)
-                return
             }
-            var data = Data(capacity: 5)
-            data.append(1)
-            appendPosition(&data, x: x, y: y)
-            _ = send(data, pointer: true)
             return
         }
         if action == "wheel" {
             let directUdp = Self.usesDirectUdpWheel(
                 relative: relative,
-                sequencedWheelInput: connection?.host?.capabilities.sequencedWheelInput == true
+                sequencedWheelInput: current.host?.capabilities.sequencedWheelInput == true
             )
-            if directUdp, inputReady, let udp = connection?.udp, connection?.udpConnected == true {
-                udp.sendWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
+            if directUdp {
+                if let udp = current.udp {
+                    udp.sendWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
+                }
                 return
             }
             let data = MouseInput.encodeWheel(x: x, y: y, deltaX: deltaX, deltaY: deltaY, relative: relative)
-            _ = send(data, pointer: directUdp)
+            _ = send(data, pointer: false)
             return
         }
         guard action == "down" || action == "up",
@@ -1103,35 +1103,31 @@ final class Session {
     }
 
     private func send(_ data: Data, pointer: Bool = false, gamepad: Bool = false) -> Bool {
-        guard inputReady else { return false }
-        if let udp = connection?.udp, connection?.udpConnected == true {
-            if pointer || gamepad {
-                udp.sendInput(data)
-                return true
-            }
-            let packet = criticalInputSequencer.prepare(
-                data,
-                enabled: connection?.supportsInputRecovery == true,
-                critical: SequencedInputWire.isCritical(
-                    data,
-                    allowText: connection?.host?.capabilities.sequencedTextInput == true,
-                    allowWheel: connection?.host?.capabilities.sequencedWheelInput == true
-                )
-            )
-            if let sequenced = packet.speculative {
-                // Send a best-effort second copy of this same sequence.
-                // Host deduplication prevents repeat application.
-                udp.sendInputDuplicate(sequenced)
-                if let current = connection {
-                    let waves = current.dcVideo?.hasRecentLoss() == true ? 4 : 1
-                    scheduleCriticalInputRetry(sequenced, current: current, waves: waves)
-                }
-            }
-            // The reliable copy retains its sequence even when speculation is
-            // disabled after text. It fills any earlier UDP sequence holes.
-            return sendUdpReliableControl(packet.reliable)
+        guard let current = readyConnection, let udp = current.udp else { return false }
+        if pointer || gamepad {
+            udp.sendInput(data)
+            return true
         }
-        return false
+        let capabilities = current.host?.capabilities
+        let packet = criticalInputSequencer.prepare(
+            data,
+            enabled: current.supportsInputRecovery,
+            critical: SequencedInputWire.isCritical(
+                data,
+                allowText: capabilities?.sequencedTextInput == true,
+                allowWheel: capabilities?.sequencedWheelInput == true
+            )
+        )
+        if let sequenced = packet.speculative {
+            // Send a best-effort second copy of this same sequence.
+            // Host deduplication prevents repeat application.
+            udp.sendInputDuplicate(sequenced)
+            let waves = current.dcVideo?.hasRecentLoss() == true ? 4 : 1
+            scheduleCriticalInputRetry(sequenced, current: current, waves: waves)
+        }
+        // The reliable copy retains its sequence even when speculation is
+        // disabled after text. It fills any earlier UDP sequence holes.
+        return sendUdpReliableControl(packet.reliable)
     }
 
     /// Sends delayed copies of pending sequenced input. Lossless links get one
