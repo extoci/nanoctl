@@ -169,7 +169,7 @@ final class TouchGestures {
         let previous = finger.last
         finger.last = sample
         fingers[sample.id] = finger
-        if distance(finger.start, sample) >= 10 {
+        if !moved && distance(finger.start, sample) >= 10 {
             moved = true
             clearTimer()
         }
@@ -222,12 +222,12 @@ final class TouchGestures {
         }
         guard count == 2, fingers.count == 2, var pair else { return }
         let current = pairPosition()
-        let ratio = current.distance / max(1, pair.distance)
         let dx = current.center.x - pair.center.x
         let dy = current.center.y - pair.center.y
-        let distanceDelta = abs(current.distance - pair.distance)
-        let moveDelta = hypot(dx, dy)
         if decision == .pending {
+            let ratio = current.distance / max(1, pair.distance)
+            let distanceDelta = abs(current.distance - pair.distance)
+            let moveDelta = hypot(dx, dy)
             if mode == .pinch {
                 guard distanceDelta >= 2 || moveDelta >= 2 else { return }
                 decision = .pinch
@@ -242,6 +242,7 @@ final class TouchGestures {
             consumed = true
         }
         if decision == .pinch {
+            let ratio = current.distance / max(1, pair.distance)
             let newScale = clamp(pair.zoom.scale * ratio, 1, 4)
             let nextZoom: Zoom
             if newScale < 1.02 {
@@ -339,9 +340,9 @@ final class TouchGestures {
     }
 
     private func pairPosition() -> (center: CGPoint, distance: CGFloat) {
-        let points = order.prefix(2).compactMap { fingers[$0]?.last }
-        guard points.count == 2 else { return (.zero, 0) }
-        let a = points[0], b = points[1]
+        guard order.count >= 2,
+              let a = fingers[order[0]]?.last,
+              let b = fingers[order[1]]?.last else { return (.zero, 0) }
         return (CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), hypot(a.x - b.x, a.y - b.y))
     }
 
