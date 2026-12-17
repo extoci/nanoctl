@@ -1805,8 +1805,15 @@ async fn connect_once_with_direct_udp(
             let mut schedule = GamepadRecoverySchedule::new(Instant::now());
             let input_events = gamepads.input_events();
             let mut tick = tokio::time::interval(Duration::from_millis(16));
+            let mut armed_wake_at = schedule.next_deadline();
+            let recovery_sleep = tokio::time::sleep_until(armed_wake_at.into());
+            tokio::pin!(recovery_sleep);
             loop {
                 let wake_at = schedule.next_deadline();
+                if wake_at != armed_wake_at {
+                    armed_wake_at = wake_at;
+                    recovery_sleep.as_mut().reset(wake_at.into());
+                }
                 tokio::select! {
                     _ = stop_gp.changed() => break,
                     Ok(feedback) = feedback_rx.recv() => {
@@ -1815,7 +1822,7 @@ async fn connect_once_with_direct_udp(
                     }
                     _ = tick.tick() => {}
                     Ok(()) = input_events.recv() => {}
-                    _ = tokio::time::sleep_until(wake_at.into()), if !last_snapshot.is_empty() => {}
+                    _ = &mut recovery_sleep, if !last_snapshot.is_empty() => {}
                 }
                 {
                     let now = Instant::now();
