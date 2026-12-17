@@ -242,6 +242,26 @@ fn display_capabilities() -> Vec<DisplayCapability> {
 }
 
 pub async fn doctor(config: &AgentConfig) -> DoctorReport {
+    let status = crate::tailnet::real(&config.tailnet).status().await;
+    doctor_with_status(config, "tailnet", status)
+}
+
+/// Avoid a second status query on the viewer's five-second export deadline.
+/// The server resets its snapshot to the default node on poll failure.
+pub fn viewer_doctor(config: &AgentConfig, node: crate::tailnet::Node) -> DoctorReport {
+    let status = if node == crate::tailnet::Node::default() {
+        Err(anyhow::anyhow!("no current server status"))
+    } else {
+        Ok(node)
+    };
+    doctor_with_status(config, "tailnet (server snapshot)", status)
+}
+
+fn doctor_with_status(
+    config: &AgentConfig,
+    status_name: &'static str,
+    status: anyhow::Result<crate::tailnet::Node>,
+) -> DoctorReport {
     let mut checks = Vec::new();
     checks.push(DoctorCheck {
         name: "configuration",
@@ -261,7 +281,6 @@ pub async fn doctor(config: &AgentConfig) -> DoctorReport {
             Err(error) => error.to_string(),
         },
     });
-    let status = crate::tailnet::real(&config.tailnet).status().await;
     if let Ok(node) = &status {
         let tls = crate::tls::inspect(&config.tailnet, node);
         checks.push(DoctorCheck {
@@ -271,7 +290,7 @@ pub async fn doctor(config: &AgentConfig) -> DoctorReport {
         });
     }
     checks.push(DoctorCheck {
-        name: "tailnet",
+        name: status_name,
         ok: status.is_ok(),
         detail: match status {
             Ok(node) => format!(

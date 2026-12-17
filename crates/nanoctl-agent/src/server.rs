@@ -745,12 +745,14 @@ async fn debug_report(
     headers: HeaderMap,
 ) -> Response {
     match state.authenticate(peer, &headers, false, tls).await {
-        Ok((_, true)) => (
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            crate::diagnostics::report(&state.config, None, crate::diagnostics::REPORT_LOG_LINES)
-                .await,
-        )
-            .into_response(),
+        Ok((_, true)) => {
+            let node = state.node.read().await.clone();
+            (
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                crate::diagnostics::viewer_report(&state.config, node).await,
+            )
+                .into_response()
+        }
         Ok((identity, false)) => forbidden(anyhow::anyhow!(
             "identity={}: the debug report requires control permission",
             identity.login

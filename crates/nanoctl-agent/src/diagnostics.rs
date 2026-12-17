@@ -521,6 +521,21 @@ pub fn now() -> String {
 /// A Markdown report a user can paste to a person or coding agent: build, OS, readiness,
 /// encoder/codec/display capabilities, redacted configuration, and recent agent logs.
 pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usize) -> String {
+    let doctor = crate::platform::doctor(config).await;
+    format_report(config, config_path, lines, doctor).await
+}
+
+pub async fn viewer_report(config: &AgentConfig, node: crate::tailnet::Node) -> String {
+    let doctor = crate::platform::viewer_doctor(config, node);
+    format_report(config, None, REPORT_LOG_LINES, doctor).await
+}
+
+async fn format_report(
+    config: &AgentConfig,
+    config_path: Option<&Path>,
+    lines: usize,
+    doctor: crate::platform::DoctorReport,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# nanoctl debug report\n");
     let _ = writeln!(
@@ -546,7 +561,6 @@ pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usi
         config.quality.max_fps
     );
 
-    let doctor = crate::platform::doctor(config).await;
     let _ = writeln!(
         out,
         "\n## Doctor ({})\n",
@@ -762,6 +776,20 @@ garbage";
             ]
         );
         assert_eq!(warnings(text, 1).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn viewer_report_uses_the_server_snapshot_and_reports_poll_failure() {
+        let config = AgentConfig::default();
+        let node = crate::tailnet::Node {
+            ips: vec!["100.64.0.1".parse().unwrap()],
+            ..Default::default()
+        };
+        let current = viewer_report(&config, node).await;
+        assert!(current.contains("ok tailnet (server snapshot): running; IPs=[100.64.0.1]"));
+        let missing = viewer_report(&config, Default::default()).await;
+        assert!(missing.contains("FAIL tailnet (server snapshot): no current server status"));
+        assert!(missing.contains("## Recent agent log"));
     }
 
     #[tokio::test]
