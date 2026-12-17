@@ -19,6 +19,7 @@ unsafe extern "C" {
         library: *const c_void,
     ) -> *mut c_void;
     fn nano_svt_av1_close(context: *mut c_void);
+    fn nano_svt_av1_set_bitrate(context: *mut c_void, kbps: c_int) -> c_int;
     fn nano_svt_av1_encode(
         context: *mut c_void,
         y: *const u8,
@@ -201,6 +202,18 @@ impl Active {
         })
     }
 
+    fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
+        let kbps = target_kbps
+            .try_into()
+            .context("SVT-AV1 bitrate overflows")?;
+        // SAFETY: the handle is a live encoder; the shim queues the retarget
+        // onto the next input frame.
+        if unsafe { nano_svt_av1_set_bitrate(self.handle.as_ptr(), kbps) } != 0 {
+            bail!("SVT-AV1 rejected the bitrate retarget");
+        }
+        Ok(())
+    }
+
     fn encode(&mut self, yuv: &I420Frame, pts: i64, keyframe: bool) -> Result<Vec<u8>> {
         if yuv.dimensions() != (self.dimensions.0 as usize, self.dimensions.1 as usize) {
             bail!("I420 buffer does not match SVT-AV1 dimensions");
@@ -340,16 +353,19 @@ impl FrameEncoder for SvtAv1Encoder {
         if target_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // Construct first so a rejected configuration leaves the stream usable.
-        self.active = Active::new(
-            self.active.dimensions,
-            target_kbps,
-            self.max_fps,
-            self.adaptive.current,
-            self.active.bt709,
-        )?;
+        // Non-RTC encoders require a rebuild. Construct first so a rejected
+        // configuration leaves the current stream and any queued rate intact.
+        if self.active.set_bitrate(target_kbps).is_err() {
+            self.active = Active::new(
+                self.active.dimensions,
+                target_kbps,
+                self.max_fps,
+                self.adaptive.current,
+                self.active.bt709,
+            )?;
+            self.force_idr = true;
+        }
         self.bitrate_kbps = target_kbps;
-        self.force_idr = true;
         Ok(())
     }
 
@@ -393,6 +409,10 @@ impl FrameEncoder for SvtAv1Encoder {
 mod tests {
     use super::*;
 
+    // SVT 4.2 can stall or crash when the test runner initializes multiple
+    // native encoders with different configurations at once.
+    static NATIVE_ENCODER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn preset_scales_with_resolution() {
         assert_eq!(resolution_preset((1280, 720), false), 8);
@@ -418,6 +438,7 @@ mod tests {
     /// it is not, so machines without the library still run the test suite.
     #[test]
     fn encodes_parseable_temporal_units_with_forced_keyframes() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
         let (width, height) = (64, 64);
         let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
             Ok(encoder) => encoder,
@@ -459,6 +480,7 @@ mod tests {
 
     #[test]
     fn bitrate_retarget_keeps_encoding() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
         let (width, height) = (64, 64);
         let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
             Ok(encoder) => encoder,
@@ -479,14 +501,48 @@ mod tests {
         assert!(encoder.color_convert_ns() > previous);
         encoder
             .set_bitrate(1200)
-            .expect("bitrate reinit must succeed");
+            .expect("bitrate retarget must succeed");
         let rgba = moving_frame(width, height, 7);
         let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
         let encoded = encoder
             .encode(&image)
-            .expect("post-reinit encode must succeed");
+            .expect("post-retarget encode must succeed");
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
-        assert!(info.coded_keyframe, "reinit must restart with a keyframe");
+        assert_eq!(info.coded_keyframe, !realtime((width, height)));
+    }
+
+    #[test]
+    fn full_hd_retarget_preserves_the_reference_chain_in_rtc_mode() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
+        let (width, height) = (1920, 1080);
+        let mut encoder = match SvtAv1Encoder::new(500, 60, (width, height)) {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        };
+        for frame in 0..4u32 {
+            let rgba = moving_frame(width, height, frame);
+            let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+            encoder.encode(&image).expect("encode must succeed");
+        }
+        encoder.set_bitrate(800).unwrap();
+        encoder.set_bitrate(1200).unwrap();
+        assert!(encoder.set_bitrate(u32::MAX / 1000 + 1).is_err());
+        assert_eq!(encoder.bitrate_kbps, 1200);
+        let rgba = moving_frame(width, height, 4);
+        let image = crate::display::RgbaFrame::from_raw(width, height, &rgba).unwrap();
+        let encoded = encoder
+            .encode(&image)
+            .expect("post-retarget encode must succeed");
+        let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
+        assert_eq!(info.coded_keyframe, !realtime((width, height)));
+        encoder.force_keyframe();
+        encoder.set_bitrate(900).unwrap();
+        let requested = encoder.encode(&image).unwrap();
+        assert!(
+            crate::codec::inspect_av1_access_unit(&requested.bytes)
+                .unwrap()
+                .coded_keyframe
+        );
     }
 
     #[test]
@@ -618,6 +674,7 @@ mod tests {
 
     #[test]
     fn bitrate_change_preserves_selected_preset_and_keyframes_skip_feedback() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
         let Ok(mut encoder) = SvtAv1Encoder::new(500, 60, (64, 64)) else {
             return;
         };
@@ -640,7 +697,10 @@ mod tests {
     #[test]
     #[ignore = "timing benchmark: cargo test --release --features svt-av1 bitrate_retarget_cost -- --ignored --nocapture"]
     fn bitrate_retarget_cost() {
-        // Measure the synchronous rebuild and the first keyframe separately.
+        let _guard = NATIVE_ENCODER.lock().unwrap();
+        // Measure the retarget call and the following frame separately. In-place
+        // reconfiguration makes both cheap; the reconstruction they replaced
+        // cost the rebuild plus a forced keyframe encode.
         // Generate input outside both timed sections.
         let (width, height) = (1920, 1080);
         let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
@@ -661,10 +721,174 @@ mod tests {
                 .expect("post-retarget encode must succeed");
             let first_elapsed = first_started.elapsed();
             let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
-            assert!(info.coded_keyframe, "missing keyframe at {target} kbps");
+            assert_eq!(info.coded_keyframe, !realtime((width, height)));
             eprintln!(
-                "retarget to {target} kbps: reinit {retarget_elapsed:?}, first encode {first_elapsed:?}, keyframe {} bytes",
+                "retarget to {target} kbps: reconfigure {retarget_elapsed:?}, first encode {first_elapsed:?}, frame {} bytes",
                 encoded.bytes.len()
+            );
+        }
+    }
+
+    #[ignore = "timing benchmark: cargo test --release --features svt-av1 retarget_frequency_ratio -- --ignored --nocapture"]
+    #[test]
+    fn retarget_frequency_ratio() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
+        let envu32 = |name, default| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (width, height) = (envu32("RT_W", 1920), envu32("RT_H", 1080));
+        let low = envu32("RT_LOW", 3200);
+        let high = envu32("RT_HIGH", 8000);
+        let drop_mod = envu32("RT_DROP_MOD", 0); // if N>0, skip every Nth frame (encode clock keeps time)
+        // Dropping one in N leaves N-1 frames to spend N frames' budget.
+        let multiplier = if drop_mod > 1 && std::env::var("RT_COMPENSATE").as_deref() == Ok("1") {
+            (f64::from(drop_mod) / f64::from(drop_mod - 1))
+                .min(f64::from(envu32("RT_CAP", 2).max(1)))
+        } else {
+            1.0
+        };
+        let mut scene = crate::bench_content::GamingScene::new(width as usize, height as usize, 1);
+        let mut encoder = SvtAv1Encoder::new(high, 60, (width, height))
+            .expect("benchmark requires the SVT-AV1 runtime");
+        let mut total_bytes = 0usize;
+        let mut weighted_target_kbits = 0f64;
+        for frame in 0..300u32 {
+            let target = if (frame / 15).is_multiple_of(2) {
+                high
+            } else {
+                low
+            };
+            weighted_target_kbits += f64::from(target) / 60.0;
+            let rgba = scene.next_frame();
+            if drop_mod > 0 && frame.is_multiple_of(drop_mod) {
+                continue;
+            }
+            let presented = (f64::from(target) * multiplier).round() as u32;
+            encoder
+                .set_bitrate(presented)
+                .expect("retarget must succeed");
+            let image = RgbaFrame::from_raw(width, height, rgba).unwrap();
+            let encoded = encoder.encode(&image).expect("encode must succeed");
+            total_bytes += encoded.bytes.len();
+        }
+        let delivered_kbits = total_bytes as f64 * 8.0 / 1000.0;
+        eprintln!(
+            "continuous-retarget ratio {}x{} low={} high={} drop_mod={}: delivered {:.0} vs target {:.0} = {:.2}",
+            width,
+            height,
+            low,
+            high,
+            drop_mod,
+            delivered_kbits,
+            weighted_target_kbits,
+            delivered_kbits / weighted_target_kbits
+        );
+    }
+
+    /// Replay gaming and scrolling at changing rates and save the encoded frames
+    /// for inspection with ffprobe. Use RH_SCENARIO=drop for a sustained cut.
+    #[ignore = "replay harness"]
+    #[test]
+    fn replay_harness() {
+        use std::io::Write;
+        let _guard = NATIVE_ENCODER.lock().unwrap();
+        let envu32 = |name, default| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let (width, height) = (1920u32, 1080u32);
+        let frames = envu32("RH_FRAMES", 600u32);
+        let scenario = std::env::var("RH_SCENARIO").unwrap_or_else(|_| "hunting".into());
+        let dump = std::env::var_os("RH_DUMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("nanoctl-replay"));
+        assert!(matches!(scenario.as_str(), "drop" | "hunting"));
+        std::fs::create_dir_all(&dump).unwrap();
+        for scene_kind in [
+            crate::bench_content::SceneKind::Gaming,
+            crate::bench_content::SceneKind::TextScroll,
+        ] {
+            let scene_name = format!("{scene_kind:?}").to_lowercase();
+            let mut scene = crate::bench_content::BenchScene::new(
+                scene_kind,
+                width as usize,
+                height as usize,
+                1,
+            );
+            let initial = 4000u32;
+            let mut encoder = SvtAv1Encoder::new(initial, 60, (width, height))
+                .expect("benchmark requires the SVT-AV1 runtime");
+            let rate_at = |frame: u32| -> u32 {
+                match scenario.as_str() {
+                    // reviewer shape: single drop at frame 3
+                    "drop" => {
+                        if frame < 3 {
+                            4000
+                        } else {
+                            500
+                        }
+                    }
+                    // oscillating hunting: retarget every 15 frames (live cadence)
+                    _ => {
+                        if frame < 3 {
+                            4000
+                        } else if (frame / 15).is_multiple_of(2) {
+                            2000
+                        } else {
+                            3500
+                        }
+                    }
+                }
+            };
+            let mut last_rate = 0u32;
+            let mut ivf =
+                std::fs::File::create(dump.join(format!("{scene_name}-{scenario}.ivf"))).unwrap();
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(b"DKIF");
+            hdr.extend_from_slice(&0u16.to_le_bytes());
+            hdr.extend_from_slice(&32u16.to_le_bytes());
+            hdr.extend_from_slice(b"AV01");
+            hdr.extend_from_slice(&(width as u16).to_le_bytes());
+            hdr.extend_from_slice(&(height as u16).to_le_bytes());
+            hdr.extend_from_slice(&60u32.to_le_bytes());
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            hdr.extend_from_slice(&frames.to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            ivf.write_all(&hdr).unwrap();
+            let mut total_bytes = 0usize;
+            let mut backlog_bytes = 0.0f64;
+            let mut max_backlog_ms = 0.0f64;
+            for frame in 0..frames {
+                let rate = rate_at(frame);
+                if rate != last_rate {
+                    encoder.set_bitrate(rate).expect("retarget");
+                    last_rate = rate;
+                }
+                let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+                let encoded = encoder.encode(&image).expect("encode");
+                ivf.write_all(&(encoded.bytes.len() as u32).to_le_bytes())
+                    .unwrap();
+                ivf.write_all(&(frame as u64).to_le_bytes()).unwrap();
+                ivf.write_all(&encoded.bytes).unwrap();
+                total_bytes += encoded.bytes.len();
+                // FIFO queue sim at the current rate: byte budget per frame period
+                let budget = f64::from(rate) * 1000.0 / 8.0 / 60.0;
+                backlog_bytes = (backlog_bytes + encoded.bytes.len() as f64 - budget).max(0.0);
+                let backlog_ms = backlog_bytes * 8.0 / (f64::from(rate) * 1000.0 / 1000.0);
+                max_backlog_ms = max_backlog_ms.max(backlog_ms);
+            }
+            eprintln!(
+                "replay {} {}: total_bytes={} max_backlog_ms={:.0} end_backlog_ms={:.0}",
+                scene_name,
+                scenario,
+                total_bytes,
+                max_backlog_ms,
+                backlog_bytes * 8.0 / (f64::from(last_rate) * 1000.0 / 1000.0)
             );
         }
     }
