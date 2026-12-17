@@ -175,23 +175,28 @@ final class KeyboardForwarder {
 
     @discardableResult
     func press(_ key: UIKey, down: Bool) -> Bool {
-        guard let remote = RemoteKey(key) else { return false }
+        let keyCode = key.keyCode
         if down {
-            if let held = pressed[key.keyCode] {
+            if let held = pressed[keyCode] {
                 // The host synthesizes typematic input locally. Repeat
                 // datagrams only prove that the viewer is still holding the
                 // key, so throttle them like the web viewer. Reuse the initial
                 // key identity even if modifiers changed while the key stayed down.
                 let now = Date.timeIntervalSinceReferenceDate
-                if now - (repeatSentAt[key.keyCode] ?? 0) < 1.0 { return true }
-                repeatSentAt[key.keyCode] = now
+                if now - (repeatSentAt[keyCode] ?? 0) < 1.0 { return true }
+                repeatSentAt[keyCode] = now
                 return sendKey(true, held, true)
             }
-            pressed[key.keyCode] = remote
+            guard let remote = RemoteKey(key) else { return false }
+            pressed[keyCode] = remote
             return sendKey(true, remote, false)
         }
-        repeatSentAt.removeValue(forKey: key.keyCode)
-        let release = pressed.removeValue(forKey: key.keyCode) ?? remote
+        if !repeatSentAt.isEmpty {
+            repeatSentAt.removeValue(forKey: keyCode)
+        }
+        guard let release = pressed.removeValue(forKey: keyCode) ?? RemoteKey(key) else {
+            return false
+        }
         return sendKey(false, release, false)
     }
 
@@ -311,15 +316,16 @@ final class KeyboardInputView: UIView, UIKeyInput {
     private enum PressPhase { case began, ended, cancelled }
 
     private func forward(_ presses: Set<UIPress>, event: UIPressesEvent?, phase: PressPhase) {
-        var remaining = Set<UIPress>()
+        var remaining: Set<UIPress>?
         let down = phase == .began
         for press in presses {
             guard let key = press.key, forwarder.press(key, down: down) else {
-                remaining.insert(press)
+                if remaining == nil { remaining = [] }
+                remaining?.insert(press)
                 continue
             }
         }
-        guard !remaining.isEmpty else { return }
+        guard let remaining, !remaining.isEmpty else { return }
         switch phase {
         case .began: super.pressesBegan(remaining, with: event)
         case .ended: super.pressesEnded(remaining, with: event)

@@ -478,28 +478,30 @@ final class Stage: UIView {
 
     private enum KeyPressPhase { case began, ended, cancelled }
 
-    private func forwardKeyPresses(_ presses: Set<UIPress>, with event: UIPressesEvent?, phase: KeyPressPhase) {
-        let forwardSuper: (Set<UIPress>) -> Void = { remaining in
-            switch phase {
-            case .began: super.pressesBegan(remaining, with: event)
-            case .ended: super.pressesEnded(remaining, with: event)
-            case .cancelled: super.pressesCancelled(remaining, with: event)
-            }
+    private func forwardSuperPresses(_ remaining: Set<UIPress>, with event: UIPressesEvent?, phase: KeyPressPhase) {
+        switch phase {
+        case .began: super.pressesBegan(remaining, with: event)
+        case .ended: super.pressesEnded(remaining, with: event)
+        case .cancelled: super.pressesCancelled(remaining, with: event)
         }
+    }
+
+    private func forwardKeyPresses(_ presses: Set<UIPress>, with event: UIPressesEvent?, phase: KeyPressPhase) {
         guard desktop?.session.inputReady == true else {
-            forwardSuper(presses)
+            forwardSuperPresses(presses, with: event, phase: phase)
             return
         }
-        var remaining = Set<UIPress>()
+        var remaining: Set<UIPress>?
         let down = phase == .began
         for press in presses {
             guard let key = press.key, keyboardForwarder.press(key, down: down) else {
-                remaining.insert(press)
+                if remaining == nil { remaining = [] }
+                remaining?.insert(press)
                 continue
             }
         }
-        guard !remaining.isEmpty else { return }
-        forwardSuper(remaining)
+        guard let remaining, !remaining.isEmpty else { return }
+        forwardSuperPresses(remaining, with: event, phase: phase)
     }
 
     /// The letterboxed video rect in surface coordinates, including zoom.
