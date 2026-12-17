@@ -115,11 +115,14 @@ final class DCVideoReceiver {
     static let pendingByteLimit = 2 * 1024 * 1024
     private static let maxFecShardLength = 1162
 
-    private struct PendingFrame {
+    // Confined to the receiver queue. Mutate the same frame for every packet
+    // so the pending dictionary doesn't force a copy of the fragment array.
+    private final class PendingFrame {
         let isKey: Bool
         let parts: Int
         var got: [Data?]
-        var n: Int
+        var n = 0
+        var firstMissing = 0
         let firstSeen: CFAbsoluteTime
         var lastSeen: CFAbsoluteTime
         var highestPart: Int
@@ -129,6 +132,15 @@ final class DCVideoReceiver {
         var payloadBytes = 0
 
         var storageBytes: Int { payloadBytes + got.count * MemoryLayout<Data?>.stride }
+
+        init(isKey: Bool, parts: Int, now: CFAbsoluteTime) {
+            self.isKey = isKey
+            self.parts = parts
+            got = [Data?](repeating: nil, count: parts)
+            firstSeen = now
+            lastSeen = now
+            highestPart = 0
+        }
     }
 
     private var expectedSeq: UInt32?
@@ -615,15 +627,7 @@ final class DCVideoReceiver {
 
         if parts > 1 {
             let now = CFAbsoluteTimeGetCurrent()
-            var entry = pending[seq] ?? PendingFrame(
-                isKey: isKey,
-                parts: parts,
-                got: [Data?](repeating: nil, count: parts),
-                n: 0,
-                firstSeen: now,
-                lastSeen: now,
-                highestPart: part
-            )
+            let entry = pending[seq] ?? PendingFrame(isKey: isKey, parts: parts, now: now)
             guard entry.parts == parts, entry.isKey == isKey, part < entry.got.count else { return }
             firstSeen = entry.firstSeen
             entry.lastSeen = now
@@ -633,9 +637,9 @@ final class DCVideoReceiver {
                 entry.n += 1
                 entry.payloadBytes += chunk.count
             }
-            updateHoleExposure(&entry, at: now)
+            updateHoleExposure(entry, at: now)
             if entry.n < parts {
-                if let recovered = tryFecRecover(&entry) {
+                if let recovered = tryFecRecover(entry) {
                     pending.removeValue(forKey: seq)
                     repairRequests.removeValue(forKey: seq)
                     stats.fecRecovered += 1
@@ -657,9 +661,12 @@ final class DCVideoReceiver {
         deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk, parts: parts, firstSeen: firstSeen)
     }
 
-    private func updateHoleExposure(_ entry: inout PendingFrame, at now: CFAbsoluteTime) {
-        guard let firstMissing = entry.got.firstIndex(where: { $0 == nil }),
-              entry.highestPart >= firstMissing + 3 else {
+    private func updateHoleExposure(_ entry: PendingFrame, at now: CFAbsoluteTime) {
+        // Received slots never become empty again. Scan each filled slot once.
+        while entry.firstMissing < entry.parts, entry.got[entry.firstMissing] != nil {
+            entry.firstMissing += 1
+        }
+        guard entry.highestPart >= entry.firstMissing + 3 else {
             entry.holeExposedAt = nil
             return
         }
@@ -680,7 +687,7 @@ final class DCVideoReceiver {
         }
     }
 
-    private func tryFecRecover(_ entry: inout PendingFrame) -> Data? {
+    private func tryFecRecover(_ entry: PendingFrame) -> Data? {
         let missingCount = entry.parts - entry.n
         guard missingCount > 0,
               entry.fecParityCount > 0,
@@ -724,15 +731,7 @@ final class DCVideoReceiver {
         }
 
         let now = CFAbsoluteTimeGetCurrent()
-        var entry = pending[seq] ?? PendingFrame(
-            isKey: isKey,
-            parts: parts,
-            got: [Data?](repeating: nil, count: parts),
-            n: 0,
-            firstSeen: now,
-            lastSeen: now,
-            highestPart: 0
-        )
+        let entry = pending[seq] ?? PendingFrame(isKey: isKey, parts: parts, now: now)
         guard entry.parts == parts, entry.isKey == isKey,
               entry.fecParityCount == 0 || entry.fecParityCount == parityCount else { return }
         entry.lastSeen = now
@@ -741,8 +740,8 @@ final class DCVideoReceiver {
             entry.fecShards[parityIdx] = data[(base + 10)..<data.endIndex]
             entry.payloadBytes += data.count - 10
         }
-        updateHoleExposure(&entry, at: now)
-        if let recovered = tryFecRecover(&entry) {
+        updateHoleExposure(entry, at: now)
+        if let recovered = tryFecRecover(entry) {
             pending.removeValue(forKey: seq)
             repairRequests.removeValue(forKey: seq)
             stats.fecRecovered += 1

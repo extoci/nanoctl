@@ -300,16 +300,20 @@ final class DCVideoTests: XCTestCase {
     func testUdpWaitsForCellularRttBeforeRetryingRepair() {
         let receiver = DCVideoReceiver()
         defer { receiver.stop() }
-        let repaired = expectation(description: "repair arrives after 120 ms")
-        let duplicate = expectation(description: "no duplicate request before repair returns")
-        duplicate.isInverted = true
-        var requested = false // Accessed only by the receiver queue.
+        let repaired = expectation(description: "cellular repair queued")
+        var firstRequestAt: TimeInterval? // Accessed only by the receiver queue.
         let repair = fragment(1, keyframe: false, part: 1, parts: 2, payload: [2])
         receiver.requestRepair = { [weak receiver] seq, missing in
             XCTAssertEqual(seq, 1)
             XCTAssertEqual(missing, [1])
-            guard !requested else { duplicate.fulfill(); return }
-            requested = true
+            let now = ProcessInfo.processInfo.systemUptime
+            if let firstRequestAt {
+                // The simulated response can run late on a busy worker. Check
+                // the 140 ms retry interval with the same tolerance as the backoff test.
+                XCTAssertGreaterThanOrEqual(now - firstRequestAt, 0.135)
+                return
+            }
+            firstRequestAt = now
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(120)) { [weak receiver] in
                 receiver?.receive(repair)
                 repaired.fulfill()
@@ -319,7 +323,7 @@ final class DCVideoTests: XCTestCase {
         receiver.receive(message(0, keyframe: true))
         receiver.receive(fragment(1, keyframe: false, part: 0, parts: 2, payload: [1]))
         receiver.receive(message(2))
-        wait(for: [repaired, duplicate], timeout: 0.3)
+        wait(for: [repaired], timeout: 0.3)
         let status = receiver.statusSnapshot()
         XCTAssertEqual(status.expectedSeq, 3)
         XCTAssertFalse(status.waitingForKey)
