@@ -13,6 +13,14 @@ final class DirectUdpTransportSlot: @unchecked Sendable {
     private struct State {
         var udp: UdpTransport?
         var directWheel = false
+        var gamepadAllowed = false
+        var gamepadExtended = false
+        var gamepadSequence: UInt8 = 0
+
+        mutating func reserveSequence() -> UInt8 {
+            defer { gamepadSequence &+= 1 }
+            return gamepadSequence
+        }
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -25,8 +33,66 @@ final class DirectUdpTransportSlot: @unchecked Sendable {
         lock.withLock { $0.directWheel ? $0.udp : nil }
     }
 
-    func set(_ udp: UdpTransport?, directWheel: Bool = false) {
-        lock.withLock { $0 = State(udp: udp, directWheel: directWheel) }
+    func set(_ udp: UdpTransport?, directWheel: Bool = false, gamepadAllowed: Bool = false, gamepadExtended: Bool = false) {
+        lock.withLock {
+            $0.udp = udp
+            $0.directWheel = directWheel
+            $0.gamepadAllowed = gamepadAllowed
+            $0.gamepadExtended = gamepadExtended
+        }
+    }
+
+    func resetGamepadSequence() {
+        lock.withLock { $0.gamepadSequence = 0 }
+    }
+
+    /// Atomically reserves and advances the shared monotonic gamepad sequence
+    /// number so MainActor full/fallback sends and off-main sparse UDP sends
+    /// can never assign the same sequence to two reports.
+    func reserveGamepadSequence() -> UInt8 {
+        lock.withLock { $0.reserveSequence() }
+    }
+
+    private let samples = OSAllocatedUnfairLock(initialState: GamepadSamples())
+
+    func recordGamepad(_ report: GamepadMessage, sequence: UInt8, bytes: Int, sparse: Bool, accepted: Bool) {
+        samples.withLock { $0.record(report, sequence: sequence, bytes: bytes, sparse: sparse, accepted: accepted) }
+    }
+
+    func flushGamepadSamples() {
+        var window = samples.withLock { samples in
+            defer { samples = GamepadSamples() }
+            return samples
+        }
+        window.flush()
+    }
+
+    func sendSparseGamepad(_ report: GamepadMessage) -> Bool {
+        guard !report.pads.isEmpty, report.pads.count <= 4 else { return false }
+        let target: (UdpTransport, UInt8)? = lock.withLock { state in
+            guard state.gamepadAllowed, let udp = state.udp else { return nil }
+            return (udp, state.reserveSequence())
+        }
+        guard let (udp, sequence) = target else { return false }
+        let bytes = udp.sendSparseGamepad(report, sequence: sequence)
+        recordGamepad(report, sequence: sequence, bytes: bytes ?? 0, sparse: true, accepted: bytes != nil)
+        return bytes != nil
+    }
+
+    /// Sends a DualSense/DualShock IMU sample straight over UDP from a
+    /// `.userInteractive` controller queue without hopping to `MainActor`.
+    func sendGamepadMotion(slot: UInt8, sensor: GamepadSensor,
+                           timestampUs: UInt32, x: Float, y: Float, z: Float) -> Bool {
+        guard GamepadExtendedWire.validSlot(slot), x.isFinite, y.isFinite, z.isFinite else {
+            return false
+        }
+        let udp: UdpTransport? = lock.withLock { state in
+            guard state.gamepadAllowed, state.gamepadExtended else { return nil }
+            return state.udp
+        }
+        guard let udp else { return false }
+        udp.sendGamepadMotion(slot: slot, sensor: sensor, timestampUs: timestampUs, x: x, y: y, z: z)
+        return true
     }
 }
 
@@ -203,8 +269,6 @@ final class Session {
     private var viewportHeight: Int?
     private var lastSentDisplayMaxFps: Int?
     private var sceneObservers: [NSObjectProtocol] = []
-    private var gamepadSamples = GamepadSamples()
-    private var gamepadSequence: UInt8 = 0
     private var criticalInputSequencer = CriticalInputSequencer()
     private var criticalInputRetries = CriticalInputRetryQueue()
     private var criticalInputRetryTask: Task<Void, Never>?
@@ -385,7 +449,7 @@ final class Session {
 
     /// The last endpoint survives disconnect. Fetch only on explicit export.
     func debugReport(controllers: [GamepadStatus]) async -> DebugReport {
-        gamepadSamples.flush()
+        directUdpSlot.flushGamepadSamples()
         let devices = controllers.map {
             "Controller \($0.slot) \($0.recognition) → \($0.hostDevice) · \($0.batteryLabel) · \($0.capabilities.joined(separator: ", "))"
         }
@@ -531,7 +595,7 @@ final class Session {
         selectedAudioOutput = nil
         selectedDisplayId = nil
         lastSentDisplayMaxFps = nil
-        gamepadSequence = 0
+        directUdpSlot.resetGamepadSequence()
         criticalInputSequencer = CriticalInputSequencer()
         statsLine = ""
         onChange?()
@@ -737,7 +801,7 @@ final class Session {
     }
 
     private func teardown() {
-        gamepadSamples.flush()
+        directUdpSlot.flushGamepadSamples()
         criticalInputRetryTask?.cancel()
         criticalInputRetryTask = nil
         criticalInputRetries.removeAll()
@@ -772,8 +836,12 @@ final class Session {
         pixelMailbox.put(nil)
     }
 
+    var canSendGamepadNow: Bool {
+        gamepadAllowed && inputReady
+    }
+
     @discardableResult
-    func sendGamepad(_ report: GamepadMessage, sparse: Bool = false) -> Bool {
+    func sendGamepad(_ report: GamepadMessage, sparse: Bool = false, sequence preReserved: UInt8? = nil) -> Bool {
         // Sparse reports self-repair individual slots and use the bounded-loss
         // gamepad lane. Full reports are the sparse baseline, so they stay
         // reliable even when they carry pads.
@@ -781,21 +849,20 @@ final class Session {
             if !report.pads.isEmpty { refreshGamepadAvailability() }
             return false
         }
+        guard inputReady else { return false }
+        let sequence = preReserved ?? directUdpSlot.reserveGamepadSequence()
         if sparse, !report.pads.isEmpty, let udp = readyConnection?.udp {
-            guard let payloadBytes = udp.sendSparseGamepad(report, sequence: gamepadSequence) else {
+            guard let payloadBytes = udp.sendSparseGamepad(report, sequence: sequence) else {
                 return false
             }
-            gamepadSamples.record(report, sequence: gamepadSequence, bytes: payloadBytes, sparse: true, accepted: true)
-            gamepadSequence &+= 1
+            directUdpSlot.recordGamepad(report, sequence: sequence, bytes: payloadBytes, sparse: true, accepted: true)
             return true
         }
-        let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
+        let wire = sparse ? report.sparseBinary(sequence: sequence) : report.binary(sequence: sequence)
         guard let data = wire else { return false }
         let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
-        gamepadSamples.record(report, sequence: gamepadSequence, bytes: data.count, sparse: sparse, accepted: accepted)
-        guard accepted else { return false }
-        gamepadSequence &+= 1
-        return true
+        directUdpSlot.recordGamepad(report, sequence: sequence, bytes: data.count, sparse: sparse, accepted: accepted)
+        return accepted
     }
 
     /// A locally paired controller can precede host driver readiness. Retry
@@ -895,7 +962,12 @@ final class Session {
     }
 
     private func syncDirectUdpSlot() {
-        directUdpSlot.set(activeUdpTransport, directWheel: usesDirectRelativeUdpWheel)
+        directUdpSlot.set(
+            activeUdpTransport,
+            directWheel: usesDirectRelativeUdpWheel,
+            gamepadAllowed: gamepadAllowed,
+            gamepadExtended: connection?.host?.capabilities.gamepadExtended == true
+        )
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
@@ -1486,7 +1558,7 @@ final class Session {
         if status.width > 0, status.height > 0 { diagnostics.resolution = "\(status.width)×\(status.height)" }
         statsLine = diagnostics.overlayText
         onChange?()
-        gamepadSamples.flush()
+        directUdpSlot.flushGamepadSamples()
         let stream = statsLine.replacingOccurrences(of: "\n", with: " · ")
         AppLog.shared.add(category: "video", level: "info", message:
             "\(stream) window_ms=\(Int(elapsed * 1000)) lost=\(lost) gaps=\(wire.gaps) kf=\(wire.kfRequests) " +

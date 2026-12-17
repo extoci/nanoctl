@@ -249,10 +249,6 @@ private struct SlotRuntime {
     var touches: [TouchContact?] = [nil, nil]
     var arrival: ArrivalSignature?
     var batteryKey: BatteryKey?
-    var gyroRate: UInt16 = 0
-    var accelRate: UInt16 = 0
-    var gyroSentAt: TimeInterval?
-    var accelSentAt: TimeInterval?
     var rumbleDeadline: TimeInterval?
     var triggerRumbleDeadline: TimeInterval?
 }
@@ -430,9 +426,253 @@ final class HapticLane {
     }
 }
 
+/// Off-MainActor bridge for 250–500 Hz `GCController` stick/button/trigger and
+/// DualSense/DualShock IMU callbacks. Dispatches sparse gamepad reports and
+/// motion packets straight over `DirectUdpTransportSlot` from a dedicated
+/// `.userInteractive` queue so Metal `nextDrawable()` / UIKit main-thread
+/// stalls never delay controller input.
+final class DirectGamepadBridge: @unchecked Sendable {
+    private struct MotionState {
+        var gyroRate: UInt16 = 0
+        var accelRate: UInt16 = 0
+        var gyroSentAt: TimeInterval?
+        var accelSentAt: TimeInterval?
+    }
+
+    private struct State {
+        var active = false
+        var controllers: [GCController?] = Array(repeating: nil, count: 4)
+        var lastSent: GamepadMessage?
+        var fullAt: TimeInterval?
+        var motion = Array(repeating: MotionState(), count: 4)
+        var mainNotifyPending = false
+        var pendingChangedAt: TimeInterval?
+    }
+
+    let queue = DispatchQueue(label: "nanoctl.gamepad.input", qos: .userInteractive)
+    private let udpSlot: DirectUdpTransportSlot
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    init(udpSlot: DirectUdpTransportSlot) {
+        self.udpSlot = udpSlot
+    }
+
+    func setActive(_ active: Bool) {
+        lock.withLock { state in
+            state.active = active
+            if !active { state = State(controllers: state.controllers) }
+        }
+    }
+
+    func setControllers(_ controllers: [GCController?]) {
+        lock.withLock { state in
+            for slot in state.controllers.indices where state.controllers[slot] !== controllers[slot] {
+                state.motion[slot] = MotionState()
+            }
+            state.controllers = controllers
+            state.lastSent = nil
+            state.fullAt = nil
+            state.pendingChangedAt = nil
+        }
+    }
+
+    func resetAll() {
+        lock.withLock { state in
+            state = State(active: state.active, controllers: state.controllers)
+        }
+    }
+
+    @discardableResult
+    func setSensorRate(slot: Int, sensor: GamepadSensor, rateHz: UInt16) -> Bool {
+        lock.withLock { state in
+            guard state.motion.indices.contains(slot) else { return false }
+            switch sensor {
+            case .gyro:
+                state.motion[slot].gyroRate = rateHz
+                if rateHz == 0 { state.motion[slot].gyroSentAt = nil }
+            case .accel:
+                state.motion[slot].accelRate = rateHz
+                if rateHz == 0 { state.motion[slot].accelSentAt = nil }
+            }
+            return state.motion[slot].gyroRate > 0 || state.motion[slot].accelRate > 0
+        }
+    }
+
+    func clearBaseline() {
+        lock.withLock {
+            $0.fullAt = nil
+            $0.lastSent = nil
+        }
+    }
+
+    struct ReservedMainSend {
+        let message: GamepadMessage
+        let sequence: UInt8
+        let sparse: Bool
+    }
+
+    /// Atomically samples the attached controllers, reserves the next monotonic
+    /// sequence number, and commits `lastSent`/`fullAt` under the same lock used
+    /// by `handlePadChanged`, guaranteeing sample order matches sequence order.
+    func reserveMainSend(now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                         force: Bool = false,
+                         repeatAnchor: Bool = false) -> (send: ReservedMainSend?, changed: Bool, hasPads: Bool) {
+        lock.withLock { state in
+            guard state.active else { return (nil, false, false) }
+            let message = Self.buildMessage(controllers: state.controllers).message
+            if message.pads.isEmpty {
+                guard state.lastSent == nil else { return (nil, false, false) }
+                let seq = udpSlot.reserveGamepadSequence()
+                state.lastSent = message
+                state.fullAt = now
+                return (ReservedMainSend(message: message, sequence: seq, sparse: false),
+                        false, false)
+            }
+            let changed = message != state.lastSent
+            let needsFull = state.fullAt.map { now - $0 >= 2.0 } ?? true
+            guard changed || repeatAnchor || needsFull || force else {
+                return (nil, false, true)
+            }
+            let seq = udpSlot.reserveGamepadSequence()
+            state.lastSent = message
+            if needsFull { state.fullAt = now }
+            return (ReservedMainSend(message: message, sequence: seq, sparse: !needsFull),
+                    changed, true)
+        }
+    }
+
+    func drainMainNotification() -> (lastSent: GamepadMessage?, changedAt: TimeInterval?) {
+        lock.withLock { state in
+            state.mainNotifyPending = false
+            let changedAt = state.pendingChangedAt
+            state.pendingChangedAt = nil
+            return (state.lastSent, changedAt)
+        }
+    }
+
+    private static func report(
+        _ pad: GCExtendedGamepad,
+        slot: Int,
+        leftTrigger: GCControllerButtonInput,
+        rightTrigger: GCControllerButtonInput
+    ) -> [Int] {
+        var mask = 0
+        if pad.buttonA.isPressed { mask |= 0x1000 }
+        if pad.buttonB.isPressed { mask |= 0x2000 }
+        if pad.buttonX.isPressed { mask |= 0x4000 }
+        if pad.buttonY.isPressed { mask |= 0x8000 }
+        if pad.leftShoulder.isPressed { mask |= 0x0100 }
+        if pad.rightShoulder.isPressed { mask |= 0x0200 }
+        if pad.buttonOptions?.isPressed == true { mask |= 0x0020 }
+        if pad.buttonMenu.isPressed { mask |= 0x0010 }
+        if pad.buttonHome?.isPressed == true { mask |= 0x0400 }
+        if pad.leftThumbstickButton?.isPressed == true { mask |= 0x0040 }
+        if pad.rightThumbstickButton?.isPressed == true { mask |= 0x0080 }
+        let dpad = pad.dpad
+        if dpad.up.isPressed { mask |= 0x0001 }
+        if dpad.down.isPressed { mask |= 0x0002 }
+        if dpad.left.isPressed { mask |= 0x0004 }
+        if dpad.right.isPressed { mask |= 0x0008 }
+        let leftStick = pad.leftThumbstick
+        let rightStick = pad.rightThumbstick
+        return [slot, mask, GamepadMessage.trigger(leftTrigger.value), GamepadMessage.trigger(rightTrigger.value),
+                GamepadMessage.axis(leftStick.xAxis.value), GamepadMessage.axis(leftStick.yAxis.value),
+                GamepadMessage.axis(rightStick.xAxis.value), GamepadMessage.axis(rightStick.yAxis.value)]
+    }
+
+    static func buildMessage(controllers: [GCController?]) -> (message: GamepadMessage, hasSony: Bool) {
+        var pads: [[Int]] = []
+        pads.reserveCapacity(1)
+        var sony: [GamepadMessage.DualShock4] = []
+        for (slot, controller) in controllers.enumerated() {
+            guard let pad = controller?.extendedGamepad else { continue }
+            let leftTrigger = pad.leftTrigger
+            let rightTrigger = pad.rightTrigger
+            pads.append(report(pad, slot: slot, leftTrigger: leftTrigger, rightTrigger: rightTrigger))
+            if let dualSense = pad as? GCDualSenseGamepad {
+                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
+                                  rightTriggerPressed: rightTrigger.isPressed,
+                                  touchpadPressed: dualSense.touchpadButton.isPressed))
+            } else if let dualShock = pad as? GCDualShockGamepad {
+                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
+                                  rightTriggerPressed: rightTrigger.isPressed,
+                                  touchpadPressed: dualShock.touchpadButton.isPressed))
+            }
+        }
+        var message = GamepadMessage(pads: pads)
+        if !sony.isEmpty { message.dualShock4 = sony }
+        return (message, !sony.isEmpty)
+    }
+
+    /// Invoked on `queue` (`.userInteractive`) by `GCExtendedGamepad.valueChangedHandler`.
+    /// Returns whether the caller should schedule a coalesced MainActor follow-up
+    /// (`syncTouches` / `repeatAnchor`) or fall back to MainActor `send()`.
+    enum PadDispatchOutcome: Equatable {
+        case ignored
+        case directSentNeedsMainSync
+        case directSentAlreadyPending
+        case fallbackToMain
+    }
+
+    func handlePadChanged(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> PadDispatchOutcome {
+        lock.withLock { state in
+            guard state.active else { return .ignored }
+            guard let fullAt = state.fullAt, now - fullAt < 2 else { return .fallbackToMain }
+            let (message, hasSony) = Self.buildMessage(controllers: state.controllers)
+            guard !message.pads.isEmpty else { return .fallbackToMain }
+            if message != state.lastSent {
+                guard udpSlot.sendSparseGamepad(message) else {
+                    state.fullAt = nil
+                    return .fallbackToMain
+                }
+                state.lastSent = message
+                state.pendingChangedAt = now
+            } else if !hasSony {
+                return .ignored
+            }
+            if state.mainNotifyPending { return .directSentAlreadyPending }
+            state.mainNotifyPending = true
+            return .directSentNeedsMainSync
+        }
+    }
+
+    /// Invoked on `queue` (`.userInteractive`) by `GCMotion.valueChangedHandler`.
+    func handleMotion(slot: Int, controller: GCController, motion: GCMotion,
+                      now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock { state in
+            guard state.active, state.controllers.indices.contains(slot),
+                  state.controllers[slot] === controller else { return }
+            var timing = state.motion[slot]
+            let gyroDue = timing.gyroRate > 0 && timing.gyroSentAt.map { now - $0 >= 1 / TimeInterval(timing.gyroRate) } ?? true
+            let accelDue = timing.accelRate > 0 && timing.accelSentAt.map { now - $0 >= 1 / TimeInterval(timing.accelRate) } ?? true
+            guard gyroDue || accelDue else { return }
+            let timestampUs = UInt32((now * 1_000_000).truncatingRemainder(dividingBy: 4_294_967_296))
+            if gyroDue {
+                let rot = motion.rotationRate
+                if udpSlot.sendGamepadMotion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
+                                             x: Float(rot.x), y: Float(rot.y), z: Float(rot.z)) {
+                    timing.gyroSentAt = now
+                }
+            }
+            if accelDue {
+                // DualShock accelerometers include gravity in their raw readings.
+                let user = motion.userAcceleration
+                let gravity = motion.gravity
+                if udpSlot.sendGamepadMotion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
+                                             x: Float(user.x + gravity.x), y: Float(user.y + gravity.y),
+                                             z: Float(user.z + gravity.z)) {
+                    timing.accelSentAt = now
+                }
+            }
+            state.motion[slot] = timing
+        }
+    }
+}
+
 @MainActor
 final class Gamepad {
     private let session: Session
+    private let directBridge: DirectGamepadBridge
     private var active = false
     /// Stable host slots. A controller keeps its slot across other controllers
     /// connecting or disconnecting; slot identity matters because Windows sees
@@ -450,7 +690,6 @@ final class Gamepad {
     private var repeatAnchor: Timer?
     private var repeatAnchorPolicy = RepeatAnchorPolicy()
     private var lastSent: GamepadMessage?
-    private var fullAt: TimeInterval?
     private var statusTimer: Timer?
     private(set) var statuses: [GamepadStatus] = []
     var onChange: (() -> Void)?
@@ -460,6 +699,7 @@ final class Gamepad {
 
     init(session: Session) {
         self.session = session
+        self.directBridge = DirectGamepadBridge(udpSlot: session.directUdpSlot)
         session.onGamepadFeedback = { [weak self] feedback in
             MainActor.assumeIsolated { self?.handleFeedback(feedback) }
         }
@@ -494,6 +734,7 @@ final class Gamepad {
 
     func setActive(_ active: Bool) {
         self.active = active
+        directBridge.setActive(active)
         keepalive?.invalidate()
         keepalive = nil
         repeatAnchor?.invalidate()
@@ -559,15 +800,30 @@ final class Gamepad {
             }
         }
         controllers = next
+        directBridge.setControllers(next)
         publishStatuses()
+        let bridge = directBridge
         for (slot, controller) in controllers.enumerated() {
             guard let controller else { continue }
-            controller.handlerQueue = .main
-            controller.extendedGamepad?.valueChangedHandler = { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.send() }
+            controller.handlerQueue = bridge.queue
+            controller.extendedGamepad?.valueChangedHandler = { [weak self, weak bridge] _, _ in
+                guard let bridge else { return }
+                switch bridge.handlePadChanged() {
+                case .ignored, .directSentAlreadyPending:
+                    break
+                case .directSentNeedsMainSync:
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncAfterDirectSend()
+                    }
+                case .fallbackToMain:
+                    DispatchQueue.main.async { [weak self] in
+                        self?.send()
+                    }
+                }
             }
-            controller.motion?.valueChangedHandler = { [weak self] motion in
-                MainActor.assumeIsolated { self?.motionChanged(slot: slot, motion: motion) }
+            controller.motion?.valueChangedHandler = { [weak bridge, weak controller] motion in
+                guard let bridge, let controller else { return }
+                bridge.handleMotion(slot: slot, controller: controller, motion: motion)
             }
         }
 
@@ -667,7 +923,6 @@ final class Gamepad {
         repeatAnchor = nil
         repeatAnchorPolicy.cancel()
         lastSent = nil
-        fullAt = nil
     }
 
     private func controlTransportClosed() {
@@ -677,7 +932,18 @@ final class Gamepad {
         // belong to the closed peer connection. The replacement host peer has
         // never seen them, even when the same physical controller is still present.
         runtimes = Array(repeating: SlotRuntime(), count: 4)
+        directBridge.resetAll()
         resetState()
+    }
+
+    private func syncAfterDirectSend() {
+        let (latest, changedAt) = directBridge.drainMainNotification()
+        guard active else { return }
+        if let latest { lastSent = latest }
+        if let changedAt {
+            scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: changedAt))
+        }
+        syncTouches()
     }
 
     private func scheduleRepeatAnchor(at fireAt: TimeInterval, now: TimeInterval? = nil) {
@@ -810,39 +1076,6 @@ final class Gamepad {
         }
     }
 
-    private func motionChanged(slot: Int, motion: GCMotion) {
-        guard active else { return }
-        let gyroRate = runtimes[slot].gyroRate
-        let accelRate = runtimes[slot].accelRate
-        guard gyroRate > 0 || accelRate > 0 else { return }
-        let uptime = ProcessInfo.processInfo.systemUptime
-        let gyroDue = gyroRate > 0 && runtimes[slot].gyroSentAt.map { uptime - $0 >= 1 / TimeInterval(gyroRate) } ?? true
-        let accelDue = accelRate > 0 && runtimes[slot].accelSentAt.map { uptime - $0 >= 1 / TimeInterval(accelRate) } ?? true
-        guard gyroDue || accelDue else { return }
-        let timestampUs = UInt32((uptime * 1_000_000)
-            .truncatingRemainder(dividingBy: 4_294_967_296))
-
-        if gyroDue {
-            let rot = motion.rotationRate
-            if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
-                                                   x: Float(rot.x), y: Float(rot.y), z: Float(rot.z))) {
-                runtimes[slot].gyroSentAt = uptime
-            }
-        }
-        if accelDue {
-            // DualShock accelerometers measure proper acceleration, so gravity
-            // remains part of the raw vector rather than using userAcceleration alone.
-            let ua = motion.userAcceleration
-            let g = motion.gravity
-            if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
-                                                   x: Float(ua.x + g.x),
-                                                   y: Float(ua.y + g.y),
-                                                   z: Float(ua.z + g.z))) {
-                runtimes[slot].accelSentAt = uptime
-            }
-        }
-    }
-
     private func hapticLane(slot: Int, controller: GCController, locality: GCHapticsLocality) -> HapticLane? {
         let key = HapticLaneKey(slot: slot, locality: locality)
         if let lane = haptics[key] { return lane }
@@ -953,16 +1186,9 @@ final class Gamepad {
         case let .led(_, red, green, blue):
             controllers[slot]?.light?.color = GCColor(red: Float(red) / 255, green: Float(green) / 255, blue: Float(blue) / 255)
         case let .sensorRate(_, sensor, rateHz):
-            switch sensor {
-            case .gyro:
-                runtimes[slot].gyroRate = rateHz
-                if rateHz == 0 { runtimes[slot].gyroSentAt = nil }
-            case .accel:
-                runtimes[slot].accelRate = rateHz
-                if rateHz == 0 { runtimes[slot].accelSentAt = nil }
-            }
+            let enabled = directBridge.setSensorRate(slot: slot, sensor: sensor, rateHz: rateHz)
             if let motion = controllers[slot]?.motion, motion.sensorsRequireManualActivation {
-                motion.sensorsActive = runtimes[slot].gyroRate > 0 || runtimes[slot].accelRate > 0
+                motion.sensorsActive = enabled
             }
         case let .adaptiveTriggers(_, payload):
             applyAdaptiveTriggers(slot: slot, payload: payload)
@@ -1034,60 +1260,6 @@ final class Gamepad {
         }
     }
 
-    private func report(
-        _ pad: GCExtendedGamepad,
-        slot: Int,
-        leftTrigger: GCControllerButtonInput,
-        rightTrigger: GCControllerButtonInput
-    ) -> [Int] {
-        var mask = 0
-        if pad.buttonA.isPressed { mask |= 0x1000 }
-        if pad.buttonB.isPressed { mask |= 0x2000 }
-        if pad.buttonX.isPressed { mask |= 0x4000 }
-        if pad.buttonY.isPressed { mask |= 0x8000 }
-        if pad.leftShoulder.isPressed { mask |= 0x0100 }
-        if pad.rightShoulder.isPressed { mask |= 0x0200 }
-        if pad.buttonOptions?.isPressed == true { mask |= 0x0020 }
-        if pad.buttonMenu.isPressed { mask |= 0x0010 }
-        if pad.buttonHome?.isPressed == true { mask |= 0x0400 }
-        if pad.leftThumbstickButton?.isPressed == true { mask |= 0x0040 }
-        if pad.rightThumbstickButton?.isPressed == true { mask |= 0x0080 }
-        let dpad = pad.dpad
-        if dpad.up.isPressed { mask |= 0x0001 }
-        if dpad.down.isPressed { mask |= 0x0002 }
-        if dpad.left.isPressed { mask |= 0x0004 }
-        if dpad.right.isPressed { mask |= 0x0008 }
-        let leftStick = pad.leftThumbstick
-        let rightStick = pad.rightThumbstick
-        return [slot, mask, GamepadMessage.trigger(leftTrigger.value), GamepadMessage.trigger(rightTrigger.value),
-                GamepadMessage.axis(leftStick.xAxis.value), GamepadMessage.axis(leftStick.yAxis.value),
-                GamepadMessage.axis(rightStick.xAxis.value), GamepadMessage.axis(rightStick.yAxis.value)]
-    }
-
-    private func currentMessage() -> GamepadMessage {
-        var pads: [[Int]] = []
-        pads.reserveCapacity(1)
-        var sony: [GamepadMessage.DualShock4] = []
-        for (slot, controller) in controllers.enumerated() {
-            guard let pad = controller?.extendedGamepad else { continue }
-            let leftTrigger = pad.leftTrigger
-            let rightTrigger = pad.rightTrigger
-            pads.append(report(pad, slot: slot, leftTrigger: leftTrigger, rightTrigger: rightTrigger))
-            if let dualSense = pad as? GCDualSenseGamepad {
-                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
-                                  rightTriggerPressed: rightTrigger.isPressed,
-                                  touchpadPressed: dualSense.touchpadButton.isPressed))
-            } else if let dualShock = pad as? GCDualShockGamepad {
-                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
-                                  rightTriggerPressed: rightTrigger.isPressed,
-                                  touchpadPressed: dualShock.touchpadButton.isPressed))
-            }
-        }
-        var message = GamepadMessage(pads: pads)
-        if !sony.isEmpty { message.dualShock4 = sony }
-        return message
-    }
-
     private func send(force: Bool = false, repeatAnchor: Bool = false) {
         guard active else { return }
         if force {
@@ -1095,31 +1267,27 @@ final class Gamepad {
             sendArrivals()
             syncBatteries()
         }
-        let message = currentMessage()
-        if message.pads.isEmpty {
-            // A full empty report is the host-side detach for every slot. Send
-            // it once after the last controller disappears, then stay quiet.
-            guard lastSent == nil else { return }
-            if session.sendGamepad(message) {
-                lastSent = message
-                fullAt = ProcessInfo.processInfo.systemUptime
+        guard session.canSendGamepadNow else {
+            // Trigger host gamepad readiness probe on Windows if a controller is attached.
+            let hasPads = controllers.contains(where: { $0?.extendedGamepad != nil })
+            if hasPads {
+                _ = session.sendGamepad(DirectGamepadBridge.buildMessage(controllers: controllers).message)
             }
             return
         }
-
         let now = ProcessInfo.processInfo.systemUptime
-        let changed = message != lastSent
-        let needsFull = fullAt.map { now - $0 >= 2.0 } ?? true
-        if changed || repeatAnchor || needsFull || force {
-            if session.sendGamepad(message, sparse: !needsFull) {
-                if needsFull { fullAt = now }
-                lastSent = message
+        let reserved = directBridge.reserveMainSend(now: now, force: force, repeatAnchor: repeatAnchor)
+        if let send = reserved.send {
+            if session.sendGamepad(send.message, sparse: send.sparse, sequence: send.sequence) {
+                lastSent = send.message
             } else {
                 // A replacement host stream needs a full baseline before sparse state.
-                fullAt = nil
+                directBridge.clearBaseline()
             }
         }
-        if changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now), now: now) }
-        syncTouches()
+        if reserved.hasPads {
+            if reserved.changed { scheduleRepeatAnchor(at: repeatAnchorPolicy.stateChanged(at: now), now: now) }
+            syncTouches()
+        }
     }
 }

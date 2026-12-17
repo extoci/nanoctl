@@ -1,3 +1,5 @@
+import GameController
+import Network
 import XCTest
 import os
 @testable import Nanoctl
@@ -336,6 +338,204 @@ private final class FakeHapticPlayer: HapticPlayerControlling {
         state.withLock {
             $0.stopCount += 1
             $0.isPlaying = false
+        }
+    }
+}
+
+private final class MotionProbe: GCMotion {
+    var reads = 0
+    override var rotationRate: GCRotationRate {
+        reads += 1
+        return GCRotationRate(x: 1, y: 2, z: 3)
+    }
+}
+
+final class DirectGamepadBridgeTests: XCTestCase {
+    private func connectedTransport(onInput: ((Data) -> Void)? = nil) throws -> UdpTransport {
+        let queue = DispatchQueue(label: "test.gamepad.listener")
+        let listener = try NWListener(using: .udp, on: .any)
+        addTeardownBlock { listener.cancel() }
+        let ready = expectation(description: "gamepad listener ready")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            var remaining = onInput == nil ? 0 : 2
+            func receive() {
+                connection.receiveMessage { data, _, _, _ in
+                    guard let data, let (header, body) = UdpWire.decode(data) else { return }
+                    if header.kind == .hello {
+                        let ack = UdpWire.encode(kind: .helloAck, token: header.token)
+                        connection.send(content: ack, completion: .idempotent)
+                    } else if header.kind == .input {
+                        onInput?(body)
+                        remaining -= 1
+                    }
+                    if remaining > 0 { receive() }
+                }
+            }
+            receive()
+        }
+        listener.start(queue: queue)
+        wait(for: [ready], timeout: 3)
+        let port = Int(try XCTUnwrap(listener.port?.rawValue))
+        let transport = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: port, tokenHex: "0102030405060708"))
+        let connected = expectation(description: "gamepad UDP connected")
+        transport.onConnected = { connected.fulfill() }
+        transport.start()
+        wait(for: [connected], timeout: 3)
+        return transport
+    }
+
+    @MainActor
+    func testReleaseAndMotionReachUdpWhileMainThreadIsBlocked() throws {
+        let packets = OSAllocatedUnfairLock(initialState: [Data]())
+        let received = DispatchSemaphore(value: 0)
+        let udp = try connectedTransport { data in
+            packets.withLock { $0.append(data) }
+            received.signal()
+        }
+        defer { udp.stop() }
+        let slot = DirectUdpTransportSlot()
+        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        let controller = GCController.withExtendedGamepad()
+        let button = try XCTUnwrap(controller.extendedGamepad?.buttonA)
+        button.setValue(1)
+        bridge.setControllers([nil, nil, controller, nil])
+        bridge.setActive(true)
+        bridge.setSensorRate(slot: 2, sensor: .gyro, rateHz: 250)
+        XCTAssertEqual(bridge.handlePadChanged(now: 0), .fallbackToMain)
+        let baseline = try XCTUnwrap(bridge.reserveMainSend(now: 0).send)
+        XCTAssertFalse(baseline.sparse)
+        button.setValue(0)
+        let start = DispatchTime.now().uptimeNanoseconds
+        bridge.queue.async(execute: DispatchWorkItem {
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertEqual(bridge.handlePadChanged(now: 1), .directSentNeedsMainSync)
+            bridge.handleMotion(slot: 2, controller: controller, motion: MotionProbe(), now: 1)
+        })
+        XCTAssertEqual(received.wait(timeout: .now() + 3), .success)
+        XCTAssertEqual(received.wait(timeout: .now() + 3), .success)
+        print("Off-main release and gyro arrival in us", (DispatchTime.now().uptimeNanoseconds - start) / 1000)
+        let payloads = packets.withLock { $0 }
+        XCTAssertTrue(payloads.contains(Data([12, baseline.sequence &+ 1, 4, 0])))
+        let motion = try XCTUnwrap(GamepadExtendedWire.encodeInput(.motion(
+            slot: 2, sensor: .gyro, timestampUs: 1_000_000, x: 1, y: 2, z: 3
+        )))
+        XCTAssertTrue(payloads.contains(motion))
+        XCTAssertEqual(bridge.handlePadChanged(now: 2), .fallbackToMain)
+        XCTAssertEqual(bridge.reserveMainSend(now: 2).send?.sparse, false)
+    }
+
+    func testReplacedControllerWaitsForNewMotionRequest() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        let first = GCController.withExtendedGamepad()
+        let second = GCController.withExtendedGamepad()
+        bridge.setControllers([first, nil, nil, nil])
+        bridge.setActive(true)
+        bridge.setSensorRate(slot: 0, sensor: .gyro, rateHz: 250)
+        let motion = MotionProbe()
+        bridge.handleMotion(slot: 0, controller: first, motion: motion, now: 1)
+        XCTAssertEqual(motion.reads, 1)
+        bridge.setControllers([second, nil, nil, nil])
+        bridge.handleMotion(slot: 0, controller: second, motion: motion, now: 2)
+        bridge.setSensorRate(slot: 0, sensor: .gyro, rateHz: 250)
+        bridge.handleMotion(slot: 0, controller: first, motion: motion, now: 3)
+        XCTAssertEqual(motion.reads, 1)
+    }
+
+    func testRetryEmptyAfterSendFailure() throws {
+        let bridge = DirectGamepadBridge(udpSlot: DirectUdpTransportSlot())
+        bridge.setActive(true)
+        XCTAssertEqual(bridge.reserveMainSend(now: 1, force: true).send?.message.pads, [])
+        bridge.clearBaseline()
+        XCTAssertEqual(bridge.reserveMainSend(now: 1.05, force: true).send?.message.pads, [])
+        XCTAssertNil(bridge.reserveMainSend(now: 1.10, force: true).send)
+    }
+
+    func testBridgeUsesDedicatedUserInteractiveQueueAndGatesInactive() {
+        let slot = DirectUdpTransportSlot()
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        XCTAssertEqual(bridge.queue.qos, .userInteractive)
+        XCTAssertEqual(bridge.handlePadChanged(now: 10), .ignored)
+
+        bridge.setActive(true)
+        // Without any controller or full baseline, falls back to MainActor send.
+        XCTAssertEqual(bridge.handlePadChanged(now: 10), .fallbackToMain)
+    }
+
+    func testDirectUdpSlotSharesGamepadSequenceAndGatesReadiness() {
+        let slot = DirectUdpTransportSlot()
+        XCTAssertEqual(slot.reserveGamepadSequence(), 0)
+        XCTAssertEqual(slot.reserveGamepadSequence(), 1)
+        slot.resetGamepadSequence()
+
+        let report = GamepadMessage(pads: [[0, 0x1000, 0, 0, 0, 0, 0, 0]])
+        // No active UDP transport -> returns false and does not advance sequence.
+        XCTAssertFalse(slot.sendSparseGamepad(report))
+        XCTAssertEqual(slot.reserveGamepadSequence(), 0)
+        XCTAssertFalse(slot.sendGamepadMotion(slot: 0, sensor: .gyro, timestampUs: 100, x: 1, y: 2, z: 3))
+    }
+
+    func testAtomicSequenceReservationPreventsMainAndDirectQueueCollisions() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
+
+        let neutral = GamepadMessage(pads: [[0, 0, 0, 0, 0, 0, 0, 0]])
+        var collisions = 0
+        for _ in 0..<256 {
+            let mainSeq = slot.reserveGamepadSequence()
+            XCTAssertTrue(slot.sendSparseGamepad(neutral))
+            let nextMainSeq = slot.reserveGamepadSequence()
+            let directSeq = nextMainSeq &- 1
+            if directSeq == mainSeq {
+                collisions += 1
+            }
+            XCTAssertEqual(directSeq, mainSeq &+ 1)
+        }
+        XCTAssertEqual(collisions, 0)
+    }
+
+    func testMainKeepaliveAndDirectReleasePreserveSampleOrderAndLastSent() throws {
+        let slot = DirectUdpTransportSlot()
+        let udp = try connectedTransport()
+        defer { udp.stop() }
+        slot.set(udp, gamepadAllowed: true, gamepadExtended: true)
+
+        let controller = GCController.withExtendedGamepad()
+        let pad = try XCTUnwrap(controller.extendedGamepad)
+        let bridge = DirectGamepadBridge(udpSlot: slot)
+        bridge.setControllers([controller, nil, nil, nil])
+        bridge.setActive(true)
+
+        for i in 0..<256 {
+            let t = TimeInterval(i) * 0.1
+            // 1. Press A and establish full baseline via reserveMainSend.
+            pad.buttonA.setValue(1)
+            let baseline = bridge.reserveMainSend(now: t, force: true)
+            let baseSend = try XCTUnwrap(baseline.send)
+            XCTAssertEqual(baseSend.message.pads.first?[1], 0x1000)
+
+            // 2. Release A and send directly on bridge queue, then fire main keepalive.
+            pad.buttonA.setValue(0)
+            let directOutcome = bridge.queue.sync { bridge.handlePadChanged(now: t + 0.05) }
+            XCTAssertTrue(directOutcome == .directSentNeedsMainSync || directOutcome == .directSentAlreadyPending)
+
+            let keepalive = bridge.reserveMainSend(now: t + 0.05, repeatAnchor: true)
+            let keepSend = try XCTUnwrap(keepalive.send)
+            // Keepalive must sample the released state (0), never the stale pressed state (0x1000),
+            // and receive the strictly newer sequence number.
+            XCTAssertEqual(keepSend.message.pads.first?[1], 0)
+            XCTAssertEqual(keepSend.sequence, baseSend.sequence &+ 2)
+            XCTAssertEqual(bridge.drainMainNotification().lastSent?.pads.first?[1], 0)
         }
     }
 }
