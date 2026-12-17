@@ -607,6 +607,31 @@ final class WireTests: XCTestCase {
             payload: MouseInput.encodeWheel(x: 0, y: 0, deltaX: 0, deltaY: -120.0, relative: true)
         )
         XCTAssertEqual(relWheelDirect, relWheelLegacy)
+
+        let report = GamepadMessage(
+            pads: [
+                [0, 0x0501, 200, 0, -16384, 32767, 0, -32768],
+                [2, 0x0002, 0, 128, 1234, -5678, 9012, 0],
+            ],
+            dualShock4: [
+                GamepadMessage.DualShock4(
+                    slot: 0,
+                    leftTriggerPressed: true,
+                    rightTriggerPressed: true,
+                    touchpadPressed: false
+                ),
+            ]
+        )
+        let sparseDirect = UdpTransport.encodeSparseGamepadDatagram(
+            token: token,
+            report: report,
+            sequence: 77
+        )
+        let sparseLegacy = report.sparseBinary(sequence: 77).map {
+            UdpWire.encode(kind: .input, token: token, payload: $0)
+        }
+        XCTAssertNotNil(sparseDirect)
+        XCTAssertEqual(sparseDirect, sparseLegacy)
     }
 
 }

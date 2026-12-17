@@ -658,6 +658,52 @@ final class UdpTransport {
         conn.send(content: packet, completion: .idempotent)
     }
 
+    /// Encodes a sparse gamepad report directly into one UDP datagram
+    /// (10-byte UDP header + up to 63-byte sparse payload) on a single stack
+    /// buffer, avoiding the intermediate Data allocation and memcpy on every
+    /// 250Hz-500Hz iOS gamepad stick/button report.
+    static func encodeSparseGamepadDatagram(
+        token: UInt64,
+        report: GamepadMessage,
+        sequence: UInt8
+    ) -> Data? {
+        let maxTotal = UdpWire.headerLength + GamepadMessage.maxSparseWireBytes
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: maxTotal) { buf in
+            guard let base = buf.baseAddress else { return nil }
+            let t = token.littleEndian
+            base[0] = (UdpWire.version << 6) | (UdpWire.Kind.input.rawValue & 0x3F)
+            base[1] = 0
+            base[2] = UInt8(truncatingIfNeeded: t)
+            base[3] = UInt8(truncatingIfNeeded: t >> 8)
+            base[4] = UInt8(truncatingIfNeeded: t >> 16)
+            base[5] = UInt8(truncatingIfNeeded: t >> 24)
+            base[6] = UInt8(truncatingIfNeeded: t >> 32)
+            base[7] = UInt8(truncatingIfNeeded: t >> 40)
+            base[8] = UInt8(truncatingIfNeeded: t >> 48)
+            base[9] = UInt8(truncatingIfNeeded: t >> 56)
+            guard let payloadLen = report.writeSparsePayload(
+                sequence: sequence,
+                into: base.advanced(by: UdpWire.headerLength)
+            ) else { return nil }
+            return Data(bytes: base, count: UdpWire.headerLength + payloadLen)
+        }
+    }
+
+    /// Sends a sparse gamepad report directly over UDP in a single buffer,
+    /// returning the payload byte count on success or `nil` if invalid/not ready.
+    func sendSparseGamepad(_ report: GamepadMessage, sequence: UInt8) -> Int? {
+        let conn: NWConnection? = inputLock.withLock { inputConnection }
+        guard let conn,
+              let packet = Self.encodeSparseGamepadDatagram(
+                  token: token,
+                  report: report,
+                  sequence: sequence
+              ) else { return nil }
+        conn.send(content: packet, completion: .idempotent)
+        recordGamepadSend(bytes: packet.count)
+        return packet.count - UdpWire.headerLength
+    }
+
     /// Single-buffer UDP wheel datagram (10-byte UDP header + 6..23-byte wheel
     /// payload) built on the stack with zero intermediate `Data` allocations.
     static func encodeWheelDatagram(
@@ -734,11 +780,14 @@ final class UdpTransport {
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
         conn.send(content: packet, completion: .idempotent)
         if data.first == 12 || data.first == 13 {
-            let count = packet.count
-            inputLock.withLock {
-                gamepadQueueUs.add(0)
-                gamepadBytes.add(count)
-            }
+            recordGamepadSend(bytes: packet.count)
+        }
+    }
+
+    private func recordGamepadSend(bytes: Int) {
+        inputLock.withLock {
+            gamepadQueueUs.add(0)
+            gamepadBytes.add(bytes)
         }
     }
 

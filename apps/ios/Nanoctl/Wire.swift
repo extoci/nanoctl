@@ -676,14 +676,18 @@ struct GamepadMessage: Encodable, Equatable {
         return data
     }
 
-    /// Sparse input v3 gamepad report (`12, sequence, slot mask, then field-masked
-    /// slots`). Zero-valued fields are omitted but each slot remains absolute state.
-    func sparseBinary(sequence: UInt8) -> Data? {
+    /// Maximum byte length of a sparse gamepad payload: 3-byte header + 4 slots * 15 bytes.
+    static let maxSparseWireBytes = 3 + 4 * 15
+
+    /// Writes a sparse input v3 gamepad payload directly into `dst` (which must
+    /// have capacity for at least `maxSparseWireBytes` bytes) and returns the
+    /// exact byte count written, or `nil` if any slot/field is out of range.
+    func writeSparsePayload(sequence: UInt8, into dst: UnsafeMutablePointer<UInt8>) -> Int? {
         guard let slots = slotIndices() else { return nil }
-        var data = Data(capacity: 3 + pads.count * 15)
-        data.append(12)
-        data.append(sequence)
-        data.append(slots.mask)
+        dst[0] = 12
+        dst[1] = sequence
+        dst[2] = slots.mask
+        var offset = 3
         let ordered = (slots.s0, slots.s1, slots.s2, slots.s3)
         for slot in 0..<4 {
             let idx = switch slot {
@@ -712,24 +716,34 @@ struct GamepadMessage: Encodable, Equatable {
             if u2 != 0 { fields |= 32 }
             if u3 != 0 { fields |= 64 }
             if ds4Flags != nil { fields |= 128 }
-            data.append(fields)
+            dst[offset] = fields; offset += 1
             if buttons != 0 {
                 var compact = buttons
                 repeat {
                     let byte = UInt8(compact & 0x7f)
                     compact >>= 7
-                    data.append(compact != 0 ? byte | 0x80 : byte)
+                    dst[offset] = compact != 0 ? byte | 0x80 : byte; offset += 1
                 } while compact != 0
             }
-            if left != 0 { data.append(left) }
-            if right != 0 { data.append(right) }
-            if u0 != 0 { data.append(UInt8(u0 & 0xff)); data.append(UInt8(u0 >> 8)) }
-            if u1 != 0 { data.append(UInt8(u1 & 0xff)); data.append(UInt8(u1 >> 8)) }
-            if u2 != 0 { data.append(UInt8(u2 & 0xff)); data.append(UInt8(u2 >> 8)) }
-            if u3 != 0 { data.append(UInt8(u3 & 0xff)); data.append(UInt8(u3 >> 8)) }
-            if let ds4Flags { data.append(ds4Flags) }
+            if left != 0 { dst[offset] = left; offset += 1 }
+            if right != 0 { dst[offset] = right; offset += 1 }
+            if u0 != 0 { dst[offset] = UInt8(u0 & 0xff); dst[offset + 1] = UInt8(u0 >> 8); offset += 2 }
+            if u1 != 0 { dst[offset] = UInt8(u1 & 0xff); dst[offset + 1] = UInt8(u1 >> 8); offset += 2 }
+            if u2 != 0 { dst[offset] = UInt8(u2 & 0xff); dst[offset + 1] = UInt8(u2 >> 8); offset += 2 }
+            if u3 != 0 { dst[offset] = UInt8(u3 & 0xff); dst[offset + 1] = UInt8(u3 >> 8); offset += 2 }
+            if let ds4Flags { dst[offset] = ds4Flags; offset += 1 }
         }
-        return data
+        return offset
+    }
+
+    /// Sparse input v3 gamepad report (`12, sequence, slot mask, then field-masked
+    /// slots`). Zero-valued fields are omitted but each slot remains absolute state.
+    func sparseBinary(sequence: UInt8) -> Data? {
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Self.maxSparseWireBytes) { buf in
+            guard let base = buf.baseAddress,
+                  let count = writeSparsePayload(sequence: sequence, into: base) else { return nil }
+            return Data(bytes: base, count: count)
+        }
     }
 
     static func axis(_ value: Float) -> Int {

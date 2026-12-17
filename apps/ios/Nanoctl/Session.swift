@@ -772,6 +772,14 @@ final class Session {
             if !report.pads.isEmpty { refreshGamepadAvailability() }
             return false
         }
+        if sparse, !report.pads.isEmpty, let udp = readyConnection?.udp {
+            guard let payloadBytes = udp.sendSparseGamepad(report, sequence: gamepadSequence) else {
+                return false
+            }
+            gamepadSamples.record(report, sequence: gamepadSequence, bytes: payloadBytes, sparse: true, accepted: true)
+            gamepadSequence &+= 1
+            return true
+        }
         let wire = sparse ? report.sparseBinary(sequence: gamepadSequence) : report.binary(sequence: gamepadSequence)
         guard let data = wire else { return false }
         let accepted = send(data, pointer: false, gamepad: sparse && !report.pads.isEmpty)
