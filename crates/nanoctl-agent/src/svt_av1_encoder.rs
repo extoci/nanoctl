@@ -145,6 +145,7 @@ impl AdaptivePreset {
 struct Active {
     handle: NonNull<c_void>,
     dimensions: (u32, u32),
+    bitrate_kbps: u32,
     bt709: bool,
 }
 
@@ -198,20 +199,17 @@ impl Active {
                 "system libSvtAv1Enc is missing, ABI-incompatible, or could not initialize"
             })?,
             dimensions,
+            bitrate_kbps,
             bt709,
         })
     }
 
-    fn set_bitrate(&mut self, target_kbps: u32) -> Result<()> {
-        let kbps = target_kbps
-            .try_into()
-            .context("SVT-AV1 bitrate overflows")?;
+    fn try_retarget(&mut self, target_kbps: u32) {
         // SAFETY: the handle is a live encoder; the shim queues the retarget
-        // onto the next input frame.
-        if unsafe { nano_svt_av1_set_bitrate(self.handle.as_ptr(), kbps) } != 0 {
-            bail!("SVT-AV1 rejected the bitrate retarget");
+        // onto the next input frame. The caller bounds kbps to u32::MAX / 1000.
+        if unsafe { nano_svt_av1_set_bitrate(self.handle.as_ptr(), target_kbps as c_int) } == 0 {
+            self.bitrate_kbps = target_kbps;
         }
-        Ok(())
     }
 
     fn encode(&mut self, yuv: &I420Frame, pts: i64, keyframe: bool) -> Result<Vec<u8>> {
@@ -291,17 +289,23 @@ impl SvtAv1Encoder {
     ) -> Result<EncodedFrame> {
         // The sequence header describes the matrix. ScreenCaptureKit supplies
         // BT.709 while the existing CPU conversion uses BT.601 coefficients.
-        if self.active.dimensions != dimensions || self.active.bt709 != bt709 {
-            let adaptive = AdaptivePreset::configured(dimensions, self.max_fps);
+        // Rebuild once with the final geometry, matrix and bitrate. A rate-only
+        // change preserves the adaptive preset history and conversion buffer.
+        let shape_changed = self.active.dimensions != dimensions || self.active.bt709 != bt709;
+        if shape_changed || self.active.bitrate_kbps != self.bitrate_kbps {
+            let adaptive =
+                shape_changed.then(|| AdaptivePreset::configured(dimensions, self.max_fps));
             self.active = Active::new(
                 dimensions,
                 self.bitrate_kbps,
                 self.max_fps,
-                adaptive.current,
+                adaptive.as_ref().unwrap_or(&self.adaptive).current,
                 bt709,
             )?;
-            self.adaptive = adaptive;
-            self.yuv = None;
+            if let Some(adaptive) = adaptive {
+                self.adaptive = adaptive;
+                self.yuv = None;
+            }
             self.force_idr = true;
         }
         let color_started = Instant::now();
@@ -353,18 +357,12 @@ impl FrameEncoder for SvtAv1Encoder {
         if target_kbps == self.bitrate_kbps {
             return Ok(());
         }
-        // Non-RTC encoders require a rebuild. Construct first so a rejected
-        // configuration leaves the current stream and any queued rate intact.
-        if self.active.set_bitrate(target_kbps).is_err() {
-            self.active = Active::new(
-                self.active.dimensions,
-                target_kbps,
-                self.max_fps,
-                self.adaptive.current,
-                self.active.bt709,
-            )?;
-            self.force_idr = true;
+        if target_kbps == 0 || target_kbps > u32::MAX / 1_000 {
+            bail!("SVT-AV1 bitrate {target_kbps} kbps is outside the encodable range");
         }
+        // Non-RTC encoders keep their old rate until the next frame supplies
+        // the dimensions for a replacement.
+        self.active.try_retarget(target_kbps);
         self.bitrate_kbps = target_kbps;
         Ok(())
     }
@@ -509,6 +507,49 @@ mod tests {
             .expect("post-retarget encode must succeed");
         let info = crate::codec::inspect_av1_access_unit(&encoded.bytes).expect("unit parses");
         assert_eq!(info.coded_keyframe, !realtime((width, height)));
+    }
+
+    #[test]
+    fn retarget_coalesces_with_resize_and_can_be_cancelled_before_encode() {
+        let _guard = NATIVE_ENCODER.lock().unwrap();
+        let Ok(mut encoder) = SvtAv1Encoder::new(500, 60, (64, 64)) else {
+            return;
+        };
+        let pixels = moving_frame(64, 64, 0);
+        let image = RgbaFrame::from_raw(64, 64, &pixels).unwrap();
+        encoder.encode(&image).unwrap();
+        let original = encoder.active.handle;
+        encoder.set_bitrate(800).unwrap();
+        assert_eq!(encoder.active.handle, original);
+        encoder.set_bitrate(500).unwrap();
+        let unchanged = encoder.encode(&image).unwrap();
+        assert_eq!(encoder.active.handle, original);
+        assert!(
+            !crate::codec::inspect_av1_access_unit(&unchanged.bytes)
+                .unwrap()
+                .coded_keyframe
+        );
+
+        encoder.set_bitrate(900).unwrap();
+        encoder.set_bitrate(2_000).unwrap();
+        assert!(encoder.set_bitrate(u32::MAX).is_err());
+        assert_eq!(encoder.active.handle, original);
+        let pixels = moving_frame(128, 128, 1);
+        let image = RgbaFrame::from_raw(128, 128, &pixels).unwrap();
+        let resized = encoder.encode(&image).unwrap();
+        assert_eq!(encoder.active.dimensions, (128, 128));
+        assert_eq!(encoder.active.bitrate_kbps, 2_000);
+        assert!(
+            crate::codec::inspect_av1_access_unit(&resized.bytes)
+                .unwrap()
+                .coded_keyframe
+        );
+        let next = encoder.encode(&image).unwrap();
+        assert!(
+            !crate::codec::inspect_av1_access_unit(&next.bytes)
+                .unwrap()
+                .coded_keyframe
+        );
     }
 
     #[test]
