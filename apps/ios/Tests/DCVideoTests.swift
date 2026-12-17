@@ -2,6 +2,13 @@ import XCTest
 @testable import Nanoctl
 
 final class DCVideoTests: XCTestCase {
+    func testRepairRetriesUseShorterIntervalsOnLowRttLinks() {
+        for (rtt, interval) in [(3.0, 0.015), (10, 0.020), (20, 0.040), (120, 0.140)] {
+            XCTAssertEqual(DCVideoReceiver.repairRetryInterval(rttMs: rtt), interval, accuracy: 0.000001)
+        }
+        XCTAssertEqual(DCVideoReceiver.repairRetryInterval(rttMs: nil), 0.08)
+    }
+
     func testInputLossSnapshotDoesNotWaitForBusyVideoQueue() {
         let queue = DispatchQueue(label: "nanoctl.test.busy-video")
         let receiver = DCVideoReceiver(queue: queue)

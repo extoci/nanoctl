@@ -49,8 +49,16 @@ final class DCVideoReceiver {
     private let repairInitialDelay: CFAbsoluteTime = 0.008
     private var rttMs: Double?
     private var repairRetryInterval: CFAbsoluteTime {
-        // Leave time for the retransmission to return before asking again.
-        rttMs.map { max(0.04, $0 / 1000 + 0.02) } ?? 0.08
+        Self.repairRetryInterval(rttMs: rttMs)
+    }
+
+    static func repairRetryInterval(rttMs: Double?) -> CFAbsoluteTime {
+        // Keep the initial reordering window separate from the return trip
+        // of a requested retransmission.
+        guard let rttMs else { return 0.08 }
+        let rtt = rttMs / 1000
+        let margin = min(0.02, max(0.008, rtt))
+        return max(0.015, rtt + margin)
     }
     /// The codec SDP negotiation reported, used only when the stream itself
     /// carries no parameter sets to sniff. SDP can lie (the answer may merely
