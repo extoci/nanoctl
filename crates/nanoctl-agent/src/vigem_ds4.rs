@@ -1,5 +1,6 @@
 use std::mem;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -19,6 +20,7 @@ const IOCTL_UNPLUG_TARGET: u32 = 0x2AA008;
 const IOCTL_WAIT_DEVICE_READY: u32 = 0x2AA010;
 const IOCTL_DS4_SUBMIT_REPORT: u32 = 0x2AA80C;
 const IOCTL_DS4_REQUEST_NOTIFICATION: u32 = 0x2AA810;
+const ERROR_IO_PENDING: u32 = 997;
 const TARGET_TYPE_DUALSHOCK4_WIRED: i32 = 2;
 const DS4_VENDOR: u16 = 0x054C;
 const DS4_PRODUCT: u16 = 0x05C4;
@@ -128,7 +130,7 @@ unsafe fn overlapped_io<T>(
     let mut transferred = 0;
     let mut overlapped: OVERLAPPED = unsafe { mem::zeroed() };
     overlapped.hEvent = event;
-    unsafe {
+    let ok = unsafe {
         DeviceIoControl(
             device,
             code,
@@ -140,6 +142,13 @@ unsafe fn overlapped_io<T>(
             &mut overlapped,
         )
     };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = unsafe { GetLastError() };
+    if err != ERROR_IO_PENDING {
+        return Err(err);
+    }
     if unsafe { GetOverlappedResult(device, &mut overlapped, &mut transferred, 1) } == 0 {
         return Err(unsafe { GetLastError() });
     }
@@ -267,6 +276,7 @@ pub(crate) struct Ds4ExTarget {
     event: HANDLE,
     serial_no: u32,
     feedback: Arc<Mutex<Vec<FeedbackMessage>>>,
+    feedback_pending: Arc<AtomicBool>,
     touch_packet_counter: u8,
     touch_tracking: TouchTracking,
     extended: ExtendedPadState,
@@ -291,6 +301,7 @@ impl Ds4ExTarget {
             event,
             serial_no: 0,
             feedback: Arc::new(Mutex::new(Vec::new())),
+            feedback_pending: Arc::new(AtomicBool::new(false)),
             touch_packet_counter: 0,
             touch_tracking: TouchTracking::default(),
             extended: ExtendedPadState::default(),
@@ -421,7 +432,12 @@ impl Ds4ExTarget {
         {
             self.extended_retry = false;
         }
-        std::mem::take(&mut *self.feedback.lock().unwrap())
+        if !self.feedback_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut pending = self.feedback.lock().unwrap();
+        self.feedback_pending.store(false, Ordering::Release);
+        std::mem::take(&mut *pending)
     }
 
     fn start_feedback_thread(&mut self) -> Result<()> {
@@ -432,6 +448,7 @@ impl Ds4ExTarget {
         let serial_no = self.serial_no;
         let slot = self.slot;
         let feedback = Arc::clone(&self.feedback);
+        let feedback_pending = Arc::clone(&self.feedback_pending);
         std::thread::spawn(move || unsafe {
             use std::os::windows::io::AsRawHandle;
             let device = client.as_raw_handle();
@@ -466,6 +483,7 @@ impl Ds4ExTarget {
                     }
                     pending.push(message);
                 }
+                feedback_pending.store(true, Ordering::Release);
             }
             CloseHandle(event);
         });
