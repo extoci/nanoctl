@@ -440,7 +440,12 @@ final class Gamepad {
     private var controllers: [GCController?] = Array(repeating: nil, count: 4)
     private var runtimes = Array(repeating: SlotRuntime(), count: 4)
     private var emulationOverrides = Array(repeating: GamepadEmulation.auto, count: 4)
-    private var haptics: [String: HapticLane] = [:]
+    private struct HapticLaneKey: Hashable {
+        let slot: Int
+        let locality: GCHapticsLocality
+    }
+
+    private var haptics: [HapticLaneKey: HapticLane] = [:]
     private var keepalive: Timer?
     private var repeatAnchor: Timer?
     private var repeatAnchorPolicy = RepeatAnchorPolicy()
@@ -818,26 +823,28 @@ final class Gamepad {
             .truncatingRemainder(dividingBy: 4_294_967_296))
 
         if gyroDue {
+            let rot = motion.rotationRate
             if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .gyro, timestampUs: timestampUs,
-                                                   x: Float(motion.rotationRate.x), y: Float(motion.rotationRate.y),
-                                                   z: Float(motion.rotationRate.z))) {
+                                                   x: Float(rot.x), y: Float(rot.y), z: Float(rot.z))) {
                 runtimes[slot].gyroSentAt = uptime
             }
         }
         if accelDue {
             // DualShock accelerometers measure proper acceleration, so gravity
             // remains part of the raw vector rather than using userAcceleration alone.
+            let ua = motion.userAcceleration
+            let g = motion.gravity
             if session.sendGamepadExtended(.motion(slot: UInt8(slot), sensor: .accel, timestampUs: timestampUs,
-                                                   x: Float(motion.userAcceleration.x + motion.gravity.x),
-                                                   y: Float(motion.userAcceleration.y + motion.gravity.y),
-                                                   z: Float(motion.userAcceleration.z + motion.gravity.z))) {
+                                                   x: Float(ua.x + g.x),
+                                                   y: Float(ua.y + g.y),
+                                                   z: Float(ua.z + g.z))) {
                 runtimes[slot].accelSentAt = uptime
             }
         }
     }
 
     private func hapticLane(slot: Int, controller: GCController, locality: GCHapticsLocality) -> HapticLane? {
-        let key = "\(slot):\(locality.rawValue)"
+        let key = HapticLaneKey(slot: slot, locality: locality)
         if let lane = haptics[key] { return lane }
         guard let lane = HapticLane(controller: controller, locality: locality) else { return nil }
         haptics[key] = lane
@@ -890,10 +897,9 @@ final class Gamepad {
     }
 
     private func stopHaptics(slot: Int) {
-        let keys = haptics.keys.filter { $0.hasPrefix("\(slot):") }
+        let keys = haptics.keys.filter { $0.slot == slot }
         for key in keys {
-            haptics[key]?.stop()
-            haptics.removeValue(forKey: key)
+            haptics.removeValue(forKey: key)?.stop()
         }
         runtimes[slot].rumbleDeadline = nil
         runtimes[slot].triggerRumbleDeadline = nil
