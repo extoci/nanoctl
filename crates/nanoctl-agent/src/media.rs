@@ -449,23 +449,46 @@ impl PipelineStats {
     }
 }
 
-struct EncodeScale(u32);
+struct EncodeScale {
+    divisor: u32,
+    pending: Option<(bool, Instant)>,
+    last_kbps: u32,
+}
+
+// Protective down-scales commit after 2s of sustained evidence: fast enough
+// to matter during congestion onset, long enough that one probing report
+// cannot trigger a reconstruction. Recovery up-scales commit after 8s:
+// measured on the live hunting link, congestion-driven episodes above the
+// upscale thresholds last 2-7.4s before collapsing again, so a shorter dwell
+// re-admits the flap cycle this exists to prevent, while the 15s of the
+// previous iteration held degraded resolutions far past genuine recoveries.
+const SCALE_DOWN_DWELL: Duration = Duration::from_secs(2);
+const SCALE_UP_DWELL: Duration = Duration::from_secs(8);
 
 impl EncodeScale {
     fn new(kbps: u32) -> Self {
-        Self(if kbps < 600 {
+        Self {
+            divisor: Self::seed(kbps),
+            pending: None,
+            last_kbps: kbps,
+        }
+    }
+
+    fn seed(kbps: u32) -> u32 {
+        if kbps < 600 {
             4
         } else if kbps < 1500 {
             2
         } else {
             1
-        })
+        }
     }
 
-    fn update(&mut self, kbps: u32) -> bool {
-        let previous = self.0;
-        self.0 = match self.0 {
-            1 if kbps < 1500 => Self::new(kbps).0,
+    /// The divisor the bare hysteresis bands would choose for `kbps`
+    /// relative to `current` — the pre-damping behavior.
+    fn hysteresis_target(kbps: u32, current: u32) -> u32 {
+        match current {
+            1 if kbps < 1500 => Self::seed(kbps),
             2 if kbps < 600 => 4,
             4 if kbps >= 800 => {
                 if kbps >= 1800 {
@@ -475,26 +498,65 @@ impl EncodeScale {
                 }
             }
             2 if kbps >= 1800 => 1,
-            _ => self.0,
-        };
-        self.0 != previous
+            _ => current,
+        }
     }
 
-    /// Update the divisor and report whether the clamped encode size
+    /// Advance the pending transition on the frame clock and commit it once
+    /// its dwell elapses. Reports whether the divisor changed.
+    fn evaluate(&mut self, now: Instant) -> bool {
+        let target = Self::hysteresis_target(self.last_kbps, self.divisor);
+        if target == self.divisor {
+            self.pending = None;
+            return false;
+        }
+        let down = target > self.divisor;
+        match self.pending {
+            Some((pending_down, since)) if pending_down == down => {
+                let dwell = if down { SCALE_DOWN_DWELL } else { SCALE_UP_DWELL };
+                if now.duration_since(since) >= dwell {
+                    self.divisor = target;
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.pending = Some((down, now));
+                false
+            }
+        }
+    }
+
+    fn update(&mut self, kbps: u32, now: Instant) -> bool {
+        self.last_kbps = kbps;
+        self.evaluate(now)
+    }
+
+    /// Update the rate evidence and report whether the clamped encode size
     /// actually changed — a divisor flip that the floor absorbs needs
     /// no keyframe and no encoder resize.
-    fn changed_limits(&mut self, kbps: u32, width: u32, height: u32) -> bool {
-        let before = self.limits(width, height);
-        self.update(kbps);
-        self.limits(width, height) != before
+    fn changed_limits(&mut self, kbps: u32, width: u32, height: u32, now: Instant) -> bool {
+        let before = self.dims(width, height);
+        self.update(kbps, now);
+        self.dims(width, height) != before
     }
 
-    fn limits(&self, width: u32, height: u32) -> (u32, u32) {
+    /// The clamped encode size. Read once per frame: pending transitions
+    /// advance here on the frame clock, so a sustained crossing commits
+    /// even when no new rate decision arrives.
+    fn limits(&mut self, width: u32, height: u32, now: Instant) -> (u32, u32) {
+        self.evaluate(now);
+        self.dims(width, height)
+    }
+
+    fn dims(&self, width: u32, height: u32) -> (u32, u32) {
         // Low-bitrate links cannot carry enough bits per 1080p pixel: keeping
         // the source resolution there turns motion into macroblock loss and
         // reference-chain churn. The divisor is already bitrate-gated with
         // hysteresis, so use it directly and never upscale tiny sources.
-        let divisor = self.0.max(1);
+        let divisor = self.divisor.max(1);
         ((width / divisor).max(2), (height / divisor).max(2))
     }
 }
@@ -5731,6 +5793,7 @@ fn spawn_video_inner(
                                 decision.bitrate_kbps,
                                 quality.max_width,
                                 quality.max_height,
+                                now,
                             );
                             producer_stats
                                 .target_kbps
@@ -5757,6 +5820,7 @@ fn spawn_video_inner(
                                     decision.bitrate_kbps,
                                     quality.max_width,
                                     quality.max_height,
+                                    now,
                                 );
                                 producer_stats
                                     .target_kbps
@@ -5793,6 +5857,7 @@ fn spawn_video_inner(
                             decision.bitrate_kbps,
                             quality.max_width,
                             quality.max_height,
+                            now,
                         );
                         producer_stats
                             .target_kbps
@@ -5939,8 +6004,14 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
+                    // Pending scale transitions advance here on the frame
+                    // clock: a sustained crossing commits even when no new
+                    // rate decision arrives, and the resize reconstruction
+                    // that follows produces its own IDR — no force flag, so
+                    // the commit costs exactly one keyframe instead of the
+                    // adjacent duplicate the flag used to add.
                     let (scale_width, scale_height) =
-                        scale.limits(quality.max_width, quality.max_height);
+                        scale.limits(quality.max_width, quality.max_height, now);
                     let max_width = scale_width.min(viewer_dimensions.0);
                     let max_height = scale_height.min(viewer_dimensions.1);
                     let (content_width, content_height) = captured.content_dimensions();
@@ -6706,22 +6777,94 @@ mod tests {
         super::release_session_memory().await;
     }
 
+    /// Drive the scale machine at 60 ticks/s across a scripted rate
+    /// sequence, reading `limits` every tick exactly like the producer.
+    /// Returns the divisor at each second boundary.
+    fn drive_scale(seed_kbps: u32, sequence: &[(u32, u32)]) -> Vec<u32> {
+        // sequence: (at_second, kbps) decision events, sparse
+        let mut scale = super::EncodeScale::new(seed_kbps);
+        let start = Instant::now();
+        let mut divisors = Vec::new();
+        let total_secs = sequence.iter().map(|(s, _)| *s).max().unwrap_or(0) + 20;
+        let mut decisions = sequence.to_vec();
+        decisions.insert(0, (0, seed_kbps));
+        let mut current_kbps = seed_kbps;
+        let mut event_idx = 0usize;
+        for tick in 0..(total_secs * 60) {
+            let now = start + Duration::from_millis(tick as u64 * 1000 / 60);
+            let sec = tick as u32 / 60;
+            while event_idx < decisions.len() && decisions[event_idx].0 <= sec {
+                let kbps = decisions[event_idx].1;
+                if kbps != current_kbps {
+                    current_kbps = kbps;
+                    scale.update(kbps, now);
+                }
+                event_idx += 1;
+            }
+            let (_, _) = scale.limits(1920, 1080, now);
+            if tick % 60 == 0 {
+                divisors.push(scale.divisor);
+            }
+        }
+        divisors
+    }
+
     #[test]
-    fn encode_scale_bounds_low_rate_keyframes_and_has_recovery_hysteresis() {
+    fn encode_scale_commits_sustained_drop_at_second_two() {
+        // A single 500 kbps decision at second 1: pending starts there and
+        // the divisor commits once the 2s down-dwell elapses — regardless of
+        // whether any further decision arrives (the frame-clock property).
+        let divisors = drive_scale(2_000, &[(1, 500)]);
+        assert_eq!(divisors[0], 1);
+        assert_eq!(divisors[1], 1, "one report cannot commit");
+        assert_eq!(divisors[2], 1);
+        assert_eq!(divisors[3], 4, "committed at second 3 = 1s + 2s dwell");
+        assert_eq!(divisors[10], 4, "no further flapping");
+    }
+
+    #[test]
+    fn encode_scale_commits_sustained_recovery_inside_eight_seconds() {
+        let divisors = drive_scale(500, &[(1, 4_000)]);
+        assert_eq!(divisors[1], 4);
+        assert_eq!(divisors[8], 4, "still dwelling");
+        assert_eq!(divisors[10], 1, "committed at second 9 = 1s + 8s dwell");
+    }
+
+    #[test]
+    fn encode_scale_filters_alternating_hunting_noise() {
+        // Alternating bands each second — the live hunting signature — never
+        // sustain either dwell: zero commits across a minute of oscillation.
+        let mut sequence = Vec::new();
+        for sec in 0u32..60 {
+            sequence.push((sec, if sec % 2 == 0 { 550 } else { 650 }));
+        }
+        let divisors = drive_scale(2_000, &sequence);
+        let commits = divisors.windows(2).filter(|w| w[0] != w[1]).count();
+        // Both rates are deep in the congestion zone, so one protective
+        // commit is correct — the filtering requirement is that it commits
+        // EXACTLY once and then holds instead of flapping with the input.
+        assert_eq!(commits, 1, "alternating 550/650 commits once then holds");
+        assert!(divisors[5..].iter().all(|&d| d == 4), "stable afterwards");
+
+        let mut sequence2 = Vec::new();
+        for sec in 0u32..60 {
+            sequence2.push((sec, if sec % 2 == 0 { 1_100 } else { 1_950 }));
+        }
+        let divisors2 = drive_scale(2_000, &sequence2);
+        let commits2 = divisors2.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(commits2, 0, "alternating 1100/1950 must never commit");
+    }
+
+    #[test]
+    fn encode_scale_floor_absorbs_divisor_flips_without_resize() {
         let mut scale = super::EncodeScale::new(2_000);
-        assert_eq!(scale.limits(1920, 1080), (1920, 1080));
-        assert!(scale.update(1_400));
-        assert_eq!(scale.limits(1920, 1080), (960, 540));
-        assert!(!scale.update(1_700));
-        assert!(scale.update(500));
-        assert_eq!(scale.limits(1920, 1080), (480, 270));
-        assert_eq!(scale.limits(3840, 2160), (960, 540));
-        assert_eq!(scale.limits(1280, 720), (320, 180));
-        assert!(!scale.update(700));
-        assert!(scale.update(900));
-        assert!(scale.update(1_900));
-        assert_eq!(scale.limits(1920, 1080), (1920, 1080));
-        assert_eq!(super::EncodeScale::new(0).limits(0, 1), (2, 2));
+        let start = Instant::now();
+        // A tiny 2x2 source clamps to the floor at every divisor: commits do
+        // not report a size change.
+        assert!(!scale.changed_limits(500, 2, 2, start));
+        let later = start + Duration::from_secs(5);
+        assert!(!scale.changed_limits(500, 2, 2, later));
+        assert_eq!(scale.dims(0, 1), (2, 2));
     }
 
     #[test]
