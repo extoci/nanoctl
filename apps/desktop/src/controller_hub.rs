@@ -852,19 +852,6 @@ fn run_worker(
                 dev.reports_in_window = 0;
                 dev.window_start = now;
             }
-            if dev.pulses.expire(&mut dev.state.output, now) {
-                state_dirty = true;
-                dev.write_output();
-            }
-            if dev.state.rainbow
-                && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
-            {
-                state_dirty = true;
-                dev.last_rainbow_write = now;
-                dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
-                dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
-                dev.write_output();
-            }
         }
         if !dead_ids.is_empty() {
             state_dirty = true;
@@ -932,6 +919,34 @@ fn run_worker(
             }
             if input_changed {
                 let _ = input_tx.try_send(());
+            }
+        }
+
+        // Run blocking USB/Bluetooth HID output writes (pulse expiry & rainbow
+        // LED updates) *after* publishing freshly-read input and waking the
+        // session task so hid_write stalls cannot delay outgoing gamepad UDP.
+        let mut output_dirty = false;
+        for dev in sony_devices.values_mut() {
+            if dev.pulses.expire(&mut dev.state.output, now) {
+                output_dirty = true;
+                dev.write_output();
+            }
+            if dev.state.rainbow
+                && now.duration_since(dev.last_rainbow_write) >= Duration::from_millis(33)
+            {
+                output_dirty = true;
+                dev.last_rainbow_write = now;
+                dev.rainbow_phase = (dev.rainbow_phase + 0.015) % 1.0;
+                dev.state.output.lightbar_rgb = hsv_to_rgb(dev.rainbow_phase, 1.0, 1.0);
+                dev.write_output();
+            }
+        }
+        if output_dirty && let Ok(mut guard) = snapshot.lock() {
+            for dev in sony_devices.values() {
+                if let Some(slot) = guard.controllers.iter_mut().find(|c| c.id == dev.state.id) {
+                    slot.output = dev.state.output;
+                    slot.last_error.clone_from(&dev.state.last_error);
+                }
             }
         }
 
