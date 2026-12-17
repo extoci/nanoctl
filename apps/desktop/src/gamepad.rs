@@ -1,7 +1,7 @@
 use crate::controller_hub::{ControllerCommand, ControllerHub, ControllerKind, ControllerState};
 use crate::dualsense::Transport;
 use crate::protocol::GamepadFeedback;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const GAMEPAD_ARRIVAL_KIND: u8 = 15;
 const GAMEPAD_TOUCH_KIND: u8 = 16;
@@ -82,15 +82,10 @@ impl SessionGamepads {
         reliable_buf.clear();
         self.hub.with_controllers(|controllers| {
             sync_slots(slots, runtimes, controllers);
-            drain_extended_reliable_into(
-                slots,
-                runtimes,
-                controllers,
-                touch_move_buf,
-                reliable_buf,
-            );
-            drain_extended_motion_into(slots, runtimes, controllers, now, timestamp_us, motion_buf);
-            encode_full_snapshot_into(slots, controllers, sequence, report_buf)
+            let matched = match_slots(slots, controllers);
+            drain_extended_reliable_into(&matched, runtimes, touch_move_buf, reliable_buf);
+            drain_extended_motion_into(&matched, runtimes, now, timestamp_us, motion_buf);
+            encode_full_snapshot_into(&matched, sequence, report_buf)
         })
     }
 
@@ -141,17 +136,26 @@ impl SessionGamepads {
     }
 }
 
-fn encode_full_snapshot_into(
+fn match_slots<'a>(
     slots: &[Option<String>; 4],
-    controllers: &[ControllerState],
+    controllers: &'a [ControllerState],
+) -> [Option<&'a ControllerState>; 4] {
+    std::array::from_fn(|slot| {
+        let id = slots[slot].as_deref()?;
+        controllers.iter().find(|pad| pad.id == id)
+    })
+}
+
+fn encode_full_snapshot_into(
+    matched: &[Option<&ControllerState>; 4],
     sequence: u8,
     out: &mut Vec<u8>,
 ) -> bool {
     out.clear();
-    out.reserve(3 + controllers.len().min(4) * 13);
+    out.reserve(3 + 4 * 13);
     out.extend_from_slice(&[2, sequence, 0]);
-    for (slot, id) in slots.iter().enumerate() {
-        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+    for (slot, pad) in matched.iter().enumerate() {
+        let Some(pad) = pad else {
             continue;
         };
         out[2] |= 1 << slot;
@@ -167,8 +171,9 @@ fn encode_full_snapshot(
     sequence: u8,
 ) -> Option<Vec<u8>> {
     update_slots(slots, controllers);
+    let matched = match_slots(slots, controllers);
     let mut out = Vec::with_capacity(3 + controllers.len().min(4) * 13);
-    encode_full_snapshot_into(slots, controllers, sequence, &mut out).then_some(out)
+    encode_full_snapshot_into(&matched, sequence, &mut out).then_some(out)
 }
 
 fn arrival_signature(pad: &ControllerState) -> ArrivalSignature {
@@ -220,27 +225,26 @@ fn battery_wire(pad: &ControllerState) -> Option<(u8, u8)> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 fn drain_extended_reliable_for_slots(
     slots: &[Option<String>; 4],
     runtimes: &mut [SlotRuntime; 4],
     controllers: &[ControllerState],
 ) -> Vec<Vec<u8>> {
+    let matched = match_slots(slots, controllers);
     let mut touch_moves = Vec::new();
     let mut out = Vec::new();
-    drain_extended_reliable_into(slots, runtimes, controllers, &mut touch_moves, &mut out);
+    drain_extended_reliable_into(&matched, runtimes, &mut touch_moves, &mut out);
     out
 }
 
 fn drain_extended_reliable_into(
-    slots: &[Option<String>; 4],
+    matched: &[Option<&ControllerState>; 4],
     runtimes: &mut [SlotRuntime; 4],
-    controllers: &[ControllerState],
     touch_moves: &mut Vec<[u8; 8]>,
     out: &mut Vec<Vec<u8>>,
 ) {
-    for (slot, id) in slots.iter().enumerate() {
-        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+    for (slot, pad) in matched.iter().enumerate() {
+        let Some(pad) = pad else {
             continue;
         };
         let slot_u8 = slot as u8;
@@ -317,21 +321,21 @@ fn drain_extended_motion_for_slots(
     now: Instant,
     timestamp_us: u32,
 ) -> Vec<Vec<u8>> {
+    let matched = match_slots(slots, controllers);
     let mut fixed = Vec::new();
-    drain_extended_motion_into(slots, runtimes, controllers, now, timestamp_us, &mut fixed);
+    drain_extended_motion_into(&matched, runtimes, now, timestamp_us, &mut fixed);
     fixed.into_iter().map(|m| m.to_vec()).collect()
 }
 
 fn drain_extended_motion_into(
-    slots: &[Option<String>; 4],
+    matched: &[Option<&ControllerState>; 4],
     runtimes: &mut [SlotRuntime; 4],
-    controllers: &[ControllerState],
     now: Instant,
     timestamp_us: u32,
     out: &mut Vec<[u8; 19]>,
 ) {
-    for (slot, id) in slots.iter().enumerate() {
-        let Some(pad) = controllers.iter().find(|pad| Some(&pad.id) == id.as_ref()) else {
+    for (slot, pad) in matched.iter().enumerate() {
+        let Some(pad) = pad else {
             continue;
         };
         if !pad.has_imu {
@@ -342,7 +346,8 @@ fn drain_extended_motion_into(
         let due = |rate_hz: u16, last: Option<Instant>| -> bool {
             rate_hz > 0
                 && last.is_none_or(|prev| {
-                    now.duration_since(prev).as_secs_f64() >= 1.0 / f64::from(rate_hz)
+                    now.duration_since(prev)
+                        >= Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate_hz)))
                 })
         };
         let ts = timestamp_us.to_le_bytes();
@@ -917,10 +922,10 @@ mod tests {
         pad.touches[0].x = 1200;
         let mut touch_moves = Vec::new();
         let mut reliable_after_move = Vec::new();
+        let matched = match_slots(&slots, std::slice::from_ref(&pad));
         drain_extended_reliable_into(
-            &slots,
+            &matched,
             &mut runtimes,
-            std::slice::from_ref(&pad),
             &mut touch_moves,
             &mut reliable_after_move,
         );
@@ -931,10 +936,10 @@ mod tests {
 
         pad.touches[0].active = false;
         touch_moves.clear();
+        let matched = match_slots(&slots, std::slice::from_ref(&pad));
         drain_extended_reliable_into(
-            &slots,
+            &matched,
             &mut runtimes,
-            std::slice::from_ref(&pad),
             &mut touch_moves,
             &mut reliable_after_move,
         );
@@ -1019,23 +1024,22 @@ mod tests {
                     motion_buf.clear();
                     reliable_buf.clear();
                     sync_slots(&mut slots, &mut runtimes, &controllers);
+                    let matched = match_slots(&slots, &controllers);
                     let mut touch_move_buf = Vec::new();
                     drain_extended_reliable_into(
-                        &slots,
+                        &matched,
                         &mut runtimes,
-                        &controllers,
                         &mut touch_move_buf,
                         &mut reliable_buf,
                     );
                     drain_extended_motion_into(
-                        &slots,
+                        &matched,
                         &mut runtimes,
-                        &controllers,
                         now,
                         i as u32 * 1000,
                         &mut motion_buf,
                     );
-                    if encode_full_snapshot_into(&slots, &controllers, seq, &mut report_buf) {
+                    if encode_full_snapshot_into(&matched, seq, &mut report_buf) {
                         let prev = (!last_snapshot.is_empty()).then_some(last_snapshot.as_slice());
                         if sparse_snapshot_for_update_into(
                             prev,
