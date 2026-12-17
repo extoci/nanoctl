@@ -647,8 +647,9 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
     }
 
     @discardableResult
-    func updateMousePosition(_ point: CGPoint) -> Bool {
-        guard let normalized = normalizedMousePoint(point) else { return false }
+    func updateMousePosition(_ point: CGPoint, in area: CGRect? = nil) -> Bool {
+        guard let area = area ?? mouseGeometry?() else { return false }
+        let normalized = MouseInput.normalizedPoint(point, in: area)
         guard normalized != mousePosition else { return true }
         mousePosition = normalized
         emitMouse("move")
@@ -720,6 +721,7 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
         let delta = CGPoint(x: current.x - lastContinuousScrollTranslation.x,
                             y: current.y - lastContinuousScrollTranslation.y)
         lastContinuousScrollTranslation = current
+        guard delta.x != 0 || delta.y != 0 else { return }
         sendMouseWheel(deltaX: MouseInput.continuousScrollPixels(delta: delta.x, dimension: bounds.width),
                        deltaY: MouseInput.continuousScrollPixels(delta: delta.y, dimension: bounds.height),
                        gesture: gesture)
@@ -737,6 +739,7 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
         let delta = CGPoint(x: current.x - lastDiscreteScrollTranslation.x,
                             y: current.y - lastDiscreteScrollTranslation.y)
         lastDiscreteScrollTranslation = current
+        guard delta.x != 0 || delta.y != 0 else { return }
         sendMouseWheel(deltaX: MouseInput.discreteScrollPixels(delta: delta.x),
                        deltaY: MouseInput.discreteScrollPixels(delta: delta.y),
                        gesture: gesture)
@@ -745,11 +748,10 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
     func pointerInteraction(_ interaction: UIPointerInteraction,
                             regionFor request: UIPointerRegionRequest,
                             defaultRegion: UIPointerRegion) -> UIPointerRegion? {
-        guard !pointerLocked else { return nil }
+        guard !pointerLocked, let area = mouseGeometry?() else { return nil }
         if mouseButtonMask == 0 {
-            updateMousePosition(request.location)
+            updateMousePosition(request.location, in: area)
         }
-        guard let area = mouseGeometry?() else { return nil }
         return UIPointerRegion(rect: area)
     }
 
