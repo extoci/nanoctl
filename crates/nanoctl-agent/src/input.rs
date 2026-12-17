@@ -2242,10 +2242,6 @@ impl InputController {
 
     /// Convert a normalized absolute-motion packet with the currently selected
     /// display geometry while the controller lock is still held.
-    #[cfg(any(
-        all(any(target_os = "windows", target_os = "macos"), feature = "media"),
-        test
-    ))]
     pub(crate) fn absolute_motion_target(&self, x: f64, y: f64) -> (i32, i32) {
         (
             display_pixel(x, self.width, self.origin_x),
@@ -2438,13 +2434,12 @@ impl InputController {
         let _stateless_input = stateless_input
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let x = display_pixel(position.0, self.width, self.origin_x);
-        let y = display_pixel(position.1, self.height, self.origin_y);
         match action {
             PointerAction::Move => {
                 if delta_x.is_some() || delta_y.is_some() {
                     self.move_by(delta_x.unwrap_or(0.0), delta_y.unwrap_or(0.0))?;
                 } else {
+                    let (x, y) = self.absolute_motion_target(position.0, position.1);
                     self.move_to(x, y)?;
                 }
             }
@@ -2453,6 +2448,7 @@ impl InputController {
                 if at_current {
                     self.press_button(button, Direction::Press)?;
                 } else {
+                    let (x, y) = self.absolute_motion_target(position.0, position.1);
                     self.press_button_at(x, y, button, Direction::Press)?;
                 }
                 self.held_buttons.insert(button);
@@ -2464,6 +2460,7 @@ impl InputController {
                 if at_current {
                     self.press_button(button, Direction::Release)?;
                 } else {
+                    let (x, y) = self.absolute_motion_target(position.0, position.1);
                     self.press_button_at(x, y, button, Direction::Release)?;
                 }
                 // The final positioned move is still part of the drag. Keep the
@@ -2480,6 +2477,7 @@ impl InputController {
                 if at_current {
                     self.wheel_xy(dx, dy)?;
                 } else {
+                    let (x, y) = self.absolute_motion_target(position.0, position.1);
                     self.wheel_xy_at(x, y, dx, dy)?;
                 }
             }
@@ -3231,7 +3229,7 @@ fn windows_scan_code(code: &str) -> Option<u16> {
         "BracketRight" => 0x1b,
         "Enter" => 0x1c,
         "NumpadEnter" => 0xe01c,
-        "ControlLeft" => 0x1d,
+        "Control" | "ControlLeft" => 0x1d,
         "ControlRight" => 0xe01d,
         "KeyA" => 0x1e,
         "KeyS" => 0x1f,
@@ -3245,7 +3243,7 @@ fn windows_scan_code(code: &str) -> Option<u16> {
         "Semicolon" => 0x27,
         "Quote" => 0x28,
         "Backquote" => 0x29,
-        "ShiftLeft" => 0x2a,
+        "Shift" | "ShiftLeft" => 0x2a,
         "Backslash" => 0x2b,
         "KeyZ" => 0x2c,
         "KeyX" => 0x2d,
@@ -3259,7 +3257,7 @@ fn windows_scan_code(code: &str) -> Option<u16> {
         "Slash" => 0x35,
         "ShiftRight" => 0x36,
         "NumpadMultiply" => 0x37,
-        "AltLeft" => 0x38,
+        "Alt" | "AltLeft" => 0x38,
         "AltRight" => 0xe038,
         "Space" => 0x39,
         "CapsLock" => 0x3a,
@@ -3291,7 +3289,7 @@ fn windows_scan_code(code: &str) -> Option<u16> {
         "IntlBackslash" => 0x56,
         "F11" => 0x57,
         "F12" => 0x58,
-        "MetaLeft" => 0xe05b,
+        "Meta" | "MetaLeft" => 0xe05b,
         "MetaRight" => 0xe05c,
         "Home" => 0xe047,
         "End" => 0xe04f,
@@ -3545,6 +3543,10 @@ mod tests {
         assert_eq!(windows_scan_code("ArrowLeft"), Some(0xe04b));
         assert_eq!(windows_scan_code("NumpadEnter"), Some(0xe01c));
         assert_eq!(windows_scan_code("ControlRight"), Some(0xe01d));
+        assert_eq!(windows_scan_code("Control"), Some(0x1d));
+        assert_eq!(windows_scan_code("Shift"), Some(0x2a));
+        assert_eq!(windows_scan_code("Alt"), Some(0x38));
+        assert_eq!(windows_scan_code("Meta"), Some(0xe05b));
         assert_eq!(windows_scan_code("PrintScreen"), None);
     }
 
