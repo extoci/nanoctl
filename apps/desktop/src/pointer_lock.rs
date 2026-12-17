@@ -85,6 +85,7 @@ impl Drop for PointerLock {
 pub(crate) struct DeltaAccumulator {
     delta: std::sync::Mutex<(f64, f64)>,
     wake: std::sync::Condvar,
+    has_pending_delta: std::sync::atomic::AtomicBool,
     has_direct_udp: std::sync::atomic::AtomicBool,
     direct_udp: std::sync::RwLock<Option<crate::session::DirectUdpSlot>>,
 }
@@ -100,6 +101,33 @@ impl DeltaAccumulator {
             .store(installed, std::sync::atomic::Ordering::Release);
     }
 
+    fn try_send_direct_udp(&self, sx: i16, sy: i16) -> bool {
+        self.direct_udp
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|slot| slot.try_send_relative(sx, sy)))
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn add_int(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if self
+            .has_direct_udp
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self
+                .has_pending_delta
+                .load(std::sync::atomic::Ordering::Acquire)
+            && let (Ok(sx), Ok(sy)) = (i16::try_from(dx), i16::try_from(dy))
+            && self.try_send_direct_udp(sx, sy)
+        {
+            return;
+        }
+        self.add(f64::from(dx), f64::from(dy));
+    }
+
     pub(crate) fn add(&self, dx: f64, dy: f64) {
         if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
             return;
@@ -107,6 +135,23 @@ impl DeltaAccumulator {
         let fast_udp = self
             .has_direct_udp
             .load(std::sync::atomic::Ordering::Acquire);
+        // Fast path for 1000Hz–8000Hz integer mouse deltas: when no subpixel
+        // or queued remainder is pending in `self.delta`, send straight over
+        // direct UDP without acquiring `self.delta.lock()`.
+        if fast_udp
+            && !self
+                .has_pending_delta
+                .load(std::sync::atomic::Ordering::Acquire)
+            && dx.fract() == 0.0
+            && dy.fract() == 0.0
+            && dx >= f64::from(i16::MIN)
+            && dx <= f64::from(i16::MAX)
+            && dy >= f64::from(i16::MIN)
+            && dy <= f64::from(i16::MAX)
+            && self.try_send_direct_udp(dx as i16, dy as i16)
+        {
+            return;
+        }
         let mut inline_delta: Option<(i16, i16)> = None;
         let should_wake = {
             let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
@@ -114,7 +159,7 @@ impl DeltaAccumulator {
             delta.1 += dy;
             let ix = delta.0 as i32;
             let iy = delta.1 as i32;
-            if ix != 0 || iy != 0 {
+            let wake = if ix != 0 || iy != 0 {
                 if fast_udp && let (Ok(sx), Ok(sy)) = (i16::try_from(ix), i16::try_from(iy)) {
                     delta.0 -= f64::from(ix);
                     delta.1 -= f64::from(iy);
@@ -125,20 +170,21 @@ impl DeltaAccumulator {
                 }
             } else {
                 false
-            }
+            };
+            self.has_pending_delta.store(
+                delta.0 != 0.0 || delta.1 != 0.0,
+                std::sync::atomic::Ordering::Release,
+            );
+            wake
         };
         if let Some((sx, sy)) = inline_delta {
-            let sent = self
-                .direct_udp
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().map(|slot| slot.try_send_relative(sx, sy)))
-                .unwrap_or(false);
-            if !sent {
+            if !self.try_send_direct_udp(sx, sy) {
                 {
                     let mut delta = self.delta.lock().unwrap_or_else(|e| e.into_inner());
                     delta.0 += f64::from(sx);
                     delta.1 += f64::from(sy);
+                    self.has_pending_delta
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
                 self.wake.notify_one();
             }
@@ -153,6 +199,10 @@ impl DeltaAccumulator {
         let out = (delta.0 as i32, delta.1 as i32);
         delta.0 -= f64::from(out.0);
         delta.1 -= f64::from(out.1);
+        self.has_pending_delta.store(
+            delta.0 != 0.0 || delta.1 != 0.0,
+            std::sync::atomic::Ordering::Release,
+        );
         out
     }
 
@@ -497,7 +547,7 @@ mod windows {
                             // Other flags can coexist with relative movement. Bit 0
                             // selects absolute devices, which do not report deltas.
                             if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
-                                (*deltas).add(f64::from(mouse.lLastX), f64::from(mouse.lLastY));
+                                (*deltas).add_int(mouse.lLastX, mouse.lLastY);
                             }
                         }
                     }
