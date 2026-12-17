@@ -9,19 +9,26 @@ final class DirectRelativeMouseBridge: @unchecked Sendable {
     private struct State {
         var enabled = false
         var sensitivity: Double = 1.0
+        var scrollSpeed: Double = 1.0
         var udpSlot: DirectUdpTransportSlot?
         var accumulator = RelativeMouseAccumulator()
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    func configure(enabled: Bool, sensitivity: Double, udpSlot: DirectUdpTransportSlot?) {
+    func configure(
+        enabled: Bool,
+        sensitivity: Double,
+        scrollSpeed: Double = 1.0,
+        udpSlot: DirectUdpTransportSlot?
+    ) {
         lock.withLock { state in
             if !enabled && state.enabled {
                 state.accumulator.reset()
             }
             state.enabled = enabled
             state.sensitivity = sensitivity
+            state.scrollSpeed = scrollSpeed
             state.udpSlot = udpSlot
         }
     }
@@ -30,8 +37,33 @@ final class DirectRelativeMouseBridge: @unchecked Sendable {
         lock.withLock { $0.sensitivity = sensitivity }
     }
 
+    func setScrollSpeed(_ scrollSpeed: Double) {
+        lock.withLock { $0.scrollSpeed = scrollSpeed }
+    }
+
     func reset() {
         lock.withLock { $0.accumulator.reset() }
+    }
+
+    enum ScrollConsumeResult {
+        case send(UdpTransport, Double, Double)
+        case absorbed
+        case fallback
+    }
+
+    /// Converts a `GCMouse` scroll event off the MainActor and returns the UDP
+    /// transport + scaled deltas when direct relative wheel UDP is allowed,
+    /// `.absorbed` for zero-delta events, or `.fallback` when sequenced wheel
+    /// or non-UDP transport requires MainActor dispatch.
+    func consumeScroll(deltaX: Float, deltaY: Float) -> ScrollConsumeResult {
+        let (sx, sy) = MouseInput.gcScrollPixels(deltaX: deltaX, deltaY: deltaY)
+        guard sx != 0 || sy != 0 else { return .absorbed }
+        return lock.withLock { state in
+            guard state.enabled, let udp = state.udpSlot?.relativeWheelTransport else {
+                return .fallback
+            }
+            return .send(udp, sx * state.scrollSpeed, sy * state.scrollSpeed)
+        }
     }
 
     enum ConsumeResult {
@@ -139,6 +171,7 @@ final class Stage: UIView {
         get { gestures.scrollSpeed }
         set {
             gestures.scrollSpeed = newValue
+            relativeBridge.setScrollSpeed(newValue)
             UserDefaults.standard.set(newValue, forKey: "inputScrollSpeed")
         }
     }
@@ -186,6 +219,7 @@ final class Stage: UIView {
         bridge.configure(
             enabled: true,
             sensitivity: pointerSensitivity,
+            scrollSpeed: scrollSpeed,
             udpSlot: desktop?.session.directUdpSlot
         )
         mouse.handlerQueue = gcMouseQueue
@@ -211,7 +245,16 @@ final class Stage: UIView {
             DispatchQueue.main.async { self?.handleRelativeMouseButton(1, pressed: pressed) }
         }
         input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
-            DispatchQueue.main.async { self?.handleRelativeMouseScroll(deltaX: xValue, deltaY: yValue) }
+            switch bridge.consumeScroll(deltaX: xValue, deltaY: yValue) {
+            case .send(let udp, let dx, let dy):
+                udp.sendWheel(x: 0, y: 0, deltaX: dx, deltaY: dy, relative: true)
+            case .absorbed:
+                break
+            case .fallback:
+                DispatchQueue.main.async {
+                    self?.handleRelativeMouseScroll(deltaX: xValue, deltaY: yValue)
+                }
+            }
         }
     }
 

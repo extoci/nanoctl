@@ -10,14 +10,23 @@ import VideoToolbox
 /// off-MainActor input bridges (e.g. `.userInteractive` `GCMouse` callbacks)
 /// always observe reconnects, control-WS recovery pauses, and disconnects.
 final class DirectUdpTransportSlot: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<UdpTransport?>(initialState: nil)
-
-    var current: UdpTransport? {
-        lock.withLock { $0 }
+    private struct State {
+        var udp: UdpTransport?
+        var directWheel = false
     }
 
-    func set(_ udp: UdpTransport?) {
-        lock.withLock { $0 = udp }
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var current: UdpTransport? {
+        lock.withLock { $0.udp }
+    }
+
+    var relativeWheelTransport: UdpTransport? {
+        lock.withLock { $0.directWheel ? $0.udp : nil }
+    }
+
+    func set(_ udp: UdpTransport?, directWheel: Bool = false) {
+        lock.withLock { $0 = State(udp: udp, directWheel: directWheel) }
     }
 }
 
@@ -806,6 +815,7 @@ final class Session {
                 let host = try JSONDecoder().decode(HostInfo.self, from: data)
                 guard host.capabilities.gamepad == true else { return }
                 current.host = host
+                self.syncDirectUdpSlot()
                 sessionLog.info("host gamepad forwarding is now available")
                 self.onChange?()
             } catch {
@@ -885,7 +895,7 @@ final class Session {
     }
 
     private func syncDirectUdpSlot() {
-        directUdpSlot.set(activeUdpTransport)
+        directUdpSlot.set(activeUdpTransport, directWheel: usesDirectRelativeUdpWheel)
     }
 
     func sendRelativePointerMove(dx: Int, dy: Int) {
@@ -898,6 +908,13 @@ final class Session {
 
     nonisolated static func usesDirectUdpWheel(relative: Bool, sequencedWheelInput: Bool) -> Bool {
         !(relative && sequencedWheelInput)
+    }
+
+    private var usesDirectRelativeUdpWheel: Bool {
+        Self.usesDirectUdpWheel(
+            relative: true,
+            sequencedWheelInput: connection?.host?.capabilities.sequencedWheelInput == true
+        )
     }
 
     func sendPointer(x: Double, y: Double, action: String, button: Int = 0,

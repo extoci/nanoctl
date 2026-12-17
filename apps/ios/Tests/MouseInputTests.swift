@@ -3,6 +3,34 @@ import XCTest
 @testable import Nanoctl
 
 final class MouseInputTests: XCTestCase {
+    func testRelativeScrollFollowsLiveTransportAndSequencingCapability() throws {
+        let slot = DirectUdpTransportSlot()
+        let bridge = DirectRelativeMouseBridge()
+        let udp = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: 9, tokenHex: "0000000000001111"))
+        bridge.configure(enabled: true, sensitivity: 1, scrollSpeed: 2, udpSlot: slot)
+        slot.set(udp, directWheel: true)
+        guard case let .send(target, dx, dy) = bridge.consumeScroll(deltaX: 0.5, deltaY: 1) else {
+            return XCTFail("Expected direct scroll")
+        }
+        XCTAssertTrue(target === udp)
+        XCTAssertEqual(dx, 100)
+        XCTAssertEqual(dy, -200)
+        slot.set(udp, directWheel: false)
+        guard case .fallback = bridge.consumeScroll(deltaX: 0, deltaY: 1) else {
+            return XCTFail("Sequenced wheels must use the session")
+        }
+        slot.set(nil)
+        guard case .fallback = bridge.consumeScroll(deltaX: 0, deltaY: 1) else {
+            return XCTFail("A disconnected bridge must drop its direct target")
+        }
+        let replacement = try XCTUnwrap(UdpTransport(host: "127.0.0.1", port: 9, tokenHex: "0000000000002222"))
+        slot.set(replacement, directWheel: true)
+        guard case let .send(reconnected, _, _) = bridge.consumeScroll(deltaX: 0, deltaY: 1) else {
+            return XCTFail("Expected direct scroll after reconnect")
+        }
+        XCTAssertTrue(reconnected === replacement)
+    }
+
     @MainActor
     func testWheelRecognizersAcceptOnlyScrollEvents() {
         let surface = TouchSurface()
