@@ -57,6 +57,18 @@ enum VideoRenderPath: Equatable {
     case coreImageFallback
 }
 
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: VideoView?
+
+    init(owner: VideoView) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        owner?.refreshTick(link)
+    }
+}
+
 final class VideoView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
@@ -78,10 +90,10 @@ final class VideoView: UIView {
     private var pixels: PixelMailbox?
     private(set) var lastPixel = -1
     private(set) var renderPath: VideoRenderPath = .none
+    private var displayLink: CADisplayLink?
     #if DEBUG && targetEnvironment(simulator)
     weak var probe: LatencyProbe?
     weak var networkProbe: NetworkProbe?
-    private var displayLink: CADisplayLink?
     private var refresh: (target: CFTimeInterval, interval: CFTimeInterval)?
     #endif
 
@@ -104,6 +116,7 @@ final class VideoView: UIView {
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.inBackground = true
                 self?.resetDrawableRetries()
+                self?.updateLink()
             },
             center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.handleForeground()
@@ -119,6 +132,7 @@ final class VideoView: UIView {
     required init?(coder: NSCoder) { nil }
 
     deinit {
+        displayLink?.invalidate()
         pendingDrawableRetry?.cancel()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         wakeup.cancel()
@@ -127,6 +141,7 @@ final class VideoView: UIView {
     private func handleForeground() {
         let wasBackground = inBackground
         inBackground = false
+        updateLink()
         if wasBackground {
             resetDrawableRetries()
             wakeup.add(data: 1)
@@ -142,18 +157,14 @@ final class VideoView: UIView {
         lastPixel = -1
         metal.opacity = pixels == nil ? 0 : 1
         source?.setWakeup(wakeup)
-        #if DEBUG && targetEnvironment(simulator)
         updateLink()
-        #endif
         wakeup.add(data: 1)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         resetDrawableRetries()
-        #if DEBUG && targetEnvironment(simulator)
         updateLink()
-        #endif
         wakeup.add(data: 1)
     }
 
@@ -179,24 +190,44 @@ final class VideoView: UIView {
         imageSize.width > 0 && imageSize.height > 0 ? fit(imageSize, in: bounds) : bounds
     }
 
-    #if DEBUG && targetEnvironment(simulator)
+    /// Requests the panel's peak ProMotion refresh rate (e.g. 120 Hz) while
+    /// streaming so iOS Core Animation does not downclock to 60 Hz (+8.3 ms
+    /// scanout latency) on raw `CAMetalLayer` presentation.
+    static func preferredFrameRateRange(maxFramesPerSecond: Int, requiresLink: Bool = false) -> CAFrameRateRange? {
+        guard maxFramesPerSecond > 60 || requiresLink else { return nil }
+        let maxRate = Float(max(60, maxFramesPerSecond))
+        let minRate: Float = maxFramesPerSecond > 60 ? maxRate : min(60, maxRate)
+        return CAFrameRateRange(minimum: minRate, maximum: maxRate, preferred: maxRate)
+    }
+
     private func updateLink() {
         displayLink?.invalidate()
         displayLink = nil
+        #if DEBUG && targetEnvironment(simulator)
         refresh = nil
-        guard probe != nil, pixels != nil, let screen = window?.windowScene?.screen else { return }
-        let link = screen.displayLink(withTarget: self, selector: #selector(refreshTick))
-        let maxRate = Float(screen.maximumFramesPerSecond)
-        link?.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxRate), maximum: maxRate, preferred: maxRate)
+        let needsProbeLink = probe != nil
+        #else
+        let needsProbeLink = false
+        #endif
+        guard !inBackground, pixels != nil, let screen = window?.windowScene?.screen,
+              let range = Self.preferredFrameRateRange(
+                  maxFramesPerSecond: screen.maximumFramesPerSecond,
+                  requiresLink: needsProbeLink
+              ) else { return }
+        let link = screen.displayLink(withTarget: DisplayLinkProxy(owner: self), selector: #selector(DisplayLinkProxy.tick(_:)))
+        link?.preferredFrameRateRange = range
         link?.add(to: .main, forMode: .common)
         displayLink = link
     }
 
-    @objc private func refreshTick(_ link: CADisplayLink) {
+    fileprivate func refreshTick(_ link: CADisplayLink) {
+        #if DEBUG && targetEnvironment(simulator)
         refresh = (link.targetTimestamp, max(link.duration, 0.001))
         if probe?.vsyncBaseline == true { drawFrame(fromRefresh: true) }
+        #endif
     }
 
+    #if DEBUG && targetEnvironment(simulator)
     private func recordNetworkFrame(_ command: MTLCommandBuffer, width: Int, height: Int,
                                     transport: VideoTransport) {
         guard let networkProbe else { return }

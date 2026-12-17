@@ -240,4 +240,17 @@ final class VideoViewTests: XCTestCase {
         XCTAssertEqual(attempts, 25)
         XCTAssertEqual(view.lastPixel, -1)
     }
+
+    func testPreferredFrameRateRangeRequests120HzOnProMotionOnly() {
+        XCTAssertNil(VideoView.preferredFrameRateRange(maxFramesPerSecond: 60))
+        let probe60 = VideoView.preferredFrameRateRange(maxFramesPerSecond: 60, requiresLink: true)
+        XCTAssertEqual(probe60?.minimum, 60)
+        XCTAssertEqual(probe60?.maximum, 60)
+        XCTAssertEqual(probe60?.preferred, 60)
+
+        let proMotion = VideoView.preferredFrameRateRange(maxFramesPerSecond: 120)
+        XCTAssertEqual(proMotion?.minimum, 120)
+        XCTAssertEqual(proMotion?.maximum, 120)
+        XCTAssertEqual(proMotion?.preferred, 120)
+    }
 }
