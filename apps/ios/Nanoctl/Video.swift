@@ -1,6 +1,7 @@
 import CoreVideo
 import CoreImage
 import Metal
+import os
 import UIKit
 
 /// Latest decoded frame, shared by the internal and external displays.
@@ -70,51 +71,76 @@ private final class DisplayLinkProxy: NSObject {
 }
 
 final class VideoView: UIView {
+    private struct RenderState {
+        // Frame numbers are local to a mailbox. Invalidate in-flight draws
+        // when the source, drawable size or visibility changes.
+        var generation: UInt64 = 0
+        var canRender = false
+        var pixels: PixelMailbox?
+        var lastPixel = -1
+        var renderPath: VideoRenderPath = .none
+        var imageSize = CGSize.zero
+        var busy = false
+        var drawableRetries = 0
+        // Failed draws leave lastPixel unchanged, so track their frame number separately.
+        var retryPixel = -1
+        var pendingDrawableRetry: DispatchWorkItem?
+        #if DEBUG && targetEnvironment(simulator)
+        var refresh: (target: CFTimeInterval, interval: CFTimeInterval)?
+        weak var networkProbe: NetworkProbe?
+        #endif
+    }
+
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
     private let color = CGColorSpace(name: CGColorSpace.sRGB)!
     private let queue: MTLCommandQueue?
     private let context: CIContext?
-    private let nv12Renderer: MetalNV12Renderer?
-    private let nextDrawable: (CAMetalLayer) -> CAMetalDrawable?
-    private let wakeup = DispatchSource.makeUserDataAddSource(queue: .main)
-    private var busy = false
+    // Only renderQueue accesses the renderer's mutable texture cache and pass descriptor.
+    nonisolated(unsafe) private let nv12Renderer: MetalNV12Renderer?
+    private let nextDrawable: @Sendable (CAMetalLayer) -> CAMetalDrawable?
+    let renderQueue = DispatchQueue(label: "nanoctl.video.render", qos: .userInteractive)
+    private let wakeup: DispatchSourceUserDataAdd
+    private let renderState = OSAllocatedUnfairLock(initialState: RenderState())
     private(set) var inBackground = false
-    private static let maxDrawableRetries = 4
-    private var drawableRetries = 0
-    // Failed draws leave lastPixel unchanged, so track their frame number separately.
-    private var retryPixel = -1
-    private var pendingDrawableRetry: DispatchWorkItem?
+    nonisolated private static let maxDrawableRetries = 4
+    nonisolated static let drawableRetryDelayMs = 4
     private var observers: [NSObjectProtocol] = []
-    private var imageSize = CGSize.zero
-    private var pixels: PixelMailbox?
-    private(set) var lastPixel = -1
-    private(set) var renderPath: VideoRenderPath = .none
     private var displayLink: CADisplayLink?
+    var lastPixel: Int { renderState.withLock { $0.lastPixel } }
+    var renderPath: VideoRenderPath { renderState.withLock { $0.renderPath } }
     #if DEBUG && targetEnvironment(simulator)
     weak var probe: LatencyProbe?
-    weak var networkProbe: NetworkProbe?
-    private var refresh: (target: CFTimeInterval, interval: CFTimeInterval)?
+    private let latencyEnabled = LatencyProbe.enabled
+    private let renderOnVsync = LatencyProbe.enabled && ProcessInfo.processInfo.environment["NANOCTL_RENDER_ON_VSYNC"] == "1"
+    var networkProbe: NetworkProbe? {
+        get { renderState.withLock { $0.networkProbe } }
+        set { renderState.withLock { $0.networkProbe = newValue } }
+    }
     #endif
 
-    init(nextDrawable: @escaping (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
+    init(nextDrawable: @escaping @Sendable (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
         let device = MTLCreateSystemDefaultDevice()
         queue = device?.makeCommandQueue()
         context = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
         nv12Renderer = device.flatMap { MetalNV12Renderer(device: $0) }
         self.nextDrawable = nextDrawable
+        wakeup = DispatchSource.makeUserDataAddSource(queue: renderQueue)
         super.init(frame: .zero)
-        metal.device = device
-        metal.pixelFormat = .bgra8Unorm
-        metal.colorspace = color
-        metal.framebufferOnly = false
-        metal.maximumDrawableCount = 2
+        let activeLayer = metal
+        activeLayer.device = device
+        activeLayer.pixelFormat = .bgra8Unorm
+        activeLayer.colorspace = color
+        activeLayer.framebufferOnly = false
+        activeLayer.maximumDrawableCount = 2
         backgroundColor = .black
         inBackground = UIApplication.shared.applicationState == .background
+        syncCanRender()
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.inBackground = true
+                self?.syncCanRender()
                 self?.resetDrawableRetries()
                 self?.updateLink()
             },
@@ -125,7 +151,9 @@ final class VideoView: UIView {
                 self?.handleForeground()
             },
         ]
-        wakeup.setEventHandler { [weak self] in self?.drawFrame() }
+        wakeup.setEventHandler { [weak self] in
+            self?.drawFrameOnRenderQueue(layer: activeLayer)
+        }
         wakeup.activate()
     }
 
@@ -133,15 +161,43 @@ final class VideoView: UIView {
 
     deinit {
         displayLink?.invalidate()
-        pendingDrawableRetry?.cancel()
+        renderState.withLock {
+            $0.pendingDrawableRetry?.cancel()
+            $0.pendingDrawableRetry = nil
+        }
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         wakeup.cancel()
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            syncCanRender()
+            if !isHidden { wakeup.add(data: 1) }
+        }
+    }
+
+    private func syncCanRender() {
+        let ready = !inBackground &&
+            UIApplication.shared.applicationState != .background &&
+            window != nil &&
+            !isHidden &&
+            !bounds.isEmpty
+        renderState.withLock {
+            if $0.canRender != ready {
+                $0.generation &+= 1
+                $0.pendingDrawableRetry?.cancel()
+                $0.pendingDrawableRetry = nil
+                $0.drawableRetries = 0
+            }
+            $0.canRender = ready
+        }
     }
 
     private func handleForeground() {
         let wasBackground = inBackground
         inBackground = false
         updateLink()
+        syncCanRender()
         if wasBackground {
             resetDrawableRetries()
             wakeup.add(data: 1)
@@ -149,13 +205,17 @@ final class VideoView: UIView {
     }
 
     func show(pixels source: PixelMailbox?) {
-        guard pixels !== source else { return }
+        let previous = renderState.withLock { $0.pixels }
+        guard previous !== source else { return }
         resetDrawableRetries()
-        retryPixel = -1
-        pixels?.setWakeup(nil)
-        pixels = source
-        lastPixel = -1
-        metal.opacity = pixels == nil ? 0 : 1
+        previous?.setWakeup(nil)
+        renderState.withLock {
+            $0.retryPixel = -1
+            $0.generation &+= 1
+            $0.pixels = source
+            $0.lastPixel = -1
+        }
+        metal.opacity = source == nil ? 0 : 1
         source?.setWakeup(wakeup)
         updateLink()
         wakeup.add(data: 1)
@@ -163,6 +223,7 @@ final class VideoView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        syncCanRender()
         resetDrawableRetries()
         updateLink()
         wakeup.add(data: 1)
@@ -170,16 +231,20 @@ final class VideoView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        syncCanRender()
         let scale = window?.windowScene?.screen.scale ?? traitCollection.displayScale
         let newSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
         guard metal.drawableSize != newSize else { return }
         metal.drawableSize = newSize
         resetDrawableRetries()
-        lastPixel = -1
+        renderState.withLock {
+            $0.generation &+= 1
+            $0.lastPixel = -1
+        }
         wakeup.add(data: 1)
     }
 
-    private func fit(_ image: CGSize, in bounds: CGRect) -> CGRect {
+    private nonisolated func fit(_ image: CGSize, in bounds: CGRect) -> CGRect {
         let scale = min(bounds.width / image.width, bounds.height / image.height)
         let size = CGSize(width: image.width * scale, height: image.height * scale)
         return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
@@ -187,7 +252,8 @@ final class VideoView: UIView {
     }
 
     var inputArea: CGRect {
-        imageSize.width > 0 && imageSize.height > 0 ? fit(imageSize, in: bounds) : bounds
+        let size = renderState.withLock { $0.imageSize }
+        return size.width > 0 && size.height > 0 ? fit(size, in: bounds) : bounds
     }
 
     /// Requests the panel's peak ProMotion refresh rate (e.g. 120 Hz) while
@@ -204,12 +270,13 @@ final class VideoView: UIView {
         displayLink?.invalidate()
         displayLink = nil
         #if DEBUG && targetEnvironment(simulator)
-        refresh = nil
+        renderState.withLock { $0.refresh = nil }
         let needsProbeLink = probe != nil
         #else
         let needsProbeLink = false
         #endif
-        guard !inBackground, pixels != nil, let screen = window?.windowScene?.screen,
+        let hasPixels = renderState.withLock { $0.pixels != nil }
+        guard !inBackground, hasPixels, let screen = window?.windowScene?.screen,
               let range = Self.preferredFrameRateRange(
                   maxFramesPerSecond: screen.maximumFramesPerSecond,
                   requiresLink: needsProbeLink
@@ -222,158 +289,198 @@ final class VideoView: UIView {
 
     fileprivate func refreshTick(_ link: CADisplayLink) {
         #if DEBUG && targetEnvironment(simulator)
-        refresh = (link.targetTimestamp, max(link.duration, 0.001))
-        if probe?.vsyncBaseline == true { drawFrame(fromRefresh: true) }
+        renderState.withLock { $0.refresh = (link.targetTimestamp, max(link.duration, 0.001)) }
+        if probe?.vsyncBaseline == true {
+            let activeLayer = metal
+            renderQueue.async { [weak self] in
+                self?.drawFrameOnRenderQueue(layer: activeLayer, fromRefresh: true)
+            }
+        }
         #endif
     }
 
     #if DEBUG && targetEnvironment(simulator)
-    private func recordNetworkFrame(_ command: MTLCommandBuffer, width: Int, height: Int,
-                                    transport: VideoTransport) {
-        guard let networkProbe else { return }
-        command.addCompletedHandler { [weak networkProbe] command in
+    private nonisolated func recordNetworkFrame(_ command: MTLCommandBuffer, width: Int, height: Int,
+                                                transport: VideoTransport, probe: NetworkProbe?) {
+        guard let probe else { return }
+        command.addCompletedHandler { [weak probe] command in
             guard command.status == .completed else { return }
             let at = CACurrentMediaTime()
             DispatchQueue.main.async {
-                networkProbe?.recordRender(at: at, width: width, height: height, transport: transport)
+                probe?.recordRender(at: at, width: width, height: height, transport: transport)
             }
         }
     }
     #endif
 
-    private func drawFrame(fromRefresh: Bool = false) {
+    private nonisolated func drawFrameOnRenderQueue(layer activeLayer: CAMetalLayer, fromRefresh: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(renderQueue))
         #if DEBUG && targetEnvironment(simulator)
-        if probe?.vsyncBaseline == true && !fromRefresh { return }
-        let startedAt = CACurrentMediaTime()
-        #endif
-        guard !busy, !inBackground, UIApplication.shared.applicationState != .background,
-              window != nil, !isHidden, !bounds.isEmpty, let context else { return }
-        // Data-channel (VideoToolbox) path takes precedence over the RTP path.
-        if let entry = pixels?.latest(after: lastPixel) {
-            if retryPixel != entry.number {
-                resetDrawableRetries()
-                retryPixel = entry.number
-            }
-            let drawableStart = CACurrentMediaTime()
-            guard let drawable = nextDrawable(metal) else {
-                if FlightRecorder.isEnabled {
-                    FlightRecorder.shared.record(cat: "video", event: "video.drawable_nil", fields: [
-                        "mailbox_number": entry.number,
-                        "retries": drawableRetries,
-                    ])
-                }
-                scheduleDrawableRetry()
-                return
-            }
-            let drawableWaitUs = Int64(max(0, (CACurrentMediaTime() - drawableStart) * 1_000_000))
-            guard let command = queue?.makeCommandBuffer() else { return }
-            let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
-            let renderStart = CACurrentMediaTime()
-            var directRendered = false
-            #if DEBUG && targetEnvironment(simulator)
-            var pixelSample: (FrameMarker, Int, Int)?
-            #endif
-            if let buffer = entry.buffer {
-                #if DEBUG && targetEnvironment(simulator)
-                recordNetworkFrame(command, width: CVPixelBufferGetWidth(buffer),
-                                   height: CVPixelBufferGetHeight(buffer), transport: .udp)
-                #endif
-                imageSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
-                let rect = fit(imageSize, in: destination)
-                directRendered = nv12Renderer?.render(buffer: buffer, to: drawable.texture,
-                                                      commandBuffer: command, rect: rect) ?? false
-                renderPath = directRendered ? .metalNV12 : .coreImageFallback
-                if !directRendered {
-                    let black = CIImage(color: .black).cropped(to: destination)
-                    let image = CIImage(cvPixelBuffer: buffer)
-                    let scale = rect.width / imageSize.width
-                    let output = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                        .transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY))
-                        .composited(over: black)
-                    context.render(output, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
-                }
-                #if DEBUG && targetEnvironment(simulator)
-                if probe != nil, let marker = FrameMarker.read(buffer) {
-                    pixelSample = (marker, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
-                }
-                #endif
-            } else {
-                let black = CIImage(color: .black).cropped(to: destination)
-                context.render(black, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
-            }
-            lastPixel = entry.number
-            busy = true
-            command.present(drawable)
-            let commitAt = CACurrentMediaTime()
-            if FlightRecorder.isEnabled {
-                let mailboxLatencyUs = Int64(max(0, (renderStart - entry.receivedAt) * 1_000_000))
-                let encodeUs = Int64(max(0, (commitAt - renderStart) * 1_000_000))
-                FlightRecorder.shared.record(cat: "video", event: "video.render_commit", fields: [
-                    "mailbox_number": entry.number,
-                    "drawable_wait_us": drawableWaitUs,
-                    "mailbox_latency_us": mailboxLatencyUs,
-                    "render_encode_us": encodeUs,
-                    "direct_nv12": directRendered,
-                ])
-            }
-            #if DEBUG && targetEnvironment(simulator)
-            if let probe, let (marker, width, height) = pixelSample, let refresh {
-                let submittedAt = CACurrentMediaTime()
-                let receivedAt = entry.receivedAt
-                command.addCompletedHandler { [weak probe] command in
-                    guard command.status == .completed else { return }
-                    let completedAt = CACurrentMediaTime()
-                    let ticks = ceil((completedAt - refresh.target) / refresh.interval)
-                    let at = refresh.target + ticks * refresh.interval
-                    let stages = LatencyProbe.Stages(rtp: 0, decoder: nil, mailbox: receivedAt,
-                                                    renderStart: startedAt, submit: submittedAt, gpuEnd: completedAt)
-                    DispatchQueue.main.async {
-                        probe?.record(marker, at: at, width: width, height: height, stages: stages)
-                    }
-                }
-            }
-            #endif
-            let entryReceivedAt = entry.receivedAt
-            let entryNumber = entry.number
-            command.addCompletedHandler { [weak self] _ in
-                if FlightRecorder.isEnabled {
-                    let done = CACurrentMediaTime()
-                    let gpuUs = Int64(max(0, (done - commitAt) * 1_000_000))
-                    let presentLatencyUs = Int64(max(0, (done - entryReceivedAt) * 1_000_000))
-                    FlightRecorder.shared.record(cat: "video", event: "video.render_complete", fields: [
-                        "mailbox_number": entryNumber,
-                        "gpu_us": gpuUs,
-                        "present_latency_us": presentLatencyUs,
-                    ])
-                }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.busy = false
-                    if self.pixels?.latest(after: self.lastPixel) != nil { self.wakeup.add(data: 1) }
-                }
-            }
-            command.commit()
-            resetDrawableRetries()
+        if renderOnVsync && !fromRefresh {
             return
         }
+        let startedAt = CACurrentMediaTime()
+        #endif
+        guard let context else { return }
+        let frame: (PixelMailbox.Entry, UInt64)? = renderState.withLock { state in
+            guard state.canRender, !state.busy, let pixels = state.pixels else { return nil }
+            guard let next = pixels.latest(after: state.lastPixel) else { return nil }
+            if next.number == 0 && next.buffer == nil { return nil }
+            if state.retryPixel != next.number {
+                state.pendingDrawableRetry?.cancel()
+                state.pendingDrawableRetry = nil
+                state.drawableRetries = 0
+                state.retryPixel = next.number
+            }
+            return (next, state.generation)
+        }
+        guard let (entry, generation) = frame else { return }
+
+        let drawableStart = CACurrentMediaTime()
+        guard let drawable = nextDrawable(activeLayer) else {
+            if FlightRecorder.isEnabled {
+                let retries = renderState.withLock { $0.drawableRetries }
+                FlightRecorder.shared.record(cat: "video", event: "video.drawable_nil", fields: [
+                    "mailbox_number": entry.number,
+                    "retries": retries,
+                ])
+            }
+            scheduleDrawableRetryOnRenderQueue(generation: generation)
+            return
+        }
+        let drawableWaitUs = Int64(max(0, (CACurrentMediaTime() - drawableStart) * 1_000_000))
+        guard let command = queue?.makeCommandBuffer() else { return }
+        let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
+        let renderStart = CACurrentMediaTime()
+        var directRendered = false
+        let nextRenderPath: VideoRenderPath
+        let nextImageSize: CGSize?
+        #if DEBUG && targetEnvironment(simulator)
+        var pixelSample: (FrameMarker, Int, Int)?
+        #endif
+        if let buffer = entry.buffer {
+            let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+            nextImageSize = size
+            let rect = fit(size, in: destination)
+            directRendered = nv12Renderer?.render(buffer: buffer, to: drawable.texture,
+                                                  commandBuffer: command, rect: rect) ?? false
+            nextRenderPath = directRendered ? .metalNV12 : .coreImageFallback
+            if !directRendered {
+                let black = CIImage(color: .black).cropped(to: destination)
+                let image = CIImage(cvPixelBuffer: buffer)
+                let scale = rect.width / size.width
+                let output = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    .transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY))
+                    .composited(over: black)
+                context.render(output, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
+            }
+            #if DEBUG && targetEnvironment(simulator)
+            recordNetworkFrame(command, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+                               transport: .udp, probe: renderState.withLock { $0.networkProbe })
+            if latencyEnabled, let marker = FrameMarker.read(buffer) {
+                pixelSample = (marker, CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
+            }
+            #endif
+        } else {
+            nextRenderPath = .none
+            nextImageSize = nil
+            let black = CIImage(color: .black).cropped(to: destination)
+            context.render(black, to: drawable.texture, commandBuffer: command, bounds: destination, colorSpace: color)
+        }
+        let current = renderState.withLock { state in
+            guard state.generation == generation else { return false }
+            if let nextImageSize { state.imageSize = nextImageSize }
+            if nextRenderPath != .none { state.renderPath = nextRenderPath }
+            state.lastPixel = entry.number
+            state.busy = true
+            state.pendingDrawableRetry?.cancel()
+            state.pendingDrawableRetry = nil
+            state.drawableRetries = 0
+            return true
+        }
+        guard current else { return }
+        command.present(drawable)
+        let commitAt = CACurrentMediaTime()
+        if FlightRecorder.isEnabled {
+            let mailboxLatencyUs = Int64(max(0, (renderStart - entry.receivedAt) * 1_000_000))
+            let encodeUs = Int64(max(0, (commitAt - renderStart) * 1_000_000))
+            FlightRecorder.shared.record(cat: "video", event: "video.render_commit", fields: [
+                "mailbox_number": entry.number,
+                "drawable_wait_us": drawableWaitUs,
+                "mailbox_latency_us": mailboxLatencyUs,
+                "render_encode_us": encodeUs,
+                "direct_nv12": directRendered,
+            ])
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        if let (marker, width, height) = pixelSample, let refresh = renderState.withLock({ $0.refresh }) {
+            let submittedAt = CACurrentMediaTime()
+            let receivedAt = entry.receivedAt
+            command.addCompletedHandler { [weak self] command in
+                guard command.status == .completed else { return }
+                let completedAt = CACurrentMediaTime()
+                let ticks = ceil((completedAt - refresh.target) / refresh.interval)
+                let at = refresh.target + ticks * refresh.interval
+                let stages = LatencyProbe.Stages(rtp: 0, decoder: nil, mailbox: receivedAt,
+                                                 renderStart: startedAt, submit: submittedAt, gpuEnd: completedAt)
+                DispatchQueue.main.async {
+                    self?.probe?.record(marker, at: at, width: width, height: height, stages: stages)
+                }
+            }
+        }
+        #endif
+        let entryReceivedAt = entry.receivedAt
+        let entryNumber = entry.number
+        command.addCompletedHandler { [weak self] _ in
+            if FlightRecorder.isEnabled {
+                let done = CACurrentMediaTime()
+                let gpuUs = Int64(max(0, (done - commitAt) * 1_000_000))
+                let presentLatencyUs = Int64(max(0, (done - entryReceivedAt) * 1_000_000))
+                FlightRecorder.shared.record(cat: "video", event: "video.render_complete", fields: [
+                    "mailbox_number": entryNumber,
+                    "gpu_us": gpuUs,
+                    "present_latency_us": presentLatencyUs,
+                ])
+            }
+            guard let self else { return }
+            let hasNewer = self.renderState.withLock { state -> Bool in
+                state.busy = false
+                return state.pixels?.latest(after: state.lastPixel) != nil
+            }
+            if hasNewer { self.wakeup.add(data: 1) }
+        }
+        command.commit()
     }
 
-    private func scheduleDrawableRetry() {
-        guard pendingDrawableRetry == nil, drawableRetries < Self.maxDrawableRetries else { return }
-        drawableRetries += 1
-        let retry = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingDrawableRetry = nil
-            guard !self.inBackground, self.window != nil, !self.isHidden else { return }
-            self.wakeup.add(data: 1)
+    private nonisolated func scheduleDrawableRetryOnRenderQueue(generation: UInt64) {
+        let retry: DispatchWorkItem? = renderState.withLock { state in
+            guard state.generation == generation else { return nil }
+            guard state.pendingDrawableRetry == nil, state.drawableRetries < Self.maxDrawableRetries else {
+                return nil
+            }
+            state.drawableRetries += 1
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let ready = self.renderState.withLock { state -> Bool in
+                    guard state.generation == generation else { return false }
+                    state.pendingDrawableRetry = nil
+                    return state.canRender
+                }
+                guard ready else { return }
+                self.wakeup.add(data: 1)
+            }
+            state.pendingDrawableRetry = item
+            return item
         }
-        pendingDrawableRetry = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16), execute: retry)
+        guard let retry else { return }
+        renderQueue.asyncAfter(deadline: .now() + .milliseconds(Self.drawableRetryDelayMs), execute: retry)
     }
 
     private func resetDrawableRetries() {
-        pendingDrawableRetry?.cancel()
-        pendingDrawableRetry = nil
-        drawableRetries = 0
+        renderState.withLock {
+            $0.pendingDrawableRetry?.cancel()
+            $0.pendingDrawableRetry = nil
+            $0.drawableRetries = 0
+        }
     }
 }

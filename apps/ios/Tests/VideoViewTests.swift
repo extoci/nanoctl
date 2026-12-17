@@ -1,9 +1,42 @@
 import CoreVideo
+import os
 import UIKit
 import XCTest
 @testable import Nanoctl
 
 final class VideoViewTests: XCTestCase {
+    @MainActor
+    func testMailboxSwitchDuringDrawableWaitRendersNewFirstFrame() {
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let view = VideoView { layer in
+            let drawable = layer.nextDrawable()
+            started.signal()
+            _ = resume.wait(timeout: .now() + 2)
+            return drawable
+        }
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.isHidden = false
+        view.layoutIfNeeded()
+        let first = PixelMailbox()
+        view.show(pixels: first)
+        first.put(makePixelBuffer())
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        let second = PixelMailbox()
+        view.show(pixels: second)
+        second.put(makeNV12PixelBuffer())
+        for _ in 0..<10 { resume.signal() }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while view.renderPath != .metalNV12 && ProcessInfo.processInfo.systemUptime < deadline {
+            drainMain(seconds: 0.01)
+        }
+        XCTAssertEqual(view.renderPath, .metalNV12)
+        XCTAssertEqual(view.lastPixel, 1)
+        window.isHidden = true
+    }
+
     private func makePixelBuffer(width: Int = 64, height: Int = 64) -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(
@@ -148,11 +181,12 @@ final class VideoViewTests: XCTestCase {
 
     @MainActor
     func testDrawableRetriesStopAfterExhaustionAndRecoverWithANewFrame() {
-        var attempts = 0
-        var drawableUnavailable = true
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        var attempts: Int { count.withLock { $0 } }
+        let drawableUnavailable = OSAllocatedUnfairLock(initialState: true)
         let view = VideoView(nextDrawable: { layer in
-            attempts += 1
-            return drawableUnavailable ? nil : layer.nextDrawable()
+            count.withLock { $0 += 1 }
+            return drawableUnavailable.withLock { $0 } ? nil : layer.nextDrawable()
         })
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
         view.frame = window.bounds
@@ -179,18 +213,19 @@ final class VideoViewTests: XCTestCase {
         drainMain()
         XCTAssertEqual(attempts, 10)
 
-        drawableUnavailable = false
+        drawableUnavailable.withLock { $0 = false }
         mailbox.put(makePixelBuffer())
-        drainMain()
+        waitForRender(view)
         XCTAssertGreaterThan(attempts, 10)
         XCTAssertEqual(view.lastPixel, 3)
     }
 
     @MainActor
     func testExhaustedDrawableRetriesResumeAfterLayoutForegroundAndMailboxChanges() {
-        var attempts = 0
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        var attempts: Int { count.withLock { $0 } }
         let view = VideoView(nextDrawable: { _ in
-            attempts += 1
+            count.withLock { $0 += 1 }
             return nil
         })
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
@@ -252,5 +287,32 @@ final class VideoViewTests: XCTestCase {
         XCTAssertEqual(proMotion?.minimum, 120)
         XCTAssertEqual(proMotion?.maximum, 120)
         XCTAssertEqual(proMotion?.preferred, 120)
+    }
+
+    @MainActor
+    func testMetalDrawRunsOffMainThreadWithFastRetry() {
+        let offMain = expectation(description: "nextDrawable called off main thread")
+        offMain.assertForOverFulfill = false
+        let view = VideoView(nextDrawable: { layer in
+            if !Thread.isMainThread {
+                offMain.fulfill()
+            }
+            return layer.nextDrawable()
+        })
+        XCTAssertEqual(view.renderQueue.qos, .userInteractive)
+        XCTAssertEqual(VideoView.drawableRetryDelayMs, 4)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.isHidden = false
+        view.layoutIfNeeded()
+
+        let mailbox = PixelMailbox()
+        view.show(pixels: mailbox)
+        mailbox.put(makeNV12PixelBuffer())
+        wait(for: [offMain], timeout: 2.0)
+        waitForRender(view)
+        XCTAssertEqual(view.lastPixel, 1)
     }
 }
