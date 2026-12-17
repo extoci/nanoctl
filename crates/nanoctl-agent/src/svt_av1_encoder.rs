@@ -841,4 +841,76 @@ mod tests {
             }
         }
     }
+
+    /// Reviewer-shaped replay harness: scripted rate sequences through the
+    /// production encoder with real set_bitrate, ivf-dumped and inspected per
+    /// frame. cargo test --release --features svt-av1 replay_harness -- --ignored --nocapture
+    #[ignore = "replay harness"]
+    #[test]
+    fn replay_harness() {
+        use std::io::Write;
+        let envu32 = |name, default| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let (width, height) = (1920u32, 1080u32);
+        let frames = envu32("RH_FRAMES", 600);
+        let scenario = std::env::var("RH_SCENARIO").unwrap_or_else(|_| "hunting".into());
+        let dump = std::env::var("RH_DUMP").unwrap_or_else(|_| "/tmp/replay".into());
+        std::fs::create_dir_all(&dump).unwrap();
+        for scene_kind in [crate::bench_content::SceneKind::Gaming, crate::bench_content::SceneKind::TextScroll] {
+            let scene_name = format!("{scene_kind:?}").to_lowercase();
+            let mut scene = crate::bench_content::BenchScene::new(scene_kind, width as usize, height as usize, 1);
+            let initial = 4000u32;
+            let mut encoder = SvtAv1Encoder::new(initial, 60, (width, height))
+                .expect("benchmark requires the SVT-AV1 runtime");
+            let rate_at = |frame: u32| -> u32 {
+                match scenario.as_str() {
+                    // reviewer shape: single drop at frame 3
+                    "drop" => if frame < 3 { 4000 } else { 500 },
+                    // oscillating hunting: retarget every 15 frames (live cadence)
+                    _ => if frame < 3 { 4000 } else if (frame / 15) % 2 == 0 { 2000 } else { 3500 },
+                }
+            };
+            let mut last_rate = 0u32;
+            let mut ivf = std::fs::File::create(format!("{dump}/{scene_name}-{scenario}.ivf")).unwrap();
+            let mut hdr = Vec::new();
+            hdr.extend_from_slice(b"DKIF");
+            hdr.extend_from_slice(&0u16.to_le_bytes());
+            hdr.extend_from_slice(&32u16.to_le_bytes());
+            hdr.extend_from_slice(b"AV01");
+            hdr.extend_from_slice(&(width as u16).to_le_bytes());
+            hdr.extend_from_slice(&(height as u16).to_le_bytes());
+            hdr.extend_from_slice(&60u32.to_le_bytes());
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            hdr.extend_from_slice(&(frames as u32).to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            ivf.write_all(&hdr).unwrap();
+            let mut total_bytes = 0usize;
+            let mut backlog_bytes = 0.0f64;
+            let mut max_backlog_ms = 0.0f64;
+            for frame in 0..frames {
+                let rate = rate_at(frame);
+                if rate != last_rate {
+                    encoder.set_bitrate(rate).expect("retarget");
+                    last_rate = rate;
+                }
+                let image = RgbaFrame::from_raw(width, height, scene.next_frame()).unwrap();
+                let encoded = encoder.encode(&image).expect("encode");
+                ivf.write_all(&(encoded.bytes.len() as u32).to_le_bytes()).unwrap();
+                ivf.write_all(&(frame as u64).to_le_bytes()).unwrap();
+                ivf.write_all(&encoded.bytes).unwrap();
+                total_bytes += encoded.bytes.len();
+                // FIFO queue sim at the current rate: byte budget per frame period
+                let budget = f64::from(rate) * 1000.0 / 8.0 / 60.0;
+                backlog_bytes = (backlog_bytes + encoded.bytes.len() as f64 - budget).max(0.0);
+                let backlog_ms = backlog_bytes * 8.0 / (f64::from(rate) * 1000.0 / 1000.0);
+                max_backlog_ms = max_backlog_ms.max(backlog_ms);
+            }
+            eprintln!(
+                "replay {} {}: total_bytes={} max_backlog_ms={:.0} end_backlog_ms={:.0}",
+                scene_name, scenario, total_bytes, max_backlog_ms,
+                backlog_bytes * 8.0 / (f64::from(last_rate) * 1000.0 / 1000.0)
+            );
+        }
+    }
 }
