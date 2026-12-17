@@ -120,7 +120,6 @@ struct GamepadHapticsStereoEnvelope: Equatable {
     /// (normalized first-difference energy) from a `GamepadHapticsFrame`.
     static func analyze(_ frame: GamepadHapticsFrame) -> GamepadHapticsStereoEnvelope? {
         guard !frame.isSpeakerAudio else { return nil }
-        let bytes = [UInt8](frame.samples)
         var leftSq: Float = 0
         var rightSq: Float = 0
         var leftDiff: Float = 0
@@ -129,33 +128,37 @@ struct GamepadHapticsStereoEnvelope: Equatable {
         var prevR: Float = 0
         var count = 0
 
-        if frame.isPcm16Le {
-            var i = 0
-            while i + 3 < bytes.count {
-                let lRaw = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8))
-                let rRaw = Int16(bitPattern: UInt16(bytes[i + 2]) | (UInt16(bytes[i + 3]) << 8))
-                let l = Float(lRaw) / 32768.0
-                let r = Float(rRaw) / 32768.0
-                leftSq += l * l
-                rightSq += r * r
-                if count > 0 {
-                    leftDiff += abs(l - prevL)
-                    rightDiff += abs(r - prevR)
+        frame.samples.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let total = bytes.count
+            if frame.isPcm16Le {
+                var i = 0
+                while i + 3 < total {
+                    let lRaw = Int16(bitPattern: UInt16(bytes[i]) | (UInt16(bytes[i + 1]) << 8))
+                    let rRaw = Int16(bitPattern: UInt16(bytes[i + 2]) | (UInt16(bytes[i + 3]) << 8))
+                    let l = Float(lRaw) / 32768.0
+                    let r = Float(rRaw) / 32768.0
+                    leftSq += l * l
+                    rightSq += r * r
+                    if count > 0 {
+                        leftDiff += abs(l - prevL)
+                        rightDiff += abs(r - prevR)
+                    }
+                    prevL = l; prevR = r; count += 1; i += 4
                 }
-                prevL = l; prevR = r; count += 1; i += 4
-            }
-        } else {
-            var i = 0
-            while i + 1 < bytes.count {
-                let l = Float(Int8(bitPattern: bytes[i])) / 128.0
-                let r = Float(Int8(bitPattern: bytes[i + 1])) / 128.0
-                leftSq += l * l
-                rightSq += r * r
-                if count > 0 {
-                    leftDiff += abs(l - prevL)
-                    rightDiff += abs(r - prevR)
+            } else {
+                var i = 0
+                while i + 1 < total {
+                    let l = Float(Int8(bitPattern: bytes[i])) / 128.0
+                    let r = Float(Int8(bitPattern: bytes[i + 1])) / 128.0
+                    leftSq += l * l
+                    rightSq += r * r
+                    if count > 0 {
+                        leftDiff += abs(l - prevL)
+                        rightDiff += abs(r - prevR)
+                    }
+                    prevL = l; prevR = r; count += 1; i += 2
                 }
-                prevL = l; prevR = r; count += 1; i += 2
             }
         }
         guard count > 0 else { return nil }
@@ -1025,7 +1028,12 @@ final class Gamepad {
         }
     }
 
-    private func report(_ pad: GCExtendedGamepad, slot: Int) -> [Int] {
+    private func report(
+        _ pad: GCExtendedGamepad,
+        slot: Int,
+        leftTrigger: GCControllerButtonInput,
+        rightTrigger: GCControllerButtonInput
+    ) -> [Int] {
         var mask = 0
         if pad.buttonA.isPressed { mask |= 0x1000 }
         if pad.buttonB.isPressed { mask |= 0x2000 }
@@ -1038,13 +1046,16 @@ final class Gamepad {
         if pad.buttonHome?.isPressed == true { mask |= 0x0400 }
         if pad.leftThumbstickButton?.isPressed == true { mask |= 0x0040 }
         if pad.rightThumbstickButton?.isPressed == true { mask |= 0x0080 }
-        if pad.dpad.up.isPressed { mask |= 0x0001 }
-        if pad.dpad.down.isPressed { mask |= 0x0002 }
-        if pad.dpad.left.isPressed { mask |= 0x0004 }
-        if pad.dpad.right.isPressed { mask |= 0x0008 }
-        return [slot, mask, GamepadMessage.trigger(pad.leftTrigger.value), GamepadMessage.trigger(pad.rightTrigger.value),
-                GamepadMessage.axis(pad.leftThumbstick.xAxis.value), GamepadMessage.axis(pad.leftThumbstick.yAxis.value),
-                GamepadMessage.axis(pad.rightThumbstick.xAxis.value), GamepadMessage.axis(pad.rightThumbstick.yAxis.value)]
+        let dpad = pad.dpad
+        if dpad.up.isPressed { mask |= 0x0001 }
+        if dpad.down.isPressed { mask |= 0x0002 }
+        if dpad.left.isPressed { mask |= 0x0004 }
+        if dpad.right.isPressed { mask |= 0x0008 }
+        let leftStick = pad.leftThumbstick
+        let rightStick = pad.rightThumbstick
+        return [slot, mask, GamepadMessage.trigger(leftTrigger.value), GamepadMessage.trigger(rightTrigger.value),
+                GamepadMessage.axis(leftStick.xAxis.value), GamepadMessage.axis(leftStick.yAxis.value),
+                GamepadMessage.axis(rightStick.xAxis.value), GamepadMessage.axis(rightStick.yAxis.value)]
     }
 
     private func currentMessage() -> GamepadMessage {
@@ -1053,14 +1064,16 @@ final class Gamepad {
         var sony: [GamepadMessage.DualShock4] = []
         for (slot, controller) in controllers.enumerated() {
             guard let pad = controller?.extendedGamepad else { continue }
-            pads.append(report(pad, slot: slot))
+            let leftTrigger = pad.leftTrigger
+            let rightTrigger = pad.rightTrigger
+            pads.append(report(pad, slot: slot, leftTrigger: leftTrigger, rightTrigger: rightTrigger))
             if let dualSense = pad as? GCDualSenseGamepad {
-                sony.append(.init(slot: slot, leftTriggerPressed: pad.leftTrigger.isPressed,
-                                  rightTriggerPressed: pad.rightTrigger.isPressed,
+                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
+                                  rightTriggerPressed: rightTrigger.isPressed,
                                   touchpadPressed: dualSense.touchpadButton.isPressed))
             } else if let dualShock = pad as? GCDualShockGamepad {
-                sony.append(.init(slot: slot, leftTriggerPressed: pad.leftTrigger.isPressed,
-                                  rightTriggerPressed: pad.rightTrigger.isPressed,
+                sony.append(.init(slot: slot, leftTriggerPressed: leftTrigger.isPressed,
+                                  rightTriggerPressed: rightTrigger.isPressed,
                                   touchpadPressed: dualShock.touchpadButton.isPressed))
             }
         }
