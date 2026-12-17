@@ -229,11 +229,19 @@ enum SequencedInputWire {
     }
 
     static func encode(sequence: UInt32, payload: Data) -> Data {
-        var out = Data(capacity: payload.count + 5)
-        out.append(kind)
-        var leSequence = sequence.littleEndian
-        withUnsafeBytes(of: &leSequence) { out.append(contentsOf: $0) }
-        out.append(payload)
+        let total = 5 + payload.count
+        let leSequence = sequence.littleEndian
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { dst in
+            dst[0] = kind
+            dst[1] = UInt8(truncatingIfNeeded: leSequence)
+            dst[2] = UInt8(truncatingIfNeeded: leSequence >> 8)
+            dst[3] = UInt8(truncatingIfNeeded: leSequence >> 16)
+            dst[4] = UInt8(truncatingIfNeeded: leSequence >> 24)
+            if !payload.isEmpty, let base = dst.baseAddress {
+                payload.copyBytes(to: base.advanced(by: 5).assumingMemoryBound(to: UInt8.self), count: payload.count)
+            }
+        }
         return out
     }
 }

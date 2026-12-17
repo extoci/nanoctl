@@ -35,12 +35,24 @@ enum UdpWire {
     }
 
     static func encode(kind: Kind, flags: UInt8 = 0, token: UInt64, payload: Data = Data()) -> Data {
-        var out = Data(capacity: headerLength + payload.count)
-        out.append((version << 6) | (kind.rawValue & 0x3F))
-        out.append(flags)
-        var leToken = token.littleEndian
-        withUnsafeBytes(of: &leToken) { out.append(contentsOf: $0) }
-        out.append(payload)
+        let total = headerLength + payload.count
+        let leToken = token.littleEndian
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { dst in
+            dst[0] = (version << 6) | (kind.rawValue & 0x3F)
+            dst[1] = flags
+            dst[2] = UInt8(truncatingIfNeeded: leToken)
+            dst[3] = UInt8(truncatingIfNeeded: leToken >> 8)
+            dst[4] = UInt8(truncatingIfNeeded: leToken >> 16)
+            dst[5] = UInt8(truncatingIfNeeded: leToken >> 24)
+            dst[6] = UInt8(truncatingIfNeeded: leToken >> 32)
+            dst[7] = UInt8(truncatingIfNeeded: leToken >> 40)
+            dst[8] = UInt8(truncatingIfNeeded: leToken >> 48)
+            dst[9] = UInt8(truncatingIfNeeded: leToken >> 56)
+            if !payload.isEmpty, let base = dst.baseAddress {
+                payload.copyBytes(to: base.advanced(by: headerLength).assumingMemoryBound(to: UInt8.self), count: payload.count)
+            }
+        }
         return out
     }
 

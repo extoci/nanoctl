@@ -1122,12 +1122,14 @@ final class Session {
             // Send a best-effort second copy of this same sequence.
             // Host deduplication prevents repeat application.
             udp.sendInputDuplicate(sequenced)
+        }
+        // Keep the reliable copy sequenced even when text disables speculation.
+        let sent = sendUdpReliableControl(packet.reliable)
+        if let sequenced = packet.speculative {
             let waves = current.dcVideo?.hasRecentLoss() == true ? 4 : 1
             scheduleCriticalInputRetry(sequenced, current: current, waves: waves)
         }
-        // The reliable copy retains its sequence even when speculation is
-        // disabled after text. It fills any earlier UDP sequence holes.
-        return sendUdpReliableControl(packet.reliable)
+        return sent
     }
 
     /// Sends delayed copies of pending sequenced input. Lossless links get one
