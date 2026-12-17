@@ -1563,14 +1563,14 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
                         axum_server::from_tcp(listener)?
                             .acceptor(
                                 axum_server::tls_rustls::RustlsAcceptor::new(tls)
-                                    .acceptor(axum_server::accept::NoDelayAcceptor::new()),
+                                    .acceptor(LowLatencyTcpAcceptor),
                             )
                             .handle(handle)
                             .serve(service)
                             .await
                     } else {
                         axum_server::from_tcp(listener)?
-                            .acceptor(axum_server::accept::NoDelayAcceptor::new())
+                            .acceptor(LowLatencyTcpAcceptor)
                             .handle(handle)
                             .serve(service)
                             .await
@@ -1631,6 +1631,58 @@ pub async fn serve(state: Arc<ServerState>, mut shutdown: watch::Receiver<bool>)
         let _ = task.await;
     }
     Ok(())
+}
+
+/// DSCP AF41 (0x22 << 2 = 0x88) for reliable control WebSocket TCP frames
+/// (gamepad rumble/LED feedback, reliable control responses).
+#[cfg(not(target_os = "windows"))]
+const CONTROL_TCP_DSCP_AF41_TOS: u32 = 0x88;
+
+fn tune_control_tcp_socket(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let sock = socket2::SockRef::from(stream);
+        if let Ok(local) = stream.local_addr() {
+            if local.is_ipv4() {
+                let _ = sock.set_tos_v4(CONTROL_TCP_DSCP_AF41_TOS);
+            } else {
+                let _ = sock.set_tclass_v6(CONTROL_TCP_DSCP_AF41_TOS);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // Apple sys/socket.h: SO_NET_SERVICE_TYPE (0x1116) = NET_SERVICE_TYPE_RD (8)
+        // keeps WebSocket control/feedback frames out of Best-Effort Wi-Fi queues.
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_RD: libc::c_int = 8;
+        let service_type = NET_SERVICE_TYPE_RD;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&raw const service_type).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct LowLatencyTcpAcceptor;
+
+impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for LowLatencyTcpAcceptor {
+    type Stream = tokio::net::TcpStream;
+    type Service = S;
+    type Future = std::future::Ready<io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        std::future::ready(tune_control_tcp_socket(&stream).map(|()| (stream, service)))
+    }
 }
 
 #[cfg(any(feature = "media", test))]
@@ -2736,5 +2788,46 @@ mod tests {
 
         state.stop().await;
         server_task.abort();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn low_latency_tcp_acceptor_sets_nodelay_dscp_af41_and_macos_responsive_data() {
+        use axum_server::accept::Accept;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_task = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let _client = client_task.await.unwrap().unwrap();
+        let (accepted, ()) = LowLatencyTcpAcceptor
+            .accept(server_stream, ())
+            .await
+            .unwrap();
+        assert!(accepted.nodelay().unwrap());
+        assert_eq!(
+            socket2::SockRef::from(&accepted).tos_v4().unwrap(),
+            CONTROL_TCP_DSCP_AF41_TOS
+        );
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+            const NET_SERVICE_TYPE_RD: libc::c_int = 8;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    accepted.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    SO_NET_SERVICE_TYPE,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(val, NET_SERVICE_TYPE_RD);
+        }
     }
 }
