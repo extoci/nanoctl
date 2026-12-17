@@ -247,13 +247,13 @@ final class Stage: UIView {
 
     private func handleRelativeMouseButton(_ button: Int, pressed: Bool) {
         guard mouseMode == .game, desktop?.session.inputReady == true else { return }
+        desktop?.session.sendPointer(x: 0, y: 0, action: pressed ? "down" : "up",
+                                     button: button, relative: true)
         if pressed {
             heldRelativeButtons.insert(button)
         } else {
             heldRelativeButtons.remove(button)
         }
-        desktop?.session.sendPointer(x: 0, y: 0, action: pressed ? "down" : "up",
-                                     button: button, relative: true)
     }
 
     private func handleRelativeMouseScroll(deltaX: Float, deltaY: Float) {
@@ -672,18 +672,18 @@ final class TouchSurface: UIView, UIPointerInteractionDelegate {
         if let normalized = normalizedMousePoint(point) {
             mousePosition = normalized
         }
-        let nextMask = MouseInput.normalizedButtonMask(eventMask: eventMask, releasing: !down, previous: mouseButtonMask)
-        let transitions = MouseInput.transitions(from: mouseButtonMask, to: nextMask)
+        let previousMask = mouseButtonMask
+        let nextMask = MouseInput.normalizedButtonMask(eventMask: eventMask, releasing: !down, previous: previousMask)
         mouseButtonMask = nextMask
-        for transition in transitions {
+        MouseInput.forEachTransition(from: previousMask, to: nextMask) { transition in
             emitMouse(transition.down ? "down" : "up", button: transition.button)
         }
     }
 
     func resetMouseInput() {
-        let transitions = MouseInput.transitions(from: mouseButtonMask, to: 0)
+        let previousMask = mouseButtonMask
         mouseButtonMask = 0
-        for transition in transitions {
+        MouseInput.forEachTransition(from: previousMask, to: 0) { transition in
             emitMouse("up", button: transition.button)
         }
         mousePosition = nil

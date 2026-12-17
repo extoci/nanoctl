@@ -70,18 +70,29 @@ enum MouseInput {
         releasing ? previous & ~eventMask : eventMask
     }
 
-    static func transitions(from previous: Int, to current: Int) -> [MouseButtonTransition] {
+    static func forEachTransition(
+        from previous: Int,
+        to current: Int,
+        _ body: (MouseButtonTransition) -> Void
+    ) {
         let changed = previous ^ current
-        let list = buttons.compactMap { entry -> MouseButtonTransition? in
-            guard changed & entry.mask != 0 else { return nil }
-            return MouseButtonTransition(down: current & entry.mask != 0, button: entry.button)
+        guard changed != 0 else { return }
+        var count = 0
+        for entry in buttons where changed & entry.mask != 0 {
+            count += 1
+            body(MouseButtonTransition(down: current & entry.mask != 0, button: entry.button))
         }
-        if !list.isEmpty && FlightRecorder.isEnabled {
+        if count > 0 && FlightRecorder.isEnabled {
             FlightRecorder.shared.record(cat: "input", event: "input.mouse_buttons", fields: [
-                "transition_count": list.count,
+                "transition_count": count,
                 "mask": current,
             ])
         }
+    }
+
+    static func transitions(from previous: Int, to current: Int) -> [MouseButtonTransition] {
+        var list: [MouseButtonTransition] = []
+        forEachTransition(from: previous, to: current) { list.append($0) }
         return list
     }
 
