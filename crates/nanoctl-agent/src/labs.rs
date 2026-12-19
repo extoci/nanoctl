@@ -23,9 +23,21 @@ struct Element {
     conflicts: &'static [&'static str],
 }
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
+
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
-static ELEMENTS: &[Element] = &[];
+static ELEMENTS: &[Element] = &[
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: NVENC_GPU_CAPTURE,
+        title: "GPU capture for NVIDIA NVENC",
+        description: "Keep captured frames on the GPU for scaling, color conversion and encoding.",
+        tradeoff: "May reduce game FPS when GPU load is high.",
+        conflicts: &[],
+    },
+];
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {

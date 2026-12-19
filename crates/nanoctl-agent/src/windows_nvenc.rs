@@ -10,6 +10,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::slice;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{
@@ -22,7 +23,7 @@ use windows::core::Interface;
 use crate::codec::VideoCodec;
 use crate::config::LatencyMode;
 use crate::media::{EncodedFrame, FrameEncoder, PixelFormat, RgbaFrame};
-use crate::windows_gpu::{CachedOutputView, GpuDevice, GpuTexture};
+use crate::windows_gpu::{CachedOutputView, GpuDevice, GpuRetry, GpuTexture};
 
 const ERROR_BUFFER_LEN: usize = 256;
 const MAX_RECYCLED_OUTPUT_BUFFERS: usize = 2;
@@ -130,6 +131,7 @@ pub struct WindowsNvencEncoder {
     codec: VideoCodec,
     h264_high: bool,
     session: Option<NvencSession>,
+    gpu_retry: GpuRetry,
     bitrate_kbps: u32,
     max_fps: u16,
     latency_mode: LatencyMode,
@@ -154,6 +156,7 @@ impl WindowsNvencEncoder {
             codec,
             h264_high,
             session: None,
+            gpu_retry: GpuRetry::default(),
             bitrate_kbps,
             max_fps,
             latency_mode,
@@ -364,6 +367,7 @@ fn upload_nv12_texture(
 
 impl FrameEncoder for WindowsNvencEncoder {
     fn device_lost(&mut self) {
+        self.gpu_retry.reset();
         self.session = None;
         self.force_keyframe = true;
     }
@@ -439,14 +443,42 @@ impl FrameEncoder for WindowsNvencEncoder {
         target_width: u32,
         target_height: u32,
     ) -> Result<Option<EncodedFrame>> {
+        if !self.gpu_retry.cooled(Instant::now()) {
+            return Ok(None);
+        }
+        let result = self.encode_gpu_frame(gpu, target_width, target_height);
+        match &result {
+            Ok(_) => self.gpu_retry.note_success(),
+            // The caller handles device loss and falls back to CPU upload for
+            // other errors. Avoid retrying an unsupported GPU path every frame.
+            Err(_) => self.gpu_retry.note_failure(Instant::now()),
+        }
+        result.map(Some)
+    }
+
+    fn buffered_frames(&self) -> usize {
+        0
+    }
+}
+
+impl WindowsNvencEncoder {
+    fn encode_gpu_frame(
+        &mut self,
+        gpu: &GpuTexture,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<EncodedFrame> {
         let capture_device = gpu.device().clone();
         capture_device.check_health()?;
+        // The probe already opened NVENC on an independent device. Reuse it
+        // when the dimensions match. Opening the shared texture below checks
+        // compatibility before we associate the session with this capture.
         let needs_reopen = self.session.as_ref().is_none_or(|s| {
             s.width != target_width
                 || s.height != target_height
                 || s.capture_device
                     .as_ref()
-                    .is_none_or(|dev| !Arc::ptr_eq(dev, &capture_device))
+                    .is_some_and(|dev| !Arc::ptr_eq(dev, &capture_device))
         });
         if needs_reopen {
             let encode_device = crate::windows_encode_state::isolated_gpu_device(
@@ -456,14 +488,14 @@ impl FrameEncoder for WindowsNvencEncoder {
             )?;
             self.open_session(
                 encode_device,
-                Some(capture_device),
+                Some(capture_device.clone()),
                 target_width,
                 target_height,
             )?;
         }
         let session = self
             .session
-            .as_ref()
+            .as_mut()
             .context("Windows NVENC session is unavailable")?;
         gpu.convert_to_nv12_on(
             &session.encode_device,
@@ -471,13 +503,8 @@ impl FrameEncoder for WindowsNvencEncoder {
             (target_width, target_height),
             &session.nv12_output_view,
         )?;
-        Ok(Some(
-            self.encode_registered_surface(target_width, target_height)?,
-        ))
-    }
-
-    fn buffered_frames(&self) -> usize {
-        0
+        session.capture_device.get_or_insert(capture_device);
+        self.encode_registered_surface(target_width, target_height)
     }
 }
 
@@ -568,6 +595,7 @@ mod tests {
             codec: VideoCodec::Av1,
             h264_high: false,
             session: None,
+            gpu_retry: GpuRetry::default(),
             bitrate_kbps: 20_000,
             max_fps: 120,
             latency_mode: LatencyMode::Balanced,
@@ -776,7 +804,12 @@ mod tests {
                 (w, h),
             )
             .expect("WindowsNvencEncoder::with_codec");
+            let probe_device = enc.session.as_ref().unwrap().encode_device.clone();
             let first = enc.encode_d3d11(&tex, w, h).unwrap().unwrap();
+            assert!(Arc::ptr_eq(
+                &probe_device,
+                &enc.session.as_ref().unwrap().encode_device
+            ));
             assert!(!first.bytes.is_empty());
             assert!(
                 crate::codec::is_coded_keyframe(codec, &first.bytes),

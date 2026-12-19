@@ -867,10 +867,7 @@ struct LatestFrame {
     ready: Condvar,
     stopped: AtomicBool,
     finished: AtomicBool,
-    /// Test hook forcing capture off the GPU-texture path. Production no longer
-    /// writes this: a session-wide disable cannot recover zero-copy input and
-    /// saves only one asynchronous GPU copy compared with the encoder's
-    /// per-frame CPU fallback.
+    /// Stop copying to shared textures after a switch to a CPU-only encoder.
     #[cfg(target_os = "windows")]
     gpu_capture_disabled: AtomicBool,
     stats: Arc<PipelineStats>,
@@ -2256,11 +2253,7 @@ impl CaptureEncoder {
                 encoder_preference,
                 (initial_width, initial_height),
             )?;
-            let gpu_capture = encoder
-                .selected_hardware()
-                .is_some_and(|hardware| hardware.id == "media-foundation");
-            let capture =
-                start_capture(&monitor, stats, Some((max_width, max_height)), gpu_capture)?;
+            let capture = start_capture(&monitor, stats, Some((max_width, max_height)), &encoder)?;
             (encoder, capture)
         };
         let display_id = monitor
@@ -2359,9 +2352,7 @@ impl CaptureEncoder {
             &monitor,
             self.latest_frame.stats.clone(),
             None,
-            self.encoder
-                .selected_hardware()
-                .is_some_and(|hardware| hardware.id == "media-foundation"),
+            &self.encoder,
         )?;
         self.latest_frame.stopped.store(true, Ordering::Release);
         if let Some(old_recorder) = self.recorder.take() {
@@ -2628,8 +2619,7 @@ impl CaptureEncoder {
                 .encoder
                 .encode_d3d11(gpu, target_width, target_height)?;
             if direct.is_none() {
-                // Keep retry input for Media Foundation hardware recovery.
-                // Other backends must use capture's reusable CPU readback path.
+                // Keep GPU input available while a hardware backend retries.
                 self.update_gpu_capture_policy();
                 self.latest_frame
                     .stats
@@ -3577,12 +3567,15 @@ fn start_capture(
     monitor: &Monitor,
     stats: Arc<PipelineStats>,
     max_dimensions: Option<(u32, u32)>,
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_capture: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] encoder: &EncoderBackend,
 ) -> Result<StartedCapture> {
     let _ = max_dimensions;
     #[cfg(target_os = "windows")]
     {
         if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
+            let gpu_capture = encoder.supports_gpu_capture()
+                && (encoder.id() != "nvenc"
+                    || crate::labs::active().contains(crate::labs::NVENC_GPU_CAPTURE));
             match media_dxgi::start(monitor, stats.clone(), gpu_capture) {
                 Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
                 Err(error) => {
