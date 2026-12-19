@@ -291,6 +291,9 @@ impl UdpPacer {
             self.reset_path(now);
         }
         self.last_frame_at = Some(now);
+        // Price the idle gap at the old rate, but cap the earned bytes by
+        // the frame about to be sent. A small delta must not limit the next one.
+        self.frame_credit = (wire_bytes as f64).min(Self::FRAME_BURST_CAP);
         self.refill(now);
         let budget = if keyframe {
             Self::KEYFRAME_PACING_BUDGET
@@ -301,7 +304,6 @@ impl UdpPacer {
         // A scene change can exceed the encoder's average bitrate. Spread
         // that frame over its budget when the ordinary rate would take longer.
         self.frame_floor = wire_bytes as f64 / budget.as_secs_f64();
-        self.frame_credit = (wire_bytes as f64).min(Self::FRAME_BURST_CAP);
         self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
@@ -4058,7 +4060,10 @@ mod tests {
         // Proof changes the ceiling. Credit still comes from normal refill.
         now += Duration::from_millis(16);
         for frame in 0..10 {
-            let spread = simulate_frame(&mut pacer, frame_bytes, 20_000, false, &mut now);
+            // Alternate small UI updates with full motion. Both fit in the
+            // credit earned over one frame interval on this clean link.
+            let bytes = if frame % 2 == 0 { 6_000 } else { frame_bytes };
+            let spread = simulate_frame(&mut pacer, bytes, 20_000, false, &mut now);
             assert!(
                 spread < Duration::from_millis(1),
                 "proven-clean steady-state frame {frame} must complete nearly immediately, got {spread:?}"
