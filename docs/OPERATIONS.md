@@ -75,6 +75,21 @@ Use `nanoctl labs reset --apply` to turn off all Elements. A stopped agent
 stays stopped. Each update clears applied and pending Elements. Use
 `nanoctl debug` to see the applied selection.
 
+### GPU capture for NVIDIA NVENC
+
+On Windows, `nvenc-gpu-capture` keeps DXGI frames on the GPU when the host
+uses NVIDIA NVENC. It is off by default. It can reduce CPU work, but a game
+that already uses the full GPU may run more slowly. The Element does not
+change which encoder the host selects.
+
+To compare both settings, run the same game scene with the Element off and
+on. Apply each change before testing. With the viewer disconnected, run
+`nanoctl media-smoke --seconds 30 --require-hardware --json`. Check that
+`backend` is `NVIDIA NVENC (D3D11)` in both runs. With the Element on,
+`native_zero_copy_encodes` should increase. Compare
+`capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
+`--psnr` off because it requires CPU access to the pixels.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable

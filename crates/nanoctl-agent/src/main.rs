@@ -883,6 +883,8 @@ async fn run(cli: Cli) -> Result<()> {
             psnr,
             json,
         } => {
+            #[cfg(windows)]
+            labs::init()?;
             let mut config = AgentConfig::load_or_default(&config_path)?;
             config.validate()?;
             if require_hardware {
