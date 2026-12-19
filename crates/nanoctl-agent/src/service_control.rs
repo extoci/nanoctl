@@ -3,6 +3,7 @@ use std::{
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -76,13 +77,17 @@ impl ServiceControlPaths {
     }
 
     fn create_stop_request(&self, timeout: Duration) -> Result<StopRequest> {
+        self.create_request(timeout, "stop")
+    }
+
+    fn create_request(&self, timeout: Duration, action: &str) -> Result<StopRequest> {
         self.prepare()?;
         let now = unix_millis();
         let deadline_millis = now.saturating_add(timeout.as_millis() as u64);
         let nonce = format!("{}-{}", std::process::id(), unix_nanos());
         let path = self
             .directory
-            .join(format!("stop-{deadline_millis}-{nonce}.request"));
+            .join(format!("{action}-{deadline_millis}-{nonce}.request"));
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -145,6 +150,16 @@ struct StopRequest {
 
 impl StopRequest {
     fn acknowledge(&self) -> Result<()> {
+        if self
+            .path
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("restart-"))
+        {
+            // Consume the request before the replacement checks for pending stops.
+            std::fs::rename(&self.path, self.path.with_extension("restarting"))?;
+            RESTART.store(true, Ordering::Release);
+            return Ok(());
+        }
         OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -559,6 +574,46 @@ pub(crate) enum StopOutcome {
     AlreadyStopped,
 }
 
+// Use the existing stop watcher so Labs adds no polling to the agent.
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_restart() -> bool {
+    RESTART.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) async fn apply_and_restart(apply: impl FnOnce() -> Result<()>) -> Result<bool> {
+    let paths = ServiceControlPaths::default()?;
+    let lock = paths.open_lock(&paths.command_lock)?;
+    lock.try_lock()
+        .context("another stop or restart is in progress")?;
+    apply()?;
+    if !service_is_running(&paths)? {
+        return Ok(false);
+    }
+    println!("Restarting nanoctl...");
+    let request = StopRequestGuard::new(paths.create_request(STOP_TIMEOUT, "restart")?);
+    let restarting = request.request.path.with_extension("restarting");
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while request.request.path.exists() || restarting.exists() {
+        if Instant::now() >= deadline {
+            remove_if_present(&restarting)?;
+            bail!("nanoctl did not confirm the restart. Check the agent log.");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(true)
+}
+
+pub(crate) fn confirm_restart() -> Result<()> {
+    for entry in std::fs::read_dir(ServiceControlPaths::default()?.directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "restarting") {
+            remove_if_present(&path)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn request_stop() -> Result<StopOutcome> {
     request_stop_with_paths(
         ServiceControlPaths::default()?,
@@ -786,7 +841,10 @@ fn is_stop_ack(path: &Path) -> bool {
 
 fn stop_request_deadline(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
-    let remainder = name.strip_prefix("stop-")?.strip_suffix(".request")?;
+    let remainder = name
+        .strip_prefix("stop-")
+        .or_else(|| name.strip_prefix("restart-"))?
+        .strip_suffix(".request")?;
     let (deadline, _nonce) = remainder.split_once('-')?;
     deadline.parse().ok()
 }

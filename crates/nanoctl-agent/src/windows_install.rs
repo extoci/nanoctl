@@ -1397,6 +1397,9 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
 
         println!();
         println!("nanoctl is installed and running.");
+        if let Err(error) = crate::labs::run(Some(crate::labs::Action::FinishUpdate)).await {
+            eprintln!("Cannot reset Labs: {error:#}");
+        }
         println!("Installed version: nanoctl {}", env!("CARGO_PKG_VERSION"));
         println!("Command path: {}", binary_path.display());
         println!(

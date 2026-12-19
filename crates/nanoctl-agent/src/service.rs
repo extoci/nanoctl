@@ -69,6 +69,7 @@ async fn run_until(
     let _ready = ready_file
         .map(|path| ReadyFile::create(path, ready_token.as_deref()))
         .transpose()?;
+    crate::service_control::confirm_restart()?;
     let result = shutdown_requested.await;
     if let Ok(reason) = &result {
         tracing::info!(target: "nanoctl::status", reason, "Agent shutting down");
