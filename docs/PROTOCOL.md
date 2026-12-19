@@ -68,6 +68,20 @@ sends LinkStats with frame counts and RTT once per second. Between LinkStats
 packets it can send RttReport, which carries a single little-endian u16 RTT in
 milliseconds. Older hosts ignore RttReport.
 
+Hello flag `0x04` offers startup video receipts. A supporting host echoes
+the flag in HelloAck. For the first connected keyframe larger than 24 KiB,
+the host can set `0x02` in the outer Video flags to request receipts. This
+does not change the video payload, parity or repair format.
+
+For each five consecutive full chunks received from the start of this frame,
+the viewer sends VideoProgress (`0x27`) with a little-endian `u32` sequence
+and `u16` cumulative chunk count. Exclude the last chunk. A receipt can
+cover several groups after reordering. The host accepts only increasing
+counts up to the number sent to the current peer. Confirmed bytes free
+space in the original 24 KiB startup window. Timed sends also use this space.
+Normal pacing continues without receipts. Loss, elevated RTT, a repair
+request, a path change or frame completion ends the window.
+
 A failed UDP connection reconnects over UDP. Packet loss does not change the UDP
 codec or transport. Persistent decoder faults first get an eight-second
 keyframe recovery window with no decoded output, then try another supported

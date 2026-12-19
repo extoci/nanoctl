@@ -27,7 +27,15 @@ pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 /// the host startup pipeline guarantees a connected keyframe, so the viewer
 /// does not need to send the compatibility startup keyframe request.
 pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
-const UDP_CAP_SUPPORTED: u8 = UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME;
+/// The viewer can acknowledge a contiguous prefix of the opening keyframe.
+pub const UDP_CAP_VIDEO_PROGRESS: u8 = 1 << 2;
+const UDP_CAP_SUPPORTED: u8 =
+    UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_PROGRESS;
+// Outer Video header only. The video payload, cached repairs and FEC stay identical.
+const UDP_VIDEO_REQUEST_PROGRESS: u8 = 1 << 1;
+// Four groups fit in the startup window. One lost receipt still leaves
+// room for the next cumulative one without waiting for a pacing tick.
+const VIDEO_PROGRESS_INTERVAL: u16 = 5;
 /// Fixed header size: `[u8 version_and_kind][u8 flags][u64 session_token LE]`.
 pub const UDP_HEADER_LEN: usize = 10;
 /// Maximum video chunk payload inside a UDP `Video` packet so the complete
@@ -186,6 +194,37 @@ impl<'a> VideoFragmenter<'a> {
     }
 }
 
+/// A receipt frees space inside the original startup window. Every paced byte
+/// consumes space, including bytes sent by the normal timer while an ACK is in
+/// flight. Thus a delayed receipt cannot be spent on top of the timed rate.
+struct StartupWindow {
+    seq: u32,
+    sent: u16,
+    confirmed: u16,
+    outstanding: usize,
+}
+
+impl StartupWindow {
+    fn confirm(&mut self, seq: u32, parts: u16) -> bool {
+        if seq != self.seq
+            || parts <= self.confirmed
+            || parts > self.sent
+            || !parts.is_multiple_of(VIDEO_PROGRESS_INTERVAL)
+        {
+            return false;
+        }
+        // Only full, non-final fragments are eligible. Leave the first
+        // packet's extra timestamp charged for the lifetime of the frame.
+        let bytes = usize::from(parts - self.confirmed) * (UDP_HEADER_LEN + 9 + UDP_VIDEO_CHUNK);
+        let Some(outstanding) = self.outstanding.checked_sub(bytes) else {
+            return false;
+        };
+        self.outstanding = outstanding;
+        self.confirmed = parts;
+        true
+    }
+}
+
 /// Shares one byte budget across new video and repairs.
 struct UdpPacer {
     target_bytes_per_second: f64,
@@ -196,6 +235,7 @@ struct UdpPacer {
     frame_credit: f64,
     // Unused part of the one-shot startup grant. Every paced byte consumes it.
     startup_credit: f64,
+    startup_window: Option<StartupWindow>,
     congested_until: Option<Instant>,
     clean_until: Option<Instant>,
     last_frame_at: Option<Instant>,
@@ -214,7 +254,8 @@ impl UdpPacer {
     const KEYFRAME_PACING_BUDGET: Duration = Duration::from_millis(600);
     // One bounded startup burst: the network is necessarily idle before the first
     // decodable frame, so smoothing that small IDR at the conservative startup rate
-    // only delays playback. Larger keyframes still use normal pacing past this cap.
+    // only delays playback. A capable viewer can free space in this window
+    // by confirming receipt. The timer never depends on that feedback.
     const INITIAL_KEYFRAME_BURST_BYTES: usize = 24 * 1024;
     // Line-rate bursting covers typical delta frames fully (48KB is a 20Mbps
     // 60fps frame) and the latency-critical head of a keyframe, while bounding
@@ -233,6 +274,7 @@ impl UdpPacer {
             last_refill: now,
             frame_credit: 0.0,
             startup_credit: 0.0,
+            startup_window: None,
             congested_until: None,
             clean_until: None,
             last_frame_at: None,
@@ -242,6 +284,7 @@ impl UdpPacer {
 
     fn start_frame(&mut self, wire_bytes: usize, target_kbps: u32, keyframe: bool, now: Instant) {
         self.startup_credit = 0.0;
+        self.startup_window = None;
         if self.last_frame_at.is_some_and(|last| {
             now.saturating_duration_since(last) >= Self::CLEAN_FEEDBACK_FRESHNESS
         }) {
@@ -268,10 +311,24 @@ impl UdpPacer {
         self.tokens = self.tokens.max(self.startup_credit);
     }
 
+    fn begin_startup_window(&mut self, seq: u32, now: Instant) -> bool {
+        if self.startup_credit == 0.0 || self.congested_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.startup_window = Some(StartupWindow {
+            seq,
+            sent: 0,
+            confirmed: 0,
+            outstanding: Self::INITIAL_KEYFRAME_BURST_BYTES - self.startup_credit as usize,
+        });
+        true
+    }
+
     fn finish_frame(&mut self, now: Instant) {
         self.refill(now);
         self.frame_floor = 0.0;
         self.startup_credit = 0.0;
+        self.startup_window = None;
         self.tokens = self.tokens.min(self.credit_ceiling(now));
     }
 
@@ -301,6 +358,7 @@ impl UdpPacer {
             _ => false,
         };
         if lost > 0 || inflated {
+            self.startup_window = None;
             self.congested_until = Some(now + Self::CONGESTION_MEMORY);
             self.clean_until = None;
         } else if received > 0 && self.congested_until.is_none_or(|until| now >= until) {
@@ -310,6 +368,7 @@ impl UdpPacer {
     }
 
     fn reset_path(&mut self, now: Instant) {
+        self.startup_window = None;
         self.clean_until = None;
         self.rtt_floor_ms = None;
         self.last_frame_at = None;
@@ -325,6 +384,7 @@ impl UdpPacer {
         arrival: Instant,
         now: Instant,
     ) -> Option<Instant> {
+        self.startup_window = None;
         let budget = if keyframe {
             KEYFRAME_REPAIR_BUDGET
         } else {
@@ -356,9 +416,15 @@ impl UdpPacer {
     /// must check again with the actual wake time before sending.
     fn delay_for(&mut self, bytes: usize, now: Instant) -> Duration {
         self.refill(now);
-        if self.tokens >= bytes as f64 {
-            self.tokens -= bytes as f64;
+        let confirmed_space = self.startup_window.as_ref().is_some_and(|window| {
+            window.confirmed > 0 && window.outstanding + bytes <= Self::INITIAL_KEYFRAME_BURST_BYTES
+        });
+        if self.tokens >= bytes as f64 || confirmed_space {
+            self.tokens = (self.tokens - bytes as f64).max(0.0);
             self.startup_credit = (self.startup_credit - bytes as f64).max(0.0);
+            if let Some(window) = &mut self.startup_window {
+                window.outstanding += bytes;
+            }
             return Duration::ZERO;
         }
         Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate()).max(Self::MIN_SLEEP)
@@ -412,6 +478,7 @@ pub enum PacketKind {
     VideoRepair = 0x24,
     RttReport = 0x25,
     GamepadHaptics = 0x26,
+    VideoProgress = 0x27,
 }
 
 impl PacketKind {
@@ -431,6 +498,7 @@ impl PacketKind {
             0x24 => Some(Self::VideoRepair),
             0x25 => Some(Self::RttReport),
             0x26 => Some(Self::GamepadHaptics),
+            0x27 => Some(Self::VideoProgress),
             _ => None,
         }
     }
@@ -1946,8 +2014,9 @@ pub struct UdpVideoSink {
     connected: AtomicBool,
     peer_caps: AtomicU8,
     initial_keyframe_burst_pending: AtomicBool,
-    initial_keyframe_fec_pending: AtomicBool,
+    sending_initial_keyframe: AtomicBool,
     pacing: Mutex<UdpPacer>,
+    progress: tokio::sync::Notify,
     repair: Mutex<VideoRepairCache>,
     repair_bytes: AtomicU64,
     fec_policy: Mutex<VideoFecPolicy>,
@@ -1971,8 +2040,9 @@ impl UdpVideoSink {
             connected: AtomicBool::new(false),
             peer_caps: AtomicU8::new(0),
             initial_keyframe_burst_pending: AtomicBool::new(true),
-            initial_keyframe_fec_pending: AtomicBool::new(false),
+            sending_initial_keyframe: AtomicBool::new(false),
             pacing: Mutex::new(UdpPacer::new(Instant::now())),
+            progress: tokio::sync::Notify::new(),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
             fec_policy: Default::default(),
@@ -2008,7 +2078,29 @@ impl UdpVideoSink {
     }
 
     pub fn note_repair_request(&self, now: Instant) {
+        self.pacing.lock().unwrap().startup_window = None;
         self.fec_policy.lock().unwrap().note_repair_request(now);
+    }
+
+    fn note_video_progress(&self, payload: &[u8]) {
+        let Ok(payload) = <&[u8; 6]>::try_from(payload) else {
+            return;
+        };
+        let seq = u32::from_le_bytes(payload[..4].try_into().unwrap());
+        let parts = u16::from_le_bytes([payload[4], payload[5]]);
+        let can_send = self
+            .pacing
+            .lock()
+            .unwrap()
+            .startup_window
+            .as_mut()
+            .is_some_and(|window| {
+                window.confirm(seq, parts)
+                    && window.outstanding < UdpPacer::INITIAL_KEYFRAME_BURST_BYTES
+            });
+        if can_send {
+            self.progress.notify_one();
+        }
     }
 
     pub fn note_link_stats(&self, received: u32, lost: u32, rtt_ms: u16, now: Instant) {
@@ -2047,8 +2139,7 @@ impl UdpVideoSink {
                 .swap(false, Ordering::AcqRel);
         let mut pacing = self.pacing.lock().unwrap();
         if initial_keyframe {
-            self.initial_keyframe_fec_pending
-                .store(true, Ordering::Release);
+            self.sending_initial_keyframe.store(true, Ordering::Release);
             pacing.start_initial_keyframe_frame(bytes, target_kbps, Instant::now());
         } else {
             pacing.start_frame(bytes, target_kbps, keyframe, Instant::now());
@@ -2056,7 +2147,7 @@ impl UdpVideoSink {
     }
 
     pub(crate) fn finish_video_frame(&self) {
-        self.initial_keyframe_fec_pending
+        self.sending_initial_keyframe
             .store(false, Ordering::Release);
         let mut pacing = self.pacing.lock().unwrap();
         pacing.finish_frame(Instant::now());
@@ -2064,11 +2155,12 @@ impl UdpVideoSink {
 
     async fn pace_video(&self, bytes: usize, is_repair: bool) {
         loop {
-            let (delay, rate_bps) = {
+            let (delay, rate_bps, can_confirm) = {
                 let mut pacing = self.pacing.lock().unwrap();
                 (
                     pacing.delay_for(bytes, Instant::now()),
                     pacing.rate() as u64,
+                    pacing.startup_window.is_some() && !is_repair,
                 )
             };
             if delay.is_zero() {
@@ -2080,7 +2172,16 @@ impl UdpVideoSink {
                 rate_bps,
                 is_repair,
             });
-            tokio::time::sleep(delay).await;
+            if can_confirm {
+                // Never wait for a receipt. A lost ACK just leaves the ordinary
+                // pacing timer in charge. Recheck the shared budget on either wake.
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = self.progress.notified() => {},
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 
@@ -2124,7 +2225,7 @@ impl UdpVideoSink {
             let parity_count = self.fec_policy.lock().unwrap().parity_count(
                 usize::from(parts),
                 frag_key,
-                frag_key && self.initial_keyframe_fec_pending.load(Ordering::Acquire),
+                frag_key && self.sending_initial_keyframe.load(Ordering::Acquire),
                 now,
             );
             let parity_packets = self.fec_accumulator.lock().unwrap().push_and_maybe_encode(
@@ -2188,13 +2289,23 @@ impl UdpVideoSink {
 
         let fec_parts = fragmenter.parts();
         let fec_parts_usize = usize::from(fec_parts);
+        let initial = is_keyframe && self.sending_initial_keyframe.load(Ordering::Acquire);
+        let request_progress = initial
+            && self.peer_caps.load(Ordering::Acquire) & UDP_CAP_VIDEO_PROGRESS != 0
+            && fragmenter.chunk == UDP_VIDEO_CHUNK
+            && fragmenter.wire_bytes() > UdpPacer::INITIAL_KEYFRAME_BURST_BYTES
+            && self
+                .pacing
+                .lock()
+                .unwrap()
+                .begin_startup_window(fragmenter.seq, Instant::now());
         let parity_count = if self.peer_supports_video_fec()
             && (2..=VIDEO_FEC_MAX_DATA_SHARDS).contains(&fec_parts_usize)
         {
             self.fec_policy.lock().unwrap().parity_count(
                 fec_parts_usize,
                 is_keyframe,
-                is_keyframe && self.initial_keyframe_fec_pending.load(Ordering::Acquire),
+                initial,
                 Instant::now(),
             )
         } else {
@@ -2202,8 +2313,11 @@ impl UdpVideoSink {
         };
 
         for part in 0..fec_parts {
-            let chunk =
-                fragmenter.write_datagram(part, self.token, datagram.bytes.as_mut().unwrap());
+            let bytes = datagram.bytes.as_mut().unwrap();
+            let chunk = fragmenter.write_datagram(part, self.token, bytes);
+            if request_progress {
+                bytes[1] |= UDP_VIDEO_REQUEST_PROGRESS;
+            }
             let datagram_len = datagram.len();
             self.pace_video(datagram_len, false).await;
             if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
@@ -2218,6 +2332,13 @@ impl UdpVideoSink {
                 return Err(error);
             }
             sent += datagram_len as u64;
+            if request_progress
+                && part + 1 < fec_parts
+                && (part + 1).is_multiple_of(VIDEO_PROGRESS_INTERVAL)
+                && let Some(window) = &mut self.pacing.lock().unwrap().startup_window
+            {
+                window.sent = part + 1;
+            }
             let now = Instant::now();
             let video_msg = &datagram.as_slice()[UDP_HEADER_LEN..];
             self.repair.lock().unwrap().remember_part(
@@ -2945,6 +3066,7 @@ impl UdpHostSession {
                     while let Some((len, from)) = next {
                         if let Some((hdr, payload)) = decode_packet(&buf[..len])
                             && hdr.token == token
+                            && (hdr.kind != PacketKind::VideoProgress || cached_peer == Some(from))
                             && (cached_peer == Some(from)
                                 || crate::tailnet::is_tailnet_ip(from.ip())
                                 || (bind_ip.is_loopback() && from.ip().is_loopback()))
@@ -3045,6 +3167,9 @@ impl UdpHostSession {
                                         video_stream.needs_keyframe.store(true, Ordering::Release);
                                         keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
                                     }
+                                }
+                                PacketKind::VideoProgress => {
+                                    udp_sink.note_video_progress(payload);
                                 }
                                 PacketKind::VideoRepair => {
                                     let now = Instant::now();
@@ -4642,6 +4767,48 @@ mod tests {
     }
 
     #[test]
+    fn startup_receipts_reuse_only_delivered_bytes() {
+        let now = Instant::now();
+        let bytes = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 9;
+        let mut pacer = UdpPacer::new(now);
+        pacer.start_initial_keyframe_frame(100 * bytes, 2_000, now);
+        assert!(pacer.begin_startup_window(42, now));
+        for _ in 0..20 {
+            assert!(pacer.delay_for(bytes, now).is_zero());
+        }
+        assert!(!pacer.delay_for(bytes, now).is_zero());
+        let window = pacer.startup_window.as_mut().unwrap();
+        window.sent = 15;
+        assert!(!window.confirm(41, 5));
+        assert!(!window.confirm(42, 7));
+        assert!(!window.confirm(42, 20));
+        assert!(window.confirm(42, 5));
+        assert!(!window.confirm(42, 5));
+        for _ in 0..5 {
+            assert!(pacer.delay_for(bytes, now).is_zero());
+        }
+        assert!(!pacer.delay_for(bytes, now).is_zero());
+
+        // A late receipt must account for packets sent on the timer.
+        let later = now + Duration::from_millis(12);
+        let mut timed = 0;
+        while pacer.delay_for(bytes, later).is_zero() {
+            timed += 1;
+        }
+        assert!(timed > 0);
+        assert!(pacer.startup_window.as_mut().unwrap().confirm(42, 15));
+        for _ in timed..10 {
+            assert!(pacer.delay_for(bytes, later).is_zero());
+        }
+        assert!(!pacer.delay_for(bytes, later).is_zero());
+        pacer.note_link_stats(10, 1, 10, later);
+        assert!(pacer.startup_window.is_none());
+        pacer.finish_frame(later);
+        pacer.start_frame(100 * bytes, 2_000, true, later);
+        assert!(!pacer.begin_startup_window(43, later));
+    }
+
+    #[test]
     fn startup_remainder_survives_congestion_but_is_shared_and_never_refilled() {
         let t0 = Instant::now();
         let datagram = UDP_VIDEO_CHUNK + UDP_HEADER_LEN + 17;
@@ -4960,9 +5127,10 @@ mod tests {
 
     #[cfg(feature = "udp")]
     #[tokio::test]
-    async fn udp_hello_ack_echoes_connected_keyframe_capability_only_when_offered() {
+    async fn udp_hello_ack_echoes_only_supported_and_offered_capabilities() {
         for (offered, expected) in [
             (0, 0),
+            (UDP_CAP_VIDEO_PROGRESS, UDP_CAP_VIDEO_PROGRESS),
             (
                 UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
                 UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_FEC,
