@@ -112,7 +112,10 @@ try {
   Remove-Item -LiteralPath $ReadyPath -Force -ErrorAction SilentlyContinue
   $arguments = '--config "{0}" --log-file "{1}" --ready-file "{2}" --ready-token "{3}" run' -f `
     $ConfigPath, $LogPath, $ReadyPath, $ReadyToken
-  $exitCode = [NanoctlJob]::Run($BinaryPath, $arguments)
+  # Exit 75 requests a clean restart after applying Labs.
+  do {
+    $exitCode = [NanoctlJob]::Run($BinaryPath, $arguments)
+  } while ($exitCode -eq 75)
   Add-Content -LiteralPath $LogPath -Value "headless runner child exited with code $exitCode"
   exit $exitCode
 } catch {

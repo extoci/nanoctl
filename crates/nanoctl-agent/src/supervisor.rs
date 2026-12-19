@@ -35,7 +35,7 @@ impl Default for SupervisorPolicy {
 }
 
 #[cfg(windows)]
-pub(crate) async fn run(control: crate::service_control::ServiceControl) -> Result<()> {
+pub(crate) async fn run(control: &crate::service_control::ServiceControl) -> Result<()> {
     let mut interrupt = tokio::signal::windows::ctrl_c().context("cannot listen for Ctrl+C")?;
     let mut close =
         tokio::signal::windows::ctrl_close().context("cannot listen for console close")?;
@@ -47,7 +47,7 @@ pub(crate) async fn run(control: crate::service_control::ServiceControl) -> Resu
         tokio::select! {
             _ = interrupt.recv() => Ok("Ctrl+C"),
             _ = close.recv() => Ok("console close"),
-            result = crate::service::wait_for_stop_request(&control) => result,
+            result = crate::service::wait_for_stop_request(control) => result,
         }
     })
     .await

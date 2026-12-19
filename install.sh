@@ -299,6 +299,9 @@ fi
 rollback=0
 
 printf '\nnanoctl is installed and running.\n'
+if [ -f "${config_path%/*}/labs.toml" ]; then
+  "$binary_path" labs finish-update || printf 'Cannot reset Labs.\n' >&2
+fi
 printf 'Run `nanoctl update` at any time to update.\n'
 case ":$PATH:" in
   *":$install_dir:"*) ;;

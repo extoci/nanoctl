@@ -55,6 +55,34 @@ and prerelease installs (`-alpha`, `-rc`) follow newer prereleases and the final
 stable release. If an installation is too old or damaged to self-update, re-run
 the installer from [Setup](SETUP.md).
 
+## Labs
+
+Run `nanoctl labs` on the host as the user who runs the agent. Use the arrow
+keys to select an Element. Press Space to toggle it. Esc discards your edits
+and keeps changes you staged before opening the menu. Enter applies all changes
+and restarts the running agent once. This disconnects active sessions.
+
+You can also stage several changes from the command line.
+
+```sh
+nanoctl labs list
+nanoctl labs enable <id> [<id> ...]
+nanoctl labs disable <id>
+nanoctl labs apply
+```
+
+Use `nanoctl labs reset --apply` to turn off all Elements. A stopped agent
+stays stopped. Each update clears applied and pending Elements. Use
+`nanoctl debug` to see the applied selection.
+
+### Add an Element
+
+Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable
+ID and a short title. Describe the change and its tradeoff. List conflicting
+IDs on both Elements. Check `crate::labs::active().contains(ID)` during setup
+and select the implementation there. Keep Labs checks out of the hot path.
+The agent includes applied IDs in diagnostics and flight recorder headers.
+
 ## Debugging
 
 `nanoctl debug` prints a Markdown report ready to paste into an issue: version,

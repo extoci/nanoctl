@@ -1334,6 +1334,7 @@ impl RotatingJsonlWriter {
             },
             "build": {
                 "version": env!("CARGO_PKG_VERSION"),
+                "labs": crate::labs::active(),
                 "sha": option_env!("NANOCTL_BUILD_SHA").unwrap_or("unknown"),
                 "os": crate::platform::PLATFORM,
                 "arch": crate::platform::ARCHITECTURE,

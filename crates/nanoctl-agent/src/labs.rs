@@ -1,0 +1,263 @@
+//! Host-only Elements. Read the applied selection once, before the agent starts.
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, IsTerminal, Write},
+    path::Path,
+    sync::OnceLock,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+mod menu;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NOTICE: &str = "Labs has been reset after the update. Labs Elements are experimental and not meant for real world use. If an Element was beneficial, it has shipped in the base program.";
+
+struct Element {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    tradeoff: &'static str,
+    conflicts: &'static [&'static str],
+}
+
+// Register each Element here. Select its implementation during setup,
+// before entering frame, packet, or input processing loops.
+static ELEMENTS: &[Element] = &[];
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Action {
+    /// Show applied and pending Elements.
+    List,
+    /// Stage one or more Elements.
+    Enable {
+        #[arg(required = true)]
+        elements: Vec<String>,
+    },
+    /// Stage removal of one or more Elements.
+    Disable {
+        #[arg(required = true)]
+        elements: Vec<String>,
+    },
+    /// Stage removal of all Elements.
+    Reset {
+        /// Apply the reset now.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Apply pending changes and restart the running agent once.
+    Apply,
+    #[command(hide = true)]
+    FinishUpdate,
+}
+
+type Selection = BTreeSet<String>;
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    version: String,
+    applied: Selection,
+    pending: Selection,
+    #[serde(default)]
+    show_notice: bool,
+}
+
+impl State {
+    fn load(path: &Path) -> Result<Self> {
+        let contents = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut state: Self = toml::from_str(&contents).context("cannot read labs.toml")?;
+        if state.version != VERSION {
+            return Ok(Self {
+                show_notice: state.show_notice
+                    || !state.applied.is_empty()
+                    || !state.pending.is_empty(),
+                ..Self::default()
+            });
+        }
+        // Local builds can remove Elements without changing the release version.
+        let known = |id: &String| ELEMENTS.iter().any(|e| e.id == id);
+        state.applied.retain(known);
+        state.pending.retain(known);
+        Ok(state)
+    }
+
+    fn save(&mut self, path: &Path) -> Result<()> {
+        self.version = VERSION.into();
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        file.write_all(toml::to_string(self)?.as_bytes())?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
+fn set(selection: &mut Selection, id: &str, enabled: bool) -> Result<()> {
+    let Some(element) = ELEMENTS.iter().find(|e| e.id == id) else {
+        bail!("Unknown Element '{id}'. Run `nanoctl labs list`.");
+    };
+    if enabled {
+        for &other in element.conflicts {
+            ensure!(!selection.contains(other), "Conflicts with {other}");
+        }
+        selection.insert(id.into());
+    } else {
+        selection.remove(id);
+    }
+    Ok(())
+}
+
+fn validate(selection: &Selection) -> Result<()> {
+    let mut checked = Selection::new();
+    for id in selection {
+        set(&mut checked, id, true)?;
+    }
+    Ok(())
+}
+
+static ACTIVE: OnceLock<Selection> = OnceLock::new();
+
+pub fn init() -> Result<()> {
+    if ELEMENTS.is_empty() {
+        return Ok(());
+    }
+    let state =
+        State::load(&crate::config::AgentConfig::default_path()?.with_file_name("labs.toml"))?;
+    validate(&state.applied)?;
+    let _ = ACTIVE.set(state.applied);
+    Ok(())
+}
+
+pub fn active() -> &'static Selection {
+    ACTIVE.get_or_init(Selection::new)
+}
+
+fn status(state: &State, id: &str) -> &'static str {
+    match (state.applied.contains(id), state.pending.contains(id)) {
+        (true, true) => "On",
+        (false, false) => "Off",
+        (true, false) => "On -> Off",
+        (false, true) => "Off -> On",
+    }
+}
+
+pub async fn run(action: Option<Action>) -> Result<()> {
+    let path = crate::config::AgentConfig::default_path()?.with_file_name("labs.toml");
+    if matches!(action, Some(Action::FinishUpdate)) && !path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock()
+        .context("Labs is open in another terminal")?;
+    let mut state = State::load(&path)?;
+    let installer = matches!(action, Some(Action::FinishUpdate));
+    if state.show_notice {
+        println!("{NOTICE}\n");
+        state.show_notice = installer && !io::stdout().is_terminal();
+        state.save(&path)?;
+    }
+    if installer {
+        return Ok(());
+    }
+    if ELEMENTS.is_empty() {
+        println!(
+            "This release ({VERSION}) has no Elements. Check again after updating to a version that does."
+        );
+        return Ok(());
+    }
+
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let apply = match action {
+        None if interactive => {
+            if !menu::select(&mut state, ELEMENTS)? {
+                return Ok(());
+            }
+            true
+        }
+        None | Some(Action::List) => {
+            println!("nanoctl Labs   {VERSION}\n");
+            for element in ELEMENTS {
+                println!(
+                    "  {:<20} {:<12} {}",
+                    element.id,
+                    status(&state, element.id),
+                    element.title
+                );
+            }
+            if state.pending != state.applied {
+                println!("\nRun `nanoctl labs apply` to apply pending changes.");
+            }
+            return Ok(());
+        }
+        Some(Action::Enable { elements }) => {
+            for id in elements {
+                set(&mut state.pending, &id, true)?;
+            }
+            false
+        }
+        Some(Action::Disable { elements }) => {
+            for id in elements {
+                set(&mut state.pending, &id, false)?;
+            }
+            false
+        }
+        Some(Action::Reset { apply }) => {
+            state.pending.clear();
+            apply
+        }
+        Some(Action::Apply) => true,
+        Some(Action::FinishUpdate) => unreachable!(),
+    };
+
+    let changed = state.applied != state.pending;
+    if !apply || !changed {
+        state.save(&path)?;
+        if changed {
+            println!("Changes staged. Run `nanoctl labs apply` to apply them.");
+        } else {
+            println!("No pending changes.");
+        }
+        return Ok(());
+    }
+
+    validate(&state.pending)?;
+    state.applied.clone_from(&state.pending);
+    if crate::service_control::apply_and_restart(|| state.save(&path)).await? {
+        println!("Labs applied. Agent restarted.");
+    } else {
+        println!("Labs applied. The agent is stopped.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_ignores_applied_and_pending_elements_without_breaking_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labs.toml");
+        let previous = State {
+            version: "previous".into(),
+            applied: Selection::from(["first".into()]),
+            pending: Selection::from(["second".into()]),
+            show_notice: false,
+        };
+        let original = toml::to_string(&previous).unwrap();
+        fs::write(&path, &original).unwrap();
+        let updated = State::load(&path).unwrap();
+        assert!(updated.applied.is_empty() && updated.pending.is_empty());
+        assert!(updated.show_notice);
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+}

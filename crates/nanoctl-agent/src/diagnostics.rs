@@ -545,6 +545,7 @@ async fn format_report(
     );
     let _ = writeln!(out, "## Host\n");
     let _ = writeln!(out, "- version: {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "- Labs: {:?}", crate::labs::active());
     let _ = writeln!(
         out,
         "- target: {}-{}",

@@ -189,6 +189,7 @@ mod gamepad_wire;
 mod input;
 #[cfg(any(feature = "media", all(test, feature = "udp")))]
 mod input_thread;
+mod labs;
 #[cfg(all(feature = "media", target_os = "linux"))]
 mod linux_encoder;
 #[cfg(all(feature = "media", target_os = "macos"))]
@@ -312,6 +313,11 @@ enum ServiceCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Select experimental host features.
+    Labs {
+        #[command(subcommand)]
+        command: Option<labs::Action>,
+    },
     /// Start the agent in this terminal, or show the viewer URL if it is already running.
     Run {
         /// Show detailed diagnostics instead of the short run status.
@@ -694,6 +700,9 @@ fn launch_desktop_app() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if matches!(cli.command, Command::Run { .. } | Command::Debug { .. }) {
+        labs::init()?;
+    }
     if matches!(
         &cli.command,
         Command::Run {
@@ -732,6 +741,7 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or(AgentConfig::default_path()?);
 
     match cli.command {
+        Command::Labs { command } => labs::run(command).await?,
         Command::Run { .. } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             config.validate()?;
@@ -739,6 +749,7 @@ async fn run(cli: Cli) -> Result<()> {
                 "host.process.start",
                 serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
+                    "labs": labs::active(),
                     "platform": crate::platform::PLATFORM,
                     "arch": crate::platform::ARCHITECTURE,
                     "quality": serde_json::to_value(&config.quality).unwrap_or_default(),
@@ -756,9 +767,15 @@ async fn run(cli: Cli) -> Result<()> {
             match service_control::ServiceControl::acquire()? {
                 service_control::StartOutcome::Acquired(control) => {
                     tracing::info!(target: "nanoctl::status", "nanoctl {} starting", env!("CARGO_PKG_VERSION"));
+                    tracing::info!(target: "nanoctl::status", elements = ?labs::active(), "Labs");
                     #[cfg(windows)]
                     if cli.ready_file.is_none() && cli.ready_token.is_none() {
-                        return supervisor::run(control).await;
+                        loop {
+                            supervisor::run(&control).await?;
+                            if !service_control::take_restart() {
+                                return Ok(());
+                            }
+                        }
                     }
                     service::run(
                         config,
@@ -1083,7 +1100,22 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("cannot initialize async runtime")?;
-    runtime.block_on(async_main())
+    runtime.block_on(async_main())?;
+    if service_control::take_restart() {
+        drop(runtime);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(std::process::Command::new(std::env::current_exe()?)
+                .args(std::env::args_os().skip(1))
+                .exec())
+            .context("cannot restart nanoctl");
+        }
+        // The scheduled task owns the process and its job object.
+        #[cfg(windows)]
+        std::process::exit(75);
+    }
+    Ok(())
 }
 
 #[cfg(any(windows, test))]
