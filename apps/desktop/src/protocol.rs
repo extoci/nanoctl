@@ -266,6 +266,9 @@ pub const UDP_CAP_VIDEO_FEC: u8 = 1 << 0;
 /// Host startup media guarantees a connected keyframe without the legacy
 /// post-handshake keyframe request.
 pub const UDP_CAP_CONNECTED_KEYFRAME: u8 = 1 << 1;
+pub const UDP_CAP_VIDEO_PROGRESS: u8 = 1 << 2;
+pub const UDP_VIDEO_REQUEST_PROGRESS: u8 = 1 << 1;
+pub const VIDEO_FRAGMENT_STRIDE: usize = 1160;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +286,7 @@ pub enum UdpPacketKind {
     GamepadFeedback = 0x23,
     VideoRepair = 0x24,
     RttReport = 0x25,
+    VideoProgress = 0x27,
 }
 
 impl UdpPacketKind {
@@ -301,6 +305,7 @@ impl UdpPacketKind {
             0x23 => Some(Self::GamepadFeedback),
             0x24 => Some(Self::VideoRepair),
             0x25 => Some(Self::RttReport),
+            0x27 => Some(Self::VideoProgress),
             _ => None,
         }
     }
@@ -343,6 +348,46 @@ pub fn decode_udp_packet(bytes: &[u8]) -> Option<(UdpPacketHeader, &[u8])> {
         UdpPacketHeader { kind, flags, token },
         &bytes[UDP_HEADER_LEN..],
     ))
+}
+
+/// Only the opening keyframe requests receipts. Track a small reorder window
+/// without waiting for the decoder or interfering with normal video repair.
+#[derive(Default)]
+pub struct VideoProgress {
+    frame: Option<(u32, u16)>,
+    confirmed: u16,
+    received: u32,
+}
+
+impl VideoProgress {
+    pub fn record(&mut self, video: &[u8]) -> Option<[u8; 6]> {
+        let flags = *video.get(4)?;
+        let header = if flags & 4 != 0 { 17 } else { 9 };
+        if flags & !4 != 3 || video.len() != header + VIDEO_FRAGMENT_STRIDE {
+            return None;
+        }
+        let seq = u32::from_le_bytes(video[..4].try_into().unwrap());
+        let part = u16::from_le_bytes([video[5], video[6]]);
+        let parts = u16::from_le_bytes([video[7], video[8]]);
+        let offset = part.checked_sub(self.confirmed)?;
+        if offset >= 32
+            || part.saturating_add(1) >= parts
+            || *self.frame.get_or_insert((seq, parts)) != (seq, parts)
+        {
+            return None;
+        }
+        self.received |= 1 << offset;
+        let prefix = self.received.trailing_ones() / 5 * 5;
+        if prefix == 0 {
+            return None;
+        }
+        self.received >>= prefix;
+        self.confirmed += prefix as u16;
+        let mut receipt = [0; 6];
+        receipt[..4].copy_from_slice(&seq.to_le_bytes());
+        receipt[4..].copy_from_slice(&self.confirmed.to_le_bytes());
+        Some(receipt)
+    }
 }
 
 pub fn encode_link_stats(received: u32, lost: u32, rtt_ms: u16) -> [u8; 10] {
@@ -776,6 +821,30 @@ pub fn encode_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_receipts_cover_only_contiguous_video() {
+        let mut progress = VideoProgress::default();
+        let fragment = |part: u8, seq: u8| {
+            let mut msg = vec![seq, 2, 3, 4, 3, part, 0, 40, 0];
+            if part == 0 {
+                msg[4] |= 4;
+                msg.extend_from_slice(&[0; 8]);
+            }
+            msg.resize(msg.len() + 1160, 0);
+            msg
+        };
+        for part in (0..15).filter(|&p| p != 3) {
+            assert_eq!(progress.record(&fragment(part, 1)), None);
+        }
+        assert_eq!(progress.record(&fragment(3, 2)), None);
+        assert_eq!(progress.record(&fragment(3, 1)), Some([1, 2, 3, 4, 15, 0]));
+        assert_eq!(progress.record(&fragment(3, 1)), None);
+        for part in 15..19 {
+            assert_eq!(progress.record(&fragment(part, 1)), None);
+        }
+        assert_eq!(progress.record(&fragment(19, 1)), Some([1, 2, 3, 4, 20, 0]));
+    }
 
     #[test]
     fn udp_resumed_uses_udp_ready_payload_fields() {

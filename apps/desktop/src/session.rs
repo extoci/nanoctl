@@ -1691,7 +1691,7 @@ async fn connect_once_with_direct_udp(
     // adds a whole 50 ms cadence before media startup can even begin.
     let hello_pkt = encode_udp_packet(
         UdpPacketKind::Hello,
-        UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME,
+        UDP_CAP_VIDEO_FEC | UDP_CAP_CONNECTED_KEYFRAME | UDP_CAP_VIDEO_PROGRESS,
         token,
         &[],
     );
@@ -1965,6 +1965,7 @@ async fn connect_once_with_direct_udp(
     let mut last_stats = Instant::now();
     let mut udp_bytes_since_stats = 0u64;
     let mut link_stats = SessionLinkStats::default();
+    let mut progress = VideoProgress::default();
 
     let mut critical_input_retries = VecDeque::new();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(250));
@@ -2042,6 +2043,13 @@ async fn connect_once_with_direct_udp(
                                 }
                             }
                             UdpPacketKind::Video => {
+                                if header.flags & UDP_VIDEO_REQUEST_PROGRESS != 0
+                                    && let Some(receipt) = progress.record(payload)
+                                {
+                                    let mut packet = [0; UDP_HEADER_LEN + 6];
+                                    encode_udp_packet_into_slice(UdpPacketKind::VideoProgress, 0, token, &receipt, &mut packet);
+                                    let _ = socket.try_send(&packet);
+                                }
                                 let actions = video.receive(payload, now);
                                 for action in actions {
                                     apply_video_action(action, &mut decoder, &socket, token, &mut video, &decoder_output, events).await;
@@ -2448,7 +2456,6 @@ const VIDEO_FEC_FLAG: u8 = 0x10;
 const VIDEO_FEC_HEADER_LEN: usize = 10;
 const VIDEO_FEC_MAX_DATA_SHARDS: usize = 239;
 const VIDEO_FEC_MAX_PARITY_SHARDS: usize = 16;
-const VIDEO_FRAGMENT_STRIDE: usize = 1160;
 const VIDEO_FEC_MAX_SHARD_LEN: usize = 2 + VIDEO_FRAGMENT_STRIDE;
 const VIDEO_MAX_TRACKED_PARTS: usize = 1024;
 const VIDEO_PART_BITMAP_WORDS: usize = VIDEO_MAX_TRACKED_PARTS / 64;

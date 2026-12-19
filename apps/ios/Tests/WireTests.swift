@@ -145,6 +145,26 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(recCh0[OpusAudioConcealer.fadeInSamples], 0.6, accuracy: 0.0001)
     }
 
+    func testStartupReceiptsCoverOnlyContiguousVideo() throws {
+        var progress = UdpWire.VideoProgress()
+        func fragment(_ part: UInt8, seq: UInt8 = 1) throws -> Data {
+            var msg = Data([seq, 2, 3, 4, part == 0 ? 7 : 3, part, 0, 40, 0])
+            msg.append(Data(count: 1160 + (part == 0 ? 8 : 0)))
+            let packet = UdpWire.encode(kind: .video, flags: 3, token: 42, payload: msg)
+            return try XCTUnwrap(UdpWire.decode(packet)).1
+        }
+        for part: UInt8 in 0..<15 where part != 3 {
+            XCTAssertNil(progress.record(try fragment(part)))
+        }
+        XCTAssertNil(progress.record(try fragment(3, seq: 2)))
+        XCTAssertEqual(progress.record(try fragment(3)), Data([1, 2, 3, 4, 15, 0]))
+        XCTAssertNil(progress.record(try fragment(3)))
+        for part: UInt8 in 15..<19 {
+            XCTAssertNil(progress.record(try fragment(part)))
+        }
+        XCTAssertEqual(progress.record(try fragment(19)), Data([1, 2, 3, 4, 20, 0]))
+    }
+
     func testUdpWireRoundTripAndValidation() {
         let sessionId: UInt64 = 42
         let payload = Data("hello-udp".utf8)

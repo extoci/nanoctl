@@ -37,6 +37,28 @@ Use `--require-hardware` when software fallback would invalidate the result,
 and `--psnr` when measuring decoded image quality rather than throughput.
 Browser and loopback-WebRTC benchmark jobs have been removed.
 
+### First video frame
+
+Use the release host to encode a single frame. Run the same command with
+`--scene text` for the scrolling editor. The example uses a POSIX shell.
+
+```sh
+frame=$(mktemp)
+nanoctl media-bench --frames 1 --encoder software --codec h264 --scene gaming \
+  --width 1920 --height 1080 --seed 1193046 --bitrate-kbps 2000 --fps 60 --bitstream-out "$frame"
+NANOCTL_BENCH_KEYFRAME="$frame" cargo test --release --locked --features udp \
+  --manifest-path crates/nanoctl-agent/Cargo.toml --bin nanoctl benchmark_startup_delivery \
+  -- --ignored --nocapture
+rm "$frame"
+```
+
+The benchmark runs the production UDP sender on loopback with startup
+receipts off and on. It models link capacity and round-trip delay, checks
+the reassembled frame byte for byte and compares parity traffic. Each
+result is the median of five transfers from the start of sending to arrival
+of the last video chunk. It excludes connection setup, encoding, decoding
+and display. Use a device test to measure the full time to first picture.
+
 ## On-demand PR builds
 
 To build downloadable apps for an open PR, add the `upload-build` label or post

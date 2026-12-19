@@ -6,9 +6,11 @@ import os
 enum UdpWire {
     static let version: UInt8 = 1
     static let headerLength = 10
+    static let videoRequestProgress: UInt8 = 1 << 1
 
     enum Cap {
         static let videoFec: UInt8 = 1 << 0
+        static let videoProgress: UInt8 = 1 << 2
     }
 
     enum Kind: UInt8 {
@@ -26,6 +28,7 @@ enum UdpWire {
         case videoRepair = 0x24
         case rttReport = 0x25
         case gamepadHaptics = 0x26
+        case videoProgress = 0x27
     }
 
     struct Header: Equatable {
@@ -75,6 +78,36 @@ enum UdpWire {
         default: data.subdata(in: payloadRange)
         }
         return (Header(kind: kind, flags: flags, token: token), payload)
+    }
+
+    /// Acknowledge groups of five contiguous fragments of the opening keyframe.
+    /// A gap outside the reorder window leaves the host on its normal timer.
+    struct VideoProgress {
+        private var frame: (UInt32, UInt16)?
+        private var confirmed: UInt16 = 0
+        private var received: UInt32 = 0
+
+        mutating func record(_ video: Data) -> Data? {
+            video.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Data? in
+                guard raw.count >= 9, raw[4] & ~4 == 3,
+                      raw.count == (raw[4] & 4 == 0 ? 9 : 17) + 1160 else { return nil }
+                let seq = UInt32(littleEndian: raw.loadUnaligned(as: UInt32.self))
+                let part = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: 5, as: UInt16.self))
+                let parts = UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: 7, as: UInt16.self))
+                let offset = Int(part) - Int(confirmed)
+                guard (0..<32).contains(offset), Int(part) + 1 < Int(parts) else { return nil }
+                if let frame, frame != (seq, parts) { return nil }
+                frame = (seq, parts)
+                received |= 1 << offset
+                let prefix = (~received).trailingZeroBitCount / 5 * 5
+                guard prefix > 0 else { return nil }
+                received >>= prefix
+                confirmed += UInt16(prefix)
+                var receipt = Data(raw.prefix(4))
+                withUnsafeBytes(of: confirmed.littleEndian) { receipt.append(contentsOf: $0) }
+                return receipt
+            }
+        }
     }
 
     static func encodeLinkStats(received: UInt32, lost: UInt32, rttMs: UInt16) -> Data {
@@ -466,6 +499,7 @@ final class UdpTransport {
 
     // Video samples belong to the receive queue. Input samples share inputLock.
     private var videoBytes = SampleWindow()
+    private var videoProgress = UdpWire.VideoProgress()
     private var gamepadBytes = SampleWindow()
     private var gamepadQueueUs = SampleWindow()
 
@@ -882,7 +916,7 @@ final class UdpTransport {
                 self.handleFailure(isRebind ? "UDP roam timed out." : "UDP handshake timed out.")
                 return
             }
-            let hello = UdpWire.encode(kind: .hello, flags: UdpWire.Cap.videoFec, token: self.token)
+            let hello = UdpWire.encode(kind: .hello, flags: UdpWire.Cap.videoFec | UdpWire.Cap.videoProgress, token: self.token)
             conn.send(content: hello, completion: .idempotent)
         }
         timer.resume()
@@ -996,6 +1030,11 @@ final class UdpTransport {
             }
         case .video, .videoFec:
             videoBytes.add(data.count)
+            if header.kind == .video, header.flags & UdpWire.videoRequestProgress != 0,
+               let receipt = videoProgress.record(payload) {
+                let packet = UdpWire.encode(kind: .videoProgress, token: token, payload: receipt)
+                connection.send(content: packet, completion: .idempotent)
+            }
             onVideo?(payload)
         case .audio:
             // Audio payload: [u32 seq LE][u32 ts LE][opus bytes]

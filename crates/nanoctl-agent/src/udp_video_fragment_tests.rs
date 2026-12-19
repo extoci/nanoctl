@@ -631,3 +631,125 @@ async fn video_fragmenter_send_video_boundary_preserves_wire_repair_and_fec_byte
         );
     }
 }
+
+#[cfg(feature = "udp")]
+/// Supply one real encoded keyframe from media-bench --frames 1 --bitstream-out.
+/// Measure the arrival of the last data fragment, before decode or display.
+#[tokio::test]
+#[ignore = "release benchmark, requires NANOCTL_BENCH_KEYFRAME"]
+async fn benchmark_startup_delivery() {
+    let path = std::env::var("NANOCTL_BENCH_KEYFRAME").unwrap();
+    let data = std::fs::read(&path).unwrap();
+    assert!(data.len() > UdpPacer::INITIAL_KEYFRAME_BURST_BYTES);
+    for (mbps, rtt_ms) in [(1000, 1), (100, 2), (100, 10), (25, 30), (3, 60)] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            let mut parity = None;
+            for (index, times) in samples.iter_mut().enumerate() {
+                let (elapsed, fec) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    startup_delivery(&data, index == 1, mbps, Duration::from_millis(rtt_ms)),
+                )
+                .await
+                .unwrap();
+                assert_eq!(*parity.get_or_insert(fec), fec);
+                times.push(elapsed);
+            }
+        }
+        let [before, after] = samples.map(|mut times| {
+            times.sort_unstable();
+            times[times.len() / 2].as_secs_f64() * 1_000.0
+        });
+        println!(
+            "{path} {mbps} Mbps {rtt_ms}ms RTT, median {before:.2} -> {after:.2} ms ({:.1}x)",
+            before / after
+        );
+    }
+}
+
+#[cfg(feature = "udp")]
+async fn startup_delivery(
+    data: &[u8],
+    progress: bool,
+    mbps: u64,
+    rtt: Duration,
+) -> (Duration, u64) {
+    let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let session = UdpHostSession::start(
+        addr,
+        &["h264".into()],
+        false,
+        false,
+        false,
+        None,
+        tokio::sync::mpsc::channel(8).0,
+    )
+    .await
+    .unwrap();
+    let client = Arc::new(bind_udp_socket(addr).await.unwrap());
+    client
+        .connect(SocketAddr::new(addr, session.port()))
+        .await
+        .unwrap();
+    let caps = UDP_CAP_VIDEO_FEC
+        | UDP_CAP_CONNECTED_KEYFRAME
+        | if progress { UDP_CAP_VIDEO_PROGRESS } else { 0 };
+    client
+        .send(&encode_packet(PacketKind::Hello, caps, session.token, &[]))
+        .await
+        .unwrap();
+    let mut ack = [0; UDP_HEADER_LEN];
+    let len = client.recv(&mut ack).await.unwrap();
+    let (header, _) = decode_packet(&ack[..len]).unwrap();
+    assert_eq!(header.kind, PacketKind::HelloAck);
+    assert_eq!(header.flags, caps);
+    let sink = &session.test_sink;
+    let frame = VideoFragmenter::new(1, true, data, UDP_VIDEO_CHUNK);
+    let start = Instant::now();
+    let send = async {
+        sink.start_video_frame(frame.wire_bytes(), 2_000, true);
+        let sent = sink.send_video_fragmenter(&frame).await.unwrap().unwrap();
+        sink.finish_video_frame();
+        assert_eq!(sent, frame.wire_bytes() as u64);
+    };
+    let receive = async {
+        let mut pending = tokio::task::JoinSet::new();
+        let mut buf = [0; 1500];
+        let mut assembled = Vec::with_capacity(data.len());
+        let mut departure = start;
+        for count in 1..=frame.parts() {
+            let n = client.recv(&mut buf).await.unwrap();
+            // FIFO serialization plus one-way propagation. Queue receipts
+            // independently so waiting for an ACK never stalls the receiver.
+            departure = departure.max(Instant::now())
+                + Duration::from_nanos((n as u64 + 28) * 8_000 / mbps);
+            let (header, video) = decode_packet(&buf[..n]).unwrap();
+            assert_eq!(header.kind, PacketKind::Video);
+            assert_eq!(header.flags & UDP_VIDEO_REQUEST_PROGRESS != 0, progress);
+            assert_eq!(u16::from_le_bytes([video[5], video[6]]), count - 1);
+            assembled.extend_from_slice(&video[frame.header_len_for_part(count - 1)..]);
+            if progress && count < frame.parts() && count.is_multiple_of(VIDEO_PROGRESS_INTERVAL) {
+                let mut receipt = [0; 6];
+                receipt[..4].copy_from_slice(&video[..4]);
+                receipt[4..].copy_from_slice(&count.to_le_bytes());
+                let packet = encode_packet(PacketKind::VideoProgress, 0, header.token, &receipt);
+                let due = departure + rtt;
+                let socket = client.clone();
+                pending.spawn(async move {
+                    tokio::time::sleep_until(due.into()).await;
+                    socket.send(&packet).await.unwrap();
+                });
+            }
+        }
+        assert_eq!(assembled, data);
+        let arrival = departure + rtt / 2 - start;
+        while let Some(result) = pending.join_next().await {
+            result.unwrap();
+        }
+        arrival
+    };
+    let ((), elapsed) = tokio::join!(send, receive);
+    let fec = sink.take_fec_bytes();
+    session.close().await;
+    (elapsed, fec)
+}
