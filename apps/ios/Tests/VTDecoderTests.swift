@@ -215,6 +215,21 @@ final class VTDecoderTests: XCTestCase {
         XCTAssertEqual(parameters.count, 2)
     }
 
+    func testFastAnnexBScanMatchesScalarAtBlockBoundaries() {
+        for offset in 0...65 {
+            var bytes = Data(repeating: 0x55, count: offset)
+            bytes.append(contentsOf: [0, 0, 1, 0x67, 0, 0, 3, 1, 0, 0, 0, 1, 0x68])
+            bytes.append(Data(repeating: 0, count: 32))
+            bytes.append(contentsOf: [1, 0x65, 0, 0, 1, 0, 0, 0, 1, 0x41])
+            for length in 0...bytes.count {
+                let input = bytes.prefix(length)
+                XCTAssertEqual(VTDecoder.annexBNalRanges(input, fastScan: true),
+                               VTDecoder.annexBNalRanges(input, fastScan: false),
+                               "offset \(offset), length \(length)")
+            }
+        }
+    }
+
     func testAnnexBNalRangesHandlesMixedStartCodesAndHEVCParameterSets() {
         let vps: [UInt8] = [0x40, 0x01, 0x0c]
         let sps: [UInt8] = [0x42, 0x01, 0x01]

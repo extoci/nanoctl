@@ -379,9 +379,55 @@ final class VTDecoder {
         return status == noErr ? format : nil
     }
 
+    private static let fastAnnexB = ProcessInfo.processInfo.environment["NANOCTL_FAST_ANNEX_B"] == "1"
+
     /// Locates the byte ranges of NAL units in an Annex-B access unit without
     /// allocating per-NAL `Data` copies.
     static func annexBNalRanges(_ au: Data) -> [Range<Int>] {
+        annexBNalRanges(au, fastScan: fastAnnexB)
+    }
+
+    static func annexBNalRanges(_ au: Data, fastScan: Bool) -> [Range<Int>] {
+        fastScan ? fastNalRanges(au) : scalarNalRanges(au)
+    }
+
+    private static func fastNalRanges(_ au: Data) -> [Range<Int>] {
+        au.withUnsafeBytes { raw in
+            var ranges: [Range<Int>] = []
+            var start: Int?
+            var i = 0
+            while i + 2 < raw.count {
+                // Both prefixes contain 00 00 01. Include the next byte so
+                // the last candidate in each block can span the boundary.
+                if raw.count - i >= 17 {
+                    let a = raw.loadUnaligned(fromByteOffset: i, as: SIMD16<UInt8>.self)
+                    let b = raw.loadUnaligned(fromByteOffset: i + 1, as: SIMD16<UInt8>.self)
+                    if (a | b).min() != 0 {
+                        i += 16
+                        continue
+                    }
+                }
+                let end = min(i + 16, raw.count - 2)
+                while i < end {
+                    if raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 1 {
+                        if let from = start {
+                            // Include a preceding zero in the four-byte prefix.
+                            let to = i > from && raw[i - 1] == 0 ? i - 1 : i
+                            if from < to { ranges.append(from..<to) }
+                        }
+                        i += 3
+                        start = i
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+            if let from = start, from < raw.count { ranges.append(from..<raw.count) }
+            return ranges
+        }
+    }
+
+    private static func scalarNalRanges(_ au: Data) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         au.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
