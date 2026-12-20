@@ -39,6 +39,9 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(feature = "media")]
+pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
+
+#[cfg(feature = "media")]
 pub(crate) const RETRY_CAPTURE: &str = "retry-capture";
 
 #[cfg(feature = "media")]
@@ -50,6 +53,14 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "media")]
+    Element {
+        id: LAN_FRAME_CREDIT,
+        title: "Send large frames sooner on fast local networks",
+        description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
+        tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
     #[cfg(feature = "media")]
     Element {
         id: RETRY_CAPTURE,
