@@ -387,6 +387,27 @@ final class DCVideoTests: XCTestCase {
         XCTAssertFalse(receiver.statusSnapshot().maintenanceScheduled)
     }
 
+    func testReusedWakeupRepairsMissingTailAfterDeadlineMoves() {
+        let receiver = DCVideoReceiver(reuseRepairWakeup: true)
+        defer { receiver.stop() }
+        let repaired = expectation(description: "repair after the last in-order fragment")
+        let tail = fragment(1, keyframe: false, part: 2, parts: 3, payload: [3])
+        receiver.requestRepair = { [weak receiver] seq, missing in
+            XCTAssertEqual(seq, 1)
+            XCTAssertEqual(missing, [2])
+            receiver?.receive(tail)
+            repaired.fulfill()
+        }
+        receiver.receive(message(0, keyframe: true))
+        receiver.receive(fragment(1, keyframe: false, part: 0, parts: 3, payload: [1]))
+        XCTAssertTrue(receiver.statusSnapshot().maintenanceScheduled)
+        receiver.receive(fragment(1, keyframe: false, part: 1, parts: 3, payload: [2]))
+        wait(for: [repaired], timeout: 0.2)
+        let status = receiver.statusSnapshot()
+        XCTAssertEqual(status.expectedSeq, 2)
+        XCTAssertFalse(status.maintenanceScheduled)
+    }
+
     func testMaintenanceExpiresPartialsAndRetriesKeyframesWithoutTraffic() {
         let receiver = DCVideoReceiver()
         defer { receiver.stop() }

@@ -172,6 +172,7 @@ final class DCVideoReceiver {
     private var decodedWidth = 0
     private var decodedHeight = 0
     private var newestSeq: UInt32?
+    private let reuseRepairWakeup: Bool
     private var maintenanceTimer: DispatchSourceTimer?
     private var maintenanceDeadline: CFAbsoluteTime?
     private var maintenanceGeneration: UInt64 = 0
@@ -182,7 +183,9 @@ final class DCVideoReceiver {
     private let queue: DispatchQueue
 
     init(codec hint: VTDecoder.Codec? = nil,
+         reuseRepairWakeup: Bool = ProcessInfo.processInfo.environment["NANOCTL_REUSE_REPAIR_WAKEUP"] == "1",
          queue: DispatchQueue = DispatchQueue(label: "nanoctl.dcvideo", qos: .userInteractive)) {
+        self.reuseRepairWakeup = reuseRepairWakeup
         codecHint = hint
         self.queue = queue
     }
@@ -355,7 +358,19 @@ final class DCVideoReceiver {
             if maintenanceTimer != nil { cancelMaintenance() }
             return
         }
-        guard maintenanceDeadline != deadline else { return }
+        armMaintenance(for: deadline, now: now)
+    }
+
+    private func armMaintenance(for deadline: CFAbsoluteTime, now: CFAbsoluteTime) {
+        if let previous = maintenanceDeadline {
+            guard previous != deadline else { return }
+            // In-order fragments push the tail timeout later. The existing
+            // wakeup is already early enough. A new earlier deadline still wins.
+            if reuseRepairWakeup && previous < deadline {
+                maintenanceDeadline = deadline
+                return
+            }
+        }
         let dispatchDeadline = DispatchTime.now() + max(0, deadline - now)
         if let timer = maintenanceTimer {
             maintenanceDeadline = deadline
@@ -370,7 +385,16 @@ final class DCVideoReceiver {
             guard let self, !self.stopped, self.maintenanceGeneration == generation,
                   let deadline = self.maintenanceDeadline else { return }
             // An event can already be queued when a packet moves its deadline.
-            guard CFAbsoluteTimeGetCurrent() >= deadline else { return }
+            let fired = CFAbsoluteTimeGetCurrent()
+            if fired < deadline {
+                if self.reuseRepairWakeup {
+                    // This one-shot has fired. If the tail is still missing,
+                    // wake again at the actual deadline, even on a silent link.
+                    self.maintenanceDeadline = nil
+                    self.armMaintenance(for: deadline, now: fired)
+                }
+                return
+            }
             self.cancelMaintenance()
             self.expireReorderState()
             if self.waitingForKey { self.requestKeyframeThrottled(respectInFlight: true) }
