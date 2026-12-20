@@ -39,11 +39,22 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(feature = "media")]
+pub(crate) const CAPPED_FPS: &str = "capped-fps";
+
+#[cfg(feature = "media")]
 pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "media")]
+    Element {
+        id: CAPPED_FPS,
+        title: "Recover frame rate at the bitrate cap",
+        description: "Restore the frame rate when a stable connection reaches a bitrate cap near 0.7, 2 or 5 Mbps.",
+        tradeoff: "More frames share the same bitrate. Image detail can decrease and encoder load can increase.",
+        conflicts: &[],
+    },
     #[cfg(feature = "media")]
     Element {
         id: SHARED_CPU_FRAMES,
