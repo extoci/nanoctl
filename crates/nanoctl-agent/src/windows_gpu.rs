@@ -342,10 +342,28 @@ impl GpuDevice {
         texture.context("OpenSharedResource returned no texture")
     }
 
-    pub fn copy_texture(&self, destination: &ID3D11Texture2D, source: &ID3D11Texture2D) {
+    pub fn copy_texture(
+        &self,
+        destination: &ID3D11Texture2D,
+        source: &ID3D11Texture2D,
+        region: Option<&D3D11_BOX>,
+    ) {
         let _guard = self.lock_context();
         unsafe {
-            self.context.CopyResource(destination, source);
+            if let Some(region) = region {
+                self.context.CopySubresourceRegion(
+                    destination,
+                    0,
+                    region.left,
+                    region.top,
+                    0,
+                    source,
+                    0,
+                    Some(region),
+                );
+            } else {
+                self.context.CopyResource(destination, source);
+            }
             self.context.Flush();
         }
     }
@@ -1020,7 +1038,7 @@ mod tests {
                 capture_device.context.Unmap(&upload, 0);
             }
         }
-        capture_device.copy_texture(capture_tex.texture(), &upload);
+        capture_device.copy_texture(capture_tex.texture(), &upload, None);
         // CPU fallback must read the same shared texture used for GPU-direct input.
         let mut capture_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { capture_tex.texture().GetDesc(&mut capture_desc) };

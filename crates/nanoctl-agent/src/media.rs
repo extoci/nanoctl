@@ -364,6 +364,10 @@ pub struct PipelineStats {
     pub backend_ns: AtomicU64,
     pub color_convert_ns: AtomicU64,
     pub capture_ns: AtomicU64,
+    #[cfg(target_os = "windows")]
+    dxgi_gpu_copy_bytes: AtomicU64,
+    #[cfg(target_os = "windows")]
+    dxgi_gpu_full_frame_bytes: AtomicU64,
     pub send_ns: AtomicU64,
     pub sample_writes: AtomicU64,
     pub encode_attempts: AtomicU64,
@@ -4796,7 +4800,13 @@ pub struct MediaSmokeReport {
     /// Per-second buckets: frames, bytes, and encode mean/max for that second.
     /// Ordered by `second`; trailing partial second included.
     pub per_second: Vec<SmokeSecond>,
-    /// Mean capture-backend CPU copy time per emitted frame.
+    /// Logical BGRA bytes requested from D3D11 and the equivalent full copies.
+    /// These exclude conversion and do not measure physical VRAM traffic.
+    #[cfg(target_os = "windows")]
+    pub dxgi_gpu_copy_bytes: u64,
+    #[cfg(target_os = "windows")]
+    pub dxgi_gpu_full_frame_bytes: u64,
+    /// CPU time for readback or GPU copy submission per emitted frame.
     pub capture_copy_mean_milliseconds: f64,
     /// Mean RGBA→I420 conversion time per encoded frame (inside encode time).
     pub color_convert_mean_milliseconds: f64,
@@ -5034,6 +5044,18 @@ pub fn run_smoke(
         sps_units,
         pps_units,
         per_second,
+        #[cfg(target_os = "windows")]
+        dxgi_gpu_copy_bytes: encoder
+            .latest_frame
+            .stats
+            .dxgi_gpu_copy_bytes
+            .load(Ordering::Relaxed),
+        #[cfg(target_os = "windows")]
+        dxgi_gpu_full_frame_bytes: encoder
+            .latest_frame
+            .stats
+            .dxgi_gpu_full_frame_bytes
+            .load(Ordering::Relaxed),
         capture_copy_mean_milliseconds: {
             let captures = encoder
                 .latest_frame
