@@ -1,4 +1,5 @@
 import CoreVideo
+import QuartzCore
 import Darwin
 import Foundation
 
@@ -126,6 +127,7 @@ final class DCVideoReceiver {
     // Confined to the receiver queue. Mutate the same frame for every packet
     // so the pending dictionary doesn't force a copy of the fragment array.
     private final class PendingFrame {
+        let markerArrival = GamingProbe.shared.active ? CACurrentMediaTime() : nil
         let isKey: Bool
         let parts: Int
         var got: [Data?]
@@ -632,12 +634,14 @@ final class DCVideoReceiver {
         if waitingForKey { requestKeyframeThrottled(respectInFlight: true) }
         var chunk = data[(base + offset)..<data.endIndex]
         var firstSeen: CFAbsoluteTime? = nil
+        var markerArrival: Double?
 
         if parts > 1 {
             let now = CFAbsoluteTimeGetCurrent()
             let entry = pending[seq] ?? PendingFrame(isKey: isKey, parts: parts, now: now)
             guard entry.parts == parts, entry.isKey == isKey, part < entry.got.count else { return }
             firstSeen = entry.firstSeen
+            markerArrival = entry.markerArrival
             entry.lastSeen = now
             if part > entry.highestPart { entry.highestPart = part }
             if entry.got[part] == nil {
@@ -652,7 +656,7 @@ final class DCVideoReceiver {
                     repairRequests.removeValue(forKey: seq)
                     stats.fecRecovered += 1
                     deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered, parts: entry.parts,
-                                 firstSeen: entry.firstSeen, fecRecovered: true)
+                                 firstSeen: entry.firstSeen, markerArrival: entry.markerArrival, fecRecovered: true)
                     return
                 }
                 storePending(entry, for: seq)
@@ -666,7 +670,7 @@ final class DCVideoReceiver {
             chunk = joined
         }
 
-        deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk, parts: parts, firstSeen: firstSeen)
+        deliverCompleteFrame(seq: seq, isKey: isKey, chunk: chunk, parts: parts, firstSeen: firstSeen, markerArrival: markerArrival)
     }
 
     private func updateHoleExposure(_ entry: PendingFrame, at now: CFAbsoluteTime) {
@@ -754,7 +758,7 @@ final class DCVideoReceiver {
             repairRequests.removeValue(forKey: seq)
             stats.fecRecovered += 1
             deliverCompleteFrame(seq: seq, isKey: isKey, chunk: recovered, parts: entry.parts,
-                                 firstSeen: entry.firstSeen, fecRecovered: true)
+                                 firstSeen: entry.firstSeen, markerArrival: entry.markerArrival, fecRecovered: true)
             return
         }
         storePending(entry, for: seq)
@@ -785,7 +789,8 @@ final class DCVideoReceiver {
     }
 
     private func deliverCompleteFrame(seq: UInt32, isKey: Bool, chunk: Data, parts: Int,
-                                      firstSeen: CFAbsoluteTime?, fecRecovered: Bool = false) {
+                                      firstSeen: CFAbsoluteTime?, markerArrival: Double?, fecRecovered: Bool = false) {
+        GamingProbe.shared.assembled(sequence: seq, arrival: markerArrival)
         #if DEBUG
         reassemblyObserver?(ReassemblyTiming(
             seq: seq, bytes: chunk.count, parts: parts, firstSeen: firstSeen,

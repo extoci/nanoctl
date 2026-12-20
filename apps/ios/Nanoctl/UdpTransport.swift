@@ -461,6 +461,7 @@ final class UdpTransport {
     }
 
     func stop() {
+        GamingProbe.shared.stop(owner: token)
         stopInput()
         queue.async {
             guard !self.stopped else { return }
@@ -555,14 +556,14 @@ final class UdpTransport {
         let conn: NWConnection? = inputLock.withLock { inputConnection }
         guard let conn else { return }
         let packet = Self.encodePointerMoveDatagram(token: token, x: x, y: y)
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
     }
 
     func sendRelativeMove(dx: Int16, dy: Int16) {
         let conn: NWConnection? = inputLock.withLock { inputConnection }
         guard let conn else { return }
         let packet = Self.encodeRelativeMoveDatagram(token: token, dx: dx, dy: dy)
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
     }
 
     /// Encodes a complete 29-byte UDP input datagram for DualSense/DualShock
@@ -639,7 +640,7 @@ final class UdpTransport {
             y: y,
             z: z
         )
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
     }
 
     /// Encodes a DualSense touchpad move directly into one 18-byte UDP
@@ -689,7 +690,7 @@ final class UdpTransport {
             x: x,
             y: y
         )
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
     }
 
     /// Encodes a sparse gamepad report directly into one UDP datagram
@@ -733,7 +734,7 @@ final class UdpTransport {
                   report: report,
                   sequence: sequence
               ) else { return nil }
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
         recordGamepadSend(bytes: packet.count)
         return packet.count - UdpWire.headerLength
     }
@@ -799,20 +800,21 @@ final class UdpTransport {
             deltaY: deltaY,
             relative: relative
         )
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
     }
 
     func sendInputDuplicate(_ data: Data) {
         guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        conn.send(content: packet, completion: .idempotent)
-        conn.send(content: packet, completion: .idempotent)
+        let tagged = GamingProbe.shared.tag(packet, owner: token)
+        conn.send(content: tagged, completion: .idempotent)
+        conn.send(content: tagged, completion: .idempotent)
     }
 
     func sendInput(_ data: Data) {
         guard let conn: NWConnection = inputLock.withLock({ inputConnection }) else { return }
         let packet = UdpWire.encode(kind: .input, token: token, payload: data)
-        conn.send(content: packet, completion: .idempotent)
+        conn.send(content: GamingProbe.shared.tag(packet, owner: token), completion: .idempotent)
         if data.first == 12 || data.first == 13 {
             recordGamepadSend(bytes: packet.count)
         }
@@ -936,7 +938,7 @@ final class UdpTransport {
             }
             var ts = now.littleEndian
             let payload = withUnsafeBytes(of: &ts) { Data($0) }
-            let ping = UdpWire.encode(kind: .ping, token: self.token, payload: payload)
+            let ping = UdpWire.encode(kind: .ping, flags: 0xb0, token: self.token, payload: payload)
             self.connection.send(content: ping, completion: .idempotent)
         }
         timer.resume()
@@ -1006,6 +1008,18 @@ final class UdpTransport {
                 DispatchQueue.main.async { cb?() }
             }
         case .pong:
+            if header.flags == 0xb0, payload.count == 10 {
+                let run = payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt16.self) }
+                GamingProbe.shared.arm(run: run, owner: token) { [weak self] data in
+                    self?.queue.async { [weak self] in
+                        guard let self, !self.stopped else { return }
+                        let packet = UdpWire.encode(kind: .ping, flags: 0xb1, token: self.token, payload: data)
+                        self.connection.send(content: packet, completion: .idempotent)
+                    }
+                }
+            } else {
+                GamingProbe.shared.stop(owner: token)
+            }
             if payload.count >= 8 {
                 var rawTs: UInt64 = 0
                 _ = withUnsafeMutableBytes(of: &rawTs) { dst in

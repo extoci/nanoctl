@@ -399,6 +399,9 @@ final class VideoView: UIView {
             return true
         }
         guard current else { return }
+        if let buffer = entry.buffer {
+            GamingProbe.shared.observe(drawable, buffer: buffer, received: entry.receivedAt, render: renderStart)
+        }
         command.present(drawable)
         let commitAt = CACurrentMediaTime()
         if FlightRecorder.isEnabled {
