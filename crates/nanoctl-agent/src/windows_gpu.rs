@@ -346,11 +346,14 @@ impl GpuDevice {
         &self,
         destination: &ID3D11Texture2D,
         source: &ID3D11Texture2D,
-        region: Option<&D3D11_BOX>,
+        regions: &[D3D11_BOX],
     ) {
         let _guard = self.lock_context();
         unsafe {
-            if let Some(region) = region {
+            if regions.is_empty() {
+                self.context.CopyResource(destination, source);
+            }
+            for region in regions {
                 self.context.CopySubresourceRegion(
                     destination,
                     0,
@@ -361,8 +364,6 @@ impl GpuDevice {
                     0,
                     Some(region),
                 );
-            } else {
-                self.context.CopyResource(destination, source);
             }
             self.context.Flush();
         }
@@ -1038,7 +1039,7 @@ mod tests {
                 capture_device.context.Unmap(&upload, 0);
             }
         }
-        capture_device.copy_texture(capture_tex.texture(), &upload, None);
+        capture_device.copy_texture(capture_tex.texture(), &upload, &[]);
         // CPU fallback must read the same shared texture used for GPU-direct input.
         let mut capture_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { capture_tex.texture().GetDesc(&mut capture_desc) };

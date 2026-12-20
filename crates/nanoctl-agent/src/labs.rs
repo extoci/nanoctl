@@ -27,6 +27,9 @@ struct Element {
 pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 
 #[cfg(all(windows, feature = "media"))]
@@ -162,6 +165,14 @@ static ELEMENTS: &[Element] = &[
         title: "Skip redundant Windows capture copies",
         description: "Skip old pixels that the next desktop update will overwrite in CPU memory.",
         tradeoff: "Helps when the same area changes repeatedly. Checking scattered updates can add CPU work.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_SPLIT_COPY,
+        title: "Copy separate screen updates on the GPU",
+        description: "Copy up to four changed regions instead of the area between them. NVENC also needs nvenc-gpu-capture.",
+        tradeoff: "Extra commands take GPU time. Missed driver updates can leave stale pixels.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
