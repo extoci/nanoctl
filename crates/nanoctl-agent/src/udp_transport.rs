@@ -2010,6 +2010,8 @@ async fn send_datagram_fast(
 
 /// Shared UDP media sink used by `media.rs` (video) and `audio.rs` (Opus audio).
 pub struct UdpVideoSink {
+    #[cfg(windows)]
+    pub(crate) gaming: crate::gaming::Probe,
     socket: Arc<UdpSocket>,
     peer_addr: Arc<RwLock<Option<SocketAddr>>>,
     token: u64,
@@ -2039,6 +2041,8 @@ impl UdpVideoSink {
             socket,
             peer_addr,
             token,
+            #[cfg(windows)]
+            gaming: Default::default(),
             connected: AtomicBool::new(false),
             peer_caps: AtomicU8::new(0),
             initial_keyframe_burst_pending: AtomicBool::new(true),
@@ -3155,8 +3159,18 @@ impl UdpHostSession {
                                     }
                                 }
                                 PacketKind::Ping => {
-                                    let pong = encode_packet(PacketKind::Pong, 0, token, payload);
-                                    let _ = socket.send_to(&pong, from).await;
+                                    #[cfg(windows)]
+                                    let pong = udp_sink.gaming.reply(hdr.flags, payload).map(
+                                        |(flags, bytes)| {
+                                            encode_packet(PacketKind::Pong, flags, token, &bytes)
+                                        },
+                                    );
+                                    #[cfg(not(windows))]
+                                    let pong =
+                                        Some(encode_packet(PacketKind::Pong, 0, token, payload));
+                                    if let Some(pong) = pong {
+                                        let _ = socket.send_to(&pong, from).await;
+                                    }
                                 }
                                 PacketKind::KeyframeReq => {
                                     crate::flight_recorder::record_json(
@@ -3266,6 +3280,8 @@ impl UdpHostSession {
                                                 ),
                                         )
                                         .await;
+                                    #[cfg(windows)]
+                                    udp_sink.gaming.input(hdr.flags);
                                 }
                                 _ => {}
                             }

@@ -90,6 +90,53 @@ on. Apply each change before testing. With the viewer disconnected, run
 `capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
 `--psnr` off because it requires CPU access to the pixels.
 
+#### Measure input to display during a game
+
+Use the updated Windows agent and iPhone app. Connect one viewer with
+control permission. Stream the full primary display. Use borderless mode
+so the marker in the top left stays visible. Run this command in the same
+Windows desktop session as the agent, at the same privilege level.
+
+```powershell
+nanoctl bench gaming
+```
+
+Play with the iPhone controls or a controller paired to the phone. The
+command waits up to 60 seconds for the viewer. Recording starts when the
+viewer responds and lasts 60 seconds. Open the printed HTML file locally.
+It contains the waterfall, sample data and host frame timings. It needs no
+web server. No screen images, input payloads or session tokens are saved.
+
+To include game frame times, put `PresentMon.exe` on PATH and pass the
+game process name. Replace `Game.exe` with the actual name. The report
+includes the raw PresentMon CSV. Review process information before sharing.
+
+```powershell
+nanoctl bench gaming --game Game.exe --seconds 60 --output session.html
+```
+
+Select a bar to inspect one input. The report opens on the slowest match.
+The iPhone timestamps an outgoing UDP input at most twice a second. After
+the host handles the packet, it changes the marker. The phone checks the
+marker in the decoded frame after Metal reports presentation. The total
+uses one clock. It excludes physical controller delay, the game's own
+response and panel response. The overlay itself can change how Windows
+composes the game. Compare with a run without the overlay.
+
+The first bar ends when the viewer starts assembling the frame. It includes
+both network directions and host work. Host timings for the matching UDP
+sequence are separate because send and assembly can overlap. A single-packet
+frame has zero assembly time. Saved `ticks` are cumulative tenths of a
+millisecond. The six boundaries are first part, complete frame, decode
+submission, decoded frame in the mailbox, render start and presentation.
+
+Orange bars are tagged inputs received by the host without a matching
+report. The viewer stops looking after 500 ms. A lost report, covered marker,
+unsupported pixel format or long stall can all cause a miss. Packets lost
+before host receipt are outside the count. Check coverage before comparing
+percentiles. Use 5 to 120 seconds per run. Reconnect between runs if you
+need to change the viewer or host settings.
+
 #### Check the cost to the game
 
 Use [PresentMon](https://github.com/GameTechDev/PresentMon/releases) on

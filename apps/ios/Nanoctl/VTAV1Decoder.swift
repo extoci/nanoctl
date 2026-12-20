@@ -1,3 +1,4 @@
+import QuartzCore
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -166,6 +167,7 @@ final class VTAV1CoreDecoder {
     }
 
     private func submitDecode(sample: CMSampleBuffer, isKey: Bool, auBytes: Int) -> OSStatus {
+        let submitted = GamingProbe.shared.active ? CACurrentMediaTime() : 0
         let submitNs = DispatchTime.now().uptimeNanoseconds
         let decodeGeneration = callbackState.beginFrame()
         guard let session else {
@@ -201,6 +203,10 @@ final class VTAV1CoreDecoder {
                     "decode_us": decodeUs,
                     "width": CVPixelBufferGetWidth(imageBuffer), "height": CVPixelBufferGetHeight(imageBuffer),
                 ])
+            }
+            if submitted > 0, presentation.isValid, presentation.timescale == 1_000_000,
+               let seq = UInt32(exactly: presentation.value / 16_000) {
+                GamingProbe.shared.decode(imageBuffer, sequence: seq, submitted: submitted)
             }
             self.onFrame?(imageBuffer, presentation)
         }

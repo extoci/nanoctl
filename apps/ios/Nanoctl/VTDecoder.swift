@@ -1,3 +1,4 @@
+import QuartzCore
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -200,6 +201,7 @@ final class VTDecoder {
     }
 
     private func submitDecode(sample: CMSampleBuffer, seq: UInt32, isKey: Bool, auBytes: Int) -> OSStatus {
+        let submitted = GamingProbe.shared.active ? CACurrentMediaTime() : 0
         let submitNs = DispatchTime.now().uptimeNanoseconds
         let codecName = codec.rawValue
         let decodeGeneration = callbackState.beginFrame()
@@ -245,6 +247,7 @@ final class VTDecoder {
                     "height": CVPixelBufferGetHeight(buffer),
                 ])
             }
+            GamingProbe.shared.decode(buffer, sequence: seq, submitted: submitted)
             self.onFrame?(buffer)
         }
         if status != noErr {

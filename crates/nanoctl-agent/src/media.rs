@@ -6177,6 +6177,12 @@ fn spawn_video_inner(
                         // Measure preprocessing and encoding, excluding time spent waiting in the queue.
                         scaler.observe(timing.capture_to_encode.saturating_sub(timing.queue));
                     }
+                    #[cfg(windows)]
+                    producer_stream.udp_sink.gaming.encode(
+                        frame_id,
+                        timing.capture_to_encode,
+                        timing.encode,
+                    );
                     if recording {
                         let resize_nv12_us = encoder
                             .color_convert_ns()
@@ -6398,6 +6404,10 @@ fn spawn_video_inner(
                     encoded_slot.recycle_buffer(frame.bytes);
                     let Some(result) = result else { break 'writer; };
                     let failed = result.is_err();
+                    #[cfg(windows)]
+                    if !failed && let Some(id) = frame_id {
+                        sink.gaming.sent(id, udp_seq, sent_at.elapsed());
+                    }
                     if crate::flight_recorder::enabled() && let Some(frame_id) = frame_id {
                         crate::flight_recorder::record_json_with_frame(
                             "video", "video.transport", frame_id,

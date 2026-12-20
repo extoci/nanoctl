@@ -185,6 +185,8 @@ mod flight_recorder;
 mod gamepad;
 #[allow(dead_code)]
 mod gamepad_wire;
+#[cfg(windows)]
+mod gaming;
 #[cfg(feature = "media")]
 mod input;
 #[cfg(any(feature = "media", all(test, feature = "udp")))]
@@ -287,6 +289,21 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum Benchmark {
+    /// Measure input to visible marker latency on Windows with an iPhone viewer.
+    Gaming {
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(5..=120))]
+        seconds: u64,
+        /// Also capture PresentMon data for this game executable.
+        #[arg(long, value_name = "GAME.EXE")]
+        game: Option<String>,
+        /// Write a self-contained waterfall report to a new file.
+        #[arg(long, value_name = "REPORT.HTML")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ServiceCommand {
     /// Turn on start-at-sign-in and start the agent now.
     On {
@@ -313,6 +330,11 @@ enum ServiceCommand {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Measure a live stream.
+    Bench {
+        #[command(subcommand)]
+        command: Benchmark,
+    },
     /// Select experimental host features.
     Labs {
         #[command(subcommand)]
@@ -741,6 +763,22 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or(AgentConfig::default_path()?);
 
     match cli.command {
+        Command::Bench {
+            command:
+                Benchmark::Gaming {
+                    seconds,
+                    game,
+                    output,
+                },
+        } => {
+            #[cfg(windows)]
+            gaming::run(seconds, game, output)?;
+            #[cfg(not(windows))]
+            {
+                let _ = (seconds, game, output);
+                anyhow::bail!("Run nanoctl bench gaming on the Windows host.");
+            }
+        }
         Command::Labs { command } => labs::run(command).await?,
         Command::Run { .. } => {
             let config = AgentConfig::load_or_default(&config_path)?;

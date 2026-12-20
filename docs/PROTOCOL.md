@@ -230,3 +230,25 @@ high-frequency u16, duration milliseconds u16 (`0` means continuous until anothe
 red, green, blue u8; `4` sensor rate — sensor u8 and rate Hz u16; `5` adaptive triggers — opaque
 1–22 byte payload. Tags `6`–`255` are reserved for forward-compatible feedback and must be preserved
 as unknown tag/slot/payload rather than reinterpreted. Feedback for a disconnected slot is ignored.
+
+### Gaming benchmark over direct UDP
+
+A viewer that can read the visual marker sends its usual eight-byte ping
+with flags `0xb0`. During a local benchmark only, Windows returns a pong
+with the same flags and appends a nonzero little-endian u16 run ID to the
+echo. An ordinary pong disables tagging. The viewer also stops tagging if
+the lease expires after one second. A tagged input carries a nonzero u8
+sample number in the UDP flags byte. Its payload is unchanged.
+
+The marker occupies the top left quarter of the primary display width and
+1/32 of its height. Its 32 black or white cells encode the run ID, sample
+number and checksum, most significant bit first. The checksum is the XOR
+of the other three bytes and `0xa5`.
+
+The presentation report uses ping flags `0xb1` with a 19-byte payload.
+It does not request an echo. The fields are run ID (u16), sample (u8),
+video sequence (u32) and six cumulative u16 times from the input send in
+100 µs units, all little-endian. See [Operations](OPERATIONS.md#measure-input-to-display-during-a-game)
+for stage definitions. The host checks the session token before handling
+benchmark events. Benchmark messages do not acknowledge video or grant
+pacing credit.

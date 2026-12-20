@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+  />
+  <title>nanoctl · Gaming latency</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #101316;
+      color: #f1f5f8;
+      font:
+        15px/1.5 system-ui,
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      max-width: 1060px;
+      margin: auto;
+      padding: 40px 5%;
+    }
+    header,
+    .line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      color: #8ce5ce;
+      font: 600 14px monospace;
+    }
+    h1 {
+      font-size: clamp(25px, 4vw, 36px);
+      letter-spacing: -0.04em;
+      margin: 28px 0 0;
+    }
+    h2 {
+      font-size: 19px;
+      margin: 12px 0;
+    }
+    p,
+    small,
+    summary {
+      color: #acb9c3;
+    }
+    p {
+      margin: 6px 0 18px;
+    }
+    button,
+    select {
+      background: #20272e;
+      border: 1px solid #414a53;
+      border-radius: 7px;
+      padding: 8px 12px;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
+    }
+    button:hover,
+    select:hover {
+      border-color: #8ce5ce;
+    }
+    section {
+      border-top: 1px solid #35404b;
+      margin-top: 24px;
+      padding-top: 14px;
+    }
+    #stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+      gap: 16px;
+      margin: 28px 0;
+    }
+    strong {
+      display: block;
+      font-size: 26px;
+      font-weight: 550;
+      letter-spacing: -0.03em;
+    }
+    #timeline {
+      display: flex;
+      align-items: end;
+      gap: 2px;
+      height: 110px;
+      margin: 18px 0 4px;
+      background: repeating-linear-gradient(#30383e 0 1px, transparent 1px 25%);
+    }
+    #timeline button {
+      flex: 1;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 2px 2px 0 0;
+      background: #56cbb4;
+    }
+    #timeline button[aria-pressed="true"] {
+      background: white;
+      outline: 1px solid white;
+    }
+    #timeline button:disabled {
+      background: #f4ae75;
+      cursor: default;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: minmax(104px, 24%) 1fr 76px;
+      align-items: center;
+      gap: 10px;
+      min-height: 44px;
+    }
+    .track {
+      background: repeating-linear-gradient(90deg, #333d44 0 1px, transparent 1px 25%);
+      height: 100%;
+      display: flex;
+      align-items: center;
+    }
+    .bar {
+      height: 16px;
+      min-width: 2px;
+      border-radius: 3px;
+    }
+    .num {
+      text-align: right;
+      font-family: monospace;
+    }
+    .axis {
+      justify-content: space-between;
+      display: flex;
+      color: #aab8c2;
+      font: 12px monospace;
+    }
+    #host {
+      background: #1b2228;
+      border-radius: 10px;
+      padding: 16px;
+      margin: 22px 0;
+    }
+    #host p {
+      margin-bottom: 0;
+    }
+    #notice {
+      color: #ffc185;
+    }
+    summary {
+      cursor: pointer;
+    }
+    code {
+      color: #8ce5ce;
+    }
+    @media (max-width: 500px) {
+      main {
+        padding: 24px 4%;
+      }
+      .row {
+        font-size: 13px;
+        gap: 6px;
+        grid-template-columns: 95px 1fr 60px;
+      }
+      .axis {
+        font-size: 10px;
+      }
+      #timeline {
+        gap: 1px;
+      }
+    }
+  </style>
+  <main>
+    <header><span>nanoctl / gaming</span><span id="version"></span></header>
+    <h1>Input to marker presentation</h1>
+    <p>
+      From the iPhone sending a control packet to Metal presenting the matching Windows marker. This
+      excludes controller polling, game logic and panel response.
+    </p>
+    <div id="stats"></div>
+    <p id="notice"></p>
+    <section id="detail">
+      <div class="line">
+        <h2>Latency waterfall</h2>
+        <select id="pick" aria-label="Select input"></select>
+      </div>
+      <div id="timeline"></div>
+      <div class="line"><small>Earlier inputs</small><small>Later inputs</small></div>
+      <p id="caption"></p>
+      <div id="chart"></div>
+      <div id="host"></div>
+      <p>
+        The first interval includes the trip to Windows, marker update, capture, encoding, and
+        delivery to the reassembly queue. All six bars use the iPhone clock.
+      </p>
+    </section>
+    <section id="game" hidden>
+      <h2>Game on Windows</h2>
+      <p id="gameInfo"></p>
+      <button id="saveCsv">Save PresentMon CSV</button>
+    </section>
+    <section>
+      <div class="line"><small id="foot"></small><button id="save">Save timing data</button></div>
+    </section>
+  </main>
+  <script type="application/json" id="trace">
+    __TRACE__
+  </script>
+  <script>
+    "use strict";
+    const byId = (id) => document.getElementById(id);
+    const trace = JSON.parse(byId("trace").textContent);
+    const samples = trace.samples;
+    const measured = samples.filter((s) => s.ticks);
+    const sorted = measured.slice().sort((a, b) => a.ticks[5] - b.ticks[5]);
+    const percentile = (a, p) => a[Math.ceil(a.length * p) - 1];
+    const ms = (t) => (t / 10).toFixed(1) + " ms";
+    const metric = (label, value) => {
+      const box = document.createElement("div"),
+        num = document.createElement("strong"),
+        text = document.createElement("small");
+      text.textContent = label;
+      num.textContent = value;
+      box.append(text, num);
+      byId("stats").append(box);
+    };
+    byId("version").textContent = trace.version + " · " + trace.seconds + " s";
+    byId("foot").textContent = trace.frames + " video sends completed on the host";
+    metric("Median", measured.length ? ms(percentile(sorted, 0.5).ticks[5]) : "No data");
+    metric(
+      "95th percentile",
+      measured.length >= 20 ? ms(percentile(sorted, 0.95).ticks[5]) : "Need 20",
+    );
+    metric("Slowest", measured.length ? ms(sorted.at(-1).ticks[5]) : "No data");
+    metric("Matched / received", measured.length + " / " + samples.length);
+    const missing = samples.length - measured.length;
+    byId("notice").textContent = !measured.length
+      ? "No matching presentation. Check the primary display, borderless mode and remote input."
+      : missing
+        ? "Unmatched inputs in orange (" +
+          missing +
+          ") are excluded. Results may understate stalls."
+        : "";
+    const pick = byId("pick"),
+      timeline = byId("timeline");
+    function select(sample) {
+      pick.value = String(sample.id);
+      for (const button of timeline.children)
+        button.setAttribute("aria-pressed", String(button.value === pick.value));
+      byId("caption").textContent =
+        "Video frame " + sample.seq + " · " + ms(sample.ticks[5]) + " total";
+      const chart = byId("chart");
+      chart.replaceChildren();
+      const steps = [
+        "Send to first packet",
+        "Assemble frame",
+        "Wait for decoder",
+        "Decode frame",
+        "Wait for render",
+        "Render to display",
+      ];
+      const colors = ["#5dd5ba", "#6fc4ea", "#d8cc78", "#8dafff", "#c8a4ff", "#f2be76"];
+      const scale = Math.max(10, Math.ceil(sample.ticks[5] / 40) * 40);
+      let start = 0;
+      sample.ticks.forEach((end, i) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML =
+          '<span></span><div class="track"><div class="bar"></div></div><span class="num"></span>';
+        row.firstChild.textContent = steps[i];
+        row.lastChild.textContent = ms(end - start);
+        const bar = row.querySelector(".bar");
+        Object.assign(bar.style, {
+          marginLeft: (start / scale) * 100 + "%",
+          width: ((end - start) / scale) * 100 + "%",
+          background: colors[i],
+        });
+        bar.title = ms(start) + " to " + ms(end);
+        chart.append(row);
+        start = end;
+      });
+      const axis = document.createElement("div");
+      axis.className = "row";
+      axis.innerHTML =
+        '<span></span><div class="axis">' +
+        [0, 1, 2, 3, 4].map((n) => "<span>" + (n * scale) / 40 + "</span>").join("") +
+        '</div><small class="num">ms</small>';
+      chart.append(axis);
+      const host = byId("host");
+      host.replaceChildren();
+      const title = document.createElement("b");
+      title.textContent = "Windows timings for this frame";
+      const text = document.createElement("p");
+      const fmt = (n) => (n == null ? "unavailable" : (n / 1000).toFixed(2) + " ms");
+      text.textContent =
+        "Capture to encode completion " +
+        fmt(sample.ageUs) +
+        " (includes " +
+        fmt(sample.encodeUs) +
+        " encoding). UDP send " +
+        fmt(sample.sendUs) +
+        ". These intervals can overlap other work. Do not add them to the total.";
+      host.append(title, text);
+    }
+    byId("detail").hidden = !measured.length;
+    if (measured.length) {
+      for (const s of samples) {
+        const button = document.createElement("button");
+        button.value = s.id;
+        const name =
+          "#" +
+          s.id +
+          " · " +
+          (s.at / 1000).toFixed(2) +
+          " s · " +
+          (s.ticks ? ms(s.ticks[5]) : "Unmatched");
+        button.title = name;
+        button.setAttribute("aria-label", name);
+        button.disabled = !s.ticks;
+        button.style.height = s.ticks
+          ? Math.max(3, (100 * s.ticks[5]) / sorted.at(-1).ticks[5]) + "%"
+          : "5px";
+        button.onclick = () => select(s);
+        timeline.append(button);
+        if (s.ticks) pick.add(new Option(name, s.id));
+      }
+      pick.onchange = () => select(measured.find((s) => s.id === Number(pick.value)));
+      select(sorted.at(-1));
+    }
+    function download(name, data) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([data]));
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    byId("save").onclick = () =>
+      download("nanoctl-gaming.json", JSON.stringify({ ...trace, csv: undefined }, null, 2));
+    if (trace.game) {
+      byId("game").hidden = false;
+      byId("saveCsv").disabled = !trace.csv;
+      byId("saveCsv").onclick = () => download("game.csv", trace.csv);
+      const lines = (trace.csv || "").trim().split(/\r?\n/);
+      const names = lines
+        .shift()
+        .toLowerCase()
+        .split(",")
+        .map((x) => x.trim());
+      const frames = [],
+        chains = new Set();
+      let drops = 0;
+      for (const line of lines) {
+        const cells = line.split(","),
+          get = (k) => cells[names.indexOf(k)];
+        chains.add(get("processid") + "/" + get("swapchainaddress"));
+        if (get("dropped") === "1") drops++;
+        else frames.push(Number(get("msbetweendisplaychange")));
+      }
+      frames.shift();
+      frames.sort((a, b) => a - b);
+      const duration = frames.reduce((sum, n) => sum + n, 0) / 1000;
+      const valid =
+        Math.abs(duration - trace.seconds) <= trace.seconds * 0.05 &&
+        chains.size === 1 &&
+        frames.length >= 100 &&
+        frames.every((x) => Number.isFinite(x) && x > 0);
+      byId("gameInfo").textContent =
+        trace.game +
+        " · " +
+        (valid
+          ? "Displayed frame time p99 " +
+            percentile(frames, 0.99).toFixed(2) +
+            " ms · " +
+            drops +
+            " dropped presents"
+          : "No reliable summary. Check the CSV for missing data or multiple swap chains.");
+    }
+  </script>
+</html>
