@@ -696,11 +696,11 @@ struct RepairFrame {
     stored: Instant,
 }
 
-impl Default for RepairFrame {
-    fn default() -> Self {
+impl RepairFrame {
+    fn new(compact: bool) -> Self {
         Self {
             seq: 0,
-            chunks: Vec::with_capacity(1024),
+            chunks: Vec::with_capacity(if compact { 64 } else { 1024 }),
             bytes: 0,
             stored: Instant::now(),
         }
@@ -770,6 +770,7 @@ const REPAIR_SLAB_LEN: usize = 1024 * 1024;
 const REPAIR_SLAB_COUNT: usize = REPAIR_BYTE_LIMIT / REPAIR_SLAB_LEN + 2;
 
 struct VideoRepairCache {
+    compact: bool,
     frames: std::collections::VecDeque<RepairFrame>,
     spare_frames: Vec<RepairFrame>,
     slabs: Vec<RepairSlab>,
@@ -781,10 +782,17 @@ struct VideoRepairCache {
 
 impl Default for VideoRepairCache {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl VideoRepairCache {
+    fn new(compact: bool) -> Self {
         Self {
+            compact,
             frames: Default::default(),
             spare_frames: (0..REPAIR_FRAME_LIMIT + 8)
-                .map(|_| RepairFrame::default())
+                .map(|_| RepairFrame::new(compact))
                 .collect(),
             slabs: (0..REPAIR_SLAB_COUNT)
                 .map(|_| RepairSlab::default())
@@ -876,16 +884,24 @@ impl VideoRepairCache {
             {
                 self.remove_oldest();
             }
-            let mut frame = self.spare_frames.pop().unwrap_or_default();
+            let mut frame = self
+                .spare_frames
+                .pop()
+                .unwrap_or_else(|| RepairFrame::new(self.compact));
             frame.seq = seq;
             frame.bytes = 0;
             frame.stored = now;
             frame.chunks.clear();
             let parts_hint = parts_hint.min(4096);
             if frame.chunks.capacity() < parts_hint {
-                frame
-                    .chunks
-                    .reserve_exact(parts_hint - frame.chunks.capacity());
+                // Round up compact lists to absorb frame size variation.
+                // Keep the existing growth policy outside the Lab.
+                let reserve = if self.compact {
+                    parts_hint.next_power_of_two()
+                } else {
+                    parts_hint - frame.chunks.capacity()
+                };
+                frame.chunks.reserve_exact(reserve);
             }
             self.frames.push_back(frame);
         }
@@ -937,9 +953,14 @@ impl VideoRepairCache {
             if self.slabs[slab_index].used + len <= REPAIR_SLAB_LEN {
                 break;
             }
-            if let Some(free) = (0..REPAIR_SLAB_COUNT).find(|&index| {
-                self.slabs[index].live_bytes == 0 && self.slabs[index].used + len <= REPAIR_SLAB_LEN
-            }) {
+            // The compact pool grows from index zero. Rewind the first
+            // free slab below instead of preferring unused capacity at the end.
+            if !self.compact
+                && let Some(free) = (0..REPAIR_SLAB_COUNT).find(|&index| {
+                    let slab = &self.slabs[index];
+                    slab.live_bytes == 0 && slab.used + len <= REPAIR_SLAB_LEN
+                })
+            {
                 slab_index = free;
                 self.active_slab = free;
                 break;
@@ -955,11 +976,21 @@ impl VideoRepairCache {
             self.remove_oldest();
         }
         let slab = &mut self.slabs[slab_index];
-        if slab.storage.len() < REPAIR_SLAB_LEN {
-            slab.storage.resize(REPAIR_SLAB_LEN, 0);
-        }
         let offset = slab.used;
-        slab.storage[offset..offset + len].copy_from_slice(message);
+        if offset + len <= slab.storage.len() {
+            slab.storage[offset..offset + len].copy_from_slice(message);
+        } else if self.compact {
+            // Reserve once and initialize only bytes supplied by packets.
+            // A recycled slab can have a partially initialized last packet.
+            if slab.storage.capacity() == 0 {
+                slab.storage.reserve_exact(REPAIR_SLAB_LEN);
+            }
+            slab.storage.truncate(offset);
+            slab.storage.extend_from_slice(message);
+        } else {
+            slab.storage.resize(REPAIR_SLAB_LEN, 0);
+            slab.storage[offset..offset + len].copy_from_slice(message);
+        }
         slab.used += len;
         slab.live_bytes += len;
         (slab_index as u8, offset)
@@ -2088,7 +2119,12 @@ impl UdpVideoSink {
             sending_initial_keyframe: AtomicBool::new(false),
             pacing: Mutex::new(pacing),
             progress: tokio::sync::Notify::new(),
-            repair: Default::default(),
+            repair: Mutex::new(VideoRepairCache::new(
+                #[cfg(feature = "media")]
+                crate::labs::active().contains(crate::labs::COMPACT_REPAIR_CACHE),
+                #[cfg(not(feature = "media"))]
+                false,
+            )),
             repair_bytes: AtomicU64::new(0),
             fec_policy: Default::default(),
             fec_accumulator: Default::default(),
@@ -4650,6 +4686,44 @@ mod tests {
         let after_mark = cache.requested(&req_sparse, now, now);
         let after_tags: Vec<(u16, u8)> = after_mark.iter().map(|(p, b)| (p, b[15])).collect();
         assert_eq!(after_tags, vec![(2, 20)]);
+    }
+
+    #[test]
+    fn compact_cache_reuses_slabs_without_overwriting_live_repairs() {
+        let mut cache = VideoRepairCache::new(true);
+        let start = Instant::now();
+        for seq in 0..800_u32 {
+            let now = start + Duration::from_secs_f64(f64::from(seq) / 60.0);
+            let mut packet = [0; UDP_VIDEO_CHUNK + 9];
+            packet[..4].copy_from_slice(&seq.to_le_bytes());
+            for part in 0..24_u16 {
+                packet[5..7].copy_from_slice(&part.to_le_bytes());
+                let len = if part == 23 {
+                    10 + seq as usize
+                } else {
+                    packet.len()
+                };
+                cache.remember_part(seq, part, 24, &packet[..len], now);
+            }
+            if let Some(oldest) = seq.checked_sub(63) {
+                let batch = cache.requested(&oldest.to_le_bytes(), now, now);
+                assert_eq!(batch.entries.len(), 24);
+                for (part, bytes) in batch.iter() {
+                    assert_eq!(&bytes[..4], &oldest.to_le_bytes());
+                    assert_eq!(&bytes[5..7], &part.to_le_bytes());
+                    if part == 23 {
+                        assert_eq!(bytes.len(), 10 + oldest as usize);
+                    }
+                }
+                cache.recycle_requested(batch);
+            }
+        }
+        let allocated = cache
+            .slabs
+            .iter()
+            .filter(|s| s.storage.capacity() > 0)
+            .count();
+        assert!(allocated <= 3);
     }
 
     #[test]
