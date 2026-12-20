@@ -5747,6 +5747,7 @@ fn spawn_video_inner(
                     .store(startup.fps, Ordering::Relaxed);
                 let mut viewport_bitrate_scale = 1.0;
                 let mut waiting_since = Instant::now();
+                let retry_capture = crate::labs::active().contains(crate::labs::RETRY_CAPTURE);
                 let mut next_frame_id = 0_u32;
                 loop {
                     if producer_stopped.load(Ordering::Acquire) {
@@ -6013,6 +6014,11 @@ fn spawn_video_inner(
                         continue;
                     };
                     if producer_slot.0.is_occupied() {
+                        // The latest pixels and accumulated damage are already in hand.
+                        // A timeout after the writer drains brings no new change flag.
+                        if retry_capture && changed {
+                            pacer.defer_change(Instant::now());
+                        }
                         // Drop before encoding, not after. Overwriting an
                         // unsent delta would advance the encoder reference
                         // chain without delivering that reference to the
