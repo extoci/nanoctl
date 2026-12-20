@@ -220,6 +220,7 @@ struct Duplication {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
     damage_copy: bool,
+    skip_replay: bool,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
     /// degrading to CPU readback for the rest of the session on a single
@@ -268,7 +269,19 @@ fn clip_dirty_rects(width: u32, height: u32, rects: &[RECT]) -> Vec<DirtyRect> {
         .collect()
 }
 
-fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u8]) {
+fn replay_patch_log(
+    width: u32,
+    buf_gen: u64,
+    patch_log: &PatchLog,
+    buf: &mut [u8],
+    dirty: &[DirtyRect],
+) -> u64 {
+    let mut skipped = 0;
+    // copy_dirty reads the final desktop pixels next. Check one real rectangle
+    // to keep this linear. A bounding box could include unchanged gaps.
+    let overwritten = dirty
+        .iter()
+        .max_by_key(|r| u64::from(r.right - r.left) * u64::from(r.bottom - r.top));
     let w = width as usize;
     let frame_row_bytes = w * 4;
     for entry in patch_log {
@@ -280,6 +293,15 @@ fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u
             let end = base.saturating_add(byte_len).min(entry.bytes.len());
             let bytes = &entry.bytes[base..end];
             base = end;
+            if overwritten.is_some_and(|r| {
+                rect.left >= r.left as i32
+                    && rect.top >= r.top as i32
+                    && rect.right <= r.right as i32
+                    && rect.bottom <= r.bottom as i32
+            }) {
+                skipped += byte_len as u64;
+                continue;
+            }
             let left = rect.left.max(0) as usize;
             let top = rect.top.max(0) as usize;
             let cols = (rect.right - rect.left).max(0) as usize;
@@ -306,6 +328,7 @@ fn replay_patch_log(width: u32, buf_gen: u64, patch_log: &PatchLog, buf: &mut [u
             }
         }
     }
+    skipped
 }
 
 fn push_patch_entry(
@@ -413,6 +436,7 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
                             && crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY),
                         gpu_retry: crate::windows_gpu::GpuRetry::default(),
@@ -562,8 +586,20 @@ impl Duplication {
             let log_patches = dirty_pixels * 4 < frame_len as u64;
             let (emit, logged, copy_elapsed) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
-                    self.replay_patches(buf_gen, &mut buf);
                     let copy_started = Instant::now();
+                    let skipped = replay_patch_log(
+                        self.width,
+                        buf_gen,
+                        &self.patch_log,
+                        &mut buf,
+                        if self.skip_replay { &dirty } else { &[] },
+                    );
+                    if skipped != 0 {
+                        latest
+                            .stats
+                            .dxgi_replay_bytes_skipped
+                            .fetch_add(skipped, Ordering::Relaxed);
+                    }
                     let mut entry = log_patches.then(|| take_patch_entry(&mut self.patch_pool));
                     self.copy_dirty(&texture, rect_count, &mut buf, entry.as_mut())?;
                     (buf, entry, copy_started.elapsed())
@@ -738,12 +774,6 @@ impl Duplication {
             self.dirty_rect_scratch[dirty_count + i] = self.move_rect_scratch[i].DestinationRect;
         }
         Ok(total)
-    }
-
-    /// Replays the logged dirty-region pixels newer than `buf`'s generation
-    /// so a recycled emit buffer matches the current accumulated image.
-    fn replay_patches(&self, buf_gen: u64, buf: &mut [u8]) {
-        replay_patch_log(self.width, buf_gen, &self.patch_log, buf);
     }
 
     /// Copies the complete current texture into a newly allocated emit buffer.
@@ -1186,7 +1216,7 @@ mod tests {
     }
 
     fn replay_patches_for_test(width: u32, buf_gen: u64, log: &PatchLog, buf: &mut [u8]) {
-        replay_patch_log(width, buf_gen, log, buf);
+        replay_patch_log(width, buf_gen, log, buf, &[]);
     }
 
     #[test]
@@ -1363,6 +1393,36 @@ mod tests {
         let mut buf = vec![20, 0, 0, 255, 30, 0, 0, 255];
         replay_patches_for_test(2, 2, &log, &mut buf);
         assert_eq!(buf, [20, 0, 0, 255, 30, 0, 0, 255]);
+    }
+
+    #[test]
+    fn replay_skips_covered_pixels_but_keeps_partial_overlaps_and_gaps() {
+        let row = |left, right| RECT {
+            left,
+            top: 0,
+            right,
+            bottom: 1,
+        };
+        let log = PatchLog::from([PatchEntry {
+            emit_gen: 1,
+            rects: vec![(row(0, 2), 8), (row(2, 4), 8), (row(4, 5), 4)],
+            bytes: [vec![1; 8], vec![2; 8], vec![3; 4]].concat(),
+        }]);
+        let dirty = clip_dirty_rects(6, 1, &[row(0, 3), row(5, 6)]);
+        let mut buf = [0; 24];
+        let mut baseline = buf;
+        assert_eq!(replay_patch_log(6, 0, &log, &mut baseline, &[]), 0);
+        assert_eq!(replay_patch_log(6, 0, &log, &mut buf, &dirty), 8);
+        assert_eq!(buf[..8], [0; 8]);
+        assert_eq!(buf[8..16], [2; 8]);
+        assert_eq!(buf[16..20], [3; 4]);
+        assert_eq!(buf[20..], [0; 4]);
+        for rect in dirty {
+            let range = rect.left as usize * 4..rect.right as usize * 4;
+            baseline[range.clone()].fill(9);
+            buf[range].fill(9);
+        }
+        assert_eq!(buf, baseline);
     }
 
     #[test]
@@ -1708,7 +1768,7 @@ mod tests {
             rects: vec![(full_band, full_len), (sub_rect, sub_len)],
             bytes,
         });
-        replay_patch_log(width, 0, &log, &mut buf);
+        replay_patch_log(width, 0, &log, &mut buf, &[]);
         // Row 0 untouched
         assert!(buf[..8 * 4].iter().all(|&b| b == 0));
         // Row 1 fully 0x11
@@ -1993,7 +2053,7 @@ mod tests {
             // Verify bit-exact replay output
             let mut replay_buf = vec![0u8; frame_len];
             let latest_gen = new_log.back().unwrap().emit_gen;
-            replay_patch_log(width as u32, latest_gen - 1, &new_log, &mut replay_buf);
+            replay_patch_log(width as u32, latest_gen - 1, &new_log, &mut replay_buf, &[]);
             assert_eq!(replay_buf, emit_new);
 
             old_ns.sort_unstable();
