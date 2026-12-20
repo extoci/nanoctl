@@ -8,6 +8,14 @@ import QuartzCore
 /// for the total. The Windows marker must survive capture, compression and display.
 final class GamingProbe: @unchecked Sendable {
     static let shared = GamingProbe()
+
+    // Simulator Metal cannot report presentation. Never start a run there.
+    #if targetEnvironment(simulator)
+    static let supportsPresentation = false
+    #else
+    static let supportsPresentation = true
+    #endif
+
     private let lock = NSLock()
     // Use the same iOS 17 atomic gate as FlightRecorder. No probe lock in normal play.
     private var enabled: Int32 = 0
@@ -102,6 +110,12 @@ final class GamingProbe: @unchecked Sendable {
         }
     }
 
+    private func onPresentation(_ drawable: CAMetalDrawable, handler: @escaping @Sendable (Double) -> Void) {
+        #if !targetEnvironment(simulator)
+        drawable.addPresentedHandler { handler($0.presentedTime) }
+        #endif
+    }
+
     func observe(_ drawable: CAMetalDrawable, buffer: CVPixelBuffer, received: Double, render: Double) {
         guard active else { return }
         let match: (Sample, Decode)? = lock.withLock {
@@ -110,8 +124,7 @@ final class GamingProbe: @unchecked Sendable {
             return (pending, frame)
         }
         guard let (sample, frame) = match else { return }
-        drawable.addPresentedHandler { [weak self] shown in
-            let time = shown.presentedTime
+        onPresentation(drawable) { [weak self] time in
             guard let self, time >= render, time - sample.start < 0.5,
                   self.lock.withLock({ self.pending?.start == sample.start }),
                   Self.matches(buffer, run: sample.run, id: sample.id) else { return }

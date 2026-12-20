@@ -938,7 +938,8 @@ final class UdpTransport {
             }
             var ts = now.littleEndian
             let payload = withUnsafeBytes(of: &ts) { Data($0) }
-            let ping = UdpWire.encode(kind: .ping, flags: 0xb0, token: self.token, payload: payload)
+            let ping = UdpWire.encode(kind: .ping, flags: GamingProbe.supportsPresentation ? 0xb0 : 0,
+                                      token: self.token, payload: payload)
             self.connection.send(content: ping, completion: .idempotent)
         }
         timer.resume()
@@ -1008,7 +1009,7 @@ final class UdpTransport {
                 DispatchQueue.main.async { cb?() }
             }
         case .pong:
-            if header.flags == 0xb0, payload.count == 10 {
+            if GamingProbe.supportsPresentation, header.flags == 0xb0, payload.count == 10 {
                 let run = payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt16.self) }
                 GamingProbe.shared.arm(run: run, owner: token) { [weak self] data in
                     self?.queue.async { [weak self] in
