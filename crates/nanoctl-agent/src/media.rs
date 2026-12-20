@@ -951,7 +951,7 @@ impl CapturedFrame {
         &self.frame.raw
     }
 
-    fn cpu_view(&self, fallback: Option<&Frame>) -> Result<RgbaFrame<'_>> {
+    fn cpu_view<'a>(&'a self, fallback: Option<&'a Frame>) -> Result<RgbaFrame<'a>> {
         if let Some(frame) = fallback {
             return rgba_view(frame);
         }
