@@ -90,6 +90,37 @@ on. Apply each change before testing. With the viewer disconnected, run
 `capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
 `--psnr` off because it requires CPU access to the pixels.
 
+#### Check the cost to the game
+
+Use [PresentMon](https://github.com/GameTechDev/PresentMon/releases) on
+the Windows host. Pick a repeatable game replay and warm it up first.
+Capture the same 60 seconds three times. Start with the viewer disconnected
+(`local.csv`), then connect with the Element off (`stream.csv`), then
+reconnect with it on (`lab.csv`). Keep the game settings, display mode,
+viewer resolution, codec and requested FPS fixed. Use a live stream because
+`media-smoke` does not apply the live process priority boost.
+
+Replace `Game.exe` and change the output filename for each run. The delay
+gives you time to switch back to the game.
+
+```powershell
+PresentMon.exe --process_name Game.exe --v1_metrics --delay 10 --timed 60 --terminate_after_timed --output_file local.csv
+```
+
+From the repo root, compare the three files with Python 3.
+
+```powershell
+python scripts/bench_game_frames.py local.csv stream.csv lab.csv
+```
+
+Use one process and swap chain per file. Keep dropped frames in the CSV.
+`submitted` measures how often the game submits frames. `displayed` measures
+how long frames stay on the host screen. Higher p99 times mean longer stalls.
+Check both along with `dropped_percent`. A dropped present can occur when
+the game runs faster than the display. These numbers cannot measure viewer
+latency. Check stream delivery and input latency separately. Repeat with
+the two streaming runs in reverse order to check for thermal drift.
+
 #### Partial GPU copies on Windows
 
 The optional `dxgi-damage-copy` Element copies one rectangle around all
