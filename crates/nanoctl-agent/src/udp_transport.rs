@@ -227,6 +227,8 @@ impl StartupWindow {
 
 /// Shares one byte budget across new video and repairs.
 struct UdpPacer {
+    lan_frame_credit: bool,
+    lan_until: Option<Instant>,
     target_bytes_per_second: f64,
     frame_floor: f64,
     repair_floor: f64,
@@ -267,6 +269,8 @@ impl UdpPacer {
     fn new(now: Instant) -> Self {
         let initial_rate = Self::target_rate(Self::MIN_TARGET_KBPS);
         Self {
+            lan_frame_credit: false,
+            lan_until: None,
             target_bytes_per_second: initial_rate,
             frame_floor: 0.0,
             repair_floor: 0.0,
@@ -293,7 +297,14 @@ impl UdpPacer {
         self.last_frame_at = Some(now);
         // Price the idle gap at the old rate, but cap the earned bytes by
         // the frame about to be sent. A small delta must not limit the next one.
-        self.frame_credit = (wire_bytes as f64).min(Self::FRAME_BURST_CAP);
+        // The Lab can spend up to 20 ms of target video bytes on a delta.
+        // Never grant tokens or change the refill rate. Keep keyframes bounded.
+        let cap = if self.lan_frame_credit && !keyframe && self.repair_floor == 0.0 {
+            (f64::from(target_kbps) * 2.5).clamp(Self::FRAME_BURST_CAP, 96.0 * 1024.0)
+        } else {
+            Self::FRAME_BURST_CAP
+        };
+        self.frame_credit = (wire_bytes as f64).min(cap);
         self.refill(now);
         let budget = if keyframe {
             Self::KEYFRAME_PACING_BUDGET
@@ -329,6 +340,7 @@ impl UdpPacer {
     fn finish_frame(&mut self, now: Instant) {
         self.refill(now);
         self.frame_floor = 0.0;
+        self.frame_credit = self.frame_credit.min(Self::FRAME_BURST_CAP);
         self.startup_credit = 0.0;
         self.startup_window = None;
         self.tokens = self.tokens.min(self.credit_ceiling(now));
@@ -359,6 +371,19 @@ impl UdpPacer {
             }
             _ => false,
         };
+        // RTT-only reports can revoke extra credit but cannot renew it.
+        if self.lan_frame_credit {
+            if lost > 0
+                || !(1..=8).contains(&rtt_ms)
+                || self
+                    .rtt_floor_ms
+                    .is_some_and(|floor| rtt_ms.saturating_sub(floor) >= 2)
+            {
+                self.lan_until = None;
+            } else if received >= 30 && self.congested_until.is_none_or(|until| now >= until) {
+                self.lan_until = Some(now + Self::CLEAN_FEEDBACK_FRESHNESS);
+            }
+        }
         if lost > 0 || inflated {
             self.startup_window = None;
             self.congested_until = Some(now + Self::CONGESTION_MEMORY);
@@ -370,6 +395,7 @@ impl UdpPacer {
     }
 
     fn reset_path(&mut self, now: Instant) {
+        self.lan_until = None;
         self.startup_window = None;
         self.clean_until = None;
         self.rtt_floor_ms = None;
@@ -387,6 +413,8 @@ impl UdpPacer {
         now: Instant,
     ) -> Option<Instant> {
         self.startup_window = None;
+        self.lan_until = None;
+        self.frame_credit = self.frame_credit.min(Self::FRAME_BURST_CAP);
         let budget = if keyframe {
             KEYFRAME_REPAIR_BUDGET
         } else {
@@ -456,7 +484,12 @@ impl UdpPacer {
         let bursting = self.clean_until.is_some_and(|until| now < until)
             && self.congested_until.is_none_or(|until| now >= until);
         if bursting {
-            base.max(self.frame_credit)
+            let cap = if self.lan_until.is_some_and(|until| now < until) {
+                self.frame_credit
+            } else {
+                self.frame_credit.min(Self::FRAME_BURST_CAP)
+            };
+            base.max(cap)
         } else {
             base
         }
@@ -2037,6 +2070,12 @@ impl UdpVideoSink {
         peer_addr: Arc<RwLock<Option<SocketAddr>>>,
         token: u64,
     ) -> Self {
+        let pacing = UdpPacer::new(Instant::now());
+        #[cfg(feature = "media")]
+        let pacing = UdpPacer {
+            lan_frame_credit: crate::labs::active().contains(crate::labs::LAN_FRAME_CREDIT),
+            ..pacing
+        };
         Self {
             socket,
             peer_addr,
@@ -2047,7 +2086,7 @@ impl UdpVideoSink {
             peer_caps: AtomicU8::new(0),
             initial_keyframe_burst_pending: AtomicBool::new(true),
             sending_initial_keyframe: AtomicBool::new(false),
-            pacing: Mutex::new(UdpPacer::new(Instant::now())),
+            pacing: Mutex::new(pacing),
             progress: tokio::sync::Notify::new(),
             repair: Default::default(),
             repair_bytes: AtomicU64::new(0),
@@ -4054,6 +4093,50 @@ mod tests {
         }
         pacer.finish_frame(*now);
         now.saturating_duration_since(started)
+    }
+
+    #[test]
+    fn lan_credit_requires_fresh_delivery_and_only_spends_earned_bytes() {
+        let start = Instant::now();
+        let mut pacer = UdpPacer::new(start);
+        pacer.lan_frame_credit = true;
+        pacer.start_frame(75_000, 35_000, false, start);
+        pacer.finish_frame(start);
+        let mut now = start + Duration::from_millis(17);
+        pacer.note_link_stats(0, 0, 4, now);
+        assert!(!simulate_frame(&mut pacer, 75_000, 35_000, false, &mut now).is_zero());
+        pacer.note_link_stats(60, 0, 4, now);
+        now += Duration::from_millis(17);
+        assert!(simulate_frame(&mut pacer, 75_000, 35_000, false, &mut now).is_zero());
+        assert!(!simulate_frame(&mut pacer, 75_000, 35_000, false, &mut now).is_zero());
+        now += Duration::from_millis(17);
+        pacer.start_frame(150_000, 35_000, true, now);
+        assert_eq!(pacer.tokens, UdpPacer::FRAME_BURST_CAP);
+        pacer.finish_frame(now);
+        now += Duration::from_millis(17);
+        pacer.start_frame(150_000, 35_000, false, now);
+        assert_eq!(pacer.tokens, 87_500.0);
+        pacer.note_link_stats(0, 0, 6, now);
+        assert_eq!(pacer.tokens, UdpPacer::FRAME_BURST_CAP);
+        pacer.note_link_stats(60, 0, 4, now);
+        now += UdpPacer::CLEAN_FEEDBACK_FRESHNESS;
+        pacer.note_link_stats(1, 0, 4, now);
+        assert_eq!(pacer.burst(now), UdpPacer::FRAME_BURST_CAP);
+        pacer.note_link_stats(60, 0, 4, now);
+        assert_eq!(pacer.burst(now), 87_500.0);
+        pacer.start_repair(1_180, false, now, now).unwrap();
+        assert_eq!(pacer.burst(now), UdpPacer::FRAME_BURST_CAP);
+        pacer.set_repair_rate(0.0, now);
+        pacer.finish_frame(now);
+        pacer.start_frame(150_000, 50_000, false, now);
+        assert!(pacer.tokens < UdpPacer::FRAME_BURST_CAP);
+        pacer.finish_frame(now);
+        pacer.note_link_stats(60, 0, 4, now);
+        now += Duration::from_millis(17);
+        pacer.start_frame(150_000, 50_000, false, now);
+        assert_eq!(pacer.tokens, 96.0 * 1024.0);
+        pacer.note_link_stats(59, 1, 4, now);
+        assert!(pacer.tokens < UdpPacer::FRAME_BURST_CAP);
     }
 
     #[test]
