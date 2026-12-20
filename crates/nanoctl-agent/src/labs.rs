@@ -44,6 +44,9 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
+#[cfg(all(windows, feature = "media", feature = "udp"))]
+pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
+
 #[cfg(feature = "media")]
 pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 
@@ -62,6 +65,14 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(all(windows, feature = "media", feature = "udp"))]
+    Element {
+        id: UDP_SEGMENTATION,
+        title: "Send video packets in groups on Windows",
+        description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
+        tradeoff: "Packets can arrive closer together. Unsupported connections use individual sends.",
+        conflicts: &[],
+    },
     #[cfg(feature = "media")]
     Element {
         id: COMPACT_REPAIR_CACHE,

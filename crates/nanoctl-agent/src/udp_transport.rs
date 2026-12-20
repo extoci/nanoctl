@@ -1,4 +1,8 @@
 #![cfg_attr(not(feature = "media"), allow(dead_code))]
+#[cfg(all(windows, feature = "media"))]
+#[path = "udp_segmentation.rs"]
+mod segmentation;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -2079,6 +2083,8 @@ pub struct UdpVideoSink {
     socket: Arc<UdpSocket>,
     peer_addr: Arc<RwLock<Option<SocketAddr>>>,
     token: u64,
+    #[cfg(all(windows, feature = "media"))]
+    segment_video: AtomicBool,
     connected: AtomicBool,
     peer_caps: AtomicU8,
     initial_keyframe_burst_pending: AtomicBool,
@@ -2108,6 +2114,11 @@ impl UdpVideoSink {
             ..pacing
         };
         Self {
+            #[cfg(all(windows, feature = "media"))]
+            segment_video: AtomicBool::new(
+                crate::labs::active().contains(crate::labs::UDP_SEGMENTATION)
+                    && segmentation::supported(&socket),
+            ),
             socket,
             peer_addr,
             token,
@@ -2393,7 +2404,21 @@ impl UdpVideoSink {
             0
         };
 
-        for part in 0..fec_parts {
+        let mut next = 0;
+        while next < fec_parts {
+            #[cfg(all(windows, feature = "media"))]
+            if !is_keyframe && parity_count == 0 && self.segment_video.load(Ordering::Relaxed) {
+                let count = self
+                    .send_ready_group(fragmenter, next, peer, &mut datagram)
+                    .await?;
+                if count != 0 {
+                    sent += datagram.len() as u64;
+                    next += count;
+                    continue;
+                }
+            }
+            let part = next;
+            next += 1;
             let bytes = datagram.bytes.as_mut().unwrap();
             let chunk = fragmenter.write_datagram(part, self.token, bytes);
             if request_progress {
