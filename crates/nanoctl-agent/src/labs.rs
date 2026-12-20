@@ -33,6 +33,9 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 pub(crate) const DXGI_SKIP_REPLAY: &str = "dxgi-skip-replay";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(feature = "media")]
@@ -47,6 +50,14 @@ static ELEMENTS: &[Element] = &[
         title: "Share CPU frames with the hardware encoder",
         description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
         tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_SPARE_FRAME,
+        title: "Keep one spare capture buffer",
+        description: "Reuse a spare screen buffer when Windows capture runs ahead of the encoder.",
+        tradeoff: "Can hold one extra frame in RAM, about 32 MiB at 4K. Helps only when frames finish in bursts.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
