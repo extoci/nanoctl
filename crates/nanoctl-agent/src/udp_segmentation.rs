@@ -194,3 +194,56 @@ async fn segmented_delta_preserves_packet_boundaries_timestamps_and_repairs() {
     }
     assert!(repairs.next().is_none());
 }
+
+#[tokio::test]
+async fn segmented_frames_match_individual_data_and_parity_after_loss() {
+    let host = Arc::new(
+        bind_udp_socket(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap(),
+    );
+    if !supported(&host) {
+        return;
+    }
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = Arc::new(RwLock::new(Some(client.local_addr().unwrap())));
+    let sink = UdpVideoSink::new(host, peer, 77);
+    sink.set_peer_caps(UDP_CAP_VIDEO_FEC);
+    sink.note_repair_request(Instant::now());
+    let data: Vec<_> = (0..UDP_VIDEO_CHUNK * 13 + 173)
+        .map(|i| (i ^ (i >> 7)) as u8)
+        .collect();
+    for (seq, key, parity) in [(16, false, 2), (17, true, 3)] {
+        let frame =
+            VideoFragmenter::new_with_sent_ms_for_test(seq, key, &data, UDP_VIDEO_CHUNK, 1234);
+        let mut reference = Vec::new();
+        for grouped in [false, true] {
+            sink.segment_video.store(grouped, Ordering::Relaxed);
+            sink.start_video_frame(frame.wire_bytes(), 100_000, key);
+            sink.pacing.lock().unwrap().tokens = 32_000.0;
+            let sent = sink.send_video_fragmenter(&frame).await.unwrap();
+            sink.finish_video_frame();
+            assert_eq!(sent, Some(frame.wire_bytes() as u64));
+            assert_eq!(sink.segment_video.load(Ordering::Relaxed), grouped);
+            let mut packets = Vec::new();
+            for _ in 0..frame.parts() + parity {
+                let mut buf = [0; 8192];
+                let (size, _) =
+                    tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                packets.push(buf[..size].to_vec());
+            }
+            assert_eq!(
+                decode_packet(packets.last().unwrap()).unwrap().0.kind,
+                PacketKind::VideoFec
+            );
+            if grouped {
+                assert_eq!(packets, reference);
+            } else {
+                reference = packets;
+            }
+        }
+    }
+}
