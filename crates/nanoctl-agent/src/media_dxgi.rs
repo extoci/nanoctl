@@ -226,6 +226,7 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     skip_replay: bool,
+    dense_copy: bool,
     keep_spare: bool,
     spare: Option<Vec<u8>>,
     readback: Option<super::dxgi_readback::ReadbackPool>,
@@ -495,6 +496,7 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        dense_copy: crate::labs::active().contains(crate::labs::DXGI_DENSE_COPY),
                         keep_spare: crate::labs::active().contains(crate::labs::DXGI_SPARE_FRAME),
                         spare: None,
                         skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
@@ -638,10 +640,19 @@ impl Duplication {
                         * (r.bottom.max(0) - r.top.max(0)).max(0) as u64
                 })
                 .sum();
-            let log_patches = dirty_pixels * 4 < frame_len as u64;
-            // Keep the existing sparse path for desktop updates. Only attempt
-            // direct readback when the patch history would be discarded anyway.
-            if !log_patches && let Some(pool) = &mut self.readback {
+            let frame_pixels = u64::from(self.width) * u64::from(self.height);
+            let full_frame = dirty_pixels >= frame_pixels;
+            // A near-full patch costs two writes now and another on each replay.
+            // Require one large clipped region so overlaps cannot trigger the Lab.
+            let dense_copy = self.dense_copy
+                && !full_frame
+                && dirty.iter().any(|r| {
+                    let area = u64::from(r.right - r.left) * u64::from(r.bottom - r.top);
+                    area * 4 >= frame_pixels * 3
+                });
+            let log_patches = !full_frame && !dense_copy;
+            // Keep the mapped readback Lab limited to its original inputs.
+            if full_frame && let Some(pool) = &mut self.readback {
                 let started = Instant::now();
                 match pool.acquire(&texture) {
                     Ok(Some(mapped)) => {
@@ -688,7 +699,7 @@ impl Duplication {
             let recycled =
                 select_recycled_buffer(returned, frame_len, self.log_base, self.emit_gen);
             let (emit, logged) = match recycled {
-                Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
+                Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) if !dense_copy => {
                     let skipped = replay_patch_log(
                         self.width,
                         buf_gen,
@@ -707,15 +718,18 @@ impl Duplication {
                     (buf, entry)
                 }
                 recycled => {
-                    // Without a patchable previous emission, read the complete
-                    // current texture once. A same-size buffer that fell behind
+                    // Dense updates and missing history both need a complete
+                    // overwrite. A same-size buffer that fell behind
                     // `log_base` (common in full-screen games, where large dirty
                     // frames clear the patch log) is still reused because
                     // `copy_full` overwrites every byte; this avoids a fresh
                     // multi-megabyte allocation and its page faults per frame.
                     let (mut buf, used_spare) = match recycled {
-                        Some(RecycledFrame::FullReuse(buf)) => (buf, false),
-                        _ => match self.spare.take() {
+                        Some(
+                            RecycledFrame::FullReuse(buf)
+                            | RecycledFrame::DirtyPatchable { buf, .. },
+                        ) => (buf, false),
+                        None => match self.spare.take() {
                             Some(buf) => (buf, true),
                             None => (vec![0; frame_len], false),
                         },

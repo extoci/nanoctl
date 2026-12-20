@@ -33,6 +33,9 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 pub(crate) const DXGI_SKIP_REPLAY: &str = "dxgi-skip-replay";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_DENSE_COPY: &str = "dxgi-dense-copy";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_GROUP_DAMAGE: &str = "dxgi-group-damage";
 
 #[cfg(all(windows, feature = "media"))]
@@ -86,6 +89,14 @@ static ELEMENTS: &[Element] = &[
         title: "Share CPU frames with the hardware encoder",
         description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
         tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_DENSE_COPY,
+        title: "Skip large screen update history",
+        description: "Copy the screen once when a windowed game updates at least three quarters of the display.",
+        tradeoff: "Reads more pixels from the GPU. Small updates after a large one can require a full copy.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
