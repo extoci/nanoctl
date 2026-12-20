@@ -45,6 +45,9 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(feature = "media")]
+pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
+
+#[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
 #[cfg(feature = "media")]
@@ -59,6 +62,14 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "media")]
+    Element {
+        id: COMPACT_REPAIR_CACHE,
+        title: "Reduce video repair cache memory",
+        description: "Start with smaller packet lists and fill memory as frames arrive.",
+        tradeoff: "Large frames can grow packet lists during streaming.",
+        conflicts: &[],
+    },
     #[cfg(feature = "media")]
     Element {
         id: LAN_FRAME_CREDIT,
