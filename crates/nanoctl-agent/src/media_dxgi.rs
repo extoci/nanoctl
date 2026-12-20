@@ -713,20 +713,20 @@ impl Duplication {
                     // frames clear the patch log) is still reused because
                     // `copy_full` overwrites every byte; this avoids a fresh
                     // multi-megabyte allocation and its page faults per frame.
-                    let mut buf = match recycled {
-                        Some(RecycledFrame::FullReuse(buf)) => buf,
+                    let (mut buf, used_spare) = match recycled {
+                        Some(RecycledFrame::FullReuse(buf)) => (buf, false),
                         _ => match self.spare.take() {
-                            Some(buf) => {
-                                latest
-                                    .stats
-                                    .dxgi_spare_reuses
-                                    .fetch_add(1, Ordering::Relaxed);
-                                buf
-                            }
-                            None => vec![0; frame_len],
+                            Some(buf) => (buf, true),
+                            None => (vec![0; frame_len], false),
                         },
                     };
                     self.copy_full(&texture, &mut buf)?;
+                    if used_spare {
+                        latest
+                            .stats
+                            .dxgi_spare_reuses
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     let logged = log_patches.then(|| {
                         let mut entry = take_patch_entry(&mut self.patch_pool);
                         self.frame_patches(rect_count, &buf, &mut entry);
