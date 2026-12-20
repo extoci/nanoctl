@@ -33,6 +33,9 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 pub(crate) const DXGI_SKIP_REPLAY: &str = "dxgi-skip-replay";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_GROUP_DAMAGE: &str = "dxgi-group-damage";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 
 #[cfg(all(windows, feature = "media"))]
@@ -83,6 +86,14 @@ static ELEMENTS: &[Element] = &[
         title: "Share CPU frames with the hardware encoder",
         description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
         tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_GROUP_DAMAGE,
+        title: "Group nearby screen changes",
+        description: "Avoid converting unchanged pixels between separate updates such as counters and a minimap.",
+        tradeoff: "Grouping takes extra CPU time when many regions change. Full-screen motion benefits little.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]
