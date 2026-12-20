@@ -1,7 +1,10 @@
 use std::{
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -17,7 +20,7 @@ pub(super) struct RgbaResizer {
     half_scratch: Vec<u8>,
     workers: Vec<ResizeWorker>,
     thread_limit: Option<usize>,
-    output: Vec<u8>,
+    output: Arc<Vec<u8>>,
 }
 
 const PARALLEL_PIXEL_THRESHOLD: usize = 1280 * 720;
@@ -657,6 +660,18 @@ impl Drop for PendingBand<'_> {
 }
 
 impl RgbaResizer {
+    pub(super) fn resize_shared(
+        &mut self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        target_width: u32,
+        target_height: u32,
+    ) -> Result<Arc<Vec<u8>>> {
+        self.resize_into(pixels, width, height, target_width, target_height)?;
+        Ok(self.output.clone())
+    }
+
     /// Resizes packed 8-bit RGBA/BGRA pixels into a persistent output buffer,
     /// avoiding multi-megabyte per-frame heap allocations on steady-state frames
     /// and splitting large frames into exact horizontal SIMD bands.
@@ -708,8 +723,14 @@ impl RgbaResizer {
         let output_len = target_pixels
             .checked_mul(4)
             .context("resize target dimensions overflow")?;
-        if self.output.len() != output_len {
-            self.output.resize(output_len, 0);
+        // A timed-out encoder can still be reading the last output. Start
+        // fresh in that case, without copying pixels we will overwrite.
+        if Arc::get_mut(&mut self.output).is_none() {
+            self.output = Arc::default();
+        }
+        let dst = Arc::get_mut(&mut self.output).unwrap();
+        if dst.len() != output_len {
+            dst.resize(output_len, 0);
         }
         let source = ImageRef::new(width, height, pixels, PixelType::U8x4)?;
         let parallel_eligible = target_height >= 64
@@ -736,7 +757,7 @@ impl RgbaResizer {
             if is_exact_half_downscale(width, height, target_width, target_height) {
                 downscale_2x_band(
                     pixels,
-                    &mut self.output,
+                    dst,
                     HalfBandGeometry {
                         src_width: width as usize,
                         src_height: height as usize,
@@ -747,14 +768,10 @@ impl RgbaResizer {
                     },
                     &mut self.half_scratch,
                 );
-                return Ok(&self.output);
+                return Ok(dst);
             }
-            let mut output = Image::from_slice_u8(
-                target_width,
-                target_height,
-                &mut self.output,
-                PixelType::U8x4,
-            )?;
+            let mut output =
+                Image::from_slice_u8(target_width, target_height, dst, PixelType::U8x4)?;
             self.resizer.resize(
                 &source,
                 &mut output,
@@ -762,7 +779,7 @@ impl RgbaResizer {
                     .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
                     .use_alpha(false),
             )?;
-            return Ok(&self.output);
+            return Ok(dst);
         }
 
         while self.workers.len() < threads - 1 {
@@ -781,7 +798,7 @@ impl RgbaResizer {
                 row as f64 * src_height / f64::from(target_height)
             }
         });
-        let mut rest = self.output.as_mut_slice();
+        let mut rest = dst.as_mut_slice();
         let mut first = None;
         let mut pending: [Option<PendingBand<'_>>; MAX_RESIZE_THREADS - 1] =
             std::array::from_fn(|_| None);
@@ -825,7 +842,7 @@ impl RgbaResizer {
             band.join()?;
         }
         result?;
-        Ok(&self.output)
+        Ok(dst)
     }
 
     #[cfg(test)]
@@ -918,6 +935,23 @@ mod tests {
         let mut out = vec![0u8; tw * th * 4];
         resample_1d(&horiz, sh, th, 4, tw * 4, &mut out, 4, tw * 4, tw);
         RgbaImage::from_raw(target_w, target_h, out).unwrap()
+    }
+
+    #[test]
+    fn shared_resize_preserves_in_flight_pixels_then_reuses_the_output() {
+        let mut resizer = RgbaResizer::default();
+        let resize = |resizer: &mut RgbaResizer, value| {
+            resizer
+                .resize_shared(&vec![value; 80 * 60 * 4], 80, 60, 40, 30)
+                .unwrap()
+        };
+        let held = resize(&mut resizer, 17);
+        let next = resize(&mut resizer, 83);
+        assert!(held.iter().all(|&pixel| pixel == 17));
+        assert!(next.iter().all(|&pixel| pixel == 83));
+        let address = next.as_ptr();
+        drop(next);
+        assert_eq!(resize(&mut resizer, 99).as_ptr(), address);
     }
 
     #[test]

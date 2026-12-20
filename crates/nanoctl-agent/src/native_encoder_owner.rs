@@ -1,7 +1,7 @@
 //! Native encoders never leave their owner thread. A deadline abandons the caller's
 //! handle, not the native object. Admission stays reserved until native drop returns.
 
-use super::{EncodedFrame, FrameEncoder, PixelFormat, RgbaFrame};
+use super::{EncodedFrame, FrameEncoder, PixelFormat, RgbaFrame, SharedCpuFrame};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -433,6 +433,31 @@ impl FrameEncoder for NativeOwner {
         result
     }
 
+    fn encode_shared_cpu(
+        &mut self,
+        frame: &SharedCpuFrame,
+        format: PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        // Keep the original backing allocation alive even if the caller times
+        // out. Drop the worker's reference before waking the resizer for reuse.
+        let frame = frame.clone();
+        let mut hints = std::mem::take(&mut self.constant_mb);
+        hints.clear();
+        let has_hints = constant_mb.is_some();
+        if let Some(map) = constant_mb {
+            hints.extend_from_slice(map);
+        }
+        let (result, hints) = self.call(move |encoder| {
+            let result =
+                encoder.encode_shared_cpu(&frame, format, has_hints.then_some(hints.as_slice()));
+            drop(frame);
+            Ok((result, hints))
+        })?;
+        self.constant_mb = hints;
+        result
+    }
+
     #[cfg(target_os = "macos")]
     fn encode_native_macos(
         &mut self,
@@ -644,6 +669,41 @@ mod tests {
         assert!(admission.slots.lock().unwrap().workers["native"].failed());
         release.send(()).unwrap();
         wait_empty(&admission);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            ["open", "encode", "drop"]
+        );
+    }
+
+    #[test]
+    fn timed_out_owner_keeps_the_original_cpu_buffer_until_encode_finishes() {
+        let admission = Admission::new(|| {});
+        let (events, rx) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut owner = NativeOwner::open_with(admission.clone(), "native", WAIT, move || {
+            let mut encoder = AffineEncoder::new(events);
+            encoder.encode_release = Some(stalled);
+            Ok(Box::new(encoder))
+        })
+        .unwrap();
+        owner.timeout = DEADLINE;
+        let pixels = Arc::new(vec![19; 16 * 16 * 4]);
+        let weak = Arc::downgrade(&pixels);
+        let frame = SharedCpuFrame {
+            pixels: super::super::CpuPixels::Buffer(pixels),
+            dimensions: (16, 16),
+        };
+        assert!(
+            owner
+                .encode_shared_cpu(&frame, PixelFormat::Rgba, None)
+                .is_err()
+        );
+        drop(frame);
+        drop(owner);
+        assert!(weak.upgrade().is_some());
+        release.send(()).unwrap();
+        wait_empty(&admission);
+        assert!(weak.upgrade().is_none());
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             ["open", "encode", "drop"]
