@@ -93,3 +93,15 @@ For a device comparison, use a Release build and the same host, codec,
 bitrate and scene in both runs. Compare CPU time in
 `VTDecoder.annexBNalRanges` with Instruments. Check dropped frames and
 decode time separately. The scan runs before VideoToolbox accepts the frame.
+
+## Lab for video repair timers
+
+In Xcode, set `NANOCTL_REUSE_REPAIR_WAKEUP` to `1` under Run > Arguments >
+Environment Variables and restart the app. Remove the variable to restore
+the default. The Lab keeps an earlier timer when the next packet moves the
+repair deadline later. It checks the current deadline before requesting repair.
+
+Compare Release builds on the same iPhone with the same full-screen game,
+frame rate and bitrate. In Instruments, compare receiver CPU time and timer
+wakeups during smooth play and packet loss. Check for late repairs, frame
+drops and changes in input-to-display latency in both runs.
