@@ -118,6 +118,7 @@ struct CongestionCut {
 }
 
 pub struct RateController {
+    pub(crate) recover_capped_fps: bool,
     ceiling: u32,
     max_fps: u16,
     rate: f64,
@@ -151,6 +152,7 @@ impl RateController {
         let max_fps = max_fps.max(1);
         let fps = Self::tier(initial as f64, max_fps);
         Self {
+            recover_capped_fps: false,
             ceiling: ceiling_kbps,
             max_fps,
             rate: initial as f64,
@@ -696,6 +698,20 @@ impl RateController {
         );
 
         self.update_fps(sample.at, true);
+        // A 5 Mbps cap can never meet the 6 Mbps upshift threshold. Once
+        // delivery at the cap is stable, use the same tier as set_limits.
+        if self.recover_capped_fps
+            && previous_rate == f64::from(self.ceiling)
+            && self.rate == previous_rate
+            && self.last_congestion.is_none()
+            && clean_for >= Duration::from_secs(3)
+            && enough_video_evidence
+            && loss == 0.0
+            && sample.rtt.is_some()
+            && report_elapsed.is_some_and(|seconds| seconds > 0.0 && seconds <= 2.0)
+        {
+            self.fps = Self::tier(self.rate, self.max_fps);
+        }
         let decision = self.decision();
         let delta = decision.bitrate_kbps.abs_diff(self.reported.bitrate_kbps) as f64;
         let changed = decision.fps != self.reported.fps
@@ -1384,6 +1400,40 @@ mod tests {
                     fps: 10
                 }
             );
+        }
+    }
+
+    #[test]
+    fn capped_fps_recovery_waits_for_clean_delivery_and_respects_viewer_limits() {
+        let start = Instant::now();
+        for (cap, max_fps, before, after) in [
+            (700, 60, 15, 30),
+            (2_000, 60, 30, 60),
+            (4_999, 120, 60, 60),
+            (5_000, 90, 60, 90),
+            (5_500, 120, 60, 120),
+        ] {
+            let mut controller = RateController::new(cap, max_fps);
+            controller.recover_capped_fps = true;
+            let mut report = sample(start, 0.0);
+            report.rtt = Some(Duration::from_millis(8));
+            for _ in 0..20 {
+                controller.observe(report);
+                if controller.decision().bitrate_kbps == cap {
+                    break;
+                }
+                report.at += Duration::from_secs(1);
+            }
+            assert_eq!(controller.decision().bitrate_kbps, cap);
+            assert_eq!(controller.decision().fps, before);
+            report.at += Duration::from_secs(1);
+            report.loss_evidence = 0;
+            controller.observe(report);
+            assert_eq!(controller.decision().fps, before);
+            report.at += Duration::from_secs(1);
+            report.loss_evidence = u64::from(before);
+            controller.observe(report);
+            assert_eq!(controller.decision().fps, after);
         }
     }
 
