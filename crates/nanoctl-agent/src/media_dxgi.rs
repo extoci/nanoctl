@@ -226,6 +226,8 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     skip_replay: bool,
+    keep_spare: bool,
+    spare: Option<Vec<u8>>,
     readback: Option<super::dxgi_readback::ReadbackPool>,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
@@ -379,6 +381,24 @@ enum RecycledFrame {
     FullReuse(Vec<u8>),
 }
 
+// Keep only a second stale buffer. The normal selector still gets its first
+// full-copy candidate and every patchable frame. A spare has no generation
+// and can only be used as the destination of a complete overwrite.
+fn take_spare(
+    recycled: &mut Vec<(u64, Vec<u8>)>,
+    frame_len: usize,
+    log_base: u64,
+) -> Option<Vec<u8>> {
+    let (index, _) = recycled
+        .iter()
+        .enumerate()
+        .filter(|(_, (generation, buf))| {
+            buf.len() == frame_len && *generation < log_base.saturating_sub(1)
+        })
+        .nth(1)?;
+    Some(recycled.remove(index).1)
+}
+
 fn select_recycled_buffer(
     recycled: Vec<(u64, Vec<u8>)>,
     frame_len: usize,
@@ -475,6 +495,8 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        keep_spare: crate::labs::active().contains(crate::labs::DXGI_SPARE_FRAME),
+                        spare: None,
                         skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
                             && crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY),
@@ -541,6 +563,7 @@ impl Duplication {
                 self.height = desc.Height;
                 self.gpu_frames.clear();
                 self.staging = None;
+                self.spare = None;
                 // Mode change: treat the whole frame as dirty.
                 if self.dirty_rect_scratch.is_empty() {
                     self.dirty_rect_scratch.push(RECT::default());
@@ -574,6 +597,7 @@ impl Duplication {
                     self.damage_copy.then_some(dirty.as_slice()),
                 ) {
                     Ok((gpu, bytes)) => {
+                        self.spare = None;
                         self.gpu_retry.note_success();
                         latest
                             .stats
@@ -621,6 +645,7 @@ impl Duplication {
                 let started = Instant::now();
                 match pool.acquire(&texture) {
                     Ok(Some(mapped)) => {
+                        self.spare = None;
                         latest
                             .stats
                             .capture_ns
@@ -652,16 +677,18 @@ impl Duplication {
                     }
                 }
             }
-            // Reuse old pixels only if the log covers every intervening frame.
-            let recycled = select_recycled_buffer(
-                latest.take_recycled(),
-                frame_len,
-                self.log_base,
-                self.emit_gen,
-            );
-            let (emit, logged, copy_elapsed) = match recycled {
+            // Include buffer selection and allocation on both sides of the Lab comparison.
+            let copy_started = Instant::now();
+            let mut returned = latest.take_recycled();
+            if log_patches {
+                self.spare = None;
+            } else if self.keep_spare && self.spare.is_none() {
+                self.spare = take_spare(&mut returned, frame_len, self.log_base);
+            }
+            let recycled =
+                select_recycled_buffer(returned, frame_len, self.log_base, self.emit_gen);
+            let (emit, logged) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
-                    let copy_started = Instant::now();
                     let skipped = replay_patch_log(
                         self.width,
                         buf_gen,
@@ -677,7 +704,7 @@ impl Duplication {
                     }
                     let mut entry = log_patches.then(|| take_patch_entry(&mut self.patch_pool));
                     self.copy_dirty(&texture, rect_count, &mut buf, entry.as_mut())?;
-                    (buf, entry, copy_started.elapsed())
+                    (buf, entry)
                 }
                 recycled => {
                     // Without a patchable previous emission, read the complete
@@ -688,22 +715,30 @@ impl Duplication {
                     // multi-megabyte allocation and its page faults per frame.
                     let mut buf = match recycled {
                         Some(RecycledFrame::FullReuse(buf)) => buf,
-                        _ => vec![0; frame_len],
+                        _ => match self.spare.take() {
+                            Some(buf) => {
+                                latest
+                                    .stats
+                                    .dxgi_spare_reuses
+                                    .fetch_add(1, Ordering::Relaxed);
+                                buf
+                            }
+                            None => vec![0; frame_len],
+                        },
                     };
-                    let copy_started = Instant::now();
                     self.copy_full(&texture, &mut buf)?;
                     let logged = log_patches.then(|| {
                         let mut entry = take_patch_entry(&mut self.patch_pool);
                         self.frame_patches(rect_count, &buf, &mut entry);
                         entry
                     });
-                    (buf, logged, copy_started.elapsed())
+                    (buf, logged)
                 }
             };
             latest
                 .stats
                 .capture_ns
-                .fetch_add(copy_elapsed.as_nanos() as u64, Ordering::Relaxed);
+                .fetch_add(copy_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             self.emit_gen += 1;
             match logged {
                 Some(mut entry) => {
@@ -1656,6 +1691,19 @@ mod tests {
                 o_p50 / n_p50.max(0.001),
             );
         }
+    }
+
+    #[test]
+    fn spare_preserves_the_best_patch_and_the_first_full_copy() {
+        let mut returned = vec![(3, vec![1; 16]), (9, vec![2; 16]), (6, vec![3; 16])];
+        assert_eq!(take_spare(&mut returned, 16, 10), Some(vec![3; 16]));
+        assert!(take_spare(&mut returned, 16, 10).is_none());
+        assert!(matches!(
+            select_recycled_buffer(returned, 16, 10, 10),
+            Some(RecycledFrame::DirtyPatchable { buf_gen: 9, .. })
+        ));
+        let mut resized = vec![(3, vec![1; 16]), (4, vec![2; 32])];
+        assert!(take_spare(&mut resized, 32, 10).is_none());
     }
 
     #[test]

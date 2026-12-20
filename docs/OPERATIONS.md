@@ -197,6 +197,24 @@ A faster capture can still cost more time in the encoder. Check for stale
 pixels when you switch back to a desktop window and resize it.
 To revert, run `nanoctl labs disable dxgi-mapped-readback` and `nanoctl labs apply`.
 
+### Keep a spare Windows capture buffer
+
+The optional `dxgi-spare-frame` Element keeps one spare CPU buffer when
+several frames finish together. It can save an allocation when capture
+runs ahead of encoding. It can retain about 32 MiB at 4K. Capture discards
+the spare on a size change, partial desktop update or successful GPU or
+mapped capture. A spare is always overwritten in full.
+
+Keep `nvenc-gpu-capture` and `dxgi-mapped-readback` off. With the viewer
+disconnected, run a high-refresh game replay and use
+`nanoctl media-smoke --seconds 30 --json`. Run
+`nanoctl labs enable dxgi-spare-frame` and `nanoctl labs apply`, then repeat.
+Check `dxgi_spare_reuses`. Zero means the spare did not save an allocation.
+Compare `capture_copy_mean_milliseconds` and `fresh_frames` on the same
+build. The CPU copy timer includes buffer selection and allocation with
+the Element both off and on. Check game frame times with a connected viewer.
+To revert, run `nanoctl labs disable dxgi-spare-frame` and `nanoctl labs apply`.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable

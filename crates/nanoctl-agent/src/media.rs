@@ -376,6 +376,8 @@ pub struct PipelineStats {
     #[cfg(target_os = "windows")]
     dxgi_replay_bytes_skipped: AtomicU64,
     #[cfg(target_os = "windows")]
+    dxgi_spare_reuses: AtomicU64,
+    #[cfg(target_os = "windows")]
     dxgi_mapped_frames: AtomicU64,
     #[cfg(target_os = "windows")]
     dxgi_gpu_full_frame_bytes: AtomicU64,
@@ -4907,6 +4909,9 @@ pub struct MediaSmokeReport {
     /// Logged CPU patch bytes covered by the current DXGI update.
     #[cfg(target_os = "windows")]
     pub dxgi_replay_bytes_skipped: u64,
+    /// Full CPU readbacks that used a spare instead of allocating a buffer.
+    #[cfg(target_os = "windows")]
+    pub dxgi_spare_reuses: u64,
     /// Full updates handed off as mapped BGRA textures instead of CPU copies.
     #[cfg(target_os = "windows")]
     pub dxgi_mapped_frames: u64,
@@ -5150,6 +5155,12 @@ pub fn run_smoke(
         sps_units,
         pps_units,
         per_second,
+        #[cfg(target_os = "windows")]
+        dxgi_spare_reuses: encoder
+            .latest_frame
+            .stats
+            .dxgi_spare_reuses
+            .load(Ordering::Relaxed),
         #[cfg(target_os = "windows")]
         dxgi_mapped_frames: encoder
             .latest_frame
