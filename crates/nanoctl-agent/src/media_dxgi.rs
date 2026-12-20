@@ -141,7 +141,7 @@ struct CaptureSurface {
     frame: Arc<GpuTexture>,
     // Damage since this particular texture was last copied, including frames
     // consumed by other pool slots while an encoder held this one.
-    pending: Option<DirtyRect>,
+    pending: SurfaceDamage,
 }
 
 fn union_damage(a: DirtyRect, b: DirtyRect) -> DirtyRect {
@@ -153,12 +153,74 @@ fn union_damage(a: DirtyRect, b: DirtyRect) -> DirtyRect {
     }
 }
 
+#[derive(Default)]
+struct SurfaceDamage {
+    cells: [Option<DirtyRect>; 4],
+}
+
+impl SurfaceDamage {
+    fn from_rects(rects: &[DirtyRect], full: DirtyRect, split: bool) -> Self {
+        let mut damage = Self::default();
+        if rects.is_empty() {
+            damage.cells[0] = Some(full);
+            return damage;
+        }
+        for &rect in rects {
+            // Group by origin, but keep the entire rectangle across boundaries.
+            let cell = if split {
+                usize::from(rect.left >= full.right / 2)
+                    + 2 * usize::from(rect.top >= full.bottom / 2)
+            } else {
+                0
+            };
+            damage.include(cell, rect);
+        }
+        damage
+    }
+
+    fn include(&mut self, cell: usize, rect: DirtyRect) {
+        self.cells[cell] = Some(self.cells[cell].map_or(rect, |old| union_damage(old, rect)));
+    }
+
+    fn accumulate(&mut self, damage: &Self) {
+        for (index, rect) in damage.cells.iter().enumerate() {
+            if let Some(rect) = rect {
+                self.include(index, *rect);
+            }
+        }
+    }
+
+    fn regions(self, full: DirtyRect) -> impl Iterator<Item = DirtyRect> {
+        let area = |r: DirtyRect| u64::from(r.right - r.left) * u64::from(r.bottom - r.top);
+        let mut cells = self.cells;
+        let mut rects = cells.iter().copied().flatten();
+        if let Some(first) = rects.next() {
+            let mut bounds = first;
+            let mut pixels = area(first);
+            for rect in rects {
+                bounds = union_damage(bounds, rect);
+                pixels += area(rect);
+            }
+            // Extra driver calls must save at least half the transfer and
+            // 256 KiB. An empty list selects CopyResource for a full refresh.
+            if pixels * 2 > area(bounds) || area(bounds).saturating_sub(pixels) < 65_536 {
+                cells = [None; 4];
+                if bounds != full {
+                    cells[0] = Some(bounds);
+                }
+            }
+        }
+        cells.into_iter().flatten()
+    }
+}
+
 fn copy_gpu_frame(
     gpu_frames: &mut Vec<CaptureSurface>,
     device: &Arc<GpuDevice>,
     (width, height): (u32, u32),
     texture: &ID3D11Texture2D,
     dirty: Option<&[DirtyRect]>,
+    split: bool,
 ) -> Result<(Arc<GpuTexture>, u64)> {
     let full = DirtyRect {
         left: 0,
@@ -166,16 +228,12 @@ fn copy_gpu_frame(
         right: width,
         bottom: height,
     };
-    // One bounded copy per frame. Read the final pixels from DXGI, so
-    // overlapping moves need no ordering or intermediate texture.
+    // Copy final desktop pixels, including move destinations. Track changes
+    // even on textures still held by the encoder.
     if let Some(rects) = dirty {
-        let damage = rects.iter().copied().reduce(union_damage).unwrap_or(full);
+        let damage = SurfaceDamage::from_rects(rects, full, split);
         for surface in gpu_frames.iter_mut() {
-            surface.pending = Some(
-                surface
-                    .pending
-                    .map_or(damage, |old| union_damage(old, damage)),
-            );
+            surface.pending.accumulate(&damage);
         }
     }
     let available = gpu_frames.iter().position(|surface| {
@@ -187,32 +245,35 @@ fn copy_gpu_frame(
             let frame = GpuTexture::new(device.clone(), width, height)?;
             gpu_frames.push(CaptureSurface {
                 frame,
-                pending: None,
+                pending: SurfaceDamage::default(),
             });
             gpu_frames.last_mut().unwrap()
         }
         None => bail!("all GPU capture textures are still referenced by encoders"),
     };
-    let region = surface
-        .pending
-        .take()
-        .filter(|rect| *rect != full)
-        .map(|rect| D3D11_BOX {
+    let mut boxes = [D3D11_BOX::default(); 4];
+    let mut count = 0;
+    let mut pixels = 0;
+    for (index, rect) in std::mem::take(&mut surface.pending)
+        .regions(full)
+        .enumerate()
+    {
+        boxes[index] = D3D11_BOX {
             left: rect.left,
             top: rect.top,
             right: rect.right,
             bottom: rect.bottom,
             front: 0,
             back: 1,
-        });
-    device.copy_texture(surface.frame.texture(), texture, region.as_ref());
-    let copied = region
-        .as_ref()
-        .map_or((width, height), |r| (r.right - r.left, r.bottom - r.top));
-    Ok((
-        surface.frame.clone(),
-        u64::from(copied.0) * u64::from(copied.1) * 4,
-    ))
+        };
+        count = index + 1;
+        pixels += u64::from(rect.right - rect.left) * u64::from(rect.bottom - rect.top);
+    }
+    device.copy_texture(surface.frame.texture(), texture, &boxes[..count]);
+    if count == 0 {
+        pixels = u64::from(width) * u64::from(height);
+    }
+    Ok((surface.frame.clone(), pixels * 4))
 }
 
 struct Duplication {
@@ -225,6 +286,7 @@ struct Duplication {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
     damage_copy: bool,
+    split_copy: bool,
     skip_replay: bool,
     dense_copy: bool,
     keep_spare: bool,
@@ -501,7 +563,9 @@ impl Duplication {
                         spare: None,
                         skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
-                            && crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY),
+                            && (crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY)
+                                || crate::labs::active().contains(crate::labs::DXGI_SPLIT_COPY)),
+                        split_copy: crate::labs::active().contains(crate::labs::DXGI_SPLIT_COPY),
                         gpu_retry: crate::windows_gpu::GpuRetry::default(),
                         gpu_frames: Vec::new(),
                         dirty_rect_scratch: vec![RECT::default(); 256],
@@ -597,6 +661,7 @@ impl Duplication {
                     (self.width, self.height),
                     &texture,
                     self.damage_copy.then_some(dirty.as_slice()),
+                    self.split_copy,
                 ) {
                     Ok((gpu, bytes)) => {
                         self.spare = None;
@@ -1326,17 +1391,56 @@ mod tests {
     }
 
     #[test]
+    fn split_gpu_copy_preserves_crossing_rectangles_and_full_refreshes() {
+        let full = DirtyRect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let game = DirtyRect {
+            left: 40,
+            top: 40,
+            right: 1960,
+            bottom: 1120,
+        };
+        let overlay = DirtyRect {
+            left: 3500,
+            top: 1900,
+            ..full
+        };
+        let mut pending = SurfaceDamage::from_rects(&[game], full, true);
+        pending.accumulate(&SurfaceDamage::from_rects(&[overlay], full, true));
+        assert!(pending.regions(full).eq([game, overlay]));
+
+        // Both explicit full-screen motion and missing damage metadata
+        // override a partial update on a held surface.
+        for refresh in [&[full][..], &[]] {
+            let mut pending = SurfaceDamage::from_rects(&[overlay], full, true);
+            pending.accumulate(&SurfaceDamage::from_rects(refresh, full, true));
+            assert!(pending.regions(full).next().is_none());
+        }
+    }
+
+    #[test]
     fn reused_gpu_surface_includes_damage_while_held_by_encoder() -> Result<()> {
         let Ok(device) = GpuDevice::create() else {
             return Ok(());
         };
-        let source = device.create_texture(64, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
-        for enabled in [false, true] {
+        let source = device.create_texture(640, 320, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+        for (enabled, split, expected_pixels) in [
+            (false, false, 640 * 320),
+            (true, false, 599 * 306),
+            (true, true, 3),
+        ] {
             let mut pool = Vec::new();
-            let mut pixels = vec![37u8; 64 * 32 * 4];
+            let mut pixels = vec![37u8; 640 * 320 * 4];
             let mut held = None;
-            for (i, (x, y)) in [(2, 1), (12, 4), (30, 8), (18, 19)].into_iter().enumerate() {
-                let offset = ((y * 64 + x) * 4) as usize;
+            for (i, (x, y)) in [(2, 1), (12, 4), (610, 8), (18, 309)]
+                .into_iter()
+                .enumerate()
+            {
+                let offset = ((y * 640 + x) * 4) as usize;
                 pixels[offset] = 100 + i as u8;
                 {
                     let _guard = device.lock_context();
@@ -1346,7 +1450,7 @@ mod tests {
                             0,
                             None,
                             pixels.as_ptr().cast(),
-                            64 * 4,
+                            640 * 4,
                             0,
                         );
                     }
@@ -1363,16 +1467,17 @@ mod tests {
                 let (frame, bytes) = copy_gpu_frame(
                     &mut pool,
                     &device,
-                    (64, 32),
+                    (640, 320),
                     &source,
                     enabled.then_some(&[dirty]),
+                    split,
                 )?;
                 assert_eq!(device.read_texture(frame.texture())?, pixels);
                 if i == 0 {
                     held = Some(frame);
                 } else if i == 3 {
                     assert!(Arc::ptr_eq(&frame, &pool[0].frame));
-                    assert_eq!(bytes, if enabled { 19 * 16 * 4 } else { 64 * 32 * 4 });
+                    assert_eq!(bytes, expected_pixels * 4);
                 }
             }
         }
