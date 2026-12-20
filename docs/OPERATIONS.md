@@ -130,6 +130,21 @@ If both counts are zero, the test did not exercise the Element.
 Compare `encode_p95_milliseconds` and `fresh_frames` across runs.
 To revert, run `nanoctl labs disable shared-cpu-frames` and `nanoctl labs apply`.
 
+### Skip redundant Windows capture copies
+
+The optional `dxgi-skip-replay` Element skips old pixel updates that the
+current frame will overwrite. It applies to DXGI capture in CPU memory.
+Full-screen motion usually leaves no old updates to replay.
+
+With GPU capture off and the viewer disconnected, scroll in a window
+and run `nanoctl media-smoke --seconds 30 --json`. Run
+`nanoctl labs enable dxgi-skip-replay` and `nanoctl labs apply`, then repeat.
+Check `dxgi_replay_bytes_skipped` for a positive count. Compare
+`capture_copy_mean_milliseconds` on the same build. This metric now includes
+replay time with the Element both off and on. Check for stale pixels when
+moving and resizing windows. To revert, run `nanoctl labs disable dxgi-skip-replay`
+and `nanoctl labs apply`.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable

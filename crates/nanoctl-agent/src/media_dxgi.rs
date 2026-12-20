@@ -220,6 +220,7 @@ struct Duplication {
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
     damage_copy: bool,
+    skip_replay: bool,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
     /// degrading to CPU readback for the rest of the session on a single
@@ -274,7 +275,8 @@ fn replay_patch_log(
     patch_log: &PatchLog,
     buf: &mut [u8],
     dirty: &[DirtyRect],
-) {
+) -> u64 {
+    let mut skipped = 0;
     // copy_dirty reads the final desktop pixels next. Check one real rectangle
     // to keep this linear. A bounding box could include unchanged gaps.
     let overwritten = dirty
@@ -297,6 +299,7 @@ fn replay_patch_log(
                     && rect.right <= r.right as i32
                     && rect.bottom <= r.bottom as i32
             }) {
+                skipped += byte_len as u64;
                 continue;
             }
             let left = rect.left.max(0) as usize;
@@ -325,6 +328,7 @@ fn replay_patch_log(
             }
         }
     }
+    skipped
 }
 
 fn push_patch_entry(
@@ -432,6 +436,7 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        skip_replay: crate::labs::active().contains(crate::labs::DXGI_SKIP_REPLAY),
                         damage_copy: gpu_requested
                             && crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY),
                         gpu_retry: crate::windows_gpu::GpuRetry::default(),
@@ -581,8 +586,20 @@ impl Duplication {
             let log_patches = dirty_pixels * 4 < frame_len as u64;
             let (emit, logged, copy_elapsed) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
-                    replay_patch_log(self.width, buf_gen, &self.patch_log, &mut buf, &dirty);
                     let copy_started = Instant::now();
+                    let skipped = replay_patch_log(
+                        self.width,
+                        buf_gen,
+                        &self.patch_log,
+                        &mut buf,
+                        if self.skip_replay { &dirty } else { &[] },
+                    );
+                    if skipped != 0 {
+                        latest
+                            .stats
+                            .dxgi_replay_bytes_skipped
+                            .fetch_add(skipped, Ordering::Relaxed);
+                    }
                     let mut entry = log_patches.then(|| take_patch_entry(&mut self.patch_pool));
                     self.copy_dirty(&texture, rect_count, &mut buf, entry.as_mut())?;
                     (buf, entry, copy_started.elapsed())
@@ -1393,11 +1410,19 @@ mod tests {
         }]);
         let dirty = clip_dirty_rects(6, 1, &[row(0, 3), row(5, 6)]);
         let mut buf = [0; 24];
-        replay_patch_log(6, 0, &log, &mut buf, &dirty);
+        let mut baseline = buf;
+        assert_eq!(replay_patch_log(6, 0, &log, &mut baseline, &[]), 0);
+        assert_eq!(replay_patch_log(6, 0, &log, &mut buf, &dirty), 8);
         assert_eq!(buf[..8], [0; 8]);
         assert_eq!(buf[8..16], [2; 8]);
         assert_eq!(buf[16..20], [3; 4]);
         assert_eq!(buf[20..], [0; 4]);
+        for rect in dirty {
+            let range = rect.left as usize * 4..rect.right as usize * 4;
+            baseline[range.clone()].fill(9);
+            buf[range].fill(9);
+        }
+        assert_eq!(buf, baseline);
     }
 
     #[test]

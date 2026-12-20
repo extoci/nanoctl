@@ -367,6 +367,8 @@ pub struct PipelineStats {
     #[cfg(target_os = "windows")]
     dxgi_gpu_copy_bytes: AtomicU64,
     #[cfg(target_os = "windows")]
+    dxgi_replay_bytes_skipped: AtomicU64,
+    #[cfg(target_os = "windows")]
     dxgi_gpu_full_frame_bytes: AtomicU64,
     pub send_ns: AtomicU64,
     pub sample_writes: AtomicU64,
@@ -4875,6 +4877,9 @@ pub struct MediaSmokeReport {
     pub dxgi_gpu_copy_bytes: u64,
     #[cfg(target_os = "windows")]
     pub dxgi_gpu_full_frame_bytes: u64,
+    /// Logged CPU patch bytes covered by the current DXGI update.
+    #[cfg(target_os = "windows")]
+    pub dxgi_replay_bytes_skipped: u64,
     /// CPU time for readback or GPU copy submission per emitted frame.
     pub capture_copy_mean_milliseconds: f64,
     /// Mean RGBA→I420 conversion time per encoded frame (inside encode time).
@@ -5115,6 +5120,12 @@ pub fn run_smoke(
         sps_units,
         pps_units,
         per_second,
+        #[cfg(target_os = "windows")]
+        dxgi_replay_bytes_skipped: encoder
+            .latest_frame
+            .stats
+            .dxgi_replay_bytes_skipped
+            .load(Ordering::Relaxed),
         #[cfg(target_os = "windows")]
         dxgi_gpu_copy_bytes: encoder
             .latest_frame
