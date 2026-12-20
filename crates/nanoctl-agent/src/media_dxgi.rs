@@ -1102,6 +1102,7 @@ pub(super) fn start(
     // failure here takes the xcap fallback instead of a dead capture thread.
     let dup = Duplication::new(h_monitor, gpu_requested)?;
     let latest = Arc::new(LatestFrame {
+        group_damage: crate::labs::active().contains(crate::labs::DXGI_GROUP_DAMAGE),
         stats,
         ..Default::default()
     });

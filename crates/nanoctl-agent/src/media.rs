@@ -861,7 +861,7 @@ pub(super) struct DirtyRect {
     bottom: u32,
 }
 
-fn compact_dirty_rects(rects: &mut Vec<DirtyRect>) {
+fn compact_dirty_rects(rects: &mut Vec<DirtyRect>, group_damage: bool) {
     if rects.len() <= 16 {
         return;
     }
@@ -869,6 +869,26 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>) {
     let top = rects.iter().map(|rect| rect.top).min().unwrap_or(0);
     let right = rects.iter().map(|rect| rect.right).max().unwrap_or(0);
     let bottom = rects.iter().map(|rect| rect.bottom).max().unwrap_or(0);
+    if group_damage && rects.len() <= 256 {
+        // Keep the 16-rectangle bound without joining distant HUD updates.
+        // Assign by top-left corner, but include the entire rectangle even
+        // when it crosses a cell boundary.
+        let cell_width = right.saturating_sub(left).div_ceil(4).max(1);
+        let cell_height = bottom.saturating_sub(top).div_ceil(4).max(1);
+        let mut cells: [Option<DirtyRect>; 16] = [None; 16];
+        for &rect in rects.iter() {
+            let x = ((rect.left - left) / cell_width).min(3);
+            let y = ((rect.top - top) / cell_height).min(3);
+            let cell = cells[(4 * y + x) as usize].get_or_insert(rect);
+            cell.left = cell.left.min(rect.left);
+            cell.top = cell.top.min(rect.top);
+            cell.right = cell.right.max(rect.right);
+            cell.bottom = cell.bottom.max(rect.bottom);
+        }
+        rects.clear();
+        rects.extend(cells.into_iter().flatten());
+        return;
+    }
     *rects = vec![DirtyRect {
         left,
         top,
@@ -879,6 +899,7 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>) {
 
 #[derive(Default)]
 struct LatestFrame {
+    group_damage: bool,
     slot: Mutex<Option<Arc<CapturedFrame>>>,
     last: Mutex<Option<Arc<CapturedFrame>>>,
     replace_gate: Mutex<()>,
@@ -1116,7 +1137,7 @@ impl LatestFrame {
             if let Some(previous) = previous_dirty {
                 rects.extend(previous.iter().copied());
             }
-            compact_dirty_rects(&mut rects);
+            compact_dirty_rects(&mut rects, self.group_damage);
             Arc::new(rects)
         });
         let recycle = (emit_gen > 0 && !frame.raw.is_empty()).then(|| self.recycled.clone());
@@ -5977,7 +5998,7 @@ fn spawn_video_inner(
                         if let Some(dirty) = fresh.dirty_rects.as_deref() {
                             let damage = damage_since_encode.get_or_insert_with(Vec::new);
                             damage.extend(dirty.iter().copied());
-                            compact_dirty_rects(damage);
+                            compact_dirty_rects(damage, encoder.latest_frame.group_damage);
                         } else {
                             damage_since_encode = None;
                         }
@@ -8128,6 +8149,39 @@ mod tests {
             (resized_small.width, resized_small.height),
             (small.width, small.height)
         );
+    }
+
+    #[test]
+    fn grouped_damage_preserves_changes_across_skipped_captures() {
+        let mut original = Vec::new();
+        let mut grouped = Vec::new();
+        for offset in [0, 7, 18] {
+            for x in [0, 1770] {
+                for y in [0, 980] {
+                    for digit in 0..6 {
+                        let left = x + digit * 20 + offset;
+                        let rect = super::DirtyRect {
+                            left,
+                            top: y,
+                            right: left + 18,
+                            bottom: y + 32,
+                        };
+                        original.push(rect);
+                        grouped.push(rect);
+                    }
+                }
+            }
+            super::compact_dirty_rects(&mut grouped, true);
+            assert!(grouped.len() <= 16);
+        }
+        let map = |rects: &[super::DirtyRect]| {
+            super::constant_mb_map(Some(rects), 1920, 1080, 1920, 1080).unwrap()
+        };
+        let actual = map(&grouped);
+        for (&before, &after) in map(&original).iter().zip(&actual) {
+            assert!(before != 0 || after == 0);
+        }
+        assert_eq!(actual[34 * 120 + 60], 1, "center must remain unchanged");
     }
 
     #[test]
