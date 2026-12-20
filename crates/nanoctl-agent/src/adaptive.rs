@@ -854,6 +854,13 @@ impl DamagePacer {
         self.on_frame_inner(now, changed, forced_keyframe, tolerance)
     }
 
+    /// Remember damage without advancing the encode clock while the writer is busy.
+    pub(crate) fn defer_change(&mut self, now: Instant) {
+        self.pending = true;
+        self.refresh_pending = true;
+        self.last_change = Some(now);
+    }
+
     fn on_frame_inner(
         &mut self,
         now: Instant,
@@ -862,9 +869,7 @@ impl DamagePacer {
         tolerance: Duration,
     ) -> PaceAction {
         if changed {
-            self.pending = true;
-            self.refresh_pending = true;
-            self.last_change = Some(now);
+            self.defer_change(now);
         }
         let ready = self.last_encode.is_none_or(|last| {
             now.saturating_duration_since(last)
@@ -1897,6 +1902,25 @@ mod tests {
             next[index] = 0;
             assert!(frame_changed(&prev, &next));
         }
+    }
+
+    #[test]
+    fn writer_backpressure_keeps_the_last_change_until_the_next_encode_slot() {
+        let start = Instant::now();
+        let mut pacer = DamagePacer::new(120);
+        assert_eq!(pacer.on_frame(start, true, false), PaceAction::Encode);
+        let blocked = start + Duration::from_millis(2);
+        pacer.defer_change(blocked);
+        assert_eq!(pacer.on_frame(blocked, false, false), PaceAction::Skip);
+        let due = start + DamagePacer::interval(120);
+        assert_eq!(pacer.next_deadline(blocked, 120), due);
+        assert_eq!(pacer.on_frame(due, false, false), PaceAction::Encode);
+        assert_eq!(pacer.next_deadline(due, 120), blocked + REFRESH_DELAY);
+        assert_eq!(
+            pacer.on_frame(blocked + REFRESH_DELAY, false, false),
+            PaceAction::Encode
+        );
+        assert!(pacer.idle());
     }
 
     #[test]

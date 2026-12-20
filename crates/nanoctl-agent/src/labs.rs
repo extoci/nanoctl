@@ -39,6 +39,9 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(feature = "media")]
+pub(crate) const RETRY_CAPTURE: &str = "retry-capture";
+
+#[cfg(feature = "media")]
 pub(crate) const CAPPED_FPS: &str = "capped-fps";
 
 #[cfg(feature = "media")]
@@ -47,6 +50,14 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "media")]
+    Element {
+        id: RETRY_CAPTURE,
+        title: "Retry the latest screen change",
+        description: "Send the latest change when a busy video sender catches up, even if motion stops.",
+        tradeoff: "Can encode an extra frame after a network stall. Newer captures still take priority.",
+        conflicts: &[],
+    },
     #[cfg(feature = "media")]
     Element {
         id: CAPPED_FPS,
