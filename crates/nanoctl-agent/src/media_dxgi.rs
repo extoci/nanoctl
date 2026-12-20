@@ -132,6 +132,86 @@ impl Drop for OutputPermit {
     }
 }
 
+struct CaptureSurface {
+    frame: Arc<GpuTexture>,
+    // Damage since this particular texture was last copied, including frames
+    // consumed by other pool slots while an encoder held this one.
+    pending: Option<DirtyRect>,
+}
+
+fn union_damage(a: DirtyRect, b: DirtyRect) -> DirtyRect {
+    DirtyRect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn copy_gpu_frame(
+    gpu_frames: &mut Vec<CaptureSurface>,
+    device: &Arc<GpuDevice>,
+    (width, height): (u32, u32),
+    texture: &ID3D11Texture2D,
+    dirty: &[DirtyRect],
+) -> Result<(Arc<GpuTexture>, u64)> {
+    let full = DirtyRect {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // One bounded copy per frame. Read the final pixels from DXGI, so
+    // overlapping moves need no ordering or intermediate texture.
+    let damage = dirty.iter().copied().reduce(union_damage).unwrap_or(full);
+    let mut available = None;
+    for (index, surface) in gpu_frames.iter_mut().enumerate() {
+        surface.pending = Some(
+            surface
+                .pending
+                .map_or(damage, |old| union_damage(old, damage)),
+        );
+        if available.is_none()
+            && Arc::strong_count(&surface.frame) == 1
+            && surface.frame.dimensions() == (width, height)
+        {
+            available = Some(index);
+        }
+    }
+    let surface = match available {
+        Some(index) => &mut gpu_frames[index],
+        None if gpu_frames.len() < gpu_texture_capacity() => {
+            let frame = GpuTexture::new(device.clone(), width, height)?;
+            gpu_frames.push(CaptureSurface {
+                frame,
+                pending: None,
+            });
+            gpu_frames.last_mut().unwrap()
+        }
+        None => bail!("all GPU capture textures are still referenced by encoders"),
+    };
+    let region = surface
+        .pending
+        .take()
+        .filter(|rect| *rect != full)
+        .map(|rect| D3D11_BOX {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            front: 0,
+            back: 1,
+        });
+    device.copy_texture(surface.frame.texture(), texture, region.as_ref());
+    let copied = region
+        .as_ref()
+        .map_or((width, height), |r| (r.right - r.left, r.bottom - r.top));
+    Ok((
+        surface.frame.clone(),
+        u64::from(copied.0) * u64::from(copied.1) * 4,
+    ))
+}
+
 struct Duplication {
     factory: IDXGIFactory1,
     device: Arc<GpuDevice>,
@@ -146,7 +226,7 @@ struct Duplication {
     /// degrading to CPU readback for the rest of the session on a single
     /// failure paid a full-frame readback on every frame forever.
     gpu_retry: crate::windows_gpu::GpuRetry,
-    gpu_frames: Vec<Arc<GpuTexture>>,
+    gpu_frames: Vec<CaptureSurface>,
     /// Reusable scratch buffers for `GetFrameDirtyRects` / `GetFrameMoveRects`
     /// so steady-state 60/120 fps capture performs zero per-frame rect heap
     /// allocations.
@@ -422,13 +502,27 @@ impl Duplication {
             {
                 self.gpu_retry.note_attempt();
                 let copy_started = Instant::now();
-                match self.copy_gpu_frame(&texture) {
-                    Ok(gpu) => {
+                match copy_gpu_frame(
+                    &mut self.gpu_frames,
+                    &self.device,
+                    (self.width, self.height),
+                    &texture,
+                    &dirty,
+                ) {
+                    Ok((gpu, bytes)) => {
                         self.gpu_retry.note_success();
                         latest
                             .stats
                             .capture_ns
                             .fetch_add(copy_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        latest
+                            .stats
+                            .dxgi_gpu_copy_bytes
+                            .fetch_add(bytes, Ordering::Relaxed);
+                        latest.stats.dxgi_gpu_full_frame_bytes.fetch_add(
+                            u64::from(self.width) * u64::from(self.height) * 4,
+                            Ordering::Relaxed,
+                        );
                         self.emit_gen += 1;
                         self.patch_log.clear();
                         self.patch_pool.clear();
@@ -442,10 +536,11 @@ impl Duplication {
                     Err(error) => {
                         tracing::warn!(%error, "GPU capture texture unavailable; using CPU readback");
                         self.gpu_retry.note_failure(Instant::now());
-                        self.gpu_frames.clear();
                     }
                 }
             }
+            // CPU emissions leave a gap in GPU damage history.
+            self.gpu_frames.clear();
             // A recycled buffer emitted at gen g already contains the image
             // through emit g; it can be brought current iff every emit in
             // (g, emit_gen] was logged — i.e. g + 1 >= log_base.
@@ -590,6 +685,19 @@ impl Duplication {
             }
         };
 
+        // A full desktop update already includes every move destination.
+        // Skip the second driver call on full-screen motion.
+        if dirty_count == 1 {
+            let rect = self.dirty_rect_scratch[0];
+            if rect.left == 0
+                && rect.top == 0
+                && rect.right == self.width as i32
+                && rect.bottom == self.height as i32
+            {
+                return Ok(1);
+            }
+        }
+
         if self.move_rect_scratch.len() < 256 {
             self.move_rect_scratch
                 .resize(256, DXGI_OUTDUPL_MOVE_RECT::default());
@@ -629,24 +737,6 @@ impl Duplication {
             self.dirty_rect_scratch[dirty_count + i] = self.move_rect_scratch[i].DestinationRect;
         }
         Ok(total)
-    }
-
-    fn copy_gpu_frame(&mut self, texture: &ID3D11Texture2D) -> Result<Arc<GpuTexture>> {
-        let index = self.gpu_frames.iter().position(|frame| {
-            Arc::strong_count(frame) == 1 && frame.dimensions() == (self.width, self.height)
-        });
-        let index = match index {
-            Some(index) => index,
-            None if self.gpu_frames.len() < gpu_texture_capacity() => {
-                let frame = GpuTexture::new(self.device.clone(), self.width, self.height)?;
-                self.gpu_frames.push(frame);
-                self.gpu_frames.len() - 1
-            }
-            None => bail!("all GPU capture textures are still referenced by encoders"),
-        };
-        let frame = self.gpu_frames[index].clone();
-        self.device.copy_texture(frame.texture(), texture);
-        Ok(frame)
     }
 
     /// Replays the logged dirty-region pixels newer than `buf`'s generation
@@ -1096,6 +1186,52 @@ mod tests {
 
     fn replay_patches_for_test(width: u32, buf_gen: u64, log: &PatchLog, buf: &mut [u8]) {
         replay_patch_log(width, buf_gen, log, buf);
+    }
+
+    #[test]
+    fn reused_gpu_surface_includes_damage_while_held_by_encoder() -> Result<()> {
+        let Ok(device) = GpuDevice::create() else {
+            return Ok(());
+        };
+        let source = device.create_texture(64, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+        let mut pool = Vec::new();
+        let mut pixels = vec![37u8; 64 * 32 * 4];
+        let mut held = None;
+        for (i, (x, y)) in [(2, 1), (12, 4), (30, 8), (18, 19)].into_iter().enumerate() {
+            let offset = ((y * 64 + x) * 4) as usize;
+            pixels[offset] = 100 + i as u8;
+            {
+                let _guard = device.lock_context();
+                unsafe {
+                    device.context().UpdateSubresource(
+                        &source,
+                        0,
+                        None,
+                        pixels.as_ptr().cast(),
+                        64 * 4,
+                        0,
+                    );
+                }
+            }
+            if i == 3 {
+                drop(held.take());
+            }
+            let dirty = DirtyRect {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            };
+            let (frame, bytes) = copy_gpu_frame(&mut pool, &device, (64, 32), &source, &[dirty])?;
+            assert_eq!(device.read_texture(frame.texture())?, pixels);
+            if i == 0 {
+                held = Some(frame);
+            } else if i == 3 {
+                assert!(Arc::ptr_eq(&frame, &pool[0].frame));
+                assert_eq!(bytes, 19 * 16 * 4);
+            }
+        }
+        Ok(())
     }
 
     #[test]

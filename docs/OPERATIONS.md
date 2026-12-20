@@ -90,6 +90,16 @@ on. Apply each change before testing. With the viewer disconnected, run
 `capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
 `--psnr` off because it requires CPU access to the pixels.
 
+Windows starts the capture-to-encode timer after the DXGI copy step.
+Check `capture_copy_mean_milliseconds` separately. For GPU capture, this
+measures CPU time to submit the copy. The GPU can finish it later.
+
+To check how much of the desktop DXGI copies, compare `dxgi_gpu_copy_bytes`
+with `dxgi_gpu_full_frame_bytes` in the same run. Both count requested
+pixel bytes. Both are zero when the GPU capture path is inactive. Expect
+similar counts in full-screen games and fewer copied bytes when changes
+stay in one area. Use game frame times to check the impact on play.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable
