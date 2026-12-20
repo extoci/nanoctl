@@ -113,6 +113,8 @@ From the repo root, compare the three files with Python 3.
 python scripts/bench_game_frames.py local.csv stream.csv lab.csv
 ```
 
+For a different duration, match `--seconds` to PresentMon's `--timed` value.
+Each recording must be within 5% of that duration and of the other runs.
 Use one process and swap chain per file. Keep dropped frames in the CSV.
 `submitted` measures how often the game submits frames. `displayed` measures
 how long frames stay on the host screen. Higher p99 times mean longer stalls.

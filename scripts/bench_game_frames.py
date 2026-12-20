@@ -69,12 +69,17 @@ def read_trace(lines):
     }
 
 
-def compare(paths):
+def compare(paths, seconds=60):
+    if seconds <= 0:
+        raise ValueError("expected duration must be positive")
     results = {}
     for label, path in paths.items():
         try:
             with path.open(encoding="utf-8-sig", newline="") as lines:
                 results[label] = read_trace(lines)
+            actual = results[label]["seconds"]
+            if abs(actual - seconds) > seconds * 0.05:
+                raise ValueError(f"recorded {actual}s, expected {seconds}s within 5%")
         except (ValueError, csv.Error, OSError) as exc:
             raise ValueError(f"{path} - {exc}") from exc
     if len({r["game"] for r in results.values()}) != 1:
@@ -87,9 +92,12 @@ def compare(paths):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=60, help="expected capture duration (default 60)")
     for name in ("local", "stream", "lab"):
         parser.add_argument(name, type=Path)
     try:
-        print(json.dumps(compare(vars(parser.parse_args())), indent=2))
+        args = parser.parse_args()
+        paths = {"local": args.local, "stream": args.stream, "lab": args.lab}
+        print(json.dumps(compare(paths, args.seconds), indent=2))
     except ValueError as error:
         parser.error(str(error))

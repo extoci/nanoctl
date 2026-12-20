@@ -32,6 +32,15 @@ class GameFrames(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 read_trace(io.StringIO(replay() + "\n" + row))
 
+    def test_three_short_runs_cannot_pass_as_a_minute(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {name: Path(folder) / f"{name}.csv" for name in ("local", "stream", "lab")}
+            for path in paths.values():
+                path.write_text(replay(), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "expected 60s"):
+                compare(paths)
+            self.assertEqual(compare(paths, seconds=3)["lab"]["seconds"], 3)
+
     def test_rejects_mismatched_comparisons(self):
         with tempfile.TemporaryDirectory() as folder:
             local, lab = (Path(folder) / name for name in ("local.csv", "lab.csv"))
@@ -40,4 +49,4 @@ class GameFrames(unittest.TestCase):
                          "\n".join(replay().splitlines()[:-40])]:
                 lab.write_text(text, encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    compare({"local": local, "lab": lab})
+                    compare({"local": local, "lab": lab}, seconds=3)
