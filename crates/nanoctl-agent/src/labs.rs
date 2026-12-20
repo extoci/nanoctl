@@ -60,6 +60,9 @@ pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
 #[cfg(feature = "media")]
+pub(crate) const WAKE_ON_DRAIN: &str = "wake-on-drain";
+
+#[cfg(feature = "media")]
 pub(crate) const RETRY_CAPTURE: &str = "retry-capture";
 
 #[cfg(feature = "media")]
@@ -101,6 +104,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: WAKE_ON_DRAIN,
+        title: "Wake the encoder when the sender catches up",
+        description: "Retry the latest screen change as soon as the network writer takes the previous frame.",
+        tradeoff: "Includes retry-capture. Can encode an extra frame after a stall.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]

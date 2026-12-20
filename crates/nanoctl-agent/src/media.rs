@@ -4435,6 +4435,7 @@ const MAX_RECYCLED_ENCODED_CAPACITY: usize = 4 * 1024 * 1024;
 struct EncodedFrameSlot {
     codec: VideoCodec,
     frame: Mutex<Option<QueuedEncodedFrame>>,
+    drained: Option<Condvar>,
     recycled: Mutex<Vec<Vec<u8>>>,
     occupied: AtomicBool,
     ready: tokio::sync::Notify,
@@ -4452,6 +4453,7 @@ impl EncodedFrameSlot {
         Self {
             codec,
             frame: Mutex::new(None),
+            drained: None,
             recycled: Mutex::new(Vec::with_capacity(MAX_RECYCLED_ENCODED_BUFFERS)),
             occupied: AtomicBool::new(false),
             ready: tokio::sync::Notify::new(),
@@ -4478,6 +4480,19 @@ impl EncodedFrameSlot {
 
     fn is_occupied(&self) -> bool {
         self.occupied.load(Ordering::Acquire)
+    }
+
+    fn wait_for_writer(&self, timeout: Duration) -> bool {
+        let Some(drained) = &self.drained else {
+            return false;
+        };
+        // Recheck under the same mutex used by take_with_id. A drain
+        // between the occupied check and registration must not be lost.
+        let slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_slot, result) = drained
+            .wait_timeout_while(slot, timeout, |frame| frame.is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+        !result.timed_out()
     }
 
     fn replace(&self, frame: EncodedFrame) -> bool {
@@ -4563,6 +4578,10 @@ impl EncodedFrameSlot {
                     if let Some(frame) = slot.take() {
                         self.occupied.store(false, Ordering::Release);
                         let dropped = self.dropped.swap(0, Ordering::AcqRel);
+                        drop(slot);
+                        if let Some(drained) = &self.drained {
+                            drained.notify_one();
+                        }
                         return Some((frame, dropped));
                     }
                 }
@@ -5646,7 +5665,10 @@ fn spawn_video_inner(
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let worker_stopped = stopped.clone();
     let task = tokio::spawn(async move {
-        let encoded_slot = Arc::new(EncodedFrameSlot::with_codec(quality.codec));
+        let wake_on_drain = crate::labs::active().contains(crate::labs::WAKE_ON_DRAIN);
+        let mut encoded_slot = EncodedFrameSlot::with_codec(quality.codec);
+        encoded_slot.drained = wake_on_drain.then(Condvar::new);
+        let encoded_slot = Arc::new(encoded_slot);
         let (delivery_recovery, mut delivery_recovery_requests) =
             tokio::sync::watch::channel(0_u64);
         let producer_slot = EncodedFrameProducer(encoded_slot.clone());
@@ -5768,7 +5790,9 @@ fn spawn_video_inner(
                     .store(startup.fps, Ordering::Relaxed);
                 let mut viewport_bitrate_scale = 1.0;
                 let mut waiting_since = Instant::now();
-                let retry_capture = crate::labs::active().contains(crate::labs::RETRY_CAPTURE);
+                let retry_capture =
+                    wake_on_drain || crate::labs::active().contains(crate::labs::RETRY_CAPTURE);
+                let mut waiting_for_writer = false;
                 let mut next_frame_id = 0_u32;
                 loop {
                     if producer_stopped.load(Ordering::Acquire) {
@@ -5819,11 +5843,17 @@ fn spawn_video_inner(
                         && last_forced_idr.is_none_or(|at| {
                             now.saturating_duration_since(at) >= FORCED_IDR_COOLDOWN
                         });
+                    let wait_started = Instant::now();
                     let wait = if producer_slot.0.is_occupied() {
-                        // A full handoff means the writer has not consumed the
-                        // previous encoded frame. Poll it lightly instead of
-                        // running the normal zero-deadline capture loop hot.
-                        Duration::from_millis(1)
+                        if waiting_for_writer {
+                            // A changed capture is waiting. Wake on drain, then
+                            // take newer pixels before consulting the pacer.
+                            producer_slot.0.wait_for_writer(Duration::from_millis(4));
+                            Duration::ZERO
+                        } else {
+                            // Keep listening for fresh captures after submission.
+                            Duration::from_millis(1)
+                        }
                     } else if keyframe_ready && last.is_some() {
                         Duration::ZERO
                     } else if last.is_some() {
@@ -5832,7 +5862,6 @@ fn spawn_video_inner(
                         Duration::from_millis(50)
                     }
                     .min(Duration::from_millis(16));
-                    let wait_started = Instant::now();
                     let fresh = encoder
                         .latest_frame
                         .take_until_stopped(wait, &producer_stopped)?;
@@ -6039,6 +6068,7 @@ fn spawn_video_inner(
                         // A timeout after the writer drains brings no new change flag.
                         if retry_capture && changed {
                             pacer.defer_change(Instant::now());
+                            waiting_for_writer = wake_on_drain;
                         }
                         // Drop before encoding, not after. Overwriting an
                         // unsent delta would advance the encoder reference
@@ -6060,6 +6090,7 @@ fn spawn_video_inner(
                         }
                         continue;
                     }
+                    waiting_for_writer = false;
                     // Forced IDRs must be rate-limited: each one costs
                     // 50-200KB on the wire, so honoring every request or
                     // recovery notice turns congestion into a keyframe storm
@@ -8358,6 +8389,36 @@ mod tests {
         .expect_err("a stalled sample write must time out");
 
         assert!(error.to_string().contains("delivery timed out"));
+    }
+
+    #[tokio::test]
+    async fn writer_wakes_blocked_encoder_without_overwriting_references() {
+        let mut slot = EncodedFrameSlot::new();
+        slot.drained = Some(std::sync::Condvar::new());
+        let slot = std::sync::Arc::new(slot);
+        let producer = slot.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            for id in 0..64 {
+                let frame = EncodedFrame {
+                    width: 2,
+                    height: 2,
+                    bytes: vec![1],
+                };
+                assert!(producer.replace_with_keyframe(frame, Some(id), id == 0));
+                assert!(producer.wait_for_writer(std::time::Duration::from_secs(2)));
+                assert!(!producer.is_occupied());
+            }
+        });
+        for id in 0..64 {
+            let (queued, drops) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), slot.take_with_id())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(queued.frame_id, Some(id));
+            assert_eq!(drops, 0);
+        }
+        task.await.unwrap();
     }
 
     #[tokio::test]
