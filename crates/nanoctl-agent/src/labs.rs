@@ -87,7 +87,7 @@ static ELEMENTS: &[Element] = &[
         id: UDP_SEGMENTATION,
         title: "Send video packets in groups on Windows",
         description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
-        tradeoff: "Packets can arrive closer together. Unsupported connections use individual sends.",
+        tradeoff: "Packets can arrive closer together. Loss protection can wake the sender more often.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
