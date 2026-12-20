@@ -376,6 +376,7 @@ pub struct PipelineStats {
     pub native_zero_copy_encodes: AtomicU64,
     /// Native captures materialized to CPU pixels for scaling, probing, or software encode.
     pub native_cpu_fallbacks: AtomicU64,
+    shared_cpu_submissions: AtomicU64,
     pub pacer_skips: AtomicU64,
     pub backpressure_skips: AtomicU64,
     pub udp_backpressure_events: AtomicU64,
@@ -1208,6 +1209,7 @@ pub struct CaptureEncoder {
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
+    share_cpu_frames: bool,
     constant_mb_scratch: Vec<u8>,
     #[cfg(target_os = "windows")]
     gpu_recovery: crate::windows_encode_state::DeviceRecovery<
@@ -1251,6 +1253,29 @@ pub(crate) use crate::pixel_format::PixelFormat;
 #[cfg(target_os = "windows")]
 pub(crate) type GpuFrameRef = Arc<crate::windows_gpu::GpuTexture>;
 pub(crate) type RgbaFrame<'a> = crate::display::RgbaFrame<'a>;
+
+#[derive(Clone)]
+enum CpuPixels {
+    Capture(Arc<CapturedFrame>),
+    Buffer(Arc<Vec<u8>>),
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedCpuFrame {
+    pixels: CpuPixels,
+    dimensions: (u32, u32),
+}
+
+impl SharedCpuFrame {
+    fn view(&self) -> Result<RgbaFrame<'_>> {
+        let bytes = match &self.pixels {
+            CpuPixels::Capture(capture) => capture.frame.raw.as_slice(),
+            CpuPixels::Buffer(buffer) => buffer.as_slice(),
+        };
+        RgbaFrame::from_raw(self.dimensions.0, self.dimensions.1, bytes)
+            .context("invalid shared CPU frame")
+    }
+}
 
 pub(crate) trait FrameEncoder {
     fn force_keyframe(&mut self);
@@ -1296,6 +1321,14 @@ pub(crate) trait FrameEncoder {
         _constant_mb: Option<&[u8]>,
     ) -> Result<EncodedFrame> {
         self.encode_format(image, format)
+    }
+    fn encode_shared_cpu(
+        &mut self,
+        frame: &SharedCpuFrame,
+        format: PixelFormat,
+        constant_mb: Option<&[u8]>,
+    ) -> Result<EncodedFrame> {
+        self.encode_format_with_constant_mb(&frame.view()?, format, constant_mb)
     }
     /// Attempts a platform-native zero-copy encode. `Ok(None)` means this backend
     /// only accepts CPU pixels and the caller should materialize its fallback frame.
@@ -2273,6 +2306,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2316,6 +2350,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2431,7 +2466,7 @@ impl CaptureEncoder {
     #[cfg(test)]
     fn encode_captured_frame(
         &mut self,
-        captured: &CapturedFrame,
+        captured: &Arc<CapturedFrame>,
         max_width: u32,
         max_height: u32,
     ) -> Result<(EncodedFrame, TimingSample)> {
@@ -2445,7 +2480,7 @@ impl CaptureEncoder {
 
     fn encode_captured_frame_with_damage(
         &mut self,
-        captured: &CapturedFrame,
+        captured: &Arc<CapturedFrame>,
         max_width: u32,
         max_height: u32,
         dirty_rects: Option<&[DirtyRect]>,
@@ -2506,7 +2541,7 @@ impl CaptureEncoder {
 
     fn encode_captured_frame_inner(
         &mut self,
-        captured: &CapturedFrame,
+        captured: &Arc<CapturedFrame>,
         max_width: u32,
         max_height: u32,
         dirty_rects: Option<&[DirtyRect]>,
@@ -2516,7 +2551,7 @@ impl CaptureEncoder {
             format,
             captured_at,
             ..
-        } = captured;
+        } = captured.as_ref();
         #[cfg(target_os = "linux")]
         let trace_started = trace::now();
         let preprocess_started = Instant::now();
@@ -2661,47 +2696,65 @@ impl CaptureEncoder {
             }
         }
 
-        let cpu_fallback;
-        let frame = if frame.raw.is_empty()
-            && let Some(native) = captured.native.as_ref()
-        {
-            self.latest_frame
-                .stats
-                .native_cpu_fallbacks
-                .fetch_add(1, Ordering::Relaxed);
-            cpu_fallback = native.to_bgra_frame()?;
-            &cpu_fallback
+        let mut fallback = None;
+        if frame.raw.is_empty() {
+            if let Some(native) = captured.native.as_ref() {
+                self.latest_frame
+                    .stats
+                    .native_cpu_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                fallback = Some(native.to_bgra_frame()?);
+            }
+            #[cfg(target_os = "windows")]
+            if fallback.is_none()
+                && let Some(gpu) = captured.gpu.as_deref()
+            {
+                fallback = Some(Frame::new(
+                    frame.width,
+                    frame.height,
+                    gpu.device().read_texture(gpu.texture())?,
+                ));
+            }
+        }
+        let dimensions = (target_width, target_height);
+        let scaled = dimensions != (source_width, source_height);
+        let share = self.share_cpu_frames && self.encoder.selected_hardware().is_some();
+        let shared = if share {
+            let pixels = if scaled {
+                let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+                CpuPixels::Buffer(self.resizer.resize_shared(
+                    source.as_raw(),
+                    source_width,
+                    source_height,
+                    target_width,
+                    target_height,
+                )?)
+            } else if let Some(materialized) = fallback.take() {
+                CpuPixels::Buffer(Arc::new(materialized.raw))
+            } else {
+                CpuPixels::Capture(captured.clone())
+            };
+            Some(SharedCpuFrame { pixels, dimensions })
         } else {
-            frame
+            None
         };
-        #[cfg(target_os = "windows")]
-        let gpu_cpu_fallback;
-        #[cfg(target_os = "windows")]
-        let frame = if frame.raw.is_empty()
-            && let Some(gpu) = captured.gpu.as_deref()
-        {
-            gpu_cpu_fallback = Frame::new(
-                frame.width,
-                frame.height,
-                gpu.device().read_texture(gpu.texture())?,
-            );
-            &gpu_cpu_fallback
+        let image = if let Some(input) = &shared {
+            input.view()?
         } else {
-            frame
-        };
-        let source = rgba_view(frame)?;
-        let image = if target_width == source_width && target_height == source_height {
-            source
-        } else {
-            let resized = self.resizer.resize_into(
-                source.as_raw(),
-                source_width,
-                source_height,
-                target_width,
-                target_height,
-            )?;
-            ImageBuffer::from_raw(target_width, target_height, resized)
-                .context("resized capture returned an invalid RGBA frame")?
+            let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+            if scaled {
+                let resized = self.resizer.resize_into(
+                    source.as_raw(),
+                    source_width,
+                    source_height,
+                    target_width,
+                    target_height,
+                )?;
+                ImageBuffer::from_raw(target_width, target_height, resized)
+                    .context("resized capture returned an invalid RGBA frame")?
+            } else {
+                source
+            }
         };
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
@@ -2760,10 +2813,18 @@ impl CaptureEncoder {
                 target_height,
             );
         let constant_mb = use_constant_mb.then_some(self.constant_mb_scratch.as_slice());
-        let encoded = self.encoder.encode_format_with_constant_mb_inner(
-            &image,
-            *format,
-            constant_mb,
+        if shared.is_some() {
+            self.latest_frame
+                .stats
+                .shared_cpu_submissions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let encoded = self.encoder.encode_cpu_inner(
+            image.dimensions(),
+            |encoder| match &shared {
+                Some(input) => encoder.encode_shared_cpu(input, *format, constant_mb),
+                None => encoder.encode_format_with_constant_mb(&image, *format, constant_mb),
+            },
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
         )?;
@@ -3113,6 +3174,7 @@ impl EncoderBackend {
         )
     }
 
+    #[cfg(test)]
     fn encode_format_with_constant_mb_inner(
         &mut self,
         image: &ImageBuffer<impl std::ops::Deref<Target = [u8]>>,
@@ -3122,28 +3184,35 @@ impl EncoderBackend {
     ) -> Result<EncodedFrame> {
         let view = ImageBuffer::from_raw(image.width(), image.height(), image.as_raw())
             .context("invalid RGBA frame")?;
-        let image = &view;
-        if self.dimensions != image.dimensions()
+        self.encode_cpu_inner(
+            view.dimensions(),
+            |encoder| encoder.encode_format_with_constant_mb(&view, format, constant_mb),
+            #[cfg(target_os = "windows")]
+            gpu_device,
+        )
+    }
+
+    fn encode_cpu_inner(
+        &mut self,
+        dimensions: (u32, u32),
+        mut encode: impl FnMut(&mut dyn FrameEncoder) -> Result<EncodedFrame>,
+        #[cfg(target_os = "windows")] gpu_device: Option<&crate::windows_gpu::GpuDevice>,
+    ) -> Result<EncodedFrame> {
+        if self.dimensions != dimensions
             && let Some(active) = &mut self.active
         {
             active.needs_initial_idr = true;
         }
-        self.dimensions = image.dimensions();
+        self.dimensions = dimensions;
         loop {
             let active = self.active.as_mut().context("no active video encoder")?;
-            let encoded = active
-                .encoder
-                .encode_format_with_constant_mb(image, format, constant_mb)
-                .and_then(|frame| {
-                    if active.needs_initial_idr && !frame.bytes.is_empty() {
-                        crate::codec::validate_initial_access_unit(
-                            self.settings.codec,
-                            &frame.bytes,
-                        )?;
-                        active.needs_initial_idr = false;
-                    }
-                    Ok(frame)
-                });
+            let encoded = encode(active.encoder.as_mut()).and_then(|frame| {
+                if active.needs_initial_idr && !frame.bytes.is_empty() {
+                    crate::codec::validate_initial_access_unit(self.settings.codec, &frame.bytes)?;
+                    active.needs_initial_idr = false;
+                }
+                Ok(frame)
+            });
             match encoded {
                 Ok(frame) => return Ok(frame),
                 Err(error) => {
@@ -4814,6 +4883,8 @@ pub struct MediaSmokeReport {
     pub native_zero_copy_encodes: u64,
     /// Native frames that required CPU materialization before encode.
     pub native_cpu_fallbacks: u64,
+    /// CPU frames passed by reference to the native encoder worker.
+    pub shared_cpu_submissions: u64,
     /// Final adaptive-negotiation tier and cumulative tier switches (x264 only).
     pub x264_adapt_tier: Option<u8>,
     pub x264_adapt_switches: u32,
@@ -5083,6 +5154,11 @@ pub fn run_smoke(
             .latest_frame
             .stats
             .native_zero_copy_encodes
+            .load(Ordering::Relaxed),
+        shared_cpu_submissions: encoder
+            .latest_frame
+            .stats
+            .shared_cpu_submissions
             .load(Ordering::Relaxed),
         native_cpu_fallbacks: encoder
             .latest_frame
@@ -7430,6 +7506,96 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measures CPU frame handoff only, without codec work"]
+    fn benchmark_native_cpu_handoff() {
+        use super::native_encoder_owner::{Admission, NativeOwner};
+        use crate::bench_content::{BenchScene, SceneKind};
+        use std::sync::Arc;
+
+        struct Sink;
+        impl FrameEncoder for Sink {
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, _: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn encode(&mut self, frame: &super::RgbaFrame<'_>) -> anyhow::Result<EncodedFrame> {
+                let pixels = std::hint::black_box(frame.as_raw());
+                let n = pixels.len();
+                Ok(EncodedFrame {
+                    bytes: vec![pixels[0], pixels[n / 2], pixels[n - 2]],
+                    width: frame.width(),
+                    height: frame.height(),
+                })
+            }
+        }
+
+        let mut owner = NativeOwner::open_with(
+            Admission::new(|| {}),
+            "handoff",
+            Duration::from_secs(5),
+            || Ok(Box::new(Sink)),
+        )
+        .unwrap();
+        for (kind, width, height) in [
+            (SceneKind::Gaming, 1920, 1080),
+            (SceneKind::TextScroll, 3840, 2160),
+        ] {
+            let mut scene = BenchScene::new(kind, width, height, 7);
+            let dimensions = (width as u32, height as u32);
+            let full = super::DirtyRect {
+                left: 0,
+                top: 0,
+                right: dimensions.0,
+                bottom: dimensions.1,
+            };
+            let frames: Vec<_> = (0..4)
+                .map(|_| super::SharedCpuFrame {
+                    pixels: super::CpuPixels::Capture(Arc::new(benchmark_captured_frame(
+                        width,
+                        height,
+                        scene.next_frame().to_vec(),
+                        full,
+                    ))),
+                    dimensions,
+                })
+                .collect();
+            drop(scene);
+            let mut copied = Vec::new();
+            let mut shared = Vec::new();
+            for i in 0..68 {
+                let frame = &frames[i % frames.len()];
+                let view = frame.view().unwrap();
+                for share in [i % 2 == 0, i % 2 != 0] {
+                    let start = Instant::now();
+                    let output = if share {
+                        owner.encode_shared_cpu(frame, PixelFormat::Rgba, None)
+                    } else {
+                        owner.encode(&view)
+                    }
+                    .unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                    std::hint::black_box(output);
+                    if i >= 4 {
+                        if share {
+                            shared.push(elapsed);
+                        } else {
+                            copied.push(elapsed);
+                        }
+                    }
+                }
+            }
+            for (mode, mut samples) in [("copied", copied), ("shared", shared)] {
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "{kind:?} {width}x{height} {mode} p50={:.1}us p95={:.1}us",
+                    samples[samples.len() / 2],
+                    samples[samples.len() * 95 / 100]
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "timing benchmark: cargo test --release --features media media::tests::benchmark_capture_encode_hot_path -- --ignored --nocapture --test-threads=1"]
     fn benchmark_capture_encode_hot_path() {
         for (label, width, height, bitrate) in [
@@ -7464,7 +7630,8 @@ mod tests {
                 } else {
                     i420_benchmark_scene(width, height)
                 };
-                let mut captured = benchmark_captured_frame(width, height, raw, full_damage);
+                let mut captured =
+                    std::sync::Arc::new(benchmark_captured_frame(width, height, raw, full_damage));
                 const WARMUP: usize = 8;
                 const FRAMES: usize = 60;
                 let mut capture_to_encode = Vec::with_capacity(FRAMES);
@@ -7473,23 +7640,24 @@ mod tests {
                 let mut output_bytes = 0usize;
                 let mut allocation_before = (0, 0);
                 for frame in 0..WARMUP + FRAMES {
+                    let current = std::sync::Arc::get_mut(&mut captured).unwrap();
                     if workload == "gaming-pan" {
                         pan_gaming_benchmark_scene(
-                            &mut captured.frame.raw,
+                            &mut current.frame.raw,
                             width,
                             height,
                             frame + 1,
                         );
                     } else {
                         scroll_i420_benchmark_scene(
-                            &mut captured.frame.raw,
+                            &mut current.frame.raw,
                             width,
                             height,
                             0,
                             5 * (frame + 1),
                         );
                     }
-                    captured.captured_at = Instant::now();
+                    current.captured_at = Instant::now();
                     if frame == WARMUP {
                         allocation_before = crate::test_alloc::allocation_snapshot();
                     }
@@ -7755,6 +7923,7 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -7787,11 +7956,12 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
         };
-        let mut captured = super::CapturedFrame {
+        let mut captured = std::sync::Arc::new(super::CapturedFrame {
             frame: Frame::new(64, 64, vec![128; 64 * 64 * 4]),
             native: None,
             content_dimensions: None,
@@ -7803,7 +7973,7 @@ mod tests {
             #[cfg(target_os = "windows")]
             gpu: None,
             recycle: None,
-        };
+        });
         let (frame, _) = encoder.encode_captured_frame(&captured, 64, 64).unwrap();
         assert!(!frame.bytes.is_empty());
         encoder.encoder.force_keyframe();
@@ -7820,7 +7990,11 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        captured.frame.raw.clear();
+        std::sync::Arc::get_mut(&mut captured)
+            .unwrap()
+            .frame
+            .raw
+            .clear();
         assert!(encoder.encode_captured_frame(&captured, 64, 64).is_err());
     }
 
@@ -8490,6 +8664,7 @@ mod tests {
             },
             psnr: None,
             resizer: Default::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -8561,7 +8736,7 @@ mod tests {
             }
         }
 
-        let captured = super::CapturedFrame {
+        let captured = std::sync::Arc::new(super::CapturedFrame {
             frame: Frame::new(64, 64, vec![128; 64 * 64 * 4]),
             native: None,
             content_dimensions: None,
@@ -8572,7 +8747,7 @@ mod tests {
             dirty_rects: None,
             gpu: None,
             recycle: None,
-        };
+        });
         for preference in [EncoderPreference::Auto, EncoderPreference::Hardware] {
             for code in [
                 DXGI_ERROR_DEVICE_REMOVED,
@@ -8601,6 +8776,7 @@ mod tests {
                     },
                     psnr: None,
                     resizer: super::resize::RgbaResizer::default(),
+                    share_cpu_frames: false,
                     constant_mb_scratch: Vec::new(),
                     gpu_recovery: Default::default(),
                 };
@@ -8734,7 +8910,7 @@ mod tests {
             return;
         };
         let gpu = crate::windows_gpu::GpuTexture::new(device, 64, 64).unwrap();
-        let captured = super::CapturedFrame {
+        let captured = std::sync::Arc::new(super::CapturedFrame {
             frame: Frame::new(64, 64, Vec::new()),
             native: None,
             content_dimensions: None,
@@ -8745,7 +8921,7 @@ mod tests {
             dirty_rects: None,
             gpu: Some(gpu),
             recycle: None,
-        };
+        });
         let mut encoder = super::CaptureEncoder {
             recorder: None,
             forwarder: None,
@@ -8768,6 +8944,7 @@ mod tests {
             },
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -9084,43 +9261,77 @@ mod tests {
             }
         }
 
-        let admission = Admission::new(|| {});
-        probe_with(admission.clone(), "native", Duration::from_secs(5), || {
-            Ok(("native", "native"))
-        })
-        .unwrap();
-        let (release, stalled) = mpsc::channel();
-        // Thread startup is setup. Only the deliberately stalled operation uses
-        // the short deadline; setup retains the production construction budget.
-        let owner = NativeOwner::open_with(
-            admission,
-            "native",
-            super::native_encoder_owner::NATIVE_TIMEOUT,
-            move || Ok(Box::new(StalledEncoder(stalled))),
-        )
-        .unwrap()
-        .with_test_operation_timeout(Duration::from_millis(50));
-        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
-        let mut encoder = EncoderBackend {
-            active: Some(super::ActiveEncoder {
-                hardware: Some(&FAILING_HARDWARE),
-                encoder: Box::new(owner),
-                needs_initial_idr: true,
-            }),
-            remaining_hardware: &[],
-            preference: EncoderPreference::Auto,
-            settings: TEST_SETTINGS,
-            dimensions: image.dimensions(),
-            network_constrained: true,
-        };
-        // The native call still owns the original input when software re-encodes
-        // the same frame. Fallback must preserve the session settings.
-        let encoded = encoder.encode(&image).unwrap();
-        assert_decodable_idr(&encoded);
-        assert_eq!((encoded.width, encoded.height), image.dimensions());
-        assert_eq!(encoder.id(), preferred_software_id());
-        assert!(encoder.network_constrained);
-        release.send(()).unwrap();
+        for share_cpu_frames in [false, true] {
+            let admission = Admission::new(|| {});
+            probe_with(admission.clone(), "native", Duration::from_secs(5), || {
+                Ok(("native", "native"))
+            })
+            .unwrap();
+            let (release, stalled) = mpsc::channel();
+            // Thread startup is setup. Only the deliberately stalled operation uses
+            // the short deadline; setup retains the production construction budget.
+            let owner = NativeOwner::open_with(
+                admission,
+                "native",
+                super::native_encoder_owner::NATIVE_TIMEOUT,
+                move || Ok(Box::new(StalledEncoder(stalled))),
+            )
+            .unwrap()
+            .with_test_operation_timeout(Duration::from_millis(50));
+            let full = super::DirtyRect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            };
+            let captured = std::sync::Arc::new(benchmark_captured_frame(
+                64,
+                64,
+                [32, 96, 160, 255].repeat(64 * 64),
+                full,
+            ));
+            let encoder = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(owner),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: true,
+            };
+            // The native call still owns the original input when software re-encodes
+            // the same frame. Fallback must preserve the session settings.
+            let mut capture = super::CaptureEncoder {
+                recorder: None,
+                forwarder: None,
+                latest_frame: std::sync::Arc::default(),
+                display_id: String::new(),
+                encoder,
+                psnr: None,
+                resizer: super::resize::RgbaResizer::default(),
+                share_cpu_frames,
+                constant_mb_scratch: Vec::new(),
+                #[cfg(target_os = "windows")]
+                gpu_recovery: Default::default(),
+            };
+            let (encoded, _) = capture.encode_captured_frame(&captured, 64, 64).unwrap();
+            assert_eq!(
+                capture
+                    .latest_frame
+                    .stats
+                    .shared_cpu_submissions
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                u64::from(share_cpu_frames)
+            );
+            assert_decodable_idr(&encoded);
+            assert_eq!((encoded.width, encoded.height), (64, 64));
+            assert_eq!(capture.encoder.id(), preferred_software_id());
+            assert!(capture.encoder.network_constrained);
+            release.send(()).unwrap();
+        }
     }
 
     #[test]
