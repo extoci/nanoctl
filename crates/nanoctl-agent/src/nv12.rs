@@ -86,6 +86,7 @@ struct BandState {
 
 #[derive(Default)]
 struct BandWorkers {
+    caller_assist: bool,
     state: Mutex<BandState>,
     ready: Condvar,
     ready_high: Condvar,
@@ -102,13 +103,25 @@ impl BandPool {
     fn new() -> Self {
         let threads = std::thread::available_parallelism()
             .map_or(1, |count| count.get().min(MAX_CONVERT_THREADS));
-        Self::with_threads(threads)
+        #[cfg(windows)]
+        let assist = crate::labs::active().contains(crate::labs::NV12_CALLER_ASSIST);
+        #[cfg(not(windows))]
+        let assist = false;
+        Self::with_assist(threads, assist)
     }
 
+    #[cfg(test)]
     fn with_threads(threads: usize) -> Self {
+        Self::with_assist(threads, false)
+    }
+
+    fn with_assist(threads: usize, caller_assist: bool) -> Self {
         let mut pool = Self {
             caller: Mutex::new(()),
-            shared: Arc::default(),
+            shared: Arc::new(BandWorkers {
+                caller_assist,
+                ..Default::default()
+            }),
             workers: 0,
         };
         for index in 0..threads.clamp(1, MAX_CONVERT_THREADS) - 1 {
@@ -227,11 +240,19 @@ struct BandFrame<'a> {
 
 impl BandFrame<'_> {
     fn wait(&mut self) -> Option<anyhow::Error> {
-        let state = self
+        let mut state = self
             .shared
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // The encoder has finished its own band. Claim only work that a
+        // sleeping worker has not taken. Running bands still finish in place.
+        if self.shared.caller_assist {
+            while let Some(job) = state.jobs.iter_mut().find_map(Option::take) {
+                drop(state);
+                state = finish_band(self.shared, job);
+            }
+        }
         let mut state = self
             .shared
             .done
@@ -264,29 +285,35 @@ fn band_worker(shared: &BandWorkers, index: usize) {
                 .unwrap_or_else(PoisonError::into_inner);
             state.jobs[index].take().expect("worker has a job")
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(test)]
-            if job.panic {
-                panic!("injected NV12 worker panic");
-            }
-            // SAFETY: The publishing caller holds BandFrame until all jobs finish.
-            unsafe { job.convert() }
-        }))
-        .unwrap_or_else(|payload| {
-            // A custom panic payload could panic again in Drop. Do not let it
-            // kill a persistent worker and strand this or a later frame.
-            std::mem::forget(payload);
-            Err(anyhow::anyhow!("NV12 worker panicked"))
-        });
-        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(error) = result {
-            state.error = Some(error);
-        }
-        state.pending -= 1;
-        if state.pending == 0 {
+        if finish_band(shared, job).pending == 0 {
             shared.done.notify_one();
         }
     }
+}
+
+// Both callers take the job under the state mutex. Catch panics before
+// decrementing pending so the frame guard can always drain the other bands.
+fn finish_band(shared: &BandWorkers, job: BandJob) -> MutexGuard<'_, BandState> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if job.panic {
+            panic!("injected NV12 worker panic");
+        }
+        // SAFETY: The publishing caller holds BandFrame until all jobs finish.
+        unsafe { job.convert() }
+    }))
+    .unwrap_or_else(|payload| {
+        // A custom panic payload could panic again in Drop. Do not let it
+        // kill a persistent worker and strand this or a later frame.
+        std::mem::forget(payload);
+        Err(anyhow::anyhow!("NV12 worker panicked"))
+    });
+    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(error) = result {
+        state.error = Some(error);
+    }
+    state.pending -= 1;
+    state
 }
 
 #[cfg(test)]
@@ -1111,6 +1138,25 @@ mod tests {
                 full_ms / sparse_ms
             );
         }
+    }
+
+    #[test]
+    fn caller_finishes_unclaimed_bands_with_a_padded_pitch() {
+        // Only one worker can run. Leave two other bands queued to simulate
+        // workers that cannot get CPU time before the caller finishes.
+        let mut pool = super::BandPool::with_assist(2, true);
+        pool.workers = super::BASE_CONVERT_THREADS - 1;
+        let (width, height, pitch) = (1920, 1082, 2048);
+        let input = noise(width * height * 4);
+        let mut expected = vec![0xa5; pitch * height * 3 / 2];
+        let mut output = expected.clone();
+        let (y, uv) = expected.split_at_mut(pitch * height);
+        super::convert_nv12_band_strided(&input, y, uv, width, pitch, height, PixelFormat::Bgra)
+            .unwrap();
+        let (y, uv) = output.split_at_mut(pitch * height);
+        pool.convert_strided(&input, y, uv, width, pitch, height, PixelFormat::Bgra)
+            .unwrap();
+        assert_eq!(output, expected);
     }
 
     #[test]
