@@ -26,9 +26,20 @@ struct Element {
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
+
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_DAMAGE_COPY,
+        title: "Partial GPU copies for Windows capture",
+        description: "Copy the area that changed when reusing GPU textures. NVENC also needs nvenc-gpu-capture.",
+        tradeoff: "May leave stale pixels if the driver misses an update. Full-screen motion can still require a full copy.",
+        conflicts: &[],
+    },
     #[cfg(all(windows, feature = "media"))]
     Element {
         id: NVENC_GPU_CAPTURE,

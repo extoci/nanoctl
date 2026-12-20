@@ -90,6 +90,18 @@ on. Apply each change before testing. With the viewer disconnected, run
 `capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
 `--psnr` off because it requires CPU access to the pixels.
 
+#### Partial GPU copies on Windows
+
+The optional `dxgi-damage-copy` Element copies one rectangle around all
+changes since the GPU texture was last used. It also skips the move query
+when DXGI reports a full-screen update. It does not enable GPU capture.
+
+For NVENC, keep `nvenc-gpu-capture` on for both runs. First test with
+`dxgi-damage-copy` off. Then run `nanoctl labs enable dxgi-damage-copy`
+and `nanoctl labs apply`. Repeat the same desktop and game scenes. Check
+for stale pixels after scrolling or moving windows. To revert, run
+`nanoctl labs disable dxgi-damage-copy` and `nanoctl labs apply`.
+
 Windows starts the capture-to-encode timer after the DXGI copy step.
 Check `capture_copy_mean_milliseconds` separately. For GPU capture, this
 measures CPU time to submit the copy. The GPU can finish it later.

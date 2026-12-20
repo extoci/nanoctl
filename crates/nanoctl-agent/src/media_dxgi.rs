@@ -153,7 +153,7 @@ fn copy_gpu_frame(
     device: &Arc<GpuDevice>,
     (width, height): (u32, u32),
     texture: &ID3D11Texture2D,
-    dirty: &[DirtyRect],
+    dirty: Option<&[DirtyRect]>,
 ) -> Result<(Arc<GpuTexture>, u64)> {
     let full = DirtyRect {
         left: 0,
@@ -163,21 +163,19 @@ fn copy_gpu_frame(
     };
     // One bounded copy per frame. Read the final pixels from DXGI, so
     // overlapping moves need no ordering or intermediate texture.
-    let damage = dirty.iter().copied().reduce(union_damage).unwrap_or(full);
-    let mut available = None;
-    for (index, surface) in gpu_frames.iter_mut().enumerate() {
-        surface.pending = Some(
-            surface
-                .pending
-                .map_or(damage, |old| union_damage(old, damage)),
-        );
-        if available.is_none()
-            && Arc::strong_count(&surface.frame) == 1
-            && surface.frame.dimensions() == (width, height)
-        {
-            available = Some(index);
+    if let Some(rects) = dirty {
+        let damage = rects.iter().copied().reduce(union_damage).unwrap_or(full);
+        for surface in gpu_frames.iter_mut() {
+            surface.pending = Some(
+                surface
+                    .pending
+                    .map_or(damage, |old| union_damage(old, damage)),
+            );
         }
     }
+    let available = gpu_frames.iter().position(|surface| {
+        Arc::strong_count(&surface.frame) == 1 && surface.frame.dimensions() == (width, height)
+    });
     let surface = match available {
         Some(index) => &mut gpu_frames[index],
         None if gpu_frames.len() < gpu_texture_capacity() => {
@@ -221,6 +219,7 @@ struct Duplication {
     /// automatically recreated if monitor dimensions change.
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     gpu_requested: bool,
+    damage_copy: bool,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
     /// degrading to CPU readback for the rest of the session on a single
@@ -414,6 +413,8 @@ impl Duplication {
                         duplication,
                         staging: None,
                         gpu_requested,
+                        damage_copy: gpu_requested
+                            && crate::labs::active().contains(crate::labs::DXGI_DAMAGE_COPY),
                         gpu_retry: crate::windows_gpu::GpuRetry::default(),
                         gpu_frames: Vec::new(),
                         dirty_rect_scratch: vec![RECT::default(); 256],
@@ -507,7 +508,7 @@ impl Duplication {
                     &self.device,
                     (self.width, self.height),
                     &texture,
-                    &dirty,
+                    self.damage_copy.then_some(dirty.as_slice()),
                 ) {
                     Ok((gpu, bytes)) => {
                         self.gpu_retry.note_success();
@@ -687,7 +688,7 @@ impl Duplication {
 
         // A full desktop update already includes every move destination.
         // Skip the second driver call on full-screen motion.
-        if dirty_count == 1 {
+        if self.damage_copy && dirty_count == 1 {
             let rect = self.dirty_rect_scratch[0];
             if rect.left == 0
                 && rect.top == 0
@@ -1194,41 +1195,49 @@ mod tests {
             return Ok(());
         };
         let source = device.create_texture(64, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
-        let mut pool = Vec::new();
-        let mut pixels = vec![37u8; 64 * 32 * 4];
-        let mut held = None;
-        for (i, (x, y)) in [(2, 1), (12, 4), (30, 8), (18, 19)].into_iter().enumerate() {
-            let offset = ((y * 64 + x) * 4) as usize;
-            pixels[offset] = 100 + i as u8;
-            {
-                let _guard = device.lock_context();
-                unsafe {
-                    device.context().UpdateSubresource(
-                        &source,
-                        0,
-                        None,
-                        pixels.as_ptr().cast(),
-                        64 * 4,
-                        0,
-                    );
+        for enabled in [false, true] {
+            let mut pool = Vec::new();
+            let mut pixels = vec![37u8; 64 * 32 * 4];
+            let mut held = None;
+            for (i, (x, y)) in [(2, 1), (12, 4), (30, 8), (18, 19)].into_iter().enumerate() {
+                let offset = ((y * 64 + x) * 4) as usize;
+                pixels[offset] = 100 + i as u8;
+                {
+                    let _guard = device.lock_context();
+                    unsafe {
+                        device.context().UpdateSubresource(
+                            &source,
+                            0,
+                            None,
+                            pixels.as_ptr().cast(),
+                            64 * 4,
+                            0,
+                        );
+                    }
                 }
-            }
-            if i == 3 {
-                drop(held.take());
-            }
-            let dirty = DirtyRect {
-                left: x,
-                top: y,
-                right: x + 1,
-                bottom: y + 1,
-            };
-            let (frame, bytes) = copy_gpu_frame(&mut pool, &device, (64, 32), &source, &[dirty])?;
-            assert_eq!(device.read_texture(frame.texture())?, pixels);
-            if i == 0 {
-                held = Some(frame);
-            } else if i == 3 {
-                assert!(Arc::ptr_eq(&frame, &pool[0].frame));
-                assert_eq!(bytes, 19 * 16 * 4);
+                if i == 3 {
+                    drop(held.take());
+                }
+                let dirty = DirtyRect {
+                    left: x,
+                    top: y,
+                    right: x + 1,
+                    bottom: y + 1,
+                };
+                let (frame, bytes) = copy_gpu_frame(
+                    &mut pool,
+                    &device,
+                    (64, 32),
+                    &source,
+                    enabled.then_some(&[dirty]),
+                )?;
+                assert_eq!(device.read_texture(frame.texture())?, pixels);
+                if i == 0 {
+                    held = Some(frame);
+                } else if i == 3 {
+                    assert!(Arc::ptr_eq(&frame, &pool[0].frame));
+                    assert_eq!(bytes, if enabled { 19 * 16 * 4 } else { 64 * 32 * 4 });
+                }
             }
         }
         Ok(())
