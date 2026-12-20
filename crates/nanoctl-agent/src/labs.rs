@@ -32,6 +32,9 @@ pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_SKIP_REPLAY: &str = "dxgi-skip-replay";
 
+#[cfg(all(windows, feature = "media"))]
+pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
+
 #[cfg(feature = "media")]
 pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 
@@ -44,6 +47,14 @@ static ELEMENTS: &[Element] = &[
         title: "Share CPU frames with the hardware encoder",
         description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
         tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: DXGI_MAPPED_READBACK,
+        title: "Read full desktop frames directly",
+        description: "Read CPU pixels from the Windows capture buffer without first copying the entire screen.",
+        tradeoff: "Can use more staging memory. Some drivers are slower when reading mapped textures.",
         conflicts: &[],
     },
     #[cfg(all(windows, feature = "media"))]

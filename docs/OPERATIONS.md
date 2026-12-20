@@ -145,6 +145,25 @@ replay time with the Element both off and on. Check for stale pixels when
 moving and resizing windows. To revert, run `nanoctl labs disable dxgi-skip-replay`
 and `nanoctl labs apply`.
 
+### Read Windows capture buffers directly
+
+The optional `dxgi-mapped-readback` Element lets the CPU read full updates
+directly from Windows staging textures. It skips one screen copy. Small
+desktop updates and GPU-only capture keep their usual paths. The pool holds
+up to three textures (about 95 MiB at 4K). Capture uses a normal copy if all
+three are busy. Some drivers read mapped memory slowly or pad each row.
+Padded rows disable the experiment for that capture session.
+
+Disconnect the viewer and keep `nvenc-gpu-capture` off. Use the same
+`shared-cpu-frames` setting in both runs. Play a repeatable full-screen
+game replay and run `nanoctl media-smoke --seconds 30 --json`.
+Run `nanoctl labs enable dxgi-mapped-readback` and `nanoctl labs apply`,
+then repeat. Check that `dxgi_mapped_frames` increases from zero. Compare
+`capture_copy_mean_milliseconds`, `encode_p95_milliseconds` and `fresh_frames`.
+A faster capture can still cost more time in the encoder. Check for stale
+pixels when you switch back to a desktop window and resize it.
+To revert, run `nanoctl labs disable dxgi-mapped-readback` and `nanoctl labs apply`.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable
