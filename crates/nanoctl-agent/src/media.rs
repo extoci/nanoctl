@@ -47,6 +47,10 @@ pub(crate) mod trace;
 mod macos_capture;
 
 #[cfg(target_os = "windows")]
+#[path = "dxgi_readback.rs"]
+mod dxgi_readback;
+
+#[cfg(target_os = "windows")]
 #[path = "media_dxgi.rs"]
 mod media_dxgi;
 
@@ -259,11 +263,14 @@ impl NativeVideoFrame {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub(crate) type NativeVideoFrame = Arc<dxgi_readback::MappedFrame>;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[derive(Clone)]
 pub(crate) struct NativeVideoFrame;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl NativeVideoFrame {
     fn to_bgra_frame(&self) -> Result<Frame> {
         bail!("native capture frames are unavailable on this platform")
@@ -368,6 +375,8 @@ pub struct PipelineStats {
     dxgi_gpu_copy_bytes: AtomicU64,
     #[cfg(target_os = "windows")]
     dxgi_replay_bytes_skipped: AtomicU64,
+    #[cfg(target_os = "windows")]
+    dxgi_mapped_frames: AtomicU64,
     #[cfg(target_os = "windows")]
     dxgi_gpu_full_frame_bytes: AtomicU64,
     pub send_ns: AtomicU64,
@@ -893,9 +902,8 @@ struct LatestFrame {
 #[derive(Clone)]
 struct CapturedFrame {
     frame: Frame,
-    /// Zero-copy native pixel buffer when the platform capture backend can provide one.
-    /// CPU-backed captures leave this empty; native captures keep dimensions in `frame`
-    /// but leave `frame.raw` empty unless a CPU fallback materializes the pixels.
+    /// A macOS pixel buffer or a Windows read-only staging texture.
+    /// The frame carries dimensions but no owned pixels in either case.
     native: Option<NativeVideoFrame>,
     /// Unscaled display content dimensions when the capture backend scaled this
     /// frame in hardware. `None` means `frame` dimensions are the content dimensions.
@@ -935,6 +943,22 @@ impl Drop for CapturedFrame {
 }
 
 impl CapturedFrame {
+    fn cpu_pixels(&self) -> &[u8] {
+        #[cfg(target_os = "windows")]
+        if let Some(mapped) = &self.native {
+            return mapped.pixels();
+        }
+        &self.frame.raw
+    }
+
+    fn cpu_view<'a>(&'a self, fallback: Option<&'a Frame>) -> Result<RgbaFrame<'a>> {
+        if let Some(frame) = fallback {
+            return rgba_view(frame);
+        }
+        RgbaFrame::from_raw(self.frame.width, self.frame.height, self.cpu_pixels())
+            .context("display capture returned invalid CPU pixels")
+    }
+
     fn content_dimensions(&self) -> (u32, u32) {
         self.content_dimensions
             .unwrap_or((self.frame.width, self.frame.height))
@@ -1040,6 +1064,7 @@ impl LatestFrame {
         emit_gen: u64,
         dirty_rects: Option<Vec<DirtyRect>>,
         gpu: Option<GpuFrameRef>,
+        mapped: Option<NativeVideoFrame>,
     ) -> bool {
         self.replace_impl_at(
             frame,
@@ -1047,7 +1072,7 @@ impl LatestFrame {
             backend_changed,
             emit_gen,
             dirty_rects,
-            None,
+            mapped,
             None,
             Instant::now(),
             gpu,
@@ -1092,6 +1117,7 @@ impl LatestFrame {
             compact_dirty_rects(&mut rects);
             Arc::new(rects)
         });
+        let recycle = (emit_gen > 0 && !frame.raw.is_empty()).then(|| self.recycled.clone());
         let captured = Arc::new(CapturedFrame {
             frame,
             native,
@@ -1103,7 +1129,7 @@ impl LatestFrame {
             dirty_rects,
             #[cfg(target_os = "windows")]
             gpu,
-            recycle: (emit_gen > 0).then(|| self.recycled.clone()),
+            recycle,
         });
         let Ok(mut slot) = self.slot.lock() else {
             return false;
@@ -1271,7 +1297,7 @@ pub(crate) struct SharedCpuFrame {
 impl SharedCpuFrame {
     fn view(&self) -> Result<RgbaFrame<'_>> {
         let bytes = match &self.pixels {
-            CpuPixels::Capture(capture) => capture.frame.raw.as_slice(),
+            CpuPixels::Capture(capture) => capture.cpu_pixels(),
             CpuPixels::Buffer(buffer) => buffer.as_slice(),
         };
         RgbaFrame::from_raw(self.dimensions.0, self.dimensions.1, bytes)
@@ -2699,31 +2725,32 @@ impl CaptureEncoder {
         }
 
         let mut fallback = None;
-        if frame.raw.is_empty() {
-            if let Some(native) = captured.native.as_ref() {
-                self.latest_frame
-                    .stats
-                    .native_cpu_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-                fallback = Some(native.to_bgra_frame()?);
-            }
-            #[cfg(target_os = "windows")]
-            if fallback.is_none()
-                && let Some(gpu) = captured.gpu.as_deref()
-            {
-                fallback = Some(Frame::new(
-                    frame.width,
-                    frame.height,
-                    gpu.device().read_texture(gpu.texture())?,
-                ));
-            }
+        #[cfg(not(target_os = "windows"))]
+        if frame.raw.is_empty()
+            && let Some(native) = captured.native.as_ref()
+        {
+            self.latest_frame
+                .stats
+                .native_cpu_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            fallback = Some(native.to_bgra_frame()?);
+        }
+        #[cfg(target_os = "windows")]
+        if frame.raw.is_empty()
+            && let Some(gpu) = captured.gpu.as_deref()
+        {
+            fallback = Some(Frame::new(
+                frame.width,
+                frame.height,
+                gpu.device().read_texture(gpu.texture())?,
+            ));
         }
         let dimensions = (target_width, target_height);
         let scaled = dimensions != (source_width, source_height);
         let share = self.share_cpu_frames && self.encoder.selected_hardware().is_some();
         let shared = if share {
             let pixels = if scaled {
-                let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+                let source = captured.cpu_view(fallback.as_ref())?;
                 CpuPixels::Buffer(self.resizer.resize_shared(
                     source.as_raw(),
                     source_width,
@@ -2743,7 +2770,7 @@ impl CaptureEncoder {
         let image = if let Some(input) = &shared {
             input.view()?
         } else {
-            let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+            let source = captured.cpu_view(fallback.as_ref())?;
             if scaled {
                 let resized = self.resizer.resize_into(
                     source.as_raw(),
@@ -4880,6 +4907,9 @@ pub struct MediaSmokeReport {
     /// Logged CPU patch bytes covered by the current DXGI update.
     #[cfg(target_os = "windows")]
     pub dxgi_replay_bytes_skipped: u64,
+    /// Full updates handed off as mapped BGRA textures instead of CPU copies.
+    #[cfg(target_os = "windows")]
+    pub dxgi_mapped_frames: u64,
     /// CPU time for readback or GPU copy submission per emitted frame.
     pub capture_copy_mean_milliseconds: f64,
     /// Mean RGBA→I420 conversion time per encoded frame (inside encode time).
@@ -5120,6 +5150,12 @@ pub fn run_smoke(
         sps_units,
         pps_units,
         per_second,
+        #[cfg(target_os = "windows")]
+        dxgi_mapped_frames: encoder
+            .latest_frame
+            .stats
+            .dxgi_mapped_frames
+            .load(Ordering::Relaxed),
         #[cfg(target_os = "windows")]
         dxgi_replay_bytes_skipped: encoder
             .latest_frame

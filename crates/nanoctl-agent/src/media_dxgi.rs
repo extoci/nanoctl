@@ -71,7 +71,12 @@ impl PatchEntry {
 
 /// Dirty-region pixels of a contiguous run of small-dirty emits.
 type PatchLog = std::collections::VecDeque<PatchEntry>;
-type AcquiredFrame = (Frame, Vec<DirtyRect>, Option<Arc<GpuTexture>>);
+type AcquiredFrame = (
+    Frame,
+    Vec<DirtyRect>,
+    Option<Arc<GpuTexture>>,
+    Option<super::NativeVideoFrame>,
+);
 
 static ACTIVE_OUTPUTS: OnceLock<(Mutex<HashSet<usize>>, Condvar)> = OnceLock::new();
 
@@ -221,6 +226,7 @@ struct Duplication {
     gpu_requested: bool,
     damage_copy: bool,
     skip_replay: bool,
+    readback: Option<super::dxgi_readback::ReadbackPool>,
     /// Bounded retry state for GPU capture-copy failures. Texture
     /// allocation/copy errors are often transient resource pressure;
     /// degrading to CPU readback for the rest of the session on a single
@@ -403,6 +409,36 @@ fn select_recycled_buffer(
     }
 }
 
+pub(super) fn create_readback_texture(
+    device: &GpuDevice,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D> {
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe {
+        device
+            .device()
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+    }
+    let staging = staging.context("staging texture creation failed")?;
+    Ok(staging)
+}
+
 impl Duplication {
     fn new(h_monitor: HMONITOR, gpu_requested: bool) -> Result<Self> {
         Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?, gpu_requested)
@@ -432,6 +468,9 @@ impl Duplication {
                         (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
                     return Ok(Self {
                         factory,
+                        readback: crate::labs::active()
+                            .contains(crate::labs::DXGI_MAPPED_READBACK)
+                            .then(|| super::dxgi_readback::ReadbackPool::new(device.clone())),
                         device,
                         duplication,
                         staging: None,
@@ -556,6 +595,7 @@ impl Duplication {
                             Frame::new(self.width, self.height, Vec::new()),
                             dirty,
                             Some(gpu),
+                            None,
                         )));
                     }
                     Err(error) => {
@@ -566,16 +606,7 @@ impl Duplication {
             }
             // CPU emissions leave a gap in GPU damage history.
             self.gpu_frames.clear();
-            // A recycled buffer emitted at gen g already contains the image
-            // through emit g; it can be brought current iff every emit in
-            // (g, emit_gen] was logged — i.e. g + 1 >= log_base.
             let frame_len = self.width as usize * self.height as usize * 4;
-            let recycled = select_recycled_buffer(
-                latest.take_recycled(),
-                frame_len,
-                self.log_base,
-                self.emit_gen,
-            );
             let dirty_pixels: u64 = self.dirty_rect_scratch[..rect_count]
                 .iter()
                 .map(|r| {
@@ -584,6 +615,50 @@ impl Duplication {
                 })
                 .sum();
             let log_patches = dirty_pixels * 4 < frame_len as u64;
+            // Keep the existing sparse path for desktop updates. Only attempt
+            // direct readback when the patch history would be discarded anyway.
+            if !log_patches && let Some(pool) = &mut self.readback {
+                let started = Instant::now();
+                match pool.acquire(&texture) {
+                    Ok(Some(mapped)) => {
+                        latest
+                            .stats
+                            .capture_ns
+                            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        latest
+                            .stats
+                            .dxgi_mapped_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.emit_gen += 1;
+                        self.patch_log.clear();
+                        self.patch_pool.clear();
+                        self.log_base = self.emit_gen + 1;
+                        return Ok(Some((
+                            Frame::new(self.width, self.height, Vec::new()),
+                            dirty,
+                            None,
+                            Some(mapped),
+                        )));
+                    }
+                    Ok(None) => {} // All slots are in use. Copy this frame normally.
+                    Err(error)
+                        if crate::windows_gpu::is_device_lost(&error, Some(&self.device)) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Mapped readback unavailable. Using CPU copies for this capture session");
+                        self.readback = None;
+                    }
+                }
+            }
+            // Reuse old pixels only if the log covers every intervening frame.
+            let recycled = select_recycled_buffer(
+                latest.take_recycled(),
+                frame_len,
+                self.log_base,
+                self.emit_gen,
+            );
             let (emit, logged, copy_elapsed) = match recycled {
                 Some(RecycledFrame::DirtyPatchable { buf_gen, mut buf }) => {
                     let copy_started = Instant::now();
@@ -651,6 +726,7 @@ impl Duplication {
                 Frame::new(self.width, self.height, emit),
                 dirty,
                 None,
+                None,
             )))
         })();
         unsafe {
@@ -666,28 +742,7 @@ impl Duplication {
         {
             return Ok(tex.clone());
         }
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: self.width,
-            Height: self.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        unsafe {
-            self.device
-                .device()
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-        }
-        let staging = staging.context("staging texture creation failed")?;
+        let staging = create_readback_texture(&self.device, self.width, self.height)?;
         self.staging = Some((self.width, self.height, staging.clone()));
         Ok(staging)
     }
@@ -1130,7 +1185,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         };
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
-            Ok(Some((frame, dirty, gpu))) => {
+            Ok(Some((frame, dirty, gpu, mapped))) => {
                 recovery_budget.record_healthy_capture();
                 starvation_since = None;
                 // Backend-verified change: producer skips the memcmp.
@@ -1141,6 +1196,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                     emit_gen,
                     Some(dirty),
                     gpu,
+                    mapped,
                 ) {
                     return;
                 }
@@ -1303,7 +1359,7 @@ mod tests {
             );
         } else {
             assert_eq!(
-                captured.frame.raw.len(),
+                captured.cpu_pixels().len(),
                 captured.frame.width as usize * captured.frame.height as usize * 4
             );
         }
