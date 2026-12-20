@@ -82,3 +82,14 @@ audio, controller buttons, and recovery after a network interruption.
 
 The standalone `Benchmark/av1-video-toolbox-proof.swift` checks actual AV1
 VideoToolbox availability on Apple hardware. It does not install the app.
+
+## Lab for H.264 and HEVC frame scanning
+
+In Xcode, edit the Nanoctl scheme. Under Run > Arguments, set the environment
+variable `NANOCTL_FAST_ANNEX_B` to `1` and restart the app. Remove the variable
+to restore the default scan. AV1 does not use this setting.
+
+For a device comparison, use a Release build and the same host, codec,
+bitrate and scene in both runs. Compare CPU time in
+`VTDecoder.annexBNalRanges` with Instruments. Check dropped frames and
+decode time separately. The scan runs before VideoToolbox accepts the frame.
