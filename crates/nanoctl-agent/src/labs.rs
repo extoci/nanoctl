@@ -29,9 +29,20 @@ pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
 #[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_DAMAGE_COPY: &str = "dxgi-damage-copy";
 
+#[cfg(feature = "media")]
+pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
+
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(feature = "media")]
+    Element {
+        id: SHARED_CPU_FRAMES,
+        title: "Share CPU frames with the hardware encoder",
+        description: "Skip a full frame copy when the hardware encoder receives pixels from system memory.",
+        tradeoff: "A stalled encoder can hold a frame in memory until it finishes. GPU-only frames are unaffected.",
+        conflicts: &[],
+    },
     #[cfg(all(windows, feature = "media"))]
     Element {
         id: DXGI_DAMAGE_COPY,

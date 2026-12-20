@@ -112,6 +112,24 @@ pixel bytes. Both are zero when the GPU capture path is inactive. Expect
 similar counts in full-screen games and fewer copied bytes when changes
 stay in one area. Use game frame times to check the impact on play.
 
+### Share CPU frames with the hardware encoder
+
+The optional `shared-cpu-frames` Element lets the hardware encoder read
+the same pixels as the capture or resize worker. It is off by default.
+If an encoder times out, it can keep that buffer until it stops reading.
+The next frame can use another buffer. Software encoding and frames
+that stay on the GPU do not use this Element.
+
+For an NVENC comparison, leave `nvenc-gpu-capture` off in both runs.
+Disconnect the viewer, then run
+`nanoctl media-smoke --seconds 30 --require-hardware --json`.
+Run `nanoctl labs enable shared-cpu-frames` and `nanoctl labs apply`.
+Repeat the test with the same scene, resolution and backend.
+Check that `shared_cpu_submissions` changes from zero to a positive count.
+If both counts are zero, the test did not exercise the Element.
+Compare `encode_p95_milliseconds` and `fresh_frames` across runs.
+To revert, run `nanoctl labs disable shared-cpu-frames` and `nanoctl labs apply`.
+
 ### Add an Element
 
 Register a boolean Element in `crates/nanoctl-agent/src/labs.rs`. Use a stable

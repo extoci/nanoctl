@@ -376,6 +376,7 @@ pub struct PipelineStats {
     pub native_zero_copy_encodes: AtomicU64,
     /// Native captures materialized to CPU pixels for scaling, probing, or software encode.
     pub native_cpu_fallbacks: AtomicU64,
+    shared_cpu_submissions: AtomicU64,
     pub pacer_skips: AtomicU64,
     pub backpressure_skips: AtomicU64,
     pub udp_backpressure_events: AtomicU64,
@@ -1208,6 +1209,7 @@ pub struct CaptureEncoder {
     /// In-process decode-and-compare probe used by `media-smoke` to report PSNR.
     psnr: Option<PsnrProbe>,
     resizer: resize::RgbaResizer,
+    share_cpu_frames: bool,
     constant_mb_scratch: Vec<u8>,
     #[cfg(target_os = "windows")]
     gpu_recovery: crate::windows_encode_state::DeviceRecovery<
@@ -2304,6 +2306,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2347,6 +2350,7 @@ impl CaptureEncoder {
             encoder,
             psnr: None,
             resizer: resize::RgbaResizer::default(),
+            share_cpu_frames: crate::labs::active().contains(crate::labs::SHARED_CPU_FRAMES),
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -2712,25 +2716,46 @@ impl CaptureEncoder {
                 ));
             }
         }
-        let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
-        let pixels = if (target_width, target_height) != (source_width, source_height) {
-            CpuPixels::Buffer(self.resizer.resize_shared(
-                source.as_raw(),
-                source_width,
-                source_height,
-                target_width,
-                target_height,
-            )?)
-        } else if let Some(materialized) = fallback {
-            CpuPixels::Buffer(Arc::new(materialized.raw))
+        let dimensions = (target_width, target_height);
+        let scaled = dimensions != (source_width, source_height);
+        let share = self.share_cpu_frames && self.encoder.selected_hardware().is_some();
+        let shared = if share {
+            let pixels = if scaled {
+                let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+                CpuPixels::Buffer(self.resizer.resize_shared(
+                    source.as_raw(),
+                    source_width,
+                    source_height,
+                    target_width,
+                    target_height,
+                )?)
+            } else if let Some(materialized) = fallback.take() {
+                CpuPixels::Buffer(Arc::new(materialized.raw))
+            } else {
+                CpuPixels::Capture(captured.clone())
+            };
+            Some(SharedCpuFrame { pixels, dimensions })
         } else {
-            CpuPixels::Capture(captured.clone())
+            None
         };
-        let input = SharedCpuFrame {
-            pixels,
-            dimensions: (target_width, target_height),
+        let image = if let Some(input) = &shared {
+            input.view()?
+        } else {
+            let source = rgba_view(fallback.as_ref().unwrap_or(frame))?;
+            if scaled {
+                let resized = self.resizer.resize_into(
+                    source.as_raw(),
+                    source_width,
+                    source_height,
+                    target_width,
+                    target_height,
+                )?;
+                ImageBuffer::from_raw(target_width, target_height, resized)
+                    .context("resized capture returned an invalid RGBA frame")?
+            } else {
+                source
+            }
         };
-        let image = input.view()?;
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             bail!("captured display dimensions must be non-zero and even");
@@ -2788,9 +2813,18 @@ impl CaptureEncoder {
                 target_height,
             );
         let constant_mb = use_constant_mb.then_some(self.constant_mb_scratch.as_slice());
+        if shared.is_some() {
+            self.latest_frame
+                .stats
+                .shared_cpu_submissions
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let encoded = self.encoder.encode_cpu_inner(
             image.dimensions(),
-            |encoder| encoder.encode_shared_cpu(&input, *format, constant_mb),
+            |encoder| match &shared {
+                Some(input) => encoder.encode_shared_cpu(input, *format, constant_mb),
+                None => encoder.encode_format_with_constant_mb(&image, *format, constant_mb),
+            },
             #[cfg(target_os = "windows")]
             captured.gpu.as_deref().map(|gpu| gpu.device().as_ref()),
         )?;
@@ -4849,6 +4883,8 @@ pub struct MediaSmokeReport {
     pub native_zero_copy_encodes: u64,
     /// Native frames that required CPU materialization before encode.
     pub native_cpu_fallbacks: u64,
+    /// CPU frames passed by reference to the native encoder worker.
+    pub shared_cpu_submissions: u64,
     /// Final adaptive-negotiation tier and cumulative tier switches (x264 only).
     pub x264_adapt_tier: Option<u8>,
     pub x264_adapt_switches: u32,
@@ -5118,6 +5154,11 @@ pub fn run_smoke(
             .latest_frame
             .stats
             .native_zero_copy_encodes
+            .load(Ordering::Relaxed),
+        shared_cpu_submissions: encoder
+            .latest_frame
+            .stats
+            .shared_cpu_submissions
             .load(Ordering::Relaxed),
         native_cpu_fallbacks: encoder
             .latest_frame
@@ -7882,6 +7923,7 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -7914,6 +7956,7 @@ mod tests {
             .unwrap(),
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             #[cfg(target_os = "windows")]
             gpu_recovery: Default::default(),
@@ -8621,6 +8664,7 @@ mod tests {
             },
             psnr: None,
             resizer: Default::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -8732,6 +8776,7 @@ mod tests {
                     },
                     psnr: None,
                     resizer: super::resize::RgbaResizer::default(),
+                    share_cpu_frames: false,
                     constant_mb_scratch: Vec::new(),
                     gpu_recovery: Default::default(),
                 };
@@ -8899,6 +8944,7 @@ mod tests {
             },
             psnr: None,
             resizer: super::resize::RgbaResizer::default(),
+            share_cpu_frames: false,
             constant_mb_scratch: Vec::new(),
             gpu_recovery: Default::default(),
         };
@@ -9215,43 +9261,77 @@ mod tests {
             }
         }
 
-        let admission = Admission::new(|| {});
-        probe_with(admission.clone(), "native", Duration::from_secs(5), || {
-            Ok(("native", "native"))
-        })
-        .unwrap();
-        let (release, stalled) = mpsc::channel();
-        // Thread startup is setup. Only the deliberately stalled operation uses
-        // the short deadline; setup retains the production construction budget.
-        let owner = NativeOwner::open_with(
-            admission,
-            "native",
-            super::native_encoder_owner::NATIVE_TIMEOUT,
-            move || Ok(Box::new(StalledEncoder(stalled))),
-        )
-        .unwrap()
-        .with_test_operation_timeout(Duration::from_millis(50));
-        let image = RgbaImage::from_pixel(64, 64, Rgba([32, 96, 160, 255]));
-        let mut encoder = EncoderBackend {
-            active: Some(super::ActiveEncoder {
-                hardware: Some(&FAILING_HARDWARE),
-                encoder: Box::new(owner),
-                needs_initial_idr: true,
-            }),
-            remaining_hardware: &[],
-            preference: EncoderPreference::Auto,
-            settings: TEST_SETTINGS,
-            dimensions: image.dimensions(),
-            network_constrained: true,
-        };
-        // The native call still owns the original input when software re-encodes
-        // the same frame. Fallback must preserve the session settings.
-        let encoded = encoder.encode(&image).unwrap();
-        assert_decodable_idr(&encoded);
-        assert_eq!((encoded.width, encoded.height), image.dimensions());
-        assert_eq!(encoder.id(), preferred_software_id());
-        assert!(encoder.network_constrained);
-        release.send(()).unwrap();
+        for share_cpu_frames in [false, true] {
+            let admission = Admission::new(|| {});
+            probe_with(admission.clone(), "native", Duration::from_secs(5), || {
+                Ok(("native", "native"))
+            })
+            .unwrap();
+            let (release, stalled) = mpsc::channel();
+            // Thread startup is setup. Only the deliberately stalled operation uses
+            // the short deadline; setup retains the production construction budget.
+            let owner = NativeOwner::open_with(
+                admission,
+                "native",
+                super::native_encoder_owner::NATIVE_TIMEOUT,
+                move || Ok(Box::new(StalledEncoder(stalled))),
+            )
+            .unwrap()
+            .with_test_operation_timeout(Duration::from_millis(50));
+            let full = super::DirtyRect {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            };
+            let captured = std::sync::Arc::new(benchmark_captured_frame(
+                64,
+                64,
+                [32, 96, 160, 255].repeat(64 * 64),
+                full,
+            ));
+            let encoder = EncoderBackend {
+                active: Some(super::ActiveEncoder {
+                    hardware: Some(&FAILING_HARDWARE),
+                    encoder: Box::new(owner),
+                    needs_initial_idr: true,
+                }),
+                remaining_hardware: &[],
+                preference: EncoderPreference::Auto,
+                settings: TEST_SETTINGS,
+                dimensions: (64, 64),
+                network_constrained: true,
+            };
+            // The native call still owns the original input when software re-encodes
+            // the same frame. Fallback must preserve the session settings.
+            let mut capture = super::CaptureEncoder {
+                recorder: None,
+                forwarder: None,
+                latest_frame: std::sync::Arc::default(),
+                display_id: String::new(),
+                encoder,
+                psnr: None,
+                resizer: super::resize::RgbaResizer::default(),
+                share_cpu_frames,
+                constant_mb_scratch: Vec::new(),
+                #[cfg(target_os = "windows")]
+                gpu_recovery: Default::default(),
+            };
+            let (encoded, _) = capture.encode_captured_frame(&captured, 64, 64).unwrap();
+            assert_eq!(
+                capture
+                    .latest_frame
+                    .stats
+                    .shared_cpu_submissions
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                u64::from(share_cpu_frames)
+            );
+            assert_decodable_idr(&encoded);
+            assert_eq!((encoded.width, encoded.height), (64, 64));
+            assert_eq!(capture.encoder.id(), preferred_software_id());
+            assert!(capture.encoder.network_constrained);
+            release.send(()).unwrap();
+        }
     }
 
     #[test]
