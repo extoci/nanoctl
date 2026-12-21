@@ -12,6 +12,18 @@ const SEVERE_QUEUE_EXCESS: Duration = Duration::from_millis(250);
 const MIN_BITRATE_KBPS: u32 = 250;
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
 const SLOW_PROBE_GAIN: f64 = 1.08;
+/// Stop raising the bitrate once round trips grow by this much. Our own
+/// packets are starting to queue.
+const PROBE_QUEUE_LIMIT: Duration = Duration::from_millis(20);
+/// RTT spread can hide a queue only up to this size. A queue that is still
+/// building also spreads the RTT samples.
+const MAX_JITTER_ALLOWANCE: Duration = Duration::from_millis(60);
+/// Share of the estimated link rate that video may target.
+const LINK_SHARE: f64 = 0.9;
+const LINK_PROBE_GAIN: f64 = 1.01;
+const LINK_EVENT: Duration = Duration::from_secs(3);
+const LINK_ESTIMATE_HOLD: Duration = Duration::from_secs(10);
+const LINK_ESTIMATE_FAST: Duration = Duration::from_secs(30);
 pub const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug)]
@@ -117,7 +129,20 @@ struct CongestionCut {
     rate_before: f64,
 }
 
+/// The send rate at which the link last started to queue or drop video.
+#[derive(Clone, Copy)]
+struct LinkEstimate {
+    kbps: f64,
+    target: f64,
+    at: Instant,
+    updated: Instant,
+}
+
 pub struct RateController {
+    link: Option<LinkEstimate>,
+    /// Largest share of the target that video used when the link filled up.
+    /// Calm scenes use much less than heavy ones.
+    peak_utilization: f64,
     pub(crate) recover_capped_fps: bool,
     ceiling: u32,
     max_fps: u16,
@@ -152,6 +177,8 @@ impl RateController {
         let max_fps = max_fps.max(1);
         let fps = Self::tier(initial as f64, max_fps);
         Self {
+            link: None,
+            peak_utilization: 0.0,
             recover_capped_fps: false,
             ceiling: ceiling_kbps,
             max_fps,
@@ -446,7 +473,8 @@ impl RateController {
                 .fold((rtt, rtt), |(min, max), (_, rtt)| {
                     (min.min(*rtt), max.max(*rtt))
                 });
-            filtered.saturating_sub(baseline) > queue_limit.max(max - min)
+            filtered.saturating_sub(baseline)
+                > queue_limit.max((max - min).min(MAX_JITTER_ALLOWANCE))
         };
         let standing_overload = filtered >= SEVERE_STANDING_RTT;
         let raw_excess = filtered.saturating_sub(baseline);
@@ -566,6 +594,10 @@ impl RateController {
             self.last_congestion = None;
             self.congestion_rate = None;
         }
+        // Loss without a queue can be random Wi-Fi loss, which says nothing
+        // about how much the link can carry.
+        let queued = delay_cut || (loss_cut && delay.excess > PROBE_QUEUE_LIMIT);
+        self.update_link(sample.at, queued, clean_for);
         let loss_factor = loss_cut.then(|| (0.82 - 0.35 * loss).clamp(0.55, 0.85));
         let delay_factor = delay_cut.then(|| {
             if delay.excess >= Duration::from_secs(1) {
@@ -692,6 +724,13 @@ impl RateController {
                 self.rate = cap;
             }
         }
+        if self.rate > previous_rate {
+            if delay.excess > PROBE_QUEUE_LIMIT.max(delay.baseline.unwrap_or_default() / 4) {
+                self.rate = previous_rate;
+            } else if let Some(limit) = self.link_limit() {
+                self.rate = self.rate.min(limit.max(previous_rate));
+            }
+        }
         self.rate = self.rate.clamp(
             self.ceiling.min(MIN_BITRATE_KBPS) as f64,
             self.ceiling as f64,
@@ -776,6 +815,53 @@ impl RateController {
         } else {
             None
         }
+    }
+
+    /// Remembers what the link carried when it became congested. The estimate
+    /// holds for a while, then grows so a faster link is found again.
+    fn update_link(&mut self, at: Instant, congested: bool, clean_for: Duration) {
+        let Some(sent) = self.send_kbps else { return };
+        let target = self.rate * self.rate_scale;
+        if congested {
+            if let Some(link) = &self.link
+                && at.duration_since(link.at) < LINK_EVENT
+            {
+                // Still the same event. The rate has been cut since, so compare
+                // with the target that filled the link.
+                self.peak_utilization = self.peak_utilization.max((sent / link.target).min(1.0));
+            } else if sent >= target * 0.5 {
+                self.peak_utilization = self.peak_utilization.max((sent / target).min(1.0));
+                self.link = Some(LinkEstimate {
+                    kbps: sent.min(target),
+                    target,
+                    at,
+                    updated: at,
+                });
+            }
+            return;
+        }
+        let Some(link) = &mut self.link else { return };
+        if clean_for >= Duration::from_secs(3) {
+            let age = at.duration_since(link.at);
+            let seconds = at.duration_since(link.updated).as_secs_f64().min(2.0);
+            if age >= LINK_ESTIMATE_FAST {
+                link.kbps *= SLOW_PROBE_GAIN.powf(seconds);
+            } else if age >= LINK_ESTIMATE_HOLD {
+                link.kbps *= LINK_PROBE_GAIN.powf(seconds);
+            }
+        }
+        link.updated = at;
+        if link.kbps * LINK_SHARE >= f64::from(self.ceiling) {
+            self.link = None;
+            self.peak_utilization = 0.0;
+        }
+    }
+
+    /// The highest target whose heaviest scenes still fit the link.
+    fn link_limit(&self) -> Option<f64> {
+        let link = self.link?;
+        let utilization = self.peak_utilization.max(0.5) * self.rate_scale;
+        Some((link.kbps * LINK_SHARE / utilization).max(self.quality_recovery_floor()))
     }
 
     fn probe_gain(rtt: Option<Duration>) -> f64 {
@@ -2222,6 +2308,9 @@ mod tests {
     enum Workload {
         Gaming,
         Scrolling,
+        /// Calm scenes that use half the bitrate budget, then heavy ones that
+        /// use all of it. The encoder cannot save up the unused budget.
+        GameScenes,
     }
 
     impl Workload {
@@ -2240,6 +2329,10 @@ mod tests {
                         0.4
                     }
                 }
+                Self::GameScenes => {
+                    let scene = if frame % 900 < 720 { 0.55 } else { 1.0 };
+                    scene * [0.7, 1.1, 0.8, 1.3, 1.0, 1.1][frame as usize % 6]
+                }
             };
             motion * 116.0 / 119.0
         }
@@ -2254,6 +2347,9 @@ mod tests {
         WifiTransientLoss,
         CellularFluctuating,
         Bufferbloat,
+        /// Taken from a real session: 11 Mbps, 51ms RTT and about 200ms of
+        /// router buffer, with the default 100 Mbps ceiling.
+        SlowHomeUplink,
     }
 
     impl LinkScenario {
@@ -2288,6 +2384,7 @@ mod tests {
                     }
                 }
                 Self::Bufferbloat => 2_000.0,
+                Self::SlowHomeUplink => 11_000.0,
                 _ => 40_000.0,
             }
         }
@@ -2297,6 +2394,7 @@ mod tests {
                 Self::CleanGigabitLan => 1,
                 Self::CellularContention | Self::CellularFluctuating => 60,
                 Self::Bufferbloat => 80,
+                Self::SlowHomeUplink => 51,
                 _ => 25,
             }
         }
@@ -2306,13 +2404,14 @@ mod tests {
                 Self::CleanGigabitLan => 50_000,
                 Self::WifiTransientLoss | Self::CellularFluctuating => 30_000,
                 Self::Bufferbloat => 8_000,
+                Self::SlowHomeUplink => 100_000,
                 _ => 20_000,
             }
         }
 
         fn initial_rate_kbps(self) -> Option<u32> {
             match self {
-                Self::CleanGigabitLan => None,
+                Self::CleanGigabitLan | Self::SlowHomeUplink => None,
                 Self::WifiTransientLoss => Some(24_000),
                 Self::CellularFluctuating => Some(4_000),
                 Self::Bufferbloat => Some(2_000),
@@ -2325,6 +2424,20 @@ mod tests {
                 // A one-second standing cross-traffic queue on the 2Mbps link.
                 Self::Bufferbloat => 2_000.0,
                 _ => 0.0,
+            }
+        }
+
+        fn duration_ms(self) -> u64 {
+            match self {
+                Self::SlowHomeUplink => 300_000,
+                _ => 60_000,
+            }
+        }
+
+        fn buffer_kbits(self) -> f64 {
+            match self {
+                Self::SlowHomeUplink => 2_200.0,
+                _ => 3_200.0,
             }
         }
 
@@ -2432,6 +2545,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn benchmark_game_on_a_slow_home_uplink_keeps_the_queue_short() {
+        let metrics = closed_loop_video(LinkScenario::SlowHomeUplink, Workload::GameScenes);
+        let mut queues: Vec<f64> = metrics.timeline.iter().map(|sample| sample.3).collect();
+        queues.sort_by(f64::total_cmp);
+        let p95 = queues[queues.len() * 95 / 100];
+        let over_50 =
+            queues.iter().filter(|queue| **queue > 50.0).count() as f64 / queues.len() as f64;
+        let mean = metrics
+            .timeline
+            .iter()
+            .skip(200)
+            .map(|s| f64::from(s.1))
+            .sum::<f64>()
+            / (metrics.timeline.len() - 200) as f64;
+        println!(
+            "game on slow uplink: queue p50={:.0}ms p95={p95:.0}ms max={:.0}ms, over 50ms {:.0}% of the time, mean target={mean:.0}kbps, lost={}",
+            queues[queues.len() / 2],
+            queues[queues.len() - 1],
+            over_50 * 100.0,
+            metrics.total_lost,
+        );
+        // Before link estimates: p95 192ms, over 50ms 15% of the time, 857 lost.
+        assert!(p95 < 60.0, "standing queue adds input delay: {p95}ms");
+        assert!(over_50 < 0.06, "queue too often: {over_50}");
+        assert!(metrics.total_lost < 150, "lost {}", metrics.total_lost);
+        assert!(mean > 9_500.0, "wasted bandwidth: {mean}");
     }
 
     #[test]
@@ -2576,7 +2718,7 @@ mod tests {
         let mut timeline = Vec::new();
         let mut peak_rtt_ms = 0;
         let base_rtt = scenario.base_rtt_ms();
-        for ms in 0..60_000 {
+        for ms in 0..scenario.duration_ms() {
             let at = start + Duration::from_millis(ms);
             if ms as f64 >= next_frame_ms {
                 let kbits = f64::from(applied.bitrate_kbps) / f64::from(applied.fps)
@@ -2600,7 +2742,7 @@ mod tests {
                 tokens -= packet;
                 frame.kbits -= packet;
                 sent_kbits += packet;
-                let admitted = if queue_kbits + packet <= 3_200.0 {
+                let admitted = if queue_kbits + packet <= scenario.buffer_kbits() {
                     packet
                 } else {
                     0.0
