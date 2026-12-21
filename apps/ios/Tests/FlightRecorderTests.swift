@@ -240,7 +240,8 @@ final class FlightRecorderTests: XCTestCase {
                                       initiallyEnabled: true)
         recorder.record(cat: "video", event: "video.before")
         recorder.startNewFile()
-        recorder.record(cat: "video", event: "video.during")
+        // Recording never waits, so the writer can make it skip a single event.
+        for _ in 0..<20 { recorder.record(cat: "video", event: "video.during") }
         let files = await recorder.currentFiles()
         XCTAssertEqual(files.count, 1)
         let events = try parseJSONLines(at: files[0]).compactMap { $0["event"] as? String }
@@ -248,6 +249,8 @@ final class FlightRecorderTests: XCTestCase {
         XCTAssertFalse(events.contains("video.before"))
         let snapshot = await recorder.snapshot()
         XCTAssertEqual(snapshot.allFileURLs.count, 2)
+        let earlier = try parseJSONLines(at: snapshot.allFileURLs[0]).compactMap { $0["event"] as? String }
+        XCTAssertFalse(earlier.contains("video.during"))
     }
 
     func testUploadChunksKeepEveryLineWhole() throws {

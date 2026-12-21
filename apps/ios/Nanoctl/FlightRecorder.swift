@@ -104,6 +104,8 @@ final class FlightRecorder: @unchecked Sendable {
     private var enabledFlag: Int32 = 0
     private var sessionId: String = "ios"
     private var sequence: UInt64 = 0
+    // Events after this sequence number belong in a new file.
+    private var newFileAfter: UInt64?
     private var ring: RecordBuffer
     private var spare: RecordBuffer
     private var totalDropped: Int64 = 0
@@ -266,17 +268,21 @@ final class FlightRecorder: @unchecked Sendable {
 
     /// Later events go to a new file, so one recording can be sent on its own.
     func startNewFile() {
-        writerQueue.async { [weak self] in
-            guard let self else { return }
-            self.drainOnWriterQueue()
-            self.flushBufferLocked()
-            try? self.fileHandle?.close()
-            self.fileHandle = nil
-            self.activeURL = nil
-            self.currentSegmentBytes = 0
-            self.segmentIndex = 0
-            if self.fastEnabled { self.ensureWriterOpen() }
-        }
+        os_unfair_lock_lock(&lock)
+        newFileAfter = sequence
+        os_unfair_lock_unlock(&lock)
+        writerQueue.async { [weak self] in self?.drainOnWriterQueue() }
+    }
+
+    private func switchFileOnWriter() {
+        flushBufferLocked()
+        try? fileHandle?.close()
+        fileHandle = nil
+        activeURL = nil
+        writeBuffer.removeAll(keepingCapacity: true)
+        currentSegmentBytes = 0
+        segmentIndex = 0
+        ensureWriterOpen()
     }
 
     /// The segments of the current file, oldest first.
@@ -376,12 +382,14 @@ final class FlightRecorder: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         swap(&ring, &spare)
         let sid = sessionId
+        var fileEnd = newFileAfter
+        newFileAfter = nil
         os_unfair_lock_unlock(&lock)
         let batch = spare
         let totalDrop = droppedCount
         let dropped = totalDrop &- reportedDropped
         reportedDropped = totalDrop
-        guard batch.count > 0 || dropped > 0 else { return }
+        guard batch.count > 0 || dropped > 0 || fileEnd != nil else { return }
         ensureWriterOpen()
         defer {
             for index in 0..<batch.count { batch.records[index] = nil }
@@ -407,6 +415,10 @@ final class FlightRecorder: @unchecked Sendable {
 
         for index in 0..<batch.count {
             guard let record = batch.records[index] else { continue }
+            if let end = fileEnd, record.seq > end {
+                switchFileOnWriter()
+                fileEnd = nil
+            }
             var obj = record.fields
             obj["schema_version"] = Self.schemaVersion
             obj["role"] = "ios"
@@ -421,6 +433,7 @@ final class FlightRecorder: @unchecked Sendable {
             }
             appendJSONLine(obj)
         }
+        if fileEnd != nil { switchFileOnWriter() }
 
         if writeBuffer.count >= bufferFlushThreshold {
             flushBufferLocked()
