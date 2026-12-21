@@ -450,10 +450,16 @@ impl UdpPacer {
     /// must check again with the actual wake time before sending.
     #[cfg(any(test, all(windows, feature = "media")))]
     fn delay_for(&mut self, bytes: usize, now: Instant) -> Duration {
-        self.delay_with_floor(bytes, now, Self::MIN_SLEEP)
+        self.delay_with_floor(bytes, now, Self::MIN_SLEEP, None)
     }
 
-    fn delay_with_floor(&mut self, bytes: usize, now: Instant, floor: Duration) -> Duration {
+    fn delay_with_floor(
+        &mut self,
+        bytes: usize,
+        now: Instant,
+        floor: Duration,
+        remaining: Option<usize>,
+    ) -> Duration {
         self.refill(now);
         let confirmed_space = self.startup_window.as_ref().is_some_and(|window| {
             window.confirmed > 0 && window.outstanding + bytes <= Self::INITIAL_KEYFRAME_BURST_BYTES
@@ -466,7 +472,20 @@ impl UdpPacer {
             }
             return Duration::ZERO;
         }
-        Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate()).max(floor)
+        let deficit = Duration::from_secs_f64((bytes as f64 - self.tokens) / self.rate());
+        // If the entire tail will fit before the normal timer floor, request
+        // just that wait. Every packet still has to earn its own credit.
+        if deficit < floor
+            && let Some(left) = remaining
+        {
+            let tail =
+                Duration::from_secs_f64((left.max(bytes) as f64 - self.tokens) / self.rate());
+            // Round up past fractional nanoseconds to cover the last byte.
+            return (tail + Duration::from_nanos(1))
+                .max(Duration::from_micros(1))
+                .min(floor);
+        }
+        deficit.max(floor)
     }
 
     fn refill(&mut self, now: Instant) {
@@ -2251,16 +2270,22 @@ impl UdpVideoSink {
     }
 
     async fn pace_video(&self, bytes: usize, is_repair: bool) {
-        self.pace_with_floor(bytes, is_repair, UdpPacer::MIN_SLEEP)
+        self.pace_with_floor(bytes, is_repair, UdpPacer::MIN_SLEEP, None)
             .await;
     }
 
-    async fn pace_with_floor(&self, bytes: usize, is_repair: bool, floor: Duration) {
+    async fn pace_with_floor(
+        &self,
+        bytes: usize,
+        is_repair: bool,
+        floor: Duration,
+        remaining: Option<usize>,
+    ) {
         loop {
             let (delay, rate_bps, can_confirm) = {
                 let mut pacing = self.pacing.lock().unwrap();
                 (
-                    pacing.delay_with_floor(bytes, Instant::now(), floor),
+                    pacing.delay_with_floor(bytes, Instant::now(), floor, remaining),
                     pacing.rate() as u64,
                     pacing.startup_window.is_some() && !is_repair,
                 )
@@ -2414,6 +2439,13 @@ impl UdpVideoSink {
             0
         };
 
+        #[cfg(feature = "media")]
+        let tail = (!is_keyframe
+            && parity_count == 0
+            && crate::labs::active().contains(crate::labs::UDP_FRAME_TAIL))
+        .then(|| fragmenter.wire_bytes());
+        #[cfg(not(feature = "media"))]
+        let tail: Option<usize> = None;
         let floor = UdpPacer::MIN_SLEEP;
         #[cfg(all(windows, feature = "media"))]
         let mut floor = floor;
@@ -2465,7 +2497,9 @@ impl UdpVideoSink {
                 bytes[1] |= UDP_VIDEO_REQUEST_PROGRESS;
             }
             let datagram_len = datagram.len();
-            self.pace_with_floor(datagram_len, false, floor).await;
+            let remaining = tail.map(|total| total.saturating_sub(sent as usize));
+            self.pace_with_floor(datagram_len, false, floor, remaining)
+                .await;
             if let Err(error) = send_datagram_fast(&self.socket, datagram.as_slice(), peer).await {
                 crate::flight_recorder::record_udp_socket_error(
                     crate::flight_recorder::UdpSocketErrorMeta {
@@ -2514,7 +2548,7 @@ impl UdpVideoSink {
                             datagram.bytes.as_mut().unwrap(),
                         );
                         let fec_len = datagram.len();
-                        self.pace_with_floor(fec_len, false, floor).await;
+                        self.pace_with_floor(fec_len, false, floor, None).await;
                         if let Err(error) =
                             send_datagram_fast(&self.socket, datagram.as_slice(), peer).await
                         {
@@ -4415,6 +4449,31 @@ mod tests {
         // A new path must prove media delivery, even if its RTT looks healthy.
         pacer.note_link_stats(0, 0, 40, resume + Duration::from_millis(31));
         assert!(pacer.clean_until.is_none());
+    }
+
+    #[test]
+    fn short_tail_wait_rechecks_credit_after_a_competing_repair() {
+        let now = Instant::now();
+        let mut pacer = UdpPacer::new(now);
+        pacer.start_frame(64_000, 32_000, false, now);
+        pacer.tokens = 0.0;
+        let floor = UdpPacer::MIN_SLEEP;
+        assert_eq!(pacer.delay_for(1_100, now), floor);
+        assert_eq!(
+            pacer.delay_with_floor(1_100, now, floor, Some(12_000)),
+            floor
+        );
+        // At 6 MB/s, the remaining 2,400 bytes need 400 us.
+        let delay = pacer.delay_with_floor(1_100, now, floor, Some(2_400));
+        assert!(delay.abs_diff(Duration::from_micros(400)) <= Duration::from_nanos(1));
+        let wake = now + delay;
+        assert!(pacer.delay_for(1_100, wake).is_zero());
+        assert!(pacer.delay_for(1_100, wake).is_zero());
+        let retry = pacer.delay_with_floor(1_100, wake, floor, Some(1_300));
+        assert!(retry > Duration::ZERO && retry < floor);
+        assert!(pacer.delay_for(1_100, wake + retry).is_zero());
+        assert!(pacer.delay_for(200, wake + retry).is_zero());
+        assert!(!pacer.delay_for(1, wake + retry).is_zero());
     }
 
     #[test]

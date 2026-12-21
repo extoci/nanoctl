@@ -60,6 +60,9 @@ pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
 pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 
 #[cfg(feature = "media")]
+pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
+
+#[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
 
 #[cfg(feature = "media")]
@@ -107,6 +110,14 @@ static ELEMENTS: &[Element] = &[
         title: "Reduce video repair cache memory",
         description: "Start with smaller packet lists and fill memory as frames arrive.",
         tradeoff: "Large frames can grow packet lists during streaming.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: UDP_FRAME_TAIL,
+        title: "Shorten the final wait for video packets",
+        description: "Wait less than 1 ms when the remaining packets can go out sooner. Applies to UDP delta frames without parity packets.",
+        tradeoff: "Timer precision varies by host. The sender can wake more often.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
