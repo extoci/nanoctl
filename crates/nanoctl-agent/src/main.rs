@@ -236,6 +236,8 @@ mod windows_encode_state;
 mod windows_encoder;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_gpu;
+#[cfg(all(feature = "media", target_os = "windows"))]
+mod windows_gpu_priority;
 mod windows_install;
 #[cfg(all(feature = "media", target_os = "windows"))]
 mod windows_nvenc;

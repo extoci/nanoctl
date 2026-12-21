@@ -147,9 +147,9 @@ impl GpuDevice {
             if !multithread.GetMultithreadProtected().as_bool() {
                 bail!("D3D11 immediate context multithread protection is disabled");
             }
-            // Match Sunshine's low-latency DXGI device tuning: cap queued GPU
-            // frames to 1 (default is 3) and request high WDDM GPU scheduling
-            // priority so capture and encode work preempts a 99%-utilized game.
+            // Cap queued GPU frames to 1 (default is 3) and raise this device's
+            // priority within the process. Work can still wait behind a busy
+            // game unless `GpuPriorityGuard` also raises the process class.
             // `SetGPUThreadPriority(7)` requires elevation/service privileges;
             // fall back cleanly to lower positive priorities if unprivileged.
             if let Ok(dxgi_device1) = device.cast::<IDXGIDevice1>() {
@@ -1174,6 +1174,38 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Instant;
 
+        // Submission returns before the GPU runs. Wait for completion so the
+        // samples include time spent queued behind the competing work.
+        fn wait_for_gpu(device: &GpuDevice) {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut query = None;
+            unsafe {
+                device
+                    .device()
+                    .CreateQuery(&desc, Some(&mut query))
+                    .unwrap();
+                let query = query.unwrap();
+                let _guard = device.lock_context();
+                device.context().End(&query);
+                let mut done = windows::core::BOOL(0);
+                while !done.as_bool() {
+                    device
+                        .context()
+                        .GetData(
+                            &query,
+                            Some((&raw mut done).cast()),
+                            size_of::<windows::core::BOOL>() as u32,
+                            0,
+                        )
+                        .unwrap();
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
         let capture_dev = GpuDevice::create().expect("GpuDevice::create");
         let encode_dev = capture_dev.create_on_same_adapter().expect("same adapter");
 
@@ -1192,14 +1224,17 @@ mod tests {
             let stop_flag = stop.clone();
             load_threads.push(std::thread::spawn(move || {
                 let dev = GpuDevice::create().unwrap();
-                let dxgi_load: IDXGIDevice = dev.device().cast().unwrap();
-                let dxgi1_load: IDXGIDevice1 = dev.device().cast().unwrap();
+                // Conversion rejects the capture device, so the load needs its own
+                // second device. Without one it submits no GPU work at all.
+                let target = dev.create_on_same_adapter().unwrap();
+                let dxgi_load: IDXGIDevice = target.device().cast().unwrap();
+                let dxgi1_load: IDXGIDevice1 = target.device().cast().unwrap();
                 unsafe {
                     let _ = dxgi_load.SetGPUThreadPriority(0);
                     let _ = dxgi1_load.SetMaximumFrameLatency(3);
                 }
-                let src = GpuTexture::new(dev.clone(), 3840, 2160).unwrap();
-                let dst = dev
+                let src = GpuTexture::new(dev, 3840, 2160).unwrap();
+                let dst = target
                     .create_texture(
                         3840,
                         2160,
@@ -1209,7 +1244,12 @@ mod tests {
                     .unwrap();
                 let view = CachedOutputView::default();
                 while !stop_flag.load(Ordering::Relaxed) {
-                    let _ = src.convert_to_nv12_on(&dev, &dst, (3840, 2160), &view);
+                    // Keep up to three frames queued, like a game.
+                    for _ in 0..3 {
+                        src.convert_to_nv12_on(&target, &dst, (3840, 2160), &view)
+                            .unwrap();
+                    }
+                    wait_for_gpu(&target);
                 }
             }));
         }
@@ -1245,6 +1285,7 @@ mod tests {
                 cap_tex
                     .convert_to_nv12_on(&encode_dev, &nv12_tex, (3840, 2160), &out_view)
                     .unwrap();
+                wait_for_gpu(&encode_dev);
                 us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
             }
             us.sort_by(|a, b| a.total_cmp(b));
