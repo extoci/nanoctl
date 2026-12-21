@@ -60,6 +60,9 @@ pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
 pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 
 #[cfg(feature = "media")]
+pub(crate) const RECOVERY_WAKE: &str = "recovery-wake";
+
+#[cfg(feature = "media")]
 pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
 
 #[cfg(feature = "media")]
@@ -110,6 +113,14 @@ static ELEMENTS: &[Element] = &[
         title: "Reduce video repair cache memory",
         description: "Start with smaller packet lists and fill memory as frames arrive.",
         tradeoff: "Large frames can grow packet lists during streaming.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: RECOVERY_WAKE,
+        title: "Wake the encoder for video recovery",
+        description: "When a viewer requests a keyframe, wake the encoder without waiting for another screen update.",
+        tradeoff: "Repeated requests can wake the host more often. The keyframe rate limit still applies.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]

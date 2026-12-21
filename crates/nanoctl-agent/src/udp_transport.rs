@@ -3028,6 +3028,9 @@ impl UdpHostSession {
             udp_sink: udp_sink.clone(),
             needs_keyframe: AtomicBool::new(true),
             roam_keyframe_requests: AtomicU64::new(0),
+            recovery_wake: crate::labs::active()
+                .contains(crate::labs::RECOVERY_WAKE)
+                .then(crate::media::RecoveryWake::default),
         });
         #[cfg(feature = "media")]
         let input = if allow_remote_input {
@@ -3317,6 +3320,7 @@ impl UdpHostSession {
                                         .roam_keyframe_requests
                                         .fetch_add(1, Ordering::AcqRel);
                                     keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                    video_stream.wake_for_recovery();
                                 }
                                 tracing::info!("UDP peer roamed; requesting immediate keyframe");
                             }
@@ -3348,6 +3352,7 @@ impl UdpHostSession {
                                                     .store(true, Ordering::Release);
                                                 keyframe_requests
                                                     .send_modify(|n| *n = n.wrapping_add(1));
+                                                video_stream.wake_for_recovery();
                                             }
                                         }
                                         tracing::info!("UDP transport connected");
@@ -3377,6 +3382,7 @@ impl UdpHostSession {
                                     {
                                         video_stream.needs_keyframe.store(true, Ordering::Release);
                                         keyframe_requests.send_modify(|n| *n = n.wrapping_add(1));
+                                        video_stream.wake_for_recovery();
                                     }
                                 }
                                 PacketKind::VideoProgress => {
@@ -6766,6 +6772,16 @@ pub(crate) struct VideoStream {
     /// Authenticated endpoint roams require one decoder-recovery IDR even if
     /// ordinary keyframe requests are still inside their congestion cooldown.
     pub roam_keyframe_requests: AtomicU64,
+    pub recovery_wake: Option<crate::media::RecoveryWake>,
+}
+
+#[cfg(feature = "media")]
+impl VideoStream {
+    pub(crate) fn wake_for_recovery(&self) {
+        if let Some(wake) = &self.recovery_wake {
+            wake.notify();
+        }
+    }
 }
 
 #[cfg(test)]

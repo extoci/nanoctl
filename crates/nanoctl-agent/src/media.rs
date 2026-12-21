@@ -897,6 +897,26 @@ fn compact_dirty_rects(rects: &mut Vec<DirtyRect>, group_damage: bool) {
     }];
 }
 
+/// A recovery request can arrive between captures. Never block UDP input
+/// on capture work. A busy queue retains the normal bounded wait.
+#[derive(Default)]
+pub(crate) struct RecoveryWake(Mutex<std::sync::Weak<LatestFrame>>);
+
+impl RecoveryWake {
+    fn bind(&self, queue: &Arc<LatestFrame>) {
+        *self.0.lock().unwrap() = Arc::downgrade(queue);
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Ok(target) = self.0.try_lock()
+            && let Some(queue) = target.upgrade()
+            && let Ok(_slot) = queue.slot.try_lock()
+        {
+            queue.ready.notify_one();
+        }
+    }
+}
+
 #[derive(Default)]
 struct LatestFrame {
     group_damage: bool,
@@ -1216,10 +1236,20 @@ impl LatestFrame {
             .context("display capture stopped without a frame")
     }
 
+    #[cfg(test)]
     fn take_until_stopped(
         &self,
         timeout: Duration,
         stopped: &AtomicBool,
+    ) -> Result<Option<Arc<CapturedFrame>>> {
+        self.take_until_recovery(timeout, stopped, || false)
+    }
+
+    fn take_until_recovery(
+        &self,
+        timeout: Duration,
+        stopped: &AtomicBool,
+        pending: impl Fn() -> bool,
     ) -> Result<Option<Arc<CapturedFrame>>> {
         let deadline = Instant::now() + timeout;
         let mut slot = self
@@ -1237,7 +1267,7 @@ impl LatestFrame {
                 bail!("display capture stopped");
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || pending() {
                 return Ok(None);
             }
             let (next_slot, _) = self
@@ -5755,6 +5785,10 @@ fn spawn_video_inner(
                         producer_stats.clone(),
                     )?,
                 };
+                let recovery_wake = producer_stream.recovery_wake.as_ref();
+                if let Some(wake) = recovery_wake {
+                    wake.bind(&encoder.latest_frame);
+                }
                 let mut bitrate_ceiling = startup_ceiling;
                 let mut display_selection = display_selection;
                 let display_selection_feedback = display_selection_feedback;
@@ -5835,10 +5869,8 @@ fn spawn_video_inner(
                         forced_keyframe = true;
                     }
                     let now = Instant::now();
-                    // The 16ms cap bounds how long a keyframe request stays
-                    // unseen while the producer is blocked here: the channel
-                    // is only polled after `take` returns. Idle wakeups are
-                    // a few atomic ops, so the tighter cap is cheap.
+                    // Keep the 16 ms cap even with recovery wakes. A busy
+                    // capture queue can prevent an immediate notification.
                     let keyframe_ready = forced_keyframe
                         && last_forced_idr.is_none_or(|at| {
                             now.saturating_duration_since(at) >= FORCED_IDR_COOLDOWN
@@ -5862,9 +5894,16 @@ fn spawn_video_inner(
                         Duration::from_millis(50)
                     }
                     .min(Duration::from_millis(16));
-                    let fresh = encoder
-                        .latest_frame
-                        .take_until_stopped(wait, &producer_stopped)?;
+                    let fresh = encoder.latest_frame.take_until_recovery(
+                        wait,
+                        &producer_stopped,
+                        || {
+                            recovery_wake.is_some()
+                                && last.is_some()
+                                && (keyframe_requests.has_changed().unwrap_or(false)
+                                    || delivery_recovery_requests.has_changed().unwrap_or(false))
+                        },
+                    )?;
                     producer_stats
                         .capture_wait_ns
                         .fetch_add(wait_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -6006,6 +6045,9 @@ fn spawn_video_inner(
                         if !display_id.is_empty() {
                             let result = encoder.select_display(&display_id);
                             if result.accepted {
+                                if let Some(wake) = recovery_wake {
+                                    wake.bind(&encoder.latest_frame);
+                                }
                                 last = None;
                                 last_encoded = None;
                                 damage_since_encode = None;
@@ -6488,6 +6530,7 @@ fn spawn_video_inner(
                     if failed {
                         video_stream.needs_keyframe.store(true, Ordering::Release);
                         delivery_recovery.send_modify(|n| *n = n.wrapping_add(1));
+                        video_stream.wake_for_recovery();
                     } else if is_idr {
                         video_stream.needs_keyframe.store(false, Ordering::Release);
                     }
@@ -6940,6 +6983,42 @@ mod tests {
         assert!(scale.update(1_900));
         assert_eq!(scale.limits(1920, 1080), (1920, 1080));
         assert_eq!(super::EncodeScale::new(0).limits(0, 1), (2, 2));
+    }
+
+    #[test]
+    fn recovery_checks_pending_requests_without_discarding_a_fresh_capture() {
+        let queue = std::sync::Arc::new(LatestFrame::default());
+        let wake = super::RecoveryWake::default();
+        wake.bind(&queue);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let (requests, mut receiver) = tokio::sync::watch::channel(0_u64);
+
+        // A notification can race with the producer entering the wait.
+        let guard = queue.slot.lock().unwrap();
+        requests.send_replace(1);
+        wake.notify();
+        drop(guard);
+        let wait = Duration::from_secs(1);
+        let checked = std::cell::Cell::new(false);
+        let pending = || {
+            assert!(!checked.replace(true));
+            receiver.has_changed().unwrap()
+        };
+        assert!(
+            queue
+                .take_until_recovery(wait, &stopped, pending)
+                .unwrap()
+                .is_none()
+        );
+        assert!(queue.replace(Frame::new(1, 1, vec![1, 0, 0, 255])));
+        assert!(
+            queue
+                .take_until_recovery(wait, &stopped, pending)
+                .unwrap()
+                .is_some()
+        );
+        assert!(checked.get());
+        assert_eq!(*receiver.borrow_and_update(), 1);
     }
 
     #[test]
