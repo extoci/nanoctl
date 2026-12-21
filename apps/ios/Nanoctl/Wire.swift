@@ -159,6 +159,7 @@ struct HostInfo: Decodable {
         let sequencedTextInput: Bool?
         let sequencedWheelInput: Bool?
         let gamepadExtended: Bool?
+        let liveRecording: Bool?
     }
 
     let hostName: String
@@ -192,6 +193,8 @@ struct ServerMessage: Decodable {
     let address: String?
     let base64: String?
     let text: String?
+    let enabled: Bool?
+    let recordingId: UInt64?
 }
 
 /// Wire-v3 kind 20 sequenced critical input. The ordered control channel

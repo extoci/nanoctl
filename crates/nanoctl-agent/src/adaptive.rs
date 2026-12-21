@@ -505,6 +505,39 @@ impl RateController {
     }
 
     pub fn observe(&mut self, sample: LinkSample) -> Option<RateDecision> {
+        let decision = self.observe_sample(sample);
+        if crate::flight_recorder::enabled() {
+            let ms = |value: Duration| value.as_secs_f64() * 1000.0;
+            let delay = self.last_delay.map(|(_, delay)| delay).unwrap_or_default();
+            crate::flight_recorder::record_json(
+                "adaptive",
+                "adaptive.sample",
+                serde_json::json!({
+                    "loss": sample.fraction_lost,
+                    "loss_evidence": sample.loss_evidence,
+                    "rtt_ms": sample.rtt.map(ms),
+                    "filtered_rtt_ms": delay.rtt.map(ms),
+                    "baseline_rtt_ms": delay.baseline.map(ms),
+                    "queue_ms": ms(delay.excess),
+                    "congested": delay.congested,
+                    "draining": delay.draining,
+                    "app_limited": self.app_limited,
+                    "send_kbps": self.send_kbps,
+                    "rate_kbps": self.rate,
+                    "ceiling_kbps": self.ceiling,
+                    "rate_scale": self.rate_scale,
+                    "fps": self.fps,
+                    "link_kbps": self.link.map(|link| link.kbps),
+                    "link_limit_kbps": self.link_limit(),
+                    "peak_utilization": self.peak_utilization,
+                    "changed": decision.is_some(),
+                }),
+            );
+        }
+        decision
+    }
+
+    fn observe_sample(&mut self, sample: LinkSample) -> Option<RateDecision> {
         if self.last_sample.is_some_and(|last| sample.at < last)
             || !sample.fraction_lost.is_finite()
         {

@@ -5,11 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
 };
 
 use directories::ProjectDirs;
@@ -38,200 +34,9 @@ pub fn log_path() -> Option<PathBuf> {
     })
 }
 
-fn logs_directory() -> Option<PathBuf> {
+pub(crate) fn logs_directory() -> Option<PathBuf> {
     ProjectDirs::from("dev", "nanoctl", "nanoctl")
         .map(|project| project.data_local_dir().join("logs"))
-}
-
-/// `dangerously-log-everything` is intentionally disk-hungry, but still bounded:
-/// each side keeps the current file plus seven 64 MiB rotations. The ordinary
-/// diagnostics log remains small and separate so the verbose stream cannot
-/// evict the baseline debugging history.
-const DANGEROUS_LOG_LIMIT: u64 = 64 * 1024 * 1024;
-const DANGEROUS_LOG_ROTATIONS: usize = 7;
-const MAX_CLIENT_LOG_BATCH_BYTES: usize = 256 * 1024;
-const MAX_CLIENT_LOG_LINE_BYTES: usize = 16 * 1024;
-const MAX_CLIENT_LOG_LINES_PER_BATCH: usize = 1_000;
-
-static DANGEROUS_ENABLED: AtomicBool = AtomicBool::new(false);
-static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();
-static HOST_EVENTS: OnceLock<Option<EventLog>> = OnceLock::new();
-static CLIENT_EVENTS: OnceLock<Option<EventLog>> = OnceLock::new();
-
-struct EventLog {
-    path: PathBuf,
-    state: Mutex<Option<(File, u64)>>,
-    sequence: AtomicU64,
-}
-
-impl EventLog {
-    fn open(path: &Path) -> std::io::Result<(File, u64)> {
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path)?;
-        let size = file.metadata()?.len();
-        Ok((file, size))
-    }
-
-    fn rotated(path: &Path, generation: usize) -> PathBuf {
-        if generation == 0 {
-            return path.to_owned();
-        }
-        path.with_extension(format!("ndjson.{generation}"))
-    }
-
-    fn rotate(path: &Path) {
-        let oldest = Self::rotated(path, DANGEROUS_LOG_ROTATIONS);
-        if oldest.exists() {
-            let _ = std::fs::remove_file(&oldest);
-        }
-        for generation in (1..DANGEROUS_LOG_ROTATIONS).rev() {
-            let from = Self::rotated(path, generation);
-            let to = Self::rotated(path, generation + 1);
-            if from.exists() {
-                if generation + 1 > DANGEROUS_LOG_ROTATIONS {
-                    let _ = std::fs::remove_file(&from);
-                } else {
-                    let _ = std::fs::rename(&from, &to);
-                }
-            }
-        }
-        if path.exists() {
-            let _ = std::fs::rename(path, Self::rotated(path, 1));
-        }
-    }
-
-    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if state
-            .as_ref()
-            .is_none_or(|(_, size)| *size + bytes.len() as u64 >= DANGEROUS_LOG_LIMIT)
-        {
-            if state.take().is_some() {
-                Self::rotate(&self.path);
-            }
-            *state = Some(Self::open(&self.path)?);
-        }
-        let (file, size) = state.as_mut().expect("event log opened");
-        file.write_all(bytes)?;
-        *size += bytes.len() as u64;
-        Ok(())
-    }
-
-    /// Allocating a sequence and writing while holding the same mutex keeps
-    /// file order identical to sequence order even when several media/RTC
-    /// tasks emit diagnostics concurrently.
-    fn write_host_event(&self, event: &str, fields: serde_json::Value) -> std::io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let mut object = serde_json::Map::new();
-        object.insert("v".into(), serde_json::json!(1));
-        object.insert("side".into(), serde_json::json!("host"));
-        object.insert("event".into(), serde_json::json!(event));
-        object.insert(
-            "seq".into(),
-            serde_json::json!(self.sequence.fetch_add(1, Ordering::Relaxed) + 1),
-        );
-        object.insert("tsMs".into(), serde_json::json!(epoch_ms()));
-        object.insert("monoMs".into(), serde_json::json!(monotonic_ms()));
-        if let serde_json::Value::Object(fields) = fields {
-            object.extend(fields);
-        }
-        let mut line = serde_json::to_string(&serde_json::Value::Object(object))
-            .unwrap_or_else(|_| "{\"event\":\"diagnostics.serialization-error\"}".into());
-        line.push('\n');
-        let bytes = line.as_bytes();
-        if state
-            .as_ref()
-            .is_none_or(|(_, size)| *size + bytes.len() as u64 >= DANGEROUS_LOG_LIMIT)
-        {
-            if state.take().is_some() {
-                Self::rotate(&self.path);
-            }
-            *state = Some(Self::open(&self.path)?);
-        }
-        let (file, size) = state.as_mut().expect("event log opened");
-        file.write_all(bytes)?;
-        *size += bytes.len() as u64;
-        Ok(())
-    }
-}
-
-fn event_log(slot: &'static OnceLock<Option<EventLog>>, name: &str) -> Option<&'static EventLog> {
-    slot.get_or_init(|| {
-        let path = logs_directory()?.join(name);
-        private_directory(path.parent()?).ok()?;
-        let (file, size) = EventLog::open(&path).ok()?;
-        Some(EventLog {
-            path,
-            state: Mutex::new(Some((file, size))),
-            sequence: AtomicU64::new(0),
-        })
-    })
-    .as_ref()
-}
-
-fn host_event_log() -> Option<&'static EventLog> {
-    event_log(&HOST_EVENTS, "dangerous-host.ndjson")
-}
-
-fn client_event_log() -> Option<&'static EventLog> {
-    event_log(&CLIENT_EVENTS, "dangerous-client.ndjson")
-}
-
-fn monotonic_ms() -> u128 {
-    PROCESS_STARTED
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-}
-
-fn epoch_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default()
-}
-
-pub fn dangerously_enabled() -> bool {
-    DANGEROUS_ENABLED.load(Ordering::Acquire)
-        || std::env::var("NANOCTL_DANGEROUSLY_LOG_EVERYTHING")
-            .ok()
-            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
-}
-
-pub fn enable_dangerously_log_everything() {
-    DANGEROUS_ENABLED.store(true, Ordering::Release);
-    event(
-        "diagnostics.enabled",
-        serde_json::json!({
-            "mode": "dangerously-log-everything",
-            "hostLog": logs_directory().map(|path| path.join("dangerous-host.ndjson").display().to_string()),
-            "clientLog": logs_directory().map(|path| path.join("dangerous-client.ndjson").display().to_string()),
-            "rotationBytes": DANGEROUS_LOG_LIMIT,
-            "rotations": DANGEROUS_LOG_ROTATIONS,
-        }),
-    );
-}
-
-/// Paths the user should zip after a dangerous-logging run. They are paths, not
-/// evidence that both files have been written yet.
-pub fn dangerous_log_paths() -> Vec<PathBuf> {
-    logs_directory()
-        .map(|directory| {
-            vec![
-                directory.join("dangerous-host.ndjson"),
-                directory.join("dangerous-client.ndjson"),
-            ]
-        })
-        .unwrap_or_default()
 }
 
 /// Appends one structured host event. Fields must be metadata only: timings,
@@ -241,88 +46,11 @@ pub fn event(event: &str, fields: serde_json::Value) {
     event_lazy(event, move || fields);
 }
 
-/// Appends one structured host event whose fields are built only when at least
-/// one structured recording mode is enabled.
+/// Appends one structured host event whose fields are built only while recording.
 pub fn event_lazy(event: &str, fields: impl FnOnce() -> serde_json::Value) {
-    event_lazy_routed(
-        event,
-        fields,
-        crate::flight_recorder::enabled(),
-        dangerously_enabled(),
-        |event, fields| crate::flight_recorder::record_dynamic_json("diagnostics", event, fields),
-        |event, fields| {
-            if let Some(log) = host_event_log() {
-                let _ = log.write_host_event(event, fields);
-            }
-        },
-    );
-}
-
-fn event_lazy_routed(
-    event: &str,
-    fields: impl FnOnce() -> serde_json::Value,
-    flight_enabled: bool,
-    dangerous_enabled: bool,
-    record_flight: impl FnOnce(&str, serde_json::Value),
-    record_dangerous: impl FnOnce(&str, serde_json::Value),
-) {
-    if !flight_enabled && !dangerous_enabled {
-        return;
+    if crate::flight_recorder::enabled() {
+        crate::flight_recorder::record_dynamic_json("diagnostics", event, fields());
     }
-    let fields = fields();
-    if flight_enabled {
-        record_flight(event, fields.clone());
-    }
-    if dangerous_enabled {
-        record_dangerous(event, fields);
-    }
-}
-
-/// Validates and appends a browser-uploaded NDJSON batch. The endpoint accepts
-/// only structured objects from the client side; arbitrary text cannot poison
-/// the machine-correlated log stream.
-pub fn append_client_ndjson(batch: &str) -> std::result::Result<usize, String> {
-    if !dangerously_enabled() {
-        return Err("dangerous logging is not enabled".into());
-    }
-    if batch.len() > MAX_CLIENT_LOG_BATCH_BYTES {
-        return Err(format!(
-            "client log batch exceeds {} bytes",
-            MAX_CLIENT_LOG_BATCH_BYTES
-        ));
-    }
-    let Some(log) = client_event_log() else {
-        return Err("client event log is unavailable".into());
-    };
-    let mut accepted = 0_usize;
-    let mut out = String::with_capacity(batch.len());
-    for line in batch.lines().filter(|line| !line.trim().is_empty()) {
-        if accepted >= MAX_CLIENT_LOG_LINES_PER_BATCH {
-            return Err("client log batch has too many lines".into());
-        }
-        if line.len() > MAX_CLIENT_LOG_LINE_BYTES {
-            return Err("client log line is too large".into());
-        }
-        let value: serde_json::Value = serde_json::from_str(line)
-            .map_err(|_| "client log line is not valid JSON".to_owned())?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| "client log line is not an object".to_owned())?;
-        if object.get("side").and_then(serde_json::Value::as_str) != Some("client")
-            || object
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|event| event.is_empty() || event.len() > 128)
-        {
-            return Err("client log line is missing a valid side/event".into());
-        }
-        out.push_str(line);
-        out.push('\n');
-        accepted += 1;
-    }
-    log.write(out.as_bytes())
-        .map_err(|error| format!("cannot write client event log: {error}"))?;
-    Ok(accepted)
 }
 
 struct RotatingLog {
@@ -372,7 +100,7 @@ impl Write for LogWriter {
     }
 }
 
-fn private_directory(directory: &Path) -> std::io::Result<()> {
+pub(crate) fn private_directory(directory: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]
     {
@@ -522,7 +250,22 @@ pub fn now() -> String {
 /// encoder/codec/display capabilities, redacted configuration, and recent agent logs.
 pub async fn report(config: &AgentConfig, config_path: Option<&Path>, lines: usize) -> String {
     let doctor = crate::platform::doctor(config).await;
-    format_report(config, config_path, lines, doctor).await
+    let mut report = format_report(config, config_path, lines, doctor).await;
+    let _ = writeln!(report, "\n## Tailscale path\n");
+    match crate::tailnet::real(&config.tailnet).paths().await {
+        Ok(paths) if paths.is_empty() => {
+            let _ = writeln!(report, "No active devices.");
+        }
+        Ok(paths) => {
+            for path in paths {
+                let _ = writeln!(report, "- {path}");
+            }
+        }
+        Err(error) => {
+            let _ = writeln!(report, "Unknown: {error:#}");
+        }
+    }
+    report
 }
 
 pub async fn viewer_report(config: &AgentConfig, node: crate::tailnet::Node) -> String {
@@ -591,35 +334,21 @@ async fn format_report(
         serde_json::to_string_pretty(&capabilities).unwrap_or_default()
     );
 
-    if dangerously_enabled() {
-        let _ = writeln!(out, "\n## Dangerous diagnostic logs\n");
-        for path in dangerous_log_paths() {
+    let dumps = crate::recording::dumps();
+    if !dumps.is_empty() {
+        let _ = writeln!(out, "\n## Full recordings, newest first\n");
+        for path in dumps {
             let _ = writeln!(out, "- `{}`", path.display());
         }
-        let _ = writeln!(
-            out,
-            "\nZip these `.ndjson` files (including numbered rotations) for offline performance analysis.\n"
-        );
     }
-
     if crate::flight_recorder::enabled() {
-        let _ = writeln!(out, "\n## Flight recorder\n");
-        if let Some(path) = crate::flight_recorder::active_path() {
-            let _ = writeln!(out, "- active log: `{}`", path.display());
-        }
         let _ = writeln!(
             out,
-            "- dropped records: {}",
-            crate::flight_recorder::dropped_count()
+            "\n## Recorder\n\n- dropped records: {}\n- writer errors: {} {}",
+            crate::flight_recorder::dropped_count(),
+            crate::flight_recorder::writer_error_count(),
+            crate::flight_recorder::last_writer_error().unwrap_or_default()
         );
-        let _ = writeln!(
-            out,
-            "- writer errors: {}",
-            crate::flight_recorder::writer_error_count()
-        );
-        if let Some(error) = crate::flight_recorder::last_writer_error() {
-            let _ = writeln!(out, "- last writer error: {error}");
-        }
     }
 
     let _ = writeln!(out, "\n## Configuration\n");
@@ -675,68 +404,7 @@ mod tests {
 
     #[test]
     fn lazy_event_skips_field_construction_when_recording_is_disabled() {
-        let builds = std::cell::Cell::new(0);
-        event_lazy_routed(
-            "test.event",
-            || {
-                builds.set(builds.get() + 1);
-                serde_json::json!({ "value": 1 })
-            },
-            false,
-            false,
-            |_, _| panic!("flight recorder must not receive a disabled event"),
-            |_, _| panic!("dangerous log must not receive a disabled event"),
-        );
-        assert_eq!(builds.get(), 0);
-    }
-
-    #[test]
-    fn lazy_event_reaches_each_recording_mode() {
-        let builds = std::cell::Cell::new(0);
-        let flight_events = std::cell::RefCell::new(Vec::new());
-        let dangerous_events = std::cell::RefCell::new(Vec::new());
-        for (flight_enabled, dangerous_enabled) in [(true, false), (false, true), (true, true)] {
-            builds.set(0);
-            flight_events.borrow_mut().clear();
-            dangerous_events.borrow_mut().clear();
-            event_lazy_routed(
-                "test.event",
-                || {
-                    builds.set(builds.get() + 1);
-                    serde_json::json!({ "value": 1 })
-                },
-                flight_enabled,
-                dangerous_enabled,
-                |event, fields| {
-                    assert_eq!(event, "test.event");
-                    flight_events.borrow_mut().push(fields);
-                },
-                |event, fields| {
-                    assert_eq!(event, "test.event");
-                    dangerous_events.borrow_mut().push(fields);
-                },
-            );
-            assert_eq!(builds.get(), 1);
-            assert_eq!(
-                flight_events.borrow().len(),
-                usize::from(flight_enabled),
-                "flight_enabled={flight_enabled} dangerous_enabled={dangerous_enabled}"
-            );
-            assert_eq!(
-                dangerous_events.borrow().len(),
-                usize::from(dangerous_enabled),
-                "flight_enabled={flight_enabled} dangerous_enabled={dangerous_enabled}"
-            );
-            if flight_enabled {
-                assert_eq!(flight_events.borrow()[0], serde_json::json!({ "value": 1 }));
-            }
-            if dangerous_enabled {
-                assert_eq!(
-                    dangerous_events.borrow()[0],
-                    serde_json::json!({ "value": 1 })
-                );
-            }
-        }
+        event_lazy("test.event", || panic!("built fields for a disabled event"));
     }
 
     #[test]

@@ -5914,9 +5914,10 @@ fn spawn_video_inner(
                                     || delivery_recovery_requests.has_changed().unwrap_or(false))
                         },
                     )?;
+                    let capture_wait = wait_started.elapsed();
                     producer_stats
                         .capture_wait_ns
-                        .fetch_add(wait_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        .fetch_add(capture_wait.as_nanos() as u64, Ordering::Relaxed);
                     if producer_stopped.load(Ordering::Acquire) {
                         break;
                     }
@@ -6313,6 +6314,9 @@ fn spawn_video_inner(
                                 encode_submit_mono_us,
                                 encode_complete_mono_us,
                                 encode_us: timing.encode.as_micros().min(u32::MAX as u128) as u32,
+                                queue_us: timing.queue.as_micros().min(u32::MAX as u128) as u32,
+                                capture_wait_us: capture_wait.as_micros().min(u32::MAX as u128)
+                                    as u32,
                                 codec: quality.codec.id(),
                                 profile: encoder.encoder.id(),
                                 is_keyframe: frame_is_idr,
@@ -6400,7 +6404,7 @@ fn spawn_video_inner(
             })()
         });
         let mut stats_tick = tokio::time::interval(Duration::from_secs(
-            if crate::diagnostics::dangerously_enabled()
+            if crate::flight_recorder::enabled()
                 || tracing::enabled!(
                     target: "nanoctl::encoder", tracing::Level::DEBUG
                 )
