@@ -3015,6 +3015,19 @@ impl UdpHostSession {
         let _ = (outgoing, allow_remote_input, allow_clipboard);
         #[cfg(feature = "media")]
         let revoked = Arc::new(AtomicBool::new(false));
+        #[cfg(all(feature = "media", windows))]
+        let feedback_ready = input.as_ref().and_then(|ctrl| {
+            crate::labs::active()
+                .contains(crate::labs::GAMEPAD_FEEDBACK)
+                .then(|| {
+                    ctrl.lock()
+                        .unwrap()
+                        .shared_gamepads()
+                        .enable_feedback_wake()
+                })
+        });
+        #[cfg(all(feature = "media", not(windows)))]
+        let feedback_ready: Option<Arc<tokio::sync::Notify>> = None;
         #[cfg(feature = "media")]
         let input_queue = input.as_ref().map(|input| {
             let (queue, workers) = crate::session_input::SessionInput::start(
@@ -3108,37 +3121,45 @@ impl UdpHostSession {
             tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 loop {
-                    tokio::select! {
+                    let maintenance = tokio::select! {
                         _ = stop.changed() => break,
-                        _ = tick.tick() => {
-                            if revoked.load(Ordering::Acquire) { break; }
-                            match input_ctrl.try_lock() {
-                                Ok(mut guard) => {
-                                    guard.pump_key_repeats(Instant::now());
-                                    guard.release_keys_if_idle(Duration::from_secs(2));
-                                }
-                                Err(std::sync::TryLockError::WouldBlock) => {
-                                    #[cfg(test)]
-                                    input_maintenance_contended.store(true, Ordering::Release);
-                                }
-                                Err(error) => panic!("input controller lock poisoned: {error}"),
+                        _ = tick.tick() => true,
+                        _ = async { feedback_ready.as_ref().unwrap().notified().await }, if feedback_ready.is_some() => false,
+                    };
+                    if revoked.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if maintenance {
+                        match input_ctrl.try_lock() {
+                            Ok(mut guard) => {
+                                guard.pump_key_repeats(Instant::now());
+                                guard.release_keys_if_idle(Duration::from_secs(2));
                             }
-                            let feedbacks = shared_gamepads.try_maintain(Duration::from_millis(750));
-                            for feedback in feedbacks {
-                                if transient_feedback_lane(&feedback).is_some() {
-                                    let _ = feedback_sink.send_gamepad_feedback(&feedback).await;
-                                    continue;
-                                }
-                                let Ok(encoded) = encode_feedback(&feedback) else {
-                                    continue;
-                                };
-                                use base64::Engine as _;
-                                let message = serde_json::json!({"type": "udp-feedback", "base64": base64::engine::general_purpose::STANDARD.encode(encoded)});
-                                tokio::select! {
-                                    _ = stop.changed() => return,
-                                    result = outgoing.send(message) => if result.is_err() { return; },
-                                }
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                #[cfg(test)]
+                                input_maintenance_contended.store(true, Ordering::Release);
                             }
+                            Err(error) => panic!("input controller lock poisoned: {error}"),
+                        }
+                    }
+                    let feedbacks = shared_gamepads
+                        .try_feedback(maintenance.then_some(Duration::from_millis(750)));
+                    for feedback in feedbacks {
+                        if transient_feedback_lane(&feedback).is_some() {
+                            let _ = feedback_sink.send_gamepad_feedback(&feedback).await;
+                            continue;
+                        }
+                        let Ok(encoded) = encode_feedback(&feedback) else {
+                            continue;
+                        };
+                        use base64::Engine as _;
+                        let message = serde_json::json!({
+                            "type": "udp-feedback",
+                            "base64": base64::engine::general_purpose::STANDARD.encode(encoded)
+                        });
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            result = outgoing.send(message) => if result.is_err() { return; },
                         }
                     }
                 }
