@@ -57,6 +57,9 @@ pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 pub(crate) const UDP_SEGMENTATION: &str = "udp-segmentation";
 
 #[cfg(feature = "media")]
+pub(crate) const EARLY_REPAIR: &str = "early-repair";
+
+#[cfg(feature = "media")]
 pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 
 #[cfg(feature = "media")]
@@ -105,6 +108,14 @@ static ELEMENTS: &[Element] = &[
         title: "Send video packets in groups on Windows",
         description: "Send up to four ready packets in one call to reduce CPU use at high bitrates.",
         tradeoff: "Packets can arrive closer together. Loss protection can wake the sender more often.",
+        conflicts: &[],
+    },
+    #[cfg(feature = "media")]
+    Element {
+        id: EARLY_REPAIR,
+        title: "Retry a missing video packet sooner",
+        description: "Allow one early retry per frame when the viewer still needs a single packet.",
+        tradeoff: "A delayed repair can cause one extra packet to be sent.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]
