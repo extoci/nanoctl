@@ -717,7 +717,11 @@ const REPAIR_AGE: Duration = Duration::from_millis(1_500);
 const DELTA_REPAIR_BUDGET: Duration = Duration::from_millis(200);
 const KEYFRAME_REPAIR_BUDGET: Duration = Duration::from_millis(450);
 
+const REPAIR_COOLDOWN: Duration = Duration::from_millis(40);
+const EARLY_REPAIR_GAP: Duration = Duration::from_millis(15);
+
 struct RepairFrame {
+    early_retry_used: bool,
     seq: u32,
     chunks: Vec<RepairPart>,
     bytes: usize,
@@ -727,6 +731,7 @@ struct RepairFrame {
 impl RepairFrame {
     fn new(compact: bool) -> Self {
         Self {
+            early_retry_used: false,
             seq: 0,
             chunks: Vec::with_capacity(if compact { 64 } else { 1024 }),
             bytes: 0,
@@ -745,7 +750,7 @@ struct RepairChunk {
     slab: u8,
     offset: u32,
     len: u32,
-    last_repair_sent: Option<Instant>,
+    next_repair_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -798,6 +803,7 @@ const REPAIR_SLAB_LEN: usize = 1024 * 1024;
 const REPAIR_SLAB_COUNT: usize = REPAIR_BYTE_LIMIT / REPAIR_SLAB_LEN + 2;
 
 struct VideoRepairCache {
+    early_retry: bool,
     compact: bool,
     frames: std::collections::VecDeque<RepairFrame>,
     spare_frames: Vec<RepairFrame>,
@@ -810,13 +816,14 @@ struct VideoRepairCache {
 
 impl Default for VideoRepairCache {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(false, false)
     }
 }
 
 impl VideoRepairCache {
-    fn new(compact: bool) -> Self {
+    fn new(compact: bool, early_retry: bool) -> Self {
         Self {
+            early_retry,
             compact,
             frames: Default::default(),
             spare_frames: (0..REPAIR_FRAME_LIMIT + 8)
@@ -848,11 +855,13 @@ fn push_repair_if_eligible(
     part: u16,
     chunk: &RepairChunk,
     arrival: Instant,
+    early: bool,
 ) {
-    let eligible = chunk
-        .last_repair_sent
-        .is_none_or(|sent| arrival.saturating_duration_since(sent) >= Duration::from_millis(40));
-    if !eligible {
+    if !early
+        && chunk
+            .next_repair_at
+            .is_some_and(|deadline| arrival < deadline)
+    {
         return;
     }
     let slab = &slabs[usize::from(chunk.slab)];
@@ -916,6 +925,7 @@ impl VideoRepairCache {
                 .spare_frames
                 .pop()
                 .unwrap_or_else(|| RepairFrame::new(self.compact));
+            frame.early_retry_used = false;
             frame.seq = seq;
             frame.bytes = 0;
             frame.stored = now;
@@ -939,7 +949,7 @@ impl VideoRepairCache {
             slab: stored.0,
             offset: stored.1 as u32,
             len: message.len() as u32,
-            last_repair_sent: None,
+            next_repair_at: None,
         };
         let replaced = {
             let frame = self.frames.back_mut().unwrap();
@@ -1077,7 +1087,7 @@ impl VideoRepairCache {
         let slabs = &self.slabs;
         if request.len() == 4 {
             for entry in frame.chunks.iter().take(REPAIR_MAX_PARTS) {
-                push_repair_if_eligible(&mut out, slabs, entry.part, &entry.chunk, arrival);
+                push_repair_if_eligible(&mut out, slabs, entry.part, &entry.chunk, arrival, false);
             }
             return out;
         }
@@ -1098,7 +1108,18 @@ impl VideoRepairCache {
             self.request_marks[word] |= bit;
             marked_positions[marked] = index;
             marked += 1;
-            push_repair_if_eligible(&mut out, slabs, part, &frame.chunks[index].chunk, arrival);
+            let chunk = &frame.chunks[index].chunk;
+            // A low-RTT viewer retries at 15 ms, then 45 ms. Allow 3 ms of
+            // jitter, but never accelerate a whole frame or a list of parts.
+            let early = self.early_retry
+                && request.len() == 6
+                && !frame.early_retry_used
+                && chunk.next_repair_at.is_some_and(|deadline| {
+                    let remaining = deadline.saturating_duration_since(arrival);
+                    remaining <= REPAIR_COOLDOWN - Duration::from_millis(12)
+                        && deadline.saturating_duration_since(now) >= EARLY_REPAIR_GAP
+                });
+            push_repair_if_eligible(&mut out, slabs, part, chunk, arrival, early);
         }
         for &index in &marked_positions[..marked] {
             self.request_marks[index / 64] &= !(1_u64 << (index % 64));
@@ -1107,17 +1128,24 @@ impl VideoRepairCache {
     }
 
     fn mark_repair_sent(&mut self, sequence: u32, part: u16, now: Instant) {
-        if let Some(chunk) = self
-            .frames
-            .iter_mut()
-            .rfind(|frame| frame.seq == sequence)
-            .and_then(|frame| {
-                find_chunk_index(&frame.chunks, part).map(|index| &mut frame.chunks[index].chunk)
-            })
+        let Some(frame) = self.frames.iter_mut().rfind(|frame| frame.seq == sequence) else {
+            return;
+        };
+        let Some(index) = find_chunk_index(&frame.chunks, part) else {
+            return;
+        };
+        let chunk = &mut frame.chunks[index].chunk;
+        if chunk.next_repair_at.is_some() {
+            frame.early_retry_used = true;
+        }
+        if let Some(deadline) = chunk.next_repair_at
+            && now < deadline
         {
-            // A queued request can already include parts sent during the
-            // previous attempt. Leave any unsent parts eligible for repair.
-            chunk.last_repair_sent = Some(now);
+            // One extra packet per frame. Preserve the ordinary retry deadline
+            // after a second loss, unless pacing delayed this send.
+            chunk.next_repair_at = Some(deadline.max(now + EARLY_REPAIR_GAP));
+        } else {
+            chunk.next_repair_at = Some(now + REPAIR_COOLDOWN);
         }
     }
 }
@@ -2154,12 +2182,18 @@ impl UdpVideoSink {
             sending_initial_keyframe: AtomicBool::new(false),
             pacing: Mutex::new(pacing),
             progress: tokio::sync::Notify::new(),
-            repair: Mutex::new(VideoRepairCache::new(
+            repair: Mutex::new({
                 #[cfg(feature = "media")]
-                crate::labs::active().contains(crate::labs::COMPACT_REPAIR_CACHE),
+                {
+                    let labs = crate::labs::active();
+                    VideoRepairCache::new(
+                        labs.contains(crate::labs::COMPACT_REPAIR_CACHE),
+                        labs.contains(crate::labs::EARLY_REPAIR),
+                    )
+                }
                 #[cfg(not(feature = "media"))]
-                false,
-            )),
+                VideoRepairCache::default()
+            }),
             repair_bytes: AtomicU64::new(0),
             fec_policy: Default::default(),
             fec_accumulator: Default::default(),
@@ -4767,6 +4801,49 @@ mod tests {
     }
 
     #[test]
+    fn early_repair_is_selective_and_preserves_the_next_retry() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for compact in [false, true] {
+            let mut cache = VideoRepairCache::new(compact, true);
+            for part in 0..2 {
+                cache.remember(&[7, 0, 0, 0, 2, part, 0, 2, 0, 42], start);
+                cache.mark_repair_sent(7, u16::from(part), start);
+            }
+            let request = [7, 0, 0, 0, 0, 0];
+            assert!(cache.requested(&request, at(11), at(15)).is_empty());
+            assert!(cache.requested(&request, at(15), at(29)).is_empty());
+            assert!(cache.requested(&request[..4], at(15), at(15)).is_empty());
+            assert!(
+                cache
+                    .requested(&[7, 0, 0, 0, 0, 0, 1, 0], at(15), at(15))
+                    .is_empty()
+            );
+            assert!(!cache.requested(&request, at(15), at(15)).is_empty());
+            cache.mark_repair_sent(7, 0, at(16));
+            assert!(
+                cache
+                    .requested(&[7, 0, 0, 0, 1, 0], at(20), at(20))
+                    .is_empty()
+            );
+            assert!(cache.requested(&request, at(39), at(39)).is_empty());
+            assert!(!cache.requested(&request, at(45), at(45)).is_empty());
+            cache.mark_repair_sent(7, 0, at(45));
+            assert!(cache.requested(&request, at(60), at(60)).is_empty());
+
+            // Pacing can delay an accepted early repair. A queued retry
+            // must still leave a gap after the actual send.
+            let next = [8, 0, 0, 0, 0, 0];
+            cache.remember(&[8, 0, 0, 0, 2, 0, 0, 2, 0, 42], start);
+            cache.mark_repair_sent(8, 0, start);
+            assert!(!cache.requested(&next, at(15), at(15)).is_empty());
+            cache.mark_repair_sent(8, 0, at(35));
+            assert!(cache.requested(&next, at(45), at(45)).is_empty());
+            assert!(!cache.requested(&next, at(50), at(50)).is_empty());
+        }
+    }
+
+    #[test]
     fn video_repair_is_bounded_by_age_request_size_and_duplicate_parts() {
         let now = Instant::now();
         let mut cache = VideoRepairCache::default();
@@ -4776,6 +4853,12 @@ mod tests {
         let repaired: Vec<(u16, &[u8])> = batch.iter().collect();
         assert_eq!(repaired, vec![(0, message.as_ref())]);
         cache.mark_repair_sent(7, 0, now);
+        let retry = now + Duration::from_millis(15);
+        assert!(
+            cache
+                .requested(&[7, 0, 0, 0, 0, 0], retry, retry)
+                .is_empty()
+        );
         assert!(cache.requested(&[7, 0, 0, 0], now, now).is_empty());
         assert!(
             cache
@@ -4841,7 +4924,7 @@ mod tests {
 
     #[test]
     fn compact_cache_reuses_slabs_without_overwriting_live_repairs() {
-        let mut cache = VideoRepairCache::new(true);
+        let mut cache = VideoRepairCache::new(true, false);
         let start = Instant::now();
         for seq in 0..800_u32 {
             let now = start + Duration::from_secs_f64(f64::from(seq) / 60.0);
