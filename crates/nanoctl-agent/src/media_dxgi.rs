@@ -340,6 +340,48 @@ fn clip_dirty_rects(width: u32, height: u32, rects: &[RECT]) -> Vec<DirtyRect> {
         .collect()
 }
 
+/// A moving window can leave only thin strips of a large patch visible.
+/// Skip only pixels covered by one actual update, never gaps between updates.
+fn replay_exposed_edges(
+    width: usize,
+    buf: &mut [u8],
+    rect: RECT,
+    bytes: &[u8],
+    update: &DirtyRect,
+) -> Option<usize> {
+    // Patch entries are clipped when recorded. Keep the ordinary contiguous
+    // copy for small patches and modest overlaps.
+    let left = rect.left as usize;
+    let top = rect.top as usize;
+    let right = rect.right as usize;
+    let bottom = rect.bottom as usize;
+    let x0 = left.max(update.left as usize);
+    let x1 = right.min(update.right as usize);
+    let y0 = top.max(update.top as usize);
+    let y1 = bottom.min(update.bottom as usize);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let covered = (x1 - x0) * (y1 - y0) * 4;
+    if covered < bytes.len() - bytes.len() / 4 {
+        return None;
+    }
+    let stride = (right - left) * 4;
+    let prefix = (x0 - left) * 4;
+    let suffix = (x1 - left) * 4;
+    for (y, row) in (top..bottom).zip(bytes.chunks_exact(stride)) {
+        let start = (y * width + left) * 4;
+        let dst = &mut buf[start..start + stride];
+        if y < y0 || y >= y1 {
+            dst.copy_from_slice(row);
+        } else {
+            dst[..prefix].copy_from_slice(&row[..prefix]);
+            dst[suffix..].copy_from_slice(&row[suffix..]);
+        }
+    }
+    Some(covered)
+}
+
 fn replay_patch_log(
     width: u32,
     buf_gen: u64,
@@ -371,6 +413,13 @@ fn replay_patch_log(
                     && rect.bottom <= r.bottom as i32
             }) {
                 skipped += byte_len as u64;
+                continue;
+            }
+            if byte_len >= 64 * 1024
+                && let Some(update) = overwritten
+                && let Some(covered) = replay_exposed_edges(w, buf, rect, bytes, update)
+            {
+                skipped += covered as u64;
                 continue;
             }
             let left = rect.left.max(0) as usize;
@@ -1634,6 +1683,45 @@ mod tests {
             buf[range].fill(9);
         }
         assert_eq!(buf, baseline);
+    }
+
+    #[test]
+    fn shifted_patch_edges_match_full_replay_after_current_update() {
+        let width = 224;
+        let height = 192;
+        let patch = |left, top| RECT {
+            left,
+            top,
+            right: left + 160,
+            bottom: top + 144,
+        };
+        let mut log = PatchLog::new();
+        let len = 160 * 144 * 4;
+        for generation in 1..=3 {
+            let rect = patch(10 + generation * 6, 32 - generation * 4);
+            log.push_back(PatchEntry {
+                emit_gen: generation as u64,
+                rects: vec![(rect, len)],
+                bytes: (0..len)
+                    .map(|i| (i / 7 + generation as usize) as u8)
+                    .collect(),
+            });
+        }
+        let mut full = vec![0; width * height * 4];
+        replay_patch_log(width as u32, 0, &log, &mut full, &[]);
+        for (x, y) in [(12, 12), (32, 32), (14, 30), (30, 14), (22, 24)] {
+            let dirty = clip_dirty_rects(width as u32, height as u32, &[patch(x, y)]);
+            let mut actual = vec![0; full.len()];
+            let mut expected = full.clone();
+            let skipped = replay_patch_log(width as u32, 0, &log, &mut actual, &dirty);
+            assert!(skipped > len as u64 * 2);
+            for row in y as usize..y as usize + 144 {
+                let start = (row * width + x as usize) * 4;
+                actual[start..start + 640].fill(42);
+                expected[start..start + 640].fill(42);
+            }
+            assert!(actual == expected, "mismatch at ({x}, {y})");
+        }
     }
 
     #[test]
