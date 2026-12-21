@@ -4970,6 +4970,9 @@ pub struct MediaSmokeReport {
     /// Per-second buckets: frames, bytes, and encode mean/max for that second.
     /// Ordered by `second`; trailing partial second included.
     pub per_second: Vec<SmokeSecond>,
+    /// GPU scheduling class Windows reported during the run.
+    #[cfg(target_os = "windows")]
+    pub gpu_scheduling_class: &'static str,
     /// Logical BGRA bytes requested from D3D11 and the equivalent full copies.
     /// These exclude conversion and do not measure physical VRAM traffic.
     #[cfg(target_os = "windows")]
@@ -5068,6 +5071,8 @@ pub fn run_smoke(
     if !(1..=3_600).contains(&seconds) {
         bail!("media smoke duration must be between 1 and 3600 seconds");
     }
+    #[cfg(windows)]
+    let _gpu_priority = crate::windows_gpu_priority::GpuPriorityGuard::acquire();
     let mut encoder = CaptureEncoder::primary(
         quality.max_bitrate_kbps,
         quality.max_fps,
@@ -5225,6 +5230,8 @@ pub fn run_smoke(
         sps_units,
         pps_units,
         per_second,
+        #[cfg(target_os = "windows")]
+        gpu_scheduling_class: crate::windows_gpu_priority::class_name(),
         #[cfg(target_os = "windows")]
         dxgi_spare_reuses: encoder
             .latest_frame
@@ -5714,6 +5721,8 @@ fn spawn_video_inner(
             let _display_wake = DisplayWakeGuard::acquire();
             #[cfg(windows)]
             let _priority = StreamingPriorityGuard::acquire();
+            #[cfg(windows)]
+            let _gpu_priority = crate::windows_gpu_priority::GpuPriorityGuard::acquire();
             #[cfg(windows)]
             let _wlan = WlanStreamingGuard::acquire();
             let producer_slot = producer_slot;

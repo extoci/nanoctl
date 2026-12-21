@@ -27,6 +27,9 @@ struct Element {
 pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const GPU_PRIORITY: &str = "gpu-priority";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 
 #[cfg(all(windows, feature = "media"))]
@@ -244,6 +247,14 @@ static ELEMENTS: &[Element] = &[
         title: "GPU capture for NVIDIA NVENC",
         description: "Keep captured frames on the GPU for scaling, color conversion and encoding.",
         tradeoff: "May reduce game FPS when GPU load is high.",
+        conflicts: &[],
+    },
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: GPU_PRIORITY,
+        title: "Put video ahead of the game on the GPU",
+        description: "Ask Windows to schedule capture and encoding before game rendering while streaming.",
+        tradeoff: "Needs an agent running as administrator. May reduce game FPS when GPU load is high.",
         conflicts: &[],
     },
 ];

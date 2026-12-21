@@ -192,6 +192,25 @@ pixel bytes. Both are zero when the GPU capture path is inactive. Expect
 similar counts in full-screen games and fewer copied bytes when changes
 stay in one area. Use game frame times to check the impact on play.
 
+### GPU priority for streaming
+
+On Windows, `gpu-priority` asks the GPU scheduler to run nanoctl's work
+before the game's while a stream is active. It is off by default. Without
+it, capture and encoding can wait behind game frames when the GPU is full.
+nanoctl requests the high class. It never requests realtime, which can hang
+NVENC on some NVIDIA drivers.
+
+Windows normally refuses this unless the process runs as administrator. The
+installed background service does not, so expect the log there to say that
+Windows refused it. To measure the effect, open
+an administrator terminal in the same desktop session and run
+`nanoctl media-smoke --seconds 30 --require-hardware --json` during a
+GPU-heavy game scene, with the Element off and then on. Check that
+`gpu_scheduling_class` changes from `normal` to `high`. Compare
+`capture_to_encode_p95_milliseconds` and the game's frame rate. Repeat with
+`nvenc-gpu-capture` on. To revert, run `nanoctl labs disable gpu-priority`
+and `nanoctl labs apply`.
+
 ### Share CPU frames with the hardware encoder
 
 The optional `shared-cpu-frames` Element lets the hardware encoder read
