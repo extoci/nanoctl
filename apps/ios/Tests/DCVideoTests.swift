@@ -428,6 +428,35 @@ final class DCVideoTests: XCTestCase {
         XCTAssertTrue(status.maintenanceScheduled)
     }
 
+    func testStalledKeyframeIsReplacedSoonAndCanStillBeRepaired() {
+        XCTAssertEqual(DCVideoReceiver.keyframeStallAge(rttMs: 10), 0.3, accuracy: 0.001)
+        XCTAssertEqual(DCVideoReceiver.keyframeStallAge(rttMs: 100), 0.6, accuracy: 0.001)
+        XCTAssertEqual(DCVideoReceiver.keyframeStallAge(rttMs: 2_000), 1.2, accuracy: 0.001)
+
+        for repairOriginal in [false, true] {
+            let receiver = DCVideoReceiver()
+            defer { receiver.stop() }
+            let requested = expectation(description: "replacement requested on a silent link")
+            requested.assertForOverFulfill = false
+            receiver.requestRepair = { _, _ in } // Every repair is lost.
+            receiver.requestKeyframe = { requested.fulfill() }
+            receiver.updateRttMs(10)
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            receiver.receive(fragment(5, keyframe: true, part: 0, parts: 2, payload: [1]))
+            wait(for: [requested], timeout: 0.9)
+            XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - startedAt, 0.28)
+            XCTAssertEqual(receiver.statusSnapshot().pendingCount, 1)
+            if repairOriginal {
+                receiver.receive(fragment(5, keyframe: true, part: 1, parts: 2, payload: [2]))
+                XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 6)
+            } else {
+                receiver.receive(message(9, keyframe: true))
+                XCTAssertEqual(receiver.statusSnapshot().expectedSeq, 10)
+            }
+            XCTAssertFalse(receiver.statusSnapshot().waitingForKey)
+        }
+    }
+
     func testStopCancelsMaintenanceAndIgnoresLateCallbacks() {
         let receiver = DCVideoReceiver()
         receiver.requestRepair = { _, _ in XCTFail("repair after stop") }
@@ -592,8 +621,8 @@ final class DCVideoTests: XCTestCase {
             }
         }
         // This is the suite's first VideoToolbox session. A cold CI simulator can
-        // take over 10 s to start it, and this test checks repair, not decode speed.
-        wait(for: [decoded], timeout: 30)
+        // take over 30 s to start it, and this test checks repair, not decode speed.
+        wait(for: [decoded], timeout: 90)
         let status = receiver.statusSnapshot()
         XCTAssertEqual(status.decoded, 3)
         XCTAssertEqual(status.expectedSeq, 3)

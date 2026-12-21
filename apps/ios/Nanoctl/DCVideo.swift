@@ -53,6 +53,13 @@ final class DCVideoReceiver {
         Self.repairRetryInterval(rttMs: rttMs)
     }
 
+    /// How long a partial keyframe can receive nothing before a replacement
+    /// is worth requesting. This covers three repair attempts. The partial
+    /// keyframe stays in memory, so a late repair can still win.
+    static func keyframeStallAge(rttMs: Double?) -> CFAbsoluteTime {
+        min(1.2, max(0.3, repairRetryInterval(rttMs: rttMs) * 5))
+    }
+
     static func repairRetryInterval(rttMs: Double?) -> CFAbsoluteTime {
         // Keep the initial reordering window separate from the return trip
         // of a requested retransmission.
@@ -352,7 +359,7 @@ final class DCVideoReceiver {
         }
         if waitingForKey, kfRequestedAt > 0 || !pending.isEmpty || !reordered.isEmpty {
             let retry = kfRequestedAt + 0.4
-            include(isKeyframeInFlight(now: now) ? max(retry, keyframeInFlightAt + keyframeInflightRetryAge) : retry)
+            include(isKeyframeArriving(now: now) ? max(retry, keyframeInFlightAt + keyframeRequestHold) : retry)
         }
         guard let deadline else {
             if maintenanceTimer != nil { cancelMaintenance() }
@@ -418,9 +425,18 @@ final class DCVideoReceiver {
         !keyframeSeqsInFlight.isEmpty && now - keyframeInFlightAt < keyframeInflightRetryAge
     }
 
+    /// Without repair, only the original fragments can arrive. Keep waiting.
+    private var keyframeRequestHold: CFAbsoluteTime {
+        requestRepair == nil ? keyframeInflightRetryAge : Self.keyframeStallAge(rttMs: rttMs)
+    }
+
+    private func isKeyframeArriving(now: CFAbsoluteTime) -> Bool {
+        !keyframeSeqsInFlight.isEmpty && now - keyframeInFlightAt < keyframeRequestHold
+    }
+
     private func requestKeyframeThrottled(respectInFlight: Bool = false) {
         let now = CFAbsoluteTimeGetCurrent()
-        if respectInFlight, isKeyframeInFlight(now: now) { return }
+        if respectInFlight, isKeyframeArriving(now: now) { return }
         guard now - kfRequestedAt >= 0.4 else { return }
         kfRequestedAt = now
         stats.kfRequests += 1
