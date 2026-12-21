@@ -621,8 +621,8 @@ final class DCVideoTests: XCTestCase {
             }
         }
         // This is the suite's first VideoToolbox session. A cold CI simulator can
-        // take over 10 s to start it, and this test checks repair, not decode speed.
-        wait(for: [decoded], timeout: 30)
+        // take over 30 s to start it, and this test checks repair, not decode speed.
+        wait(for: [decoded], timeout: 90)
         let status = receiver.statusSnapshot()
         XCTAssertEqual(status.decoded, 3)
         XCTAssertEqual(status.expectedSeq, 3)
