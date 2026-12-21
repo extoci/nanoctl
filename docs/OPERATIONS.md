@@ -75,20 +75,19 @@ Use `nanoctl labs reset --apply` to turn off all Elements. A stopped agent
 stays stopped. Each update clears applied and pending Elements. Use
 `nanoctl debug` to see the applied selection.
 
-### GPU capture for NVIDIA NVENC
+### GPU capture on Windows
 
-On Windows, `nvenc-gpu-capture` keeps DXGI frames on the GPU when the host
-uses NVIDIA NVENC. It is off by default. It can reduce CPU work, but a game
-that already uses the full GPU may run more slowly. The Element does not
-change which encoder the host selects.
+Hardware encoders, including NVIDIA NVENC, read captured frames directly on
+the GPU. If the driver rejects that input, nanoctl reads the pixels through
+the CPU and tries the GPU again later.
 
-To compare both settings, run the same game scene with the Element off and
-on. Apply each change before testing. With the viewer disconnected, run
-`nanoctl media-smoke --seconds 30 --require-hardware --json`. Check that
-`backend` is `NVIDIA NVENC (D3D11)` in both runs. With the Element on,
-`native_zero_copy_encodes` should increase. Compare
-`capture_to_encode_p95_milliseconds` and the game's frame rate. Leave
-`--psnr` off because it requires CPU access to the pixels.
+To compare both paths, disconnect the viewer and run
+`nanoctl media-smoke --seconds 30 --require-hardware --json` in the same game
+scene with and without `NANOCTL_GPU_CAPTURE=0` set in the terminal. The
+variable turns GPU capture off. `native_zero_copy_encodes` counts frames that
+stayed on the GPU. Compare `capture_to_encode_p95_milliseconds` and the
+game's frame rate. Leave `--psnr` off because it requires CPU access to the
+pixels.
 
 #### Measure input to display during a game
 
@@ -176,7 +175,7 @@ The optional `dxgi-damage-copy` Element copies one rectangle around all
 changes since the GPU texture was last used. It also skips the move query
 when DXGI reports a full-screen update. It does not enable GPU capture.
 
-For NVENC, keep `nvenc-gpu-capture` on for both runs. First test with
+Keep GPU capture on for both runs. First test with
 `dxgi-damage-copy` off. Then run `nanoctl labs enable dxgi-damage-copy`
 and `nanoctl labs apply`. Repeat the same desktop and game scenes. Check
 for stale pixels after scrolling or moving windows. To revert, run
@@ -194,22 +193,15 @@ stay in one area. Use game frame times to check the impact on play.
 
 ### GPU priority for streaming
 
-On Windows, `gpu-priority` asks the GPU scheduler to run nanoctl's work
-before the game's while a stream is active. It is off by default. Without
-it, capture and encoding can wait behind game frames when the GPU is full.
-nanoctl requests the high class. It never requests realtime, which can hang
-NVENC on some NVIDIA drivers.
+While a stream is active on Windows, nanoctl asks the GPU scheduler to run
+its work before the game's. Otherwise capture and encoding can wait behind
+game frames when the GPU is full. nanoctl requests the high class. It never
+requests realtime, which can hang NVENC on some NVIDIA drivers.
 
-Windows normally refuses this unless the process runs as administrator. The
-installed background service does not, so expect the log there to say that
-Windows refused it. To measure the effect, open
-an administrator terminal in the same desktop session and run
-`nanoctl media-smoke --seconds 30 --require-hardware --json` during a
-GPU-heavy game scene, with the Element off and then on. Check that
-`gpu_scheduling_class` changes from `normal` to `high`. Compare
-`capture_to_encode_p95_milliseconds` and the game's frame rate. Repeat with
-`nvenc-gpu-capture` on. To revert, run `nanoctl labs disable gpu-priority`
-and `nanoctl labs apply`.
+Windows normally refuses this unless the process runs as administrator.
+Streaming still works, and the log says that Windows refused it.
+`nanoctl media-smoke --json` reports the current class as
+`gpu_scheduling_class`.
 
 ### Share CPU frames with the hardware encoder
 
@@ -219,7 +211,7 @@ If an encoder times out, it can keep that buffer until it stops reading.
 The next frame can use another buffer. Software encoding and frames
 that stay on the GPU do not use this Element.
 
-For an NVENC comparison, leave `nvenc-gpu-capture` off in both runs.
+For an NVENC comparison, set `NANOCTL_GPU_CAPTURE=0` in both runs.
 Disconnect the viewer, then run
 `nanoctl media-smoke --seconds 30 --require-hardware --json`.
 Run `nanoctl labs enable shared-cpu-frames` and `nanoctl labs apply`.
@@ -253,7 +245,7 @@ up to three textures (about 95 MiB at 4K). Capture uses a normal copy if all
 three are busy. Some drivers read mapped memory slowly or pad each row.
 Padded rows disable the experiment for that capture session.
 
-Disconnect the viewer and keep `nvenc-gpu-capture` off. Use the same
+Disconnect the viewer and set `NANOCTL_GPU_CAPTURE=0`. Use the same
 `shared-cpu-frames` setting in both runs. Play a repeatable full-screen
 game replay and run `nanoctl media-smoke --seconds 30 --json`.
 Run `nanoctl labs enable dxgi-mapped-readback` and `nanoctl labs apply`,
@@ -271,7 +263,7 @@ runs ahead of encoding. It can retain about 32 MiB at 4K. Capture discards
 the spare on a size change, partial desktop update or successful GPU or
 mapped capture. A spare is always overwritten in full.
 
-Keep `nvenc-gpu-capture` and `dxgi-mapped-readback` off. With the viewer
+Set `NANOCTL_GPU_CAPTURE=0` and keep `dxgi-mapped-readback` off. With the viewer
 disconnected, run a high-refresh game replay and use
 `nanoctl media-smoke --seconds 30 --json`. Run
 `nanoctl labs enable dxgi-spare-frame` and `nanoctl labs apply`, then repeat.

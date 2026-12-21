@@ -24,12 +24,6 @@ struct Element {
 }
 
 #[cfg(all(windows, feature = "media"))]
-pub(crate) const NVENC_GPU_CAPTURE: &str = "nvenc-gpu-capture";
-
-#[cfg(all(windows, feature = "media"))]
-pub(crate) const GPU_PRIORITY: &str = "gpu-priority";
-
-#[cfg(all(windows, feature = "media"))]
 pub(crate) const DXGI_SPLIT_COPY: &str = "dxgi-split-copy";
 
 #[cfg(all(windows, feature = "media"))]
@@ -229,7 +223,7 @@ static ELEMENTS: &[Element] = &[
     Element {
         id: DXGI_SPLIT_COPY,
         title: "Copy separate screen updates on the GPU",
-        description: "Copy up to four changed regions instead of the area between them. NVENC also needs nvenc-gpu-capture.",
+        description: "Copy up to four changed regions instead of the area between them.",
         tradeoff: "Extra commands take GPU time. Missed driver updates can leave stale pixels.",
         conflicts: &[],
     },
@@ -237,24 +231,8 @@ static ELEMENTS: &[Element] = &[
     Element {
         id: DXGI_DAMAGE_COPY,
         title: "Partial GPU copies for Windows capture",
-        description: "Copy the area that changed when reusing GPU textures. NVENC also needs nvenc-gpu-capture.",
+        description: "Copy the area that changed when reusing GPU textures.",
         tradeoff: "May leave stale pixels if the driver misses an update. Full-screen motion can still require a full copy.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: NVENC_GPU_CAPTURE,
-        title: "GPU capture for NVIDIA NVENC",
-        description: "Keep captured frames on the GPU for scaling, color conversion and encoding.",
-        tradeoff: "May reduce game FPS when GPU load is high.",
-        conflicts: &[],
-    },
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: GPU_PRIORITY,
-        title: "Put video ahead of the game on the GPU",
-        description: "Ask Windows to schedule capture and encoding before game rendering while streaming.",
-        tradeoff: "Needs an agent running as administrator. May reduce game FPS when GPU load is high.",
         conflicts: &[],
     },
 ];

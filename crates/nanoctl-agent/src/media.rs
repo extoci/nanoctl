@@ -3728,9 +3728,10 @@ fn start_capture(
     #[cfg(target_os = "windows")]
     {
         if !std::env::var("NANOCTL_DXGI_CAPTURE").is_ok_and(|v| v == "0" || v == "false") {
+            // Encoders fall back to CPU pixels if GPU input fails. The variable
+            // lets a host compare both paths or avoid a broken driver.
             let gpu_capture = encoder.supports_gpu_capture()
-                && (encoder.id() != "nvenc"
-                    || crate::labs::active().contains(crate::labs::NVENC_GPU_CAPTURE));
+                && !std::env::var("NANOCTL_GPU_CAPTURE").is_ok_and(|v| v == "0" || v == "false");
             match media_dxgi::start(monitor, stats.clone(), gpu_capture) {
                 Ok((latest, thread)) => return Ok((None, latest, Some(thread))),
                 Err(error) => {

@@ -33,10 +33,7 @@ pub(crate) struct GpuPriorityGuard;
 impl GpuPriorityGuard {
     /// Create this before any D3D11 device. The privilege it enables also lets
     /// `SetGPUThreadPriority` accept its highest value.
-    pub(crate) fn acquire() -> Option<Self> {
-        if !crate::labs::active().contains(crate::labs::GPU_PRIORITY) {
-            return None;
-        }
+    pub(crate) fn acquire() -> Self {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if state.users == 0 {
             if let Err(error) = enable_privilege() {
@@ -55,14 +52,15 @@ impl GpuPriorityGuard {
                 state.previous = previous;
                 tracing::info!("GPU scheduling priority raised for streaming");
             } else {
-                tracing::warn!(
+                // Expected without administrator rights. Streaming still works.
+                tracing::info!(
                     status = format_args!("{:#010x}", status.0),
-                    "Windows refused high GPU priority. Run the agent as administrator to use gpu-priority"
+                    "Windows refused high GPU priority. A busy game can delay video"
                 );
             }
         }
         state.users += 1;
-        Some(Self)
+        Self
     }
 }
 
@@ -138,19 +136,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheduling_class_is_readable_and_setting_the_same_class_is_allowed() {
-        let Some(class) = current_class() else {
-            return; // No WDDM scheduler on this host.
-        };
-        assert_ne!(class_name(), "unknown");
-        let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) };
-        eprintln!("GPU class {} set status {:#010x}", class_name(), status.0);
-        assert_eq!(current_class(), Some(class));
-    }
-
-    #[test]
-    fn guard_is_inert_when_the_element_is_off() {
-        assert!(GpuPriorityGuard::acquire().is_none());
-        assert_eq!(STATE.lock().unwrap().users, 0);
+    fn overlapping_streams_restore_the_original_class_once() {
+        let original = current_class();
+        let first = GpuPriorityGuard::acquire();
+        let during = current_class();
+        let second = GpuPriorityGuard::acquire();
+        drop(first);
+        assert_eq!(current_class(), during, "a remaining stream lost priority");
+        drop(second);
+        assert_eq!(current_class(), original);
     }
 }
