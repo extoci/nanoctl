@@ -143,7 +143,7 @@ struct DebugLogView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                FlightRecorderControlSection()
+                FlightRecorderControlSection(session: desktop.session)
                 Text(result ?? "Copy or share iOS and host logs together. Reports may include names and IP addresses.")
                     .font(.caption)
                     .foregroundStyle(.secondary)

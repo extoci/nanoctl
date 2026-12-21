@@ -293,6 +293,32 @@ The agent always keeps a rotating info-level diagnostic log at
 `RUST_LOG` overrides its level. Native clients can also copy or export session
 diagnostics when connected with control permission.
 
+### Record everything
+
+`nanoctl run --dangerously-log-everything` records every step of a stream, from
+capture to display, for coding agents to study. It works while nanoctl is already
+running, without a restart:
+
+1. Run the command on the host and play until the problem happens.
+2. Press Ctrl+C. The command prints the path of one `.jsonl` file.
+
+The iPhone app can also start it: open Debug logs and turn on **Log everything**
+while connected. Turning it off saves the file on the host.
+
+A connected iPhone records too. It sends its events after recording stops, and
+the host puts both sides on one clock. If the command itself started the agent,
+Ctrl+C also stops the agent. The file then has only host events.
+
+The file starts with `dump.summary` (freezes, timing percentiles, slowest frames,
+warnings) and one `dump.second` line per second. The `nanoctl debug` report and
+every event follow. Files are in `<local data dir>/nanoctl/logs/dumps`, and the
+newest five are kept.
+
+The file has no pixels, audio, typed text, clipboard contents or credentials. It
+does have device names, IP addresses and logins, so do not post it publicly.
+Recording uses extra CPU and up to about 1 GB of disk on each side, plus the
+saved files.
+
 ## Troubleshooting
 
 | Symptom                  | Check                                                                                                              |

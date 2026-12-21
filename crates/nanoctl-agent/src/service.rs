@@ -55,6 +55,11 @@ async fn run_until(
     }
     #[cfg(all(feature = "media", target_os = "macos"))]
     crate::media::prewarm_capture_display_lookup();
+    let recorder = tokio::spawn(crate::recording::follow(
+        config.clone(),
+        crate::tailnet::real(&config.tailnet),
+        receiver.clone(),
+    ));
     let server = tokio::spawn(crate::server::serve(state.clone(), receiver));
     #[cfg(feature = "media")]
     {
@@ -77,6 +82,8 @@ async fn run_until(
     shutdown.send_replace(true);
     state.stop().await;
     let server_result = server.await;
+    recorder.abort();
+    crate::flight_recorder::shutdown();
     result?;
     server_result??;
     Ok(())

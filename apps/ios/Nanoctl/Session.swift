@@ -218,6 +218,7 @@ struct CriticalInputRetryQueue {
 @MainActor
 final class Session {
     private let network: URLSession
+    private let hostRecording = HostRecording()
     private var connection: Connection? {
         didSet { syncDirectUdpSlot() }
     }
@@ -769,6 +770,9 @@ final class Session {
         wantsConnection = false
         stopPathMonitor()
         teardown()
+        // The PC may stop recording after this phone has left.
+        hostRecording.end(base: endpoint?.base, network: network)
+        if !FlightRecorderSettings.isEnabled { FlightRecorder.shared.setEnabled(false) }
         state = status
         onChange?()
     }
@@ -1330,6 +1334,9 @@ final class Session {
                 ])
             }
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
+            if host.capabilities.liveRecording == true {
+                sendRecording(FlightRecorderSettings.isEnabled ? true : nil, on: current)
+            }
             connectProgress.advance(to: .signaling, detail: "Host answered. Negotiating stream…")
             audioOutputs = host.capabilities.audioOutputs ?? []
             selectedDisplayId = Self.defaultDisplayId(in: host.displayList)
@@ -1360,11 +1367,38 @@ final class Session {
             audioOutputs = message.outputs ?? []
             selectedAudioOutput = message.selectedId
             onChange?()
+        case "recording":
+            if message.enabled == true, let id = message.recordingId {
+                hostRecording.begin(id)
+            } else if message.enabled == false, hostRecording.isActive {
+                // The host can report "off" just before it handles our request.
+                // Only a recording that was running can stop.
+                FlightRecorderSettings.isEnabled = false
+                FlightRecorder.shared.setEnabled(false)
+                hostRecording.end(base: endpoint?.base, network: network)
+            }
         case "end":
             hostEnded(message.reason, current)
         default:
             throw ViewerError("Unexpected host message.")
         }
+    }
+
+    /// Records this phone, and the PC too when it supports live recording.
+    func setRecording(_ enabled: Bool) {
+        FlightRecorderSettings.isEnabled = enabled
+        FlightRecorder.shared.setEnabled(enabled)
+        if let current = connection, current.host?.capabilities.liveRecording == true {
+            sendRecording(enabled, on: current)
+        }
+    }
+
+    /// `nil` only asks the host to report when it starts or stops recording.
+    private func sendRecording(_ enabled: Bool?, on current: Connection) {
+        var message: [String: Any] = ["type": "recording"]
+        if let enabled { message["enabled"] = enabled }
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        current.socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
     }
 
     private func preferredUdpCodecs() -> [String] {

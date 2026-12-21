@@ -104,6 +104,8 @@ final class FlightRecorder: @unchecked Sendable {
     private var enabledFlag: Int32 = 0
     private var sessionId: String = "ios"
     private var sequence: UInt64 = 0
+    // Events after this sequence number belong in a new file.
+    private var newFileAfter: UInt64?
     private var ring: RecordBuffer
     private var spare: RecordBuffer
     private var totalDropped: Int64 = 0
@@ -264,6 +266,40 @@ final class FlightRecorder: @unchecked Sendable {
                         allFileURLs: files, totalBytes: total, droppedCount: droppedCount)
     }
 
+    /// Later events go to a new file, so one recording can be sent on its own.
+    func startNewFile() {
+        os_unfair_lock_lock(&lock)
+        newFileAfter = sequence
+        os_unfair_lock_unlock(&lock)
+        writerQueue.async { [weak self] in self?.drainOnWriterQueue() }
+    }
+
+    private func switchFileOnWriter() {
+        flushBufferLocked()
+        try? fileHandle?.close()
+        fileHandle = nil
+        activeURL = nil
+        writeBuffer.removeAll(keepingCapacity: true)
+        currentSegmentBytes = 0
+        segmentIndex = 0
+        ensureWriterOpen()
+    }
+
+    /// The segments of the current file, oldest first.
+    func currentFiles() async -> [URL] {
+        await onWriter { recorder in
+            recorder.drainOnWriterQueue()
+            recorder.flushBufferLocked()
+            guard let name = recorder.activeURL?.lastPathComponent else { return [] }
+            return recorder.recorderFilesOnWriter().filter { $0.lastPathComponent.hasPrefix(name) }
+        }
+    }
+
+    /// The clock that stamps `epoch_ms`. It does not follow later wall clock changes.
+    func epochMsNow() -> Int64 {
+        Int64(epochMs(forMonoUs: monoUs()))
+    }
+
     func clearRecordings() async {
         await onWriter { recorder in
             recorder.drainOnWriterQueue()
@@ -346,12 +382,14 @@ final class FlightRecorder: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         swap(&ring, &spare)
         let sid = sessionId
+        var fileEnd = newFileAfter
+        newFileAfter = nil
         os_unfair_lock_unlock(&lock)
         let batch = spare
         let totalDrop = droppedCount
         let dropped = totalDrop &- reportedDropped
         reportedDropped = totalDrop
-        guard batch.count > 0 || dropped > 0 else { return }
+        guard batch.count > 0 || dropped > 0 || fileEnd != nil else { return }
         ensureWriterOpen()
         defer {
             for index in 0..<batch.count { batch.records[index] = nil }
@@ -377,6 +415,10 @@ final class FlightRecorder: @unchecked Sendable {
 
         for index in 0..<batch.count {
             guard let record = batch.records[index] else { continue }
+            if let end = fileEnd, record.seq > end {
+                switchFileOnWriter()
+                fileEnd = nil
+            }
             var obj = record.fields
             obj["schema_version"] = Self.schemaVersion
             obj["role"] = "ios"
@@ -391,6 +433,7 @@ final class FlightRecorder: @unchecked Sendable {
             }
             appendJSONLine(obj)
         }
+        if fileEnd != nil { switchFileOnWriter() }
 
         if writeBuffer.count >= bufferFlushThreshold {
             flushBufferLocked()
@@ -422,7 +465,7 @@ final class FlightRecorder: @unchecked Sendable {
         do {
             try fm.createDirectory(at: config.directory, withIntermediateDirectories: true)
             let url = activeURL ?? config.directory.appendingPathComponent(
-                "flight-ios-\(anchorEpochUs)-\(UUID().uuidString).jsonl"
+                "flight-ios-\(anchorEpochUs &+ monoUs())-\(UUID().uuidString).jsonl"
             )
             activeURL = url
             if !fm.fileExists(atPath: url.path) {
@@ -729,6 +772,7 @@ private final class RecorderBackgroundFlush {
 
 @MainActor
 struct FlightRecorderControlSection: View {
+    let session: Session
     @State private var enabled = FlightRecorderSettings.isEnabled
     @State private var snapshot: FlightRecorder.Snapshot?
     @State private var busy = false
@@ -737,14 +781,17 @@ struct FlightRecorderControlSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Session flight recorder", isOn: $enabled)
+            Toggle("Log everything", isOn: $enabled)
                 .onChange(of: enabled) { _, value in
-                    FlightRecorderSettings.isEnabled = value
-                    FlightRecorder.shared.setEnabled(value)
+                    guard value != FlightRecorderSettings.isEnabled else { return }
+                    session.setRecording(value)
                     Task { @MainActor in snapshot = await FlightRecorder.shared.snapshot() }
                 }
                 .disabled(busy)
 
+            Text("While connected, this also records the PC. Turn it off to save both logs in one file on the PC.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack(spacing: 12) {
                 Text(statusSummary)
                     .font(.caption)

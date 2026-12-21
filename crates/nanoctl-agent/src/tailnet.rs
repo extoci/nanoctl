@@ -54,6 +54,11 @@ pub trait Tailnet: Send + Sync {
     fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// How traffic reaches each active device: directly or through a relay.
+    /// A relay adds delay and often limits speed.
+    fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn status(&self) -> BoxFuture<'_, Result<Node>>;
     fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>>;
     fn invalidate_whois(&self, _ip: IpAddr) -> BoxFuture<'_, ()> {
@@ -201,6 +206,9 @@ impl Tailnet for CliTailnet {
     fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
         Box::pin(async move { parse_peers(self.command(&["status", "--json"]).await?) })
     }
+    fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async move { Ok(parse_paths(&self.command(&["status", "--json"]).await?)) })
+    }
     fn cert<'a>(
         &'a self,
         dns: &'a str,
@@ -341,6 +349,30 @@ pub fn parse_status(value: Value) -> Result<Node> {
     })
 }
 
+fn parse_paths(status: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = status["Peer"]
+        .as_object()
+        .into_iter()
+        .flat_map(|peers| peers.values())
+        .filter(|peer| peer["Active"] == true)
+        .map(|peer| {
+            let text = |key: &str| peer[key].as_str().unwrap_or_default();
+            let path = if !text("CurAddr").is_empty() {
+                "direct".to_owned()
+            } else if !text("PeerRelay").is_empty() {
+                "relayed by another device".to_owned()
+            } else if !text("Relay").is_empty() {
+                format!("relayed through {}", text("Relay"))
+            } else {
+                "unknown".to_owned()
+            };
+            format!("{} ({}): {path}", text("HostName"), text("OS"))
+        })
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
 pub fn parse_peers(value: Value) -> Result<Vec<Peer>> {
     #[derive(Deserialize)]
     struct RawPeer {
@@ -451,6 +483,9 @@ impl LazyTailnet {
 impl Tailnet for LazyTailnet {
     fn peers(&self) -> BoxFuture<'_, Result<Vec<Peer>>> {
         Box::pin(async move { self.cli().await?.peers().await })
+    }
+    fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
+        Box::pin(async move { self.cli().await?.paths().await })
     }
     fn cert<'a>(
         &'a self,

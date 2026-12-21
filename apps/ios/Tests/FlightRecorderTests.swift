@@ -233,6 +233,44 @@ final class FlightRecorderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: exported), expected)
     }
 
+    func testEachHostRecordingUsesItsOwnFile() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let recorder = FlightRecorder(config: .init(directory: dir, maxTotalBytes: 2 * 1024 * 1024),
+                                      initiallyEnabled: true)
+        recorder.record(cat: "video", event: "video.before")
+        recorder.startNewFile()
+        // Recording never waits, so the writer can make it skip a single event.
+        for _ in 0..<20 { recorder.record(cat: "video", event: "video.during") }
+        let files = await recorder.currentFiles()
+        XCTAssertEqual(files.count, 1)
+        let events = try parseJSONLines(at: files[0]).compactMap { $0["event"] as? String }
+        XCTAssertTrue(events.contains("video.during"))
+        XCTAssertFalse(events.contains("video.before"))
+        let snapshot = await recorder.snapshot()
+        XCTAssertEqual(snapshot.allFileURLs.count, 2)
+        let earlier = try parseJSONLines(at: snapshot.allFileURLs[0]).compactMap { $0["event"] as? String }
+        XCTAssertFalse(earlier.contains("video.during"))
+    }
+
+    func testUploadChunksKeepEveryLineWhole() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lines = (0..<200).map { "{\"line\":\($0),\"pad\":\"\(String(repeating: "x", count: $0 % 37))\"}\n" }
+        let first = dir.appendingPathComponent("a"), second = dir.appendingPathComponent("b")
+        try Data(lines[..<120].joined().utf8).write(to: first)
+        // A crash can leave half a line at the end.
+        try Data((lines[120...].joined() + "{\"torn").utf8).write(to: second)
+        var chunks = LineChunks(files: [first, second], size: 256)
+        var joined = Data()
+        while let chunk = try chunks.next() {
+            XCTAssertEqual(chunk.last, 0x0A)
+            XCTAssertLessThan(chunk.count, 512)
+            joined.append(chunk)
+        }
+        XCTAssertEqual(String(decoding: joined, as: UTF8.self), lines.joined())
+    }
+
     func testAudioPacketSequenceIsSeparateFromEventSequence() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

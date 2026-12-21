@@ -210,6 +210,7 @@ mod nvenc_encoder;
 #[cfg(feature = "media")]
 mod pixel_format;
 mod platform;
+mod recording;
 mod self_update;
 #[cfg(any(feature = "media", test))]
 mod sequenced_input;
@@ -347,18 +348,10 @@ enum Command {
         /// Show detailed diagnostics instead of the short run status.
         #[arg(short, long)]
         verbose: bool,
-        /// Write very large structured host+client diagnostic logs for offline performance analysis.
+        /// Record everything until Ctrl+C, then save one large file for coding agents. Also works
+        /// while the agent is already running.
         #[arg(long, hide = true)]
         dangerously_log_everything: bool,
-        /// Enable the high-volume zero-stall JSONL flight recorder (or set NANOCTL_FLIGHT_RECORDER=1).
-        #[arg(long, hide = true)]
-        flight_recorder: bool,
-        /// Maximum total flight recorder disk budget in MiB (default 1024).
-        #[arg(long, value_name = "MIB", hide = true)]
-        flight_recorder_max_mb: Option<u64>,
-        /// Directory for flight recorder JSONL segments.
-        #[arg(long, value_name = "DIR", hide = true)]
-        flight_recorder_dir: Option<PathBuf>,
     },
     /// Stop the running agent gracefully.
     Stop,
@@ -727,35 +720,6 @@ async fn run(cli: Cli) -> Result<()> {
     if matches!(cli.command, Command::Run { .. } | Command::Debug { .. }) {
         labs::init()?;
     }
-    if matches!(
-        &cli.command,
-        Command::Run {
-            dangerously_log_everything: true,
-            ..
-        }
-    ) {
-        diagnostics::enable_dangerously_log_everything();
-    }
-    if let Command::Run {
-        flight_recorder,
-        flight_recorder_max_mb,
-        flight_recorder_dir,
-        ..
-    } = &cli.command
-    {
-        if *flight_recorder {
-            match flight_recorder::enable(*flight_recorder_max_mb, flight_recorder_dir.clone()) {
-                Ok(path) => tracing::info!(
-                    target: "nanoctl::status",
-                    path = %path.display(),
-                    "flight recorder enabled"
-                ),
-                Err(error) => tracing::warn!(%error, "cannot enable flight recorder"),
-            }
-        } else {
-            flight_recorder::init_from_env();
-        }
-    }
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("cannot install TLS provider"))?;
@@ -782,7 +746,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Labs { command } => labs::run(command).await?,
-        Command::Run { .. } => {
+        Command::Run {
+            dangerously_log_everything,
+            ..
+        } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             config.validate()?;
             crate::diagnostics::event(
@@ -831,6 +798,9 @@ async fn run(cli: Cli) -> Result<()> {
                         anyhow::bail!("the nanoctl background agent is already running");
                     }
                     println!("nanoctl is already running.");
+                    if dangerously_log_everything {
+                        return recording::attach().await;
+                    }
                     if let Err(error) = print_viewer_url(&config.tailnet, true).await {
                         eprintln!("{error:#}");
                     }
@@ -1209,7 +1179,27 @@ async fn async_main() -> Result<()> {
         );
         return Err(error);
     }
-    let result = run(cli).await;
+    // The supervisor holds the switch for its worker.
+    #[cfg(windows)]
+    let holds_switch = !cli.supervised_worker;
+    #[cfg(not(windows))]
+    let holds_switch = true;
+    let recording = if holds_switch
+        && matches!(
+            cli.command,
+            Command::Run {
+                dangerously_log_everything: true,
+                ..
+            }
+        ) {
+        Some((recording::Switch::hold()?, cli.config.clone()))
+    } else {
+        None
+    };
+    let mut result = run(cli).await;
+    if let Some((switch, config_path)) = recording {
+        result = result.and(switch.finish(config_path).await);
+    }
     if let Err(error) = &result {
         diagnostics::append(format_args!("nanoctl: command failed: {error:#}"));
         append_diagnostic(
@@ -1303,7 +1293,6 @@ mod tests {
             .render_help()
             .to_string();
         assert!(!run_help.contains("dangerously-log-everything"));
-        assert!(!run_help.contains("flight-recorder"));
     }
 
     #[test]

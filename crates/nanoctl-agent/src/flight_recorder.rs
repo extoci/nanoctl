@@ -30,7 +30,7 @@ use std::{
 };
 
 use directories::ProjectDirs;
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber, subscriber::Interest};
 use tracing_subscriber::{
     Layer,
     filter::LevelFilter,
@@ -91,40 +91,52 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-pub fn init_from_env() {
-    let env_enabled = std::env::var("NANOCTL_FLIGHT_RECORDER")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if !env_enabled {
-        return;
+/// Starts or resumes recording. Safe to call while a stream is running.
+pub fn enable() -> std::io::Result<()> {
+    if GLOBAL.get().is_none() {
+        let config = FlightRecorderConfig::default_with_overrides(None, None).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cannot determine flight recorder directory",
+            )
+        })?;
+        let _ = GLOBAL.set(FlightRecorderInstance::start(config)?);
     }
-    let max_mb = std::env::var("NANOCTL_FLIGHT_RECORDER_MAX_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let dir = std::env::var_os("NANOCTL_FLIGHT_RECORDER_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if let Err(error) = enable(max_mb, dir) {
-        tracing::warn!(%error, "cannot initialize flight recorder from environment");
-    }
+    ENABLED.store(true, Ordering::Release);
+    rebuild_log_filter();
+    Ok(())
 }
 
-pub fn enable(max_mb: Option<u64>, dir: Option<PathBuf>) -> std::io::Result<PathBuf> {
-    if let Some(instance) = GLOBAL.get() {
-        ENABLED.store(true, Ordering::Release);
-        return Ok(instance.active_path().to_path_buf());
-    }
-    let config = FlightRecorderConfig::default_with_overrides(max_mb, dir).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "cannot determine flight recorder directory",
-        )
-    })?;
-    let instance = FlightRecorderInstance::start(config)?;
-    let path = instance.active_path().to_path_buf();
-    let _ = GLOBAL.set(instance);
-    ENABLED.store(true, Ordering::Release);
-    Ok(path)
+/// Every retained segment, oldest first, including those of a worker that
+/// crashed and was replaced.
+pub fn files() -> Vec<PathBuf> {
+    let Some(dir) = default_dir() else {
+        return Vec::new();
+    };
+    files_in(&dir)
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<(String, std::cmp::Reverse<u32>, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !is_recorder_file(&name) {
+                return None;
+            }
+            let (stamp, generation) = name.split_once(".jsonl")?;
+            let generation = generation.trim_start_matches('.').parse().unwrap_or(0);
+            Some((
+                stamp.to_owned(),
+                std::cmp::Reverse(generation),
+                entry.path(),
+            ))
+        })
+        .collect();
+    files.sort_unstable();
+    files.into_iter().map(|(_, _, path)| path).collect()
 }
 
 pub fn active_path() -> Option<PathBuf> {
@@ -173,7 +185,9 @@ pub fn flush() {
 }
 
 pub fn shutdown() {
-    ENABLED.store(false, Ordering::Release);
+    if ENABLED.swap(false, Ordering::AcqRel) {
+        rebuild_log_filter();
+    }
     if let Some(instance) = GLOBAL.get() {
         instance.flush();
     }
@@ -194,6 +208,10 @@ pub struct VideoFrameMeta {
     pub encode_submit_mono_us: u64,
     pub encode_complete_mono_us: u64,
     pub encode_us: u32,
+    /// Time the frame waited between capture and encoding.
+    pub queue_us: u32,
+    /// Time this loop waited for the capture or the pacer.
+    pub capture_wait_us: u32,
     pub codec: &'static str,
     pub profile: &'static str,
     pub is_keyframe: bool,
@@ -481,7 +499,7 @@ pub fn classify_input_bytes(bytes: &[u8]) -> (&'static str, Option<u8>, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Tracing layer for warnings and errors
+// Tracing layer: the normal log, down to debug level
 // ---------------------------------------------------------------------------
 
 struct TracingVisitor {
@@ -538,16 +556,41 @@ impl tracing::field::Visit for TracingVisitor {
 
 struct FlightTracingFilter;
 
+impl FlightTracingFilter {
+    fn wants(metadata: &Metadata<'_>) -> bool {
+        enabled()
+            && metadata.target().starts_with("nanoctl")
+            && !metadata.target().starts_with("nanoctl::flight_recorder")
+            && *metadata.level() <= Level::DEBUG
+    }
+}
+
+/// Debug callsites are off, not just filtered, while nothing records. Some of
+/// them do extra work per frame. `rebuild_log_filter` applies a change.
 impl<S: Subscriber> Filter<S> for FlightTracingFilter {
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: &Context<'_, S>) -> bool {
-        enabled()
-            && *metadata.level() <= Level::WARN
-            && !metadata.target().starts_with("nanoctl::flight_recorder")
+        Self::wants(metadata)
+    }
+
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if Self::wants(metadata) {
+            Interest::always()
+        } else {
+            Interest::never()
+        }
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        Some(LevelFilter::WARN)
+        Some(if enabled() {
+            LevelFilter::DEBUG
+        } else {
+            LevelFilter::OFF
+        })
     }
+}
+
+fn rebuild_log_filter() {
+    tracing::callsite::rebuild_interest_cache();
 }
 
 pub struct FlightTracingLayer;
@@ -562,9 +605,6 @@ where
         }
         let meta = event.metadata();
         let level = *meta.level();
-        if level != Level::WARN && level != Level::ERROR {
-            return;
-        }
         if meta.target().starts_with("nanoctl::flight_recorder") {
             return;
         }
@@ -580,10 +620,11 @@ where
             serde_json::Value::String(meta.target().to_owned()),
         );
         obj.insert("message".into(), serde_json::Value::String(visitor.message));
-        let event_name = if level == Level::ERROR {
-            "log.error"
-        } else {
-            "log.warn"
+        let event_name = match level {
+            Level::ERROR => "log.error",
+            Level::WARN => "log.warn",
+            Level::INFO => "log.info",
+            _ => "log.debug",
         };
         record_json("system", event_name, serde_json::Value::Object(obj));
     }
@@ -1191,6 +1232,8 @@ fn serialize_record_json(
             map.serialize_entry("encode_submit_mono_us", &m.encode_submit_mono_us)?;
             map.serialize_entry("encode_complete_mono_us", &m.encode_complete_mono_us)?;
             map.serialize_entry("encode_us", &m.encode_us)?;
+            map.serialize_entry("queue_us", &m.queue_us)?;
+            map.serialize_entry("capture_wait_us", &m.capture_wait_us)?;
             map.serialize_entry("codec", m.codec)?;
             map.serialize_entry("profile", m.profile)?;
             map.serialize_entry("is_keyframe", &m.is_keyframe)?;
@@ -1780,6 +1823,8 @@ mod tests {
             encode_submit_mono_us: 1250,
             encode_complete_mono_us: 3400,
             encode_us: 2150,
+            queue_us: 0,
+            capture_wait_us: 0,
             codec: "hevc",
             profile: "main",
             is_keyframe: true,
@@ -1915,6 +1960,8 @@ mod tests {
                 encode_submit_mono_us: u64::from(i) * 8333 + 200,
                 encode_complete_mono_us: u64::from(i) * 8333 + 1200,
                 encode_us: 1000,
+                queue_us: 0,
+                capture_wait_us: 0,
                 codec: "h264",
                 profile: "high",
                 is_keyframe: i % 60 == 0,
@@ -2027,6 +2074,8 @@ mod tests {
                 encode_submit_mono_us: 121_000,
                 encode_complete_mono_us: 123_400,
                 encode_us: 2_400,
+                queue_us: 0,
+                capture_wait_us: 0,
                 codec: "h264",
                 profile: "nvenc",
                 is_keyframe: false,
@@ -2075,6 +2124,8 @@ mod tests {
                 encode_submit_mono_us: 496_000,
                 encode_complete_mono_us: 499_800,
                 encode_us: 3_800,
+                queue_us: 0,
+                capture_wait_us: 0,
                 codec: "h264",
                 profile: "nvenc",
                 is_keyframe: false,

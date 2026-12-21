@@ -123,6 +123,8 @@ export type DeviceCapabilities = {
   /** Whether the agent can accept remote input in this capability state. */
   readonly remoteInput?: boolean;
   /** Compact binary pointer-motion/gamepad messages on the native input lanes. */
+  /** The host can start and stop a full recording without a restart. */
+  readonly liveRecording?: boolean;
   readonly binaryInput?: boolean;
   /** Raw input wire messages on the reliable WebSocket control lane. */
   readonly binaryWebSocketInput?: boolean;
