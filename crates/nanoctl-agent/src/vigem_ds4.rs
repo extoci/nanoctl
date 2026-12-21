@@ -277,6 +277,7 @@ pub(crate) struct Ds4ExTarget {
     serial_no: u32,
     feedback: Arc<Mutex<Vec<FeedbackMessage>>>,
     feedback_pending: Arc<AtomicBool>,
+    feedback_ready: Option<Arc<tokio::sync::Notify>>,
     touch_packet_counter: u8,
     touch_tracking: TouchTracking,
     extended: ExtendedPadState,
@@ -291,7 +292,11 @@ pub(crate) struct Ds4ExTarget {
 unsafe impl Send for Ds4ExTarget {}
 
 impl Ds4ExTarget {
-    pub(crate) fn new(client: vigem_client::Client, slot: u8) -> Result<Self> {
+    pub(crate) fn new(
+        client: vigem_client::Client,
+        slot: u8,
+        feedback_ready: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<Self> {
         let event = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null_mut()) };
         if event.is_null() {
             anyhow::bail!("ViGEmBus event creation failed");
@@ -302,6 +307,7 @@ impl Ds4ExTarget {
             serial_no: 0,
             feedback: Arc::new(Mutex::new(Vec::new())),
             feedback_pending: Arc::new(AtomicBool::new(false)),
+            feedback_ready,
             touch_packet_counter: 0,
             touch_tracking: TouchTracking::default(),
             extended: ExtendedPadState::default(),
@@ -413,7 +419,7 @@ impl Ds4ExTarget {
         }
     }
 
-    pub(crate) fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+    pub(crate) fn maintain_reports(&mut self) {
         let motion_active = self.extended.gyro.is_some() || self.extended.accel.is_some();
         if motion_active
             && !self.extended_retry
@@ -432,6 +438,9 @@ impl Ds4ExTarget {
         {
             self.extended_retry = false;
         }
+    }
+
+    pub(crate) fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
         if !self.feedback_pending.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -449,6 +458,7 @@ impl Ds4ExTarget {
         let slot = self.slot;
         let feedback = Arc::clone(&self.feedback);
         let feedback_pending = Arc::clone(&self.feedback_pending);
+        let feedback_ready = self.feedback_ready.clone();
         std::thread::spawn(move || unsafe {
             use std::os::windows::io::AsRawHandle;
             let device = client.as_raw_handle();
@@ -484,6 +494,10 @@ impl Ds4ExTarget {
                     pending.push(message);
                 }
                 feedback_pending.store(true, Ordering::Release);
+                drop(pending);
+                if let Some(ready) = &feedback_ready {
+                    ready.notify_one();
+                }
             }
             CloseHandle(event);
         });

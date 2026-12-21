@@ -270,6 +270,7 @@ trait GamepadBackend: Send {
     fn update_extended(&mut self, _state: &ExtendedPadState) -> Result<()> {
         Ok(())
     }
+    fn maintain(&mut self) {}
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
         Vec::new()
     }
@@ -330,6 +331,7 @@ impl ExtendedPadState {
 #[cfg(feature = "media")]
 #[derive(Default)]
 pub struct Gamepads {
+    feedback_ready: Option<std::sync::Arc<tokio::sync::Notify>>,
     pads: [Option<Pad>; MAX_PADS],
     extended: [ExtendedPadState; MAX_PADS],
     pending_feedback: Vec<FeedbackMessage>,
@@ -464,7 +466,14 @@ impl Gamepads {
             let (Some(report), Some(kind)) = (report, kinds[slot]) else {
                 continue;
             };
-            if let Err(err) = apply(current, slot, kind, report, &self.extended[slot]) {
+            if let Err(err) = apply(
+                current,
+                slot,
+                kind,
+                report,
+                &self.extended[slot],
+                self.feedback_ready.as_ref(),
+            ) {
                 *current = None;
                 error = Some(err);
             }
@@ -856,17 +865,29 @@ impl SharedGamepads {
         }
     }
 
-    /// Non-blocking maintenance tick used by the 10 ms transport timer so
-    /// driver I/O never stalls key repeats or socket progress.
-    pub(crate) fn try_maintain(&self, timeout: Duration) -> Vec<FeedbackMessage> {
+    #[cfg(windows)]
+    pub(crate) fn enable_feedback_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.state.lock().unwrap().gamepads.feedback_ready = Some(ready.clone());
+        ready
+    }
+
+    // A busy driver leaves feedback queued for the next notification or tick.
+    pub(crate) fn try_feedback(&self, maintenance: Option<Duration>) -> Vec<FeedbackMessage> {
         let Ok(mut state) = self.state.try_lock() else {
             return Vec::new();
         };
         if state.revoked {
             return Vec::new();
         }
-        if !self.recent_liveness(timeout) {
-            state.gamepads.neutralize_if_idle(timeout);
+        if let Some(timeout) = maintenance {
+            if !self.recent_liveness(timeout) {
+                state.gamepads.neutralize_if_idle(timeout);
+            }
+            // A feedback wake must never submit extra controller reports.
+            for pad in state.gamepads.pads.iter_mut().flatten() {
+                pad.target.maintain();
+            }
         }
         state.gamepads.take_feedback()
     }
@@ -896,11 +917,12 @@ fn apply(
     kind: PadKind,
     report: PadReport,
     extended: &ExtendedPadState,
+    feedback_ready: Option<&std::sync::Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     if current.is_none() {
         *current = Some(Pad {
             kind,
-            target: attach(slot, kind)?,
+            target: attach(slot, kind, feedback_ready.cloned())?,
             last: None,
         });
     }
@@ -950,7 +972,11 @@ pub fn available() -> bool {
 }
 
 #[cfg(feature = "media")]
-fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
+fn attach(
+    _slot: usize,
+    _kind: PadKind,
+    _feedback_ready: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> Result<Box<dyn GamepadBackend>> {
     #[cfg(any(debug_assertions, test))]
     if let Some(path) = mock_path() {
         use std::io::Write;
@@ -1002,6 +1028,10 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                             duration_ms: 0,
                         });
                         feedback_pending.store(true, std::sync::atomic::Ordering::Release);
+                        drop(pending);
+                        if let Some(ready) = &_feedback_ready {
+                            ready.notify_one();
+                        }
                     }));
                 }
                 Ok(Box::new(Xbox360Backend {
@@ -1011,7 +1041,8 @@ fn attach(_slot: usize, _kind: PadKind) -> Result<Box<dyn GamepadBackend>> {
                 }))
             }
             PadKind::DualShock4 | PadKind::DualSense => {
-                let mut target = crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8)?;
+                let mut target =
+                    crate::vigem_ds4::Ds4ExTarget::new(client, _slot as u8, _feedback_ready)?;
                 target.plugin().context("ViGEmBus DualShock 4 plugin")?;
                 target
                     .wait_ready()
@@ -1163,6 +1194,10 @@ impl GamepadBackend for crate::vigem_ds4::Ds4ExTarget {
             }
         }
         Ok(())
+    }
+
+    fn maintain(&mut self) {
+        self.maintain_reports();
     }
 
     fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
@@ -1469,6 +1504,56 @@ mod tests {
         }
 
         #[test]
+        fn feedback_wake_drains_after_contention_without_running_driver_maintenance() {
+            struct FeedbackPad {
+                queued: Option<FeedbackMessage>,
+                ticks: Arc<Mutex<usize>>,
+            }
+
+            impl GamepadBackend for FeedbackPad {
+                fn update(&mut self, _: PadReport) -> Result<UpdateStatus> {
+                    panic!("unexpected driver update")
+                }
+
+                fn maintain(&mut self) {
+                    *self.ticks.lock().unwrap() += 1;
+                }
+
+                fn poll_feedback(&mut self) -> Vec<FeedbackMessage> {
+                    self.queued.take().into_iter().collect()
+                }
+            }
+
+            let shared = SharedGamepads::default();
+            let ticks = Arc::new(Mutex::new(0));
+            let rumble = FeedbackMessage::Rumble {
+                slot: 0,
+                low_frequency: 100,
+                high_frequency: 500,
+                duration_ms: 20,
+            };
+            let mut state = shared.state.lock().unwrap();
+            state.gamepads.pads[0] = Some(Pad {
+                kind: PadKind::DualShock4,
+                target: Box::new(FeedbackPad {
+                    queued: Some(rumble.clone()),
+                    ticks: ticks.clone(),
+                }),
+                last: None,
+            });
+            assert!(shared.try_feedback(None).is_empty());
+            drop(state);
+            assert_eq!(shared.try_feedback(None), [rumble]);
+            assert_eq!(*ticks.lock().unwrap(), 0);
+            assert!(
+                shared
+                    .try_feedback(Some(Duration::from_millis(750)))
+                    .is_empty()
+            );
+            assert_eq!(*ticks.lock().unwrap(), 1);
+        }
+
+        #[test]
         fn transient_retry_keeps_pad_attached_and_retries_same_report() {
             let updates = Arc::new(Mutex::new(Vec::new()));
             let mut slot = Some(Pad {
@@ -1490,6 +1575,7 @@ mod tests {
                 report.kind(),
                 report,
                 &ExtendedPadState::default(),
+                None,
             )
             .unwrap();
             assert!(slot.is_some());
@@ -1501,6 +1587,7 @@ mod tests {
                 report.kind(),
                 report,
                 &ExtendedPadState::default(),
+                None,
             )
             .unwrap();
             assert_eq!(slot.as_ref().unwrap().last, Some(report));
@@ -1512,6 +1599,7 @@ mod tests {
                 report.kind(),
                 report,
                 &ExtendedPadState::default(),
+                None,
             )
             .unwrap();
             assert_eq!(updates.lock().unwrap().as_slice(), &[report, report]);
