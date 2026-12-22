@@ -1,0 +1,46 @@
+namespace nanoctl.request
+
+priv fn node() -> nanoctl.tailnet.Node {
+    nanoctl.tailnet.Node { ips: ["100.64.1.2", "fd7a:115c:a1e0::1"], dns_name: "host.tail123.ts.net", host_name: "host" }
+}
+
+test "only this machine's names pass the Host check" {
+    for host in ["100.64.1.2:7337", "[fd7a:115c:a1e0::1]:7337", "[fd7a:115c:a1e0:0::1]", "HOST.tail123.ts.net:7337", "host"] {
+        assert valid_host(.Some(host.clone()), node(), false)
+    }
+    for host in ["", "evil.com", "host.tail123.ts.net.evil.com", "user@host", "host/evil", "127.0.0.1", "localhost", "[::1]:7337", "[host]", "host:80x", "host ", "[fd7a:115c:a1e0::1]evil"] {
+        assert !valid_host(.Some(host.clone()), node(), false)
+    }
+    assert !valid_host(.None, node(), false)
+    for host in ["127.0.0.1:7337", "localhost:7337", "[::1]:7337"] { assert valid_host(.Some(host.clone()), node(), true) }
+    // A node with no names must not match an empty one.
+    assert !valid_host(.Some(":7337"), nanoctl.tailnet.Node {}, true)
+}
+
+test "WebSocket origins must match the host and scheme" {
+    assert valid_origin(.Some("h:1"), .Some("https://h:1"), true, false)
+    assert valid_origin(.Some("h:1"), .Some("http://h:1"), false, false)
+    assert !valid_origin(.Some("h:1"), .Some("http://h:1"), true, false)
+    assert !valid_origin(.Some("h:1"), .Some("https://h:1"), false, false)
+    assert valid_origin(.Some("h:1"), .Some("https://h:1"), false, true)
+    assert !valid_origin(.Some("h:1"), .Some("https://evil"), true, true)
+    assert !valid_origin(.Some("h:1"), .None, true, true)
+    assert !valid_origin(.None, .Some("https://h:1"), true, true)
+}
+
+test "query parsing" {
+    assert (resume_token("a=1&resume=abc") ?? "") == "abc"
+    assert resume_token("resume=").is_none()
+    let .Some(offer) = udp_offer("udp=1&codecs=hevc%2Ch264&audio=0") else {
+        assert false
+        return
+    }
+    assert offer.codecs == ["hevc", "h264"]
+    assert !offer.audio
+    assert udp_offer("codecs=h264").is_none()
+    assert udp_offer("udp=1").is_none()
+    assert query_decode("a+b%20c%zz%2") == "a b c%zz%2"
+    let limits = viewer_limits("maxFps=120&maxBitrateKbps=50000")
+    assert (limits.max_fps ?? 0) == 120 && (limits.max_bitrate_kbps ?? 0) == 50_000
+    assert viewer_limits("maxFps=70000&maxBitrateKbps=x") == ViewerLimits {}
+}

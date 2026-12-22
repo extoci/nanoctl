@@ -58,7 +58,8 @@ jobs:
       - name: Link and run
         shell: pwsh
         run: |
-          ./ir/bootstrap.ps1
+          # bootstrap.ps1 changes the current directory.
+          Push-Location; ./ir/bootstrap.ps1; Pop-Location
           Move-Item ir/blood0.exe bloodctl.exe
           ./bloodctl.exe version
           if ($LASTEXITCODE -ne 0) { throw "version failed ($LASTEXITCODE)" }
