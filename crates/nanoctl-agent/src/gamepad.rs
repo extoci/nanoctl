@@ -341,6 +341,18 @@ pub struct Gamepads {
     full_sequence: Option<i64>,
     slot_sequences: [Option<i64>; MAX_PADS],
     waiting_for_full: bool,
+    activity: PadActivity,
+}
+
+/// What reached the virtual pads since the last diagnostic line. Counts only,
+/// never which button or stick moved.
+#[cfg(feature = "media")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PadActivity {
+    /// Reports whose buttons, sticks or triggers differed from the previous one.
+    pub(crate) changed: u64,
+    /// Reports the driver did not take because Windows was not reading the pad.
+    pub(crate) unread: u64,
 }
 
 #[cfg(feature = "media")]
@@ -473,6 +485,7 @@ impl Gamepads {
                 report,
                 &self.extended[slot],
                 self.feedback_ready.as_ref(),
+                &mut self.activity,
             ) {
                 *current = None;
                 error = Some(err);
@@ -892,6 +905,13 @@ impl SharedGamepads {
         state.gamepads.take_feedback()
     }
 
+    pub(crate) fn take_activity(&self) -> PadActivity {
+        self.state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.gamepads.activity))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn revoke(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.revoked = true;
@@ -918,6 +938,7 @@ fn apply(
     report: PadReport,
     extended: &ExtendedPadState,
     feedback_ready: Option<&std::sync::Arc<tokio::sync::Notify>>,
+    activity: &mut PadActivity,
 ) -> Result<()> {
     if current.is_none() {
         *current = Some(Pad {
@@ -930,8 +951,14 @@ fn apply(
         if pad.last.is_none() {
             pad.target.update_extended(extended)?;
         }
-        if pad.last != Some(report) && pad.target.update(report)? == UpdateStatus::Applied {
-            pad.last = Some(report);
+        if pad.last != Some(report) {
+            match pad.target.update(report)? {
+                UpdateStatus::Applied => {
+                    activity.changed += 1;
+                    pad.last = Some(report);
+                }
+                UpdateStatus::Retry => activity.unread += 1,
+            }
         }
     }
     Ok(())
@@ -1504,6 +1531,45 @@ mod tests {
         }
 
         #[test]
+        fn activity_separates_movement_from_reports_windows_never_read() {
+            struct Driver(Arc<Mutex<UpdateStatus>>);
+            impl GamepadBackend for Driver {
+                fn update(&mut self, _: PadReport) -> Result<UpdateStatus> {
+                    Ok(*self.0.lock().unwrap())
+                }
+            }
+
+            let shared = SharedGamepads::default();
+            let status = Arc::new(Mutex::new(UpdateStatus::Applied));
+            shared.state.lock().unwrap().gamepads.pads[0] = Some(Pad {
+                kind: PadKind::Xbox360,
+                target: Box::new(Driver(status.clone())),
+                last: None,
+            });
+            let send = |sequence, buttons| {
+                let mut pads = [None; MAX_PADS];
+                pads[0] = Some(PadReport {
+                    state: Report(buttons, 0, 0, 0, 0, 0, 0),
+                    ds4: None,
+                });
+                shared.update(Snapshot(pads, false, sequence)).unwrap();
+            };
+            // One press, held for three reports, is one change.
+            for sequence in 1..=3 {
+                send(sequence, 0x1000);
+            }
+            let activity = shared.take_activity();
+            assert_eq!((activity.changed, activity.unread), (1, 0));
+            *status.lock().unwrap() = UpdateStatus::Retry;
+            for sequence in 4..=6 {
+                send(sequence, 0);
+            }
+            let activity = shared.take_activity();
+            assert_eq!((activity.changed, activity.unread), (0, 3));
+            assert_eq!(shared.take_activity(), PadActivity::default());
+        }
+
+        #[test]
         fn feedback_wake_drains_after_contention_without_running_driver_maintenance() {
             struct FeedbackPad {
                 queued: Option<FeedbackMessage>,
@@ -1576,6 +1642,7 @@ mod tests {
                 report,
                 &ExtendedPadState::default(),
                 None,
+                &mut PadActivity::default(),
             )
             .unwrap();
             assert!(slot.is_some());
@@ -1588,6 +1655,7 @@ mod tests {
                 report,
                 &ExtendedPadState::default(),
                 None,
+                &mut PadActivity::default(),
             )
             .unwrap();
             assert_eq!(slot.as_ref().unwrap().last, Some(report));
@@ -1600,6 +1668,7 @@ mod tests {
                 report,
                 &ExtendedPadState::default(),
                 None,
+                &mut PadActivity::default(),
             )
             .unwrap();
             assert_eq!(updates.lock().unwrap().as_slice(), &[report, report]);

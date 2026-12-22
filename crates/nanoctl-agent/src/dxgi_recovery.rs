@@ -28,9 +28,47 @@ impl DxgiRecoveryBudget {
     }
 }
 
+/// Decides whether a quiet capture session can be rebuilt on its current GPU
+/// device. A new device makes the encoder open a new session, which starts with
+/// a small low-quality keyframe. Doing that on a still screen is visible.
+#[derive(Default)]
+pub(crate) struct QuietRebuild {
+    delivered: bool,
+}
+
+impl QuietRebuild {
+    pub(crate) fn record_frame(&mut self) {
+        self.delivered = true;
+    }
+
+    /// A live session sends its first frame right after a rebuild. If the last
+    /// one sent nothing, the device may be the problem, so replace it as well.
+    pub(crate) fn keep_device(&mut self, healthy: bool) -> bool {
+        std::mem::take(&mut self.delivered) && healthy
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_still_screen_keeps_its_device_but_a_silent_session_gets_a_new_one() {
+        let mut quiet = QuietRebuild::default();
+        // Still screen: every rebuild delivers one frame, then goes quiet.
+        for _ in 0..100 {
+            quiet.record_frame();
+            assert!(quiet.keep_device(true));
+        }
+        // Dead session: the last rebuild delivered nothing.
+        assert!(!quiet.keep_device(true));
+        assert!(!quiet.keep_device(true));
+        // A replacement that works can be kept again, unless it is lost.
+        quiet.record_frame();
+        assert!(quiet.keep_device(true));
+        quiet.record_frame();
+        assert!(!quiet.keep_device(false));
+    }
 
     #[test]
     fn successful_rebuilds_with_immediate_capture_errors_back_off_and_stop() {

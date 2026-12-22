@@ -109,6 +109,10 @@ struct GamepadSamples {
     mutating func flush() {
         guard let summary else { return }
         AppLog.shared.add(category: "input", level: "info", message: summary)
+        // Counts only. A recording must show whether the phone saw the controller move.
+        FlightRecorder.shared.record(cat: "input", event: "input.gamepad_window", fields: [
+            "reports": payloadBytes.count, "unchanged": repeats, "rejected": failed,
+        ])
         self = GamepadSamples()
     }
 }

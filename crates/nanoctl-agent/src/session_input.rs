@@ -963,7 +963,7 @@ fn spawn_gamepad_lane(
                     loop {
                         if mailbox.shutdown {
                             drop(mailbox);
-                            timings.flush();
+                            timings.flush(worker_gamepads.take_activity());
                             return;
                         }
                         if let Some(next) = mailbox.pop_next() {
@@ -985,7 +985,9 @@ fn spawn_gamepad_lane(
                 } else {
                     worker_gamepads.dispatch_bytes_at(item.packet.as_slice(), item.lane, started)
                 };
-                timings.record(item.queued, started, byte_len, result.is_err());
+                if timings.record(item.queued, started, byte_len, result.is_err()) {
+                    timings.flush(worker_gamepads.take_activity());
+                }
                 if let Err(error) = result {
                     tracing::warn!(error = %error, "gamepad message rejected");
                 }
@@ -1749,7 +1751,8 @@ struct GamepadTimings {
 
 #[cfg(feature = "media")]
 impl GamepadTimings {
-    fn record(&mut self, queued: Instant, started: Instant, size: usize, failed: bool) {
+    /// Returns true when the window is ready to log.
+    fn record(&mut self, queued: Instant, started: Instant, size: usize, failed: bool) -> bool {
         let queue_us = started.duration_since(queued).as_micros() as u64;
         let dispatch_us = started.elapsed().as_micros() as u64;
         self.count += 1;
@@ -1759,12 +1762,10 @@ impl GamepadTimings {
         self.dispatch_us += dispatch_us;
         self.max_dispatch_us = self.max_dispatch_us.max(dispatch_us);
         self.max_bytes = self.max_bytes.max(size);
-        if self.start.get_or_insert(queued).elapsed().as_secs() >= 2 {
-            self.flush();
-        }
+        self.start.get_or_insert(queued).elapsed().as_secs() >= 2
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, activity: crate::gamepad::PadActivity) {
         if self.count == 0 {
             return;
         }
@@ -1774,6 +1775,8 @@ impl GamepadTimings {
             tracing::info!(
                 reports = window.count,
                 errors = window.errors,
+                changed = activity.changed,
+                unread = activity.unread,
                 max_payload_bytes = window.max_bytes,
                 avg_queue_us = window.queue_us / window.count,
                 max_queue_us = window.max_queue_us,
@@ -1801,6 +1804,7 @@ fn spawn_input_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut gamepad = GamepadTimings::default();
+        let pads = input.lock().unwrap().shared_gamepads();
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -1873,8 +1877,10 @@ fn spawn_input_worker(
                         &input_revoked,
                     )
                     .await;
-                    if let Some((queued, started, size)) = timing {
-                        gamepad.record(queued, started, size, !matches!(result, Ok(Ok(_))));
+                    if let Some((queued, started, size)) = timing
+                        && gamepad.record(queued, started, size, !matches!(result, Ok(Ok(_))))
+                    {
+                        gamepad.flush(pads.take_activity());
                     }
                     if let Some(ordering) = &reliable_ordering {
                         ordering.completed.fetch_add(1, Ordering::AcqRel);
@@ -1905,7 +1911,7 @@ fn spawn_input_worker(
         {
             input.revoke_gamepads();
         }
-        gamepad.flush();
+        gamepad.flush(pads.take_activity());
     })
 }
 
