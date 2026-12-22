@@ -74,6 +74,6 @@ HTTPS Origin for the same Host without trusting X-Forwarded-Proto.
 `NANOCTL_DEV_LOOPBACK_USER` is an explicitly insecure test-only bypass, including
 loopback UDP. Never set it for production.
 
-Installers preserve legacy config but ignore removed keys; deletion of old platform
+Installers keep the settings in use and remove ignored keys; deletion of old platform
 keyring credentials is best-effort, not remote revocation. Keep OS and Tailscale
 patches current and restrict who can change the binary, config and service.

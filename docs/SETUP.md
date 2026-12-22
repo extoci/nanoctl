@@ -148,6 +148,9 @@ Allow TCP 7337 and dynamic UDP traffic through tailnet ACLs and host firewalls.
 Restart the agent (`nanoctl stop` then `nanoctl service on`, or restart
 `nanoctl run`) after editing `config.toml`.
 
+Updates remove settings that nanoctl ignores from `config.toml` and list them.
+Run `nanoctl config --clean` to do this yourself.
+
 Clipboard and system audio default to enabled. Clipboard is restricted to
 controlling viewers; system audio is available to view-only viewers too. Windows
 captures the default output device via WASAPI loopback.

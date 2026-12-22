@@ -484,7 +484,11 @@ enum Command {
         output: Option<PathBuf>,
     },
     /// Print the effective redacted configuration.
-    Config,
+    Config {
+        /// Remove keys that nanoctl ignores from the file.
+        #[arg(long)]
+        clean: bool,
+    },
     /// Print the configuration path used by this invocation.
     #[command(hide = true)]
     Paths,
@@ -985,7 +989,16 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("Debug report written to {}", path.display());
             }
         }
-        Command::Config => {
+        Command::Config { clean: true } => {
+            let removed = AgentConfig::clean(&config_path)?;
+            if !removed.is_empty() {
+                println!(
+                    "Removed old settings that nanoctl ignores: {}",
+                    removed.join(", ")
+                );
+            }
+        }
+        Command::Config { clean: false } => {
             let config = AgentConfig::load_or_default(&config_path)?;
             println!(
                 "# tailnet.serve_loopback: only enable on single-user machines when fronted by tailscale serve"

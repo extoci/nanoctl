@@ -343,6 +343,8 @@ if [ -f "$config_path" ]; then
       done
     fi
   fi
+  # Run this after the credential cleanup, which needs the old device_id.
+  "$binary_path" config --clean || printf 'Old settings were not removed.\n' >&2
 fi
 tailscale_cli="$(command -v tailscale || true)"
 if [ -z "$tailscale_cli" ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then

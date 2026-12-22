@@ -1564,7 +1564,16 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             );
         }
 
+        // This reads the old device_id, so it must run before the cleanup.
         remove_legacy_credential(&config_path);
+        match crate::config::AgentConfig::clean(&config_path) {
+            Ok(removed) if !removed.is_empty() => println!(
+                "Removed old settings that nanoctl ignores: {}",
+                removed.join(", ")
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("Warning: old settings were not removed: {error:#}"),
+        }
         lock.release();
 
         println!();

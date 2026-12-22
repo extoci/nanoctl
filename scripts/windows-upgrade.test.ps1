@@ -50,6 +50,16 @@ try {
   Assert ((Invoke-Nanoctl $download @("install", "--yes")) -eq 0) "installed $FromVersion"
   Assert (Get-RunningAgent $oldExe) "old agent runs from the user's folder"
   $config = ((& $oldExe paths) | Select-String "^config=(.+)$").Matches[0].Groups[1].Value.Trim()
+  # Settings as a control-plane release left them, with one real choice (max_width).
+  $current = Get-Content -LiteralPath $config -Raw
+  Set-Content -LiteralPath $config -Encoding ascii -Value @"
+device_id = "old"
+control_plane_url = "https://old.example"
+$current
+[quality]
+max_fps = 60
+max_width = 1920
+"@
   $configHash = (Get-FileHash -LiteralPath $config).Hash
 
   Write-Host "== Failed upgrade"
@@ -58,6 +68,7 @@ try {
   Assert ((Invoke-Nanoctl $new @("install", "--yes")) -ne 0) "blocked upgrade reports a failure"
   Assert (Test-Path -LiteralPath $oldExe -PathType Leaf) "failed upgrade keeps the old program"
   Assert (Get-RunningAgent $oldExe) "failed upgrade starts the old agent again"
+  Assert ((Get-FileHash -LiteralPath $config).Hash -eq $configHash) "failed upgrade keeps the settings file"
   Remove-Item -LiteralPath $newExe -Recurse -Force
 
   Write-Host "== Upgrade"
@@ -70,7 +81,9 @@ try {
   Assert (-not (Test-Path -LiteralPath $oldExe)) "old program is gone"
   Assert (-not (Test-Path -LiteralPath (Join-Path $oldRoot "run-agent.ps1"))) "old runner is gone"
   Assert (Test-Path -LiteralPath $log) "log stays in the user's folder"
-  Assert ((Get-FileHash -LiteralPath $config).Hash -eq $configHash) "settings are unchanged"
+  $settings = Get-Content -LiteralPath $config -Raw
+  Assert ($settings -match "max_width = 1920" -and $settings -match "auto_update = false") "settings in use are kept"
+  Assert ($settings -notmatch "device_id|control_plane_url|max_fps") "old settings are removed"
   $path = Get-UserPath
   Assert ($path -contains $newRoot -and $path -notcontains $oldRoot) "PATH points to Program Files only"
   Assert (Test-Path "HKLM:\$entry") "Installed Apps entry is registered for the machine"
