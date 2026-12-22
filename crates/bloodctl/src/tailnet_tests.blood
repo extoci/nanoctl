@@ -1,0 +1,81 @@
+namespace nanoctl.tailnet
+
+priv fn refuses_whois(json: str) -> bool {
+    let parsed: Option<Identity> = try parse_whois(std.bytes.of_str(json))
+    parsed.is_none()
+}
+
+priv fn refuses_status(json: str) -> bool {
+    let parsed: Option<Node> = try parse_status(std.bytes.of_str(json))
+    parsed.is_none()
+}
+
+test "peer samples" {
+    assert parse_peers(b"{\"Peer\":null}")?.is_empty()
+    let peers = parse_peers(std.bytes.of_str(r#"{"Peer": {
+        "key:one":{"HostName":"desktop","DNSName":"desktop.tail.ts.net.","TailscaleIPs":["100.64.1.2","192.168.1.2"],"OS":"linux","Online":false,"Tags":["tag:desktop"]},
+        "key:two":{"HostName":"invalid","TailscaleIPs":["192.168.1.3"],"Tags":null}}}"#))?
+    assert peers.len() == 1
+    assert peers[0].dns_name == "desktop.tail.ts.net"
+    assert peers[0].ips.len() == 1 && !peers[0].online
+    assert peers[0].tags[0] == "tag:desktop"
+    assert (try parse_peers(b"{\"Peer\":[]}")).is_err()
+}
+
+test "status and whois samples" {
+    let node = parse_status(std.bytes.of_str(r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.100.1.2","fd7a:115c:a1e0::1234"],"DNSName":"host.tail123.ts.net.","HostName":"host","UserID":123},"User":{"123":{"LoginName":"owner@example.com","DisplayName":"Owner"}}}"#))?
+    assert node.owner == "owner@example.com"
+    assert node.dns_name == "host.tail123.ts.net"
+    assert node.ips.len() == 2
+    let peer = parse_whois(std.bytes.of_str(r#"{"Node":{"Tags":["tag:ops"]},"UserProfile":{"LoginName":"tagged-devices"},"CapMap":{"extoci.lol/cap/nanoctl":[{"control":false}]}}"#))?
+    assert peer.tags[0] == "tag:ops"
+    assert peer.grants.is_some()
+    assert refuses_whois("{}")
+    assert refuses_status(r#"{"BackendState":"Stopped"}"#)
+}
+
+test "only a literal true grants control" {
+    for flag in ["\"true\"", "1", "null", "false", "{}"] {
+        let json = "{\"UserProfile\":{\"LoginName\":\"a\"},\"CapMap\":{\"${CAPABILITY}\":[{\"control\":$flag}]}}"
+        assert (parse_whois(std.bytes.of_str(json))?.grants ?? [true]) == [false]
+    }
+}
+
+test "tailnet addresses" {
+    for ip in ["100.64.0.0", "100.127.255.255", "fd7a:115c:a1e0::1"] { assert is_tailnet_ip(ip) }
+    for ip in ["100.63.255.255", "100.128.0.0", "10.0.0.1", "fd7a:115c:a1e1::1", "", "host"] { assert !is_tailnet_ip(ip) }
+}
+
+test "policy" {
+    let config = nanoctl.config.Config.default()
+    let node = Node { owner: "owner@example.com" }
+    let peer = Identity { login: "owner@example.com" }
+    assert authorize(config, node, peer) == Option<bool>.Some(true)
+    peer.login = "other@example.com"
+    assert authorize(config, node, peer).is_none()
+    config.allow_users.push("other@example.com")
+    assert authorize(config, node, peer) == Option<bool>.Some(true)
+    peer.grants = .Some([])
+    assert authorize(config, node, peer) == Option<bool>.Some(false)
+    peer.grants = .Some([false])
+    assert authorize(config, node, peer) == Option<bool>.Some(false)
+    peer.grants = .Some([true])
+    assert authorize(config, node, peer) == Option<bool>.Some(true)
+    peer.tags.push("tag:ops")
+    assert authorize(config, node, peer).is_none()
+    config.allow_tags.push("tag:ops")
+    assert authorize(config, node, peer) == Option<bool>.Some(true)
+    peer.grants = .None
+    assert authorize(config, node, peer) == Option<bool>.Some(true)
+    // An untagged peer with no login must never match an unowned node.
+    assert authorize(nanoctl.config.Config.default(), Node {}, Identity {}).is_none()
+}
+
+test "viewer url prefers MagicDNS and falls back to one tailnet address" {
+    let node = Node { dns_name: "host.tail123.ts.net", ips: ["100.64.1.2", "fd7a:115c:a1e0::1"] }
+    assert (viewer_url(node, 7337, true) ?? "") == "https://host.tail123.ts.net:7337/"
+    assert (viewer_url(node, 7337, false) ?? "") == "http://host.tail123.ts.net:7337/"
+    node.dns_name = ""
+    assert (viewer_url(node, 7337, false) ?? "") == "http://100.64.1.2:7337/"
+    assert viewer_url(Node {}, 7337, false).is_none()
+}

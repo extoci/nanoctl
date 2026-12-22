@@ -1,0 +1,162 @@
+/// Tailscale identity and access policy.
+namespace nanoctl.tailnet
+
+pub const CAPABILITY: str = "extoci.lol/cap/nanoctl"
+
+pub struct Failed { pub reason: str }
+
+@derive(Eq, Show)
+pub struct Node {
+    pub ips: Vec<str> = []
+    pub dns_name: str = ""
+    pub host_name: str = ""
+    pub owner: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Peer {
+    pub host_name: str
+    pub dns_name: str
+    pub ips: Vec<str>
+    pub os: str
+    pub online: bool
+    pub tags: Vec<str>
+}
+
+/// `grants` holds the `control` flag of each capability grant. `.None` means the
+/// tailnet policy has no grant for nanoctl, which is not the same as an empty one.
+@derive(Eq, Show)
+pub struct Identity {
+    pub login: str = ""
+    pub display_name: str = ""
+    pub tags: Vec<str> = []
+    pub grants: Option<Vec<bool>> = .None
+}
+
+pub fn is_tailnet_ip(text: str) -> bool {
+    match (try std.sys.IpAddr.parse_bytes(std.bytes.of_str(text))).ok() {
+        .Some(.V4(ip)) => ip.bits() & 0xffc0_0000 == 0x6440_0000
+        .Some(.V6(ip)) => {
+            let o = ip.octets()
+            o[0] == 0xfd && o[1] == 0x7a && o[2] == 0x11 && o[3] == 0x5c && o[4] == 0xa1 && o[5] == 0xe0
+        }
+        .None => false
+    }
+}
+
+priv fn trim_dot(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '.' { end -= 1 }
+    name[..end].clone()
+}
+
+/// The member, or `.None` when it is missing or null.
+priv fn member(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(value) = c.get_field(key)? else { return .None }
+    if value.kind()? is .Null { return .None }
+    .Some(value)
+}
+
+priv fn text_or_empty(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.get_field(key)? is .Some(value) { value.as_str()? } else { "" }
+}
+
+priv fn string_list(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if member(c, key)? is .Some(list) {
+        while list.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    }
+    out
+}
+
+priv fn tailnet_ips(node: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    string_list(node, "TailscaleIPs")?.filter { ip => is_tailnet_ip(ip) }
+}
+
+pub fn parse_status(json: [u8]) -> Node fails { std.json.Bad, Failed } {
+    let root = std.json.Cursor.new(json)
+    if root.field("BackendState")?.as_str()? != "Running" { fail Failed { reason: "tailscale is not running" } }
+    let node = root.field("Self")?
+    let ips = tailnet_ips(node)?
+    if ips.is_empty() { fail Failed { reason: "tailscale has no tailnet addresses" } }
+    let owner = ""
+    if string_list(node, "Tags")?.is_empty() {
+        let id = std.text.show(node.u64_or("UserID", 0)?)
+        if member(root, "User")? is .Some(users) {
+            if member(users, id)? is .Some(user) { owner = text_or_empty(user, "LoginName")? }
+        }
+    }
+    Node {
+        ips,
+        dns_name: trim_dot(text_or_empty(node, "DNSName")?),
+        host_name: text_or_empty(node, "HostName")?,
+        owner,
+    }
+}
+
+pub fn parse_peers(json: [u8]) -> Vec<Peer> fails { std.json.Bad } {
+    let out: Vec<Peer> = []
+    let .Some(peers) = member(std.json.Cursor.new(json), "Peer")? else { return out }
+    while peers.next_field()? is .Some(entry) {
+        let ips = tailnet_ips(entry.value)?
+        if ips.is_empty() { continue }
+        out.push(Peer {
+            host_name: text_or_empty(entry.value, "HostName")?,
+            dns_name: trim_dot(text_or_empty(entry.value, "DNSName")?),
+            ips,
+            os: text_or_empty(entry.value, "OS")?,
+            online: entry.value.bool_or("Online", false)?,
+            tags: string_list(entry.value, "Tags")?,
+        })
+    }
+    out
+}
+
+pub fn parse_whois(json: [u8]) -> Identity fails { std.json.Bad, Failed } {
+    let root = std.json.Cursor.new(json)
+    let login = ""
+    let display_name = ""
+    if member(root, "UserProfile")? is .Some(profile) {
+        login = text_or_empty(profile, "LoginName")?
+        display_name = text_or_empty(profile, "DisplayName")?
+    }
+    let tags: Vec<str> = []
+    if member(root, "Node")? is .Some(node) { tags = string_list(node, "Tags")? }
+    let grants: Option<Vec<bool>> = .None
+    if member(root, "CapMap")? is .Some(caps) {
+        if caps.get_field(CAPABILITY)? is .Some(list) {
+            let flags: Vec<bool> = []
+            while list.next_elem()? is .Some(grant) {
+                // Only a literal `true` grants control.
+                let control = false
+                if grant.kind()? is .Object {
+                    if grant.get_field("control")? is .Some(flag) { control = (try flag.as_bool()).ok() ?? false }
+                }
+                flags.push(control)
+            }
+            grants = .Some(flags)
+        }
+    }
+    if login.is_empty() && tags.is_empty() { fail Failed { reason: "peer has no tailnet identity" } }
+    Identity { login, display_name, tags, grants }
+}
+
+/// `.None` refuses the peer. `.Some(false)` lets it watch but not control.
+pub fn authorize(config: nanoctl.config.Config, node: Node, peer: Identity) -> Option<bool> {
+    if !peer.tags.is_empty() && !(peer.tags.any { tag => config.allow_tags.contains(tag) }) { return .None }
+    if peer.grants is .Some(grants) { return .Some(grants.any { control => control }) }
+    if !peer.tags.is_empty() { return .Some(true) }
+    let owner = config.allow_users.is_empty() && peer.login == node.owner
+    if !peer.login.is_empty() && (config.allow_users.contains(peer.login) || owner) { return .Some(true) }
+    .None
+}
+
+pub fn viewer_url(node: Node, port: u16, tls: bool) -> Option<str> {
+    if !node.dns_name.is_empty() {
+        let scheme = if tls { "https" } else { "http" }
+        return .Some("${scheme}://${node.dns_name}:${port}/")
+    }
+    if node.ips.is_empty() { return .None }
+    let ip = node.ips[0].clone()
+    .Some(if ip.contains(":") { "http://[$ip]:$port/" } else { "http://$ip:$port/" })
+}

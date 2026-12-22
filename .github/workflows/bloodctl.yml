@@ -36,6 +36,7 @@ jobs:
           sha256sum -c --ignore-missing SHA256SUMS.txt
           mkdir blood && tar xzf blood-*.tar.gz -C blood
           echo "$PWD/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: blood build nanoctl.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/ir"
@@ -89,6 +90,7 @@ jobs:
           shasum -a 256 --ignore-missing -c SHA256SUMS.txt
           mkdir blood && tar xzf blood-*.tar.gz -C blood
           echo "$PWD/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: |
