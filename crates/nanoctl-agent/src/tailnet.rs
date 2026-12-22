@@ -91,7 +91,17 @@ pub struct CliTailnet {
 
 impl CliTailnet {
     pub fn discover(config: &TailnetConfig) -> Result<Self> {
-        let path = if let Some(path) = &config.tailscale_cli {
+        let configured = config.tailscale_cli.as_ref().filter(|path| {
+            let allowed = crate::windows_install::may_start_program(path);
+            if !allowed {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Ignoring tailscale_cli. nanoctl runs as administrator and only starts programs from Program Files"
+                );
+            }
+            allowed
+        });
+        let path = if let Some(path) = configured {
             path.clone()
         } else {
             let mut paths = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -113,9 +123,12 @@ impl CliTailnet {
                         .join("tailscale.exe"),
                 );
             }
-            paths.into_iter().find(|path| path.is_file()).context(
-                "tailscale CLI not found; install Tailscale or set tailnet.tailscale_cli",
-            )?
+            paths
+                .into_iter()
+                .find(|path| path.is_file() && crate::windows_install::may_start_program(path))
+                .context(
+                    "tailscale CLI not found; install Tailscale or set tailnet.tailscale_cli",
+                )?
         };
         Ok(Self {
             path,

@@ -1,0 +1,103 @@
+# Installs a published release from before the Program Files move, then upgrades it with the given
+# binary. Changes the real installation, so run it only on a disposable Windows machine.
+param(
+  [Parameter(Mandatory = $true)][string]$BinaryPath,
+  [string]$FromVersion = "v3.0.1-alpha.3"
+)
+
+$ErrorActionPreference = "Stop"
+if (-not $env:CI) { throw "This test replaces the installed nanoctl. Run it in CI only." }
+$env:NANOCTL_AUTO_UPDATE = "off"
+$new = (Resolve-Path -LiteralPath $BinaryPath).Path
+$oldRoot = Join-Path $env:LOCALAPPDATA "nanoctl"
+$newRoot = Join-Path $env:ProgramFiles "nanoctl"
+$oldExe = Join-Path $oldRoot "nanoctl.exe"
+$newExe = Join-Path $newRoot "nanoctl.exe"
+$log = Join-Path $oldRoot "agent.log"
+$entry = "Software\Microsoft\Windows\CurrentVersion\Uninstall\nanoctl"
+
+function Assert($Condition, [string]$Message) {
+  if (-not $Condition) { throw "FAILED: $Message" }
+  Write-Host "ok: $Message"
+}
+
+function Invoke-Nanoctl([string]$Exe, [string[]]$Arguments) {
+  & $Exe @Arguments | Out-Host
+  $LASTEXITCODE
+}
+
+function Get-RunningAgent([string]$Exe) {
+  for ($attempt = 0; $attempt -lt 150; $attempt++) {
+    $found = Get-Process -Name nanoctl -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $Exe }
+    if ($found) { return $true }
+    Start-Sleep -Milliseconds 200
+  }
+  return $false
+}
+
+function Get-UserPath {
+  @([Environment]::GetEnvironmentVariable("Path", "User") -split ";" | ForEach-Object { $_.TrimEnd("\") })
+}
+
+$download = Join-Path $env:RUNNER_TEMP "nanoctl-old.exe"
+$url = "https://github.com/extoci/nanoctl/releases/download/$FromVersion/nanoctl-windows-x64.exe"
+Invoke-WebRequest -UseBasicParsing $url -OutFile $download
+$expected = ([Text.Encoding]::ASCII.GetString((Invoke-WebRequest -UseBasicParsing "$url.sha256").Content) -split "\s+")[0]
+Assert ((Get-FileHash -LiteralPath $download).Hash -ieq $expected) "downloaded $FromVersion"
+
+try {
+  Write-Host "== Old release"
+  Assert ((Invoke-Nanoctl $download @("install", "--yes")) -eq 0) "installed $FromVersion"
+  Assert (Get-RunningAgent $oldExe) "old agent runs from the user's folder"
+  $config = ((& $oldExe paths) | Select-String "^config=(.+)$").Matches[0].Groups[1].Value.Trim()
+  $configHash = (Get-FileHash -LiteralPath $config).Hash
+
+  Write-Host "== Failed upgrade"
+  # A folder in the place of the program makes the install fail after the old agent has stopped.
+  New-Item -ItemType Directory -Path (Join-Path $newExe "blocker") -Force | Out-Null
+  Assert ((Invoke-Nanoctl $new @("install", "--yes")) -ne 0) "blocked upgrade reports a failure"
+  Assert (Test-Path -LiteralPath $oldExe -PathType Leaf) "failed upgrade keeps the old program"
+  Assert (Get-RunningAgent $oldExe) "failed upgrade starts the old agent again"
+  Remove-Item -LiteralPath $newExe -Recurse -Force
+
+  Write-Host "== Upgrade"
+  Assert ((Invoke-Nanoctl $new @("install", "--yes")) -eq 0) "upgraded"
+  Assert (Get-RunningAgent $newExe) "new agent runs from Program Files"
+  $task = Get-ScheduledTask -TaskName "nanoctl Agent"
+  Assert ($task.Principal.RunLevel -eq "Highest") "agent runs with administrator rights"
+  Assert ($task.Actions[0].Arguments.Contains($newExe)) "task starts the new program"
+  Assert (-not $task.Actions[0].Arguments.Contains($oldExe)) "task does not start the old program"
+  Assert (-not (Test-Path -LiteralPath $oldExe)) "old program is gone"
+  Assert (-not (Test-Path -LiteralPath (Join-Path $oldRoot "run-agent.ps1"))) "old runner is gone"
+  Assert (Test-Path -LiteralPath $log) "log stays in the user's folder"
+  Assert ((Get-FileHash -LiteralPath $config).Hash -eq $configHash) "settings are unchanged"
+  $path = Get-UserPath
+  Assert ($path -contains $newRoot -and $path -notcontains $oldRoot) "PATH points to Program Files only"
+  Assert (Test-Path "HKLM:\$entry") "Installed Apps entry is registered for the machine"
+  Assert (-not (Test-Path "HKCU:\$entry")) "old Installed Apps entry is gone"
+  $write = [Security.AccessControl.FileSystemRights]"WriteData, AppendData, Delete, ChangePermissions, TakeOwnership"
+  $userSids = @("S-1-5-32-545", "S-1-5-11", "S-1-1-0", [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+  foreach ($file in @($newRoot, $newExe, (Join-Path $newRoot "run-agent.ps1"))) {
+    $open = (Get-Acl -LiteralPath $file).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+      Where-Object { $_.AccessControlType -eq "Allow" -and $_.IdentityReference.Value -in $userSids -and ($_.FileSystemRights -band $write) }
+    Assert (-not $open) "only administrators can change $file"
+  }
+
+  Write-Host "== Next update, stop and start"
+  Assert ((Invoke-Nanoctl $new @("install", "--yes")) -eq 0) "updated again in place"
+  Assert (Get-RunningAgent $newExe) "agent runs after the second update"
+  Assert ((Invoke-Nanoctl $newExe @("stop")) -eq 0) "agent stops"
+  Assert ((Invoke-Nanoctl $newExe @("service", "on")) -eq 0) "agent starts"
+
+  Write-Host "== Uninstall"
+  Assert ((Invoke-Nanoctl $newExe @("uninstall", "--yes")) -eq 0) "uninstalled"
+  for ($attempt = 0; $attempt -lt 100 -and (Test-Path -LiteralPath $newRoot); $attempt++) { Start-Sleep -Milliseconds 200 }
+  Assert (-not (Test-Path -LiteralPath $newRoot)) "Program Files folder is gone"
+  Assert (-not (Get-ScheduledTask -TaskName "nanoctl Agent" -ErrorAction SilentlyContinue)) "task is gone"
+  Assert ((Get-UserPath) -notcontains $newRoot) "PATH entry is gone"
+  Assert (-not (Test-Path "HKLM:\$entry")) "Installed Apps entry is gone"
+  Assert (Test-Path -LiteralPath $config) "settings are kept"
+} catch {
+  if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 60 | Out-Host }
+  throw
+}

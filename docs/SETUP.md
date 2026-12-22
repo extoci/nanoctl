@@ -30,8 +30,10 @@ Or download `nanoctl-windows-x64.exe` from
 
 What it does:
 
-- Verifies the SHA-256 checksum and installs to `%LOCALAPPDATA%\nanoctl`.
-- Adds `%LOCALAPPDATA%\nanoctl` to your user `PATH` and registers nanoctl in
+- Verifies the SHA-256 checksum and installs to `%ProgramFiles%\nanoctl`.
+  Upgrades move older installs out of `%LOCALAPPDATA%\nanoctl` and keep your
+  settings. Logs stay there.
+- Adds `%ProgramFiles%\nanoctl` to your user `PATH` and registers nanoctl in
   Windows Installed Apps.
 - Registers a hidden per-user Scheduled Task (`nanoctl Agent`) with sign-in
   startup **on** and background auto-update **on** by default, and starts the

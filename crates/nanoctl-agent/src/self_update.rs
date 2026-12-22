@@ -95,7 +95,9 @@ pub async fn run_background_update(
         );
         return Ok(());
     }
-    let repository = repository_from_env();
+    // This runs with administrator rights. Do not let the user's environment
+    // choose where the new program comes from.
+    let repository = DEFAULT_REPOSITORY.to_owned();
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::limited(3))
@@ -117,7 +119,11 @@ pub async fn run_background_update(
 
     #[cfg(windows)]
     {
-        let marker = background_update_marker_path();
+        if !crate::windows_install::is_elevated() {
+            tracing::warn!(%tag, "nanoctl needs administrator rights to update. Run `nanoctl update` once");
+            return Ok(());
+        }
+        let marker = background_update_marker_path()?;
         if background_update_recently_failed(&marker, &tag) {
             tracing::warn!(%tag, "Skipping repeated nanoctl background auto-update attempt; use `nanoctl update` to retry it manually");
             return Ok(());
@@ -141,21 +147,16 @@ pub async fn run_background_update(
 }
 
 #[cfg(windows)]
-fn nanoctl_install_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("nanoctl")
-}
-
-#[cfg(windows)]
-fn background_update_marker_path() -> PathBuf {
-    nanoctl_install_root().join("background-update-attempt")
+fn background_update_marker_path() -> Result<PathBuf> {
+    Ok(crate::windows_install::data_root()?.join("background-update-attempt"))
 }
 
 #[cfg(windows)]
 fn windows_install_in_progress() -> bool {
-    let lock = nanoctl_install_root().join("install.lock");
+    let Ok(root) = crate::windows_install::install_root() else {
+        return false;
+    };
+    let lock = root.join("install.lock");
     match fs::OpenOptions::new().read(true).write(true).open(lock) {
         Ok(_) => false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -241,6 +242,15 @@ pub async fn run_update(
                         "nanoctl {latest} is available on the {effective_channel} track (installed {current}). Run `nanoctl update` to install it."
                     );
                 }
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if !crate::windows_install::is_elevated() {
+                crate::windows_install::relaunch_elevated(
+                    &["update".as_ref(), "--version".as_ref(), tag.as_ref()],
+                    true,
+                )?;
+                println!("Updating to nanoctl {latest} in the administrator window.");
                 return Ok(());
             }
             install_release(&client, &repository, &tag).await?;
@@ -497,8 +507,9 @@ async fn download_windows_release_binary(
         .context("could not read the nanoctl release checksum")?;
     verify_sha256_bytes(&binary_bytes, &checksum_text)?;
 
-    let directory =
-        std::env::temp_dir().join(format!("nanoctl-update-{}", uuid::Uuid::new_v4().simple()));
+    // Nothing without administrator rights can swap the file between this check and the install.
+    let directory = crate::windows_install::update_staging_root()?
+        .join(uuid::Uuid::new_v4().simple().to_string());
     fs::create_dir_all(&directory)
         .with_context(|| format!("cannot create {}", directory.display()))?;
     let cleanup = TempDirectory::new(directory.clone());
@@ -593,17 +604,7 @@ fn installer_command(script: &Path) -> tokio::process::Command {
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_powershell() -> PathBuf {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    if powershell.exists() {
-        powershell
-    } else {
-        PathBuf::from("powershell.exe")
-    }
-}
+pub(crate) use crate::windows_install::windows_powershell;
 
 #[cfg(any(windows, test))]
 fn powershell_string_literal(value: &str) -> String {
@@ -736,13 +737,9 @@ fn render_windows_background_update_registration(
     );
     format!(
         r#"$ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$user = $identity.Name
-# The installer needs administrator rights. Only an elevated agent can pass them on.
-$isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$runLevel = if ($isAdmin) {{ 'Highest' }} else {{ 'Limited' }}
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute {powershell} -Argument {action_arguments}
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $runLevel
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
 Register-ScheduledTask -TaskName {task_name} -Action $action -Principal $principal -Settings $settings -Description 'nanoctl verified background updater.' | Out-Null
 Start-ScheduledTask -TaskName {task_name} -ErrorAction Stop
@@ -767,13 +764,16 @@ fn spawn_windows_background_installer(
         .parent()
         .context("downloaded binary has no parent directory")?;
     let wrapper = directory.join("update-nanoctl-background.ps1");
-    let log_file = log_file.unwrap_or_else(|| nanoctl_install_root().join("agent.log"));
+    let log_file = match log_file {
+        Some(path) => path,
+        None => crate::windows_install::data_root()?.join("agent.log"),
+    };
     let task_name = format!("nanoctl Update {}", uuid::Uuid::new_v4().simple());
     let content = render_windows_background_update_wrapper(
         binary,
         &wrapper,
         &log_file,
-        &background_update_marker_path(),
+        &background_update_marker_path()?,
         &task_name,
         tag,
     );
@@ -982,8 +982,7 @@ mod tests {
         assert!(registration.contains("Register-ScheduledTask"));
         assert!(registration.contains("Start-ScheduledTask"));
         assert!(!registration.contains("New-ScheduledTaskTrigger"));
-        assert!(registration.contains("if ($isAdmin) { 'Highest' } else { 'Limited' }"));
-        assert!(registration.contains("-RunLevel $runLevel"));
+        assert!(registration.contains("-RunLevel Highest"));
     }
 
     #[cfg(windows)]

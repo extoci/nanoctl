@@ -31,12 +31,66 @@ const ENVIRONMENT_REG_SUBKEY: &str = "Environment";
 #[cfg(windows)]
 const RUN_AGENT_PS1: &str = include_str!("../../../packaging/windows/run-agent.ps1");
 
+/// Program files. The agent runs with administrator rights, so everything it
+/// starts must live where only administrators can change it.
 #[cfg(windows)]
 pub(crate) fn install_root() -> Result<PathBuf> {
+    Ok(windows_impl::known_folder(&windows_impl::PROGRAM_FILES)?.join("nanoctl"))
+}
+
+/// Downloads wait here until they are installed.
+#[cfg(windows)]
+pub(crate) fn update_staging_root() -> Result<PathBuf> {
+    Ok(install_root()?.join("updates"))
+}
+
+/// Logs and markers. Versions up to 3.0.1-alpha.3 also kept the program here.
+#[cfg(windows)]
+pub(crate) fn data_root() -> Result<PathBuf> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
     Ok(PathBuf::from(local_app_data).join("nanoctl"))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_powershell() -> PathBuf {
+    // Do not trust %SystemRoot%. A user's own environment can override it.
+    windows_impl::known_folder(&windows_impl::SYSTEM32)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"))
+        .join(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[cfg(windows)]
+pub(crate) fn is_elevated() -> bool {
+    windows_impl::is_elevated()
+}
+
+/// Whether this process may start a program that the user can choose. With
+/// administrator rights, only programs in Program Files are allowed.
+pub(crate) fn may_start_program(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        !is_elevated()
+            || [
+                &windows_impl::PROGRAM_FILES,
+                &windows_impl::PROGRAM_FILES_X86,
+            ]
+            .into_iter()
+            .filter_map(|folder| windows_impl::known_folder(folder).ok())
+            .any(|root| !is_outside_install_root(path, &root))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Continue this command in a new administrator window.
+#[cfg(windows)]
+pub(crate) fn relaunch_elevated(args: &[&std::ffi::OsStr], keep_open: bool) -> Result<()> {
+    windows_impl::relaunch_elevated(args, keep_open)
 }
 
 #[cfg(windows)]
@@ -263,6 +317,17 @@ fn powershell_single_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Files that an installer puts next to `nanoctl.exe`.
+#[cfg(any(windows, test))]
+fn is_program_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "nanoctl.exe" | "nanoctl.installing.exe" | "run-agent.ps1" | "run-agent.vbs"
+    ) || (name.starts_with("nanoctl.")
+        && (name.ends_with(".previous.exe") || name.ends_with(".failed.exe")))
+}
+
 #[cfg(any(windows, test))]
 fn render_post_exit_cleanup_script(
     wait_pid: u32,
@@ -351,6 +416,7 @@ mod windows_impl {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const KEY_SET_VALUE: u32 = 0x0002;
     const KEY_WRITE: u32 = 0x0002_0006;
@@ -429,6 +495,96 @@ mod windows_impl {
             size: *mut u32,
         ) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    pub(super) struct Guid(u32, u16, u16, [u8; 8]);
+
+    pub(super) const PROGRAM_FILES: Guid = Guid(
+        0x905e_63b6,
+        0xc1bf,
+        0x494e,
+        [0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a],
+    );
+    pub(super) const PROGRAM_FILES_X86: Guid = Guid(
+        0x7c5a_40ef,
+        0xa0fb,
+        0x4bfc,
+        [0x87, 0x4a, 0xc0, 0xf2, 0xe0, 0xb9, 0xfa, 0x8e],
+    );
+    pub(super) const SYSTEM32: Guid = Guid(
+        0x1ac1_4e77,
+        0x02e7,
+        0x4e5d,
+        [0xb7, 0x44, 0x2e, 0xb1, 0xae, 0x51, 0x98, 0xb7],
+    );
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            folder: *const Guid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+        fn IsUserAnAdmin() -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(memory: *const c_void);
+    }
+
+    pub(super) fn known_folder(folder: &Guid) -> Result<PathBuf> {
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe { SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut raw) };
+        let path = (status >= 0 && !raw.is_null()).then(|| unsafe {
+            let length = (0..).take_while(|&index| *raw.add(index) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(raw, length))
+        });
+        // Windows asks callers to free this even when the lookup failed.
+        unsafe { CoTaskMemFree(raw.cast()) };
+        path.map(PathBuf::from)
+            .with_context(|| format!("cannot locate a Windows system folder ({status:#010x})"))
+    }
+
+    pub(super) fn is_elevated() -> bool {
+        unsafe { IsUserAnAdmin() != 0 }
+    }
+
+    fn encoded_command(script: &str) -> String {
+        use base64::Engine;
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    }
+
+    pub(super) fn relaunch_elevated(args: &[&std::ffi::OsStr], keep_open: bool) -> Result<()> {
+        let quoted = |value: &std::ffi::OsStr| powershell_single_quoted(&value.to_string_lossy());
+        let exe = std::env::current_exe().context("cannot determine current executable path")?;
+        let mut command = String::new();
+        // The administrator window does not inherit this terminal's environment.
+        if let Some(repository) = std::env::var_os("NANOCTL_REPOSITORY") {
+            command = format!("$env:NANOCTL_REPOSITORY = {}; ", quoted(&repository));
+        }
+        command.push_str(&format!("& {}", quoted(exe.as_os_str())));
+        for arg in args {
+            command.push(' ');
+            command.push_str(&quoted(arg));
+        }
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+Start-Process -FilePath {} -Verb RunAs -ArgumentList '-NoLogo -NoProfile {}-EncodedCommand {}'\n",
+            quoted(windows_powershell().as_os_str()),
+            if keep_open { "-NoExit " } else { "" },
+            encoded_command(&command),
+        );
+        let output = run_powershell(&script)?;
+        if !output.status.success() {
+            bail!(
+                "nanoctl needs administrator rights for this. Allow the Windows prompt, or run the command again from an administrator terminal."
+            );
+        }
+        Ok(())
     }
 
     struct RegKey(isize);
@@ -576,7 +732,7 @@ mod windows_impl {
         let mut hkey: isize = 0;
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                HKEY_LOCAL_MACHINE,
                 subkey.as_ptr(),
                 0,
                 std::ptr::null(),
@@ -612,9 +768,10 @@ mod windows_impl {
         Ok(())
     }
 
-    fn delete_uninstall_entry() -> Result<()> {
+    /// Versions up to 3.0.1-alpha.3 registered under the current user.
+    fn delete_uninstall_entry(hive: isize) -> Result<()> {
         let subkey = to_wide(UNINSTALL_REG_SUBKEY);
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+        let status = unsafe { RegDeleteTreeW(hive, subkey.as_ptr()) };
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
             bail!("cannot remove Windows Installed Apps entry (error {status})");
         }
@@ -687,7 +844,7 @@ mod windows_impl {
     }
 
     fn run_powershell(script: &str) -> Result<std::process::Output> {
-        Command::new(crate::self_update::windows_powershell())
+        Command::new(windows_powershell())
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -727,7 +884,6 @@ mod windows_impl {
     #[serde(rename_all = "camelCase")]
     struct ExistingTaskInfo {
         exists: bool,
-        is_elevated: bool,
         current_user: String,
         current_user_sid: String,
         sign_in_enabled: bool,
@@ -740,14 +896,12 @@ mod windows_impl {
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$isElevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $currentUser = $identity.Name
 $currentUserSid = $identity.User.Value
 $task = Get-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\' -ErrorAction SilentlyContinue
 if ($null -eq $task) {
   [pscustomobject]@{
     exists = $false
-    isElevated = $isElevated
     currentUser = $currentUser
     currentUserSid = $currentUserSid
     signInEnabled = $false
@@ -797,7 +951,6 @@ foreach ($action in @($task.Actions)) {
 $xml = Export-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\'
 [pscustomobject]@{
   exists = $true
-  isElevated = $isElevated
   currentUser = $currentUser
   currentUserSid = $currentUserSid
   signInEnabled = $signIn
@@ -817,18 +970,14 @@ $xml = Export-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\'
             .context("Windows Task Scheduler returned invalid task metadata")
     }
 
-    fn set_owner_protected_acl(install_root: &Path, log_path: &Path, user_sid: &str) -> Result<()> {
+    fn set_owner_protected_acl(data_root: &Path, log_path: &Path, user_sid: &str) -> Result<()> {
         if !log_path.is_file() {
             let _ = OpenOptions::new().create(true).append(true).open(log_path);
         }
         let user_grant_dir = format!("*{user_sid}:(OI)(CI)(M)");
         let user_grant_file = format!("*{user_sid}:(M)");
         for (target, user_grant, system_grant) in [
-            (
-                install_root,
-                user_grant_dir.as_str(),
-                "*S-1-5-18:(OI)(CI)(F)",
-            ),
+            (data_root, user_grant_dir.as_str(), "*S-1-5-18:(OI)(CI)(F)"),
             (log_path, user_grant_file.as_str(), "*S-1-5-18:(F)"),
         ] {
             let output = Command::new("icacls.exe")
@@ -964,7 +1113,7 @@ foreach ($p in $procs) {{
     }
 
     fn register_agent_task(task: &TaskRegistration<'_>) -> Result<()> {
-        let powershell = crate::self_update::windows_powershell();
+        let powershell = windows_powershell();
         let arguments = format!(
             "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" \"{}\" \"{}\" \"{}\" \"{}\" \"{}\"",
             task.runner_path.display(),
@@ -1187,13 +1336,8 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             return Ok(());
         }
         let script = render_post_exit_cleanup_script(std::process::id(), files, remove_empty_dirs);
-        let utf16: Vec<u8> = script
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-        Command::new(crate::self_update::windows_powershell())
+        let encoded = encoded_command(&script);
+        Command::new(windows_powershell())
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -1214,30 +1358,43 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
         Ok(())
     }
 
+    /// Returns the files that are still in use.
+    fn remove_program_files(directory: &Path) -> Vec<PathBuf> {
+        let _ = fs::remove_dir_all(directory.join("updates"));
+        fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| is_program_file(&entry.file_name().to_string_lossy()))
+            .map(|entry| entry.path())
+            .filter(|path| fs::remove_file(path).is_err() && path.exists())
+            .collect()
+    }
+
     pub(super) async fn run_install(
         options: InstallOptions,
         explicit_config: Option<&Path>,
         default_config: &Path,
     ) -> Result<()> {
         let install_root = install_root()?;
+        let data_root = data_root()?;
         let binary_path = installed_binary_path()?;
         let runner_path = install_root.join("run-agent.ps1");
-        let log_path = install_root.join("agent.log");
-        let ready_path = install_root.join("agent.ready");
+        let log_path = data_root.join("agent.log");
+        let ready_path = data_root.join("agent.ready");
         let current_exe =
             std::env::current_exe().context("cannot determine current executable path")?;
         let running_from_installed =
             normalize_windows_path(&current_exe) == normalize_windows_path(&binary_path);
 
-        let lock = InstallLockGuard::acquire(&install_root)?;
-        let existing_task = inspect_existing_task()?;
-        if !existing_task.is_elevated {
-            lock.release();
+        if !is_elevated() {
             bail!(
                 "Windows requires Administrator permissions to register the nanoctl background service.\n\
                  Please re-run from an elevated terminal (right-click PowerShell or Command Prompt -> \"Run as administrator\")."
             );
         }
+        let lock = InstallLockGuard::acquire(&install_root)?;
+        let existing_task = inspect_existing_task()?;
         let is_fresh_install = !existing_task.exists;
 
         let legacy_binary_path = existing_task.task_binary_path.as_deref().map(PathBuf::from);
@@ -1284,9 +1441,11 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             is_fresh_install,
         );
 
-        set_owner_protected_acl(&install_root, &log_path, &existing_task.current_user_sid)?;
+        fs::create_dir_all(&data_root)
+            .with_context(|| format!("cannot create {}", data_root.display()))?;
+        set_owner_protected_acl(&data_root, &log_path, &existing_task.current_user_sid)?;
 
-        let mut stop_paths = vec![binary_path.clone()];
+        let mut stop_paths = vec![binary_path.clone(), data_root.join("nanoctl.exe")];
         if let Some(ref legacy_bin) = legacy_binary_path {
             stop_paths.push(legacy_bin.clone());
         }
@@ -1366,8 +1525,8 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             }
             let _ = fs::remove_file(&candidate_path);
             let _ = fs::remove_file(&ready_path);
-            if task_replaced
-                && existing_task.exists
+            // The old agent is already stopped here, even if its task was not replaced.
+            if existing_task.exists
                 && let Some(ref xml) = existing_task.xml
                 && let Err(restore_error) = restore_task_xml(xml)
             {
@@ -1382,13 +1541,24 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
         let _ = fs::remove_file(&previous_path);
         let _ = fs::remove_file(&candidate_path);
 
+        // The new agent is running. The old copy in the user's folder can go now.
+        let leftovers = remove_program_files(&data_root);
+        if !leftovers.is_empty() {
+            spawn_post_exit_cleanup(&leftovers, &[])?;
+        }
+
         if let Err(error) = update_user_path(|current| {
-            prepend_windows_path_entry(current, &install_root.display().to_string())
+            prepend_windows_path_entry(
+                &remove_windows_path_entry(current, &data_root.display().to_string()),
+                &install_root.display().to_string(),
+            )
         }) {
             eprintln!("Warning: nanoctl is running, but User PATH could not be updated: {error:#}");
         }
 
-        if let Err(error) = register_uninstall_entry(&install_root, &binary_path) {
+        if let Err(error) = register_uninstall_entry(&install_root, &binary_path)
+            .and_then(|()| delete_uninstall_entry(HKEY_CURRENT_USER))
+        {
             eprintln!(
                 "Warning: nanoctl is running, but Windows Installed Apps registration failed: {error:#}"
             );
@@ -1484,17 +1654,30 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             }
         }
 
+        if !is_elevated() {
+            // Windows Settings starts uninstallers without administrator rights.
+            let config = std::path::absolute(config_path)?;
+            let mut args: Vec<&std::ffi::OsStr> = vec![
+                "--config".as_ref(),
+                config.as_os_str(),
+                "uninstall".as_ref(),
+                "--yes".as_ref(),
+            ];
+            if options.purge {
+                args.push("--purge".as_ref());
+            }
+            relaunch_elevated(&args, !options.yes)?;
+            println!("Uninstalling in the administrator window.");
+            return Ok(());
+        }
+
         let install_root = install_root()?;
+        let data_root = data_root()?;
         let binary_path = installed_binary_path()?;
-        let runner_path = install_root.join("run-agent.ps1");
-        let log_path = install_root.join("agent.log");
-        let log_rotated_path = install_root.join("agent.log.1");
-        let ready_path = install_root.join("agent.ready");
-        let update_marker_path = install_root.join("background-update-attempt");
-        let current_exe = std::env::current_exe().ok();
-        let running_from_installed = current_exe
-            .as_deref()
-            .is_some_and(|exe| normalize_windows_path(exe) == normalize_windows_path(&binary_path));
+        let log_path = data_root.join("agent.log");
+        let log_rotated_path = data_root.join("agent.log.1");
+        let ready_path = data_root.join("agent.ready");
+        let update_marker_path = data_root.join("background-update-attempt");
 
         let lock = if install_root.is_dir() {
             Some(InstallLockGuard::acquire(&install_root)?)
@@ -1502,31 +1685,23 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             None
         };
 
-        stop_managed_agents(std::slice::from_ref(&binary_path)).await?;
+        stop_managed_agents(&[binary_path, data_root.join("nanoctl.exe")]).await?;
         unregister_agent_task()?;
 
         if let Err(error) = update_user_path(|current| {
-            remove_windows_path_entry(current, &install_root.display().to_string())
+            remove_windows_path_entry(
+                &remove_windows_path_entry(current, &data_root.display().to_string()),
+                &install_root.display().to_string(),
+            )
         }) {
             eprintln!("Warning: User PATH could not be updated: {error:#}");
         }
 
-        delete_uninstall_entry()?;
+        delete_uninstall_entry(HKEY_LOCAL_MACHINE)?;
+        delete_uninstall_entry(HKEY_CURRENT_USER)?;
 
         let _ = fs::remove_file(&ready_path);
         let _ = fs::remove_file(&update_marker_path);
-        if let Ok(entries) = fs::read_dir(&install_root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name == "nanoctl.installing.exe"
-                    || (name.starts_with("nanoctl.")
-                        && (name.ends_with(".previous.exe") || name.ends_with(".failed.exe")))
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
 
         let mut deferred_files = Vec::new();
         if options.purge {
@@ -1557,24 +1732,13 @@ Start-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\\' -ErrorAction Stop\n
             lock.release();
         }
 
-        if running_from_installed {
-            deferred_files.push(binary_path.clone());
-            if runner_path.exists() {
-                deferred_files.push(runner_path.clone());
-            }
-        } else {
-            if runner_path.exists() && fs::remove_file(&runner_path).is_err() {
-                deferred_files.push(runner_path.clone());
-            }
-            if binary_path.exists() && fs::remove_file(&binary_path).is_err() {
-                deferred_files.push(binary_path.clone());
-            }
-        }
-
+        deferred_files.extend(remove_program_files(&install_root));
+        deferred_files.extend(remove_program_files(&data_root));
         if !deferred_files.is_empty() {
-            spawn_post_exit_cleanup(&deferred_files, std::slice::from_ref(&install_root))?;
+            spawn_post_exit_cleanup(&deferred_files, &[install_root, data_root])?;
         } else {
             remove_dir_if_empty(&install_root);
+            remove_dir_if_empty(&data_root);
         }
 
         if options.purge {
@@ -1680,6 +1844,41 @@ mod tests {
     }
 
     #[test]
+    fn program_files_exclude_logs_and_settings() {
+        for name in [
+            "nanoctl.exe",
+            "NANOCTL.EXE",
+            "run-agent.ps1",
+            "nanoctl.installing.exe",
+            "nanoctl.0123.previous.exe",
+            "nanoctl.0123.failed.exe",
+        ] {
+            assert!(is_program_file(name), "{name}");
+        }
+        for name in [
+            "agent.log",
+            "agent.log.1",
+            "agent.ready",
+            "nanoctl",
+            "config.toml",
+        ] {
+            assert!(!is_program_file(name), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_agent_only_starts_programs_from_program_files() {
+        let root = install_root().unwrap();
+        assert!(may_start_program(&root.join("nanoctl.exe")));
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("tailscale.exe");
+        fs::write(&program, b"").unwrap();
+        assert_eq!(may_start_program(&program), !is_elevated());
+        assert!(windows_powershell().is_file());
+    }
+
+    #[test]
     fn parses_ready_marker() {
         let marker =
             parse_ready_marker("pid=1234\nversion=3.0.0-alpha.47\ntoken=abc123\n").unwrap();
@@ -1723,7 +1922,7 @@ mod tests {
         let check = format!(
             "$errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile({literal}, [ref]$null, [ref]$errors); if ($errors.Count) {{ exit 1 }}"
         );
-        let status = std::process::Command::new(crate::self_update::windows_powershell())
+        let status = std::process::Command::new(windows_powershell())
             .args(["-NoProfile", "-NonInteractive", "-Command", &check])
             .status()
             .unwrap();

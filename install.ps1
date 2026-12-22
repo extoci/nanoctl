@@ -44,15 +44,18 @@ if ($resolvedVersion -notmatch "^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-
 $displayVersion = $resolvedVersion.Substring(1)
 $baseUrl = "https://github.com/$Repository/releases/download/$resolvedVersion"
 $asset = "nanoctl-$target.exe"
-$installRoot = Join-Path $env:LOCALAPPDATA "nanoctl"
-$temporary = Join-Path ([IO.Path]::GetTempPath()) ("nanoctl-" + [Guid]::NewGuid().ToString("N"))
+$installRoot = Join-Path ([Environment]::GetFolderPath("ProgramFiles")) "nanoctl"
+# Only administrators can change files here, so nothing can swap the download after it is checked.
+$temporary = Join-Path $installRoot ("updates\" + [Guid]::NewGuid().ToString("N"))
 
 function Set-CurrentProcessNanoctlPath {
-  $normalizedInstallRoot = $installRoot.TrimEnd("\")
+  param([Parameter(Mandatory = $true)][string]$Directory)
+
+  $normalizedInstallRoot = $Directory.TrimEnd("\")
   $processEntries = @($env:Path -split ";" | Where-Object {
     $_ -and -not [string]::Equals($_.Trim().TrimEnd("\"), $normalizedInstallRoot, [StringComparison]::OrdinalIgnoreCase)
   })
-  $env:Path = (@($installRoot) + $processEntries) -join ";"
+  $env:Path = (@($Directory) + $processEntries) -join ";"
 }
 
 try {
@@ -86,9 +89,23 @@ try {
     throw "nanoctl installation failed with exit code $LASTEXITCODE."
   }
 
-  Set-CurrentProcessNanoctlPath
+  # Releases up to 3.0.1-alpha.3 install to the user's folder.
+  $legacyRoot = Join-Path $env:LOCALAPPDATA "nanoctl"
+  $legacyBinary = Join-Path $legacyRoot "nanoctl.exe"
+  if ((Test-Path -LiteralPath $legacyBinary -PathType Leaf) -and
+      (Get-FileHash -LiteralPath $legacyBinary -Algorithm SHA256).Hash -ieq $expected) {
+    Set-CurrentProcessNanoctlPath -Directory $legacyRoot
+  } else {
+    Set-CurrentProcessNanoctlPath -Directory $installRoot
+  }
 } finally {
   if (Test-Path -LiteralPath $temporary) {
     Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  # A failed first install must not leave empty folders behind.
+  foreach ($directory in @((Split-Path -Parent $temporary), $installRoot)) {
+    if ((Test-Path -LiteralPath $directory) -and -not (Get-ChildItem -LiteralPath $directory -Force)) {
+      Remove-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+    }
   }
 }

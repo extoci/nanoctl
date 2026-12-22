@@ -445,6 +445,16 @@ describe("one-command Windows installer", () => {
     }
   });
 
+  test("keeps everything the elevated Windows agent starts out of user folders", async () => {
+    const installer = await Bun.file(join(repository, "install.ps1")).text();
+    expect(installer).toContain('GetFolderPath("ProgramFiles")');
+    expect(installer).not.toContain("GetTempPath");
+    const updater = await Bun.file(
+      join(repository, "crates/nanoctl-agent/src/self_update.rs"),
+    ).text();
+    expect(updater).toContain("update_staging_root()?");
+  });
+
   test("stops only matching executable paths and waits before replacing or deleting", async () => {
     const helper = await Bun.file(join(repository, "packaging/windows/lifecycle.ps1")).text();
     expect(helper).toContain("$normalizedPaths -contains [IO.Path]::GetFullPath($_.Path)");

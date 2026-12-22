@@ -4,12 +4,14 @@ Hosts require an interactive desktop user session, Tailscale running and signed
 in, and network/firewall policy allowing the agent's TCP port (7337 by default)
 plus direct UDP media traffic. No enrollment or keyring credential is needed.
 The agent locates the Tailscale CLI on `PATH`, at the standard macOS app path,
-or in Windows Program Files (override with `tailnet.tailscale_cli`).
+or in Windows Program Files (override with `tailnet.tailscale_cli`). When
+nanoctl runs as administrator on Windows, it only starts a Tailscale CLI from
+Program Files.
 
 ## Windows (x64)
 
 Targets Windows 10 1903+ and Windows 11. The installer places `nanoctl.exe`
-under `%LOCALAPPDATA%\nanoctl`, adds it to user `PATH`, registers Installed
+under `%ProgramFiles%\nanoctl`, adds it to user `PATH`, registers Installed
 Apps uninstall metadata, and creates a hidden interactive-user Scheduled Task
 (`nanoctl Agent`). The task runs with administrator rights, so clicks and
 typing also work in administrator windows. If you start `nanoctl run`
