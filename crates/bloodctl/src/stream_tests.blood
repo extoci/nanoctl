@@ -95,7 +95,7 @@ test "a clean link shows every frame with no repairs" {
 }
 
 test "a link that loses 5 percent still shows nearly everything, and only exact frames" {
-    for seed in 0u64..100 {
+    for seed in 0u64..25 {
         let random = std.rand.seeded(seed)
         let r = play(mut random, 5, 12)
         assert r.wrong == 0

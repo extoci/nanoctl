@@ -1,0 +1,123 @@
+/// What travels inside the reliable channel: input, the clipboard and the
+/// state of the host's pointer.
+namespace nanoctl.message
+
+pub const MAX_CLIPBOARD: u64 = 262_144
+const PIECE: u64 = 900
+
+@derive(Eq, Show)
+pub enum Message {
+    Key { usage: u16, down: bool }
+    Move { dx: i16, dy: i16 }
+    Point { x: u16, y: u16 }
+    Button { button: u8, down: bool }
+    Wheel { dx: i16, dy: i16 }
+    ReleaseAll
+    Pad { slot: u8, report: Vec<u8> }
+    Cursor { visible: bool }
+    /// `last` completes the text.
+    Clip { last: bool, piece: Vec<u8> }
+}
+
+priv fn pair(kind: u8, a: u16, b: u16) -> Vec<u8> {
+    [kind, (a & 0xff).to_u8(), (a >> 8).to_u8(), (b & 0xff).to_u8(), (b >> 8).to_u8()]
+}
+
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+priv fn unsigned(v: i16) -> u16 { if v < 0 { (65_536 + v.to_i64()).to_u16() } else { v.to_u16() } }
+
+priv fn signed(v: u16) -> i16 { if v >= 32_768 { (v.to_i64() - 65_536).to_i16() } else { v.to_i16() } }
+
+pub fn encode(m: Message) -> Vec<u8> {
+    match m {
+        .Key { usage, down } => [1, (usage & 0xff).to_u8(), (usage >> 8).to_u8(), flag(down)]
+        .Move { dx, dy } => pair(2, unsigned(dx), unsigned(dy))
+        .Point { x, y } => pair(3, x, y)
+        .Button { button, down } => [4, button, flag(down)]
+        .Wheel { dx, dy } => pair(5, unsigned(dx), unsigned(dy))
+        .ReleaseAll => [6]
+        .Pad { slot, report } => {
+            let out: Vec<u8> = [7, slot]
+            out.push_bytes(report)
+            out
+        }
+        .Cursor { visible } => [8, flag(visible)]
+        .Clip { last, piece } => {
+            let out: Vec<u8> = [9, flag(last)]
+            out.push_bytes(piece)
+            out
+        }
+    }
+}
+
+pub fn decode(b: [u8]) -> Option<Message> {
+    if b.len == 0 { return .None }
+    let need: u64 = match b[0] { 1 => 4, 2 | 3 | 5 => 5, 4 => 3, 6 => 1, 7 => 14, 8 | 9 => 2, _ => return .None }
+    if b.len < need { return .None }
+    .Some(match b[0] {
+        1 => Message.Key { usage: std.bytes.load_u16_le(b, 1), down: b[3] != 0 }
+        2 => Message.Move { dx: signed(std.bytes.load_u16_le(b, 1)), dy: signed(std.bytes.load_u16_le(b, 3)) }
+        3 => Message.Point { x: std.bytes.load_u16_le(b, 1), y: std.bytes.load_u16_le(b, 3) }
+        4 => Message.Button { button: b[1], down: b[2] != 0 }
+        5 => Message.Wheel { dx: signed(std.bytes.load_u16_le(b, 1)), dy: signed(std.bytes.load_u16_le(b, 3)) }
+        6 => Message.ReleaseAll
+        7 => Message.Pad { slot: b[1], report: b[2..14].to_vec() }
+        8 => Message.Cursor { visible: b[1] != 0 }
+        _ => Message.Clip { last: b[1] != 0, piece: b[2..].to_vec() }
+    })
+}
+
+/// Splits clipboard text into messages.
+pub fn clip_messages(text: [u8]) -> Vec<Message> {
+    let out: Vec<Message> = []
+    let at: u64 = 0
+    while at < text.len {
+        let end = std.num.min(at + PIECE, text.len)
+        out.push(Message.Clip { last: end == text.len, piece: text[at..end].to_vec() })
+        at = end
+    }
+    out
+}
+
+/// Puts clipboard pieces back together, and refuses endless ones.
+pub struct ClipBuffer { priv text: Vec<u8> = [] }
+
+pub fn ClipBuffer.new() -> ClipBuffer { ClipBuffer {} }
+
+pub fn ClipBuffer.push(mut c: ClipBuffer, last: bool, piece: [u8]) -> Option<Vec<u8>> {
+    if c.text.len() + piece.len > MAX_CLIPBOARD { c.text.clear() }
+    c.text.push_bytes(piece)
+    if !last { return .None }
+    .Some(std.mem.take(mut c.text))
+}
+
+/// Remembers what the viewer holds down, so that nothing stays stuck when it
+/// loses focus or disconnects.
+pub struct Held { priv keys: Vec<u16> = [], priv buttons: Vec<u8> = [] }
+
+pub fn Held.new() -> Held { Held {} }
+
+pub fn Held.note(mut h: Held, m: Message) {
+    match m {
+        .Key { usage, down } => {
+            h.keys.retain { k => k != usage }
+            if down && h.keys.len() < 64 { h.keys.push(usage) }
+        }
+        .Button { button, down } => {
+            h.buttons.retain { b => b != button }
+            if down && h.buttons.len() < 8 { h.buttons.push(button) }
+        }
+        _ => {}
+    }
+}
+
+/// The messages that let go of everything.
+pub fn Held.release(mut h: Held) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for usage in h.keys { out.push(Message.Key { usage, down: false }) }
+    for button in h.buttons { out.push(Message.Button { button, down: false }) }
+    h.keys.clear()
+    h.buttons.clear()
+    out
+}

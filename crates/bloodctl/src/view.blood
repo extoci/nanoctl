@@ -1,0 +1,303 @@
+/// The viewer. The main thread owns the window and sends input. The other
+/// loop receives, repairs, decodes and shows.
+namespace nanoctl.view
+
+const RETRY_NS: u64 = 500_000_000
+const LOST_NS: u64 = 3_000_000_000
+const GIVE_UP_NS: u64 = 15_000_000_000
+
+pub struct Options {
+    pub to: u64
+    pub token: u64
+    pub fps: u16 = 60
+    pub max_kbps: u32 = 50_000
+    pub display: u8 = 0
+    /// Run without a window for this long and report measurements.
+    pub test_seconds: u64 = 0
+    /// Throws away this many percent of received packets.
+    pub test_loss: u64 = 0
+}
+
+/// What the self test measured.
+pub struct Report {
+    pub seconds: f64 = 0.0
+    pub frames: u64 = 0
+    pub bytes: u64 = 0
+    pub lost: u64 = 0
+    pub repaired: u64 = 0
+    pub resyncs: u64 = 0
+    /// From drawing the scene on the host to the decoded picture here, in
+    /// units of 0.1 ms.
+    pub delays: Vec<u64> = []
+    /// Time between shown frames, in the same units.
+    pub gaps: Vec<u64> = []
+    pub decode_us: u64 = 0
+}
+
+priv struct Shared {
+    channel: nanoctl.reliable.Channel
+    connected: bool = false
+    control: bool = false
+    rtt_ns: u64 = 0
+    problem: str = ""
+}
+
+pub fn run(options: Options) -> Report needs { nanoctl.Native, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { nanoctl.tailnet.Failed } {
+    let socket = nanoctl.Native.udp_open(if options.test_seconds > 0 { 0x7f00_0001 } else { 0 }, 0)
+    if socket == 0 { fail nanoctl.tailnet.Failed { reason: "cannot open a network socket" } }
+    let why = std.Vec.zeroed_u8(200)
+    let window = nanoctl.Native.view_open(nanoctl.bit(options.test_seconds > 0), mut why.slice_mut(0, 200))
+    if window == 0 { fail nanoctl.tailnet.Failed { reason: nanoctl.c_text(why) } }
+    let shared = std.sync.Mutex.new<Shared>(Shared { channel: nanoctl.reliable.Channel.new() })
+    let stop = std.sync.Atomic.new<bool>(false)
+    let report = Report {}
+    scope {
+        let receiver = fork { receive_loop(socket, window, options, shared, stop) }
+        input_loop(socket, window, options, shared, stop)
+        stop.store(true, .Release)
+        report = std.tasks.Task.join_ok(move receiver)
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        nanoctl.wire.begin(mut out, nanoctl.wire.BYE, options.token)
+        let _ = nanoctl.Native.udp_send(socket, options.to, out)
+    }
+    nanoctl.Native.view_close(window)
+    nanoctl.Native.udp_close(socket)
+    let end = std.sync.Mutex.into_inner(move shared)
+    if !end.problem.is_empty() { fail nanoctl.tailnet.Failed { reason: end.problem } }
+    report
+}
+
+priv fn i16_of(v: i32) -> i16 { std.num.clamp(v, -32_768, 32_767).to_i16() }
+
+/// Turns one window event into a message for the host.
+pub fn message_of(e: [i32], windows: bool) -> Option<nanoctl.message.Message> requires e.len == 4 {
+    match e[0] & 0xff {
+        1 => {
+            let .Some(usage) = nanoctl.keys.from_native(e[1].to_u32(), windows) else { return .None }
+            .Some(.Key { usage, down: e[2] != 0 })
+        }
+        2 => .Some(.Move { dx: i16_of(e[1]), dy: i16_of(e[2]) })
+        3 => .Some(.Point { x: e[1].to_u16(), y: e[2].to_u16() })
+        4 => .Some(.Button { button: e[1].to_u8(), down: e[2] != 0 })
+        5 => .Some(.Wheel { dx: i16_of(e[1]), dy: i16_of(e[2]) })
+        6 => .Some(.ReleaseAll)
+        8 => {
+            let report = std.bytes.Bytes.new()
+            for i in 1u64..4 { report.push_u32_le((e[i].to_i64() & 0xffff_ffff).to_u32()) }
+            .Some(.Pad { slot: (e[0] >> 8).to_u8(), report: report.view_of().to_vec() })
+        }
+        _ => .None
+    }
+}
+
+priv fn input_loop(socket: u64, window: u64, options: Options, shared: std.sync.Mutex<Shared>, stop: std.sync.Atomic<bool>) needs { nanoctl.Native, std.sys.Clock } {
+    let events: Vec<i32> = std.Vec.filled(1_024, 0)
+    let out = std.bytes.Bytes.new()
+    let seen: Vec<u32> = [0]
+    let clip_ns: u64 = 0
+    let first_clip = true
+    let windows = std.os.target() is .Windows
+    while !stop.load(.Acquire) {
+        let count = nanoctl.Native.view_pump(window, 4, mut events.slice_mut(0, 1_024)).to_u64()
+        let now = std.sys.Clock.now()
+        let clipboard = options.test_seconds == 0 && now - clip_ns > 300_000_000
+        if clipboard { clip_ns = now }
+        let send = shared.with { mut s =>
+            if s.control {
+                for i in 0..count {
+                    if message_of(events.view_of()[i * 4..i * 4 + 4], windows) is .Some(m) { let _ = s.channel.push(nanoctl.message.encode(m)) }
+                }
+                if clipboard {
+                    // What was copied before connecting stays private.
+                    if first_clip {
+                        let ignored = nanoctl.reliable.Channel.new()
+                        nanoctl.host.push_clipboard(mut ignored, mut seen)
+                    } else { nanoctl.host.push_clipboard(mut s.channel, mut seen) }
+                    first_clip = false
+                }
+            }
+            nanoctl.wire.begin(mut out, nanoctl.wire.RELIABLE, options.token)
+            s.connected && s.channel.write(mut out, now, s.rtt_ns)
+        }
+        if send { let _ = nanoctl.Native.udp_send(socket, options.to, out) }
+        for i in 0..count {
+            if events[i * 4] == 7 { return }
+        }
+    }
+}
+
+priv fn receive_loop(socket: u64, window: u64, options: Options, shared: std.sync.Mutex<Shared>, stop: std.sync.Atomic<bool>) -> Report needs { nanoctl.Native, std.sys.Clock } {
+    let room = std.Vec.zeroed_u8(2_048)
+    let from: [u64; 1] = [0]
+    let info: [u32; 5] = [0; 5]
+    let out = std.bytes.Bytes.new()
+    let video = nanoctl.assembler.Assembler.new()
+    let clip = nanoctl.message.ClipBuffer.new()
+    let random = std.rand.seeded(options.token)
+    let report = Report {}
+    let begun = std.sys.Clock.now()
+    let heard = begun
+    let hello_ns: u64 = 0
+    let ping_ns: u64 = 0
+    let feedback_ns: u64 = 0
+    let first_frame_ns: u64 = 0
+    let last_shown: Option<u32> = .None
+    let rtt_ns: u64 = 0
+    let rtt_worst: u64 = 0
+    let connected = false
+    let told_received: u32 = 0
+    let told_lost: u32 = 0
+    let audio_sequence: u32 = 0
+    while !stop.load(.Acquire) {
+        let got = nanoctl.Native.udp_recv(socket, 2, mut room.slice_mut(0, 2_048), mut from)
+        let now = std.sys.Clock.now()
+        let taken: u64 = 0
+        while got >= 0 && taken < 256 {
+            let datagram = room.view_range(0, got.to_u64())
+            let size = got.to_u64()
+            taken += 1
+            let dropped = options.test_loss > 0 && random.below(100) < options.test_loss
+            if from[0] == options.to && !dropped && nanoctl.wire.decode(datagram) is .Some(header) && header.token == options.token {
+                heard = now
+                let payload = datagram[nanoctl.wire.HEADER_LEN..]
+                match header.kind {
+                    nanoctl.wire.VIDEO => { report.bytes += size; video.push_video(payload, now) }
+                    nanoctl.wire.PARITY => { report.bytes += size; video.push_parity(payload, now) }
+                    nanoctl.wire.AUDIO => {
+                        if payload.len > 4 {
+                            let sequence = std.bytes.load_u32_le(payload, 0)
+                            // Late sound is worse than missing sound.
+                            if sequence > audio_sequence { nanoctl.Native.view_audio(window, payload[4..]) }
+                            audio_sequence = std.num.max(audio_sequence, sequence)
+                        }
+                    }
+                    nanoctl.wire.WELCOME => {
+                        connected = true
+                        let control = payload.len > 0 && payload[0] == 1
+                        shared.with { mut s => s.connected = true; s.control = control }
+                    }
+                    nanoctl.wire.REFUSED => {
+                        let reason = std.text.from_utf8_lossy(payload)
+                        shared.with { mut s => s.problem = "the host refused: $reason" }
+                        stop.store(true, .Release)
+                    }
+                    nanoctl.wire.PONG => {
+                        if payload.len >= 8 {
+                            let sent = std.bytes.load_u64_le(payload, 0)
+                            if sent <= now {
+                                rtt_ns = if rtt_ns == 0 { now - sent } else { (rtt_ns * 3 + (now - sent)) / 4 }
+                                rtt_worst = std.num.max(rtt_worst, now - sent)
+                                shared.with { mut s => s.rtt_ns = rtt_ns }
+                            }
+                        }
+                    }
+                    nanoctl.wire.RELIABLE => {
+                        for raw in shared.with({ mut s => s.channel.read(payload) }) {
+                            match nanoctl.message.decode(raw) {
+                                .Some(.Cursor { visible }) => nanoctl.Native.view_cursor(window, nanoctl.bit(visible))
+                                .Some(.Clip { last, piece }) => {
+                                    if options.test_seconds == 0 && clip.push(last, piece) is .Some(text) { nanoctl.Native.clip_set(text) }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            got = nanoctl.Native.udp_recv(socket, 0, mut room.slice_mut(0, 2_048), mut from)
+        }
+        while video.pop(now) is .Some(frame) {
+            let before = std.sys.Clock.now()
+            if nanoctl.Native.view_video(window, frame.data, mut info) < 0 {
+                video.lose_sync()
+                report.resyncs += 1
+                break
+            }
+            if info[2] == 0 { continue }
+            if first_frame_ns == 0 { first_frame_ns = before }
+            report.frames += 1
+            report.decode_us += (std.sys.Clock.now() - before) / 1_000
+            let stamp = nanoctl.Native.stamp()
+            if options.test_seconds > 0 && info[4] == 1 && stamp >= info[3] { report.delays.push((stamp - info[3]).to_u64()) }
+            if last_shown is .Some(at) { if stamp >= at { report.gaps.push((stamp - at).to_u64()) } }
+            last_shown = .Some(stamp)
+        }
+        // Everything below talks to the host at its own pace.
+        if now - heard > LOST_NS && connected {
+            connected = false
+            shared.with { mut s => s.connected = false }
+        }
+        if !connected {
+            if now - heard > GIVE_UP_NS {
+                shared.with { mut s => s.problem = "the host does not answer" }
+                stop.store(true, .Release)
+            }
+            if now - hello_ns > RETRY_NS {
+                hello_ns = now
+                nanoctl.wire.write_hello(mut out, options.token, nanoctl.wire.Hello {
+                    version: nanoctl.wire.VERSION, fps: options.fps, max_kbps: options.max_kbps, display: options.display,
+                })
+                let _ = nanoctl.Native.udp_send(socket, options.to, out)
+            }
+            continue
+        }
+        for r in video.repairs(now, rtt_ns) {
+            nanoctl.wire.write_repair(mut out, options.token, r.sequence, r.parts)
+            let _ = nanoctl.Native.udp_send(socket, options.to, out)
+        }
+        if video.wants_keyframe(now) {
+            nanoctl.wire.begin(mut out, nanoctl.wire.KEYFRAME, options.token)
+            let _ = nanoctl.Native.udp_send(socket, options.to, out)
+        }
+        if now - ping_ns > 50_000_000 {
+            ping_ns = now
+            nanoctl.wire.begin(mut out, nanoctl.wire.PING, options.token)
+            out.push_u64_le(now)
+            let _ = nanoctl.Native.udp_send(socket, options.to, out)
+        }
+        if now - feedback_ns > 200_000_000 {
+            feedback_ns = now
+            nanoctl.wire.write_feedback(mut out, options.token, nanoctl.wire.Feedback {
+                received: video.received - told_received, lost: video.lost - told_lost, rtt_us: (rtt_ns / 1_000).to_u32(),
+            })
+            told_received = video.received
+            told_lost = video.lost
+            rtt_worst = 0
+            let _ = nanoctl.Native.udp_send(socket, options.to, out)
+        }
+        if options.test_seconds > 0 && first_frame_ns > 0 && now > first_frame_ns && now - first_frame_ns > options.test_seconds * 1_000_000_000 {
+            stop.store(true, .Release)
+        }
+    }
+    let end = std.sys.Clock.now()
+    if first_frame_ns > 0 { report.seconds = (end - first_frame_ns).to_f64() / 1_000_000_000.0 }
+    report.lost = video.lost.to_u64()
+    report.repaired = video.repaired.to_u64()
+    report
+}
+
+/// The value that `percent` of the sorted list stays at or below.
+priv fn at_percent(sorted: Vec<u64>, percent: u64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    sorted[std.num.min(sorted.len() * percent / 100, sorted.len() - 1)].to_f64() / 10.0
+}
+
+priv fn rounded(v: f64) -> str {
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn Report.summary(r: Report) -> str {
+    let delays = r.delays.clone()
+    delays.sort()
+    let gaps = r.gaps.clone()
+    gaps.sort()
+    let seconds = std.f64.max(r.seconds, 0.001)
+    let fps = rounded(r.frames.to_f64() / seconds)
+    let mbps = rounded(r.bytes.to_f64() * 8.0 / seconds / 1_000_000.0)
+    let decode = rounded(r.decode_us.to_f64() / 1_000.0 / std.f64.max(r.frames.to_f64(), 1.0))
+    "frames=${r.frames} fps=$fps mbps=$mbps delay_p50_ms=${rounded(at_percent(delays, 50))} delay_p95_ms=${rounded(at_percent(delays, 95))} delay_p99_ms=${rounded(at_percent(delays, 99))} gap_p99_ms=${rounded(at_percent(gaps, 99))} decode_ms=$decode readable=${delays.len()} lost=${r.lost} repaired=${r.repaired} resyncs=${r.resyncs}\n"
+}

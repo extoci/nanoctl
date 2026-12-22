@@ -14,6 +14,8 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.19"
+  # The release that the encoder numbers are compared with.
+  RUST_AGENT: v3.0.1-alpha.4
 
 jobs:
   # Blood has no Windows compiler download, so Linux emits LLVM IR for Windows.
@@ -51,6 +53,9 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: bloodctl-windows-ir
@@ -61,12 +66,27 @@ jobs:
           # bootstrap.ps1 changes the current directory.
           Push-Location; ./ir/bootstrap.ps1; Pop-Location
           Move-Item ir/blood0.exe bloodctl.exe
+          (Get-Item bloodctl.exe).Length
           ./bloodctl.exe version
           if ($LASTEXITCODE -ne 0) { throw "version failed ($LASTEXITCODE)" }
           ./bloodctl.exe paths
           if ($LASTEXITCODE -ne 0) { throw "paths failed ($LASTEXITCODE)" }
           ./bloodctl.exe config
           if ($LASTEXITCODE -ne 0) { throw "config failed ($LASTEXITCODE)" }
+          # CI has no tailnet, so this only shows what the runner supports.
+          ./bloodctl.exe doctor
+          exit 0
+      - name: Stream between two processes
+        shell: pwsh
+        run: crates/bloodctl/bench/stream.ps1 ./bloodctl.exe
+      - name: Rust agent on the same machine
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:RUST_AGENT -R $env:GITHUB_REPOSITORY -p nanoctl-windows-x64.exe -O nanoctl.exe
+          foreach ($scene in 'gaming', 'text') { ./nanoctl.exe media-bench --codec h264 --scene $scene --fps 60 --bitrate-kbps 50000 --seconds 10 }
+          exit 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bloodctl-windows-x64
@@ -99,6 +119,16 @@ jobs:
           ./bloodctl version
           ./bloodctl paths
           ./bloodctl config
+          ./bloodctl doctor || true
+      - name: Stream between two processes
+        run: pwsh bench/stream.ps1 ./bloodctl
+      - name: Rust agent on the same machine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RUST_AGENT" -R "$GITHUB_REPOSITORY" -p nanoctl-macos-arm64 -O nanoctl
+          chmod +x nanoctl
+          for scene in gaming text; do ./nanoctl media-bench --codec h264 --scene $scene --fps 60 --bitrate-kbps 50000 --seconds 10 || true; done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bloodctl-macos-arm64

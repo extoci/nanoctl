@@ -1,0 +1,380 @@
+/// The host. Two loops share one session: the network loop answers the viewer
+/// and sends sound, and the video loop captures, encodes and sends frames.
+namespace nanoctl.host
+
+pub const SILENCE_NS: u64 = 5_000_000_000
+const MAX_FRAME: u64 = 4_194_304
+const AUDIO_PACKET: u64 = 960 // 5 ms of 48 kHz stereo
+const TOO_FAST_NS: u64 = 1_000_000
+
+pub struct Options {
+    pub ip: u32
+    pub port: u16
+    /// 0 is the real screen. Anything else is a test scene.
+    pub scene: u32 = 0
+    pub quiet: bool = false
+}
+
+@derive(Copy)
+priv struct Session { addr: u64, token: u64, control: bool, fps: u32, display: u32, id: u64, last_ns: u64 }
+
+priv struct Shared {
+    session: Option<Session> = .None
+    history: nanoctl.history.History
+    policy: nanoctl.video_fec.Policy
+    rate: nanoctl.rate.Controller
+    want_key: bool = false
+    cursor: bool = true
+}
+
+pub fn serve(options: Options, move gate: nanoctl.access.Gate) -> () needs { nanoctl.Native, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nanoctl.tailnet.Failed } {
+    let socket = nanoctl.Native.udp_open(options.ip, options.port.to_u32())
+    if socket == 0 {
+        fail nanoctl.tailnet.Failed { reason: "cannot listen on ${nanoctl.access.ip_text(options.ip)}:${options.port}. Is another bloodctl running?" }
+    }
+    let now = std.sys.Clock.now()
+    let shared = std.sync.Mutex.new<Shared>(Shared {
+        history: nanoctl.history.History.new(),
+        policy: nanoctl.video_fec.Policy.new(),
+        rate: nanoctl.rate.Controller.new(gate.config.max_bitrate_kbps, now),
+    })
+    let stop = std.sync.Atomic.new<bool>(false)
+    if !options.quiet { std.sys.Stdio.eprintln("bloodctl: ready on ${nanoctl.access.ip_text(options.ip)}:${options.port}") }
+    let max_fps = gate.config.max_fps.to_u32()
+    scope {
+        let video = fork { video_loop(socket, options, max_fps, shared, stop) }
+        network_loop(socket, options, mut gate, shared)
+        stop.store(true, .Release)
+        std.tasks.Task.join_ok(move video)
+    }
+    nanoctl.Native.udp_close(socket)
+    let _ = std.sync.Mutex.into_inner(move shared)
+}
+
+priv fn send(socket: u64, to: u64, packet: std.bytes.Bytes) needs { nanoctl.Native } {
+    let _ = nanoctl.Native.udp_send(socket, to, packet)
+}
+
+priv struct Network {
+    out: std.bytes.Bytes
+    channel: nanoctl.reliable.Channel
+    held: nanoctl.message.Held
+    clip: nanoctl.message.ClipBuffer
+    clip_seen: Vec<u32> = [0]
+    clip_ns: u64 = 0
+    rtt_ns: u64 = 0
+    audio: u64 = 0
+    audio_sequence: u32 = 0
+    cursor: bool = true
+    next_id: u64 = 1
+}
+
+priv fn network_loop(socket: u64, options: Options, mut gate: nanoctl.access.Gate, shared: std.sync.Mutex<Shared>) needs { nanoctl.Native, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let n = Network {
+        out: std.bytes.Bytes.new(),
+        channel: nanoctl.reliable.Channel.new(),
+        held: nanoctl.message.Held.new(),
+        clip: nanoctl.message.ClipBuffer.new(),
+    }
+    let room = std.Vec.zeroed_u8(2_048)
+    let from: [u64; 1] = [0]
+    loop {
+        // Short enough to keep sound smooth.
+        let got = nanoctl.Native.udp_recv(socket, 3, mut room.slice_mut(0, 2_048), mut from)
+        let now = std.sys.Clock.now()
+        let taken: u64 = 0
+        while got >= 0 && taken < 64 {
+            let datagram = room.view_range(0, got.to_u64())
+            if handle(socket, options, mut gate, mut n, shared, from[0], datagram, now) { return }
+            taken += 1
+            got = nanoctl.Native.udp_recv(socket, 0, mut room.slice_mut(0, 2_048), mut from)
+        }
+        let current: Option<Session> = shared.with { mut s => s.session }
+        let .Some(session) = current else { continue }
+        if now > session.last_ns && now - session.last_ns > SILENCE_NS {
+            finish(mut n, options, shared, "the viewer went away")
+            if options.scene != 0 { return }
+            continue
+        }
+        send_audio(socket, mut n, session, gate.config.system_audio && options.scene == 0)
+        if session.control { exchange_state(mut n, gate.config.clipboard && options.scene == 0, shared, now) }
+        nanoctl.wire.begin(mut n.out, nanoctl.wire.RELIABLE, session.token)
+        if n.channel.write(mut n.out, now, n.rtt_ns) { send(socket, session.addr, n.out) }
+    }
+}
+
+/// Handles one datagram. True ends the self test.
+priv fn handle(socket: u64, options: Options, mut gate: nanoctl.access.Gate, mut n: Network, shared: std.sync.Mutex<Shared>, from: u64, datagram: [u8], now: u64) -> bool needs { nanoctl.Native, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Some(header) = nanoctl.wire.decode(datagram) else { return false }
+    let payload = datagram[nanoctl.wire.HEADER_LEN..]
+    if header.kind == nanoctl.wire.HELLO {
+        if nanoctl.wire.read_hello(payload) is .Some(hello) { welcome(socket, options, mut gate, mut n, shared, from, header.token, hello, now) }
+        return false
+    }
+    // Everything else must come from the current viewer.
+    let current: Option<Session> = shared.with { mut s =>
+        if s.session is .Some(old) {
+            if old.addr == from && old.token == header.token { s.session = .Some(Session { last_ns: now, ..old }) }
+        }
+        s.session
+    }
+    let .Some(session) = current else { return false }
+    if session.addr != from || session.token != header.token { return false }
+    match header.kind {
+        nanoctl.wire.PING => {
+            nanoctl.wire.begin(mut n.out, nanoctl.wire.PONG, session.token)
+            n.out.push_bytes(payload[0..std.num.min(payload.len, 8)])
+            send(socket, from, n.out)
+        }
+        nanoctl.wire.FEEDBACK => {
+            if nanoctl.wire.read_feedback(payload) is .Some(f) {
+                n.rtt_ns = f.rtt_us.to_u64() * 1_000
+                shared.with { mut s =>
+                    s.rate.note(f, now)
+                    s.policy.note_link_stats(f.received, f.lost, now)
+                }
+            }
+        }
+        nanoctl.wire.REPAIR => {
+            let packets = shared.with { mut s =>
+                s.policy.note_repair_request(now)
+                s.history.repair(session.token, payload)
+            }
+            for packet in packets { let _ = nanoctl.Native.udp_send(socket, from, packet) }
+        }
+        nanoctl.wire.KEYFRAME => { shared.with { mut s => s.want_key = true } }
+        nanoctl.wire.RELIABLE => {
+            for raw in n.channel.read(payload) {
+                if session.control && nanoctl.message.decode(raw) is .Some(m) { act(mut n, m, session.display, gate.config.clipboard) }
+            }
+        }
+        nanoctl.wire.BYE => {
+            finish(mut n, options, shared, "the viewer left")
+            return options.scene != 0
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn welcome(socket: u64, options: Options, mut gate: nanoctl.access.Gate, mut n: Network, shared: std.sync.Mutex<Shared>, from: u64, token: u64, hello: nanoctl.wire.Hello, now: u64) needs { nanoctl.Native, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let current: Option<Session> = shared.with { mut s => s.session }
+    let known = match current { .Some(s) => s.addr == from && s.token == token, .None => false }
+    let control = false
+    let refusal = ""
+    if hello.version != nanoctl.wire.VERSION {
+        refusal = "the host runs a different bloodctl version"
+    } else {
+        match gate.check((from >> 16).to_u32(), token, now) {
+            .Control => control = true
+            .Watch => {}
+            .Refused { reason } => refusal = reason
+        }
+    }
+    if !refusal.is_empty() {
+        nanoctl.wire.begin(mut n.out, nanoctl.wire.REFUSED, token)
+        n.out.push_bytes(std.bytes.of_str(refusal))
+        send(socket, from, n.out)
+        return
+    }
+    if !known {
+        if current.is_some() { finish(mut n, options, shared, "another viewer took over") }
+        n.channel = nanoctl.reliable.Channel.new()
+        n.clip = nanoctl.message.ClipBuffer.new()
+        n.cursor = true
+        n.rtt_ns = 0
+        let id = n.next_id
+        n.next_id += 1
+        let fps = std.num.clamp(hello.fps.to_u32(), 10, gate.config.max_fps.to_u32())
+        let ceiling = std.num.min(hello.max_kbps, gate.config.max_bitrate_kbps)
+        shared.with { mut s =>
+            s.session = .Some(Session { addr: from, token, control, fps, display: hello.display.to_u32(), id, last_ns: now })
+            s.history = nanoctl.history.History.new()
+            s.policy = nanoctl.video_fec.Policy.new()
+            s.rate = nanoctl.rate.Controller.new(ceiling, now)
+            s.want_key = true
+        }
+        if !options.quiet {
+            let what = if control { "control" } else { "view only" }
+            std.sys.Stdio.eprintln("bloodctl: ${nanoctl.access.ip_text((from >> 16).to_u32())} connected ($what)")
+        }
+    }
+    nanoctl.wire.begin(mut n.out, nanoctl.wire.WELCOME, token)
+    n.out.push_byte(if control { 1 } else { 0 })
+    send(socket, from, n.out)
+}
+
+priv fn finish(mut n: Network, options: Options, shared: std.sync.Mutex<Shared>, why: str) needs { nanoctl.Native, std.sys.Stdio } {
+    for m in n.held.release() { inject(m, 0) }
+    nanoctl.Native.input_unplug()
+    if n.audio != 0 { nanoctl.Native.audio_close(n.audio) }
+    n.audio = 0
+    shared.with { mut s => s.session = .None }
+    if !options.quiet { std.sys.Stdio.eprintln("bloodctl: $why") }
+}
+
+priv fn act(mut n: Network, m: nanoctl.message.Message, display: u32, clipboard: bool) needs { nanoctl.Native } {
+    match m {
+        .ReleaseAll => {
+            for held in n.held.release() { inject(held, display) }
+        }
+        .Clip { last, piece } => {
+            if clipboard && n.clip.push(last, piece) is .Some(text) {
+                nanoctl.Native.clip_set(text)
+                // Do not send the viewer's own text back to it.
+                let spare = std.Vec.zeroed_u8(nanoctl.message.MAX_CLIPBOARD)
+                let _ = nanoctl.Native.clip_get(mut n.clip_seen.slice_mut(0, 1), mut spare.slice_mut(0, nanoctl.message.MAX_CLIPBOARD))
+            }
+        }
+        _ => {
+            n.held.note(m)
+            inject(m, display)
+        }
+    }
+}
+
+priv fn inject(m: nanoctl.message.Message, display: u32) needs { nanoctl.Native } {
+    match m {
+        .Key { usage, down } => {
+            if nanoctl.keys.to_native(usage, std.os.target() is .Windows) is .Some(code) { nanoctl.Native.input_key(code, nanoctl.bit(down)) }
+        }
+        .Move { dx, dy } => nanoctl.Native.input_move(dx.to_i32(), dy.to_i32())
+        .Point { x, y } => nanoctl.Native.input_point(display, x.to_u32(), y.to_u32())
+        .Button { button, down } => nanoctl.Native.input_button(button.to_u32(), nanoctl.bit(down))
+        .Wheel { dx, dy } => nanoctl.Native.input_wheel(dx.to_i32(), dy.to_i32())
+        .Pad { slot, report } => nanoctl.Native.input_pad(slot.to_u32(), report)
+        _ => {}
+    }
+}
+
+priv fn send_audio(socket: u64, mut n: Network, session: Session, on: bool) needs { nanoctl.Native } {
+    if !on { return }
+    if n.audio == 0 { n.audio = nanoctl.Native.audio_open() }
+    let pcm = std.Vec.zeroed_u8(AUDIO_PACKET)
+    while n.audio != 0 && nanoctl.Native.audio_read(n.audio, mut pcm.slice_mut(0, AUDIO_PACKET)) > 0 {
+        n.audio_sequence += 1
+        // The viewer fills short gaps with silence, so send none.
+        if !pcm.any({ b => b != 0 }) { continue }
+        nanoctl.wire.begin(mut n.out, nanoctl.wire.AUDIO, session.token)
+        n.out.push_u32_le(n.audio_sequence)
+        n.out.push_bytes(pcm)
+        send(socket, session.addr, n.out)
+    }
+}
+
+/// Tells the viewer about the pointer and the clipboard.
+priv fn exchange_state(mut n: Network, clipboard: bool, shared: std.sync.Mutex<Shared>, now: u64) needs { nanoctl.Native } {
+    let cursor = shared.with { mut s => s.cursor }
+    if cursor != n.cursor {
+        n.cursor = cursor
+        let _ = n.channel.push(nanoctl.message.encode(.Cursor { visible: cursor }))
+    }
+    if !clipboard || now - n.clip_ns < 300_000_000 { return }
+    n.clip_ns = now
+    push_clipboard(mut n.channel, mut n.clip_seen)
+}
+
+/// Queues the clipboard if it changed.
+pub fn push_clipboard(mut channel: nanoctl.reliable.Channel, mut seen: Vec<u32>) needs { nanoctl.Native } {
+    let text = std.Vec.zeroed_u8(nanoctl.message.MAX_CLIPBOARD)
+    let got = nanoctl.Native.clip_get(mut seen.slice_mut(0, 1), mut text.slice_mut(0, nanoctl.message.MAX_CLIPBOARD))
+    if got <= 0 { return }
+    for m in nanoctl.message.clip_messages(text.view_range(0, got.to_u64())) { let _ = channel.push(nanoctl.message.encode(m)) }
+}
+
+priv struct Source { handle: u64 = 0, session: u64 = 0, retries: nanoctl.dxgi_recovery.Budget }
+
+priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync.Mutex<Shared>, stop: std.sync.Atomic<bool>) needs { nanoctl.Native, std.sys.Clock, std.sys.Stdio } {
+    let frame = std.Vec.zeroed_u8(MAX_FRAME)
+    let info: [u32; 5] = [0; 5]
+    let source = Source { retries: nanoctl.dxgi_recovery.Budget.new() }
+    let fec = nanoctl.video_fec.Encoder.new()
+    let out = std.bytes.Bytes.new()
+    let sequence: u32 = 0
+    let encode_us: Vec<u64> = []
+    while !stop.load(.Acquire) {
+        let (current, kbps, key) = shared.with { mut s =>
+            let key = s.want_key
+            s.want_key = false
+            (s.session, s.rate.kbps, key)
+        }
+        let .Some(session) = current else {
+            // Capture nothing while nobody watches.
+            if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
+            source.handle = 0
+            source.session = 0
+            if !encode_us.is_empty() {
+                encode_us.sort()
+                let middle = encode_us[encode_us.len() / 2]
+                let slow = encode_us[encode_us.len() * 95 / 100]
+                std.sys.Stdio.eprintln("bloodctl: encode_p50_us=$middle encode_p95_us=$slow")
+                encode_us = []
+            }
+            nanoctl.Native.sleep_us(10_000)
+            continue
+        }
+        if source.session != session.id {
+            if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
+            source = Source { session: session.id, retries: nanoctl.dxgi_recovery.Budget.new() }
+            sequence = 0
+        }
+        if source.handle == 0 {
+            // Login screens and mode changes end capture for a moment.
+            nanoctl.Native.sleep_us((source.retries.next_delay_ms() ?? 2_000).to_u32() * 1_000)
+            let why = std.Vec.zeroed_u8(200)
+            source.handle = nanoctl.Native.video_open(session.display, std.num.min(session.fps, max_fps), kbps, options.scene, mut why.slice_mut(0, 200))
+            if source.handle == 0 {
+                std.sys.Stdio.eprintln("bloodctl: ${nanoctl.c_text(why)}")
+                continue
+            }
+            if !options.quiet {
+                let name = std.Vec.zeroed_u8(200)
+                let _ = nanoctl.Native.video_describe(source.handle, mut name.slice_mut(0, 199))
+                std.sys.Stdio.eprintln("bloodctl: sending with ${nanoctl.c_text(name)}")
+            }
+            key = true
+        }
+        nanoctl.Native.video_control(source.handle, kbps, nanoctl.bit(key))
+        let size = nanoctl.Native.video_next(source.handle, 50, mut frame.slice_mut(0, MAX_FRAME), mut info)
+        if size < 0 {
+            nanoctl.Native.video_close(source.handle)
+            source.handle = 0
+            continue
+        }
+        if size == 0 { continue }
+        source.retries.record_healthy_capture()
+        if options.scene != 0 { encode_us.push(info[3].to_u64()) }
+        let data = frame.view_range(0, size.to_u64())
+        let now = std.sys.Clock.now()
+        let parts = nanoctl.wire.part_count(data.len)
+        let keyframe = info[0] != 0
+        let (parity, lossy) = shared.with { mut s =>
+            s.cursor = info[4] != 0
+            s.history.remember(sequence, keyframe, data)
+            (s.policy.parity_count(parts, keyframe, sequence == 0, now), s.rate.lossy(now))
+        }
+        let bytes = data.len + (parts + parity) * 60
+        let pacer = nanoctl.rate.Pacer.start(bytes, kbps, session.fps, lossy, now)
+        let ready: u64 = 0
+        for part in 0..parts {
+            nanoctl.wire.write_fragment(mut out, session.token, sequence, keyframe, part, data)
+            send(socket, session.addr, out)
+            ready = fec.push(sequence, keyframe, part, parts, nanoctl.wire.chunk_of(data, part), parity)
+            pause(mut pacer, out.len())
+        }
+        for row in 0..ready {
+            nanoctl.wire.begin(mut out, nanoctl.wire.PARITY, session.token)
+            out.push_bytes(fec.packet(row))
+            send(socket, session.addr, out)
+            pause(mut pacer, out.len())
+        }
+        sequence += 1
+    }
+    if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
+}
+
+priv fn pause(mut pacer: nanoctl.rate.Pacer, bytes: u64) needs { nanoctl.Native, std.sys.Clock } {
+    let wait = pacer.sent(bytes, std.sys.Clock.now())
+    // Timers are coarse, so wait less often instead of too long.
+    if wait >= TOO_FAST_NS { nanoctl.Native.sleep_us((wait / 1_000).to_u32()) }
+}

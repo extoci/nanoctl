@@ -1,0 +1,37 @@
+namespace nanoctl.message
+
+test "messages round trip" {
+    let all: Vec<Message> = [
+        Message.Key { usage: 229, down: true }, Message.Move { dx: -32_768, dy: 32_767 }, Message.Move { dx: -1, dy: 0 },
+        Message.Point { x: 0, y: 65_535 }, Message.Button { button: 4, down: false }, Message.Wheel { dx: 0, dy: -120 },
+        Message.ReleaseAll, Message.Pad { slot: 3, report: std.Vec.from_fn(12, { i => i.to_u8() }) }, Message.Cursor { visible: false },
+        Message.Clip { last: true, piece: [104, 105] },
+    ]
+    for m in all { assert decode(encode(m)) == .Some(m.clone()) }
+}
+
+test "random messages never trap" (seed: u64, mut random: std.Tape) { let _ = decode(random.bytes(20)) }
+
+test "clipboard text is rebuilt and bounded" {
+    let text = std.Vec.from_fn(5_000, { i => (i % 251).to_u8() })
+    let c = ClipBuffer.new()
+    let got: Vec<Vec<u8>> = []
+    for m in clip_messages(text) {
+        let .Clip { last, piece } = m else { continue }
+        if c.push(last, piece) is .Some(whole) { got.push(whole) }
+    }
+    assert got.len() == 1 && got[0] == text
+    let big = std.Vec.zeroed_u8(1_000)
+    for _ in 0..1_000 { let _ = c.push(false, big) }
+    assert (c.push(true, big) ?? []).len() <= MAX_CLIPBOARD
+}
+
+test "held keys and buttons are all released once" {
+    let h = Held.new()
+    h.note(Message.Key { usage: 4, down: true })
+    h.note(Message.Key { usage: 5, down: true })
+    h.note(Message.Key { usage: 4, down: false })
+    h.note(Message.Button { button: 0, down: true })
+    assert h.release() == [Message.Key { usage: 5, down: false }, Message.Button { button: 0, down: false }]
+    assert h.release().is_empty()
+}

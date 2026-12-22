@@ -1,0 +1,91 @@
+/// Decides who may connect, by asking Tailscale who owns an address. Inside
+/// the tailnet a source address cannot be faked, so no password is needed.
+namespace nanoctl.access
+
+const CACHE_NS: u64 = 30_000_000_000
+
+pub enum Verdict { Control, Watch, Refused { reason: str } }
+
+priv struct Known { ip: u32, at: u64, allowed: Option<bool> }
+
+pub struct Gate {
+    config: nanoctl.config.Config
+    node: nanoctl.tailnet.Node
+    /// Set only by the self test, which listens on this computer alone.
+    test_token: Option<u64>
+    priv known: Vec<Known> = []
+}
+
+pub fn gate(config: nanoctl.config.Config, node: nanoctl.tailnet.Node, test_token: Option<u64>) -> Gate {
+    Gate { config: config.clone(), node: node.clone(), test_token }
+}
+
+pub fn ip_text(ip: u32) -> str { std.sys.Ipv4Addr.from_bits(ip).text() }
+
+const PLACES_WINDOWS: [str; 1] = ["C:\\Program Files\\Tailscale\\tailscale.exe"]
+const PLACES_MAC: [str; 4] = [
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/usr/bin/tailscale",
+]
+
+pub fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    cmd
+}
+
+/// Runs the Tailscale command line and returns its output.
+pub fn tailscale(config: nanoctl.config.Config, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { nanoctl.tailnet.Failed } {
+    let program = config.tailscale_cli.clone() ?? ""
+    if program.is_empty() {
+        for place in (if std.os.target() is .Windows { PLACES_WINDOWS.to_vec() } else { PLACES_MAC.to_vec() }) {
+            if program.is_empty() && (std.sys.Fs.exists(place) catch { _ => false }) { program = place.clone() }
+        }
+    }
+    if program.is_empty() { fail nanoctl.tailnet.Failed { reason: "Tailscale is not installed. Install it, or set tailnet.tailscale_cli" } }
+    let ran = std.sys.Process.run_status(command(program, args)) catch {
+        _ => fail nanoctl.tailnet.Failed { reason: "cannot run the Tailscale command line" }
+    }
+    if !(ran.status is .Code { code: 0 }) { fail nanoctl.tailnet.Failed { reason: "Tailscale refused: is it signed in and running?" } }
+    ran.stdout
+}
+
+pub fn this_node(config: nanoctl.config.Config) -> nanoctl.tailnet.Node needs { std.sys.Process, std.sys.Fs } fails { nanoctl.tailnet.Failed } {
+    let json = tailscale(config, ["status", "--json"])?
+    nanoctl.tailnet.parse_status(json) catch {
+        nanoctl.tailnet.Failed { reason } => fail nanoctl.tailnet.Failed { reason }
+        _ => fail nanoctl.tailnet.Failed { reason: "cannot read the Tailscale status" }
+    }
+}
+
+/// The IPv4 address to listen on.
+pub fn ipv4_of(ips: Vec<str>) -> Option<u32> {
+    for ip in ips {
+        if (try std.sys.Ipv4Addr.parse(ip)).ok() is .Some(v4) { return .Some(v4.bits()) }
+    }
+    .None
+}
+
+pub fn Gate.check(mut g: Gate, ip: u32, token: u64, now: u64) -> Verdict needs { std.sys.Process, std.sys.Fs } {
+    if g.test_token is .Some(expected) {
+        return if token == expected { .Control } else { .Refused { reason: "wrong test token" } }
+    }
+    g.known.retain { k => now - k.at < CACHE_NS }
+    for k in g.known {
+        if k.ip == ip { return verdict(g.config, k.allowed) }
+    }
+    let allowed: Option<bool> = .None
+    let json = (try tailscale(g.config, ["whois", "--json", ip_text(ip)])).ok()
+    if json is .Some(text) {
+        allowed = try { nanoctl.tailnet.authorize(g.config, g.node, nanoctl.tailnet.parse_whois(text)?) } catch { _ => .None }
+    }
+    if g.known.len() < 256 { g.known.push(Known { ip, at: now, allowed }) }
+    verdict(g.config, allowed)
+}
+
+priv fn verdict(config: nanoctl.config.Config, allowed: Option<bool>) -> Verdict {
+    match allowed {
+        .None => .Refused { reason: "this Tailscale user may not connect" }
+        .Some(control) => if control && config.remote_input { .Control } else { .Watch }
+    }
+}

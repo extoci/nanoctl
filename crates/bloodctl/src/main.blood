@@ -1,32 +1,195 @@
 namespace nanoctl
 
 const VERSION: str = "0.1.0"
-const USAGE: str = "usage: bloodctl [--config FILE] <config|paths|version>"
+const USAGE: str = "usage: bloodctl [--config FILE] COMMAND
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    try {
-        run(std.os.args())?
-    } catch {
-        nanoctl.config.Invalid { reason } => {
-            std.sys.Stdio.eprintln("bloodctl: $reason")
-            1
+  host                share this computer over Tailscale
+  view COMPUTER       control another computer (name or Tailscale address)
+  list                show computers in your tailnet
+  install             run the host in the background from now on
+  uninstall           remove the background host
+  doctor              check that this computer is ready
+  config | paths | version
+
+view options: --display N   --fps N   --kbps N   --port N
+In the viewer: F11 is full screen, Ctrl+Alt+Shift+M captures the mouse,
+Ctrl+Alt+Shift+Q quits.
+"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { Native, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+        } catch {
+            nanoctl.config.Invalid { reason } => complain(reason)
+            nanoctl.tailnet.Failed { reason } => complain(reason)
+            nanoctl.service.Failed { reason } => complain(reason)
+            std.sys.IoError { path, .. } => complain("file or terminal error $path")
+            std.os.Errno => complain("the system has no random numbers")
         }
-        _ => 1
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nanoctl.config.Invalid, std.sys.IoError } {
-    let explicit = args.len() >= 2 && args[0] == "--config"
-    let path = if explicit { args[1].clone() } else { nanoctl.config.default_path()? }
-    let at: u64 = if explicit { 2 } else { 0 }
-    match if at < args.len() { args[at].clone() } else { "" } {
+priv fn complain(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodctl: $reason")
+    1
+}
+
+/// Removes `--name VALUE` from the arguments and returns the value.
+pub fn option(mut args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            let value = args[i + 1].clone()
+            let kept: Vec<str> = []
+            for k in 0..args.len() {
+                if k != i && k != i + 1 { kept.push(args[k].clone()) }
+            }
+            args = kept
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn number(mut args: Vec<str>, name: str, fallback: u64, max: u64) -> u64 fails { nanoctl.config.Invalid } {
+    let .Some(text) = option(mut args, name) else { return fallback }
+    let value = std.num.parse_u64(text) catch { _ => max + 1 }
+    if value > max { fail nanoctl.config.Invalid { reason: "$name must be a number up to $max" } }
+    value
+}
+
+priv fn run(move given: Vec<str>) -> u8
+    needs { Native, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nanoctl.config.Invalid, nanoctl.tailnet.Failed, nanoctl.service.Failed, std.sys.IoError, std.os.Errno }
+{
+    let args = given.clone()
+    let chosen = option(mut args, "--config")
+    let path = if chosen is .Some(file) { file.clone() } else { nanoctl.config.default_path()? }
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    match command {
         "version" | "--version" => std.sys.Stdio.write_out("bloodctl $VERSION\n")?
         "paths" => std.sys.Stdio.write_out("config=$path\n")?
         "config" => std.sys.Stdio.write_out(nanoctl.config.load_or_default(path)?.to_toml())?
+        "host" => host(nanoctl.config.load_or_default(path)?, mut args)?
+        "view" => view(nanoctl.config.load_or_default(path)?, mut args)?
+        "list" => list(nanoctl.config.load_or_default(path)?)?
+        "doctor" => return doctor(nanoctl.config.load_or_default(path)?)?
+        "install" => {
+            let _ = nanoctl.config.load_or_default(path)?
+            std.sys.Stdio.write_out("${nanoctl.service.install(path)?}\n")?
+        }
+        "uninstall" => std.sys.Stdio.write_out("${nanoctl.service.uninstall()?}\n")?
         _ => {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }
     }
     0
+}
+
+priv fn host(config: nanoctl.config.Config, mut args: Vec<str>)
+    needs { Native, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { nanoctl.config.Invalid, nanoctl.tailnet.Failed }
+{
+    Native.init()
+    let scene = scene_of(option(mut args, "--test-scene") ?? "")?
+    let token = number(mut args, "--test-token", 0, 0xffff_ffff_ffff)?
+    if scene != 0 {
+        // The self test only listens on this computer.
+        let port = number(mut args, "--port", config.port.to_u64(), 65_535)?.to_u16()
+        let gate = nanoctl.access.gate(config, nanoctl.tailnet.Node {}, .Some(token))
+        nanoctl.host.serve(nanoctl.host.Options { ip: 0x7f00_0001, port, scene }, move gate)?
+        return
+    }
+    let node = nanoctl.access.this_node(config)?
+    let .Some(ip) = nanoctl.access.ipv4_of(node.ips) else { fail nanoctl.tailnet.Failed { reason: "this computer has no Tailscale IPv4 address" } }
+    let why = std.Vec.zeroed_u8(200)
+    if Native.ready(mut why.slice_mut(0, 200)) == 0 { std.sys.Stdio.eprintln("bloodctl: warning: ${c_text(why)}") }
+    let gate = nanoctl.access.gate(config, node, .None)
+    nanoctl.host.serve(nanoctl.host.Options { ip, port: config.port }, move gate)?
+}
+
+priv fn scene_of(name: str) -> u32 fails { nanoctl.config.Invalid } {
+    match name {
+        "" => 0
+        "gaming" => 1
+        "scrolling" => 2
+        _ => fail nanoctl.config.Invalid { reason: "--test-scene is gaming or scrolling" }
+    }
+}
+
+priv fn view(config: nanoctl.config.Config, mut args: Vec<str>)
+    needs { Native, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nanoctl.config.Invalid, nanoctl.tailnet.Failed, std.sys.IoError, std.os.Errno }
+{
+    let port = number(mut args, "--port", config.port.to_u64(), 65_535)?
+    let fps = number(mut args, "--fps", config.max_fps.to_u64(), 240)?.to_u16()
+    let max_kbps = number(mut args, "--kbps", config.max_bitrate_kbps.to_u64(), 100_000)?.to_u32()
+    let display = number(mut args, "--display", 0, 15)?.to_u8()
+    let test_seconds = number(mut args, "--test-seconds", 0, 600)?
+    let test_loss = number(mut args, "--test-loss", 0, 50)?
+    let test_token = number(mut args, "--test-token", 0, 0xffff_ffff_ffff)?
+    if args.len() < 2 { fail nanoctl.config.Invalid { reason: "which computer? Try: bloodctl list" } }
+    let ip: u32 = if test_seconds > 0 { 0x7f00_0001 } else { find(config, args[1])? }
+    let token = if test_seconds > 0 { test_token } else { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) }
+    Native.init()
+    let report = nanoctl.view.run(nanoctl.view.Options {
+        to: (ip.to_u64() << 16) | port, token, fps, max_kbps, display, test_seconds, test_loss,
+    })?
+    if test_seconds > 0 { std.sys.Stdio.write_out(report.summary())? }
+}
+
+/// Resolves a computer's name or address inside the tailnet.
+priv fn find(config: nanoctl.config.Config, name: str) -> u32 needs { std.sys.Fs, std.sys.Process } fails { nanoctl.tailnet.Failed } {
+    if (try std.sys.Ipv4Addr.parse(name)).ok() is .Some(ip) {
+        if !nanoctl.tailnet.is_tailnet_ip(name) { fail nanoctl.tailnet.Failed { reason: "$name is not a Tailscale address" } }
+        return ip.bits()
+    }
+    let wanted = std.text.ascii_lower_str(name)
+    for peer in peers(config)? {
+        let short = std.text.split(peer.dns_name, ".")[0].clone()
+        if std.text.ascii_lower_str(peer.host_name) == wanted || std.text.ascii_lower_str(peer.dns_name) == wanted || short == wanted {
+            if nanoctl.access.ipv4_of(peer.ips) is .Some(ip) { return ip }
+        }
+    }
+    fail nanoctl.tailnet.Failed { reason: "no computer called $name in your tailnet. Try: bloodctl list" }
+}
+
+priv fn peers(config: nanoctl.config.Config) -> Vec<nanoctl.tailnet.Peer> needs { std.sys.Fs, std.sys.Process } fails { nanoctl.tailnet.Failed } {
+    let json = nanoctl.access.tailscale(config, ["status", "--json"])?
+    nanoctl.tailnet.parse_peers(json) catch { _ => fail nanoctl.tailnet.Failed { reason: "cannot read the Tailscale status" } }
+}
+
+priv fn list(config: nanoctl.config.Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { nanoctl.tailnet.Failed, std.sys.IoError } {
+    for peer in peers(config)? {
+        let state = if peer.online { "online " } else { "offline" }
+        let name = std.text.split(peer.dns_name, ".")[0].clone()
+        std.sys.Stdio.write_out("$state  ${peer.ips[0]}  $name  (${peer.os})\n")?
+    }
+}
+
+priv fn doctor(config: nanoctl.config.Config) -> u8 needs { Native, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u8 = 0
+    let found = try nanoctl.access.this_node(config)
+    match found {
+        .Ok(node) => std.sys.Stdio.write_out("ok   Tailscale: ${node.dns_name}, owned by ${node.owner}\n")?
+        .Err(e) => { bad = 1; std.sys.Stdio.write_out("FAIL Tailscale: ${e.reason}\n")? }
+    }
+    Native.init()
+    let why = std.Vec.zeroed_u8(200)
+    if Native.ready(mut why.slice_mut(0, 200)) == 1 { std.sys.Stdio.write_out("ok   permissions\n")? } else {
+        bad = 1
+        std.sys.Stdio.write_out("FAIL permissions: ${c_text(why)}\n")?
+    }
+    let handle = Native.video_open(0, 60, 10_000, 0, mut why.slice_mut(0, 200))
+    if handle != 0 {
+        let name = std.Vec.zeroed_u8(200)
+        let _ = Native.video_describe(handle, mut name.slice_mut(0, 199))
+        Native.video_close(handle)
+        std.sys.Stdio.write_out("ok   screen capture: ${c_text(name)}\n")?
+    } else {
+        bad = 1
+        std.sys.Stdio.write_out("FAIL screen capture: ${c_text(why)}\n")?
+    }
+    bad
 }

@@ -1,7 +1,25 @@
-/// `bloodctl`: the nanoctl host agent in Blood, for Windows and macOS.
+/// `bloodctl`: remote desktop over Tailscale, for Windows and macOS. One
+/// program is the host and the viewer.
 Package {
     name: "nanoctl"
     version: "0.1.0"
     entry: "nanoctl.main"
     deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["bc_*"]
+        common: Link { c_sources: ["native/net.c", "native/scene.c"], include_dirs: ["native"], c_flags: ["-std=c23", "-O2"] }
+        windows: Link {
+            c_sources: ["native/win_video.c", "native/win_view.c", "native/win_system.c"]
+            c_flags: ["-D_WIN32_WINNT=0x0A00", "-DUNICODE"]
+            // win.h names the libraries, because the script that links the
+            // emitted Windows build does not read a list from here.
+        }
+        macos: Link {
+            c_sources: ["native/mac_host.m", "native/mac_view.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "CoreMedia", "CoreVideo", "GameController", "QuartzCore", "ScreenCaptureKit", "VideoToolbox"]
+        }
+        // Only for tests: bloodctl does not support Linux.
+        linux: Link { c_sources: ["native/test_double.c"] }
+    }
 }

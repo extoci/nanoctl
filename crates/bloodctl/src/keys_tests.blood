@@ -1,0 +1,12 @@
+namespace nanoctl.keys
+
+test "every key survives the trip in both directions, on both systems" {
+    for windows in [true, false] {
+        for key in KEYS {
+            let native = to_native(key.0, windows) ?? 9_999
+            assert from_native(native, windows) == .Some(key.0)
+        }
+    }
+    assert to_native(4, true) == .Some(0x1e) && to_native(82, true) == .Some(0x148) && to_native(4, false) == .Some(0)
+    assert to_native(3, true).is_none()
+}

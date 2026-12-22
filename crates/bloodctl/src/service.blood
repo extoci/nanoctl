@@ -1,0 +1,110 @@
+/// Starts bloodctl when this user signs in: a scheduled task on Windows and a
+/// LaunchAgent on macOS.
+namespace nanoctl.service
+
+const LABEL: str = "lol.extoci.bloodctl"
+
+pub struct Failed { pub reason: str }
+
+priv fn run(program: str, args: Vec<str>, doing: str) -> str needs { std.sys.Process } fails { Failed } {
+    let ran = std.sys.Process.run_status(nanoctl.access.command(program, args)) catch {
+        _ => fail Failed { reason: "cannot run $program to $doing" }
+    }
+    if !(ran.status is .Code { code: 0 }) {
+        let detail = std.text.trim(ran.stderr)
+        fail Failed { reason: "cannot $doing: $detail" }
+    }
+    ran.stdout
+}
+
+/// Quotes text for a single-quoted PowerShell string.
+pub fn powershell_quote(text: str) -> str { "'${std.text.replace(text, "'", "''")}'" }
+
+pub fn xml_escape(text: str) -> str {
+    let a = std.text.replace(text, "&", "&amp;")
+    let b = std.text.replace(a, "<", "&lt;")
+    std.text.replace(b, ">", "&gt;")
+}
+
+priv fn powershell(script: str, doing: str) -> str needs { std.sys.Process, std.sys.Env } fails { Failed } {
+    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    run("$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"], doing)?
+}
+
+/// Highest privileges, because Windows drops input aimed at an administrator's
+/// window from a program without them. That makes the program's own folder a
+/// target, so it must be one that only administrators can write to.
+pub fn task_script(source: str, config: str) -> str {
+    let steps: Vec<str> = [
+        "$$dir = Join-Path $$env:ProgramFiles 'bloodctl'",
+        "$$exe = Join-Path $$dir 'bloodctl.exe'",
+        "Stop-ScheduledTask -TaskName 'bloodctl' -ErrorAction SilentlyContinue",
+        "New-Item -ItemType Directory -Force $$dir | Out-Null",
+        "if (${powershell_quote(source)} -ne $$exe) { for ($$i = 0; ; $$i++) { try { Copy-Item -Force ${powershell_quote(source)} $$exe; break } catch { if ($$i -ge 20) { throw }; Start-Sleep -Milliseconds 250 } } }",
+        "$$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name",
+        "$$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ('--headless \"' + $$exe + '\" --config \"' + ${powershell_quote(config)} + '\" host') -WorkingDirectory $$dir",
+        "$$trigger = New-ScheduledTaskTrigger -AtLogOn -User $$user",
+        "$$principal = New-ScheduledTaskPrincipal -UserId $$user -LogonType Interactive -RunLevel Highest",
+        "$$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)",
+        "Register-ScheduledTask -Force -TaskName 'bloodctl' -Action $$action -Trigger $$trigger -Principal $$principal -Settings $$settings | Out-Null",
+        "Get-NetFirewallRule -Name 'bloodctl' -ErrorAction SilentlyContinue | Remove-NetFirewallRule",
+        // Only the tailnet can reach the program.
+        "New-NetFirewallRule -Name 'bloodctl' -DisplayName 'bloodctl' -Direction Inbound -Action Allow -Program $$exe -Protocol UDP -RemoteAddress '100.64.0.0/10' | Out-Null",
+        "Start-ScheduledTask -TaskName 'bloodctl'",
+    ]
+    std.text.join(steps, "; ")
+}
+
+pub fn agent_plist(program: str, config: str, log: str) -> str {
+    let args = [program.clone(), "--config", config.clone(), "host"]
+    let list = ""
+    for arg in args { list.push("<string>${xml_escape(arg)}</string>") }
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    let body = "<key>Label</key><string>$LABEL</string><key>ProgramArguments</key><array>$list</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Interactive</string><key>LimitLoadToSessionType</key><string>Aqua</string><key>StandardErrorPath</key><string>${xml_escape(log)}</string>"
+    "$head<plist version=\"1.0\"><dict>$body</dict></plist>\n"
+}
+
+priv struct Mac { home: str, uid: str }
+
+priv fn mac() -> Mac needs { std.sys.Process, std.sys.Env } fails { Failed } {
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Failed { reason: "HOME is not set" } }
+    let uid = std.text.trim(run("/usr/bin/id", ["-u"], "find your user")?)
+    if uid == "0" { fail Failed { reason: "run this as your normal user, not with sudo" } }
+    Mac { home, uid: "$uid" }
+}
+
+pub fn install(config: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Failed } {
+    let own = std.sys.Process.self_path() catch { _ => fail Failed { reason: "cannot find this program's file" } }
+    if std.os.target() is .Windows {
+        let _ = powershell(task_script(own, config), "install the background task (run this as administrator)")?
+        return "Installed. bloodctl is running and starts when you sign in."
+    }
+    let m = mac()?
+    let bin = "${m.home}/.local/bin"
+    let program = "$bin/bloodctl"
+    let plist = "${m.home}/Library/LaunchAgents/$LABEL.plist"
+    let _ = run("/bin/mkdir", ["-p", bin, "${m.home}/Library/LaunchAgents", "${m.home}/Library/Logs"], "create the install folder")?
+    if own != program {
+        // Copy beside it and rename, so a running copy is never overwritten.
+        let _ = run("/bin/cp", [own, "$program.new"], "copy the program")?
+        let _ = run("/bin/mv", ["-f", "$program.new", program.clone()], "install the program")?
+    }
+    std.sys.write_text(plist, agent_plist(program, config, "${m.home}/Library/Logs/bloodctl.log")) catch {
+        _ => fail Failed { reason: "cannot write $plist" }
+    }
+    let _ = try run("/bin/launchctl", ["bootout", "gui/${m.uid}/$LABEL"], "stop the old copy")
+    let _ = run("/bin/launchctl", ["bootstrap", "gui/${m.uid}", plist], "start the background service")?
+    "Installed at $program. Allow Screen Recording and Accessibility for bloodctl when macOS asks, then run `bloodctl install` again."
+}
+
+pub fn uninstall() -> str needs { std.sys.Process, std.sys.Env } fails { Failed } {
+    if std.os.target() is .Windows {
+        let script = "Stop-ScheduledTask -TaskName 'bloodctl' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'bloodctl' -Confirm:$$false -ErrorAction SilentlyContinue; Get-NetFirewallRule -Name 'bloodctl' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; Get-Process bloodctl -ErrorAction SilentlyContinue | Where-Object Id -ne ${std.sys.Process.pid()} | Stop-Process -Force; Start-Sleep -Milliseconds 500; $$exe = Join-Path $$env:ProgramFiles 'bloodctl\\bloodctl.exe'; if (Test-Path $$exe) { Remove-Item -Force $$exe }"
+        let _ = powershell(script, "remove the background task (run this as administrator)")?
+        return "Removed. Your configuration is still there."
+    }
+    let m = mac()?
+    let _ = try run("/bin/launchctl", ["bootout", "gui/${m.uid}/$LABEL"], "stop the service")
+    let _ = run("/bin/rm", ["-f", "${m.home}/Library/LaunchAgents/$LABEL.plist", "${m.home}/.local/bin/bloodctl"], "remove the files")?
+    "Removed. Your configuration is still there."
+}

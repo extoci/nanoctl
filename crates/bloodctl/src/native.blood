@@ -1,0 +1,52 @@
+/// The C and Objective-C layer. `native/bloodctl.h` says what each call does.
+/// Every function is safe to call from any thread, except that one handle has
+/// one user at a time, and the viewer window belongs to the main thread.
+namespace nanoctl
+
+pub shareable extern service Native {
+    fn init() -> () = "bc_init";
+    fn sleep_us(us: u32) -> () = "bc_sleep_us";
+    fn stamp() -> u32 = "bc_stamp";
+
+    fn udp_open(ip: u32, port: u32) -> u64 = "bc_udp_open";
+    fn udp_recv(h: u64, timeout_ms: u32, mut out: [u8], mut from: [u64]) -> i64 = "bc_udp_recv";
+    fn udp_send(h: u64, to: u64, data: [u8]) -> i64 = "bc_udp_send";
+    fn udp_close(h: u64) -> () = "bc_udp_close";
+
+    fn video_open(display: u32, fps: u32, kbps: u32, scene: u32, mut err: [u8]) -> u64 = "bc_video_open";
+    fn video_next(h: u64, timeout_ms: u32, mut out: [u8], mut info: [u32]) -> i64 = "bc_video_next";
+    fn video_control(h: u64, kbps: u32, keyframe: u32) -> () = "bc_video_control";
+    fn video_describe(h: u64, mut out: [u8]) -> i64 = "bc_video_describe";
+    fn video_close(h: u64) -> () = "bc_video_close";
+
+    fn audio_open() -> u64 = "bc_audio_open";
+    fn audio_read(h: u64, mut out: [u8]) -> i64 = "bc_audio_read";
+    fn audio_close(h: u64) -> () = "bc_audio_close";
+
+    fn input_key(native: u32, down: u32) -> () = "bc_input_key";
+    fn input_move(dx: i32, dy: i32) -> () = "bc_input_move";
+    fn input_point(display: u32, x: u32, y: u32) -> () = "bc_input_point";
+    fn input_button(button: u32, down: u32) -> () = "bc_input_button";
+    fn input_wheel(dx: i32, dy: i32) -> () = "bc_input_wheel";
+    fn input_pad(slot: u32, report: [u8]) -> () = "bc_input_pad";
+    fn input_unplug() -> () = "bc_input_unplug";
+
+    fn clip_get(mut seen: [u32], mut out: [u8]) -> i64 = "bc_clip_get";
+    fn clip_set(text: [u8]) -> () = "bc_clip_set";
+    fn ready(mut why: [u8]) -> u32 = "bc_ready";
+
+    fn view_open(headless: u32, mut err: [u8]) -> u64 = "bc_view_open";
+    fn view_pump(h: u64, timeout_ms: u32, mut events: [i32]) -> i64 = "bc_view_pump";
+    fn view_video(h: u64, data: [u8], mut info: [u32]) -> i64 = "bc_view_video";
+    fn view_audio(h: u64, pcm: [u8]) -> () = "bc_view_audio";
+    fn view_cursor(h: u64, visible: u32) -> () = "bc_view_cursor";
+    fn view_close(h: u64) -> () = "bc_view_close";
+}
+
+/// The text before the first NUL, for error messages from C.
+pub fn c_text(raw: [u8]) -> str {
+    let end = std.bytes.find_byte(raw, 0, raw.len, 0)
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+pub fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
