@@ -63,6 +63,13 @@ jobs:
       - name: Link and run
         shell: pwsh
         run: |
+          # bootstrap.ps1 stops at the first bad file, so show every C error first.
+          $bad = 0
+          foreach ($c in Get-ChildItem ir/native -Recurse -Filter *.c) {
+            clang -fsyntax-only -std=c23 -D_WIN32_WINNT=0x0A00 -DUNICODE -ferror-limit=0 $c.FullName
+            $bad += $LASTEXITCODE
+          }
+          if ($bad) { throw 'C errors' }
           # bootstrap.ps1 changes the current directory.
           Push-Location; ./ir/bootstrap.ps1; Pop-Location
           Move-Item ir/blood0.exe bloodctl.exe

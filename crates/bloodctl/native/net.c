@@ -1,6 +1,9 @@
 #include "common.h"
 #ifdef _WIN32
 #include <winsock2.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 typedef SOCKET sock;
