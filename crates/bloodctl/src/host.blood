@@ -300,13 +300,6 @@ priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync
         }
         let .Some(session) = current else {
             // Capture nothing while nobody watches.
-            if !encode_us.is_empty() {
-                encode_us.sort()
-                let middle = encode_us[encode_us.len() / 2]
-                let slow = encode_us[encode_us.len() * 95 / 100]
-                std.sys.Stdio.eprintln("bloodctl: encode_p50_us=$middle encode_p95_us=$slow")
-                encode_us = []
-            }
             if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
             source.handle = 0
             source.session = 0
@@ -370,6 +363,13 @@ priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync
             pause(mut pacer, out.len())
         }
         sequence += 1
+    }
+    // The self test ends with its first viewer.
+    if !encode_us.is_empty() {
+        encode_us.sort()
+        let middle = encode_us[encode_us.len() / 2]
+        let slow = encode_us[encode_us.len() * 95 / 100]
+        std.sys.Stdio.eprintln("bloodctl: encode_p50_us=$middle encode_p95_us=$slow")
     }
     if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
 }

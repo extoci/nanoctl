@@ -8,6 +8,8 @@ DEFINE_GUID(K_GopSize, 0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f,
 DEFINE_GUID(K_BFrames, 0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
 DEFINE_GUID(K_ForceKey, 0x398c1b98, 0x8353, 0x475a, 0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45);
 DEFINE_GUID(K_Speed, 0x98332df8, 0x03cd, 0x476b, 0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f);
+DEFINE_GUID(K_Cabac, 0xee6cad62, 0xd305, 0x4248, 0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8);
+DEFINE_GUID(K_Threads, 0xb0c8bf60, 0x16f7, 0x4951, 0xa3, 0x0b, 0x1d, 0xb1, 0x60, 0x92, 0x93, 0xd6);
 DEFINE_GUID(K_SoftEncoder, 0x6ca50344, 0x051a, 0x4ded, 0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35);
 
 HRESULT win_blit_size(win_blit *b, ID3D11Device *dev, ID3D11DeviceContext *ctx, UINT iw, UINT ih, UINT ow, UINT oh) {
@@ -141,7 +143,14 @@ static HRESULT start_encoder(video *v) {
     set_u32(v->codec, &K_BFrames, 0);
     set_u32(v->codec, &K_GopSize, v->fps * 60);
     set_bool(v->codec, &K_LowLatency, 1);
-    if (!v->gpu) set_u32(v->codec, &K_Speed, 0);
+    if (!v->gpu) {
+        // Without a GPU, speed matters more than size.
+        SYSTEM_INFO cpu;
+        GetSystemInfo(&cpu);
+        set_u32(v->codec, &K_Speed, 0);
+        set_bool(v->codec, &K_Cabac, 0);
+        set_u32(v->codec, &K_Threads, cpu.dwNumberOfProcessors < 8 ? cpu.dwNumberOfProcessors : 8);
+    }
     if (SUCCEEDED(hr)) hr = set_types(v);
     if (SUCCEEDED(hr) && v->async) hr = IMFTransform_QueryInterface(v->enc, &IID_IMFMediaEventGenerator, (void **)&v->events);
     if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(v->enc, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);

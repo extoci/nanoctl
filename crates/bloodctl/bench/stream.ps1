@@ -16,10 +16,10 @@ try {
                 Write-Output "== $scene, $loss% loss"
                 $report = & $program view self --test-seconds $Seconds --test-loss $loss --test-token 77 --port 7400
                 Write-Output $report
-                # Three quarters of 60 fps, because shared CI machines stall.
-                if ($LASTEXITCODE -ne 0 -or $report -notmatch 'frames=(\d+)' -or [int]$Matches[1] -lt 45 * $Seconds) { $failed = $true }
-                # The host prints its encode times after the viewer leaves.
-                Start-Sleep -Milliseconds 1000
+                # Half of 60 fps, because CI machines encode and decode without a GPU.
+                if ($LASTEXITCODE -ne 0 -or $report -notmatch 'frames=(\d+)' -or [int]$Matches[1] -lt 30 * $Seconds) { $failed = $true }
+                # The host prints its encode times and exits after the viewer.
+                $null = $server.WaitForExit(3000)
             } finally {
                 Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
                 $server.WaitForExit()
