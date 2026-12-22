@@ -1,0 +1,34 @@
+namespace nanoctl.dxgi_recovery
+
+test "a still screen keeps its device but a silent session gets a new one" {
+    let q = QuietRebuild.new()
+    for _i in 0..100u64 {
+        q.record_frame()
+        assert q.keep_device(true)
+    }
+    assert !q.keep_device(true)
+    assert !q.keep_device(true)
+    q.record_frame()
+    assert q.keep_device(true)
+    q.record_frame()
+    assert !q.keep_device(false)
+}
+
+test "successful rebuilds with immediate capture errors back off and stop" {
+    let b = Budget.new()
+    let want: [u64; 5] = [0, 250, 500, 1_000, 1_000]
+    for i in 0..5u64 { assert (b.next_delay_ms() ?? 9_999) == want[i] }
+    assert b.next_delay_ms().is_none()
+    assert b.next_delay_ms().is_none()
+}
+
+test "healthy capture restores the full budget for later transitions" {
+    let b = Budget.new()
+    for _i in 0..10u64 {
+        assert (b.next_delay_ms() ?? 9_999) == 0
+        assert (b.next_delay_ms() ?? 9_999) == 250
+        b.record_healthy_capture()
+    }
+    for _i in 0..5u64 { assert b.next_delay_ms().is_some() }
+    assert b.next_delay_ms().is_none()
+}

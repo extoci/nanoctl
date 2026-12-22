@@ -1,0 +1,54 @@
+namespace nanoctl.sequenced_input
+
+const MAX_PENDING: u64 = 64
+
+/// Sequence admission is independent of OS input injection.
+pub struct State {
+    pub next: u32 = 0
+    pub pending: std.OrderedMap<u32, Vec<u8>>
+}
+
+pub fn State.new() -> State {
+    State { pending: std.OrderedMap.new<u32, Vec<u8>>() }
+}
+
+/// Checks every event that dispatch would release. A bounded key can also
+/// release buffered text.
+pub fn State.ready_batch_all(s: State, sequence: u32, payload: [u8], accepts: view [u8] -> bool) -> bool {
+    if sequence != s.next { return true }
+    if !accepts(payload) { return false }
+    let next: u32 = sequence.wrapping_add(1)
+    while s.pending.get_view(next) is .Some(buffered) {
+        if !accepts(buffered.view_of()) { return false }
+        next = next.wrapping_add(1)
+    }
+    true
+}
+
+/// True when `sequence` is the next expected event, so the caller can dispatch
+/// `payload` directly. Future events are buffered and duplicates are ignored.
+pub fn State.admit_in_order(mut s: State, sequence: u32, payload: [u8]) -> bool {
+    if sequence > s.next && s.pending.len() < MAX_PENDING && !s.pending.contains(sequence) {
+        s.pending.insert(sequence, payload.to_vec())
+    }
+    sequence == s.next
+}
+
+pub fn State.complete(mut s: State) {
+    s.next = s.next.wrapping_add(1)
+}
+
+pub fn State.take_ready(mut s: State) -> Option<Vec<u8>> {
+    s.pending.remove(s.next)
+}
+
+/// A reliable release marker occupies this sequence number. Input after resume
+/// cannot pass it, even when UDP overtakes the resumed WebSocket.
+pub fn State.recover(mut s: State, sequence: u32) -> bool {
+    if sequence < s.next { return false }
+    for key in s.pending.keys() {
+        if key <= sequence { let _ = s.pending.remove(key) }
+    }
+    s.next = sequence
+    true
+}

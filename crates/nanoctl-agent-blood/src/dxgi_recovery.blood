@@ -1,0 +1,43 @@
+namespace nanoctl.dxgi_recovery
+
+/// Limits rebuilds until capture proves the replacement session is healthy.
+pub struct Budget {
+    priv consecutive: u64 = 0
+}
+
+pub fn Budget.new() -> Budget { Budget {} }
+
+/// Reserves a rebuild attempt and returns its delay in milliseconds. The first
+/// is immediate; repeated failures back off to 1s, then stop.
+pub fn Budget.next_delay_ms(mut b: Budget) -> Option<u64> {
+    if b.consecutive >= 5 { return .None }
+    let delay: u64 = if b.consecutive == 0 { 0 } else { std.num.min(250u64 << (b.consecutive - 1), 1_000) }
+    b.consecutive += 1
+    .Some(delay)
+}
+
+/// Call only after a frame, or a clean timeout with a current factory.
+pub fn Budget.record_healthy_capture(mut b: Budget) {
+    b.consecutive = 0
+}
+
+/// Decides whether a quiet capture session can be rebuilt on its current GPU
+/// device. A new device makes the encoder start with a visible low-quality
+/// keyframe, so a still screen keeps the one it has.
+pub struct QuietRebuild {
+    priv delivered: bool = false
+}
+
+pub fn QuietRebuild.new() -> QuietRebuild { QuietRebuild {} }
+
+pub fn QuietRebuild.record_frame(mut q: QuietRebuild) {
+    q.delivered = true
+}
+
+/// If the last session sent nothing, the device may be the problem, so replace
+/// it as well.
+pub fn QuietRebuild.keep_device(mut q: QuietRebuild, healthy: bool) -> bool {
+    let delivered = q.delivered
+    q.delivered = false
+    delivered && healthy
+}

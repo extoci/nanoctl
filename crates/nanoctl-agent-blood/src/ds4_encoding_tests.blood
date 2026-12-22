@@ -1,0 +1,38 @@
+namespace nanoctl.ds4_encoding
+
+priv fn within(sample: i16, desired: f32, bias: f32, scale: f32) -> bool {
+    std.f32.max((sample.to_f32() - bias) * scale - desired, desired - (sample.to_f32() - bias) * scale) <= scale
+}
+
+test "battery percentage uses ten percent buckets" {
+    let cases: [(u8, u8, u8); 8] = [
+        (0, 0, 0), (5, 13, 0), (9, 23, 0), (10, 26, 1),
+        (45, 115, 4), (99, 252, 9), (100, 255, 10), (254, 255, 10),
+    ]
+    for c in cases {
+        assert encode_battery(.Discharging, c.0) == (c.1, c.2)
+        assert encode_battery(.Charging, c.0) == (c.1, 0x10 | c.2)
+    }
+    assert encode_battery(.Full, 100) == (0xffu8, 0x1bu8)
+    assert encode_battery(.Wired, 255) == (0xffu8, 0x1au8)
+    assert encode_battery(.Unknown, 255) == (0xffu8, 0x08u8)
+}
+
+test "motion round trips advertised calibration" {
+    let gyro: [(f32, f32); 3] = [(1.0, 0.977596), (0.0, 0.972370), (0.0, 0.971550)]
+    let turns: [f32; 5] = [-10.0, -1.0, 0.0, 1.0, 10.0]
+    for c in gyro {
+        for r in turns { assert within(encode_gyro(r, c.0, c.1), r * DEGREES_PER_RADIAN * 16.0, c.0, c.1) }
+    }
+    let accel: [(f32, f32); 3] = [(-297.0, 1.010796), (-42.0, 1.014614), (-512.0, 1.024768)]
+    let loads: [f32; 7] = [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0]
+    for c in accel {
+        for g in loads { assert within(encode_accel(g, c.0, c.1), g * 8192.0, c.0, c.1) }
+    }
+    assert encode_accel(0.0, -512.0, 1.024768) == -512
+}
+
+test "motion clamps to the report range" {
+    assert encode_accel(std.f32.MAX, -512.0, 1.024768) == 32767
+    assert encode_accel(-std.f32.MAX, -512.0, 1.024768) == -32768
+}

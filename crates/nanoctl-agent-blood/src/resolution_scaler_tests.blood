@@ -1,0 +1,62 @@
+namespace nanoctl.resolution_scaler
+
+const MS: u64 = 1_000_000
+
+priv fn feed(mut s: Scaler, frames: u32, cost_ns: u64, now_ns: u64) {
+    for _i in 0..frames { let _ = s.observe(cost_ns, now_ns) }
+}
+
+test "limits follow display size and existing network caps" {
+    let s = Scaler.new(60)
+    assert s.limits((1600, 1200), (3840, 2160)) == (3840u32, 2160u32)
+    feed(mut s, DOWN_FRAMES, 20 * MS, 0)
+    assert s.limits((1600, 1200), (3840, 2160)) == (1200u32, 900u32)
+    feed(mut s, DOWN_FRAMES, 20 * MS, COOLDOWN_NS)
+    assert s.limits((1600, 1200), (800, 600)) == (400u32, 300u32)
+}
+
+test "keeps full size when frames meet the deadline" {
+    let s = Scaler.new(60)
+    feed(mut s, 300, 15 * MS, 0)
+    assert s.scale() == 1.0
+}
+
+test "discards old samples after an fps change" {
+    let s = Scaler.new(60)
+    feed(mut s, 89, 40 * MS, 0)
+    s.set_fps(30)
+    feed(mut s, 1, 10 * MS, 0)
+    assert s.scale() == 1.0
+}
+
+test "steps down only after sustained overload" {
+    let s = Scaler.new(60)
+    feed(mut s, DOWN_FRAMES - 1, 20 * MS, 0)
+    assert s.scale() == 1.0
+    assert s.observe(20 * MS, 0)
+    assert s.scale() == 0.75
+}
+
+test "recovers only after the cooldown and sustained headroom" {
+    let s = Scaler.new(60)
+    feed(mut s, DOWN_FRAMES, 20 * MS, 0)
+    feed(mut s, UP_FRAMES, 5 * MS, COOLDOWN_NS - 1)
+    assert s.scale() == 0.75
+    feed(mut s, UP_FRAMES - 1, 5 * MS, COOLDOWN_NS)
+    assert s.scale() == 0.75
+    assert s.observe(5 * MS, COOLDOWN_NS)
+    assert s.scale() == 1.0
+}
+
+test "counters reset on a sustained mixed signal but not on one frame" {
+    let s = Scaler.new(60)
+    feed(mut s, DOWN_FRAMES - 1, 20 * MS, 0)
+    feed(mut s, 1, 10 * MS, 0)
+    feed(mut s, 1, 20 * MS, 0)
+    assert s.scale() == 0.75
+    let t = Scaler.new(60)
+    feed(mut t, 60, 20 * MS, 0)
+    feed(mut t, 20, 10 * MS, 0)
+    feed(mut t, DOWN_FRAMES - 1, 20 * MS, 0)
+    assert t.scale() == 1.0
+}
