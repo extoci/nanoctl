@@ -344,10 +344,12 @@ try {
     -Argument $actionArguments `
     -WorkingDirectory $installRoot
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+  # Windows drops clicks and keys sent to an administrator window by a process without
+  # administrator rights, and does not report it.
   $principal = New-ScheduledTaskPrincipal `
     -UserId $currentUser `
     -LogonType Interactive `
-    -RunLevel Limited
+    -RunLevel Highest
   $settings = New-ScheduledTaskSettingsSet `
     -Hidden `
     -AllowStartIfOnBatteries `

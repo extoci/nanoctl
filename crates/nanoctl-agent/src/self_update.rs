@@ -736,9 +736,13 @@ fn render_windows_background_update_registration(
     );
     format!(
         r#"$ErrorActionPreference = 'Stop'
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$user = $identity.Name
+# The installer needs administrator rights. Only an elevated agent can pass them on.
+$isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$runLevel = if ($isAdmin) {{ 'Highest' }} else {{ 'Limited' }}
 $action = New-ScheduledTaskAction -Execute {powershell} -Argument {action_arguments}
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $runLevel
 $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
 Register-ScheduledTask -TaskName {task_name} -Action $action -Principal $principal -Settings $settings -Description 'nanoctl verified background updater.' | Out-Null
 Start-ScheduledTask -TaskName {task_name} -ErrorAction Stop
@@ -978,6 +982,8 @@ mod tests {
         assert!(registration.contains("Register-ScheduledTask"));
         assert!(registration.contains("Start-ScheduledTask"));
         assert!(!registration.contains("New-ScheduledTaskTrigger"));
+        assert!(registration.contains("if ($isAdmin) { 'Highest' } else { 'Limited' }"));
+        assert!(registration.contains("-RunLevel $runLevel"));
     }
 
     #[cfg(windows)]

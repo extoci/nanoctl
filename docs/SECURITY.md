@@ -10,8 +10,11 @@ A DERP relay does not decrypt media.
 
 Threats include unauthorized tailnet users, malicious browser origins, DNS rebinding,
 untrusted local users, compromised clients/hosts, and stale packets after session replacement.
-A permitted control session has the interactive user's desktop privileges. nanoctl
-does not isolate applications or protect an already compromised endpoint.
+A permitted control session has the interactive user's desktop privileges. On Windows
+this includes administrator windows, because the background agent runs with administrator
+rights. Its program and configuration live in the user's own folders. A malicious program
+already running as that user could replace them and gain administrator rights without a
+UAC prompt. nanoctl does not isolate applications or protect an already compromised endpoint.
 
 ## Authorization
 

@@ -979,6 +979,8 @@ foreach ($p in $procs) {{
         } else {
             "$false"
         };
+        // Windows drops clicks and keys sent to an administrator window by a
+        // process without administrator rights, and does not report it.
         let script = format!(
             r#"
 $ErrorActionPreference = 'Stop'
@@ -988,7 +990,7 @@ if (Get-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\' -ErrorAction Silen
 $action = New-ScheduledTaskAction -Execute {ps} -Argument {args} -WorkingDirectory {workdir}
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User {user}
 $trigger.Enabled = {sign_in}
-$principal = New-ScheduledTaskPrincipal -UserId {user} -LogonType Interactive -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId {user} -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable
 Register-ScheduledTask -TaskName 'nanoctl Agent' -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'nanoctl remote desktop agent for the current desktop user.' | Out-Null
 "#,

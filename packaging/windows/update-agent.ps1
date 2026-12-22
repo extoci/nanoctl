@@ -146,7 +146,17 @@ function Set-HeadlessTaskAction {
     -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -StartWhenAvailable
-  Set-ScheduledTask -TaskName $taskName -Action $action -Settings $settings | Out-Null
+  # Older installs registered the task without administrator rights. Windows then drops clicks and
+  # keys sent to administrator windows.
+  $principal = New-ScheduledTaskPrincipal `
+    -UserId $currentIdentity.Name `
+    -LogonType Interactive `
+    -RunLevel Highest
+  Set-ScheduledTask `
+    -TaskName $taskName `
+    -Action $action `
+    -Settings $settings `
+    -Principal $principal | Out-Null
 }
 
 function Restore-PreviousTask {
