@@ -1,0 +1,102 @@
+name: bloodctl
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["crates/bloodctl/**", "packages/protocol/test/**", ".github/workflows/bloodctl.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bloodctl-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  # Blood has no Windows compiler download, so Linux emits LLVM IR for Windows.
+  emit-windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/bloodctl
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p '*linux-x86_64.tar.gz' -p SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          mkdir blood && tar xzf blood-*.tar.gz -C blood
+          echo "$PWD/blood" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: blood build nanoctl.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/ir"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bloodctl-windows-ir
+          path: ${{ runner.temp }}/ir
+          retention-days: 1
+
+  windows:
+    needs: emit-windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bloodctl-windows-ir
+          path: ir
+      - name: Link and run
+        shell: pwsh
+        run: |
+          ./ir/bootstrap.ps1
+          Move-Item ir/blood0.exe bloodctl.exe
+          ./bloodctl.exe version
+          if ($LASTEXITCODE -ne 0) { throw "version failed ($LASTEXITCODE)" }
+          ./bloodctl.exe paths
+          if ($LASTEXITCODE -ne 0) { throw "paths failed ($LASTEXITCODE)" }
+          ./bloodctl.exe config
+          if ($LASTEXITCODE -ne 0) { throw "config failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bloodctl-windows-x64
+          path: bloodctl.exe
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/bloodctl
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p '*macos-arm64.tar.gz' -p SHA256SUMS.txt
+          shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+          mkdir blood && tar xzf blood-*.tar.gz -C blood
+          echo "$PWD/blood" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - run: |
+          blood build nanoctl.main -o bloodctl
+          ./bloodctl version
+          ./bloodctl paths
+          ./bloodctl config
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bloodctl-macos-arm64
+          path: crates/bloodctl/bloodctl

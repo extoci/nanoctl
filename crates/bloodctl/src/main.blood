@@ -1,0 +1,32 @@
+namespace nanoctl
+
+const VERSION: str = "0.1.0"
+const USAGE: str = "usage: bloodctl [--config FILE] <config|paths|version>"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try {
+        run(std.os.args())?
+    } catch {
+        nanoctl.config.Invalid { reason } => {
+            std.sys.Stdio.eprintln("bloodctl: $reason")
+            1
+        }
+        _ => 1
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nanoctl.config.Invalid, std.sys.IoError } {
+    let explicit = args.len() >= 2 && args[0] == "--config"
+    let path = if explicit { args[1].clone() } else { nanoctl.config.default_path()? }
+    let at: u64 = if explicit { 2 } else { 0 }
+    match if at < args.len() { args[at].clone() } else { "" } {
+        "version" | "--version" => std.sys.Stdio.write_out("bloodctl $VERSION\n")?
+        "paths" => std.sys.Stdio.write_out("config=$path\n")?
+        "config" => std.sys.Stdio.write_out(nanoctl.config.load_or_default(path)?.to_toml())?
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    0
+}

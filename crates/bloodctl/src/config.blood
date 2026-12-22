@@ -1,0 +1,222 @@
+/// The agent configuration. It reads the same `config.toml` as the Rust agent.
+namespace nanoctl.config
+
+pub struct Invalid { pub reason: str }
+
+@derive(Copy, Eq, Show)
+pub enum TlsMode { Auto, Off }
+
+@derive(Copy, Eq, Show)
+pub enum Codec { Auto, H264, Hevc, Av1 }
+
+@derive(Copy, Eq, Show)
+pub enum Encoder { Auto, Hardware, Software }
+
+@derive(Copy, Eq, Show)
+pub enum Latency { Responsiveness, Balanced, Quality }
+
+@derive(Copy, Eq, Show)
+pub enum Channel { Stable, Alpha }
+
+// The position in each table matches the enum's variant order.
+const TLS_MODES: [TlsMode; 2] = [.Auto, .Off]
+const TLS_NAMES: [str; 2] = ["auto", "off"]
+const CODECS: [Codec; 4] = [.Auto, .H264, .Hevc, .Av1]
+const CODEC_NAMES: [str; 4] = ["auto", "h264", "hevc", "av1"]
+const ENCODERS: [Encoder; 3] = [.Auto, .Hardware, .Software]
+const ENCODER_NAMES: [str; 3] = ["auto", "hardware", "software"]
+const LATENCIES: [Latency; 3] = [.Responsiveness, .Balanced, .Quality]
+const LATENCY_NAMES: [str; 3] = ["responsiveness", "balanced", "quality"]
+const CHANNELS: [Channel; 2] = [.Stable, .Alpha]
+const CHANNEL_NAMES: [str; 2] = ["stable", "alpha"]
+
+@derive(Eq, Show)
+pub struct Config {
+    pub discover_peers: bool = true
+    pub port: u16 = 7337
+    pub allow_users: Vec<str> = []
+    pub allow_tags: Vec<str> = []
+    /// Only enable on single-user machines when fronted by tailscale serve.
+    pub serve_loopback: bool = false
+    pub tls: TlsMode = .Auto
+    pub tailscale_cli: Option<str> = .None
+    pub codec: Codec = .Auto
+    pub encoder: Encoder = .Auto
+    /// 0 follows the display refresh rate.
+    pub max_fps: u16 = 0
+    pub max_bitrate_kbps: u32 = 100_000
+    pub max_width: u32 = 3840
+    pub max_height: u32 = 2160
+    pub latency_mode: Latency = .Responsiveness
+    pub system_audio: bool = true
+    pub clipboard: bool = true
+    pub remote_input: bool = true
+    pub auto_update: Option<bool> = .None
+    pub update_channel: Option<Channel> = .None
+}
+
+pub fn Config.default() -> Config { Config {} }
+
+priv fn mistyped(key: str) -> Invalid { Invalid { reason: "configuration is invalid: $key has the wrong type" } }
+
+priv fn section(doc: toml.Value, name: str) -> toml.Value fails { Invalid } {
+    match doc.get(name) {
+        .None => toml.Value.Table([])
+        .Some(value) => {
+            if !(value is .Table(_)) { fail mistyped(name) }
+            value
+        }
+    }
+}
+
+priv fn read_bool(table: toml.Value, key: str, fallback: bool) -> bool fails { Invalid } {
+    if table.get(key).is_none() { return fallback }
+    let .Some(value) = table.get_bool(key) else { fail mistyped(key) }
+    value
+}
+
+priv fn read_uint(table: toml.Value, key: str, fallback: u64, max: u64) -> u64 fails { Invalid } {
+    if table.get(key).is_none() { return fallback }
+    let .Some(value) = table.get_int(key) else { fail mistyped(key) }
+    if value < 0 || value.to_u64() > max { fail Invalid { reason: "configuration is invalid: $key is out of range" } }
+    value.to_u64()
+}
+
+priv fn read_name<T: std.Copy>(table: toml.Value, key: str, names: [str], values: [T], fallback: T) -> T fails { Invalid } {
+    if table.get(key).is_none() { return fallback }
+    let .Some(text) = table.get_str(key) else { fail mistyped(key) }
+    for i in 0..names.len() {
+        if names[i] == text { return values[i] }
+    }
+    fail Invalid { reason: "configuration is invalid: $key does not accept \"$text\"" }
+}
+
+priv fn read_strings(table: toml.Value, key: str) -> Vec<str> fails { Invalid } {
+    if table.get(key).is_none() { return [] }
+    let .Some(items) = table.get_array(key) else { fail mistyped(key) }
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Str(text) => out.push(text.clone())
+            _ => fail mistyped(key)
+        }
+    }
+    out
+}
+
+/// Control-plane releases saved every default to disk, so files with their
+/// marker pin values that have since changed. Those four fall back to today's
+/// defaults; any other value is kept.
+priv fn is_legacy_default(doc: toml.Value, section_name: str, key: str) -> bool {
+    if doc.get("control_plane_url").is_none() { return false }
+    let .Some(table) = doc.get_table(section_name) else { return false }
+    match key {
+        "max_fps" => (table.get_int(key) ?? 0) == 60
+        "max_bitrate_kbps" => (table.get_int(key) ?? 0) == 24_000
+        "system_audio" | "clipboard" => !(table.get_bool(key) ?? true)
+        _ => false
+    }
+}
+
+pub fn parse(text: str) -> Config fails { Invalid } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail Invalid { reason: "configuration is invalid at $line:$col: $msg" }
+    }
+    let tailnet = section(doc, "tailnet")?
+    let quality = section(doc, "quality")?
+    let features = section(doc, "features")?
+    let service = section(doc, "service")?
+    let base = Config.default()
+    let config = Config {
+        discover_peers: read_bool(tailnet, "discover_peers", base.discover_peers)?,
+        port: read_uint(tailnet, "port", base.port.to_u64(), 65_535)?.to_u16(),
+        allow_users: read_strings(tailnet, "allow_users")?,
+        allow_tags: read_strings(tailnet, "allow_tags")?,
+        serve_loopback: read_bool(tailnet, "serve_loopback", base.serve_loopback)?,
+        tls: read_name(tailnet, "tls", TLS_NAMES, TLS_MODES, base.tls)?,
+        tailscale_cli: tailnet.get_str("tailscale_cli"),
+        codec: read_name(quality, "codec", CODEC_NAMES, CODECS, base.codec)?,
+        encoder: read_name(quality, "encoder", ENCODER_NAMES, ENCODERS, base.encoder)?,
+        max_fps: read_uint(quality, "max_fps", base.max_fps.to_u64(), 65_535)?.to_u16(),
+        max_bitrate_kbps: read_uint(quality, "max_bitrate_kbps", base.max_bitrate_kbps.to_u64(), 0xffff_ffff)?.to_u32(),
+        max_width: read_uint(quality, "max_width", base.max_width.to_u64(), 0xffff_ffff)?.to_u32(),
+        max_height: read_uint(quality, "max_height", base.max_height.to_u64(), 0xffff_ffff)?.to_u32(),
+        latency_mode: read_name(quality, "latency_mode", LATENCY_NAMES, LATENCIES, base.latency_mode)?,
+        system_audio: read_bool(features, "system_audio", base.system_audio)?,
+        clipboard: read_bool(features, "clipboard", base.clipboard)?,
+        remote_input: read_bool(features, "remote_input", base.remote_input)?,
+        auto_update: if service.get("auto_update").is_none() { .None } else { .Some(read_bool(service, "auto_update", false)?) },
+        update_channel: if service.get("update_channel").is_none() { .None } else {
+            .Some(read_name(service, "update_channel", CHANNEL_NAMES, CHANNELS, .Stable)?)
+        },
+    }
+    if is_legacy_default(doc, "quality", "max_fps") { config.max_fps = base.max_fps }
+    if is_legacy_default(doc, "quality", "max_bitrate_kbps") { config.max_bitrate_kbps = base.max_bitrate_kbps }
+    if is_legacy_default(doc, "features", "system_audio") { config.system_audio = base.system_audio }
+    if is_legacy_default(doc, "features", "clipboard") { config.clipboard = base.clipboard }
+    config.validate()?
+    config
+}
+
+pub fn Config.validate(c: Config) fails { Invalid } {
+    if c.port == 0 { fail Invalid { reason: "tailnet.port must not be zero" } }
+    if c.max_fps != 0 && (c.max_fps < 24 || c.max_fps > 240) {
+        fail Invalid { reason: "quality.max_fps must be 0 (display refresh rate) or between 24 and 240" }
+    }
+    if c.max_bitrate_kbps < 500 || c.max_bitrate_kbps > 100_000 {
+        fail Invalid { reason: "quality.max_bitrate_kbps must be between 500 and 100000" }
+    }
+    if c.max_width < 320 || c.max_width > 7680 || c.max_height < 240 || c.max_height > 4320 {
+        fail Invalid { reason: "quality resolution limits are outside the supported range" }
+    }
+}
+
+priv fn name_of<T: std.Eq>(names: [str], values: [T], value: T) -> str {
+    for i in 0..values.len() {
+        if values[i] == value { return names[i].clone() }
+    }
+    ""
+}
+
+priv fn strings(items: Vec<str>) -> str {
+    let quoted: Vec<str> = [std.json.encode(item) for item in items]
+    let body = std.text.join(quoted, ", ")
+    "[$body]"
+}
+
+/// The effective configuration as TOML that `parse` accepts.
+pub fn Config.to_toml(c: Config) -> str {
+    let out = "[tailnet]\n"
+    out.push("discover_peers = ${c.discover_peers}\nport = ${c.port}\n")
+    out.push("allow_users = ${strings(c.allow_users)}\nallow_tags = ${strings(c.allow_tags)}\n")
+    out.push("serve_loopback = ${c.serve_loopback}\ntls = \"${name_of(TLS_NAMES, TLS_MODES, c.tls)}\"\n")
+    if c.tailscale_cli is .Some(path) { out.push("tailscale_cli = ${std.json.encode(path)}\n") }
+    out.push("\n[quality]\ncodec = \"${name_of(CODEC_NAMES, CODECS, c.codec)}\"\n")
+    out.push("encoder = \"${name_of(ENCODER_NAMES, ENCODERS, c.encoder)}\"\n")
+    out.push("max_fps = ${c.max_fps}\nmax_bitrate_kbps = ${c.max_bitrate_kbps}\n")
+    out.push("max_width = ${c.max_width}\nmax_height = ${c.max_height}\n")
+    out.push("latency_mode = \"${name_of(LATENCY_NAMES, LATENCIES, c.latency_mode)}\"\n")
+    out.push("\n[features]\nsystem_audio = ${c.system_audio}\nclipboard = ${c.clipboard}\nremote_input = ${c.remote_input}\n")
+    out.push("\n[service]\n")
+    if c.auto_update is .Some(on) { out.push("auto_update = $on\n") }
+    if c.update_channel is .Some(channel) { out.push("update_channel = \"${name_of(CHANNEL_NAMES, CHANNELS, channel)}\"\n") }
+    out
+}
+
+/// The Rust agent's default path, so both agents share one file.
+pub fn default_path() -> str needs { std.sys.Env } fails { Invalid } {
+    if std.os.target() is .Windows {
+        let .Some(dir) = std.sys.Env.var("APPDATA") else { fail Invalid { reason: "APPDATA is not set" } }
+        return "$dir\\nanoctl\\nanoctl\\config\\config.toml"
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Invalid { reason: "HOME is not set" } }
+    "$home/Library/Application Support/dev.nanoctl.nanoctl/config.toml"
+}
+
+pub fn load_or_default(path: str) -> Config needs { std.sys.Fs } fails { Invalid } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return Config.default() }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail Invalid { reason: "cannot read configuration at $path" }
+    }
+    parse(text)?
+}

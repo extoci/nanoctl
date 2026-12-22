@@ -1,0 +1,7 @@
+/// `bloodctl`: the nanoctl host agent in Blood, for Windows and macOS.
+Package {
+    name: "nanoctl"
+    version: "0.1.0"
+    entry: "nanoctl.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+}
