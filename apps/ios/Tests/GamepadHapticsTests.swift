@@ -6,6 +6,19 @@ import os
 
 @MainActor
 final class GamepadHapticsTests: XCTestCase {
+    /// Without these, iOS can show a controller as connected and keep its input.
+    func testAppAsksIOSForControllerInput() throws {
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "GCSupportsControllerUserInteraction") as? Bool, true)
+        let profiles = Bundle.main.object(forInfoDictionaryKey: "GCSupportedGameControllers") as? [[String: String]]
+        XCTAssertEqual(profiles, [["ProfileName": "ExtendedGamepad"]])
+
+        guard #available(iOS 18.0, *) else { return }
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { ($0.delegate as? PhoneScene)?.window }.first)
+        let interaction = try XCTUnwrap(window.interactions.compactMap { $0 as? GCEventInteraction }.first)
+        XCTAssertTrue(interaction.handledEventTypes.contains(.gamepad))
+    }
+
     func testInitialRumbleStartsEngineAndUpdatesTheSamePlayer() throws {
         let engine = FakeHapticEngine()
         let lane = HapticLane(engine: engine)

@@ -1,4 +1,5 @@
 import AVFoundation
+import GameController
 import Observation
 import SwiftUI
 import UIKit
@@ -331,6 +332,19 @@ final class PointerLockHostingController<Content: View>: UIHostingController<Con
     override var prefersPointerLocked: Bool { pointerLocked }
 }
 
+extension UIWindow {
+    /// iOS can turn controller input into UIKit navigation events. The controller
+    /// then looks connected, but GameController never reports a stick or button.
+    /// The window needs this, not a view inside it: with no first responder,
+    /// UIKit sends those events to the window itself.
+    func receiveGamepadInput() {
+        guard #available(iOS 18.0, *) else { return }
+        let interaction = GCEventInteraction()
+        interaction.handledEventTypes = .gamepad
+        addInteraction(interaction)
+    }
+}
+
 final class PhoneScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var resume = false
@@ -347,6 +361,7 @@ final class PhoneScene: UIResponder, UIWindowSceneDelegate {
         }
         let window = UIWindow(windowScene: scene)
         window.rootViewController = hosting
+        window.receiveGamepadInput()
         window.makeKeyAndVisible()
         self.window = window
         desktop.update()
