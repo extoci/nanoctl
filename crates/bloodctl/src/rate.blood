@@ -1,0 +1,69 @@
+/// Bitrate control and packet pacing.
+namespace nanoctl.rate
+
+const MIN_KBPS: u32 = 1_000
+const START_KBPS: u32 = 12_000
+const HOLD_NS: u64 = 400_000_000
+const CLEAN_NS: u64 = 1_000_000_000
+
+/// Backs off on loss or a growing queue and creeps back up on a clean link.
+pub struct Controller {
+    pub kbps: u32
+    priv ceiling: u32
+    priv base_rtt_us: u32 = 0
+    priv last_cut_ns: Option<u64> = .None
+    priv last_raise_ns: u64 = 0
+}
+
+pub fn Controller.new(ceiling: u32, now: u64) -> Controller {
+    let top = std.num.max(ceiling, MIN_KBPS)
+    Controller { kbps: std.num.min(START_KBPS, top), ceiling: top, last_raise_ns: now }
+}
+
+pub fn Controller.lossy(c: Controller, now: u64) -> bool {
+    match c.last_cut_ns { .Some(at) => now - at < 4 * CLEAN_NS, .None => false }
+}
+
+pub fn Controller.note(mut c: Controller, f: nanoctl.wire.Feedback, now: u64) {
+    if f.rtt_us > 0 && (c.base_rtt_us == 0 || f.rtt_us < c.base_rtt_us) { c.base_rtt_us = f.rtt_us }
+    let total = f.received.to_u64() + f.lost.to_u64()
+    let losing = f.lost.to_u64() * 50 > total
+    let queued = c.base_rtt_us > 0 && f.rtt_us.to_u64() > c.base_rtt_us.to_u64() * 3 / 2 + 20_000
+    if losing || queued {
+        let held = match c.last_cut_ns { .Some(at) => now - at < HOLD_NS, .None => false }
+        if held { return }
+        let factor: u64 = if f.lost.to_u64() * 10 > total { 60 } else { 80 }
+        c.kbps = std.num.max((c.kbps.to_u64() * factor / 100).to_u32(), MIN_KBPS)
+        c.last_cut_ns = .Some(now)
+        c.last_raise_ns = now
+    } else if total > 0 && now - c.last_raise_ns >= CLEAN_NS {
+        // A link that has never struggled may climb quickly.
+        let step: u64 = if c.last_cut_ns.is_none() { 150 } else { 108 }
+        c.kbps = std.num.min(c.kbps.to_u64() * step / 100 + 100, c.ceiling.to_u64()).to_u32()
+        c.last_raise_ns = now
+    }
+}
+
+/// Spreads a frame so that it cannot flood the link. A clean link gets a
+/// normal frame at once.
+pub struct Pacer {
+    priv started_ns: u64 = 0
+    priv sent: u64 = 0
+    priv burst: u64 = 0
+    priv bytes_per_ms: u64 = 1
+}
+
+pub fn Pacer.start(bytes: u64, kbps: u32, fps: u32, lossy: bool, now: u64) -> Pacer requires fps > 0 {
+    // Keep up with the stream, and finish within a frame and a half.
+    let by_rate = kbps.to_u64() / 8 * (if lossy { 2 } else { 4 })
+    let by_time = bytes * fps.to_u64() * 2 / 3_000
+    Pacer { started_ns: now, sent: 0, burst: if lossy { 12_000 } else { 48_000 }, bytes_per_ms: std.num.max(by_rate, by_time) + 1 }
+}
+
+/// Counts `bytes` as sent and returns how long to wait before sending more.
+pub fn Pacer.sent(mut p: Pacer, bytes: u64, now: u64) -> u64 {
+    p.sent += bytes
+    if p.sent <= p.burst { return 0 }
+    let due = p.started_ns + (p.sent - p.burst) * 1_000_000 / p.bytes_per_ms
+    if due > now { due - now } else { 0 }
+}

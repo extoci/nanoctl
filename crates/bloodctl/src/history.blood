@@ -1,0 +1,43 @@
+/// Recently sent frames, so lost fragments can be sent again.
+namespace nanoctl.history
+
+const FRAMES: u64 = 64
+const MAX_BYTES: u64 = 16_777_216
+
+priv struct Sent { sequence: u32 = 0, keyframe: bool = false, data: Vec<u8> = [] }
+
+pub struct History {
+    priv frames: Vec<Sent> = []
+    priv bytes: u64 = 0
+}
+
+pub fn History.new() -> History { History {} }
+
+pub fn History.remember(mut h: History, sequence: u32, keyframe: bool, frame: [u8]) {
+    while !h.frames.is_empty() && (h.frames.len() >= FRAMES || h.bytes + frame.len > MAX_BYTES) {
+        h.bytes -= h.frames[0].data.len()
+        h.frames.drop_front(1)
+    }
+    h.bytes += frame.len
+    h.frames.push(Sent { sequence, keyframe, data: frame.to_vec() })
+}
+
+/// Rebuilds the datagrams a repair request asks for.
+pub fn History.repair(h: History, token: u64, request: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if request.len < 4 || h.frames.is_empty() { return out }
+    let sequence = std.bytes.load_u32_le(request, 0)
+    let front = h.frames[0].sequence
+    if sequence < front || (sequence - front).to_u64() >= h.frames.len() { return out }
+    let at = (sequence - front).to_u64()
+    let parts = nanoctl.wire.part_count(h.frames[at].data.len())
+    let asked = (request.len - 4) / 2
+    let packet = std.bytes.Bytes.new()
+    for i in 0..(if asked == 0 { std.num.min(parts, 256) } else { asked }) {
+        let part = if asked == 0 { i } else { std.bytes.load_u16_le(request, 4 + i * 2).to_u64() }
+        if part >= parts { continue }
+        nanoctl.wire.write_fragment(mut packet, token, sequence, h.frames[at].keyframe, part, h.frames[at].data)
+        out.push(packet.view_of().to_vec())
+    }
+    out
+}

@@ -1,0 +1,194 @@
+/// Turns video datagrams back into frames, in order. It asks for what is
+/// missing, rebuilds what it can from parity, and gives up on a frame before
+/// waiting for it becomes visible.
+namespace nanoctl.assembler
+
+const MAX_SLOTS: u64 = 32
+const GIVE_UP_NS: u64 = 250_000_000
+const SETTLE_NS: u64 = 3_000_000
+const KEYFRAME_RETRY_NS: u64 = 250_000_000
+
+priv struct Slot {
+    sequence: u32
+    keyframe: bool = false
+    /// Zero until the first fragment arrives.
+    parts: u64 = 0
+    data: Vec<u8> = []
+    have: Vec<bool> = []
+    got: u64 = 0
+    last_len: u64 = 0
+    rows: Vec<nanoctl.video_fec.ParityRow> = []
+    parity_count: u64 = 0
+    first_ns: u64
+    touched_ns: u64
+    asked_ns: Option<u64> = .None
+}
+
+priv fn Slot.complete(s: Slot) -> bool { s.parts > 0 && s.got == s.parts }
+
+pub struct Frame { pub sequence: u32, pub keyframe: bool, pub data: Vec<u8> }
+
+pub struct Repair { pub sequence: u32, pub parts: Vec<u16> }
+
+pub struct Assembler {
+    // Sorted by sequence, without gaps.
+    priv slots: Vec<Slot> = []
+    priv next: u32 = 0
+    /// Nothing can be shown until a keyframe arrives.
+    priv lost_sync: bool = true
+    priv keyframe_asked_ns: Option<u64> = .None
+    pub received: u32 = 0
+    pub lost: u32 = 0
+    pub repaired: u32 = 0
+}
+
+pub fn Assembler.new() -> Assembler { Assembler {} }
+
+/// The slot for `sequence`, adding it and any skipped frames before it.
+priv fn Assembler.slot(mut a: Assembler, sequence: u32, now: u64) -> Option<u64> {
+    if sequence < a.next { return .None }
+    if a.slots.is_empty() {
+        // Before the first keyframe, older frames are useless.
+        let first = if a.lost_sync { sequence } else { a.next }
+        if sequence - first >= MAX_SLOTS.to_u32() { return .None }
+        a.slots.push(Slot { sequence: first, first_ns: now, touched_ns: now })
+    }
+    let front = a.slots[0].sequence
+    if sequence < front {
+        if front - sequence + a.slots.len().to_u32() > MAX_SLOTS.to_u32() { return .None }
+        let rebuilt = [Slot { sequence: s, first_ns: now, touched_ns: now } for s in sequence..front]
+        let old = std.mem.take(mut a.slots)
+        for slot in move old { rebuilt.push(slot) }
+        a.slots = rebuilt
+        return .Some(0)
+    }
+    let at = (sequence - front).to_u64()
+    if at >= MAX_SLOTS { return .None }
+    while a.slots.len() <= at {
+        a.slots.push(Slot { sequence: front + a.slots.len().to_u32(), first_ns: now, touched_ns: now })
+    }
+    .Some(at)
+}
+
+priv fn Slot.shape(mut s: Slot, keyframe: bool, parts: u64) -> bool {
+    if s.parts == 0 {
+        s.parts = parts
+        s.keyframe = keyframe
+        s.data = std.Vec.zeroed_u8(parts * nanoctl.wire.CHUNK)
+        s.have = std.Vec.filled(parts, false)
+    }
+    s.parts == parts
+}
+
+pub fn Assembler.push_video(mut a: Assembler, payload: [u8], now: u64) {
+    let .Some(f) = nanoctl.wire.read_fragment(payload) else { return }
+    a.received += 1
+    let .Some(i) = a.slot(f.sequence, now) else { return }
+    // Parity can finish a frame before its last fragments arrive.
+    if !a.slots[i].shape(f.keyframe, f.parts) || a.slots[i].complete() || a.slots[i].have[f.part] { return }
+    let chunk = payload[nanoctl.wire.FRAGMENT_HEADER_LEN..]
+    let at = f.part * nanoctl.wire.CHUNK
+    let place = a.slots[i].data.slice_mut(at, at + chunk.len)
+    place.copy_bytes(chunk)
+    a.slots[i].have[f.part] = true
+    a.slots[i].got += 1
+    a.slots[i].touched_ns = now
+    if f.part + 1 == f.parts { a.slots[i].last_len = chunk.len }
+    if a.slots[i].asked_ns.is_some() { a.repaired += 1 }
+    a.slots[i].rebuild()
+}
+
+pub fn Assembler.push_parity(mut a: Assembler, payload: [u8], now: u64) {
+    let header = nanoctl.video_fec.PACKET_HEADER_LEN
+    if payload.len < header + 3 || payload.len > header + 2 + nanoctl.wire.CHUNK { return }
+    a.received += 1
+    let row = std.bytes.load_u16_le(payload, 5).to_u64()
+    let parts = std.bytes.load_u16_le(payload, 7).to_u64()
+    let count = payload[9].to_u64()
+    if parts < 2 || parts > nanoctl.video_fec.MAX_DATA || row >= count || count > nanoctl.video_fec.MAX_PARITY { return }
+    let .Some(i) = a.slot(std.bytes.load_u32_le(payload, 0), now) else { return }
+    if !a.slots[i].shape(payload[4] & 1 != 0, parts) || a.slots[i].complete() { return }
+    if a.slots[i].rows.any({ old => old.row == row }) { return }
+    a.slots[i].parity_count = count
+    a.slots[i].touched_ns = now
+    a.slots[i].rows.push(nanoctl.video_fec.ParityRow { row, bytes: payload[header..].to_vec() })
+    a.slots[i].rebuild()
+}
+
+priv fn Slot.rebuild(mut s: Slot) {
+    if s.complete() || s.got + s.rows.len() < s.parts { return }
+    if nanoctl.video_fec.recover(mut s.data, s.have, s.last_len, s.rows, s.parity_count) is .Some(tail) {
+        s.last_len = tail
+        s.got = s.parts
+    }
+    s.rows.clear()
+}
+
+/// The next frame to decode, if it is ready.
+pub fn Assembler.pop(mut a: Assembler, now: u64) -> Option<Frame> {
+    // A finished keyframe makes everything before it unnecessary, but only
+    // skip ahead when the frames before it are stuck.
+    if a.lost_sync || (!a.slots.is_empty() && !a.slots[0].complete()) {
+        let key = a.slots.find_index { s => s.keyframe && s.complete() }
+        if key is .Some(k) {
+            a.slots.drop_front(k)
+            a.lost_sync = false
+            a.keyframe_asked_ns = .None
+        }
+    }
+    if a.slots.is_empty() { return .None }
+    if a.lost_sync {
+        // Drop what can no longer be decoded.
+        while a.slots.len() > 1 && !a.slots[0].keyframe && a.slots[0].parts > 0 { a.drop_first() }
+        return .None
+    }
+    if a.slots[0].complete() {
+        let .Some(s) = a.slots.try_remove(0) else { return .None }
+        a.next = s.sequence + 1
+        s.data.truncate((s.parts - 1) * nanoctl.wire.CHUNK + s.last_len)
+        return .Some(Frame { sequence: s.sequence, keyframe: s.keyframe, data: s.data })
+    }
+    if now - a.slots[0].first_ns > GIVE_UP_NS { a.lost_sync = true }
+    .None
+}
+
+priv fn Assembler.drop_first(mut a: Assembler) {
+    a.next = a.slots[0].sequence + 1
+    a.slots.drop_front(1)
+}
+
+/// The decoder refused a frame, so start again at a keyframe.
+pub fn Assembler.lose_sync(mut a: Assembler) { a.lost_sync = true }
+
+pub fn Assembler.wants_keyframe(mut a: Assembler, now: u64) -> bool {
+    if !a.lost_sync { return false }
+    if a.keyframe_asked_ns is .Some(at) {
+        if now - at < KEYFRAME_RETRY_NS { return false }
+    }
+    a.keyframe_asked_ns = .Some(now)
+    true
+}
+
+/// Fragments worth asking for now. A frame is asked for again only after a
+/// round trip has passed.
+pub fn Assembler.repairs(mut a: Assembler, now: u64, rtt_ns: u64) -> Vec<Repair> {
+    let out: Vec<Repair> = []
+    if a.lost_sync && !a.slots.any({ s => s.keyframe }) { return out }
+    let count = a.slots.len()
+    for i in 0..count {
+        if a.slots[i].complete() { continue }
+        if i + 1 == count && now - a.slots[i].touched_ns < SETTLE_NS { continue }
+        let first = a.slots[i].asked_ns.is_none()
+        if a.slots[i].asked_ns is .Some(at) {
+            if now - at < std.num.max(rtt_ns + rtt_ns / 4, 8_000_000) { continue }
+        }
+        let missing: Vec<u16> = []
+        for part in 0..a.slots[i].parts {
+            if !a.slots[i].have[part] && missing.len() < 500 { missing.push(part.to_u16()) }
+        }
+        if first { a.lost += std.num.max(missing.len(), 1).to_u32() }
+        a.slots[i].asked_ns = .Some(now)
+        out.push(Repair { sequence: a.slots[i].sequence, parts: missing })
+    }
+    out
+}

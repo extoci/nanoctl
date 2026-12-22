@@ -1,0 +1,108 @@
+namespace nanoctl.video_fec
+
+priv fn encode(sequence: u32, chunks: Vec<Vec<u8>>, parity: u64) -> Vec<Vec<u8>> {
+    let e = Encoder.new()
+    let ready: u64 = 0
+    for i in 0..chunks.len() {
+        assert ready == 0
+        ready = e.push(sequence, true, i, chunks.len(), chunks[i], parity)
+    }
+    std.Vec.from_fn(ready, { row => e.packet(row).to_vec() })
+}
+
+priv fn check_recovery(sequence: u32, chunks: Vec<Vec<u8>>, parity: u64, lost: Vec<u64>) {
+    let packets = encode(sequence, chunks, parity)
+    assert packets.len() == parity
+    for row in 0..parity {
+        assert std.bytes.load_u32_le(packets[row], 0) == sequence
+        assert packets[row][4] == 1
+        assert std.bytes.load_u16_le(packets[row], 5).to_u64() == row
+        assert std.bytes.load_u16_le(packets[row], 7).to_u64() == chunks.len()
+        assert packets[row][9].to_u64() == parity
+        assert packets[row].len() + 10 <= 1280
+    }
+    let parts = chunks.len()
+    let frame = std.Vec.zeroed_u8(parts * nanoctl.wire.CHUNK)
+    let have: Vec<bool> = std.Vec.filled(parts, true)
+    let last_len = if lost.contains(parts - 1) { 0 } else { chunks[parts - 1].len() }
+    for i in 0..parts {
+        if lost.contains(i) { have[i] = false; continue }
+        let place = frame.slice_mut(i * nanoctl.wire.CHUNK, i * nanoctl.wire.CHUNK + chunks[i].len())
+        place.copy_bytes(chunks[i])
+    }
+    // Any rows will do, so use the last ones.
+    let rows = [ParityRow { row, bytes: packets[row].view_of()[PACKET_HEADER_LEN..].to_vec() } for row in parity - lost.len()..parity]
+    assert recover(mut frame, have, last_len, rows, parity) == .Some(chunks[parts - 1].len())
+    for i in 0..parts { assert frame.view_range(i * nanoctl.wire.CHUNK, i * nanoctl.wire.CHUNK + chunks[i].len()) == chunks[i].view_of() }
+}
+
+test "parity matches known good vectors" {
+    let chunks: Vec<Vec<u8>> = [
+        std.Vec.from_fn(16, { i => i.to_u8() }),
+        std.Vec.from_fn(16, { i => (255 - i).to_u8() }),
+        [0xaa, 0x55, 0x00, 0xff, 0x42],
+    ]
+    let parity = encode(0x1234_5678, chunks, 2)
+    assert parity.len() == 2
+    assert parity[0] == std.enc.hex_decode_vec("78563412010000030002b500f17da12d3eda542ea2d8562c572da3d9")?
+    assert parity[1] == std.enc.hex_decode_vec("78563412010100030002f200d39a054ce57ef08a067cf288f389077d")?
+}
+
+test "the SIMD kernel matches one byte at a time" {
+    for len in [0u64, 1, 15, 31, 32, 33, 63, 64, 317, 1160] {
+        for factor in [0u8, 1, 2, 17, 128, 255] {
+            let src: Vec<u8> = std.Vec.from_fn(len, { i => ((i * 131) % 256).to_u8() ^ 0x5a })
+            let dst: Vec<u8> = std.Vec.from_fn(len, { i => ((i * 73) % 256).to_u8() ^ 0xa5 })
+            let want: Vec<u8> = std.Vec.from_fn(len, { i => dst[i] ^ mul(src[i], factor) })
+            xor_mul(mut dst.slice_mut(0, len), src, factor)
+            assert dst == want
+        }
+    }
+}
+
+test "every frame size survives a burst loss, with short tails and sequence wrap" {
+    for parts in 2..MAX_DATA + 1 {
+        let parity = std.num.min(parts % 7 + 1, 255 - parts)
+        let full = nanoctl.wire.CHUNK
+        let tail = 1 + (parts * 37) % nanoctl.wire.CHUNK
+        let chunks: Vec<Vec<u8>> = std.Vec.from_fn(parts, { p =>
+            std.Vec.from_fn(if p + 1 == parts { tail } else { full }, { i => ((i * 29 + p * 11 + parts) % 256).to_u8() })
+        })
+        let lost: Vec<u64> = std.Vec.from_fn(std.num.min(parity, parts), { k => (parts / 3 + k) % parts })
+        check_recovery(4_294_967_295 - parts.to_u32(), chunks, parity, lost)
+    }
+}
+
+test "feedback in the middle of a frame does not change its parity" {
+    let chunks: Vec<Vec<u8>> = std.Vec.from_fn(60, { p =>
+        std.Vec.from_fn(if p == 59 { 317 } else { nanoctl.wire.CHUNK }, { i => ((p * 37 + i * 13) % 256).to_u8() })
+    })
+    let want = encode(42, chunks, 6)
+    for update in [9u64, 0] {
+        let e = Encoder.new()
+        let ready: u64 = 0
+        for p in 0..60 { ready = e.push(42, true, p, 60, chunks[p], if p <= 29 { 6 } else { update }) }
+        assert ready == 6
+        for row in 0..6 { assert e.packet(row) == want[row].view_of() }
+        for p in 0..60 { ready = e.push(43, true, p, 60, chunks[p], update) }
+        assert ready == update
+        for p in 0..60 { ready = e.push(44, true, p, 60, chunks[p], if p <= 29 { 0 } else { 9 }) }
+        assert ready == 0
+    }
+}
+
+test "clean links send no delta parity and loss turns it on for ten seconds" {
+    let p = Policy.new()
+    let ms: u64 = 1_000_000
+    assert p.parity_count(20, true, false, 0) == 3
+    assert p.parity_count(20, true, true, 0) == 7
+    assert p.parity_count(6, true, true, 0) == 4
+    assert p.parity_count(20, false, false, 0) == 0
+    p.note_repair_request(50 * ms)
+    let light = p.parity_count(20, false, false, 60 * ms)
+    assert light >= 2
+    p.note_link_stats(90, 10, 200 * ms)
+    let heavy = p.parity_count(20, false, false, 250 * ms)
+    assert heavy >= light && heavy <= 12
+    assert p.parity_count(20, false, false, 11_000 * ms) == 0
+}

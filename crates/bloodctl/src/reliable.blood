@@ -1,0 +1,95 @@
+/// Ordered, reliable messages on top of UDP, for input and the clipboard.
+///
+/// A packet is `[u32 ack][u32 first]` and then `[u16 length][bytes]` for each
+/// message. While everything unconfirmed fits, each packet repeats all of it,
+/// so one lost mouse packet costs nothing.
+namespace nanoctl.reliable
+
+pub const MAX_MESSAGE: u64 = 1_000
+const MAX_QUEUED: u64 = 4_096
+const BUDGET: u64 = nanoctl.wire.CHUNK - 8
+const WINDOW: u32 = 64
+
+pub struct Channel {
+    priv queue: Vec<Vec<u8>> = []
+    // Sequence of the first queued message.
+    priv base: u32 = 0
+    priv sent: u32 = 0
+    priv expected: u32 = 0
+    priv owes_ack: bool = false
+    priv last_send_ns: u64 = 0
+}
+
+pub fn Channel.new() -> Channel { Channel {} }
+
+/// False when the other side has stopped confirming messages.
+pub fn Channel.push(mut c: Channel, move message: Vec<u8>) -> bool requires message.len() <= MAX_MESSAGE {
+    if c.queue.len() >= MAX_QUEUED { return false }
+    c.queue.push(move message)
+    true
+}
+
+pub fn Channel.backlog(c: Channel) -> u64 { c.queue.len() }
+
+/// Writes the next packet after `out`'s current end. False if there is
+/// nothing to say now.
+pub fn Channel.write(mut c: Channel, mut out: std.bytes.Bytes, now: u64, rtt_ns: u64) -> bool {
+    let end = c.base + c.queue.len().to_u32()
+    let retry = c.sent > c.base && now - c.last_send_ns > std.num.max(rtt_ns * 2, 15_000_000)
+    let fresh = c.sent < end && c.sent - c.base < WINDOW
+    if !retry && !fresh && !c.owes_ack { return false }
+    let first = c.sent
+    if retry || (fresh && c.bytes_from_base() <= BUDGET) { first = c.base }
+    if !retry && !fresh { first = end }
+    out.push_u32_le(c.expected)
+    out.push_u32_le(first)
+    let used: u64 = 0
+    let at = first
+    while at < end {
+        let len = c.queue[(at - c.base).to_u64()].len()
+        if used + 2 + len > BUDGET { break }
+        out.push_u16_le(len.to_u16())
+        out.push_bytes(c.queue[(at - c.base).to_u64()])
+        used += 2 + len
+        at += 1
+    }
+    if at > first { c.last_send_ns = now }
+    c.sent = if retry { at } else { std.num.max(c.sent, at) }
+    c.owes_ack = false
+    true
+}
+
+priv fn Channel.bytes_from_base(c: Channel) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.queue.len() {
+        total += 2 + c.queue[i].len()
+        if total > BUDGET { break }
+    }
+    total
+}
+
+/// Reads a packet and returns the messages that are new.
+pub fn Channel.read(mut c: Channel, payload: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if payload.len < 8 { return out }
+    let ack = std.bytes.load_u32_le(payload, 0)
+    if ack > c.sent { return out }
+    if ack > c.base {
+        c.queue.drop_front((ack - c.base).to_u64())
+        c.base = ack
+    }
+    let sequence = std.bytes.load_u32_le(payload, 4)
+    let at: u64 = 8
+    while payload.len - at >= 2 {
+        let len = std.bytes.load_u16_le(payload, at).to_u64()
+        if len > MAX_MESSAGE || payload.len - at - 2 < len { break }
+        if sequence == c.expected {
+            out.push(payload[at + 2..at + 2 + len].to_vec())
+            c.expected += 1
+        }
+        c.owes_ack = true
+        sequence += 1
+        at += 2 + len
+    }
+    out
+}

@@ -70,12 +70,3 @@ test "policy" {
     // An untagged peer with no login must never match an unowned node.
     assert authorize(nanoctl.config.Config.default(), Node {}, Identity {}).is_none()
 }
-
-test "viewer url prefers MagicDNS and falls back to one tailnet address" {
-    let node = Node { dns_name: "host.tail123.ts.net", ips: ["100.64.1.2", "fd7a:115c:a1e0::1"] }
-    assert (viewer_url(node, 7337, true) ?? "") == "https://host.tail123.ts.net:7337/"
-    assert (viewer_url(node, 7337, false) ?? "") == "http://host.tail123.ts.net:7337/"
-    node.dns_name = ""
-    assert (viewer_url(node, 7337, false) ?? "") == "http://100.64.1.2:7337/"
-    assert viewer_url(Node {}, 7337, false).is_none()
-}

@@ -1,0 +1,170 @@
+/// A whole host and viewer over a simulated link: loss, delay and reordering.
+namespace nanoctl.stream_tests
+
+priv struct Flying { at: u64, bytes: Vec<u8> }
+
+const MS: u64 = 1_000_000
+
+priv fn frame_of(sequence: u32, len: u64) -> Vec<u8> {
+    std.Vec.from_fn(len, { i => ((i * 31 + i / 253 + sequence.to_u64() * 7) % 256).to_u8() })
+}
+
+priv struct Outcome { shown: u64, wrong: u64, lost: u32, repaired: u32, worst_ms: u64 }
+
+/// 300 frames of a game at 60 fps: motion, quiet moments and big scene cuts.
+priv fn play(mut random: std.rand.Rng, loss_percent: u64, delay_ms: u64) -> Outcome {
+    let h = nanoctl.history.History.new()
+    let policy = nanoctl.video_fec.Policy.new()
+    let fec = nanoctl.video_fec.Encoder.new()
+    let a = nanoctl.assembler.Assembler.new()
+    let down: Vec<Flying> = []
+    let up: Vec<Flying> = []
+    let out = std.bytes.Bytes.new()
+    let result = Outcome { shown: 0, wrong: 0, lost: 0, repaired: 0, worst_ms: 0 }
+    let want_key = true
+    let sequence: u32 = 0
+    for tick in 0u64..6_000 {
+        let now = 1_000 * MS + tick * MS
+        if tick % 17 == 0 && sequence < 300 {
+            let key = want_key || sequence % 120 == 0
+            want_key = false
+            let len = if key { 90_000 } else { 2_000 + random.below(45_000) }
+            let data = frame_of(sequence, len)
+            h.remember(sequence, key, data)
+            let parts = nanoctl.wire.part_count(len)
+            let parity = policy.parity_count(parts, key, sequence == 0, now)
+            let ready: u64 = 0
+            for part in 0..parts {
+                nanoctl.wire.write_fragment(mut out, 7, sequence, key, part, data)
+                if random.below(100) >= loss_percent { down.push(Flying { at: now + (delay_ms + random.below(3)) * MS, bytes: out.view_of().to_vec() }) }
+                ready = fec.push(sequence, key, part, parts, nanoctl.wire.chunk_of(data, part), parity)
+            }
+            for row in 0..ready {
+                nanoctl.wire.begin(mut out, nanoctl.wire.PARITY, 7)
+                out.push_bytes(fec.packet(row))
+                if random.below(100) >= loss_percent { down.push(Flying { at: now + (delay_ms + random.below(3)) * MS, bytes: out.view_of().to_vec() }) }
+            }
+            sequence += 1
+        }
+        let waiting: Vec<Flying> = []
+        for f in move down {
+            if f.at > now { waiting.push(f); continue }
+            let payload = f.bytes.view_of()[nanoctl.wire.HEADER_LEN..]
+            if f.bytes[1] == nanoctl.wire.VIDEO { a.push_video(payload, now) } else { a.push_parity(payload, now) }
+        }
+        down = waiting
+        while a.pop(now) is .Some(frame) {
+            result.shown += 1
+            if frame.data != frame_of(frame.sequence, frame.data.len()) { result.wrong += 1 }
+            let sent = 1_000 + frame.sequence.to_u64() * 17
+            result.worst_ms = std.num.max(result.worst_ms, now / MS - sent)
+        }
+        for r in a.repairs(now, 2 * delay_ms * MS) {
+            nanoctl.wire.write_repair(mut out, 7, r.sequence, r.parts)
+            if random.below(100) >= loss_percent { up.push(Flying { at: now + delay_ms * MS, bytes: out.view_of().to_vec() }) }
+        }
+        if a.wants_keyframe(now) && random.below(100) >= loss_percent {
+            nanoctl.wire.begin(mut out, nanoctl.wire.KEYFRAME, 7)
+            up.push(Flying { at: now + delay_ms * MS, bytes: out.view_of().to_vec() })
+        }
+        let later: Vec<Flying> = []
+        for f in move up {
+            if f.at > now { later.push(f); continue }
+            if f.bytes[1] == nanoctl.wire.KEYFRAME { want_key = true; continue }
+            policy.note_repair_request(now)
+            for packet in move h.repair(7, f.bytes.view_of()[nanoctl.wire.HEADER_LEN..]) {
+                if random.below(100) >= loss_percent { down.push(Flying { at: now + delay_ms * MS, bytes: packet }) }
+            }
+        }
+        up = later
+    }
+    result.lost = a.lost
+    result.repaired = a.repaired
+    result
+}
+
+// Many seeds in one plain test, because random-input tests only run on the
+// slow interpreter.
+test "a clean link shows every frame with no repairs" {
+    for seed in 0u64..20 {
+        let random = std.rand.seeded(seed)
+        let r = play(mut random, 0, 5)
+        assert r.shown == 300 && r.wrong == 0 && r.repaired == 0
+        assert r.worst_ms <= 8
+    }
+}
+
+test "a link that loses 5 percent still shows nearly everything, and only exact frames" {
+    for seed in 0u64..100 {
+        let random = std.rand.seeded(seed)
+        let r = play(mut random, 5, 12)
+        assert r.wrong == 0
+        assert r.shown >= 285
+        assert r.lost > 0
+    }
+}
+
+test "random video datagrams never trap" (seed: u64, mut random: std.Tape) {
+    let a = nanoctl.assembler.Assembler.new()
+    for i in 0u64..60 {
+        let data = random.bytes(40)
+        a.push_video(data, i * MS)
+        a.push_parity(data, i * MS)
+        let _ = a.pop(i * MS)
+        let _ = a.repairs(i * MS, MS)
+    }
+}
+
+test "reliable messages arrive once and in order on a bad link" (seed: u64, mut random: std.Tape) {
+    let sender = nanoctl.reliable.Channel.new()
+    let receiver = nanoctl.reliable.Channel.new()
+    let got: Vec<Vec<u8>> = []
+    let sent: u64 = 0
+    for tick in 0u64..4_000 {
+        let now = tick * MS
+        if sent < 400 && random.pick(3) == 0 {
+            // Mostly mouse moves, sometimes a big clipboard piece.
+            let len = if random.pick(20) == 0 { 1_000 } else { 5 }
+            let message = std.Vec.zeroed_u8(len)
+            message[0] = (sent % 256).to_u8()
+            message[1] = (sent / 256).to_u8()
+            assert sender.push(message)
+            sent += 1
+        }
+        let out = std.bytes.Bytes.new()
+        if sender.write(mut out, now, 10 * MS) {
+            assert out.len() <= nanoctl.wire.CHUNK
+            if random.pick(100) >= 25 { for m in move receiver.read(out) { got.push(m) } }
+        }
+        let reply = std.bytes.Bytes.new()
+        if receiver.write(mut reply, now, 10 * MS) && random.pick(100) >= 25 { let _ = sender.read(reply) }
+    }
+    assert sent == 400 && got.len() == 400 && sender.backlog() == 0
+    for i in 0u64..400 { assert got[i][0].to_u64() + got[i][1].to_u64() * 256 == i }
+}
+
+test "bitrate falls on loss, recovers, and respects its limits" {
+    let c = nanoctl.rate.Controller.new(50_000, 0)
+    let now: u64 = 0
+    let clean = nanoctl.wire.Feedback { received: 200, lost: 0, rtt_us: 4_000 }
+    for _ in 0..50 { now += 200 * MS; c.note(clean, now) }
+    assert c.kbps == 50_000 && !c.lossy(now)
+    c.note(nanoctl.wire.Feedback { received: 180, lost: 20, rtt_us: 4_000 }, now)
+    assert c.kbps == 40_000 && c.lossy(now)
+    now += 500 * MS
+    c.note(nanoctl.wire.Feedback { received: 200, lost: 0, rtt_us: 60_000 }, now)
+    assert c.kbps == 32_000
+    for _ in 0..200 { now += 500 * MS; c.note(nanoctl.wire.Feedback { received: 1, lost: 100, rtt_us: 4_000 }, now) }
+    assert c.kbps == 1_000
+    for _ in 0..600 { now += 200 * MS; c.note(clean, now) }
+    assert c.kbps == 50_000
+}
+
+test "pacing sends small frames at once and spreads big ones" {
+    let p = nanoctl.rate.Pacer.start(40_000, 20_000, 60, false, 0)
+    for _ in 0..34 { assert p.sent(1_180, 0) == 0 }
+    let big = nanoctl.rate.Pacer.start(200_000, 20_000, 60, false, 0)
+    let now: u64 = 0
+    for _ in 0..170 { now += big.sent(1_180, now) }
+    assert now > 10 * MS && now < 25 * MS
+}

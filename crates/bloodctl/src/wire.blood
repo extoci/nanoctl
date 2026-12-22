@@ -1,0 +1,126 @@
+/// The bloodctl wire format. Everything is UDP inside the tailnet, so WireGuard
+/// already encrypts it and proves which node sent it.
+///
+/// Every datagram starts with `[magic][kind][u64 token]`, all little endian.
+/// The viewer picks the token, so a restarted viewer is a new session.
+namespace nanoctl.wire
+
+pub const MAGIC: u8 = 0xb1
+pub const VERSION: u8 = 1
+pub const HEADER_LEN: u64 = 10
+pub const FRAGMENT_HEADER_LEN: u64 = 9
+/// Keeps every datagram below Tailscale's 1280 byte MTU.
+pub const CHUNK: u64 = 1160
+pub const MAX_DATAGRAM: u64 = 1280
+/// Limits what one frame can make the other side allocate.
+pub const MAX_PARTS: u64 = 4_096
+
+pub const HELLO: u8 = 1
+pub const WELCOME: u8 = 2
+pub const REFUSED: u8 = 3
+pub const PING: u8 = 4
+pub const PONG: u8 = 5
+pub const BYE: u8 = 6
+pub const VIDEO: u8 = 16
+pub const PARITY: u8 = 17
+pub const AUDIO: u8 = 18
+pub const REPAIR: u8 = 32
+pub const KEYFRAME: u8 = 33
+pub const FEEDBACK: u8 = 34
+pub const RELIABLE: u8 = 48
+
+@derive(Copy, Eq, Show)
+pub struct Header { pub kind: u8, pub token: u64 }
+
+pub fn begin(mut out: std.bytes.Bytes, kind: u8, token: u64) {
+    out.clear()
+    out.push_byte(MAGIC)
+    out.push_byte(kind)
+    out.push_u64_le(token)
+}
+
+/// The payload is `datagram[HEADER_LEN..]`.
+pub fn decode(datagram: [u8]) -> Option<Header> {
+    if datagram.len < HEADER_LEN || datagram[0] != MAGIC { return .None }
+    .Some(Header { kind: datagram[1], token: std.bytes.load_u64_le(datagram, 2) })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hello { pub version: u8, pub fps: u16, pub max_kbps: u32, pub display: u8 }
+
+pub fn write_hello(mut out: std.bytes.Bytes, token: u64, hello: Hello) {
+    begin(mut out, HELLO, token)
+    out.push_byte(hello.version)
+    out.push_u16_le(hello.fps)
+    out.push_u32_le(hello.max_kbps)
+    out.push_byte(hello.display)
+}
+
+pub fn read_hello(payload: [u8]) -> Option<Hello> {
+    if payload.len < 8 { return .None }
+    .Some(Hello {
+        version: payload[0],
+        fps: std.bytes.load_u16_le(payload, 1),
+        max_kbps: std.bytes.load_u32_le(payload, 3),
+        display: payload[7],
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Feedback { pub received: u32, pub lost: u32, pub rtt_us: u32 }
+
+pub fn write_feedback(mut out: std.bytes.Bytes, token: u64, f: Feedback) {
+    begin(mut out, FEEDBACK, token)
+    out.push_u32_le(f.received)
+    out.push_u32_le(f.lost)
+    out.push_u32_le(f.rtt_us)
+}
+
+pub fn read_feedback(payload: [u8]) -> Option<Feedback> {
+    if payload.len < 12 { return .None }
+    .Some(Feedback {
+        received: std.bytes.load_u32_le(payload, 0),
+        lost: std.bytes.load_u32_le(payload, 4),
+        rtt_us: std.bytes.load_u32_le(payload, 8),
+    })
+}
+
+/// One piece of an encoded frame: `[u32 sequence][u8 keyframe][u16 part][u16 parts]`.
+@derive(Copy, Eq, Show)
+pub struct Fragment { pub sequence: u32, pub keyframe: bool, pub part: u64, pub parts: u64 }
+
+pub fn read_fragment(payload: [u8]) -> Option<Fragment> {
+    if payload.len < FRAGMENT_HEADER_LEN { return .None }
+    let f = Fragment {
+        sequence: std.bytes.load_u32_le(payload, 0),
+        keyframe: payload[4] & 1 != 0,
+        part: std.bytes.load_u16_le(payload, 5).to_u64(),
+        parts: std.bytes.load_u16_le(payload, 7).to_u64(),
+    }
+    let size = payload.len - FRAGMENT_HEADER_LEN
+    let full = f.part + 1 < f.parts
+    if f.part >= f.parts || f.parts > MAX_PARTS || size == 0 || size > CHUNK || (full && size != CHUNK) { return .None }
+    .Some(f)
+}
+
+pub fn part_count(len: u64) -> u64 { (len + CHUNK - 1) / CHUNK }
+
+pub fn chunk_of(frame: [u8], part: u64) -> [u8] requires part < part_count(frame.len) {
+    frame[part * CHUNK..std.num.min((part + 1) * CHUNK, frame.len)]
+}
+
+pub fn write_fragment(mut out: std.bytes.Bytes, token: u64, sequence: u32, keyframe: bool, part: u64, frame: [u8]) requires part < part_count(frame.len) {
+    begin(mut out, VIDEO, token)
+    out.push_u32_le(sequence)
+    out.push_byte(if keyframe { 1 } else { 0 })
+    out.push_u16_le(part.to_u16())
+    out.push_u16_le(part_count(frame.len).to_u16())
+    out.push_bytes(chunk_of(frame, part))
+}
+
+/// Asks for parts of a frame again. An empty list asks for all of it.
+pub fn write_repair(mut out: std.bytes.Bytes, token: u64, sequence: u32, parts: [u16]) {
+    begin(mut out, REPAIR, token)
+    out.push_u32_le(sequence)
+    for part in parts { out.push_u16_le(part) }
+}

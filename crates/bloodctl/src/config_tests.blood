@@ -1,26 +1,17 @@
 namespace nanoctl.config
 
-test "an empty file gives the Rust agent's defaults" {
-    let c = parse("")?
-    assert c == Config.default()
-    assert c.port == 7337 && c.max_bitrate_kbps == 100_000 && c.max_width == 3840
+test "an empty file gives the defaults" {
+    assert parse("")? == Config.default()
 }
 
 test "the effective configuration round trips" {
-    let text = "[tailnet]\nport = 9000\nallow_users = [\"a@b.c\", \"q\\\"uote\"]\ntailscale_cli = 'C:\\ts.exe'\n[quality]\ncodec = \"hevc\"\nmax_fps = 120\n[service]\nauto_update = true\nupdate_channel = \"alpha\"\n"
-    let c = parse(text)?
-    assert c.port == 9000 && c.max_fps == 120 && c.codec == .Hevc
+    let c = parse("[tailnet]\nport = 9000\nallow_users = [\"a@b.c\", \"q\\\"uote\"]\ntailscale_cli = 'C:\\ts.exe'\n[quality]\nmax_fps = 120\n[features]\nclipboard = false\n")?
+    assert c.port == 9000 && c.max_fps == 120 && !c.clipboard && c.remote_input
     assert parse(c.to_toml())? == c
 }
 
-test "control plane files use current defaults only for the values they pinned" {
-    let c = parse("control_plane_url = 'x'\n[quality]\nmax_fps = 60\nmax_bitrate_kbps = 30000\n[features]\nclipboard = false\n")?
-    assert c.max_fps == 0 && c.max_bitrate_kbps == 30_000 && c.clipboard
-    assert parse("[quality]\nmax_fps = 60\n")?.max_fps == 60
-}
-
 test "bad values are refused" {
-    for text in ["[tailnet]\nport = 0", "[tailnet]\nport = 70000", "[quality]\nmax_fps = 10", "[quality]\nmax_bitrate_kbps = 1", "[quality]\nmax_width = 1", "[quality]\ncodec = 'vp9'", "[features]\nclipboard = 1", "tailnet = 1", "x ="] {
+    for text in ["[tailnet]\nport = 0", "[tailnet]\nport = 70000", "[quality]\nmax_fps = 9", "[quality]\nmax_bitrate_kbps = 1", "[features]\nclipboard = 1", "tailnet = 1", "x ="] {
         assert (try parse(text)).is_err()
     }
 }

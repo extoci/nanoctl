@@ -150,13 +150,3 @@ pub fn authorize(config: nanoctl.config.Config, node: Node, peer: Identity) -> O
     if !peer.login.is_empty() && (config.allow_users.contains(peer.login) || owner) { return .Some(true) }
     .None
 }
-
-pub fn viewer_url(node: Node, port: u16, tls: bool) -> Option<str> {
-    if !node.dns_name.is_empty() {
-        let scheme = if tls { "https" } else { "http" }
-        return .Some("${scheme}://${node.dns_name}:${port}/")
-    }
-    if node.ips.is_empty() { return .None }
-    let ip = node.ips[0].clone()
-    .Some(if ip.contains(":") { "http://[$ip]:$port/" } else { "http://$ip:$port/" })
-}
