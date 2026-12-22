@@ -1,6 +1,6 @@
 {
   "name": "nanoctl",
-  "version": "3.0.1-alpha.3",
+  "version": "3.0.1-alpha.4",
   "private": true,
   "description": "Native remote desktop over Tailscale UDP.",
   "license": "MIT",
