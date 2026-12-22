@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::display::{Frame, Monitor};
-use crate::dxgi_recovery::DxgiRecoveryBudget;
+use crate::dxgi_recovery::{DxgiRecoveryBudget, QuietRebuild};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
@@ -573,12 +573,22 @@ pub(super) fn create_readback_texture(
 
 impl Duplication {
     fn new(h_monitor: HMONITOR, gpu_requested: bool) -> Result<Self> {
-        Self::with_permit(h_monitor, OutputPermit::acquire(h_monitor)?, gpu_requested)
+        let permit = OutputPermit::acquire(h_monitor)?;
+        Self::with_permit(h_monitor, permit, gpu_requested, GpuDevice::create()?)
     }
 
-    fn with_permit(h_monitor: HMONITOR, permit: OutputPermit, gpu_requested: bool) -> Result<Self> {
+    fn on_device(h_monitor: HMONITOR, gpu_requested: bool, device: Arc<GpuDevice>) -> Result<Self> {
+        let permit = OutputPermit::acquire(h_monitor)?;
+        Self::with_permit(h_monitor, permit, gpu_requested, device)
+    }
+
+    fn with_permit(
+        h_monitor: HMONITOR,
+        permit: OutputPermit,
+        gpu_requested: bool,
+        device: Arc<GpuDevice>,
+    ) -> Result<Self> {
         unsafe {
-            let device = GpuDevice::create()?;
             let dxgi_device = device.device().cast::<IDXGIDevice>()?;
             let adapter = dxgi_device.GetAdapter()?;
             let factory = adapter.GetParent::<IDXGIFactory1>()?;
@@ -1271,6 +1281,7 @@ fn recreate_bounded(
     dup: &mut Option<Duplication>,
     budget: &mut DxgiRecoveryBudget,
     gpu_requested: bool,
+    keep_device: Option<Arc<GpuDevice>>,
 ) -> bool {
     // Windows allows only one duplication of an output. Release the stale COM
     // objects before opening their replacement; creating the replacement first
@@ -1280,7 +1291,18 @@ fn recreate_bounded(
         return false;
     };
     std::thread::sleep(delay);
-    match Duplication::new(h_monitor, gpu_requested) {
+    let next = match keep_device {
+        Some(device) => {
+            // D3D11 can postpone releasing the old session while its device lives.
+            {
+                let _guard = device.lock_context();
+                unsafe { device.context().Flush() };
+            }
+            Duplication::on_device(h_monitor, gpu_requested, device)
+        }
+        None => Duplication::new(h_monitor, gpu_requested),
+    };
+    match next {
         Ok(next) => {
             *dup = Some(next);
         }
@@ -1304,12 +1326,13 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
     // while the real desktop changes underneath. Timeouts alone are normal on
     // a static desktop, but a session that delivers nothing for seconds at a
     // time is indistinguishable from a dead one, so rebuild it on sustained
-    // starvation. The rebuild cost on a genuinely idle desktop is one full
-    // frame acquire every few seconds, which the unchanged-frame diff then
-    // discards — cheap insurance against a permanently black stream.
+    // starvation. On an idle desktop that costs one full frame every few seconds.
+    // Keep the GPU device for these rebuilds: a new one also restarts the
+    // encoder, and its opening keyframe visibly drops the picture quality.
     let mut previous_loop = Instant::now();
     let mut starvation_since: Option<Instant> = None;
     let mut recovery_budget = DxgiRecoveryBudget::default();
+    let mut quiet = QuietRebuild::default();
     loop {
         let Some(latest) = slot.upgrade() else {
             return;
@@ -1321,7 +1344,13 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let resumed = capture_loop_resumed(previous_loop, loop_started);
         previous_loop = loop_started;
         if dup.is_none()
-            && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested)
+            && !recreate_bounded(
+                h_monitor,
+                &mut dup,
+                &mut recovery_budget,
+                gpu_requested,
+                None,
+            )
         {
             tracing::warn!("DXGI duplication recovery failed repeatedly; capture thread exiting");
             return;
@@ -1333,7 +1362,13 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
             // Display topology, mode, or HDR state changed: rebuild immediately
             // rather than waiting for AcquireNextFrame starvation.
             starvation_since = None;
-            if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested) {
+            if !recreate_bounded(
+                h_monitor,
+                &mut dup,
+                &mut recovery_budget,
+                gpu_requested,
+                None,
+            ) {
                 tracing::warn!(
                     "DXGI duplication recovery failed repeatedly after factory invalidation; capture thread exiting"
                 );
@@ -1350,6 +1385,7 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
         let resumed = resumed || capture_loop_resumed(acquire_started, Instant::now());
         match acquired {
             Ok(Some((frame, dirty, gpu, mapped))) => {
+                quiet.record_frame();
                 recovery_budget.record_healthy_capture();
                 starvation_since = None;
                 // Backend-verified change: producer skips the memcmp.
@@ -1385,8 +1421,19 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // signal to replace it. Sustained starvation is treated the
                 // same way: a live session on a changing desktop never goes
                 // seconds without a frame.
+                let keep_device = dup
+                    .as_ref()
+                    .filter(|_| starved && !resumed)
+                    .map(|active| active.device.clone())
+                    .filter(|device| quiet.keep_device(device.check_health().is_ok()));
                 if (resumed || starved)
-                    && !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested)
+                    && !recreate_bounded(
+                        h_monitor,
+                        &mut dup,
+                        &mut recovery_budget,
+                        gpu_requested,
+                        keep_device,
+                    )
                 {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
@@ -1411,7 +1458,13 @@ fn run(h_monitor_raw: usize, dup: Duplication, slot: Weak<LatestFrame>) {
                 // Desktop switch, UAC/secure desktop, mode change, or GPU TDR:
                 // rebuild the duplication and D3D11 device.
                 starvation_since = None;
-                if !recreate_bounded(h_monitor, &mut dup, &mut recovery_budget, gpu_requested) {
+                if !recreate_bounded(
+                    h_monitor,
+                    &mut dup,
+                    &mut recovery_budget,
+                    gpu_requested,
+                    None,
+                ) {
                     tracing::warn!(
                         "DXGI duplication recovery failed repeatedly; capture thread exiting"
                     );
@@ -1428,6 +1481,45 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Gdi::HMONITOR;
+
+    #[test]
+    fn a_quiet_rebuild_captures_again_on_the_same_device() {
+        let Some(h_monitor) = Monitor::all()
+            .ok()
+            .and_then(|monitors| monitors.first().and_then(|monitor| monitor.id().ok()))
+            .map(|id| HMONITOR(id as usize as *mut _))
+        else {
+            eprintln!("skipped: no display");
+            return;
+        };
+        let first = match Duplication::new(h_monitor, false) {
+            Ok(first) => first,
+            Err(error) => {
+                eprintln!("skipped: desktop duplication is unavailable: {error:#}");
+                return;
+            }
+        };
+        let device = first.device.clone();
+        let latest = LatestFrame::default();
+        let mut dup = Some(first);
+        for rebuild in 0..5 {
+            let mut budget = DxgiRecoveryBudget::default();
+            assert!(recreate_bounded(
+                h_monitor,
+                &mut dup,
+                &mut budget,
+                false,
+                Some(device.clone()),
+            ));
+            let active = dup.as_mut().expect("rebuild on the same device");
+            assert!(Arc::ptr_eq(&active.device, &device));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while active.acquire(100, &latest).unwrap().is_none() {
+                assert!(Instant::now() < deadline, "rebuild {rebuild} sent no frame");
+            }
+        }
+        eprintln!("captured after 5 rebuilds on one device");
+    }
 
     static NEXT_TEST_OUTPUT: AtomicUsize = AtomicUsize::new(0x7000_0000);
 
