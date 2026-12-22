@@ -433,6 +433,28 @@ describe("one-command Windows installer", () => {
     }
   });
 
+  test("runs the Windows agent with rights to control administrator windows", async () => {
+    for (const path of [
+      "crates/nanoctl-agent/src/windows_install.rs",
+      "packaging/windows/install-service.ps1",
+      "packaging/windows/update-agent.ps1",
+    ]) {
+      const source = await Bun.file(join(repository, path)).text();
+      expect(source).toContain("-RunLevel Highest");
+      expect(source).not.toContain("-RunLevel Limited");
+    }
+  });
+
+  test("keeps everything the elevated Windows agent starts out of user folders", async () => {
+    const installer = await Bun.file(join(repository, "install.ps1")).text();
+    expect(installer).toContain('GetFolderPath("ProgramFiles")');
+    expect(installer).not.toContain("GetTempPath");
+    const updater = await Bun.file(
+      join(repository, "crates/nanoctl-agent/src/self_update.rs"),
+    ).text();
+    expect(updater).toContain("update_staging_root()?");
+  });
+
   test("stops only matching executable paths and waits before replacing or deleting", async () => {
     const helper = await Bun.file(join(repository, "packaging/windows/lifecycle.ps1")).text();
     expect(helper).toContain("$normalizedPaths -contains [IO.Path]::GetFullPath($_.Path)");

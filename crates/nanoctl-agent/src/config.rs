@@ -165,14 +165,50 @@ impl AgentConfig {
         let value = fs::read_to_string(path)
             .with_context(|| format!("cannot read configuration at {}", path.display()))?;
         let mut raw: toml::Value = toml::from_str(&value).context("configuration is invalid")?;
-        drop_control_plane_defaults(&mut raw);
-        let mut known = Self::default();
-        known.tailnet.tailscale_cli = Some(PathBuf::new());
-        known.service.auto_update = Some(false);
-        warn_unknown(&raw, &toml::Value::try_from(known)?, "");
+        for key in drop_control_plane_defaults(&mut raw) {
+            tracing::warn!(
+                key = key.join("."),
+                "using the current default instead of a value saved by a control-plane release; remove control_plane_url to keep it"
+            );
+        }
+        for key in unknown_keys(&raw)? {
+            tracing::warn!(
+                key = key.join("."),
+                "ignoring unknown or legacy configuration key"
+            );
+        }
         let config: Self = raw.try_into().context("configuration is invalid")?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Remove the keys that `load` ignores and return their names. The settings in effect stay
+    /// the same.
+    pub fn clean(path: &Path) -> Result<Vec<String>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read configuration at {}", path.display()))?;
+        let mut raw: toml::Value = toml::from_str(&text).context("configuration is invalid")?;
+        let mut ignored = drop_control_plane_defaults(&mut raw);
+        ignored.extend(unknown_keys(&raw)?);
+        if ignored.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut document: toml_edit::DocumentMut =
+            text.parse().context("configuration is invalid")?;
+        for key in &ignored {
+            remove_key(document.as_table_mut(), key);
+        }
+        let cleaned = document.to_string();
+        let before: Self = raw.try_into().context("configuration is invalid")?;
+        let after: Self = toml::from_str(&cleaned).context("cleaned configuration is invalid")?;
+        if toml::Value::try_from(before)? != toml::Value::try_from(after)? {
+            bail!("removing old keys would change the settings in effect");
+        }
+        crate::service_manager::replace_config(path, &cleaned)?;
+        Ok(ignored.iter().map(|key| key.join(".")).collect())
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -216,12 +252,15 @@ const CONTROL_PLANE_DEFAULTS: [(&str, &str, toml::Value); 4] = [
     ("features", "clipboard", toml::Value::Boolean(false)),
 ];
 
-fn drop_control_plane_defaults(raw: &mut toml::Value) {
+type KeyPath = Vec<String>;
+
+fn drop_control_plane_defaults(raw: &mut toml::Value) -> Vec<KeyPath> {
+    let mut dropped = Vec::new();
     let Some(root) = raw.as_table_mut() else {
-        return;
+        return dropped;
     };
     if !root.contains_key("control_plane_url") {
-        return;
+        return dropped;
     }
     for (section, key, legacy) in &CONTROL_PLANE_DEFAULTS {
         let Some(table) = root.get_mut(*section).and_then(toml::Value::as_table_mut) else {
@@ -229,24 +268,63 @@ fn drop_control_plane_defaults(raw: &mut toml::Value) {
         };
         if table.get(*key) == Some(legacy) {
             table.remove(*key);
-            tracing::warn!(
-                key = format!("{section}.{key}"),
-                "using the current default instead of a value saved by a control-plane release; remove control_plane_url to keep it"
-            );
+            dropped.push(vec![(*section).to_owned(), (*key).to_owned()]);
         }
+    }
+    dropped
+}
+
+fn unknown_keys(raw: &toml::Value) -> Result<Vec<KeyPath>> {
+    // Unset options are not serialized, so give each one a value here. `clean` deletes every key
+    // that is missing from this list.
+    let mut known = AgentConfig::default();
+    known.tailnet.tailscale_cli = Some(PathBuf::new());
+    known.service.auto_update = Some(false);
+    known.service.update_channel = Some(UpdateChannel::Stable);
+    let mut unknown = Vec::new();
+    collect_unknown(
+        raw,
+        &toml::Value::try_from(known)?,
+        &mut Vec::new(),
+        &mut unknown,
+    );
+    Ok(unknown)
+}
+
+fn collect_unknown(
+    value: &toml::Value,
+    known: &toml::Value,
+    path: &mut KeyPath,
+    unknown: &mut Vec<KeyPath>,
+) {
+    for (key, value) in value.as_table().into_iter().flatten() {
+        path.push(key.clone());
+        match known.get(key) {
+            Some(known) => collect_unknown(value, known, path, unknown),
+            None => unknown.push(path.clone()),
+        }
+        path.pop();
     }
 }
 
-fn warn_unknown(value: &toml::Value, known: &toml::Value, prefix: &str) {
-    if let Some(table) = value.as_table() {
-        for (key, value) in table {
-            let path = format!("{prefix}{key}");
-            match known.get(key) {
-                Some(known) => warn_unknown(value, known, &format!("{path}.")),
-                None => tracing::warn!(key = path, "ignoring unknown or legacy configuration key"),
-            }
+/// Also removes a section that becomes empty.
+fn remove_key(table: &mut dyn toml_edit::TableLike, path: &[String]) {
+    let Some((key, rest)) = path.split_first() else {
+        return;
+    };
+    if !rest.is_empty() {
+        let Some(section) = table
+            .get_mut(key)
+            .and_then(toml_edit::Item::as_table_like_mut)
+        else {
+            return;
+        };
+        remove_key(section, rest);
+        if !section.is_empty() {
+            return;
         }
     }
+    table.remove(key);
 }
 
 #[cfg(test)]
@@ -305,6 +383,77 @@ mod tests {
         let config = AgentConfig::load(&path).unwrap();
         assert_eq!(config.quality.max_fps, 60);
         assert!(!config.features.system_audio);
+    }
+
+    #[test]
+    fn cleaning_removes_only_ignored_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"device_id = "old"
+control_plane_url = "https://old.example"
+
+[network]
+heartbeat_seconds = 30
+
+# my port
+[tailnet]
+port = 7447
+tailscale_cli = "/opt/tailscale"
+
+[quality]
+max_fps = 60
+max_bitrate_kbps = 24000
+max_width = 1920
+
+[features]
+system_audio = false
+clipboard = false
+
+[service]
+auto_update = true
+update_channel = "alpha"
+"#;
+        fs::write(&path, original).unwrap();
+        let before = AgentConfig::load(&path).unwrap();
+        let mut removed = AgentConfig::clean(&path).unwrap();
+        removed.sort();
+        assert_eq!(
+            removed,
+            [
+                "control_plane_url",
+                "device_id",
+                "features.clipboard",
+                "features.system_audio",
+                "network",
+                "quality.max_bitrate_kbps",
+                "quality.max_fps",
+            ]
+        );
+        let cleaned = fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# my port",
+            "port = 7447",
+            "tailscale_cli",
+            "max_width = 1920",
+            "auto_update = true",
+            "update_channel = \"alpha\"",
+        ] {
+            assert!(cleaned.contains(kept), "{kept} is missing from:\n{cleaned}");
+        }
+        assert!(!cleaned.contains("[features]"));
+        assert_eq!(
+            toml::Value::try_from(before).unwrap(),
+            toml::Value::try_from(AgentConfig::load(&path).unwrap()).unwrap()
+        );
+
+        // A clean file is left alone.
+        assert!(AgentConfig::clean(&path).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), cleaned);
+        assert!(
+            AgentConfig::clean(&dir.path().join("missing.toml"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

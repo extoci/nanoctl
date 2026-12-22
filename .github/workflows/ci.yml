@@ -201,6 +201,11 @@ jobs:
       - name: Verify native UDP gamepad forwarding
         if: runner.os == 'Windows'
         run: bun scripts/verify-udp-gamepad.ts crates/nanoctl-agent/target/debug/nanoctl.exe
+      - name: Verify upgrade from the per-user install
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./scripts/windows-upgrade.test.ps1 -BinaryPath crates/nanoctl-agent/target/debug/nanoctl.exe
 
   release-candidate:
     # This is the single artifact-producing build for a master commit. The tag workflow promotes

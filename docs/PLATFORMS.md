@@ -4,22 +4,26 @@ Hosts require an interactive desktop user session, Tailscale running and signed
 in, and network/firewall policy allowing the agent's TCP port (7337 by default)
 plus direct UDP media traffic. No enrollment or keyring credential is needed.
 The agent locates the Tailscale CLI on `PATH`, at the standard macOS app path,
-or in Windows Program Files (override with `tailnet.tailscale_cli`).
+or in Windows Program Files (override with `tailnet.tailscale_cli`). When
+nanoctl runs as administrator on Windows, it only starts a Tailscale CLI from
+Program Files.
 
 ## Windows (x64)
 
 Targets Windows 10 1903+ and Windows 11. The installer places `nanoctl.exe`
-under `%LOCALAPPDATA%\nanoctl`, adds it to user `PATH`, registers Installed
-Apps uninstall metadata, and creates a hidden, non-elevated interactive-user
-Scheduled Task (`nanoctl Agent`). Logs are owner-protected. PID/version/token
-ready markers and startup stability checks gate transactional updates.
+under `%ProgramFiles%\nanoctl`, adds it to user `PATH`, registers Installed
+Apps uninstall metadata, and creates a hidden interactive-user Scheduled Task
+(`nanoctl Agent`). The task runs with administrator rights, so clicks and
+typing also work in administrator windows. If you start `nanoctl run`
+yourself, use an administrator terminal to get the same result. Logs are
+owner-protected. PID/version/token ready markers and startup stability checks
+gate transactional updates.
 
 DXGI Desktop Duplication / Windows.Graphics.Capture supplies frames, hardware
 NVENC or Media Foundation encodes video (with OpenH264 software fallback),
 WASAPI loopback captures system audio, and [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases)
-provides virtual Xbox 360 and DualShock 4 gamepads. Secure desktop, sign-in
-screens, and elevated UAC prompts remain restricted by Windows session
-isolation.
+provides virtual Xbox 360 and DualShock 4 gamepads. Windows still blocks
+remote control of sign-in screens and of UAC prompts on the secure desktop.
 
 ## macOS (Apple Silicon)
 

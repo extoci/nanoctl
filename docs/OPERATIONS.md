@@ -198,8 +198,9 @@ its work before the game's. Otherwise capture and encoding can wait behind
 game frames when the GPU is full. nanoctl requests the high class. It never
 requests realtime, which can hang NVENC on some NVIDIA drivers.
 
-Windows normally refuses this unless the process runs as administrator.
-Streaming still works, and the log says that Windows refused it.
+Windows can refuse this when the process does not run as administrator. The
+background agent does. If Windows refuses, streaming still works and the log
+says so.
 `nanoctl media-smoke --json` reports the current class as
 `gpu_scheduling_class`.
 

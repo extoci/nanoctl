@@ -10,8 +10,12 @@ A DERP relay does not decrypt media.
 
 Threats include unauthorized tailnet users, malicious browser origins, DNS rebinding,
 untrusted local users, compromised clients/hosts, and stale packets after session replacement.
-A permitted control session has the interactive user's desktop privileges. nanoctl
-does not isolate applications or protect an already compromised endpoint.
+A permitted control session has the interactive user's desktop privileges. On Windows
+this includes administrator windows, because the background agent runs with administrator
+rights. Its program and update downloads live in Program Files, where only administrators
+can change them. It only starts a Tailscale CLI from Program Files, and background updates
+ignore `NANOCTL_REPOSITORY`. Settings and logs stay in the user's folders, so any program
+running as that user can still change who may connect. nanoctl does not isolate applications or protect an already compromised endpoint.
 
 ## Authorization
 
@@ -70,6 +74,6 @@ HTTPS Origin for the same Host without trusting X-Forwarded-Proto.
 `NANOCTL_DEV_LOOPBACK_USER` is an explicitly insecure test-only bypass, including
 loopback UDP. Never set it for production.
 
-Installers preserve legacy config but ignore removed keys; deletion of old platform
+Installers keep the settings in use and remove ignored keys; deletion of old platform
 keyring credentials is best-effort, not remote revocation. Keep OS and Tailscale
 patches current and restrict who can change the binary, config and service.

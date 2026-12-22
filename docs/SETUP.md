@@ -30,8 +30,10 @@ Or download `nanoctl-windows-x64.exe` from
 
 What it does:
 
-- Verifies the SHA-256 checksum and installs to `%LOCALAPPDATA%\nanoctl`.
-- Adds `%LOCALAPPDATA%\nanoctl` to your user `PATH` and registers nanoctl in
+- Verifies the SHA-256 checksum and installs to `%ProgramFiles%\nanoctl`.
+  Upgrades move older installs out of `%LOCALAPPDATA%\nanoctl` and keep your
+  settings. Logs stay there.
+- Adds `%ProgramFiles%\nanoctl` to your user `PATH` and registers nanoctl in
   Windows Installed Apps.
 - Registers a hidden per-user Scheduled Task (`nanoctl Agent`) with sign-in
   startup **on** and background auto-update **on** by default, and starts the
@@ -145,6 +147,9 @@ access through `extoci.lol/cap/nanoctl`; tagged callers also require
 Allow TCP 7337 and dynamic UDP traffic through tailnet ACLs and host firewalls.
 Restart the agent (`nanoctl stop` then `nanoctl service on`, or restart
 `nanoctl run`) after editing `config.toml`.
+
+Updates remove settings that nanoctl ignores from `config.toml` and list them.
+Run `nanoctl config --clean` to do this yourself.
 
 Clipboard and system audio default to enabled. Clipboard is restricted to
 controlling viewers; system audio is available to view-only viewers too. Windows

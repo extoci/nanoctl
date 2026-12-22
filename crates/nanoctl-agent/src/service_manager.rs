@@ -239,6 +239,10 @@ fn edit_service_config(
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
+    replace_config(config_path, &rendered)
+}
+
+pub(crate) fn replace_config(config_path: &Path, rendered: &str) -> Result<()> {
     let temporary_path = config_path.with_file_name(format!(
         ".{}.{}.tmp",
         config_path
