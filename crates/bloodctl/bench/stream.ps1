@@ -18,7 +18,8 @@ try {
                 Write-Output $report
                 # Three quarters of 60 fps, because shared CI machines stall.
                 if ($LASTEXITCODE -ne 0 -or $report -notmatch 'frames=(\d+)' -or [int]$Matches[1] -lt 45 * $Seconds) { $failed = $true }
-                Start-Sleep -Milliseconds 300
+                # The host prints its encode times after the viewer leaves.
+                Start-Sleep -Milliseconds 1000
             } finally {
                 Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
                 $server.WaitForExit()

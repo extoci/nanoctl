@@ -307,7 +307,7 @@ static int grab(video *v, uint32_t timeout_ms) {
         int64_t wait = v->next_us - win_us();
         if (wait > 0) bc_sleep_us((uint32_t)wait);
         v->next_us += 1000000 / v->fps;
-        if (v->next_us < win_us() - 100000) v->next_us = win_us();
+        if (v->next_us < win_us()) v->next_us = win_us();
         bc_scene_draw(v->scene, v->bgra, (size_t)v->w * 4);
         if (v->gpu) ID3D11DeviceContext_UpdateSubresource(v->ctx, (ID3D11Resource *)v->last, 0, NULL, v->bgra, v->w * 4, 0);
         return 1;

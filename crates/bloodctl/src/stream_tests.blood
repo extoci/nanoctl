@@ -153,6 +153,7 @@ test "bitrate falls on loss, recovers, and respects its limits" {
     assert c.kbps == 40_000 && c.lossy(now)
     now += 500 * MS
     c.note(nanoctl.wire.Feedback { received: 200, lost: 0, rtt_us: 60_000 }, now)
+    assert c.behind
     assert c.kbps == 32_000
     for _ in 0..200 { now += 500 * MS; c.note(nanoctl.wire.Feedback { received: 1, lost: 100, rtt_us: 4_000 }, now) }
     assert c.kbps == 1_000

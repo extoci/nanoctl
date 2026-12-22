@@ -219,7 +219,7 @@ static int grab(BCVideo *v, uint32_t timeout_ms) {
         uint64_t t = now_ns();
         if (v->next > t) usleep((useconds_t)((v->next - t) / 1000));
         v->next += 1000000000ull / v->fps;
-        if (v->next + 100000000 < now_ns()) v->next = now_ns();
+        if (v->next < now_ns()) v->next = now_ns();
         bc_scene_draw(v->scene, v->bgra, (size_t)v->w * 4);
         CVPixelBufferRef p = NULL;
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, v->pool, &p)) return -1;

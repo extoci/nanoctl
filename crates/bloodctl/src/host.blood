@@ -293,16 +293,13 @@ priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync
     let sequence: u32 = 0
     let encode_us: Vec<u64> = []
     while !stop.load(.Acquire) {
-        let (current, kbps, key) = shared.with { mut s =>
+        let (current, kbps, key, behind) = shared.with { mut s =>
             let key = s.want_key
             s.want_key = false
-            (s.session, s.rate.kbps, key)
+            (s.session, s.rate.kbps, key, s.rate.behind)
         }
         let .Some(session) = current else {
             // Capture nothing while nobody watches.
-            if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
-            source.handle = 0
-            source.session = 0
             if !encode_us.is_empty() {
                 encode_us.sort()
                 let middle = encode_us[encode_us.len() / 2]
@@ -310,6 +307,9 @@ priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync
                 std.sys.Stdio.eprintln("bloodctl: encode_p50_us=$middle encode_p95_us=$slow")
                 encode_us = []
             }
+            if source.handle != 0 { nanoctl.Native.video_close(source.handle) }
+            source.handle = 0
+            source.session = 0
             nanoctl.Native.sleep_us(10_000)
             continue
         }
@@ -334,6 +334,7 @@ priv fn video_loop(socket: u64, options: Options, max_fps: u32, shared: std.sync
             }
             key = true
         }
+        if behind { nanoctl.Native.sleep_us(1_000_000 / session.fps) }
         nanoctl.Native.video_control(source.handle, kbps, nanoctl.bit(key))
         let size = nanoctl.Native.video_next(source.handle, 50, mut frame.slice_mut(0, MAX_FRAME), mut info)
         if size < 0 {

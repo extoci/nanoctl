@@ -9,6 +9,9 @@ const CLEAN_NS: u64 = 1_000_000_000
 /// Backs off on loss or a growing queue and creeps back up on a clean link.
 pub struct Controller {
     pub kbps: u32
+    /// The viewer or the link has a queue. Fewer bits do little for a slow
+    /// decoder, so the host also skips every other frame until it drains.
+    pub behind: bool = false
     priv ceiling: u32
     priv base_rtt_us: u32 = 0
     priv last_cut_ns: Option<u64> = .None
@@ -29,6 +32,7 @@ pub fn Controller.note(mut c: Controller, f: nanoctl.wire.Feedback, now: u64) {
     let total = f.received.to_u64() + f.lost.to_u64()
     let losing = f.lost.to_u64() * 50 > total
     let queued = c.base_rtt_us > 0 && f.rtt_us.to_u64() > c.base_rtt_us.to_u64() * 3 / 2 + 20_000
+    c.behind = queued
     if losing || queued {
         let held = match c.last_cut_ns { .Some(at) => now - at < HOLD_NS, .None => false }
         if held { return }

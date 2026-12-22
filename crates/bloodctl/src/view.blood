@@ -145,7 +145,6 @@ priv fn receive_loop(socket: u64, window: u64, options: Options, shared: std.syn
     let first_frame_ns: u64 = 0
     let last_shown: Option<u32> = .None
     let rtt_ns: u64 = 0
-    let rtt_worst: u64 = 0
     let connected = false
     let told_received: u32 = 0
     let told_lost: u32 = 0
@@ -188,7 +187,6 @@ priv fn receive_loop(socket: u64, window: u64, options: Options, shared: std.syn
                             let sent = std.bytes.load_u64_le(payload, 0)
                             if sent <= now {
                                 rtt_ns = if rtt_ns == 0 { now - sent } else { (rtt_ns * 3 + (now - sent)) / 4 }
-                                rtt_worst = std.num.max(rtt_worst, now - sent)
                                 shared.with { mut s => s.rtt_ns = rtt_ns }
                             }
                         }
@@ -265,7 +263,6 @@ priv fn receive_loop(socket: u64, window: u64, options: Options, shared: std.syn
             })
             told_received = video.received
             told_lost = video.lost
-            rtt_worst = 0
             let _ = nanoctl.Native.udp_send(socket, options.to, out)
         }
         if options.test_seconds > 0 && first_frame_ns > 0 && now > first_frame_ns && now - first_frame_ns > options.test_seconds * 1_000_000_000 {
