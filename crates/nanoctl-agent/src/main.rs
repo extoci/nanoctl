@@ -742,7 +742,10 @@ async fn run(cli: Cli) -> Result<()> {
                 },
         } => {
             #[cfg(windows)]
-            gaming::run(seconds, game, output)?;
+            {
+                labs::init()?;
+                gaming::run(seconds, game, output)?;
+            }
             #[cfg(not(windows))]
             {
                 let _ = (seconds, game, output);

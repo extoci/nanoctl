@@ -160,6 +160,7 @@ struct HostInfo: Decodable {
         let sequencedWheelInput: Bool?
         let gamepadExtended: Bool?
         let liveRecording: Bool?
+        let labs: [String]?
     }
 
     let hostName: String
@@ -170,6 +171,14 @@ struct HostInfo: Decodable {
     let udpTransport: Bool?
     let viewer: Viewer
     let capabilities: Capabilities
+    /// What a log needs to compare two sessions. An older host sends no Labs
+    /// list, which is not the same as having none on.
+    var logFields: [String: Any] {
+        var fields: [String: Any] = [:]
+        if let version { fields["host_version"] = version }
+        if let labs = capabilities.labs { fields["labs"] = labs }
+        return fields
+    }
     var canControl: Bool { remoteInput && viewer.mayControl }
     var displayList: [DisplayInfo] { displays ?? capabilities.displays ?? [] }
     var audioAvailable: Bool { capabilities.systemAudio == true || capabilities.audioOutputs != nil }

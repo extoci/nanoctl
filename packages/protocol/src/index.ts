@@ -125,6 +125,7 @@ export type DeviceCapabilities = {
   /** Compact binary pointer-motion/gamepad messages on the native input lanes. */
   /** The host can start and stop a full recording without a restart. */
   readonly liveRecording?: boolean;
+  readonly labs?: readonly string[];
   readonly binaryInput?: boolean;
   /** Raw input wire messages on the reliable WebSocket control lane. */
   readonly binaryWebSocketInput?: boolean;
