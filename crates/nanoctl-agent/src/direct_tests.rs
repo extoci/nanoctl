@@ -216,6 +216,21 @@ async fn host_session(outgoing: mpsc::Sender<Value>) -> (UdpHostSession, SocketA
     (session, address, token)
 }
 
+/// The port search can also knock on a test socket with a nearby port.
+async fn session_reply(socket: &UdpSocket) {
+    let mut buf = [0; 2048];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (len, _) = socket.recv_from(&mut buf).await.unwrap();
+            if decode_packet(&buf[..len]).is_some() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("no session reply");
+}
+
 /// The phone's real port is one neither side has seen, and its network drops
 /// everything until the host happens to knock on it.
 #[tokio::test]
@@ -228,8 +243,7 @@ async fn an_unseen_port_is_found_and_the_session_moves_without_flapping_back() {
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let hello = encode_packet(PacketKind::Hello, 0, token, &[]);
     relay.send_to(&hello, address).await.unwrap();
-    let mut buf = [0; 2048];
-    relay.recv_from(&mut buf).await.unwrap();
+    session_reply(&relay).await;
 
     let start = json!({"type":"direct-start","id":4});
     let direct =
@@ -244,7 +258,7 @@ async fn an_unseen_port_is_found_and_the_session_moves_without_flapping_back() {
     let near = if port > 60_000 { port - 100 } else { port + 12 };
     let seen = [
         format!("127.0.0.1:{near}"),
-        format!("127.0.0.1:{}", near + 2),
+        relay.local_addr().unwrap().to_string(),
     ];
     direct.viewer_addresses(&json!({"id": 3, "addresses": ["127.0.0.1:9"]}));
     direct.viewer_addresses(&json!({"id": 4, "addresses": seen}));
@@ -261,7 +275,7 @@ async fn an_unseen_port_is_found_and_the_session_moves_without_flapping_back() {
     for _ in 0..5 {
         let ping = encode_packet(PacketKind::Ping, 0, token, &[0; 8]);
         relay.send_to(&ping, address).await.unwrap();
-        relay.recv_from(&mut buf).await.unwrap();
+        session_reply(&relay).await;
         phone.send(KIND_SESSION, &ping).await;
         phone.receive(KIND_SESSION).await;
     }
@@ -269,7 +283,7 @@ async fn an_unseen_port_is_found_and_the_session_moves_without_flapping_back() {
 
     // Going back to Tailscale is a Hello from the old address.
     relay.send_to(&hello, address).await.unwrap();
-    relay.recv_from(&mut buf).await.unwrap();
+    session_reply(&relay).await;
     assert_eq!(session.roam_count(), 2);
     drop(direct);
     session.close().await;
