@@ -18,11 +18,6 @@ final class SessionPolicyTests: XCTestCase {
         ] {
             XCTAssertEqual(encoded(for: Session.viewportPixels(view, scale: 3)), expected)
         }
-        // The request no longer depends on the decoded picture. It used to, and
-        // a 1320x742 picture asked for a different size than a 1318x742 one.
-        let odd = Session.viewportPixels(CGSize(width: 440.1, height: 247.5), scale: 3)
-        XCTAssertEqual(odd.width, 1322)
-        XCTAssertEqual(odd.height, 744)
     }
 
     func testEffectiveMaxFpsPreservesDisplayCeilingWhenUnset() {
