@@ -29,6 +29,23 @@ final class GamingProbe: @unchecked Sendable {
     private var pending: Sample?
     private var decoded: [ObjectIdentifier: Decode] = [:]
     private var report: ((Data) -> Void)?
+    private var tally = Tally()
+
+    /// How far the frames of one input got. Explains a marker that never matched.
+    struct Tally: Equatable {
+        var assembled = 0
+        var decoded = 0
+        var presented = 0
+        var pixelFormat: OSType = 0
+
+        var reason: String {
+            if assembled == 0 { return "no_video" }
+            if decoded == 0 { return "not_decoded" }
+            if presented == 0 { return "not_presented" }
+            if !GamingProbe.isReadable(pixelFormat) { return "pixel_format" }
+            return "marker_not_in_picture"
+        }
+    }
 
     private struct Sample {
         let run: UInt16
@@ -72,16 +89,29 @@ final class GamingProbe: @unchecked Sendable {
 
     func tag(_ packet: Data, owner: UInt64) -> Data {
         guard active else { return packet }
+        var missed: (UInt8, Tally)?
         let id: UInt8? = lock.withLock {
             guard validUntil != 0, self.owner == owner, serial < 255 else { return nil }
             let now = CACurrentMediaTime()
             guard now < validUntil, now >= nextSample else { return nil }
+            if let pending { missed = (pending.id, tally) }
+            tally = Tally()
             serial += 1
             nextSample = now + 0.5
             pending = Sample(run: run, id: serial, start: now)
             assembly.removeAll(keepingCapacity: true)
             decoded.removeAll(keepingCapacity: true)
             return serial
+        }
+        if let (id, tally) = missed, FlightRecorder.isEnabled {
+            FlightRecorder.shared.record(cat: "video", event: "bench.marker_missed", fields: [
+                "input": Int(id),
+                "reason": tally.reason,
+                "assembled": tally.assembled,
+                "decoded": tally.decoded,
+                "presented": tally.presented,
+                "pixel_format": VTDecoderOutput.name(tally.pixelFormat),
+            ])
         }
         guard let id else { return packet }
         var tagged = packet
@@ -96,6 +126,7 @@ final class GamingProbe: @unchecked Sendable {
             guard pending != nil, now < nextSample else { return }
             if assembly.count >= 64 { assembly.removeAll(keepingCapacity: true) }
             assembly[sequence] = (arrival ?? now, now)
+            tally.assembled += 1
         }
     }
 
@@ -105,6 +136,7 @@ final class GamingProbe: @unchecked Sendable {
             guard let pending, submitted < nextSample,
                   let (arrival, complete) = assembly.removeValue(forKey: sequence),
                   pending.start <= arrival, arrival <= complete, complete <= submitted else { return }
+            tally.decoded += 1
             if decoded.count >= 32 { decoded.removeAll(keepingCapacity: true) }
             decoded[ObjectIdentifier(buffer)] = Decode(sequence: sequence, arrival: arrival, assembled: complete, submit: submitted)
         }
@@ -126,7 +158,12 @@ final class GamingProbe: @unchecked Sendable {
         guard let (sample, frame) = match else { return }
         onPresentation(drawable) { [weak self] time in
             guard let self, time >= render, time - sample.start < 0.5,
-                  self.lock.withLock({ self.pending?.start == sample.start }),
+                  self.lock.withLock({
+                      guard self.pending?.start == sample.start else { return false }
+                      self.tally.presented += 1
+                      self.tally.pixelFormat = CVPixelBufferGetPixelFormatType(buffer)
+                      return true
+                  }),
                   Self.matches(buffer, run: sample.run, id: sample.id) else { return }
             let send: ((Data) -> Void)? = self.lock.withLock {
                 guard self.pending?.start == sample.start else { return nil }
@@ -147,11 +184,13 @@ final class GamingProbe: @unchecked Sendable {
         }
     }
 
+    static func isReadable(_ format: OSType) -> Bool {
+        VTDecoderOutput.formats.contains(format)
+    }
+
     // Read only 32 luma samples after presentation. No pixel data leaves the phone.
     static func matches(_ buffer: CVPixelBuffer, run: UInt16, id: UInt8) -> Bool {
-        let format = CVPixelBufferGetPixelFormatType(buffer)
-        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-              format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        guard isReadable(CVPixelBufferGetPixelFormatType(buffer)),
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let plane = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return false }

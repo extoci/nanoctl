@@ -27,4 +27,30 @@ final class GamingProbeTests: XCTestCase {
             XCTAssertFalse(GamingProbe.matches(buffer, run: 0x5678, id: 7))
         }
     }
+
+    func testMissedMarkerSaysWhichStageStoppedIt() {
+        var tally = GamingProbe.Tally()
+        XCTAssertEqual(tally.reason, "no_video")
+        tally.assembled = 1
+        XCTAssertEqual(tally.reason, "not_decoded")
+        tally.decoded = 1
+        XCTAssertEqual(tally.reason, "not_presented")
+        tally.presented = 1
+        tally.pixelFormat = kCVPixelFormatType_Lossless_420YpCbCr8BiPlanarVideoRange
+        XCTAssertEqual(tally.reason, "pixel_format")
+        tally.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        XCTAssertEqual(tally.reason, "marker_not_in_picture")
+    }
+
+    func testDecodersOnlyAskForFormatsTheRendererAndMarkerCanRead() throws {
+        XCTAssertNotNil(VTDecoderOutput.attributes[kCVPixelBufferPixelFormatTypeKey])
+        for format in VTDecoderOutput.formats {
+            var image: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 64, 64, format, nil, &image), kCVReturnSuccess)
+            XCTAssertNotNil(VideoColorMetadata(buffer: try XCTUnwrap(image)))
+            XCTAssertTrue(GamingProbe.isReadable(format))
+        }
+        XCTAssertEqual(VTDecoderOutput.name(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), "420v")
+        XCTAssertEqual(VTDecoderOutput.name(0), "none")
+    }
 }

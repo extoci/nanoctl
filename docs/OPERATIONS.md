@@ -132,7 +132,8 @@ submission, decoded frame in the mailbox, render start and presentation.
 Orange bars are tagged inputs received by the host without a matching
 report. The viewer stops looking after 500 ms. A lost report, covered marker,
 unsupported pixel format or long stall can all cause a miss. Packets lost
-before host receipt are outside the count. Check coverage before comparing
+before host receipt are outside the count. When the phone records its own
+log, each `bench.marker_missed` event names the stage that lost the marker. Check coverage before comparing
 percentiles. Use 5 to 120 seconds per run. Reconnect between runs if you
 need to change the viewer or host settings.
 

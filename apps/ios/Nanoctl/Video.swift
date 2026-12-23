@@ -420,6 +420,7 @@ final class VideoView: UIView {
                 "mailbox_latency_us": mailboxLatencyUs,
                 "render_encode_us": encodeUs,
                 "direct_nv12": directRendered,
+                "pixel_format": VTDecoderOutput.name(CVPixelBufferGetPixelFormatType(buffer)),
             ])
         }
         #if DEBUG && targetEnvironment(simulator)
