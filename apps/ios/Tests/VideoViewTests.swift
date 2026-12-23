@@ -37,6 +37,39 @@ final class VideoViewTests: XCTestCase {
         window.isHidden = true
     }
 
+    @MainActor
+    func testFrameThatArrivesDuringDrawableWaitIsDrawnInsteadOfTheOldOne() {
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let acquired = OSAllocatedUnfairLock(initialState: 0)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        let view = VideoView { layer in
+            guard let drawable = layer.nextDrawable() else { return nil }
+            if acquired.withLock({ $0 += 1; return $0 }) == 1 {
+                started.signal()
+                _ = resume.wait(timeout: .now() + 2)
+            }
+            return drawable
+        }
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.isHidden = false
+        view.layoutIfNeeded()
+        let mailbox = PixelMailbox()
+        view.show(pixels: mailbox)
+        mailbox.put(makePixelBuffer())
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        mailbox.put(makePixelBuffer())
+        mailbox.put(makeNV12PixelBuffer())
+        resume.signal()
+        waitForRender(view)
+        drainMain()
+        XCTAssertEqual(view.lastPixel, 3)
+        XCTAssertEqual(view.renderPath, .metalNV12)
+        XCTAssertEqual(acquired.withLock { $0 }, 1, "the old frame must not use a drawable of its own")
+        window.isHidden = true
+    }
+
     private func makePixelBuffer(width: Int = 64, height: Int = 64) -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(
