@@ -3085,11 +3085,15 @@ impl UdpHostSession {
         #[cfg(feature = "media")]
         let revoked = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "media", windows))]
-        let feedback_ready = input.as_ref().map(|ctrl| {
-            ctrl.lock()
-                .unwrap()
-                .shared_gamepads()
-                .enable_feedback_wake()
+        let feedback_ready = input.as_ref().and_then(|ctrl| {
+            crate::labs::active()
+                .contains(crate::labs::GAMEPAD_FEEDBACK)
+                .then(|| {
+                    ctrl.lock()
+                        .unwrap()
+                        .shared_gamepads()
+                        .enable_feedback_wake()
+                })
         });
         #[cfg(all(feature = "media", not(windows)))]
         let feedback_ready: Option<Arc<tokio::sync::Notify>> = None;

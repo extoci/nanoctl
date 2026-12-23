@@ -45,6 +45,9 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(all(windows, feature = "media"))]
+pub(crate) const GAMEPAD_FEEDBACK: &str = "gamepad-feedback";
+
+#[cfg(all(windows, feature = "media"))]
 pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 
 #[cfg(all(windows, feature = "media", feature = "udp"))]
@@ -71,6 +74,14 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
+    #[cfg(all(windows, feature = "media"))]
+    Element {
+        id: GAMEPAD_FEEDBACK,
+        title: "Send controller feedback sooner",
+        description: "Send rumble and lightbar updates when Windows reports them instead of waiting for the next 10 ms check.",
+        tradeoff: "Frequent feedback can wake the host more often.",
+        conflicts: &[],
+    },
     #[cfg(all(windows, feature = "media"))]
     Element {
         id: NV12_CALLER_ASSIST,
