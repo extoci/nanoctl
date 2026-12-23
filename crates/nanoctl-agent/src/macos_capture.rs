@@ -950,7 +950,7 @@ mod tests {
         loop {
             let now = std::time::Instant::now();
             let wait = if pending.is_some() {
-                pacer.next_deadline(now, fps).saturating_duration_since(now)
+                pacer.next_deadline(now).saturating_duration_since(now)
             } else {
                 std::time::Duration::from_millis(50)
             }
