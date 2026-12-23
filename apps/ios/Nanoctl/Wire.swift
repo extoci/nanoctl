@@ -204,6 +204,9 @@ struct ServerMessage: Decodable {
     let text: String?
     let enabled: Bool?
     let recordingId: UInt64?
+    let id: UInt64?
+    let addresses: [String]?
+    let key: String?
 }
 
 /// Wire-v3 kind 20 sequenced critical input. The ordered control channel

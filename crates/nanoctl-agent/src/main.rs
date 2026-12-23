@@ -174,6 +174,8 @@ mod clipboard;
 mod codec;
 mod config;
 mod diagnostics;
+#[cfg(feature = "udp")]
+mod direct;
 #[cfg(any(feature = "media", test))]
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 mod display;

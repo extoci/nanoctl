@@ -533,6 +533,7 @@ final class Session {
                 sessionLog.notice("network path changed (\(reason)); rebinding UDP and resuming control without media teardown")
                 current.videoSilentSeconds = 0
                 udp.rebind(reason: reason)
+                current.direct?.networkChanged()
                 resumeControlSocket(current, endpoint: endpoint, reason: reason)
             } else if reconnectTask != nil {
                 sessionLog.notice("network path changed (\(reason)); cancelling reconnect backoff")
@@ -822,6 +823,7 @@ final class Session {
         statsTask?.cancel()
         statsTask = nil
         old?.dcVideo?.stop()
+        old?.direct?.stop()
         old?.udp?.stop()
         old?.opusPlayer?.stop()
         old?.gamepadProbeTask?.cancel()
@@ -1359,6 +1361,8 @@ final class Session {
             }
             current.lastProgress = Date()
             try activateUdpTransport(message, current)
+        case "direct-answer":
+            current.direct?.receive(message)
         case "udp-feedback":
             guard current.udp != nil, let encoded = message.base64,
                   let data = Data(base64Encoded: encoded),
@@ -1505,6 +1509,13 @@ final class Session {
             receiver.begin()
             opusPlayer?.start(enabled: self.audioEnabled)
             self.onControlOpen(current)
+            if current.host?.capabilities.labs?.contains(DirectConnector.lab) == true {
+                current.direct = DirectConnector(udp: udp) { [weak self, weak current] message in
+                    guard let self, let current, self.connection === current else { return false }
+                    return self.sendUdpMessage(message)
+                }
+                current.direct?.start()
+            }
             self.onChange?()
         }
         udp.onRebound = { [weak self, weak current] in
@@ -1595,7 +1606,8 @@ final class Session {
         current.dcStatsBytes = wire.bytes
         var diagnostics = StreamDiagnostics(transport: "UDP", codec: status.codec?.rawValue ?? codec,
                                             fps: fps, bitrateKbps: bitrateKbps, rttMs: udp.rttMs,
-                                            path: endpoint?.usesTailnetMediaPath == true ? "tailnet" : "direct",
+                                            path: current.direct?.isActive == true ? "direct (Labs)"
+                                                : endpoint?.usesTailnetMediaPath == true ? "tailnet" : "direct",
                                             lossPercent: loss * 100, decoder: "VideoToolbox", dropped: status.dropped)
         if status.width > 0, status.height > 0 { diagnostics.resolution = "\(status.width)×\(status.height)" }
         statsLine = diagnostics.overlayText
@@ -1643,6 +1655,7 @@ final class Connection {
     var host: HostInfo?
     var dcVideo: DCVideoReceiver?
     var udp: UdpTransport?
+    var direct: DirectConnector?
     var udpTokenHex: String?
     var udpConnected = false
     var udpRepairEnabled = false
