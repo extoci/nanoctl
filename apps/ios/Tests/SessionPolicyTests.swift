@@ -20,6 +20,7 @@ final class SessionPolicyTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testEffectiveMaxFpsPreservesDisplayCeilingWhenUnset() {
         XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 60), 60)
         XCTAssertEqual(Session.effectiveMaxFps(requested: nil, displayMaxFps: 120), 120)
