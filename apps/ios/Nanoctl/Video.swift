@@ -334,14 +334,14 @@ final class VideoView: UIView {
             }
             return (next, state.generation)
         }
-        guard let (entry, generation) = frame else { return }
+        guard let (waiting, generation) = frame else { return }
 
         let drawableStart = CACurrentMediaTime()
         guard let drawable = nextDrawable(activeLayer) else {
             if FlightRecorder.isEnabled {
                 let retries = renderState.withLock { $0.drawableRetries }
                 FlightRecorder.shared.record(cat: "video", event: "video.drawable_nil", fields: [
-                    "mailbox_number": entry.number,
+                    "mailbox_number": waiting.number,
                     "retries": retries,
                 ])
             }
@@ -349,6 +349,13 @@ final class VideoView: UIView {
             return
         }
         let drawableWaitUs = Int64(max(0, (CACurrentMediaTime() - drawableStart) * 1_000_000))
+        // The wait for a drawable can last a whole refresh. Draw what arrived
+        // meanwhile instead of a frame that is already old.
+        let newest: PixelMailbox.Entry? = renderState.withLock { state in
+            guard state.generation == generation else { return nil }
+            return state.pixels?.latest(after: waiting.number)
+        }
+        let entry = newest ?? waiting
         guard let command = queue?.makeCommandBuffer() else { return }
         let destination = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
         let renderStart = CACurrentMediaTime()
