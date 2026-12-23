@@ -5888,7 +5888,7 @@ fn spawn_video_inner(
                     } else if keyframe_ready && last.is_some() {
                         Duration::ZERO
                     } else if last.is_some() {
-                        pacer.next_deadline(now, fps).saturating_duration_since(now)
+                        pacer.next_deadline(now).saturating_duration_since(now)
                     } else {
                         Duration::from_millis(50)
                     }
