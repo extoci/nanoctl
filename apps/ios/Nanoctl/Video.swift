@@ -107,6 +107,7 @@ final class VideoView: UIView {
     nonisolated static let drawableRetryDelayMs = 4
     private var observers: [NSObjectProtocol] = []
     private var displayLink: CADisplayLink?
+    private var loggedRefreshHz = 0
     var lastPixel: Int { renderState.withLock { $0.lastPixel } }
     var renderPath: VideoRenderPath { renderState.withLock { $0.renderPath } }
     #if DEBUG && targetEnvironment(simulator)
@@ -287,7 +288,23 @@ final class VideoView: UIView {
         displayLink = link
     }
 
+    /// The refresh rate iOS actually runs, not the one the app asked for.
+    private func recordRefreshRate(_ link: CADisplayLink) {
+        guard FlightRecorder.isEnabled else {
+            loggedRefreshHz = 0
+            return
+        }
+        let interval = link.targetTimestamp - link.timestamp
+        guard interval > 0 else { return }
+        let hz = Int((1 / interval).rounded())
+        // Ignore timer noise around the same rate.
+        guard abs(hz - loggedRefreshHz) > 5 else { return }
+        loggedRefreshHz = hz
+        FlightRecorder.shared.record(cat: "video", event: "video.refresh_rate", fields: ["hz": hz])
+    }
+
     fileprivate func refreshTick(_ link: CADisplayLink) {
+        recordRefreshRate(link)
         #if DEBUG && targetEnvironment(simulator)
         renderState.withLock { $0.refresh = (link.targetTimestamp, max(link.duration, 0.001)) }
         if probe?.vsyncBaseline == true {

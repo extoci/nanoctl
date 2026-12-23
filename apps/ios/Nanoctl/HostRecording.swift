@@ -17,6 +17,7 @@ final class HostRecording {
         guard self.id != id else { return }
         self.id = id
         FlightRecorder.shared.startNewFile()
+        FlightRecorder.recordPowerState()
         recordingLog.info("host recording started")
     }
 
