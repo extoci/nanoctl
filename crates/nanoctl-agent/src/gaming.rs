@@ -443,7 +443,7 @@ pub fn run(seconds: u64, game: Option<String>, output: Option<PathBuf>) -> Resul
         })
         .collect();
     let data = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"), "seconds": seconds,
+        "version": env!("CARGO_PKG_VERSION"), "labs": crate::labs::active(), "seconds": seconds,
         "game": game, "csv": game_csv, "frames": video.len(), "samples": trace.rows(),
         "videoColumns": ["seq", "captureToEncodeUs", "encodeUs", "sendUs"],
         "video": video

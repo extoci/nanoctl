@@ -11,13 +11,17 @@ final class HostRecording {
     private var id: UInt64?
     var isActive: Bool { id != nil }
 
-    func begin(_ id: UInt64) {
+    func begin(_ id: UInt64, host: HostInfo?) {
         FlightRecorder.shared.setEnabled(true)
         // A reconnect repeats the start message. Keep using the same file.
         guard self.id != id else { return }
         self.id = id
         FlightRecorder.shared.startNewFile()
         FlightRecorder.recordPowerState()
+        // The hello came before this file, so repeat what it said about the host.
+        if let host {
+            FlightRecorder.shared.record(cat: "session", event: "session.host", fields: host.logFields)
+        }
         recordingLog.info("host recording started")
     }
 

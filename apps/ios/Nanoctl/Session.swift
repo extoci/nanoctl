@@ -1331,7 +1331,7 @@ final class Session {
                     "audio_available": host.audioAvailable,
                     "udp_transport": host.udpTransport == true,
                     "can_control": host.canControl,
-                ])
+                ].merging(host.logFields) { old, _ in old })
             }
             sessionLog.info("host hello: \(host.hostName) codecs=\(host.capabilities.codecs?.joined(separator: ",") ?? "?") audio=\(host.audioAvailable) udp=\(host.udpTransport == true) gamepad=\(host.capabilities.gamepad == true) control=\(host.canControl)")
             if host.capabilities.liveRecording == true {
@@ -1369,7 +1369,7 @@ final class Session {
             onChange?()
         case "recording":
             if message.enabled == true, let id = message.recordingId {
-                hostRecording.begin(id)
+                hostRecording.begin(id, host: current.host)
             } else if message.enabled == false, hostRecording.isActive {
                 // The host can report "off" just before it handles our request.
                 // Only a recording that was running can stop.

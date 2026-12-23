@@ -6,6 +6,20 @@ import Network
 @testable import Nanoctl
 
 final class WireTests: XCTestCase {
+    func testHostLogFieldsNameTheActiveLabs() throws {
+        func host(_ labs: String) throws -> HostInfo {
+            try JSONDecoder().decode(HostInfo.self, from: Data("""
+            {"hostName":"pc","version":"3.0.1","remoteInput":true,"viewer":{"mayControl":true},
+             "capabilities":{"protocolVersion":2\(labs)}}
+            """.utf8))
+        }
+        let active = try host(#","labs":["early-repair"]"#).logFields
+        XCTAssertEqual(active["labs"] as? [String], ["early-repair"])
+        XCTAssertEqual(active["host_version"] as? String, "3.0.1")
+        XCTAssertEqual(try host(#","labs":[]"#).logFields["labs"] as? [String], [])
+        XCTAssertNil(try host("").logFields["labs"], "an older host does not say")
+    }
+
     func testMailboxOnlyReturnsTheMostRecentFrame() throws {
         let mailbox = PixelMailbox()
         let previous = try XCTUnwrap(mailbox.latest(after: -1)).number

@@ -444,6 +444,8 @@ impl ServerState {
             .expect("platform capability task failed");
         capabilities["displaySelection"] = json!(cfg!(feature = "media"));
         capabilities["liveRecording"] = json!(true);
+        // Lets a phone log say which experiments were on.
+        capabilities["labs"] = json!(crate::labs::active());
         capabilities["binaryWebSocketInput"] = json!(cfg!(feature = "udp"));
         capabilities["sequencedInput"] = json!(cfg!(feature = "udp") && cfg!(feature = "media"));
         capabilities["sequencedInputRecovery"] =
@@ -2578,6 +2580,7 @@ mod tests {
         // Older viewers disconnect on unknown messages, so the recording state
         // is only sent after a viewer asks for it.
         assert_eq!(hello["host"]["capabilities"]["liveRecording"], true);
+        assert_eq!(hello["host"]["capabilities"]["labs"], json!([]));
         ws_send_text(&mut ws1, r#"{"type":"recording"}"#).await;
         let recording = tokio::time::timeout(Duration::from_secs(3), ws_recv_json(&mut ws1))
             .await
