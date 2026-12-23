@@ -3062,9 +3062,7 @@ impl UdpHostSession {
             udp_sink: udp_sink.clone(),
             needs_keyframe: AtomicBool::new(true),
             roam_keyframe_requests: AtomicU64::new(0),
-            recovery_wake: crate::labs::active()
-                .contains(crate::labs::RECOVERY_WAKE)
-                .then(crate::media::RecoveryWake::default),
+            recovery_wake: crate::media::RecoveryWake::default(),
         });
         #[cfg(feature = "media")]
         let input = if allow_remote_input {
@@ -3087,15 +3085,11 @@ impl UdpHostSession {
         #[cfg(feature = "media")]
         let revoked = Arc::new(AtomicBool::new(false));
         #[cfg(all(feature = "media", windows))]
-        let feedback_ready = input.as_ref().and_then(|ctrl| {
-            crate::labs::active()
-                .contains(crate::labs::GAMEPAD_FEEDBACK)
-                .then(|| {
-                    ctrl.lock()
-                        .unwrap()
-                        .shared_gamepads()
-                        .enable_feedback_wake()
-                })
+        let feedback_ready = input.as_ref().map(|ctrl| {
+            ctrl.lock()
+                .unwrap()
+                .shared_gamepads()
+                .enable_feedback_wake()
         });
         #[cfg(all(feature = "media", not(windows)))]
         let feedback_ready: Option<Arc<tokio::sync::Notify>> = None;
@@ -6855,15 +6849,13 @@ pub(crate) struct VideoStream {
     /// Authenticated endpoint roams require one decoder-recovery IDR even if
     /// ordinary keyframe requests are still inside their congestion cooldown.
     pub roam_keyframe_requests: AtomicU64,
-    pub recovery_wake: Option<crate::media::RecoveryWake>,
+    pub recovery_wake: crate::media::RecoveryWake,
 }
 
 #[cfg(feature = "media")]
 impl VideoStream {
     pub(crate) fn wake_for_recovery(&self) {
-        if let Some(wake) = &self.recovery_wake {
-            wake.notify();
-        }
+        self.recovery_wake.notify();
     }
 }
 

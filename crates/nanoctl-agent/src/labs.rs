@@ -45,9 +45,6 @@ pub(crate) const DXGI_SPARE_FRAME: &str = "dxgi-spare-frame";
 pub(crate) const DXGI_MAPPED_READBACK: &str = "dxgi-mapped-readback";
 
 #[cfg(all(windows, feature = "media"))]
-pub(crate) const GAMEPAD_FEEDBACK: &str = "gamepad-feedback";
-
-#[cfg(all(windows, feature = "media"))]
 pub(crate) const NV12_CALLER_ASSIST: &str = "nv12-caller-assist";
 
 #[cfg(all(windows, feature = "media", feature = "udp"))]
@@ -60,19 +57,10 @@ pub(crate) const EARLY_REPAIR: &str = "early-repair";
 pub(crate) const COMPACT_REPAIR_CACHE: &str = "compact-repair-cache";
 
 #[cfg(feature = "media")]
-pub(crate) const RECOVERY_WAKE: &str = "recovery-wake";
-
-#[cfg(feature = "media")]
 pub(crate) const UDP_FRAME_TAIL: &str = "udp-frame-tail";
 
 #[cfg(feature = "media")]
 pub(crate) const LAN_FRAME_CREDIT: &str = "lan-frame-credit";
-
-#[cfg(feature = "media")]
-pub(crate) const WAKE_ON_DRAIN: &str = "wake-on-drain";
-
-#[cfg(feature = "media")]
-pub(crate) const RETRY_CAPTURE: &str = "retry-capture";
 
 #[cfg(feature = "media")]
 pub(crate) const CAPPED_FPS: &str = "capped-fps";
@@ -83,14 +71,6 @@ pub(crate) const SHARED_CPU_FRAMES: &str = "shared-cpu-frames";
 // Register each Element here. Select its implementation during setup,
 // before entering frame, packet, or input processing loops.
 static ELEMENTS: &[Element] = &[
-    #[cfg(all(windows, feature = "media"))]
-    Element {
-        id: GAMEPAD_FEEDBACK,
-        title: "Send controller feedback sooner",
-        description: "Send rumble and lightbar updates when Windows reports them instead of waiting for the next 10 ms check.",
-        tradeoff: "Frequent feedback can wake the host more often.",
-        conflicts: &[],
-    },
     #[cfg(all(windows, feature = "media"))]
     Element {
         id: NV12_CALLER_ASSIST,
@@ -125,14 +105,6 @@ static ELEMENTS: &[Element] = &[
     },
     #[cfg(feature = "media")]
     Element {
-        id: RECOVERY_WAKE,
-        title: "Wake the encoder for video recovery",
-        description: "When a viewer requests a keyframe, wake the encoder without waiting for another screen update.",
-        tradeoff: "Repeated requests can wake the host more often. The keyframe rate limit still applies.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
         id: UDP_FRAME_TAIL,
         title: "Shorten the final wait for video packets",
         description: "Wait less than 1 ms when the remaining packets can go out sooner. Applies to UDP delta frames without parity packets.",
@@ -145,22 +117,6 @@ static ELEMENTS: &[Element] = &[
         title: "Send large frames sooner on fast local networks",
         description: "Use more saved bandwidth for high-bitrate video when delivery is clean and round-trip time is at most 8 ms.",
         tradeoff: "Larger bursts can fill a slow Wi-Fi queue and delay other traffic.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: WAKE_ON_DRAIN,
-        title: "Wake the encoder when the sender catches up",
-        description: "Retry the latest screen change as soon as the network writer takes the previous frame.",
-        tradeoff: "Includes retry-capture. Can encode an extra frame after a stall.",
-        conflicts: &[],
-    },
-    #[cfg(feature = "media")]
-    Element {
-        id: RETRY_CAPTURE,
-        title: "Retry the latest screen change",
-        description: "Send the latest change when a busy video sender catches up, even if motion stops.",
-        tradeoff: "Can encode an extra frame after a network stall. Newer captures still take priority.",
         conflicts: &[],
     },
     #[cfg(feature = "media")]

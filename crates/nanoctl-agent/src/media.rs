@@ -4466,7 +4466,7 @@ const MAX_RECYCLED_ENCODED_CAPACITY: usize = 4 * 1024 * 1024;
 struct EncodedFrameSlot {
     codec: VideoCodec,
     frame: Mutex<Option<QueuedEncodedFrame>>,
-    drained: Option<Condvar>,
+    drained: Condvar,
     recycled: Mutex<Vec<Vec<u8>>>,
     occupied: AtomicBool,
     ready: tokio::sync::Notify,
@@ -4484,7 +4484,7 @@ impl EncodedFrameSlot {
         Self {
             codec,
             frame: Mutex::new(None),
-            drained: None,
+            drained: Condvar::new(),
             recycled: Mutex::new(Vec::with_capacity(MAX_RECYCLED_ENCODED_BUFFERS)),
             occupied: AtomicBool::new(false),
             ready: tokio::sync::Notify::new(),
@@ -4514,13 +4514,11 @@ impl EncodedFrameSlot {
     }
 
     fn wait_for_writer(&self, timeout: Duration) -> bool {
-        let Some(drained) = &self.drained else {
-            return false;
-        };
         // Recheck under the same mutex used by take_with_id. A drain
         // between the occupied check and registration must not be lost.
         let slot = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_slot, result) = drained
+        let (_slot, result) = self
+            .drained
             .wait_timeout_while(slot, timeout, |frame| frame.is_some())
             .unwrap_or_else(PoisonError::into_inner);
         !result.timed_out()
@@ -4610,9 +4608,7 @@ impl EncodedFrameSlot {
                         self.occupied.store(false, Ordering::Release);
                         let dropped = self.dropped.swap(0, Ordering::AcqRel);
                         drop(slot);
-                        if let Some(drained) = &self.drained {
-                            drained.notify_one();
-                        }
+                        self.drained.notify_one();
                         return Some((frame, dropped));
                     }
                 }
@@ -5703,10 +5699,7 @@ fn spawn_video_inner(
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     let worker_stopped = stopped.clone();
     let task = tokio::spawn(async move {
-        let wake_on_drain = crate::labs::active().contains(crate::labs::WAKE_ON_DRAIN);
-        let mut encoded_slot = EncodedFrameSlot::with_codec(quality.codec);
-        encoded_slot.drained = wake_on_drain.then(Condvar::new);
-        let encoded_slot = Arc::new(encoded_slot);
+        let encoded_slot = Arc::new(EncodedFrameSlot::with_codec(quality.codec));
         let (delivery_recovery, mut delivery_recovery_requests) =
             tokio::sync::watch::channel(0_u64);
         let producer_slot = EncodedFrameProducer(encoded_slot.clone());
@@ -5795,10 +5788,8 @@ fn spawn_video_inner(
                         producer_stats.clone(),
                     )?,
                 };
-                let recovery_wake = producer_stream.recovery_wake.as_ref();
-                if let Some(wake) = recovery_wake {
-                    wake.bind(&encoder.latest_frame);
-                }
+                let recovery_wake = &producer_stream.recovery_wake;
+                recovery_wake.bind(&encoder.latest_frame);
                 let mut bitrate_ceiling = startup_ceiling;
                 let mut display_selection = display_selection;
                 let display_selection_feedback = display_selection_feedback;
@@ -5834,8 +5825,6 @@ fn spawn_video_inner(
                     .store(startup.fps, Ordering::Relaxed);
                 let mut viewport_bitrate_scale = 1.0;
                 let mut waiting_since = Instant::now();
-                let retry_capture =
-                    wake_on_drain || crate::labs::active().contains(crate::labs::RETRY_CAPTURE);
                 let mut waiting_for_writer = false;
                 let mut next_frame_id = 0_u32;
                 loop {
@@ -5908,8 +5897,7 @@ fn spawn_video_inner(
                         wait,
                         &producer_stopped,
                         || {
-                            recovery_wake.is_some()
-                                && last.is_some()
+                            last.is_some()
                                 && (keyframe_requests.has_changed().unwrap_or(false)
                                     || delivery_recovery_requests.has_changed().unwrap_or(false))
                         },
@@ -6056,9 +6044,7 @@ fn spawn_video_inner(
                         if !display_id.is_empty() {
                             let result = encoder.select_display(&display_id);
                             if result.accepted {
-                                if let Some(wake) = recovery_wake {
-                                    wake.bind(&encoder.latest_frame);
-                                }
+                                recovery_wake.bind(&encoder.latest_frame);
                                 last = None;
                                 last_encoded = None;
                                 damage_since_encode = None;
@@ -6119,9 +6105,9 @@ fn spawn_video_inner(
                     if producer_slot.0.is_occupied() {
                         // The latest pixels and accumulated damage are already in hand.
                         // A timeout after the writer drains brings no new change flag.
-                        if retry_capture && changed {
+                        if changed {
                             pacer.defer_change(Instant::now());
-                            waiting_for_writer = wake_on_drain;
+                            waiting_for_writer = true;
                         }
                         // Drop before encoding, not after. Overwriting an
                         // unsent delta would advance the encoder reference
@@ -8486,9 +8472,7 @@ mod tests {
 
     #[tokio::test]
     async fn writer_wakes_blocked_encoder_without_overwriting_references() {
-        let mut slot = EncodedFrameSlot::new();
-        slot.drained = Some(std::sync::Condvar::new());
-        let slot = std::sync::Arc::new(slot);
+        let slot = std::sync::Arc::new(EncodedFrameSlot::new());
         let producer = slot.clone();
         let task = tokio::task::spawn_blocking(move || {
             for id in 0..64 {
