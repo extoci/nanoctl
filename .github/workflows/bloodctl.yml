@@ -3,7 +3,7 @@ name: bloodctl
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["crates/bloodctl/**", "packages/protocol/test/**", ".github/workflows/bloodctl.yml"]
+    paths: ["crates/bloodctl/**", ".github/workflows/bloodctl.yml"]
 
 permissions:
   contents: read

@@ -187,12 +187,15 @@ pub fn Assembler.repairs(mut a: Assembler, now: u64, rtt_ns: u64) -> Vec<Repair>
         if a.slots[i].complete() { continue }
         let newest = i + 1 == count
         let gaps = a.slots[i].sent > a.slots[i].got
-        if newest && now - a.slots[i].touched_ns < (if gaps { SETTLE_NS } else { TAIL_NS }) { continue }
+        let idle = now - a.slots[i].touched_ns
+        if newest && idle < (if gaps { SETTLE_NS } else { TAIL_NS }) { continue }
+        // Do not ask for the end while the host may still be sending it.
+        let until = if newest && idle < TAIL_NS { a.slots[i].sent } else { a.slots[i].parts }
         if a.slots[i].asked_ns is .Some(at) {
             if now - at < std.num.max(rtt_ns + rtt_ns / 4, 8_000_000) { continue }
         }
         let missing: Vec<u16> = []
-        for part in 0..a.slots[i].parts {
+        for part in 0..until {
             if !a.slots[i].have[part] && missing.len() < 500 { missing.push(part.to_u16()) }
         }
         // A later frame proves that all of this one was sent.
