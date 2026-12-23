@@ -82,6 +82,27 @@ space in the original 24 KiB startup window. Timed sends also use this space.
 Normal pacing continues without receipts. Loss, elevated RTT, a repair
 request, a path change or frame completion ends the window.
 
+### Direct path (Labs)
+
+When `capabilities.labs` contains `direct-connection`, a viewer can send
+`{"type":"direct-start","id":1}` on the WebSocket. `"fallback":true` asks the
+host to use its second STUN provider too. The host answers with `direct-answer`
+and the same `id`. It has either a `reason` (`already-direct`, `no-address`), or
+`addresses` (`ip:port` strings) and `key`: base64 of the 32-byte host-to-viewer
+key, then the 32-byte viewer-to-host key. The viewer sends its own addresses as
+`{"type":"direct-addresses","id":1,"addresses":["ip:port"]}`, one per STUN server.
+
+Tunnel packets are `0xd1`, a big-endian `u64` counter, then AES-256-GCM output
+with its 16-byte tag. The nonce is four zero bytes and the counter. The nine
+header bytes are authenticated. The plaintext is a kind byte and a payload:
+`0` probe, `1` probe answer with the same payload, `2` one session datagram.
+Counters start at 1. Receivers keep a 2048-packet replay window.
+
+Both ends send probes. After a probe answer the viewer sends a normal Hello
+through the tunnel, which moves the session. A Hello from its Tailscale address
+moves it back. For two seconds after a move, only a Hello can return the session
+to the address it left. The tunnel adds 26 bytes to each datagram.
+
 A failed UDP connection reconnects over UDP. Packet loss does not change the UDP
 codec or transport. Persistent decoder faults first get an eight-second
 keyframe recovery window with no decoded output, then try another supported

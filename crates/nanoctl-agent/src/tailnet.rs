@@ -59,6 +59,10 @@ pub trait Tailnet: Send + Sync {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Whether traffic to this device goes through a relay. None when unknown.
+    fn relayed(&self, _ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async { None })
+    }
     fn status(&self) -> BoxFuture<'_, Result<Node>>;
     fn whois(&self, peer: SocketAddr) -> BoxFuture<'_, Result<Identity>>;
     fn invalidate_whois(&self, _ip: IpAddr) -> BoxFuture<'_, ()> {
@@ -222,6 +226,9 @@ impl Tailnet for CliTailnet {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move { Ok(parse_paths(&self.command(&["status", "--json"]).await?)) })
     }
+    fn relayed(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move { parse_relayed(&self.command(&["status", "--json"]).await.ok()?, ip) })
+    }
     fn cert<'a>(
         &'a self,
         dns: &'a str,
@@ -362,6 +369,16 @@ pub fn parse_status(value: Value) -> Result<Node> {
     })
 }
 
+fn parse_relayed(status: &Value, ip: IpAddr) -> Option<bool> {
+    let ip = ip.to_string();
+    let peer = status["Peer"].as_object()?.values().find(|peer| {
+        peer["TailscaleIPs"]
+            .as_array()
+            .is_some_and(|ips| ips.iter().any(|value| *value == ip))
+    })?;
+    Some(peer["CurAddr"].as_str().unwrap_or_default().is_empty())
+}
+
 fn parse_paths(status: &Value) -> Vec<String> {
     let mut paths: Vec<String> = status["Peer"]
         .as_object()
@@ -500,6 +517,9 @@ impl Tailnet for LazyTailnet {
     fn paths(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async move { self.cli().await?.paths().await })
     }
+    fn relayed(&self, ip: IpAddr) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move { self.cli().await.ok()?.relayed(ip).await })
+    }
     fn cert<'a>(
         &'a self,
         dns: &'a str,
@@ -571,6 +591,23 @@ impl Tailnet for FakeTailnet {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn relay_use_comes_from_the_matching_device() {
+        let status = json!({"Peer": {
+            "a": {"TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "CurAddr": "", "Relay": "fra"},
+            "b": {"TailscaleIPs": ["100.64.0.3"], "CurAddr": "192.0.2.1:41641", "Relay": "fra"},
+        }});
+        let relayed = |ip: &str| parse_relayed(&status, ip.parse().unwrap());
+        assert_eq!(relayed("100.64.0.2"), Some(true));
+        assert_eq!(relayed("fd7a:115c:a1e0::2"), Some(true));
+        assert_eq!(relayed("100.64.0.3"), Some(false));
+        assert_eq!(relayed("100.64.0.4"), None);
+        assert_eq!(
+            parse_relayed(&json!({}), "100.64.0.2".parse().unwrap()),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn whois_started_before_invalidation_cannot_repopulate_cache() {

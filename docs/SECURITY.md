@@ -8,6 +8,14 @@ Direct UDP uses WireGuard
 for encryption and a session token issued over the authenticated WebSocket.
 A DERP relay does not decrypt media.
 
+The optional `direct-connection` Lab sends UDP outside Tailscale. The host makes
+two random AES-256-GCM keys for each attempt, one per direction, and sends them
+over the authenticated WebSocket. Changed, repeated, and unauthenticated packets
+are dropped before they reach the session, which still checks its own token. The
+host opens a port on all interfaces for this path only while a session uses it.
+Cloudflare, and Google as a fallback, see each device's public address.
+Tailscale ACLs do not filter this traffic. Ending the session closes the path.
+
 Threats include unauthorized tailnet users, malicious browser origins, DNS rebinding,
 untrusted local users, compromised clients/hosts, and stale packets after session replacement.
 A permitted control session has the interactive user's desktop privileges. On Windows

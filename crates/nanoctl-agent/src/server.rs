@@ -1388,6 +1388,30 @@ async fn session(
                     }
                 }
                 #[cfg(feature = "udp")]
+                if message["type"] == "direct-start" {
+                    if let Some(udp) = &mut udp_session
+                        && crate::labs::active().contains(crate::labs::DIRECT_CONNECTION)
+                    {
+                        let tailnet = state.tailnet.clone();
+                        let viewer = udp.viewer_ip();
+                        let relayed = async move {
+                            match viewer {
+                                Some(ip) => tailnet.relayed(ip).await == Some(true),
+                                None => false,
+                            }
+                        };
+                        udp.start_direct(&message, relayed, outgoing.clone());
+                    }
+                    continue;
+                }
+                #[cfg(feature = "udp")]
+                if message["type"] == "direct-addresses" {
+                    if let Some(udp) = &udp_session {
+                        udp.direct_viewer_addresses(&message);
+                    }
+                    continue;
+                }
+                #[cfg(feature = "udp")]
                 if message["type"] == "clipboard" {
                     if let Some(udp) = &udp_session {
                         udp.handle_reliable_control(text.as_bytes()).await;

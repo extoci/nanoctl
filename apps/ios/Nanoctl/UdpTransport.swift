@@ -309,6 +309,8 @@ final class UdpTransport {
     private let token: UInt64
     let tokenHex: String
     private var connection: NWConnection
+    /// Loopback port of a `DirectPath`, or nil when Tailscale carries the session.
+    private var directPort: NWEndpoint.Port?
     private var connectionGeneration: UInt64 = 0
     private var helloTimer: DispatchSourceTimer?
     private var pingTimer: DispatchSourceTimer?
@@ -330,6 +332,9 @@ final class UdpTransport {
     private static let handshakeTimeoutMs: UInt64 = 6_000
     private static let rebindTimeoutMs: UInt64 = 4_000
     private static let silenceTimeoutMs: UInt64 = 8_000
+    // Tailscale is still there, so leave a silent direct path early.
+    private static let directRebindTimeoutMs: UInt64 = 1_500
+    private static let directSilenceTimeoutMs: UInt64 = 2_500
     var rttMs: Double? {
         rttLock.withLock {
             guard let latestPong, Self.monotonicNowMs() - latestPong.receivedMs <= 2_000 else { return nil }
@@ -361,6 +366,8 @@ final class UdpTransport {
     /// the authenticated session token onto a new network interface.
     var onRebound: (() -> Void)?
     var onDisconnected: ((String) -> Void)?
+    /// Fired on the main queue after the session returned to Tailscale by itself.
+    var onDirectLost: (() -> Void)?
     var onVideo: ((Data) -> Void)?
     /// Accepted pong samples, delivered on the transport queue like video.
     var onRttUpdate: ((Double) -> Void)?
@@ -390,15 +397,21 @@ final class UdpTransport {
 
     /// Rebinds the underlying UDP socket onto the active network interface
     /// while preserving the authenticated 64-bit session token and callbacks.
-    func rebind(reason: String) {
+    /// `localPort` moves the session onto a direct path. Every other rebind
+    /// returns it to the host's Tailscale address.
+    func rebind(reason: String, via localPort: UInt16? = nil) {
         queue.async {
             guard !self.stopped else { return }
-            self.rebindLocked(reason: reason)
+            self.rebindLocked(reason: reason, via: localPort)
         }
     }
 
-    private func rebindLocked(reason: String) {
+    private func rebindLocked(reason: String, via localPort: UInt16? = nil) {
         let now = Self.monotonicNowMs()
+        if directPort != nil, localPort == nil {
+            DispatchQueue.main.async { [weak self] in self?.onDirectLost?() }
+        }
+        directPort = localPort.flatMap { NWEndpoint.Port(rawValue: $0) }
         self.connectionGeneration &+= 1
         let gen = self.connectionGeneration
         self.helloTimer?.cancel()
@@ -411,7 +424,8 @@ final class UdpTransport {
         previous.viabilityUpdateHandler = nil
         previous.cancel()
 
-        let fresh = NWConnection(host: self.host, port: self.port, using: Self.makeParameters())
+        let fresh = NWConnection(host: directPort == nil ? self.host : "127.0.0.1",
+                                 port: directPort ?? self.port, using: Self.makeParameters())
         self.connection = fresh
         self.rebindPending = true
         self.rebindStartedAtMs = now
@@ -480,6 +494,7 @@ final class UdpTransport {
             self.onConnected = nil
             self.onRebound = nil
             self.onDisconnected = nil
+            self.onDirectLost = nil
             self.onGamepadFeedback = nil
             self.onGamepadHaptics = nil
         }
@@ -913,8 +928,10 @@ final class UdpTransport {
             }
             let now = Self.monotonicNowMs()
             let origin = isRebind ? self.rebindStartedAtMs : self.startedAtMs
-            let budget = isRebind ? Self.rebindTimeoutMs : Self.handshakeTimeoutMs
+            let direct = self.directPort != nil
+            let budget = isRebind ? (direct ? Self.directRebindTimeoutMs : Self.rebindTimeoutMs) : Self.handshakeTimeoutMs
             if now - origin > budget {
+                if direct { return self.rebindLocked(reason: "direct-path-timeout") }
                 self.handleFailure(isRebind ? "UDP roam timed out." : "UDP handshake timed out.")
                 return
             }
@@ -932,6 +949,10 @@ final class UdpTransport {
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped, self.connected else { return }
             let now = Self.monotonicNowMs()
+            if self.directPort != nil && !self.rebindPending
+                && now - self.lastReceivedAtMs > Self.directSilenceTimeoutMs {
+                return self.rebindLocked(reason: "direct-path-silent")
+            }
             if !self.rebindPending && now - self.lastReceivedAtMs > Self.silenceTimeoutMs {
                 self.handleFailure("UDP connection lost.")
                 return

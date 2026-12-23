@@ -75,6 +75,27 @@ Use `nanoctl labs reset --apply` to turn off all Elements. A stopped agent
 stays stopped. Each update clears applied and pending Elements. Use
 `nanoctl debug` to see the applied selection.
 
+### Direct connection
+
+Tailscale sends traffic through a relay when it cannot find a direct path. This
+is common on mobile data and adds delay. To let the iPhone app look for its own
+encrypted path, run on the host:
+
+```sh
+nanoctl labs enable direct-connection
+nanoctl labs apply
+```
+
+The session starts on Tailscale. It moves about five seconds later if a direct
+path works and is at least 10% faster. The stats overlay then shows
+`direct (Labs)`. It returns to Tailscale within a few seconds if the path drops
+or the phone changes network.
+
+This Lab asks Cloudflare for each device's public address, and Google if that is
+not enough. They see the address, not your screen, input, or keys. Nothing is
+asked when Tailscale already has a direct path. Some mobile networks cannot be
+reached this way and stay on the relay. The desktop app does not use this Lab.
+
 ### GPU capture on Windows
 
 Hardware encoders, including NVIDIA NVENC, read captured frames directly on

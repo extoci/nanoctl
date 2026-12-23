@@ -2812,6 +2812,9 @@ impl UdpVideoSink {
 /// Desired UDP socket buffer sizes for bursty video keyframes and audio/input
 /// traffic. macOS defaults UDP SO_SNDBUF to 9 KiB and Windows to 64 KiB, which
 /// silently drops datagrams on large IDR frames before they reach the wire.
+/// How long packets from the path a viewer just left can still arrive.
+#[cfg(feature = "udp")]
+const LATE_PATH_WINDOW: Duration = Duration::from_secs(2);
 const UDP_SEND_BUF_TIERS: [usize; 3] = [2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
 const UDP_RECV_BUF_TIERS: [usize; 2] = [512 * 1024, 256 * 1024];
 /// DSCP CS4 (32 << 2 = 0x80): interactive multimedia / WMM AC_VI.
@@ -3014,6 +3017,8 @@ pub struct UdpHostSession {
     input_maintenance_contended: Arc<AtomicBool>,
     #[cfg(test)]
     test_sink: Arc<UdpVideoSink>,
+    peer_addr: Arc<RwLock<Option<SocketAddr>>>,
+    direct: Option<crate::direct::DirectPath>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     #[cfg(feature = "media")]
     input_thread: Option<crate::input_thread::InputReceiverThread>,
@@ -3277,6 +3282,7 @@ impl UdpHostSession {
                 const RECV_BATCH_LIMIT: usize = 32;
                 let mut buf = vec![0_u8; 64 * 1024];
                 let mut cached_peer: Option<SocketAddr> = None;
+                let mut left_peer: Option<(SocketAddr, Instant)> = None;
                 loop {
                     let first = tokio::select! {
                         _ = stop.changed() => break,
@@ -3312,7 +3318,15 @@ impl UdpHostSession {
                             // Update peer address seamlessly on initial HELLO or client roam.
                             // Fast path compares the task-local cached peer with zero lock traffic.
                             let mut roamed = false;
-                            if cached_peer != Some(from) {
+                            // A relay can deliver the old path's last packets after
+                            // the viewer moved to a faster one. Only a new Hello
+                            // moves the session back.
+                            let late = hdr.kind != PacketKind::Hello
+                                && cached_peer != Some(from)
+                                && left_peer.is_some_and(|(peer, at)| {
+                                    peer == from && at.elapsed() < LATE_PATH_WINDOW
+                                });
+                            if cached_peer != Some(from) && !late {
                                 let mut guard = peer_addr
                                     .write()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3324,6 +3338,7 @@ impl UdpHostSession {
                                     };
                                     roamed = guard.is_some();
                                     if roamed {
+                                        left_peer = guard.map(|peer| (peer, Instant::now()));
                                         roam_count.fetch_add(1, Ordering::Relaxed);
                                     }
                                     crate::flight_recorder::record_json(
@@ -3586,6 +3601,8 @@ impl UdpHostSession {
             input_maintenance_contended,
             #[cfg(test)]
             test_sink: udp_sink,
+            peer_addr,
+            direct: None,
             tasks,
             #[cfg(feature = "media")]
             input_thread,
@@ -3606,6 +3623,32 @@ impl UdpHostSession {
 
     pub fn matches_token(&self, token_hex: &str) -> bool {
         token_hex.len() == 16 && u64::from_str_radix(token_hex, 16).ok() == Some(self.token)
+    }
+
+    /// The viewer's current session address. During a direct connection this
+    /// is the tunnel on this host.
+    pub fn viewer_ip(&self) -> Option<IpAddr> {
+        let peer = *self.peer_addr.read().unwrap_or_else(|e| e.into_inner());
+        peer.map(|peer| peer.ip())
+    }
+
+    /// Looks for a path that avoids Tailscale's relay. A new attempt replaces
+    /// the previous one. The session stays on Tailscale until the viewer moves.
+    pub fn start_direct(
+        &mut self,
+        message: &serde_json::Value,
+        relayed: impl Future<Output = bool> + Send + 'static,
+        outgoing: tokio::sync::mpsc::Sender<serde_json::Value>,
+    ) {
+        let session = SocketAddr::new(self.bind_ip, self.port);
+        self.direct = None;
+        self.direct = crate::direct::DirectPath::start(message, session, relayed, outgoing);
+    }
+
+    pub fn direct_viewer_addresses(&self, message: &serde_json::Value) {
+        if let Some(direct) = &self.direct {
+            direct.viewer_addresses(message);
+        }
     }
 
     pub fn roam_count(&self) -> u64 {
@@ -3732,6 +3775,7 @@ impl UdpHostSession {
 
     pub async fn close(mut self) {
         let _ = self.shutdown.send(true);
+        drop(self.direct.take());
         #[cfg(feature = "media")]
         drop(self.input_thread.take());
         #[cfg(feature = "media")]

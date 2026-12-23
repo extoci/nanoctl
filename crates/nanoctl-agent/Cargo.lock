@@ -2183,6 +2183,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "reqwest",
+ "ring",
  "roxmltree",
  "rustls",
  "semver",
