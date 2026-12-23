@@ -651,6 +651,41 @@ extension FlightRecorder {
     private static let lifecycleLock = NSLock()
     private static var lifecycleInstalled = false
 
+    private static func thermalState() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    /// Low Power Mode caps the screen at 60 Hz, so a recording must say when it
+    /// was on.
+    static func powerFields(lowPower: Bool, battery: Float, state: UIDevice.BatteryState) -> [String: Any] {
+        var fields: [String: Any] = [
+            "low_power_mode": lowPower,
+            "charging": state == .charging || state == .full,
+            "thermal_state": thermalState(),
+        ]
+        // The simulator and a device without monitoring report -1.
+        if battery >= 0 { fields["battery_percent"] = Int((battery * 100).rounded()) }
+        return fields
+    }
+
+    @MainActor
+    static func recordPowerState() {
+        guard isEnabled else { return }
+        let device = UIDevice.current
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        shared.record(cat: "system", event: "system.power", fields: powerFields(
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            battery: device.batteryLevel,
+            state: device.batteryState
+        ))
+    }
+
     static func installLifecycleObserversOnce() {
         lifecycleLock.lock()
         guard !lifecycleInstalled else {
@@ -690,17 +725,18 @@ extension FlightRecorder {
             queue: nil
         ) { _ in
             guard FlightRecorder.isEnabled else { return }
-            let state: String
-            switch ProcessInfo.processInfo.thermalState {
-            case .nominal: state = "nominal"
-            case .fair: state = "fair"
-            case .serious: state = "serious"
-            case .critical: state = "critical"
-            @unknown default: state = "unknown"
-            }
             FlightRecorder.shared.record(cat: "system", event: "system.thermal_state", fields: [
-                "thermal_state": state,
+                "thermal_state": thermalState(),
             ])
+        }
+        for name in [
+            Notification.Name.NSProcessInfoPowerStateDidChange,
+            UIDevice.batteryStateDidChangeNotification,
+            UIDevice.batteryLevelDidChangeNotification,
+        ] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { recordPowerState() }
+            }
         }
         center.addObserver(
             forName: AVAudioSession.routeChangeNotification,

@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import Nanoctl
 
 final class FlightRecorderTests: XCTestCase {
@@ -17,6 +18,17 @@ final class FlightRecorderTests: XCTestCase {
             let obj = try JSONSerialization.jsonObject(with: data)
             return try XCTUnwrap(obj as? [String: Any])
         }
+    }
+
+    func testPowerFieldsReportLowPowerModeAndOmitUnknownBattery() {
+        let low = FlightRecorder.powerFields(lowPower: true, battery: 0.2, state: .unplugged)
+        XCTAssertEqual(low["low_power_mode"] as? Bool, true)
+        XCTAssertEqual(low["battery_percent"] as? Int, 20)
+        XCTAssertEqual(low["charging"] as? Bool, false)
+        XCTAssertNotNil(low["thermal_state"] as? String)
+        let unknown = FlightRecorder.powerFields(lowPower: false, battery: -1, state: .unknown)
+        XCTAssertNil(unknown["battery_percent"])
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(unknown))
     }
 
     func testHeaderAndSchemaSerialization() async throws {
