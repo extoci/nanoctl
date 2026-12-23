@@ -86,6 +86,22 @@ jobs:
       - name: Stream between two processes
         shell: pwsh
         run: crates/bloodctl/bench/stream.ps1 ./bloodctl.exe
+      - name: Install and uninstall
+        shell: pwsh
+        run: |
+          $installed = "$env:ProgramFiles\bloodctl\bloodctl.exe"
+          ./bloodctl.exe --config "$env:RUNNER_TEMP\it's a test.toml" install
+          if ($LASTEXITCODE -ne 0) { throw 'install failed' }
+          & $installed version
+          Get-ScheduledTask bloodctl | Select-Object -ExpandProperty Actions | Format-List Execute, Arguments
+          (Get-ScheduledTask bloodctl).Principal | Format-List UserId, RunLevel, LogonType
+          Get-NetFirewallRule -Name bloodctl | Get-NetFirewallAddressFilter | Format-List RemoteAddress
+          ./bloodctl.exe install
+          if ($LASTEXITCODE -ne 0) { throw 'installing again failed' }
+          ./bloodctl.exe uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
+          if (Test-Path $installed) { throw 'the program is still there' }
+          if (Get-ScheduledTask bloodctl -ErrorAction SilentlyContinue) { throw 'the task is still there' }
       - name: Rust agent on the same machine
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -130,6 +146,16 @@ jobs:
           ./bloodctl doctor || true
       - name: Stream between two processes
         run: pwsh bench/stream.ps1 ./bloodctl
+      - name: Install and uninstall
+        run: |
+          ./bloodctl --config "$RUNNER_TEMP/a & b.toml" install
+          sleep 2
+          launchctl print "gui/$(id -u)/lol.extoci.bloodctl" | head -20
+          cat ~/Library/Logs/bloodctl.log
+          ./bloodctl install
+          ./bloodctl uninstall
+          if launchctl print "gui/$(id -u)/lol.extoci.bloodctl" 2>/dev/null; then echo "still running"; exit 1; fi
+          test ! -e ~/.local/bin/bloodctl
       - name: Rust agent on the same machine
         if: ${{ !cancelled() }}
         env:

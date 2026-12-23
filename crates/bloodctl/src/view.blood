@@ -290,11 +290,14 @@ priv fn rounded(v: f64) -> str {
 pub fn Report.summary(r: Report) -> str {
     let delays = r.delays.clone()
     delays.sort()
+    // Starting up is slow on a cold machine, so the rest is also shown alone.
+    let settled = r.delays[std.num.min(120, r.delays.len())..].to_vec()
+    settled.sort()
     let gaps = r.gaps.clone()
     gaps.sort()
     let seconds = std.f64.max(r.seconds, 0.001)
     let fps = rounded(r.frames.to_f64() / seconds)
     let mbps = rounded(r.bytes.to_f64() * 8.0 / seconds / 1_000_000.0)
     let decode = rounded(r.decode_us.to_f64() / 1_000.0 / std.f64.max(r.frames.to_f64(), 1.0))
-    "frames=${r.frames} fps=$fps mbps=$mbps delay_p50_ms=${rounded(at_percent(delays, 50))} delay_p95_ms=${rounded(at_percent(delays, 95))} delay_p99_ms=${rounded(at_percent(delays, 99))} gap_p99_ms=${rounded(at_percent(gaps, 99))} decode_ms=$decode readable=${delays.len()} lost=${r.lost} repaired=${r.repaired} resyncs=${r.resyncs}\n"
+    "frames=${r.frames} fps=$fps mbps=$mbps delay_p50_ms=${rounded(at_percent(delays, 50))} delay_p95_ms=${rounded(at_percent(delays, 95))} delay_p99_ms=${rounded(at_percent(delays, 99))} delay_p99_after_2s_ms=${rounded(at_percent(settled, 99))} gap_p99_ms=${rounded(at_percent(gaps, 99))} decode_ms=$decode readable=${delays.len()} lost=${r.lost} repaired=${r.repaired} resyncs=${r.resyncs}\n"
 }
